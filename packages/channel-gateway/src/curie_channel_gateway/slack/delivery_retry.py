@@ -463,8 +463,15 @@ class DeliveryRetryWorker:
         self._processing = False
         self._thread_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._current_lease = threading.local()
         with _active_workers_lock:
             _active_workers.add(self)
+
+    def current_lease_token(self, delivery_id: str) -> str | None:
+        entry = getattr(self._current_lease, "entry", None)
+        if isinstance(entry, tuple) and len(entry) == 2 and entry[0] == delivery_id:
+            return str(entry[1])
+        return None
 
     @property
     def prefix(self) -> str:
@@ -622,7 +629,11 @@ class DeliveryRetryWorker:
                     return
                 attempt_result = handler.retry_selected(record)
             else:
-                attempt_result = handler.retry_legacy(record)
+                self._current_lease.entry = (record.delivery_id, claimed.lease_token)
+                try:
+                    attempt_result = handler.retry_legacy(record)
+                finally:
+                    self._current_lease.entry = None
         except Exception as exc:  # noqa: BLE001 - failed attempt must reach reschedule or give-up
             self._log.warning(
                 "delivery retry attempt failed for %r: channel=%r slack_identity=%r error=%s",

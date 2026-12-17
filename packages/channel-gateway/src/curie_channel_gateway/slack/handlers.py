@@ -64,6 +64,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from queue import Full, Queue
 from typing import TYPE_CHECKING, Any, Literal
@@ -80,9 +81,9 @@ from curie_internal.slack_mention_receipt import (
     voice_reply_text,
     write_receipt,
 )
-from curie_internal.turn_queue import claim_event, enqueue
+from curie_internal.turn_queue import claim_event, enqueue, to_stream_fields
 from curie_telemetry import inject_trace_context, operation_span, record_metric
-from opentelemetry.trace import SpanKind
+from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
 from slack_bolt import App
 from slack_bolt.response import BoltResponse
@@ -120,6 +121,7 @@ from .delivery_retry import (
     PendingRetryRecord,
     RetryAttemptResult,
     RetryOutcome,
+    SlackBotIdentity,
     slack_bot_identity,
 )
 from .dm_continuity import SlackDmContinuity
@@ -643,7 +645,11 @@ def _mint_turn(
     thread_ts: str,
     slack_identity: str,
     commit_retrying_claim: bool = False,
-) -> str:
+    retry_lease_token: str | None = None,
+    lane: str | None = None,
+    bot_identity: SlackBotIdentity | None = None,
+    retry_outcome: list[RetryOutcome] | None = None,
+) -> str | None:
     """Post the placeholder, enqueue the turn, and return its Stream id.
 
     THE SHARED TAIL OF BOTH MINT SITES, held in one place so they cannot drift.
@@ -673,16 +679,80 @@ def _mint_turn(
     stated by the caller for the same reason. It is never read from the
     delivery.
     """
-    # None when the post failed: the turn is still queued, and the worker posts
-    # a fresh reply because there is no placeholder to edit.
-    placeholder_ts = _post_placeholder(
-        web_client=web_client,
-        config=config,
-        log=log,
-        slack_event_id=slack_event_id,
-        channel=channel,
-        thread_ts=thread_ts,
-    )
+    placeholder_ts: str | None
+    if commit_retrying_claim:
+        if retry_lease_token and not _holds_retry_lease(
+            redis_client=redis_client,
+            config=config,
+            delivery_id=slack_event_id,
+            lease_token=retry_lease_token,
+        ):
+            log.warning(
+                "delivery retry lease lost for %r before placeholder: "
+                "channel=%r slack_identity=%r",
+                slack_event_id,
+                channel,
+                slack_identity,
+            )
+            if retry_outcome is not None:
+                retry_outcome.append("unavailable")
+            return None
+        current_claim = _decode_optional_str(
+            redis_client.get(config.dedupe_key(slack_event_id))
+        )
+        if current_claim == "1":
+            identity_extra = bot_identity if bot_identity is not None else SlackBotIdentity()
+            drop(
+                log,
+                DropReason.DUPLICATE_DELIVERY,
+                event_id=slack_event_id,
+                lane=lane or delivery_kind,
+                channel=channel,
+                **identity_extra,
+            )
+            if retry_outcome is not None:
+                retry_outcome.append("delivered")
+            return None
+        if current_claim != _retry_claim_marker(slack_event_id):
+            log.warning(
+                "delivery retry claim missing for %r before placeholder: "
+                "channel=%r slack_identity=%r",
+                slack_event_id,
+                channel,
+                slack_identity,
+            )
+            if retry_outcome is not None:
+                retry_outcome.append("unavailable")
+            return None
+        placeholder_key = _retry_placeholder_key(config, slack_event_id)
+        recorded_placeholder = _decode_optional_str(redis_client.get(placeholder_key))
+        if recorded_placeholder:
+            placeholder_ts = recorded_placeholder
+        else:
+            # None when the post failed: the turn is still queued, and the worker
+            # posts a fresh reply because there is no placeholder to edit.
+            placeholder_ts = _post_placeholder(
+                web_client=web_client,
+                config=config,
+                log=log,
+                slack_event_id=slack_event_id,
+                channel=channel,
+                thread_ts=thread_ts,
+            )
+            if isinstance(placeholder_ts, str) and placeholder_ts:
+                ttl_s = max(config.dedupe_ttl_seconds, _retry_ttl_seconds(config))
+                redis_client.set(placeholder_key, placeholder_ts, ex=ttl_s)
+    else:
+        # None when the post failed: the turn is still queued, and the worker
+        # posts a fresh reply because there is no placeholder to edit.
+        placeholder_ts = _post_placeholder(
+            web_client=web_client,
+            config=config,
+            log=log,
+            slack_event_id=slack_event_id,
+            channel=channel,
+            thread_ts=thread_ts,
+        )
 
     # Nothing else goes between the placeholder and the XADD below. The Slack
     # assistant-thread status ("shimmer") used to sit right here, and it was the
@@ -720,13 +790,42 @@ def _mint_turn(
         # files I can reference", never "attachments are unsupported here".
         attachments=attachments,
     )
-    stream_id = enqueue(redis_client, config, queued)
     if commit_retrying_claim:
-        _commit_delivery_claim(
+        enqueue_result = _atomic_retry_enqueue(
             redis_client=redis_client,
             config=config,
             delivery_id=slack_event_id,
+            turn=queued,
+            lease_token=retry_lease_token,
         )
+        if enqueue_result.status == "lease_lost":
+            log.warning(
+                "delivery retry lease lost for %r before enqueue: "
+                "channel=%r slack_identity=%r",
+                slack_event_id,
+                channel,
+                slack_identity,
+            )
+            if retry_outcome is not None:
+                retry_outcome.append("unavailable")
+            return None
+        if enqueue_result.status == "duplicate":
+            identity_extra = bot_identity if bot_identity is not None else SlackBotIdentity()
+            drop(
+                log,
+                DropReason.DUPLICATE_DELIVERY,
+                event_id=slack_event_id,
+                lane=lane or delivery_kind,
+                channel=channel,
+                **identity_extra,
+            )
+            if retry_outcome is not None:
+                retry_outcome.append("delivered")
+            return None
+        assert enqueue_result.stream_id is not None
+        stream_id = enqueue_result.stream_id
+    else:
+        stream_id = enqueue(redis_client, config, queued)
     log.info(
         "enqueued %s %s as stream entry %s identity=%s slack_identity=%s",
         delivery_kind,
@@ -735,6 +834,8 @@ def _mint_turn(
         release_identity(),
         slack_identity,
     )
+    if retry_outcome is not None:
+        retry_outcome.append("delivered")
     return stream_id
 
 
@@ -1029,26 +1130,96 @@ def _retry_ttl_seconds(config: DispatcherConfig) -> int:
     return max(60, math.ceil(config.delivery_retry_window_s) + 300)
 
 
+_ATOMIC_RETRY_ENQUEUE_LUA = """
+local dedupe_key = KEYS[1]
+local stream_key = KEYS[2]
+local placeholder_key = KEYS[3]
+local lease_key = KEYS[4]
+local expected_marker = ARGV[1]
+local dedupe_ttl_s = tonumber(ARGV[2])
+local lease_token = ARGV[3]
+
+if lease_token ~= "" and redis.call("GET", lease_key) ~= lease_token then
+    return {"err", "lease_lost"}
+end
+local current_claim = redis.call("GET", dedupe_key)
+if current_claim == "1" then
+    return {"err", "duplicate"}
+end
+if current_claim ~= expected_marker then
+    return {"err", "lease_lost"}
+end
+
+local xadd_args = {}
+for i = 4, #ARGV do
+    xadd_args[#xadd_args + 1] = ARGV[i]
+end
+local stream_id = redis.call("XADD", stream_key, "*", unpack(xadd_args))
+if redis.call("TTL", dedupe_key) > 0 then
+    redis.call("SET", dedupe_key, "1", "KEEPTTL")
+else
+    redis.call("SET", dedupe_key, "1", "EX", dedupe_ttl_s)
+end
+redis.call("DEL", placeholder_key)
+return {"ok", stream_id}
+"""
+
 _COMMIT_CLAIM_LUA = """
 if redis.call("TTL", KEYS[1]) > 0 then
     redis.call("SET", KEYS[1], "1", "KEEPTTL")
 else
     redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]))
 end
+redis.call("DEL", KEYS[2])
 return 1
 """
 
 _RELEASE_RETRY_CLAIM_LUA = """
 if redis.call("GET", KEYS[1]) == ARGV[1] then
     redis.call("DEL", KEYS[1])
-    return 1
 end
-return 0
+redis.call("DEL", KEYS[2])
+return 1
 """
+
+
+@dataclass(frozen=True)
+class _RetryEnqueueResult:
+    status: Literal["enqueued", "duplicate", "lease_lost"]
+    stream_id: str | None = None
+
+
+def _decode_optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
 
 
 def _retry_claim_marker(delivery_id: str) -> str:
     return f"retry:{delivery_id}"
+
+
+def _retry_placeholder_key(config: DispatcherConfig, delivery_id: str) -> str:
+    return f"{config.delivery_retry_prefix}placeholder:{delivery_id}"
+
+
+def _retry_lease_key(config: DispatcherConfig, delivery_id: str) -> str:
+    return f"{config.delivery_retry_prefix}lease:{delivery_id}"
+
+
+def _holds_retry_lease(
+    *,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    delivery_id: str,
+    lease_token: str,
+) -> bool:
+    return (
+        _decode_optional_str(redis_client.get(_retry_lease_key(config, delivery_id)))
+        == lease_token
+    )
 
 
 def _claim_for_delivery(
@@ -1057,17 +1228,95 @@ def _claim_for_delivery(
     config: DispatcherConfig,
     delivery_id: str,
     retrying: bool,
-) -> bool:
+    lease_token: str | None = None,
+) -> Literal["claimed", "duplicate", "lease_lost"]:
     if not retrying:
-        return claim_event(redis_client, config, delivery_id)
+        return "claimed" if claim_event(redis_client, config, delivery_id) else "duplicate"
+    if lease_token and not _holds_retry_lease(
+        redis_client=redis_client,
+        config=config,
+        delivery_id=delivery_id,
+        lease_token=lease_token,
+    ):
+        return "lease_lost"
     marker = _retry_claim_marker(delivery_id)
     key = config.dedupe_key(delivery_id)
     if redis_client.set(key, marker, nx=True, ex=config.dedupe_ttl_seconds):
-        return True
-    existing = redis_client.get(key)
-    if isinstance(existing, bytes):
-        existing = existing.decode("utf-8", errors="replace")
-    return existing == marker
+        return "claimed"
+    existing = _decode_optional_str(redis_client.get(key))
+    if existing == marker:
+        return "claimed"
+    return "duplicate"
+
+
+def _atomic_retry_enqueue(
+    *,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    delivery_id: str,
+    turn: QueuedTurn,
+    lease_token: str | None,
+) -> _RetryEnqueueResult:
+    attributes = {"service.name": "curie-dispatcher", "source": "dispatcher"}
+    error: Exception | None = None
+    outcome = "failure"
+    result: _RetryEnqueueResult | None = None
+    with operation_span(
+        "curie.queue.enqueue",
+        kind=SpanKind.PRODUCER,
+        attributes=attributes,
+    ) as span:
+        try:
+            fields = to_stream_fields(turn)
+            flat_fields: list[str] = []
+            for field_key, field_val in fields.items():
+                flat_fields.append(field_key)
+                flat_fields.append(field_val)
+            raw = redis_client.eval(
+                _ATOMIC_RETRY_ENQUEUE_LUA,
+                4,
+                config.dedupe_key(delivery_id),
+                config.stream,
+                _retry_placeholder_key(config, delivery_id),
+                _retry_lease_key(config, delivery_id),
+                _retry_claim_marker(delivery_id),
+                str(config.dedupe_ttl_seconds),
+                lease_token or "",
+                *flat_fields,
+            )
+            if not isinstance(raw, list) or len(raw) < 2:
+                raise RuntimeError("unexpected retry enqueue response")
+            kind = _decode_optional_str(raw[0])
+            detail = _decode_optional_str(raw[1])
+            if kind == "ok" and detail is not None:
+                outcome = "success"
+                span.add_event("queue.enqueued", {"outcome": "success"})
+                result = _RetryEnqueueResult(status="enqueued", stream_id=detail)
+            elif kind == "err" and detail == "duplicate":
+                result = _RetryEnqueueResult(status="duplicate")
+            elif kind == "err" and detail == "lease_lost":
+                result = _RetryEnqueueResult(status="lease_lost")
+            else:
+                raise RuntimeError(f"unexpected retry enqueue result: {kind}:{detail}")
+        except Exception as exc:  # noqa: BLE001 - preserve enqueue exception semantics
+            error = exc
+            span.set_status(StatusCode.ERROR)
+            span.add_event("queue.enqueue.failed", {"outcome": "failure"})
+    if error is not None or (result is not None and result.status == "enqueued"):
+        record_metric("curie.queue.enqueue", attributes={**attributes, "outcome": outcome})
+    if error is not None:
+        raise error
+    assert result is not None
+    if result.status == "enqueued":
+        record_metric(
+            "curie.turn.accepted",
+            attributes={
+                "service.name": "curie-dispatcher",
+                "source": "dispatcher",
+                "outcome": "accepted",
+            },
+        )
+    return result
 
 
 def _commit_delivery_claim(
@@ -1078,8 +1327,9 @@ def _commit_delivery_claim(
 ) -> None:
     redis_client.eval(
         _COMMIT_CLAIM_LUA,
-        1,
+        2,
         config.dedupe_key(delivery_id),
+        _retry_placeholder_key(config, delivery_id),
         str(config.dedupe_ttl_seconds),
     )
 
@@ -1092,8 +1342,9 @@ def _release_uncommitted_retry_claim(
 ) -> None:
     redis_client.eval(
         _RELEASE_RETRY_CLAIM_LUA,
-        1,
+        2,
         config.dedupe_key(delivery_id),
+        _retry_placeholder_key(config, delivery_id),
         _retry_claim_marker(delivery_id),
     )
 
@@ -1202,6 +1453,7 @@ def process_event(
     _retry_worker: DeliveryRetryWorker | None = None,
     _retrying: bool = False,
     _retry_outcome: list[RetryOutcome] | None = None,
+    _retry_lease_token: str | None = None,
 ) -> str | None:
     """Dedupe, post the placeholder, and enqueue one Slack event.
 
@@ -1440,12 +1692,24 @@ def process_event(
                 slack_identity=slack_identity,
                 text=raw_text,
             )
-        if not _claim_for_delivery(
+        claim_status = _claim_for_delivery(
             redis_client=redis_client,
             config=config,
             delivery_id=delivery_id,
             retrying=_retrying,
-        ):
+            lease_token=_retry_lease_token,
+        )
+        if claim_status == "lease_lost":
+            log.warning(
+                "delivery retry lease lost for %r before claim: channel=%r slack_identity=%r",
+                delivery_id,
+                channel,
+                slack_identity,
+            )
+            if _retry_outcome is not None:
+                _retry_outcome.append("unavailable")
+            return None
+        if claim_status == "duplicate":
             drop(
                 log,
                 DropReason.DUPLICATE_DELIVERY,
@@ -1573,9 +1837,11 @@ def process_event(
             thread_ts=thread_ts,
             slack_identity=slack_identity,
             commit_retrying_claim=_retrying,
+            retry_lease_token=_retry_lease_token,
+            lane=lane,
+            bot_identity=bot_identity,
+            retry_outcome=_retry_outcome,
         )
-        if _retry_outcome is not None:
-            _retry_outcome.append("delivered")
         return stream_id
 
 
@@ -1614,6 +1880,7 @@ def process_action(
     _retry_worker: DeliveryRetryWorker | None = None,
     _retrying: bool = False,
     _retry_outcome: list[RetryOutcome] | None = None,
+    _retry_lease_token: str | None = None,
 ) -> str | None:
     """Normalize a Block Kit button click into a turn: dedupe, post an in-thread
     placeholder, and enqueue a ``QueuedTurn`` whose text is the button's
@@ -1798,12 +2065,24 @@ def process_action(
             elif _retry_outcome is not None:
                 _retry_outcome.append("refused")
             return None
-        if not _claim_for_delivery(
+        claim_status = _claim_for_delivery(
             redis_client=redis_client,
             config=config,
             delivery_id=slack_event_id,
             retrying=_retrying,
-        ):
+            lease_token=_retry_lease_token,
+        )
+        if claim_status == "lease_lost":
+            log.warning(
+                "delivery retry lease lost for %r before claim: channel=%r slack_identity=%r",
+                slack_event_id,
+                channel,
+                slack_identity,
+            )
+            if _retry_outcome is not None:
+                _retry_outcome.append("unavailable")
+            return None
+        if claim_status == "duplicate":
             drop(
                 log,
                 DropReason.DUPLICATE_DELIVERY,
@@ -1838,9 +2117,11 @@ def process_action(
             thread_ts=thread_ts,
             slack_identity=slack_identity,
             commit_retrying_claim=_retrying,
+            retry_lease_token=_retry_lease_token,
+            lane="action",
+            bot_identity=bot_identity,
+            retry_outcome=_retry_outcome,
         )
-        if _retry_outcome is not None:
-            _retry_outcome.append("delivered")
         return stream_id
 
 
@@ -2200,6 +2481,7 @@ def register_handlers(
 
     def _retry_legacy(record: PendingRetryRecord) -> RetryAttemptResult:
         outcomes: list[RetryOutcome] = []
+        lease_token = worker.current_lease_token(record.delivery_id)
         if record.mode == "action":
             process_action(
                 body=record.body,
@@ -2214,6 +2496,7 @@ def register_handlers(
                 _retry_worker=worker,
                 _retrying=True,
                 _retry_outcome=outcomes,
+                _retry_lease_token=lease_token,
             )
         else:
             retry_lane: Literal["mention", "im"] = "im" if record.lane == "im" else "mention"
@@ -2236,6 +2519,7 @@ def register_handlers(
                 _retry_worker=worker,
                 _retrying=True,
                 _retry_outcome=outcomes,
+                _retry_lease_token=lease_token,
             )
         return RetryAttemptResult(outcome=outcomes[0] if outcomes else "refused")
 

@@ -1002,31 +1002,36 @@ def test_legacy_and_action_retry_survives_crash_between_claim_and_enqueue(
             assert "response_url" not in raw_persisted
             assert "SENSITIVE_ORIGINAL_MESSAGE_TEXT" not in raw_persisted
 
-        # Admission recovers; first enqueue attempt crashes after taking the dedupe claim.
+        # Admission recovers; Attempt 1 posts & persists placeholder, then crashes before
+        # _atomic_retry_enqueue runs.
         admission_server.down = False
-        real_enqueue = handlers_mod.enqueue
+        real_atomic_enqueue = handlers_mod._atomic_retry_enqueue
         enqueue_calls = 0
 
-        def crash_once_enqueue(*args: Any, **kwargs: Any) -> str:
+        def crash_before_atomic_enqueue(*args: Any, **kwargs: Any) -> Any:
             nonlocal enqueue_calls
             enqueue_calls += 1
             if enqueue_calls == 1:
-                raise RuntimeError("crash between claim and enqueue")
-            return real_enqueue(*args, **kwargs)
+                raise RuntimeError("crash after placeholder before enqueue")
+            return real_atomic_enqueue(*args, **kwargs)
 
-        monkeypatch.setattr(handlers_mod, "enqueue", crash_once_enqueue)
+        monkeypatch.setattr(handlers_mod, "_atomic_retry_enqueue", crash_before_atomic_enqueue)
         now[0] += 2.0
         worker.process_due()
         assert enqueue_calls == 1
         assert valkey_client.xlen(cfg.stream) == 0
         assert worker.store.has_pending((IDENTITY_NAME,))
+        assert web.chat_postMessage.call_count == 1
 
-        # Next attempt resumes its own claim and completes delivery once.
+        # Next attempt reuses the recorded placeholder and atomically enqueues + promotes once.
         now[0] += 3.0
         worker.process_due()
         assert enqueue_calls == 2
         assert valkey_client.xlen(cfg.stream) == 1
+        assert web.chat_postMessage.call_count == 1
         assert not worker.store.has_pending((IDENTITY_NAME,))
+        entries = valkey_client.xrange(cfg.stream)
+        assert entries is not None and len(entries) == 1
 
         # Duplicate after successful delivery carries channel & bot identity in drop log.
         with caplog.at_level(logging.INFO, logger=log.name):
@@ -1076,3 +1081,323 @@ def test_legacy_and_action_retry_survives_crash_between_claim_and_enqueue(
     finally:
         worker.stop()
         _drain_bolt(app, shutdown=True)
+
+
+@pytest.mark.parametrize("lane_kind", ["event", "action"])
+def test_legacy_and_action_retry_survives_crash_after_atomic_enqueue_before_completion(
+    retry_config: DispatcherConfig,
+    valkey_client: redis.Redis,
+    admission_server: _AdmissionState,
+    monkeypatch: pytest.MonkeyPatch,
+    lane_kind: str,
+) -> None:
+    from curie_channel_gateway.slack import handlers as handlers_mod
+    from curie_channel_gateway.slack.admission import build_admission
+    from curie_channel_gateway.slack.delivery_retry import DeliveryRetryWorker
+    from curie_channel_gateway.slack.handlers import (
+        delivery_key,
+        process_action,
+        process_event,
+        register_handlers,
+    )
+    from slack_bolt import App
+
+    now = [time.time()]
+    admission_server.down = True
+    log = logging.getLogger(f"test.crash.post.{uuid.uuid4().hex}")
+    web = _web_client_mock()
+    cfg = retry_config.model_copy(
+        update={
+            "delivery_retry_window_s": 30.0,
+            "delivery_retry_initial_s": 1.0,
+            "delivery_retry_max_s": 1.0,
+        }
+    )
+    worker = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+    app = App(token="xoxb-test", authorize=_authorize)
+    admission = build_admission(cfg, valkey_client)
+    register_handlers(
+        app,
+        web_client=web,
+        redis_client=valkey_client,
+        config=cfg,
+        slack_identity=IDENTITY_NAME,
+        admission=admission,
+        logger=log,
+        identity_client=None,
+        retry_worker=worker,
+    )
+
+    try:
+        if lane_kind == "event":
+            payload = _mention_payload(event_id="EvLegacyPostCrash1")
+            delivery_id = delivery_key("EvLegacyPostCrash1", IDENTITY_NAME)
+            assert (
+                process_event(
+                    body=payload,
+                    event=payload["event"],
+                    lane="mention",
+                    web_client=web,
+                    redis_client=valkey_client,
+                    config=cfg,
+                    slack_identity=IDENTITY_NAME,
+                    admission=admission,
+                    bot_user_id=BOT_USER_ID,
+                    logger=log,
+                    _retry_worker=worker,
+                )
+                is None
+            )
+        else:
+            action_body = {
+                "type": "block_actions",
+                "trigger_id": "trig-post-crash-1",
+                "api_app_id": APP_ID,
+                "user": {"id": SENDER_ID, "team_id": "T1"},
+                "channel": {"id": CHANNEL_ID},
+                "message": {"ts": "1700.0001"},
+                "actions": [
+                    {"action_id": "run_cmd", "value": "continue", "action_ts": "1700.0002"}
+                ],
+                "authorizations": [{"user_id": BOT_USER_ID, "is_bot": True}],
+            }
+            delivery_id = delivery_key("action-trig-post-crash-1", IDENTITY_NAME)
+            assert (
+                process_action(
+                    body=action_body,
+                    web_client=web,
+                    redis_client=valkey_client,
+                    config=cfg,
+                    slack_identity=IDENTITY_NAME,
+                    admission=admission,
+                    bot_user_id=BOT_USER_ID,
+                    logger=log,
+                    _retry_worker=worker,
+                )
+                is None
+            )
+
+        assert worker.store.has_pending((IDENTITY_NAME,))
+        admission_server.down = False
+        real_atomic_enqueue = handlers_mod._atomic_retry_enqueue
+        captured_turns: list[Any] = []
+        enqueue_calls = 0
+
+        def crash_after_real_lua_xadd(*args: Any, **kwargs: Any) -> Any:
+            nonlocal enqueue_calls
+            enqueue_calls += 1
+            res = real_atomic_enqueue(*args, **kwargs)
+            captured_turns.append(kwargs["turn"])
+            if enqueue_calls == 1:
+                raise RuntimeError("crash after atomic XADD+commit before retry completion")
+            return res
+
+        monkeypatch.setattr(handlers_mod, "_atomic_retry_enqueue", crash_after_real_lua_xadd)
+        now[0] += 2.0
+        worker.process_due()
+        # Atomic Lua already appended to the stream AND promoted the claim to committed "1".
+        assert enqueue_calls == 1
+        assert valkey_client.xlen(cfg.stream) == 1
+        assert valkey_client.get(cfg.dedupe_key(delivery_id)) == "1"
+        assert web.chat_postMessage.call_count == 1
+        assert worker.store.has_pending((IDENTITY_NAME,))
+
+        # Direct Lua call against committed claim is rejected as duplicate.
+        direct = real_atomic_enqueue(
+            redis_client=valkey_client,
+            config=cfg,
+            delivery_id=delivery_id,
+            turn=captured_turns[0],
+            lease_token=None,
+        )
+        assert direct.status == "duplicate"
+        assert valkey_client.xlen(cfg.stream) == 1
+
+        # Retry Attempt 2 observes the committed claim, drops as duplicate, and completes once.
+        now[0] += 3.0
+        worker.process_due()
+        assert enqueue_calls == 1
+        assert valkey_client.xlen(cfg.stream) == 1
+        assert web.chat_postMessage.call_count == 1
+        assert not worker.store.has_pending((IDENTITY_NAME,))
+    finally:
+        worker.stop()
+        _drain_bolt(app, shutdown=True)
+
+
+@pytest.mark.parametrize("lane_kind", ["event", "action"])
+def test_legacy_two_worker_reclaimed_lease_race_posts_and_enqueues_once(
+    retry_config: DispatcherConfig,
+    valkey_client: redis.Redis,
+    admission_server: _AdmissionState,
+    monkeypatch: pytest.MonkeyPatch,
+    lane_kind: str,
+) -> None:
+    from curie_channel_gateway.slack import handlers as handlers_mod
+    from curie_channel_gateway.slack.admission import build_admission
+    from curie_channel_gateway.slack.delivery_retry import DeliveryRetryWorker
+    from curie_channel_gateway.slack.handlers import (
+        delivery_key,
+        process_action,
+        process_event,
+        register_handlers,
+    )
+    from slack_bolt import App
+
+    now = [1000.0]
+    admission_server.down = True
+    log = logging.getLogger(f"test.legacy.race.{uuid.uuid4().hex}")
+    web = _web_client_mock()
+    cfg = retry_config.model_copy(
+        update={
+            "delivery_retry_window_s": 60.0,
+            "delivery_retry_initial_s": 1.0,
+            "delivery_retry_max_s": 5.0,
+        }
+    )
+    worker1 = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+    worker2 = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+    admission = build_admission(cfg, valkey_client)
+    app1 = App(token="xoxb-test", authorize=_authorize)
+    app2 = App(token="xoxb-test", authorize=_authorize)
+    for app, worker in ((app1, worker1), (app2, worker2)):
+        register_handlers(
+            app,
+            web_client=web,
+            redis_client=valkey_client,
+            config=cfg,
+            slack_identity=IDENTITY_NAME,
+            admission=admission,
+            logger=log,
+            identity_client=None,
+            retry_worker=worker,
+        )
+
+    worker1_entered_enqueue = threading.Event()
+    worker1_release = threading.Event()
+    worker1_tid: list[int] = []
+    worker1_results: list[str] = []
+    real_atomic_enqueue = handlers_mod._atomic_retry_enqueue
+
+    def gated_atomic_enqueue(*args: Any, **kwargs: Any) -> Any:
+        if worker1_tid and threading.get_ident() == worker1_tid[0]:
+            worker1_entered_enqueue.set()
+            assert worker1_release.wait(timeout=5.0)
+            res = real_atomic_enqueue(*args, **kwargs)
+            worker1_results.append(res.status)
+            return res
+        return real_atomic_enqueue(*args, **kwargs)
+
+    t1: threading.Thread | None = None
+    try:
+        if lane_kind == "event":
+            payload = _mention_payload(event_id="EvLegacyRace1")
+            delivery_id = delivery_key("EvLegacyRace1", IDENTITY_NAME)
+            with monkeypatch.context() as mp:
+                mp.setattr(handlers_mod.time, "time", lambda: now[0])
+                assert (
+                    process_event(
+                        body=payload,
+                        event=payload["event"],
+                        lane="mention",
+                        web_client=web,
+                        redis_client=valkey_client,
+                        config=cfg,
+                        slack_identity=IDENTITY_NAME,
+                        admission=admission,
+                        bot_user_id=BOT_USER_ID,
+                        logger=log,
+                        _retry_worker=worker1,
+                    )
+                    is None
+                )
+        else:
+            action_body = {
+                "type": "block_actions",
+                "trigger_id": "trig-race-1",
+                "api_app_id": APP_ID,
+                "user": {"id": SENDER_ID, "team_id": "T1"},
+                "channel": {"id": CHANNEL_ID},
+                "message": {"ts": "1700.0001"},
+                "actions": [
+                    {"action_id": "run_cmd", "value": "continue", "action_ts": "1700.0002"}
+                ],
+                "authorizations": [{"user_id": BOT_USER_ID, "is_bot": True}],
+            }
+            delivery_id = delivery_key("action-trig-race-1", IDENTITY_NAME)
+            with monkeypatch.context() as mp:
+                mp.setattr(handlers_mod.time, "time", lambda: now[0])
+                assert (
+                    process_action(
+                        body=action_body,
+                        web_client=web,
+                        redis_client=valkey_client,
+                        config=cfg,
+                        slack_identity=IDENTITY_NAME,
+                        admission=admission,
+                        bot_user_id=BOT_USER_ID,
+                        logger=log,
+                        _retry_worker=worker1,
+                    )
+                    is None
+                )
+
+        assert worker1.store.has_pending((IDENTITY_NAME,))
+        admission_server.down = False
+        monkeypatch.setattr(handlers_mod, "_atomic_retry_enqueue", gated_atomic_enqueue)
+
+        now[0] = 1002.0
+
+        def run_worker1() -> None:
+            worker1_tid.append(threading.get_ident())
+            worker1.process_due()
+
+        t1 = threading.Thread(target=run_worker1)
+        t1.start()
+        assert worker1_entered_enqueue.wait(timeout=5.0)
+        assert web.chat_postMessage.call_count == 1
+        assert valkey_client.xlen(cfg.stream) == 0
+
+        # Worker 1's 30s lease expires; Worker 2 reclaims, reuses placeholder, and delivers once.
+        now[0] = 1035.0
+        assert worker2.process_due() == 1
+        assert valkey_client.xlen(cfg.stream) == 1
+        assert web.chat_postMessage.call_count == 1
+        assert valkey_client.get(cfg.dedupe_key(delivery_id)) == "1"
+        assert not worker2.store.has_pending((IDENTITY_NAME,))
+
+        # Stale Worker 1 unblocks past expiry; Lua rejects its stale lease and preserves "1".
+        now[0] = 1070.0
+        worker1_release.set()
+        t1.join(timeout=5.0)
+        assert worker1_results == ["lease_lost"]
+        assert valkey_client.xlen(cfg.stream) == 1
+        assert web.chat_postMessage.call_count == 1
+        assert valkey_client.get(cfg.dedupe_key(delivery_id)) == "1"
+        assert not worker2.store.has_pending((IDENTITY_NAME,))
+    finally:
+        worker1_release.set()
+        if t1 is not None:
+            t1.join(timeout=1.0)
+        worker1.stop()
+        worker2.stop()
+        _drain_bolt(app1, shutdown=True)
+        _drain_bolt(app2, shutdown=True)
