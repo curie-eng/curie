@@ -154,6 +154,7 @@ from .workspace import (
     WorkspaceObjectStore,
     WorkspacePreparer,
 )
+from .workspace_fs import LocalFilesystemWorkspaceStore
 from .workspace_recovery import WorkspaceRecoveryClient
 from .workspace_recovery_capture import WorkspaceRecoveryCapture
 from .workspace_recovery_storage import (
@@ -657,39 +658,6 @@ def refuse_filesystem_object_store_on_kubernetes(
         )
 
 
-class _UnavailableWorkspaceObjectStore:
-    """Fail-closed ``WorkspaceObjectPort`` when the worker runs without S3."""
-
-    _MSG = (
-        "workspace and attachment storage require S3 (set CURIE_OBJECT_STORE=s3 with "
-        "RustFS or an external S3 endpoint); CURIE_OBJECT_STORE=filesystem supports "
-        "plugin bundles only"
-    )
-
-    def _fail(self) -> Any:
-        raise RuntimeError(self._MSG)
-
-    def put_stream(self, key: str, chunks: Any) -> None:
-        del key, chunks
-        self._fail()
-
-    def get_stream(self, key: str) -> Any:
-        del key
-        return self._fail()
-
-    def presign_get(self, key: str, *, expires_seconds: int) -> str:
-        del key, expires_seconds
-        return str(self._fail())
-
-    def delete(self, key: str) -> None:
-        del key
-        self._fail()
-
-    def list_keys(self, prefix: str) -> Any:
-        del prefix
-        return self._fail()
-
-
 def refuse_personal_without_kubernetes(config: WorkerConfig, env: Mapping[str, str]) -> None:
     """A personal installation needs the Kubernetes substrate (#5378, ADR 0268).
 
@@ -827,11 +795,19 @@ def build(
         )
     else:
         shared_bundle_store = build_bundle_reader(config)
-        workspace_objects = _UnavailableWorkspaceObjectStore()
+        fs_workspace_objects = LocalFilesystemWorkspaceStore(
+            root=config.object_store_path,
+            bucket=config.workspace_bucket,
+            prefix=config.workspace_object_prefix,
+        )
+        owner.register_close(
+            "workspace-fs", lambda: _close_sync(fs_workspace_objects.close), order=70
+        )
+        workspace_objects = fs_workspace_objects
         logger.info(
             "CURIE_OBJECT_STORE=filesystem active at %s; skipping S3 client initialization "
-            "(managed workspaces, workspace recovery, and publication candidate retention are "
-            "disabled without S3)",
+            "(bundles, managed workspaces, and attachments use local filesystem storage; "
+            "workspace recovery and publication candidate retention remain S3-only)",
             config.object_store_path,
         )
     sandbox_client = (
@@ -878,7 +854,7 @@ def build(
             suspended_error=SuspendedThreadError,
             ownership_ttl_seconds=sub_config.route_ttl_seconds,
         )
-        if s3_enabled and config.workspace_enabled
+        if config.workspace_enabled
         else None
     )
     # The inbound-attachment lane (#2567). Wired only when the operator has
