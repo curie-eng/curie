@@ -19,6 +19,7 @@ import redis
 from curie_channel_gateway.slack.app import build_app
 from curie_channel_gateway.slack.approval_actions import APPROVE_ACTION_ID, APPROVE_NOTE_ACTION_ID
 from curie_channel_gateway.slack.config import DispatcherConfig
+from curie_channel_gateway.slack.handlers import delivery_retry_worker
 from curie_channel_gateway.slack.identities import SlackIdentityCredentials
 from curie_channel_gateway.slack.preflight import PreflightedIdentity
 from curie_internal.turn_queue import from_stream_fields
@@ -194,6 +195,16 @@ def test_selected_real_socket_ack_does_not_wait_for_api_and_has_zero_legacy_effe
     rig.closed()
 
 
+def _short_retry_config(config: DispatcherConfig) -> DispatcherConfig:
+    return config.model_copy(
+        update={
+            "delivery_retry_window_s": 0.05,
+            "delivery_retry_initial_s": 0.01,
+            "delivery_retry_max_s": 0.02,
+        }
+    )
+
+
 @pytest.mark.parametrize("status", [403, 404, 503])
 def test_selected_complete_denial_or_route_miss_never_enters_legacy_fallback(
     config: DispatcherConfig,
@@ -202,18 +213,25 @@ def test_selected_complete_denial_or_route_miss_never_enters_legacy_fallback(
 ) -> None:
     """@spec HTTP-INVOCATION-EXECUTION-3/19: even old-API404 has no compatibility grant."""
     api()
+    cfg = _short_retry_config(config) if status != 403 else config
 
     async def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(status, json={"detail": "Not Found" if status == 404 else "refused"})
 
     rig = HttpRig(handler)
-    app, legacy = _selected(config, redis_client, rig)
+    app, legacy = _selected(cfg, redis_client, rig)
     sock = FakeSocketClient()
     try:
         SocketModeHandler(app, app_token="xapp-test").handle(sock, _request())
     finally:
         _finish_owned_listeners(app)
-    assert sock.acked_envelope_ids == ["env-http"] and len(rig.requests) == 1
+        if status != 403:
+            assert delivery_retry_worker(app).wait_until_empty(timeout=5.0)
+    assert sock.acked_envelope_ids == ["env-http"]
+    if status == 403:
+        assert len(rig.requests) == 1
+    else:
+        assert len(rig.requests) >= 1
     # @spec HTTP-INVOCATION-EXECUTION-19/27: the placeholder and one notice are the only
     # Slack effects; a refusal deletes the placeholder and tells only the sender.
     if status == 403:
@@ -228,7 +246,7 @@ def test_selected_complete_denial_or_route_miss_never_enters_legacy_fallback(
             channel=CHANNEL, user=SENDER, thread_ts="1700.0001", text=UNAVAILABLE_TEXT,
         )
         rig.web.chat_postEphemeral.reset_mock()
-    _no_legacy_effects(redis_client, config, rig, legacy, placeholder=True)
+    _no_legacy_effects(redis_client, cfg, rig, legacy, placeholder=True)
     rig.closed()
 
 
@@ -239,6 +257,7 @@ def _deliver_selected(
     *events: dict[str, Any],
     bindings: Any = None,
     placeholders: tuple[str, ...] = (),
+    wait_retries: bool = False,
 ) -> Any:
     """@spec HTTP-INVOCATION-EXECUTION-19: deliver native mentions through the actual Bolt owner."""
     app, legacy = _selected(config, redis_client, rig, bindings=bindings)
@@ -253,6 +272,8 @@ def _deliver_selected(
             SocketModeHandler(app, app_token="xapp-test").handle(sock, request)
     finally:
         _finish_owned_listeners(app)
+        if wait_retries:
+            assert delivery_retry_worker(app).wait_until_empty(timeout=5.0)
     assert sock.acked_envelope_ids == [f"env-notice-{index}" for index in range(len(events))]
     assert legacy.calls == [] and redis_client.xlen(config.stream) == 0
     return rig.web
@@ -311,9 +332,12 @@ def test_selected_refused_or_unavailable_mention_tells_only_the_sender_in_a_chan
     refused.
     """
     api()
+    cfg = _short_retry_config(config) if text == UNAVAILABLE_TEXT else config
     rig = HttpRig(_answering(status))
     body, _event = native()
-    web = _deliver_selected(config, redis_client, rig, body)
+    web = _deliver_selected(
+        cfg, redis_client, rig, body, wait_retries=(text == UNAVAILABLE_TEXT),
+    )
     web.chat_postMessage.assert_called_once_with(
         channel=CHANNEL, thread_ts="1700.0001", text=config.placeholder_text,
     )
@@ -341,7 +365,7 @@ def test_selected_mention_whose_api_is_unreachable_gets_the_retry_notice(
 
     rig = HttpRig(handler)
     body, _event = native()
-    web = _deliver_selected(config, redis_client, rig, body)
+    web = _deliver_selected(_short_retry_config(config), redis_client, rig, body, wait_retries=True)
     web.chat_postEphemeral.assert_called_once_with(
         channel=CHANNEL, user=SENDER, thread_ts="1700.0001", text=UNAVAILABLE_TEXT,
     )
@@ -359,9 +383,12 @@ def test_selected_top_level_mention_notice_is_not_threaded(
     rig = HttpRig(_answering(status))
     body, event = native()
     event.pop("thread_ts")
-    web = _deliver_selected(config, redis_client, rig, body)
+    cfg = _short_retry_config(config) if text == UNAVAILABLE_TEXT else config
+    web = _deliver_selected(
+        cfg, redis_client, rig, body, wait_retries=(text == UNAVAILABLE_TEXT),
+    )
     web.chat_postMessage.assert_called_once_with(
-        channel=CHANNEL, thread_ts="1700.0002", text=config.placeholder_text,
+        channel=CHANNEL, thread_ts="1700.0002", text=cfg.placeholder_text,
     )
     web.chat_postEphemeral.assert_called_once_with(channel=CHANNEL, user=SENDER, text=text)
     web.chat_update.assert_not_called()
@@ -382,9 +409,12 @@ def test_selected_direct_message_notice_is_an_ordinary_thread_reply(
     )
     body, event = native()
     event["channel"] = DM_CHANNEL
-    web = _deliver_selected(config, redis_client, rig, body, bindings=bindings)
-    assert len(rig.requests) == 1
-    placeholder = call(channel=DM_CHANNEL, thread_ts="1700.0001", text=config.placeholder_text)
+    cfg = _short_retry_config(config) if text == UNAVAILABLE_TEXT else config
+    web = _deliver_selected(
+        cfg, redis_client, rig, body, bindings=bindings, wait_retries=(text == UNAVAILABLE_TEXT),
+    )
+    assert len(rig.requests) >= 1
+    placeholder = call(channel=DM_CHANNEL, thread_ts="1700.0001", text=cfg.placeholder_text)
     if status == 403:
         assert web.chat_postMessage.call_args_list == [placeholder]
         web.chat_update.assert_called_once_with(channel=DM_CHANNEL, ts=PLACEHOLDER_TS, text=text)
@@ -755,7 +785,8 @@ def test_selected_failed_notice_is_logged_by_class_and_never_raises(
     else:
         rig = HttpRig(_answering(403 if answer == "refused" else 503))
     body, _event = native()
-    app, _legacy = _selected(config, redis_client, rig)
+    cfg = _short_retry_config(config) if answer == "unavailable" else config
+    app, _legacy = _selected(cfg, redis_client, rig)
     getattr(rig.web, failing).side_effect = RuntimeError("synthetic " + SENDER + " failure")
     errors: list[BaseException] = []
 
@@ -771,6 +802,8 @@ def test_selected_failed_notice_is_logged_by_class_and_never_raises(
             )
         finally:
             _finish_owned_listeners(app)
+            if answer == "unavailable":
+                assert delivery_retry_worker(app).wait_until_empty(timeout=5.0)
     assert errors == [] and sock.acked_envelope_ids == ["env-fail"]
     getattr(rig.web, failing).assert_called_once()
     if answer == "refused":

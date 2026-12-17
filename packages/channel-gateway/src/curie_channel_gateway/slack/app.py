@@ -33,6 +33,7 @@ from slack_sdk.web import WebClient
 from curie_channel_gateway.slack.admission import AdmissionGate
 
 from .config import DispatcherConfig, release_identity
+from .delivery_retry import DeliveryRetryWorker
 from .handlers import Clock, register_handlers
 from .http_receiver import HttpReceiverRuntime
 from .identities import SlackIdentityCredentials, default_identity_credentials
@@ -92,6 +93,7 @@ def build_app(
     admission: AdmissionGate | None = None,
     identity_client: IdentityResolver | None = None,
     http_receiver: HttpReceiverRuntime | None = None,
+    retry_worker: DeliveryRetryWorker | None = None,
 ) -> App:
     """Build one identity's Bolt App with the dispatcher's handlers registered.
 
@@ -149,6 +151,8 @@ def build_app(
         register_kwargs["identity_client"] = identity_client
     if http_receiver is not None:
         register_kwargs["http_receiver"] = http_receiver
+    if retry_worker is not None:
+        register_kwargs["retry_worker"] = retry_worker
     register_handlers(app, **register_kwargs)
     return app
 

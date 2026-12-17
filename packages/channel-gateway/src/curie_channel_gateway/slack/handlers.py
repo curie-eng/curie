@@ -58,6 +58,7 @@ not the dispatcher's.
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -113,6 +114,14 @@ from curie_channel_gateway.slack.approval_actions import (
 )
 
 from .config import DispatcherConfig, release_identity
+from .delivery_retry import (
+    DeliveryRetryStore,
+    DeliveryRetryWorker,
+    PendingRetryRecord,
+    RetryAttemptResult,
+    RetryOutcome,
+    slack_bot_identity,
+)
 from .dm_continuity import SlackDmContinuity
 from .http_receiver import (
     HttpReceiverRuntime,
@@ -272,7 +281,10 @@ def _refused_caller(
     lane: str,
     body: dict[str, Any],
     web_client: WebClient,
-) -> bool:
+    bot_user_id: object = None,
+    honor_backoff: bool = True,
+    log_unavailable: bool = True,
+) -> DropReason | None:
     """Ask the platform whether this caller may start a turn; drop them if not.
 
     The one admission call site for every turn-starting lane, so the three
@@ -283,7 +295,7 @@ def _refused_caller(
     later delivery of the same event after the list changes is judged afresh.
 
     Returns:
-        True when the caller was refused and the delivery dropped.
+        The DropReason when the caller was refused and the delivery dropped, else None.
     """
     evidence = slack_evidence(body)
 
@@ -323,9 +335,12 @@ def _refused_caller(
         callers=callers,
         slack=evidence,
         on_connect=offer_connect,
+        honor_backoff=honor_backoff,
     )
     if reason is None:
-        return False
+        return None
+    if reason is DropReason.ADMISSION_UNAVAILABLE and not log_unavailable:
+        return reason
     # A refused caller in a channel is logged at DEBUG: in a busy shared
     # channel most people may be unlisted, and one INFO line per message would
     # drown the log. A direct message is one person addressing the agent, so
@@ -339,12 +354,14 @@ def _refused_caller(
         event_id=event_id,
         level=logging.DEBUG if quiet else logging.INFO,
         lane=lane,
+        channel=channel,
+        **slack_bot_identity(body=body, bot_user_id=bot_user_id, slack_identity=slack_identity),
     )
     record_metric(
         "curie.turn.refused",
         attributes={"service.name": "curie-dispatcher", "reason": reason.value},
     )
-    return True
+    return reason
 
 
 
@@ -514,11 +531,20 @@ class SelectedMention:
     when none was posted or it was deleted. @spec HTTP-INVOCATION-EXECUTION-27.
     """
 
-    __slots__ = ("result", "placeholder")
+    __slots__ = ("result", "placeholder", "placeholder_attempted", "resolved_dm_text")
 
-    def __init__(self, result: ReceiverSubmission, placeholder: str | None) -> None:
+    def __init__(
+        self,
+        result: ReceiverSubmission,
+        placeholder: str | None,
+        *,
+        placeholder_attempted: bool = True,
+        resolved_dm_text: str | None = None,
+    ) -> None:
         self.result = result
         self.placeholder = placeholder
+        self.placeholder_attempted = placeholder_attempted
+        self.resolved_dm_text = resolved_dm_text
 
 
 def submit_selected_mention(
@@ -547,19 +573,32 @@ def submit_selected_mention(
     # HTTP prepare has the bot user and not the bot id. History rows for this
     # path set user to that bot user, so the user match is enough.
     reader = SlackDmContinuity(web_client, config, logger=log)
+    resolved_dm_text: str | None = None
 
     def with_dm_history(turn_text: str) -> str:
-        return reader.resolve(event, bot_user_id, None, turn_text, body=body)
+        nonlocal resolved_dm_text
+        resolved = reader.resolve(event, bot_user_id, None, turn_text, body=body)
+        resolved_dm_text = resolved
+        return resolved
 
     prepared = runtime.prepare(
         body=body, event=event, slack_identity=slack_identity, bot_user_id=bot_user_id,
         dm_continuity=with_dm_history,
     )
     if prepared is None:
-        return SelectedMention(ReceiverSubmission(status="refused", stream_id=None), None)
+        return SelectedMention(
+            ReceiverSubmission(status="refused", stream_id=None),
+            None,
+            placeholder_attempted=False,
+        )
     verdict = runtime.admit_test_driver(prepared)
     if verdict is not None:
-        return SelectedMention(verdict, None)
+        return SelectedMention(
+            verdict,
+            None,
+            placeholder_attempted=False,
+            resolved_dm_text=resolved_dm_text,
+        )
     placeholder = _post_placeholder(
         web_client=web_client,
         config=config,
@@ -580,7 +619,12 @@ def submit_selected_mention(
     ):
         _delete_placeholder(web_client, log, channel=prepared.channel, ts=placeholder)
         placeholder = None
-    return SelectedMention(result, placeholder)
+    return SelectedMention(
+        result,
+        placeholder,
+        placeholder_attempted=True,
+        resolved_dm_text=resolved_dm_text,
+    )
 
 
 def _mint_turn(
@@ -968,6 +1012,30 @@ def _write_mention_receipt(
     write_receipt(redis_client, receipt, ttl_s=config.mention_receipt_ttl_seconds)
 
 
+def delivery_retry_worker(app: object) -> DeliveryRetryWorker | None:
+    """Return the DeliveryRetryWorker attached to ``app``, if any."""
+    worker = getattr(app, "_curie_delivery_retry_worker", None)
+    return worker if isinstance(worker, DeliveryRetryWorker) else None
+
+
+def _retry_ttl_seconds(config: DispatcherConfig) -> int:
+    return max(60, math.ceil(config.delivery_retry_window_s) + 300)
+
+
+def _persist_retry(
+    *,
+    retry_worker: DeliveryRetryWorker | None,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    record: PendingRetryRecord,
+) -> bool:
+    if retry_worker is not None:
+        return retry_worker.enqueue(record)
+    store = DeliveryRetryStore(redis_client, prefix=config.delivery_retry_prefix)
+    next_at = min(record.expires_at, record.created_at + config.delivery_retry_initial_s)
+    return store.enqueue(record, next_attempt_at=next_at, ttl_s=_retry_ttl_seconds(config))
+
+
 def process_event(
     *,
     body: dict[str, Any],
@@ -985,6 +1053,9 @@ def process_event(
     approval_resolver: ApprovalResolveClient | None = None,
     clock: Clock = _utc_now_iso,
     logger: logging.Logger | None = None,
+    _retry_worker: DeliveryRetryWorker | None = None,
+    _retrying: bool = False,
+    _retry_outcome: list[RetryOutcome] | None = None,
 ) -> str | None:
     """Dedupe, post the placeholder, and enqueue one Slack event.
 
@@ -1081,7 +1152,26 @@ def process_event(
             or str(event.get("user") or "")
         )
         delivery_id = delivery_key(slack_event_id, slack_identity)
-        if _refused_caller(
+        bot_identity = slack_bot_identity(
+            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+        )
+        if not _retrying:
+            retry_store = (
+                _retry_worker.store
+                if _retry_worker is not None
+                else DeliveryRetryStore(redis_client, prefix=config.delivery_retry_prefix)
+            )
+            if retry_store.is_queued(slack_identity, delivery_id):
+                drop(
+                    log,
+                    DropReason.DUPLICATE_DELIVERY,
+                    event_id=delivery_id,
+                    lane=lane,
+                    channel=channel,
+                    **bot_identity,
+                )
+                return None
+        refusal = _refused_caller(
             admission=admission,
             log=log,
             event_id=delivery_id,
@@ -1100,7 +1190,45 @@ def process_event(
             lane=lane,
             body=body,
             web_client=web_client,
-        ):
+            bot_user_id=bot_user_id,
+            honor_backoff=not _retrying,
+            log_unavailable=not _retrying,
+        )
+        if refusal is not None:
+            if refusal is DropReason.ADMISSION_UNAVAILABLE:
+                if not _retrying:
+                    now = time.time()
+                    _persist_retry(
+                        retry_worker=_retry_worker,
+                        redis_client=redis_client,
+                        config=config,
+                        record=PendingRetryRecord(
+                            mode="event",
+                            slack_identity=slack_identity,
+                            lane=lane,
+                            delivery_id=delivery_id,
+                            event_id=slack_event_id,
+                            channel=channel,
+                            bot_user_id=bot_user_id,
+                            api_app_id=bot_identity.get("api_app_id")
+                            if isinstance(bot_identity.get("api_app_id"), str)
+                            else None,
+                            bot_id=bot_id,
+                            authorized_team_id=authorized_team_id,
+                            body=body,
+                            event=event,
+                            placeholder=None,
+                            placeholder_attempted=False,
+                            may_have_queued=False,
+                            resolved_dm_text=None,
+                            created_at=now,
+                            expires_at=now + config.delivery_retry_window_s,
+                        ),
+                    )
+                elif _retry_outcome is not None:
+                    _retry_outcome.append("unavailable")
+            elif _retry_outcome is not None:
+                _retry_outcome.append("refused")
             return None
         voice_turn = _stage_voice_mention(
             redis_client=redis_client,
@@ -1207,7 +1335,7 @@ def process_event(
             )
             attachments = derive_attachments(event)
 
-        return _mint_turn(
+        stream_id = _mint_turn(
             web_client=web_client,
             redis_client=redis_client,
             config=config,
@@ -1222,6 +1350,9 @@ def process_event(
             thread_ts=thread_ts,
             slack_identity=slack_identity,
         )
+        if _retry_outcome is not None:
+            _retry_outcome.append("delivered")
+        return stream_id
 
 
 def action_command(action: dict[str, Any]) -> str:
@@ -1253,8 +1384,12 @@ def process_action(
     config: DispatcherConfig,
     slack_identity: str,
     admission: AdmissionGate,
+    bot_user_id: str | None = None,
     clock: Clock = _utc_now_iso,
     logger: logging.Logger | None = None,
+    _retry_worker: DeliveryRetryWorker | None = None,
+    _retrying: bool = False,
+    _retry_outcome: list[RetryOutcome] | None = None,
 ) -> str | None:
     """Normalize a Block Kit button click into a turn: dedupe, post an in-thread
     placeholder, and enqueue a ``QueuedTurn`` whose text is the button's
@@ -1330,7 +1465,26 @@ def process_action(
         attributes={"service.name": "curie-dispatcher", "source": "dispatcher"},
     ):
         user = (body.get("user") or {}).get("id", "")
-        if _refused_caller(
+        bot_identity = slack_bot_identity(
+            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+        )
+        if not _retrying:
+            retry_store = (
+                _retry_worker.store
+                if _retry_worker is not None
+                else DeliveryRetryStore(redis_client, prefix=config.delivery_retry_prefix)
+            )
+            if retry_store.is_queued(slack_identity, slack_event_id):
+                drop(
+                    log,
+                    DropReason.DUPLICATE_DELIVERY,
+                    event_id=slack_event_id,
+                    lane="action",
+                    channel=channel,
+                    **bot_identity,
+                )
+                return None
+        refusal = _refused_caller(
             admission=admission,
             log=log,
             event_id=slack_event_id,
@@ -1340,7 +1494,45 @@ def process_action(
             lane="action",
             body=body,
             web_client=web_client,
-        ):
+            bot_user_id=bot_user_id,
+            honor_backoff=not _retrying,
+            log_unavailable=not _retrying,
+        )
+        if refusal is not None:
+            if refusal is DropReason.ADMISSION_UNAVAILABLE:
+                if not _retrying:
+                    now = time.time()
+                    _persist_retry(
+                        retry_worker=_retry_worker,
+                        redis_client=redis_client,
+                        config=config,
+                        record=PendingRetryRecord(
+                            mode="action",
+                            slack_identity=slack_identity,
+                            lane="action",
+                            delivery_id=slack_event_id,
+                            event_id=interaction,
+                            channel=channel,
+                            bot_user_id=bot_user_id,
+                            api_app_id=bot_identity.get("api_app_id")
+                            if isinstance(bot_identity.get("api_app_id"), str)
+                            else None,
+                            bot_id=None,
+                            authorized_team_id=None,
+                            body=body,
+                            event=None,
+                            placeholder=None,
+                            placeholder_attempted=False,
+                            may_have_queued=False,
+                            resolved_dm_text=None,
+                            created_at=now,
+                            expires_at=now + config.delivery_retry_window_s,
+                        ),
+                    )
+                elif _retry_outcome is not None:
+                    _retry_outcome.append("unavailable")
+            elif _retry_outcome is not None:
+                _retry_outcome.append("refused")
             return None
         if not claim_event(redis_client, config, slack_event_id):
             drop(log, DropReason.DUPLICATE_DELIVERY, event_id=slack_event_id)
@@ -1349,7 +1541,7 @@ def process_action(
         # The shared tail: same claim -> placeholder -> XADD ordering as
         # `process_event`, because it IS `process_event`'s, so the same release rule
         # and the same `QueuedTurn` shape apply on this lane by construction.
-        return _mint_turn(
+        stream_id = _mint_turn(
             web_client=web_client,
             redis_client=redis_client,
             config=config,
@@ -1368,6 +1560,9 @@ def process_action(
             thread_ts=thread_ts,
             slack_identity=slack_identity,
         )
+        if _retry_outcome is not None:
+            _retry_outcome.append("delivered")
+        return stream_id
 
 
 class _DriverApprovalProbe:
@@ -1441,6 +1636,7 @@ def register_handlers(
     admission: AdmissionGate | None = None,
     identity_client: IdentityResolver | None = None,
     http_receiver: HttpReceiverRuntime | None = None,
+    retry_worker: DeliveryRetryWorker | None = None,
 ) -> None:
     """Wire the app_mention, (direct-message) message, block-action, and
     approval-card listeners. ``resolver`` (the approvals API client) is
@@ -1511,6 +1707,265 @@ def register_handlers(
     driver_approval_probe = _DriverApprovalProbe()
     # @spec HTTP-INVOCATION-EXECUTION-19/26: only the selected mention and DM lanes notify.
     selected_notices = None if http_receiver is None else _SelectedNotices(web_client, log)
+    worker = (
+        retry_worker
+        if retry_worker is not None
+        else DeliveryRetryWorker(redis_client=redis_client, config=config, logger=log)
+    )
+    app._curie_delivery_retry_worker = worker  # type: ignore[attr-defined]
+
+    def _settle_selected_refusal(
+        *,
+        body: dict[str, Any],
+        event: dict[str, Any],
+        bot_user_id: object,
+        channel: str,
+        placeholder: str | None,
+    ) -> None:
+        assert selected_notices is not None
+        if placeholder is not None:
+            if channel.startswith("D") or is_supported_direct_message(event):
+                # @spec HTTP-INVOCATION-EXECUTION-26/27: only the sender is in a
+                # direct message, so its placeholder becomes the notice.
+                selected_notices.replace(
+                    body=body, event=event, bot_user_id=bot_user_id,
+                    channel=channel, placeholder=placeholder,
+                )
+                return
+            # @spec HTTP-INVOCATION-EXECUTION-27: a channel never sees who was
+            # refused. The placeholder goes, even if its delete fails, and the
+            # notice below stays ephemeral to the sender.
+            _delete_placeholder(web_client, log, channel=channel, ts=placeholder)
+        selected_notices.send(
+            status="refused", body=body, event=event,
+            bot_user_id=bot_user_id, notice=None,
+        )
+
+    def _settle_selected_unavailable(
+        *,
+        body: dict[str, Any],
+        event: dict[str, Any],
+        bot_user_id: object,
+        channel: str,
+        placeholder: str | None,
+        nothing_queued: bool,
+        notice: str | None,
+    ) -> None:
+        assert selected_notices is not None
+        if nothing_queued and placeholder is not None:
+            # @spec HTTP-INVOCATION-EXECUTION-32: nothing will ever edit this
+            # placeholder, so it becomes the retry notice itself.
+            selected_notices.settle_unavailable(
+                body=body, event=event, bot_user_id=bot_user_id,
+                channel=channel, placeholder=placeholder, notice=notice,
+            )
+            return
+        selected_notices.send(
+            status="unavailable", body=body, event=event,
+            bot_user_id=bot_user_id, notice=notice,
+        )
+
+    def _retry_selected(record: PendingRetryRecord) -> RetryAttemptResult:
+        assert http_receiver is not None and selected_notices is not None
+        body = record.body
+        event = record.event or {}
+        bot_user_id = record.bot_user_id
+        channel = record.channel
+        bot_identity = slack_bot_identity(
+            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+        )
+        reader = SlackDmContinuity(web_client, config, logger=log)
+
+        def dm_text_provider(turn_text: str) -> str:
+            if record.resolved_dm_text is not None:
+                return record.resolved_dm_text
+            return reader.resolve(event, bot_user_id, None, turn_text, body=body)
+
+        prepared = http_receiver.prepare(
+            body=body,
+            event=event,
+            slack_identity=slack_identity,
+            bot_user_id=bot_user_id,
+            dm_continuity=dm_text_provider,
+        )
+        if prepared is None:
+            drop(
+                log,
+                DropReason.CALLER_NOT_ALLOWED,
+                lane=record.lane,
+                event_id=record.event_id,
+                channel=channel,
+                **bot_identity,
+            )
+            _settle_selected_refusal(
+                body=body,
+                event=event,
+                bot_user_id=bot_user_id,
+                channel=channel,
+                placeholder=record.placeholder,
+            )
+            return RetryAttemptResult(outcome="refused")
+
+        placeholder = record.placeholder
+        placeholder_attempted = record.placeholder_attempted
+        if not placeholder_attempted:
+            verdict = http_receiver.admit_test_driver(prepared)
+            if verdict is not None:
+                if verdict.status == "unavailable":
+                    return RetryAttemptResult(
+                        outcome="unavailable",
+                        may_have_queued=not verdict.nothing_queued,
+                    )
+                if verdict.status == "refused":
+                    drop(
+                        log,
+                        DropReason.CALLER_NOT_ALLOWED,
+                        lane=record.lane,
+                        event_id=record.event_id,
+                        channel=channel,
+                        **bot_identity,
+                    )
+                    _settle_selected_refusal(
+                        body=body,
+                        event=event,
+                        bot_user_id=bot_user_id,
+                        channel=channel,
+                        placeholder=None,
+                    )
+                    return RetryAttemptResult(outcome="refused")
+                return RetryAttemptResult(outcome="delivered")
+            placeholder = _post_placeholder(
+                web_client=web_client,
+                config=config,
+                log=log,
+                slack_event_id=record.event_id,
+                channel=prepared.channel,
+                thread_ts=prepared.thread_ts,
+            )
+            placeholder_attempted = True
+
+        submission: TurnSubmission[ReceiverTurn, ReceiverSubmission] = SlackTurnSubmission(
+            http_receiver
+        )
+        result = submission.submit(
+            ReceiverTurn(
+                prepared,
+                placeholder if placeholder is not None and is_reply_slot(placeholder) else "",
+            )
+        )
+        if result.status in {"accepted", "pending"}:
+            if (
+                placeholder is not None
+                and result.status == "accepted"
+                and result.duplicate
+                and result.reply_ref is not None
+                and result.reply_ref != placeholder
+            ):
+                _delete_placeholder(web_client, log, channel=prepared.channel, ts=placeholder)
+            return RetryAttemptResult(outcome="delivered")
+        if result.status == "refused":
+            drop(
+                log,
+                DropReason.CALLER_NOT_ALLOWED,
+                lane=record.lane,
+                event_id=record.event_id,
+                channel=channel,
+                **bot_identity,
+            )
+            _settle_selected_refusal(
+                body=body,
+                event=event,
+                bot_user_id=bot_user_id,
+                channel=channel,
+                placeholder=placeholder,
+            )
+            return RetryAttemptResult(outcome="refused")
+        if result.notice == "admission_unavailable":
+            drop(
+                log,
+                DropReason.ADMISSION_UNAVAILABLE,
+                lane=record.lane,
+                event_id=record.event_id,
+                channel=channel,
+                **bot_identity,
+            )
+            _settle_selected_unavailable(
+                body=body,
+                event=event,
+                bot_user_id=bot_user_id,
+                channel=channel,
+                placeholder=placeholder,
+                nothing_queued=result.nothing_queued,
+                notice=result.notice,
+            )
+            return RetryAttemptResult(outcome="busy")
+        return RetryAttemptResult(
+            outcome="unavailable",
+            may_have_queued=not result.nothing_queued,
+            placeholder=placeholder,
+            placeholder_attempted=placeholder_attempted,
+        )
+
+    def _give_up_selected(record: PendingRetryRecord) -> None:
+        body = record.body
+        event = record.event or {}
+        _settle_selected_unavailable(
+            body=body,
+            event=event,
+            bot_user_id=record.bot_user_id,
+            channel=record.channel,
+            placeholder=record.placeholder,
+            nothing_queued=not record.may_have_queued,
+            notice=None,
+        )
+
+    def _retry_legacy(record: PendingRetryRecord) -> RetryAttemptResult:
+        outcomes: list[RetryOutcome] = []
+        if record.mode == "action":
+            process_action(
+                body=record.body,
+                web_client=web_client,
+                redis_client=redis_client,
+                config=config,
+                slack_identity=slack_identity,
+                admission=admission_gate,
+                bot_user_id=record.bot_user_id,
+                clock=clock,
+                logger=logger,
+                _retry_worker=worker,
+                _retrying=True,
+                _retry_outcome=outcomes,
+            )
+        else:
+            retry_lane: Literal["mention", "im"] = "im" if record.lane == "im" else "mention"
+            process_event(
+                body=record.body,
+                event=record.event or {},
+                lane=retry_lane,
+                approval_resolver=approval_resolver,
+                web_client=web_client,
+                redis_client=redis_client,
+                config=config,
+                slack_identity=slack_identity,
+                admission=admission_gate,
+                bot_user_id=record.bot_user_id,
+                bot_id=record.bot_id,
+                authorized_team_id=record.authorized_team_id,
+                identity_bots=identity_bots,
+                clock=clock,
+                logger=logger,
+                _retry_worker=worker,
+                _retrying=True,
+                _retry_outcome=outcomes,
+            )
+        return RetryAttemptResult(outcome=outcomes[0] if outcomes else "refused")
+
+    worker.register_identity(
+        slack_identity,
+        retry_selected=_retry_selected if http_receiver is not None else None,
+        give_up_selected=_give_up_selected if http_receiver is not None else None,
+        retry_legacy=_retry_legacy,
+    )
 
     def _driver_approval_owner(
         body: dict[str, Any],
@@ -1560,7 +2015,18 @@ def register_handlers(
                 slack=slack_evidence(body),
             )
             if refusal is not None:
-                drop(log, refusal, event_id=delivery_id, lane="mention")
+                drop(
+                    log,
+                    refusal,
+                    event_id=delivery_id,
+                    lane="mention",
+                    channel=channel,
+                    **slack_bot_identity(
+                        body=body,
+                        bot_user_id=context.get("bot_user_id"),
+                        slack_identity=slack_identity,
+                    ),
+                )
                 return 503 if refusal is DropReason.ADMISSION_UNAVAILABLE else 200
             if redis_client.exists(config.dedupe_key(delivery_id)):
                 return None
@@ -1583,26 +2049,90 @@ def register_handlers(
 
         @spec HTTP-INVOCATION-EXECUTION-19/26/27.
         """
+        raw_event_id = str(body.get("event_id") or "")
+        delivery_id = delivery_key(raw_event_id, slack_identity) if raw_event_id else ""
+        channel = str(event.get("channel") or "")
+        bot_user_id = context.get("bot_user_id")
+        bot_identity = slack_bot_identity(
+            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+        )
+        if delivery_id and worker.is_queued(slack_identity, delivery_id):
+            drop(
+                log,
+                DropReason.DUPLICATE_DELIVERY,
+                lane=lane,
+                event_id=delivery_id,
+                channel=channel,
+                **bot_identity,
+            )
+            return
         delivery = submit_selected_mention(
             runtime, web_client=web_client, config=config, log=log, body=body,
             event=event, slack_identity=slack_identity,
-            bot_user_id=context.get("bot_user_id"),
+            bot_user_id=bot_user_id,
         )
         result = delivery.result
         if result.status not in {"refused", "unavailable"}:
             return
+        if result.status == "unavailable" and result.notice is None:
+            now = time.time()
+            api_app_id = bot_identity.get("api_app_id")
+            record = PendingRetryRecord(
+                mode="selected",
+                slack_identity=slack_identity,
+                lane=lane,
+                delivery_id=delivery_id or raw_event_id,
+                event_id=raw_event_id,
+                channel=channel,
+                bot_user_id=bot_user_id if isinstance(bot_user_id, str) else None,
+                api_app_id=api_app_id if isinstance(api_app_id, str) else None,
+                bot_id=None,
+                authorized_team_id=None,
+                body=body,
+                event=event,
+                placeholder=delivery.placeholder,
+                placeholder_attempted=delivery.placeholder_attempted,
+                may_have_queued=not result.nothing_queued,
+                resolved_dm_text=delivery.resolved_dm_text,
+                created_at=now,
+                expires_at=now + config.delivery_retry_window_s,
+            )
+            if delivery_id and not worker.enqueue(record):
+                if delivery.placeholder is not None:
+                    _delete_placeholder(
+                        web_client, log, channel=channel, ts=delivery.placeholder,
+                    )
+                drop(
+                    log,
+                    DropReason.DUPLICATE_DELIVERY,
+                    lane=lane,
+                    event_id=delivery_id,
+                    channel=channel,
+                    **bot_identity,
+                )
+                return
+            drop(
+                log,
+                DropReason.ADMISSION_UNAVAILABLE,
+                lane=lane,
+                event_id=raw_event_id,
+                channel=channel,
+                **bot_identity,
+            )
+            return
         drop(
             log, DropReason.CALLER_NOT_ALLOWED if result.status == "refused"
             else DropReason.ADMISSION_UNAVAILABLE, lane=lane,
-            event_id=str(body.get("event_id") or ""),
+            event_id=raw_event_id,
+            channel=channel,
+            **bot_identity,
         )
         assert selected_notices is not None
-        channel = str(event.get("channel"))
         if result.nothing_queued and delivery.placeholder is not None:
             # @spec HTTP-INVOCATION-EXECUTION-32: nothing will ever edit this
             # placeholder, so it becomes the retry notice itself.
             selected_notices.settle_unavailable(
-                body=body, event=event, bot_user_id=context.get("bot_user_id"),
+                body=body, event=event, bot_user_id=bot_user_id,
                 channel=channel, placeholder=delivery.placeholder, notice=result.notice,
             )
             return
@@ -1611,7 +2141,7 @@ def register_handlers(
                 # @spec HTTP-INVOCATION-EXECUTION-26/27: only the sender is in a
                 # direct message, so its placeholder becomes the notice.
                 selected_notices.replace(
-                    body=body, event=event, bot_user_id=context.get("bot_user_id"),
+                    body=body, event=event, bot_user_id=bot_user_id,
                     channel=channel, placeholder=delivery.placeholder,
                 )
                 return
@@ -1621,7 +2151,7 @@ def register_handlers(
             _delete_placeholder(web_client, log, channel=channel, ts=delivery.placeholder)
         selected_notices.send(
             status=result.status, body=body, event=event,
-            bot_user_id=context.get("bot_user_id"), notice=result.notice,
+            bot_user_id=bot_user_id, notice=result.notice,
         )
 
     @app.event("app_mention", middleware=[_driver_approval_owner])
@@ -1654,6 +2184,7 @@ def register_handlers(
             identity_bots=identity_bots,
             clock=clock,
             logger=logger,
+            _retry_worker=worker,
         )
 
     @app.event("message")
@@ -1698,6 +2229,7 @@ def register_handlers(
             identity_bots=identity_bots,
             clock=clock,
             logger=logger,
+            _retry_worker=worker,
         )
 
     # Approval-card clicks (#246): resolve through the API (which enforces the
@@ -1902,7 +2434,9 @@ def register_handlers(
     # them -- the dedicated approval listeners own ack-or-decline so a
     # non-owning release can leave the envelope for Slack to retry (#2248).
     @app.action(re.compile(r".+"))
-    def _on_action(ack: Callable[..., None], body: dict[str, Any]) -> None:
+    def _on_action(
+        ack: Callable[..., None], body: dict[str, Any], context: dict[str, Any]
+    ) -> None:
         actions = body.get("actions") or []
         action_id = str(actions[0].get("action_id", "")) if actions else ""
         # @spec HTTP-INVOCATION-EXECUTION-19 HTTP-APPROVAL-CONTINUITY-7: the
@@ -1926,6 +2460,8 @@ def register_handlers(
             config=config,
             slack_identity=slack_identity,
             admission=admission_gate,
+            bot_user_id=context.get("bot_user_id"),
             clock=clock,
             logger=logger,
+            _retry_worker=worker,
         )
