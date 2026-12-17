@@ -51,6 +51,14 @@ eligible work, Curie handles the workflow, and the team reviews and merges an
 acceptable pull request or merge request. Read the
 [user guide](docs/guides/factory-user-guide.md) for the issue-to-review flow.
 
+![Curie work board showing issue 6340 in the Working column](docs/images/work-board-running.jpg)
+
+*Follow active work from the team board.*
+
+![GitHub issue 6340 with Curie's Details expanded and its progress through eight stages](docs/images/github-issue-progress.jpg)
+
+*The issue itself shows what Curie is doing, with its current stage and completed steps.*
+
 ## Improve with human judgment
 
 Human judgment guides how Curie improves from completed work and evaluations.
@@ -61,6 +69,10 @@ Human judgment guides how Curie improves from completed work and evaluations.
 - **Eval-informed choices:** Bundle evals let people compare behavior and
   estimated cost across versions and models, then decide what to deploy. See
   [eval-informed improvement](docs/guides/eval-informed-improvement.md).
+
+![Evaluation cases stored with the deployed co-worker definition](docs/images/eval-cases.jpg)
+
+*Inspect versioned evaluation cases alongside the deployed co-worker definition.*
 
 ## Try Curie
 
