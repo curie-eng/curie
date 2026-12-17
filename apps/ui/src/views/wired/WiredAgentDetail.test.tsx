@@ -151,6 +151,78 @@ function renderDetail() {
   );
 }
 
+function renderBundleEditor() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <StoreProvider><WiredProvider><WiredAgentDetail agentIdOverride={AGENT.id} variant="bundle" /></WiredProvider></StoreProvider>
+    </QueryClientProvider>,
+  );
+}
+
+function renderCommunicationEditor() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <StoreProvider><WiredProvider><WiredAgentDetail agentIdOverride={AGENT.id} variant="communication" /></WiredProvider></StoreProvider>
+    </QueryClientProvider>,
+  );
+}
+
+function renderRoutingEditor() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <StoreProvider><WiredProvider><WiredAgentDetail agentIdOverride={AGENT.id} variant="routing" /></WiredProvider></StoreProvider>
+    </QueryClientProvider>,
+  );
+}
+
+describe("Co-worker bundle editor", () => {
+  it("keeps skill editing and version deployment without the legacy agent controls", async () => {
+    renderBundleEditor();
+    expect(await screen.findByTestId("skill-editor")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Deploy new version" })).toBeInTheDocument();
+    expect(screen.queryByTestId("channel-input")).toBeNull();
+    expect(screen.queryByTestId("agent-memory")).toBeNull();
+  });
+});
+
+describe("Co-worker communication editor", () => {
+  it("shows stored surfaces and identity selectors separately from progress", async () => {
+    vi.mocked(getAgents).mockResolvedValue([{ ...AGENT, channels: [
+      { kind: "github", address: "acme/widgets", adapter: "github-app" },
+      { kind: "slack", address: "C0123ABCD", adapter: "default" },
+    ] }]);
+    renderCommunicationEditor();
+    expect(await screen.findByTestId("surface-add")).toBeInTheDocument();
+    expect(screen.getByTestId("channel-input")).toHaveValue("C0123ABCD");
+    expect(screen.getByTestId("channel-identity")).toHaveTextContent("default");
+    expect(screen.queryByDisplayValue("acme/widgets")).toBeNull();
+    expect(screen.queryByText("github-app")).toBeNull();
+    expect(screen.queryByTestId("factory-progress-input")).toBeNull();
+    expect(screen.queryByTestId("model-input")).toBeNull();
+    expect(screen.queryByTestId("skill-editor")).toBeNull();
+  });
+});
+
+describe("Team routing editor", () => {
+  it("shows repository and tracker bindings without Slack or unrelated agent controls", async () => {
+    vi.mocked(getAgents).mockResolvedValue([{ ...AGENT, channels: [
+      { kind: "github", address: "acme/widgets", adapter: "github-app" },
+      { kind: "jira", address: "WID", adapter: "jira-app" },
+      { kind: "slack", address: "C0123ABCD", adapter: "default" },
+    ] }]);
+    renderRoutingEditor();
+    expect(await screen.findByTestId("surface-add")).toBeInTheDocument();
+    expect(screen.getAllByTestId("channel-input").map((input) => (input as HTMLInputElement).value)).toEqual(["acme/widgets", "WID"]);
+    expect(screen.getByRole("combobox", { name: "Source type" })).toBeInTheDocument();
+    expect(screen.queryByTestId("model-input")).toBeNull();
+    expect(screen.queryByTestId("skill-editor")).toBeNull();
+    expect(screen.queryByTestId("factory-progress-input")).toBeNull();
+  });
+});
+
 describe("WiredAgentDetail — channel edit (item 5)", () => {
   it("saves an edited Slack channel via patchAgentChannel and refetches the agent list", async () => {
     const user = userEvent.setup();

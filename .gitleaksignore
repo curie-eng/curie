@@ -4,6 +4,11 @@
 # A genuine secret introduced later gets a different fingerprint and still fails
 # the gate. Re-verify before adding anything here.
 
+# Invented Slack channel ID in the co-worker template browser test. The current
+# fixture uses the public C0EXAMPLE1 stopword, but this original PR commit is
+# still scanned in history. This fingerprint permits only that exact finding.
+9a899ac57e917177e839c04a6cca073c58586a9f:apps/ui/e2e/cold-start-wired.spec.ts:slack-conversation-id:127
+
 # TypeScript struct field names in the metrics table (`key:` is a field, not a
 # credential): apps/ui/src/views/obs/RealMetrics.tsx.
 878c939755fa4c70bdf88ddff7ba59e140ab4433:apps/ui/src/views/obs/RealMetrics.tsx:generic-api-key:12

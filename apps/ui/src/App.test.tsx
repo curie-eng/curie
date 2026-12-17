@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { App } from "./App";
 import { StoreProvider } from "./state/store";
 import { WiredProvider } from "./state/wired";
-import { getAgents, getConfig, listDeployments, type AgentOut } from "./api/client";
+import { getAgents, getConfig, listCoworkerTeams, listDeployments, type AgentOut } from "./api/client";
 
 // The console is always backed by the live API, so App renders the wired shell.
 // We mock the data layer so the tree resolves deterministically without a backend.
@@ -16,6 +16,7 @@ vi.mock("./api/client", async (importOriginal) => {
     getAgents: vi.fn(),
     getConfig: vi.fn(),
     listDeployments: vi.fn(),
+    listCoworkerTeams: vi.fn(),
   };
 });
 
@@ -44,6 +45,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getConfig).mockResolvedValue({ org_name: "Globex Corporation" });
   vi.mocked(listDeployments).mockResolvedValue([]);
+  vi.mocked(listCoworkerTeams).mockResolvedValue([]);
 });
 
 function renderApp() {
@@ -60,7 +62,7 @@ function renderApp() {
 }
 
 describe("App shell (wired)", () => {
-  it("renders exactly the eleven nav items: Approvals where Observability was", () => {
+  it("renders the demo navigation with Settings", () => {
     vi.mocked(getAgents).mockResolvedValue([]);
     renderApp();
     const nav = screen.getByRole("navigation");
@@ -69,24 +71,46 @@ describe("App shell (wired)", () => {
       .map((b) => b.textContent?.replace(/\d+$/, "").trim());
     expect(labels).toEqual([
       "Overview",
-      "Agents",
-      "Coworker",
       "Work",
-      "Team setup",
-      "Memory",
-      "Evals",
       "Approvals",
-      "Versions",
+      "Autonomy",
+      "Co-workers",
+      "Team setup",
       "Connections",
+      "Memory",
       "Settings",
     ]);
     expect(within(nav).queryByText("Observability")).toBeNull();
   });
 
-  it("shows onboarding for a fresh workspace with no agents", async () => {
+  it("shows a team setup prompt when there is no team", async () => {
     vi.mocked(getAgents).mockResolvedValue([]);
     renderApp();
-    expect(await screen.findByText("Welcome to Curie")).toBeInTheDocument();
+    expect(await screen.findByText(/No co-worker team yet/)).toBeInTheDocument();
+  });
+
+  it("uses the top-level Memory page for team memory", async () => {
+    vi.mocked(getAgents).mockResolvedValue([]);
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(within(screen.getByRole("navigation")).getByRole("button", { name: "Memory" }));
+    expect(await screen.findByRole("heading", { name: "Team memory" })).toBeInTheDocument();
+  });
+
+  it("shows connection setup guidance without treating stored references as configured apps", async () => {
+    vi.mocked(getAgents).mockResolvedValue([]);
+    vi.mocked(listCoworkerTeams).mockResolvedValue([{
+      id: "team-1", name: "Software Development", members: [], work_types: [], owners: [],
+      scopes: [{ id: "scope-1", resource_kind: "connection", provider_kind: "github", display_name: "Engineering GitHub", external_id: "github-1" }],
+      answer_surfaces: ["github", "slack", "console"], memory_scope_key: "team:team-1",
+    }] as never);
+    const user = userEvent.setup();
+    renderApp();
+    await user.click(within(screen.getByRole("navigation")).getByRole("button", { name: "Connections" }));
+    expect(await screen.findByRole("heading", { name: "Connections" })).toBeInTheDocument();
+    expect(screen.queryByText("Engineering GitHub · github-1")).toBeNull();
+    expect(screen.queryByText("Answer surfaces")).toBeNull();
+    expect(screen.getByText(/does not currently return their installation status/)).toBeInTheDocument();
   });
 
   it("shows the configured workspace name from the live config", async () => {
@@ -95,11 +119,24 @@ describe("App shell (wired)", () => {
     await waitFor(() => expect(screen.getAllByText("Globex Corporation").length).toBeGreaterThanOrEqual(1));
   });
 
-  it("navigates to Agents and prompts to create the first agent", async () => {
+  it("shows the selected team label on every page", async () => {
+    vi.mocked(getAgents).mockResolvedValue([]);
+    const team = (id: string, name: string) => ({ id, name, members: [], work_types: [], scopes: [], owners: [], answer_surfaces: [], memory_scope_key: "" });
+    vi.mocked(listCoworkerTeams).mockResolvedValue([team("team-1", "Software Development"), team("team-2", "Platform") ] as never);
+    const user = userEvent.setup();
+    renderApp();
+    expect(await screen.findByTestId("team-eyebrow")).toHaveTextContent("AI co-worker team · Software Development");
+    await user.click(within(screen.getByRole("navigation")).getByText("Settings"));
+    expect(screen.getByTestId("team-eyebrow")).toHaveTextContent("AI co-worker team · Software Development");
+    await user.selectOptions(screen.getByLabelText("AI co-worker team"), "team-2");
+    expect(screen.getByTestId("team-eyebrow")).toHaveTextContent("AI co-worker team · Platform");
+  });
+
+  it("navigates to Team setup and prompts to create the first team", async () => {
     vi.mocked(getAgents).mockResolvedValue([]);
     const user = userEvent.setup();
     renderApp();
-    await user.click(within(screen.getByRole("navigation")).getByText("Agents"));
-    expect(await screen.findByText("Create your first agent")).toBeInTheDocument();
+    await user.click(within(screen.getByRole("navigation")).getByText("Team setup"));
+    expect(await screen.findByTestId("team-create")).toBeInTheDocument();
   });
 });

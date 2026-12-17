@@ -1,3 +1,4 @@
+import { openDetailedWork } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -120,7 +121,7 @@ async function stub(page: Page, opts: { policy?: object | null } = {}): Promise<
 
 async function openTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await openDetailedWork(page);
   await page.getByRole("button", { name: "On its own", exact: true }).last().click();
 }
 

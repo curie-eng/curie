@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { WiredTeamWorkSetup } from "./WiredTeamWorkSetup";
+import { WiredTeamWorkSetup, type WorkSection } from "./WiredTeamWorkSetup";
 import { StoreProvider, useStore } from "../../state/store";
 import type { CoworkerTeam, CoworkerTeamConflictError, CoworkerWorkType } from "../../api/client";
 
@@ -122,11 +122,11 @@ function ToastProbe() {
   return <div data-testid="toast-probe">{state.toast ?? ""}</div>;
 }
 
-function renderTab(t: CoworkerTeam = team()) {
+function renderTab(t: CoworkerTeam = team(), section: WorkSection = "all") {
   return render(
     <StoreProvider>
       <ToastProbe />
-      <WiredTeamWorkSetup team={t} onSaved={onSaved} onConflict={onConflict} />
+      <WiredTeamWorkSetup team={t} section={section} onSaved={onSaved} onConflict={onConflict} />
     </StoreProvider>,
   );
 }
@@ -146,6 +146,70 @@ async function fillValid(user: ReturnType<typeof userEvent.setup>, slug = "triag
 }
 
 describe("WiredTeamWorkSetup", () => {
+  it("shows prototype-style work type, trigger, and policy summaries from stored data", async () => {
+    const user = userEvent.setup();
+    const { rerender } = renderTab(team(), "work-types");
+    expect(screen.getByRole("columnheader", { name: "Satisfactory result" })).toBeInTheDocument();
+    expect(screen.getByTestId("team-work-type-selected-issue")).toHaveTextContent("A reviewed pull request");
+    await user.click(screen.getByTestId("team-work-edit-selected-issue"));
+    expect(screen.getByTestId("team-work-editor")).toBeInTheDocument();
+
+    rerender(<StoreProvider><WiredTeamWorkSetup team={team()} section="triggers" onSaved={onSaved} onConflict={onConflict} /></StoreProvider>);
+    expect(screen.getByRole("columnheader", { name: "Signal" })).toBeInTheDocument();
+    expect(screen.getByTestId("team-trigger-t3")).toHaveTextContent("acme/widgets");
+    expect(screen.getByTestId("team-trigger-t3")).toHaveTextContent("CI repair");
+    expect(screen.queryByText("SRE team handoff")).toBeNull();
+
+    rerender(<StoreProvider><WiredTeamWorkSetup team={team()} section="policies" onSaved={onSaved} onConflict={onConflict} /></StoreProvider>);
+    expect(screen.getByRole("heading", { name: "Decision and question policy" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Completion policy" })).toBeInTheDocument();
+    expect(screen.getAllByText("Ask the requester").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("A reviewed pull request").length).toBeGreaterThan(0);
+  });
+  it("previews the team and work type autonomy dials before saving", async () => {
+    const user = userEvent.setup();
+    renderTab(team(), "autonomy");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("served-always-ask: architecture and unknown scope");
+    expect(screen.getByTestId("team-autonomy")).not.toHaveTextContent("Policy version");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("1 · Supervised");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Asks about architecture and service boundaries and structure in a service");
+    await user.click(screen.getByRole("button", { name: "Team default autonomy: Trusted" }));
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Unsaved preview");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("served-3: decide structure in one service");
+    await user.click(screen.getByRole("button", { name: "Selected issue autonomy: Off" }));
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Matching signals are not admitted; no work item is created.");
+    await user.click(screen.getByRole("button", { name: "Discard" }));
+    expect(screen.queryByText(/Unsaved preview/)).not.toBeInTheDocument();
+  });
+
+  it("saves a work type override from the autonomy screen with the team version", async () => {
+    const user = userEvent.setup();
+    const saved = team({ version: 6, work_types: [workType({ autonomy_override: 3, effective_autonomy: { level: 3, source: "override" } }), ciWorkType()] });
+    responses.push(() => jsonResponse(200, saved));
+    renderTab(team(), "autonomy");
+    await user.click(screen.getByRole("button", { name: "Selected issue autonomy: Trusted" }));
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+    expect(writes[0].method).toBe("PUT");
+    expect(writes[0].url).toBe(`/api/coworker-teams/${TEAM_ID}/work-types/${WT_SELECTED}`);
+    expect(writes[0].body).toMatchObject({ expected_version: 5, autonomy_override: 3, slug: "selected-issue" });
+  });
+
+  it("saves a changed default and override in order using each returned version", async () => {
+    const user = userEvent.setup();
+    const afterDefault = team({ version: 6, default_autonomy_level: 3 });
+    const saved = team({ version: 7, default_autonomy_level: 3, work_types: [workType({ autonomy_override: 1, effective_autonomy: { level: 1, source: "override" } }), ciWorkType()] });
+    responses.push(() => jsonResponse(200, afterDefault), () => jsonResponse(200, saved));
+    renderTab(team(), "autonomy");
+    await user.click(screen.getByRole("button", { name: "Team default autonomy: Trusted" }));
+    await user.click(screen.getByRole("button", { name: "Selected issue autonomy: Supervised" }));
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+    expect(writes[0]).toEqual({ method: "PATCH", url: `/api/coworker-teams/${TEAM_ID}`, body: { expected_version: 5, default_autonomy_level: 3 } });
+    expect(writes[1].method).toBe("PUT");
+    expect(writes[1].body).toMatchObject({ expected_version: 6, autonomy_override: 1 });
+  });
+
   it("renders levels, descriptions, always-ask and answer surfaces from the readback only", () => {
     renderTab();
     expect(optionTexts(screen.getByTestId("team-work-default-level"))).toEqual([

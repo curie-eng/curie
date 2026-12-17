@@ -100,22 +100,24 @@ test("the Work board shows four lanes with counts and cards", async ({ page }, t
   await openWork(page);
 
   await expect(page.getByTestId("work-board")).toBeVisible();
+  await expect(page.getByRole("button", { name: /Detailed work activity|Approvals →/ })).toHaveCount(0);
   const lanes = page.getByTestId(/^work-lane-/);
   await expect(lanes).toHaveCount(4);
   await expect(lanes.nth(0)).toHaveAttribute("aria-label", "Queued");
   await expect(lanes.nth(1)).toHaveAttribute("aria-label", "Working");
-  await expect(lanes.nth(2)).toHaveAttribute("aria-label", "Waiting on people");
+  await expect(lanes.nth(2)).toHaveAttribute("aria-label", "Needs human input");
   await expect(lanes.nth(3)).toHaveAttribute("aria-label", "Completed");
   await expect(page.getByTestId("work-count-queued")).toHaveText("1");
   await expect(page.getByTestId("work-count-working")).toHaveText("1");
-  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("2");
-  await expect(page.getByTestId("work-count-completed")).toHaveText("3");
+  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("1");
+  await expect(page.getByTestId("work-count-completed")).toHaveText("4");
 
   const completed = page.getByTestId("work-lane-completed");
-  await expect(completed.getByText("Pull request #5001 opened")).toBeVisible();
-  await expect(completed.getByText("Failed", { exact: true })).toBeVisible();
-  await expect(completed.getByText("Cancelled", { exact: true })).toBeVisible();
-  await expect(page.getByTestId("work-types-card")).toHaveText("Work types: not recorded");
+  await expect(completed.getByRole("link", { name: "PR #5001" })).toBeVisible();
+  await expect(completed.getByText("failed", { exact: true })).toBeVisible();
+  await expect(completed.getByText("Failed", { exact: true })).toHaveCount(0);
+  await expect(completed.getByText("cancelled", { exact: true })).toBeVisible();
+  await expect(page.getByTestId("work-types-card")).toHaveCount(0);
 
   const shot = testInfo.outputPath("work-board.png");
   await page.screenshot({ path: shot, fullPage: true });

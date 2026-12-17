@@ -1,3 +1,4 @@
+import { openApprovals } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { SESSION_SUBJECT, stubConsoleSession } from "./support/consoleSession";
 
@@ -48,8 +49,7 @@ async function stubApprovals(page: Page, rows: object[]) {
 
 async function openApprovalsTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Approvals", { exact: true }).click();
-  await page.locator(".app-main").getByRole("button", { name: "Approvals", exact: true }).click();
+  await openApprovals(page);
 }
 
 test("lists pending approvals and opens the detail with its audit trail", async ({ page }) => {

@@ -1,3 +1,4 @@
+import { openDetailedWork } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -259,7 +260,7 @@ async function stubFactory(page: Page, items: object[] = ITEMS): Promise<Hits> {
 
 async function openFactory(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await openDetailedWork(page);
   await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
 }
 
@@ -351,7 +352,7 @@ test("the sidebar has no Work items entry and its nav id opens that tab", async 
   await stubFactory(page);
   await page.goto("/?api=1");
   await expect(page.getByRole("navigation").getByText("Work items", { exact: true })).toHaveCount(0);
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await openDetailedWork(page);
   for (const name of TABS) await expect(tab(page, name)).toBeVisible();
   await tab(page, "Work items").click();
   await expect(page.getByTestId("work-item-row").first()).toBeVisible();

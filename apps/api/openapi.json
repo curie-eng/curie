@@ -1981,8 +1981,19 @@
         "type": "object"
       },
       "AppConfig": {
-        "description": "Open app-level config the UI reads before auth (org/workspace name).",
+        "description": "Open app-level config the UI reads before auth.",
         "properties": {
+          "default_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Model"
+          },
           "org_name": {
             "title": "Org Name",
             "type": "string"

@@ -14,19 +14,21 @@ import {
   type MemoryRules,
 } from "../../api/client";
 import { WiredAgentMemory } from "./WiredAgentMemory";
+import { WiredAgentState } from "./WiredAgentState";
 
 // The Memory page (#5800): the learned rules of one repository, with accept,
 // dismiss and remove, beside the Facts panel. Rules come from GET /agents/{id}/memory/rules; every action sends
 // the rule's current version as `expected_version` and reloads the list. A
 // refusal shows on the rule's own card and never replaces the page.
 
-type Section = "rules" | "facts";
+type Section = "rules" | "facts" | "state";
 type Action = "accept" | "reject" | "remove";
 type Decide = (agentId: string, ruleId: string, version: number) => Promise<unknown>;
 
 const SECTIONS: readonly (readonly [Section, string])[] = [
   ["rules", "Learned rules"],
   ["facts", "Facts"],
+  ["state", "Durable state"],
 ];
 
 const DECIDE: Record<Action, Decide> = {
@@ -115,14 +117,14 @@ function repositoryScopes(rules: readonly MemoryRule[]): RepositoryScope[] {
 
 const meta = { color: C.muted, fontSize: 12, lineHeight: 1.5 } as const;
 
-export function WiredMemoryPage() {
+export function WiredMemoryPage({ agentId = null }: { agentId?: string | null } = {}) {
   const agents = useAgents(true);
   const [selected, setSelected] = useState("");
   const [section, setSection] = useState<Section>("rules");
   const [scopeKey, setScopeKey] = useState("");
 
   const list = agents.data ?? [];
-  const agent = list.find((a) => a.id === selected) ?? list[0];
+  const agent = list.find((a) => a.id === (agentId ?? selected)) ?? (agentId ? undefined : list[0]);
 
   return (
     <div data-testid="memory-page">
@@ -132,15 +134,16 @@ export function WiredMemoryPage() {
         <Notice>Could not load agents: {agents.error}</Notice>
       ) : !agent ? (
         <>
-          <SectionTitle title="Memory" />
+          {!agentId ? <SectionTitle title="Memory" /> : null}
           <Notice>No agents yet. Deploy an agent to see what it has learned.</Notice>
         </>
       ) : (
         <MemoryBody
           key={agent.id}
+          title={agentId ? null : "Memory"}
           agentId={agent.id}
           agentName={agent.name}
-          agentSelector={
+          agentSelector={agentId ? null :
             <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 16 }}>
               <span style={{ fontSize: 12.5, color: C.muted }}>Agent</span>
               <select
@@ -182,6 +185,7 @@ const selectStyle = {
 } as const;
 
 function MemoryBody({
+  title,
   agentId,
   agentName,
   agentSelector,
@@ -190,6 +194,7 @@ function MemoryBody({
   scopeKey,
   onScopeKey,
 }: {
+  title: string | null;
   agentId: string;
   agentName: string;
   agentSelector: React.ReactNode;
@@ -304,17 +309,7 @@ function MemoryBody({
     });
   };
 
-  return (
-    <>
-      <SectionTitle
-        title="Memory"
-        sub={
-          section === "rules" && scope
-            ? `What this coworker has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
-            : undefined
-        }
-        right={
-          scopes.length > 1 ? (
+  const scopeControl = scopes.length > 1 ? (
             <select
               data-testid="memory-repository-select"
               aria-label="Repository"
@@ -330,9 +325,18 @@ function MemoryBody({
             </select>
           ) : scope ? (
             <Chip>{scope.label}</Chip>
-          ) : undefined
-        }
-      />
+          ) : undefined;
+  const scopeDescription = section === "rules" && scope
+    ? `What this coworker has learned on ${scope.label}. A rule applies only after someone who can merge here accepts it.`
+    : undefined;
+
+  return (
+    <>
+      {title ? <SectionTitle title={title} sub={scopeDescription} right={scopeControl} /> :
+        scopeControl || scopeDescription ? <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, marginBottom: 16 }}>
+          {scopeDescription ? <p style={{ fontSize: 13, lineHeight: 1.5, color: C.muted, margin: 0 }}>{scopeDescription}</p> : <span />}
+          {scopeControl}
+        </div> : null}
 
       {agentSelector}
 
@@ -364,6 +368,8 @@ function MemoryBody({
 
       {section === "facts" ? (
         <WiredAgentMemory key={`memory-${agentId}`} agentId={agentId} />
+      ) : section === "state" ? (
+        <WiredAgentState key={`state-${agentId}`} agentId={agentId} />
       ) : (
         <>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>

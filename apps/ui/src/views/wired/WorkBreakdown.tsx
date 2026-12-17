@@ -95,7 +95,7 @@ export function WorkTypesCard() {
         Work types: not recorded
       </div>
       <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>
-        Every item is an implementation run, so there is nothing to break down by type yet.
+        These work items do not have a recorded work type, so there is nothing to break down by type yet.
       </div>
     </Panel>
   );
