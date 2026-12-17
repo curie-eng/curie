@@ -320,6 +320,23 @@ describe("WiredTeamWorkSetup", () => {
     ]);
   });
 
+  it("can create a work type from the Work types tab before adding a trigger", async () => {
+    const created = team({ version: 6, work_types: [workType({ slug: "triage", name: "Triage", triggers: [] })] });
+    responses.push(() => jsonResponse(200, created));
+    const user = userEvent.setup();
+    renderTab(team({ work_types: [] }), "work-types");
+    await user.click(screen.getByTestId("team-work-add"));
+    await fillValid(user);
+    await user.click(screen.getByTestId("team-work-save"));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(created));
+    expect(writes[0]).toMatchObject({
+      method: "POST",
+      url: `/api/coworker-teams/${TEAM_ID}/work-types`,
+      body: { slug: "triage", admission_rule: "Issues in scope", triggers: [] },
+    });
+  });
+
   it("refuses a slug the API would reject before sending anything", async () => {
     const user = userEvent.setup();
     renderTab(team({ work_types: [] }));

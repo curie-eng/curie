@@ -1,7 +1,7 @@
 # Curie Architecture (as built)
 
-Curie (codename **Relay**) turns supported agents into co-workers, with
-Software Factory as the primary developer adoption path. Its shared platform
+Curie (codename **Relay**) turns supported agents into co-workers. A
+software development AI co-worker is the primary developer adoption path. The platform
 connects a workspace conversation to a versioned, sandboxed agent and a git
 push to an agent deployment. Slack is the primary conversation path. Discord
 has a separate adapter with manual deployment and interaction limits. The email

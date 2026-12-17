@@ -1166,7 +1166,8 @@ pub(crate) enum Command {
         #[arg(long, global = true, value_name = "NAME")]
         context: Option<String>,
     },
-    /// Set up a Software Factory or install its local skills.
+    /// Set up a software development co-worker or install its local skills.
+    #[command(visible_alias = "software")]
     Factory {
         #[command(subcommand)]
         action: FactoryAction,

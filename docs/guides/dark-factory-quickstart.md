@@ -1,15 +1,20 @@
-# Software Factory quickstart
+# Software development AI co-worker quickstart
 
 <a id="dark-factory-quickstart"></a>
 
-Try the factory on a laptop. This article covers GitHub, GitLab, and Jira Cloud
-issues with their supported PR or merge request hosts. For an organizational
+Try a software development AI co-worker on a laptop. Select a small issue and
+inspect its pull request or merge request. This guide covers GitHub, GitLab,
+and Jira Cloud issues with their supported code hosts. The current path uses
+a local kind cluster and needs at least 16 GiB of Docker memory. For a remote
+cluster trial, see the [cloud guide](cloud-trial.md). For an organizational
 installation, use the [administrator guide](factory-admin-guide.md).
+
+The released CLI command is `curie factory quickstart`.
 
 ```mermaid
 flowchart LR
     A["Choose code host"] --> B["Choose issue source"]
-    B --> C["Start local factory"]
+    B --> C["Start local run"]
     C --> D["Label issue"]
     D --> E["Review PR or merge request"]
 ```
@@ -25,8 +30,7 @@ Pick where code lives, then where issues live:
 | GitLab merge request | GitLab issues | [GitLab](#gitlab-issues-and-merge-requests) |
 
 Jira Cloud can also pair with [Bitbucket](factory-quickstart-reference.md#run-quickstart-for-bitbucket).
-The current factory quickstart does not support Jira Cloud issues with GitLab
-merge requests. See the [capability status](../capabilities.md#workspaces-and-integrations).
+See the [supported workflows](../capabilities.md#workspaces-and-integrations).
 
 ## What you need
 
@@ -116,7 +120,9 @@ user with Developer access or higher in a file outside the repository. It needs
 | Jira Cloud | Prepare a [Jira factory account and token file](factory-jira-github-quickstart.md#prepare-the-repository-jira-account-and-tools) plus an authorized human's Jira `accountId`. |
 | GitLab | Use the same project as the merge request. An authorized human will add the `curie-factory` label. |
 
-## Start the factory
+<a id="start-the-factory"></a>
+
+## Start the co-worker workflow
 
 Run **one** of these paths with the repository and cluster variables above.
 Whether quickstart creates a kind cluster or installs into an existing one, it
