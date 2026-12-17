@@ -413,12 +413,13 @@ def test_selected_direct_message_notice_is_an_ordinary_thread_reply(
     web = _deliver_selected(
         cfg, redis_client, rig, body, bindings=bindings, wait_retries=(text == UNAVAILABLE_TEXT),
     )
-    assert len(rig.requests) >= 1
     placeholder = call(channel=DM_CHANNEL, thread_ts="1700.0001", text=cfg.placeholder_text)
     if status == 403:
+        assert len(rig.requests) == 1
         assert web.chat_postMessage.call_args_list == [placeholder]
         web.chat_update.assert_called_once_with(channel=DM_CHANNEL, ts=PLACEHOLDER_TS, text=text)
     else:
+        assert len(rig.requests) >= 1
         assert web.chat_postMessage.call_args_list == [
             placeholder, call(channel=DM_CHANNEL, thread_ts="1700.0001", text=text),
         ]

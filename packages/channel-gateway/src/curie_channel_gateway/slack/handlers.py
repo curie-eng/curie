@@ -642,6 +642,7 @@ def _mint_turn(
     channel: str,
     thread_ts: str,
     slack_identity: str,
+    commit_retrying_claim: bool = False,
 ) -> str:
     """Post the placeholder, enqueue the turn, and return its Stream id.
 
@@ -720,6 +721,12 @@ def _mint_turn(
         attachments=attachments,
     )
     stream_id = enqueue(redis_client, config, queued)
+    if commit_retrying_claim:
+        _commit_delivery_claim(
+            redis_client=redis_client,
+            config=config,
+            delivery_id=slack_event_id,
+        )
     log.info(
         "enqueued %s %s as stream entry %s identity=%s slack_identity=%s",
         delivery_kind,
@@ -1022,6 +1029,145 @@ def _retry_ttl_seconds(config: DispatcherConfig) -> int:
     return max(60, math.ceil(config.delivery_retry_window_s) + 300)
 
 
+_COMMIT_CLAIM_LUA = """
+if redis.call("TTL", KEYS[1]) > 0 then
+    redis.call("SET", KEYS[1], "1", "KEEPTTL")
+else
+    redis.call("SET", KEYS[1], "1", "EX", tonumber(ARGV[1]))
+end
+return 1
+"""
+
+_RELEASE_RETRY_CLAIM_LUA = """
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    redis.call("DEL", KEYS[1])
+    return 1
+end
+return 0
+"""
+
+
+def _retry_claim_marker(delivery_id: str) -> str:
+    return f"retry:{delivery_id}"
+
+
+def _claim_for_delivery(
+    *,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    delivery_id: str,
+    retrying: bool,
+) -> bool:
+    if not retrying:
+        return claim_event(redis_client, config, delivery_id)
+    marker = _retry_claim_marker(delivery_id)
+    key = config.dedupe_key(delivery_id)
+    if redis_client.set(key, marker, nx=True, ex=config.dedupe_ttl_seconds):
+        return True
+    existing = redis_client.get(key)
+    if isinstance(existing, bytes):
+        existing = existing.decode("utf-8", errors="replace")
+    return existing == marker
+
+
+def _commit_delivery_claim(
+    *,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    delivery_id: str,
+) -> None:
+    redis_client.eval(
+        _COMMIT_CLAIM_LUA,
+        1,
+        config.dedupe_key(delivery_id),
+        str(config.dedupe_ttl_seconds),
+    )
+
+
+def _release_uncommitted_retry_claim(
+    *,
+    redis_client: "Redis",
+    config: DispatcherConfig,
+    delivery_id: str,
+) -> None:
+    redis_client.eval(
+        _RELEASE_RETRY_CLAIM_LUA,
+        1,
+        config.dedupe_key(delivery_id),
+        _retry_claim_marker(delivery_id),
+    )
+
+
+def _sanitized_action_body(body: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep only minimal non-secret fields required to replay ``process_action``."""
+    sanitized: dict[str, Any] = {}
+    for key in (
+        "trigger_id",
+        "type",
+        "api_app_id",
+        "enterprise_id",
+        "context_enterprise_id",
+        "is_enterprise_install",
+    ):
+        if key in body:
+            sanitized[key] = body[key]
+
+    channel = body.get("channel")
+    if isinstance(channel, Mapping) and "id" in channel:
+        sanitized["channel"] = {"id": channel["id"]}
+
+    message = body.get("message")
+    if isinstance(message, Mapping):
+        sanitized_message = {
+            key: message[key] for key in ("ts", "thread_ts") if key in message
+        }
+        if sanitized_message:
+            sanitized["message"] = sanitized_message
+
+    user = body.get("user")
+    if isinstance(user, Mapping):
+        sanitized_user = {
+            key: user[key] for key in ("id", "team_id", "enterprise_id") if key in user
+        }
+        if sanitized_user:
+            sanitized["user"] = sanitized_user
+
+    actions = body.get("actions")
+    if isinstance(actions, list) and actions and isinstance(actions[0], Mapping):
+        first_action = actions[0]
+        sanitized_action = {
+            key: first_action[key]
+            for key in ("action_id", "value", "action_ts")
+            if key in first_action
+        }
+        if sanitized_action:
+            sanitized["actions"] = [sanitized_action]
+
+    enterprise = body.get("enterprise")
+    if isinstance(enterprise, Mapping) and "id" in enterprise:
+        sanitized["enterprise"] = {"id": enterprise["id"]}
+
+    team = body.get("team")
+    if isinstance(team, Mapping) and "enterprise_id" in team:
+        sanitized["team"] = {"enterprise_id": team["enterprise_id"]}
+
+    authorizations = body.get("authorizations")
+    if isinstance(authorizations, list):
+        sanitized_auths = [
+            {
+                key: auth[key]
+                for key in ("user_id", "enterprise_id", "is_enterprise_install")
+                if key in auth
+            }
+            for auth in authorizations
+            if isinstance(auth, Mapping)
+        ]
+        if sanitized_auths:
+            sanitized["authorizations"] = sanitized_auths
+
+    return sanitized
+
+
 def _persist_retry(
     *,
     retry_worker: DeliveryRetryWorker | None,
@@ -1101,6 +1247,9 @@ def process_event(
     slack_event_id = str(body.get("event_id") or "")
     channel = str(event.get("channel") or "")
     thread_ts = str(event.get("thread_ts") or event.get("ts") or "")
+    bot_identity = slack_bot_identity(
+        body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+    )
     missing = missing_envelope_fields(
         {"event_id": slack_event_id, "channel": channel, "thread_ts_or_ts": thread_ts}
     )
@@ -1110,14 +1259,20 @@ def process_event(
             DropReason.MALFORMED_ENVELOPE,
             event_id=slack_event_id,
             lane=lane,
+            channel=channel,
             missing=missing,
+            **bot_identity,
         )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
 
     if _delivery_canary(
         lane=lane, channel=channel, slack_event_id=slack_event_id, config=config,
         slack_identity=slack_identity, log=log,
     ):
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
 
     bots = identity_bots or {}
@@ -1136,7 +1291,16 @@ def process_event(
         marked_test_action=marked,
     )
     if reason is not None:
-        drop(log, reason, event_id=slack_event_id, lane=lane)
+        drop(
+            log,
+            reason,
+            event_id=slack_event_id,
+            lane=lane,
+            channel=channel,
+            **bot_identity,
+        )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
 
     with operation_span(
@@ -1152,9 +1316,6 @@ def process_event(
             or str(event.get("user") or "")
         )
         delivery_id = delivery_key(slack_event_id, slack_identity)
-        bot_identity = slack_bot_identity(
-            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
-        )
         if not _retrying:
             retry_store = (
                 _retry_worker.store
@@ -1243,7 +1404,20 @@ def process_event(
             authorized_team_id=authorized_team_id,
         )
         if isinstance(voice_turn, DropReason):
-            drop(log, voice_turn, event_id=delivery_id, lane=lane)
+            drop(
+                log,
+                voice_turn,
+                event_id=delivery_id,
+                lane=lane,
+                channel=channel,
+                **bot_identity,
+            )
+            if _retry_outcome is not None:
+                _retry_outcome.append(
+                    "unavailable"
+                    if voice_turn is DropReason.VOICE_MAPPING_UNAVAILABLE
+                    else "refused"
+                )
             return None
         # Factory steering and kickoff evidence (#5414, #5380): a person's
         # thread reply or issue-linking top-level mention, or a declared
@@ -1266,8 +1440,22 @@ def process_event(
                 slack_identity=slack_identity,
                 text=raw_text,
             )
-        if not claim_event(redis_client, config, delivery_id):
-            drop(log, DropReason.DUPLICATE_DELIVERY, event_id=delivery_id)
+        if not _claim_for_delivery(
+            redis_client=redis_client,
+            config=config,
+            delivery_id=delivery_id,
+            retrying=_retrying,
+        ):
+            drop(
+                log,
+                DropReason.DUPLICATE_DELIVERY,
+                event_id=delivery_id,
+                lane=lane,
+                channel=channel,
+                **bot_identity,
+            )
+            if _retry_outcome is not None:
+                _retry_outcome.append("delivered")
             return None
 
         if marked:
@@ -1299,8 +1487,26 @@ def process_event(
                     )
                 )
                 if not handled:
-                    drop(log, DropReason.TEST_ACTION_REFUSED, event_id=delivery_id, lane=lane)
+                    drop(
+                        log,
+                        DropReason.TEST_ACTION_REFUSED,
+                        event_id=delivery_id,
+                        lane=lane,
+                        channel=channel,
+                        **bot_identity,
+                    )
                     web_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=REFUSAL)
+                    if _retry_outcome is not None:
+                        _retry_outcome.append("refused")
+                else:
+                    if _retrying:
+                        _commit_delivery_claim(
+                            redis_client=redis_client,
+                            config=config,
+                            delivery_id=delivery_id,
+                        )
+                    if _retry_outcome is not None:
+                        _retry_outcome.append("delivered")
                 return None
             is_ping = text == f"{MARK} ping"
             ping = is_ping and not event.get("thread_ts")
@@ -1311,6 +1517,14 @@ def process_event(
                     thread_ts=thread_ts,
                     text=f"This installation accepts test actions from <@{driver.bot_user_id}>.",
                 )
+                if _retrying:
+                    _commit_delivery_claim(
+                        redis_client=redis_client,
+                        config=config,
+                        delivery_id=delivery_id,
+                    )
+                if _retry_outcome is not None:
+                    _retry_outcome.append("delivered")
                 return None
             if (
                 not admitted
@@ -1319,8 +1533,17 @@ def process_event(
                     redis_client, config, identity=slack_identity, channel=channel, thread=thread_ts
                 )
             ):
-                drop(log, DropReason.TEST_ACTION_REFUSED, event_id=delivery_id, lane=lane)
+                drop(
+                    log,
+                    DropReason.TEST_ACTION_REFUSED,
+                    event_id=delivery_id,
+                    lane=lane,
+                    channel=channel,
+                    **bot_identity,
+                )
                 web_client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=REFUSAL)
+                if _retry_outcome is not None:
+                    _retry_outcome.append("refused")
                 return None
 
         if voice_turn:
@@ -1349,6 +1572,7 @@ def process_event(
             channel=channel,
             thread_ts=thread_ts,
             slack_identity=slack_identity,
+            commit_retrying_claim=_retrying,
         )
         if _retry_outcome is not None:
             _retry_outcome.append("delivered")
@@ -1401,6 +1625,10 @@ def process_action(
     on ``process_event``: the clicking user is the caller the list judges.
     """
     log = logger or logging.getLogger(__name__)
+    bot_identity = slack_bot_identity(
+        body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
+    )
+    raw_channel = str((body.get("channel") or {}).get("id") or "")
 
     # A click carries no Slack event_id; the trigger_id is the interaction's own
     # identity and is what the synthesized dedupe key below is built from, so it
@@ -1409,7 +1637,16 @@ def process_action(
 
     actions = body.get("actions") or []
     if not actions:
-        drop(log, DropReason.NO_ACTION_IN_PAYLOAD, event_id=interaction_id)
+        drop(
+            log,
+            DropReason.NO_ACTION_IN_PAYLOAD,
+            event_id=interaction_id,
+            lane="action",
+            channel=raw_channel,
+            **bot_identity,
+        )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
     # Approval-card buttons (#246) resolve through the API, never become a
     # turn. Bolt runs every matching listener, so this catch-all sees the
@@ -1421,10 +1658,21 @@ def process_action(
     ):
         # URL buttons open a browser; confirming one must not replay a turn.
         # Toggling a card's source acknowledgement (ADR 0297) resolves nothing.
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
     command = action_command(actions[0])
     if not command:
-        drop(log, DropReason.EMPTY_ACTION_COMMAND, event_id=interaction_id)
+        drop(
+            log,
+            DropReason.EMPTY_ACTION_COMMAND,
+            event_id=interaction_id,
+            lane="action",
+            channel=raw_channel,
+            **bot_identity,
+        )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
 
     # The catch-all matcher fires on *every* block action, including ones from an
@@ -1439,7 +1687,16 @@ def process_action(
     # Reply in the clicked message's thread (its thread_ts, or its own ts if root).
     thread_ts = message.get("thread_ts") or message.get("ts")
     if not channel or not thread_ts:
-        drop(log, DropReason.UNADDRESSABLE_ACTION, event_id=interaction_id)
+        drop(
+            log,
+            DropReason.UNADDRESSABLE_ACTION,
+            event_id=interaction_id,
+            lane="action",
+            channel=str(channel or ""),
+            **bot_identity,
+        )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
 
     # A click carries no Slack event_id, so synthesize a stable idempotency key
@@ -1456,7 +1713,17 @@ def process_action(
     # refusing the first and every later one as an already-seen delivery.
     missing = missing_envelope_fields({"trigger_id_or_action_ts": interaction.strip("-")})
     if missing:
-        drop(log, DropReason.MALFORMED_ENVELOPE, event_id=interaction_id, missing=missing)
+        drop(
+            log,
+            DropReason.MALFORMED_ENVELOPE,
+            event_id=interaction_id,
+            lane="action",
+            channel=channel,
+            missing=missing,
+            **bot_identity,
+        )
+        if _retry_outcome is not None:
+            _retry_outcome.append("refused")
         return None
     slack_event_id = delivery_key(f"action-{interaction}", slack_identity)
     with operation_span(
@@ -1465,9 +1732,6 @@ def process_action(
         attributes={"service.name": "curie-dispatcher", "source": "dispatcher"},
     ):
         user = (body.get("user") or {}).get("id", "")
-        bot_identity = slack_bot_identity(
-            body=body, bot_user_id=bot_user_id, slack_identity=slack_identity,
-        )
         if not _retrying:
             retry_store = (
                 _retry_worker.store
@@ -1519,7 +1783,7 @@ def process_action(
                             else None,
                             bot_id=None,
                             authorized_team_id=None,
-                            body=body,
+                            body=_sanitized_action_body(body),
                             event=None,
                             placeholder=None,
                             placeholder_attempted=False,
@@ -1534,8 +1798,22 @@ def process_action(
             elif _retry_outcome is not None:
                 _retry_outcome.append("refused")
             return None
-        if not claim_event(redis_client, config, slack_event_id):
-            drop(log, DropReason.DUPLICATE_DELIVERY, event_id=slack_event_id)
+        if not _claim_for_delivery(
+            redis_client=redis_client,
+            config=config,
+            delivery_id=slack_event_id,
+            retrying=_retrying,
+        ):
+            drop(
+                log,
+                DropReason.DUPLICATE_DELIVERY,
+                event_id=slack_event_id,
+                lane="action",
+                channel=channel,
+                **bot_identity,
+            )
+            if _retry_outcome is not None:
+                _retry_outcome.append("delivered")
             return None
 
         # The shared tail: same claim -> placeholder -> XADD ordering as
@@ -1559,6 +1837,7 @@ def process_action(
             channel=channel,
             thread_ts=thread_ts,
             slack_identity=slack_identity,
+            commit_retrying_claim=_retrying,
         )
         if _retry_outcome is not None:
             _retry_outcome.append("delivered")
@@ -1960,11 +2239,19 @@ def register_handlers(
             )
         return RetryAttemptResult(outcome=outcomes[0] if outcomes else "refused")
 
+    def _give_up_legacy(record: PendingRetryRecord) -> None:
+        _release_uncommitted_retry_claim(
+            redis_client=redis_client,
+            config=config,
+            delivery_id=record.delivery_id,
+        )
+
     worker.register_identity(
         slack_identity,
         retry_selected=_retry_selected if http_receiver is not None else None,
         give_up_selected=_give_up_selected if http_receiver is not None else None,
         retry_legacy=_retry_legacy,
+        give_up_legacy=_give_up_legacy,
     )
 
     def _driver_approval_owner(

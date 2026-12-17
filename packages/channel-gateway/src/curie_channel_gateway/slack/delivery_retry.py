@@ -7,6 +7,7 @@ import logging
 import math
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -23,6 +24,8 @@ RetryMode = Literal["selected", "event", "action"]
 RetryOutcome = Literal["delivered", "refused", "busy", "unavailable"]
 
 _LEASE_SECONDS = 30.0
+_CLAIM_BATCH_SIZE = 4
+_MAX_BATCHES_PER_PASS = 16
 _MAX_EXPONENT = 10
 _TTL_MARGIN_SECONDS = 300
 _IDLE_POLL_SECONDS = 5.0
@@ -30,6 +33,7 @@ _IDLE_POLL_SECONDS = 5.0
 _ENQUEUE_LUA = """
 local item_key = KEYS[1]
 local due_key = KEYS[2]
+local lease_key = KEYS[3]
 local payload = ARGV[1]
 local ttl_s = tonumber(ARGV[2])
 local next_at = tonumber(ARGV[3])
@@ -37,6 +41,7 @@ local member = ARGV[4]
 if redis.call("EXISTS", item_key) == 1 then
     return 0
 end
+redis.call("DEL", lease_key)
 redis.call("SET", item_key, payload, "EX", ttl_s)
 redis.call("ZADD", due_key, next_at, member)
 return 1
@@ -45,43 +50,90 @@ return 1
 _CLAIM_DUE_LUA = """
 local due_key = KEYS[1]
 local item_prefix = ARGV[1]
-local now = tonumber(ARGV[2])
-local lease_until = tonumber(ARGV[3])
-local limit = tonumber(ARGV[4])
+local lease_prefix = ARGV[2]
+local now = tonumber(ARGV[3])
+local lease_until = tonumber(ARGV[4])
+local limit = tonumber(ARGV[5])
+local lease_token = ARGV[6]
+local lease_ttl_s = tonumber(ARGV[7])
 local members = redis.call("ZRANGEBYSCORE", due_key, "-inf", now, "LIMIT", 0, limit)
 local result = {}
 for _, member in ipairs(members) do
-    local raw = redis.call("GET", item_prefix .. member)
+    local item_key = item_prefix .. member
+    local lease_key = lease_prefix .. member
+    local raw = redis.call("GET", item_key)
     if raw then
         redis.call("ZADD", due_key, lease_until, member)
+        local ttl = redis.call("TTL", item_key)
+        if ttl > 0 then
+            redis.call("SET", lease_key, lease_token, "EX", ttl)
+        else
+            redis.call("SET", lease_key, lease_token, "EX", lease_ttl_s)
+        end
         result[#result + 1] = member
         result[#result + 1] = raw
     else
         redis.call("ZREM", due_key, member)
+        redis.call("DEL", lease_key)
     end
 end
 return result
 """
 
+_EXTEND_LEASE_LUA = """
+local item_key = KEYS[1]
+local due_key = KEYS[2]
+local lease_key = KEYS[3]
+local lease_token = ARGV[1]
+local lease_until = tonumber(ARGV[2])
+local member = ARGV[3]
+if redis.call("GET", lease_key) ~= lease_token then
+    return 0
+end
+if redis.call("EXISTS", item_key) == 0 then
+    return 0
+end
+redis.call("ZADD", due_key, lease_until, member)
+return 1
+"""
+
 _RESCHEDULE_LUA = """
 local item_key = KEYS[1]
 local due_key = KEYS[2]
+local lease_key = KEYS[3]
 local payload = ARGV[1]
 local next_at = tonumber(ARGV[2])
 local member = ARGV[3]
 local ttl_s = tonumber(ARGV[4])
+local lease_token = ARGV[5]
+if redis.call("GET", lease_key) ~= lease_token then
+    return 0
+end
+if redis.call("EXISTS", item_key) == 0 then
+    return 0
+end
 if redis.call("TTL", item_key) > 0 then
     redis.call("SET", item_key, payload, "KEEPTTL")
 else
     redis.call("SET", item_key, payload, "EX", ttl_s)
 end
 redis.call("ZADD", due_key, next_at, member)
+redis.call("DEL", lease_key)
 return 1
 """
 
 _COMPLETE_LUA = """
-redis.call("ZREM", KEYS[2], ARGV[1])
-redis.call("DEL", KEYS[1])
+local item_key = KEYS[1]
+local due_key = KEYS[2]
+local lease_key = KEYS[3]
+local member = ARGV[1]
+local lease_token = ARGV[2]
+if lease_token ~= "" and redis.call("GET", lease_key) ~= lease_token then
+    return 0
+end
+redis.call("ZREM", due_key, member)
+redis.call("DEL", item_key)
+redis.call("DEL", lease_key)
 return 1
 """
 
@@ -180,6 +232,15 @@ class PendingRetryRecord:
         )
 
 
+@dataclass(frozen=True)
+class ClaimedRetryRecord:
+    """A leased retry record paired with its per-claim fencing token."""
+
+    record: PendingRetryRecord
+    lease_token: str
+    lease_until: float
+
+
 class DeliveryRetryStore:
     """Valkey persistence for inbound Slack deliveries waiting on admission recovery."""
 
@@ -200,6 +261,12 @@ class DeliveryRetryStore:
     def item_key(self, delivery_id: str) -> str:
         return f"{self.item_prefix()}{delivery_id}"
 
+    def lease_prefix(self) -> str:
+        return f"{self._prefix}lease:"
+
+    def lease_key(self, delivery_id: str) -> str:
+        return f"{self.lease_prefix()}{delivery_id}"
+
     def is_queued(self, slack_identity: str, delivery_id: str) -> bool:
         return (
             self._redis.exists(self.item_key(delivery_id)) == 1
@@ -215,9 +282,10 @@ class DeliveryRetryStore:
     ) -> bool:
         acquired = self._redis.eval(
             _ENQUEUE_LUA,
-            2,
+            3,
             self.item_key(record.delivery_id),
             self.due_key(record.slack_identity),
+            self.lease_key(record.delivery_id),
             record.to_json(),
             str(max(1, ttl_s)),
             repr(next_attempt_at),
@@ -231,28 +299,61 @@ class DeliveryRetryStore:
         *,
         now: float,
         lease_until: float,
-        limit: int = 32,
-    ) -> list[PendingRetryRecord]:
+        limit: int = _CLAIM_BATCH_SIZE,
+    ) -> list[ClaimedRetryRecord]:
+        lease_token = uuid.uuid4().hex
+        lease_ttl_s = max(60, math.ceil(max(1.0, lease_until - now)) + _TTL_MARGIN_SECONDS)
         raw_pairs = self._redis.eval(
             _CLAIM_DUE_LUA,
             1,
             self.due_key(slack_identity),
             self.item_prefix(),
+            self.lease_prefix(),
             repr(now),
             repr(lease_until),
             str(limit),
+            lease_token,
+            str(lease_ttl_s),
         )
         if not isinstance(raw_pairs, list):
             return []
-        claimed: list[PendingRetryRecord] = []
+        claimed: list[ClaimedRetryRecord] = []
         for idx in range(0, len(raw_pairs), 2):
             raw_json = raw_pairs[idx + 1]
             try:
-                claimed.append(PendingRetryRecord.from_json(raw_json))
+                record = PendingRetryRecord.from_json(raw_json)
             except (KeyError, TypeError, ValueError):
                 member = _decode_str(raw_pairs[idx])
-                self.complete(slack_identity, member)
+                self.complete(slack_identity, member, lease_token=lease_token)
+                continue
+            claimed.append(
+                ClaimedRetryRecord(
+                    record=record,
+                    lease_token=lease_token,
+                    lease_until=lease_until,
+                )
+            )
         return claimed
+
+    def extend_lease(
+        self,
+        slack_identity: str,
+        delivery_id: str,
+        *,
+        lease_token: str,
+        lease_until: float,
+    ) -> bool:
+        extended = self._redis.eval(
+            _EXTEND_LEASE_LUA,
+            3,
+            self.item_key(delivery_id),
+            self.due_key(slack_identity),
+            self.lease_key(delivery_id),
+            lease_token,
+            repr(lease_until),
+            delivery_id,
+        )
+        return int(extended) == 1
 
     def reschedule(
         self,
@@ -260,26 +361,35 @@ class DeliveryRetryStore:
         *,
         next_attempt_at: float,
         ttl_s: int,
-    ) -> None:
-        self._redis.eval(
+        lease_token: str,
+    ) -> bool:
+        updated = self._redis.eval(
             _RESCHEDULE_LUA,
-            2,
+            3,
             self.item_key(record.delivery_id),
             self.due_key(record.slack_identity),
+            self.lease_key(record.delivery_id),
             record.to_json(),
             repr(next_attempt_at),
             record.delivery_id,
             str(max(1, ttl_s)),
+            lease_token,
         )
+        return int(updated) == 1
 
-    def complete(self, slack_identity: str, delivery_id: str) -> None:
-        self._redis.eval(
+    def complete(
+        self, slack_identity: str, delivery_id: str, *, lease_token: str = ""
+    ) -> bool:
+        removed = self._redis.eval(
             _COMPLETE_LUA,
-            2,
+            3,
             self.item_key(delivery_id),
             self.due_key(slack_identity),
+            self.lease_key(delivery_id),
             delivery_id,
+            lease_token,
         )
+        return int(removed) == 1
 
     def has_pending(self, slack_identities: tuple[str, ...]) -> bool:
         for identity in slack_identities:
@@ -312,6 +422,7 @@ class _RegisteredIdentity:
     retry_selected: Callable[[PendingRetryRecord], RetryAttemptResult] | None
     give_up_selected: Callable[[PendingRetryRecord], None] | None
     retry_legacy: Callable[[PendingRetryRecord], RetryAttemptResult]
+    give_up_legacy: Callable[[PendingRetryRecord], None] | None = None
 
 
 _active_workers_lock = threading.Lock()
@@ -370,12 +481,14 @@ class DeliveryRetryWorker:
         retry_selected: Callable[[PendingRetryRecord], RetryAttemptResult] | None,
         give_up_selected: Callable[[PendingRetryRecord], None] | None,
         retry_legacy: Callable[[PendingRetryRecord], RetryAttemptResult],
+        give_up_legacy: Callable[[PendingRetryRecord], None] | None = None,
     ) -> None:
         with self._identities_lock:
             self._identities[slack_identity] = _RegisteredIdentity(
                 retry_selected=retry_selected,
                 give_up_selected=give_up_selected,
                 retry_legacy=retry_legacy,
+                give_up_legacy=give_up_legacy,
             )
 
     def start(self) -> None:
@@ -450,32 +563,75 @@ class DeliveryRetryWorker:
         identities = self._identity_names()
         if not identities:
             return 0
+        lease_s = min(_LEASE_SECONDS, max(5.0, self._config.delivery_retry_window_s))
         for slack_identity in identities:
             if self._stop.is_set():
                 break
-            now = self._clock()
-            lease_s = min(_LEASE_SECONDS, max(5.0, self._config.delivery_retry_window_s))
-            due = self._store.claim_due(
-                slack_identity, now=now, lease_until=now + lease_s
-            )
-            for record in due:
+            for _batch in range(_MAX_BATCHES_PER_PASS):
                 if self._stop.is_set():
                     break
-                processed += 1
-                self._process_one(record)
+                now = self._clock()
+                due = self._store.claim_due(
+                    slack_identity,
+                    now=now,
+                    lease_until=now + lease_s,
+                    limit=_CLAIM_BATCH_SIZE,
+                )
+                if not due:
+                    break
+                for idx, claimed in enumerate(due):
+                    if self._stop.is_set():
+                        break
+                    if idx > 0:
+                        renew_now = self._clock()
+                        if not self._store.extend_lease(
+                            claimed.record.slack_identity,
+                            claimed.record.delivery_id,
+                            lease_token=claimed.lease_token,
+                            lease_until=renew_now + lease_s,
+                        ):
+                            continue
+                    processed += 1
+                    self._process_one(claimed)
+                if len(due) < _CLAIM_BATCH_SIZE:
+                    break
         return processed
 
-    def _process_one(self, record: PendingRetryRecord) -> None:
+    def _process_one(self, claimed: ClaimedRetryRecord) -> None:
+        record = claimed.record
         handler = self._handler_for(record.slack_identity)
         if handler is None:
             return
-        if record.mode == "selected":
-            if handler.retry_selected is None:
-                self._store.complete(record.slack_identity, record.delivery_id)
-                return
-            attempt_result = handler.retry_selected(record)
-        else:
-            attempt_result = handler.retry_legacy(record)
+        if self._clock() >= record.expires_at:
+            if self._store.complete(
+                record.slack_identity,
+                record.delivery_id,
+                lease_token=claimed.lease_token,
+            ):
+                self._give_up(record, handler)
+            return
+
+        try:
+            if record.mode == "selected":
+                if handler.retry_selected is None:
+                    self._store.complete(
+                        record.slack_identity,
+                        record.delivery_id,
+                        lease_token=claimed.lease_token,
+                    )
+                    return
+                attempt_result = handler.retry_selected(record)
+            else:
+                attempt_result = handler.retry_legacy(record)
+        except Exception as exc:  # noqa: BLE001 - failed attempt must reach reschedule or give-up
+            self._log.warning(
+                "delivery retry attempt failed for %r: channel=%r slack_identity=%r error=%s",
+                record.delivery_id,
+                record.channel,
+                record.slack_identity,
+                type(exc).__name__,
+            )
+            attempt_result = RetryAttemptResult(outcome="unavailable")
 
         may_have_queued = record.may_have_queued or attempt_result.may_have_queued
         updated = replace(
@@ -492,19 +648,46 @@ class DeliveryRetryWorker:
             ),
         )
         if attempt_result.outcome in {"delivered", "refused", "busy"}:
-            self._store.complete(record.slack_identity, record.delivery_id)
+            if not self._store.complete(
+                record.slack_identity,
+                record.delivery_id,
+                lease_token=claimed.lease_token,
+            ):
+                self._log.warning(
+                    "delivery retry lease lost for %r before completion: "
+                    "channel=%r slack_identity=%r",
+                    record.delivery_id,
+                    record.channel,
+                    record.slack_identity,
+                )
             return
 
         now = self._clock()
         if now >= record.expires_at:
-            self._give_up(updated, handler)
-            self._store.complete(record.slack_identity, record.delivery_id)
+            if self._store.complete(
+                record.slack_identity,
+                record.delivery_id,
+                lease_token=claimed.lease_token,
+            ):
+                self._give_up(updated, handler)
             return
 
         delay = self._delay_for(updated.attempts)
         next_at = min(record.expires_at, now + delay)
         ttl_s = max(60, math.ceil(self._config.delivery_retry_window_s) + _TTL_MARGIN_SECONDS)
-        self._store.reschedule(updated, next_attempt_at=next_at, ttl_s=ttl_s)
+        if not self._store.reschedule(
+            updated,
+            next_attempt_at=next_at,
+            ttl_s=ttl_s,
+            lease_token=claimed.lease_token,
+        ):
+            self._log.warning(
+                "delivery retry lease lost for %r before reschedule: "
+                "channel=%r slack_identity=%r",
+                record.delivery_id,
+                record.channel,
+                record.slack_identity,
+            )
 
     def _give_up(self, record: PendingRetryRecord, handler: _RegisteredIdentity) -> None:
         bot_id_parts = []
@@ -523,8 +706,11 @@ class DeliveryRetryWorker:
             bot_desc,
             record.attempts,
         )
-        if record.mode == "selected" and handler.give_up_selected is not None:
-            handler.give_up_selected(record)
+        if record.mode == "selected":
+            if handler.give_up_selected is not None:
+                handler.give_up_selected(record)
+        elif handler.give_up_legacy is not None:
+            handler.give_up_legacy(record)
 
     def wait_until_empty(self, timeout: float = 5.0) -> bool:
         """Wait until all queued deliveries for registered identities have finished."""

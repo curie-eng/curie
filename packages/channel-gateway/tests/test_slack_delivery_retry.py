@@ -678,3 +678,401 @@ def test_default_retry_window_and_backoff_stay_bounded() -> None:
         assert sum(delays[:8]) < cfg.delivery_retry_window_s
     finally:
         worker.stop()
+
+
+def test_stale_worker_after_lease_expiry_cannot_duplicate_or_give_up_after_success(
+    retry_config: DispatcherConfig,
+    valkey_client: redis.Redis,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from curie_channel_gateway.slack.delivery_retry import (
+        DeliveryRetryWorker,
+        PendingRetryRecord,
+        RetryAttemptResult,
+    )
+
+    now = [1000.0]
+    worker1_entered = threading.Event()
+    worker1_proceed = threading.Event()
+    deliveries: list[str] = []
+    give_ups: list[str] = []
+
+    cfg = retry_config.model_copy(
+        update={
+            "delivery_retry_window_s": 60.0,
+            "delivery_retry_initial_s": 1.0,
+            "delivery_retry_max_s": 5.0,
+        }
+    )
+    log = logging.getLogger(f"test.stale.{uuid.uuid4().hex}")
+    worker1 = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+    worker2 = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+
+    def attempt_worker1(rec: PendingRetryRecord) -> RetryAttemptResult:
+        worker1_entered.set()
+        assert worker1_proceed.wait(timeout=5.0)
+        return RetryAttemptResult(outcome="unavailable")
+
+    def attempt_worker2(rec: PendingRetryRecord) -> RetryAttemptResult:
+        deliveries.append(rec.delivery_id)
+        return RetryAttemptResult(outcome="delivered")
+
+    def on_give_up(rec: PendingRetryRecord) -> None:
+        give_ups.append(rec.delivery_id)
+
+    worker1.register_identity(
+        IDENTITY_NAME,
+        retry_selected=attempt_worker1,
+        give_up_selected=on_give_up,
+        retry_legacy=lambda _rec: RetryAttemptResult(outcome="refused"),
+    )
+    worker2.register_identity(
+        IDENTITY_NAME,
+        retry_selected=attempt_worker2,
+        give_up_selected=on_give_up,
+        retry_legacy=lambda _rec: RetryAttemptResult(outcome="refused"),
+    )
+
+    record = PendingRetryRecord(
+        mode="selected",
+        slack_identity=IDENTITY_NAME,
+        lane="mention",
+        delivery_id="EvLeaseExpire1",
+        event_id="EvLeaseExpire1",
+        channel=CHANNEL_ID,
+        bot_user_id=BOT_USER_ID,
+        api_app_id=APP_ID,
+        bot_id=None,
+        authorized_team_id=None,
+        body=_mention_payload(event_id="EvLeaseExpire1"),
+        event=_mention_payload(event_id="EvLeaseExpire1")["event"],
+        placeholder=PLACEHOLDER_TS,
+        placeholder_attempted=True,
+        may_have_queued=False,
+        resolved_dm_text=None,
+        created_at=1000.0,
+        expires_at=1060.0,
+    )
+    assert worker1.enqueue(record)
+
+    now[0] = 1002.0
+    t1 = threading.Thread(target=worker1.process_due)
+    with caplog.at_level(logging.INFO, logger=log.name):
+        t1.start()
+        try:
+            assert worker1_entered.wait(timeout=5.0)
+            # Worker 1's 30s lease expires while it is stuck mid-attempt.
+            now[0] = 1035.0
+            assert worker2.process_due() == 1
+            assert deliveries == ["EvLeaseExpire1"]
+            assert not worker2.store.has_pending((IDENTITY_NAME,))
+
+            # Even after expires_at passes, unblocking stale Worker 1 must not give up or re-queue.
+            now[0] = 1070.0
+            worker1_proceed.set()
+            t1.join(timeout=5.0)
+        finally:
+            worker1_proceed.set()
+            t1.join(timeout=1.0)
+            worker1.stop()
+            worker2.stop()
+
+    assert deliveries == ["EvLeaseExpire1"]
+    assert give_ups == []
+    assert not worker2.store.has_pending((IDENTITY_NAME,))
+    assert not any("gave up retrying" in r.getMessage() for r in caplog.records)
+
+
+def test_expired_record_and_handler_exceptions_settle_placeholder_without_delivery(
+    retry_config: DispatcherConfig,
+    valkey_client: redis.Redis,
+) -> None:
+    from curie_channel_gateway.slack.delivery_retry import (
+        DeliveryRetryWorker,
+        PendingRetryRecord,
+        RetryAttemptResult,
+    )
+
+    now = [1000.0]
+    attempts = 0
+    give_ups: list[str] = []
+
+    cfg = retry_config.model_copy(
+        update={
+            "delivery_retry_window_s": 10.0,
+            "delivery_retry_initial_s": 2.0,
+            "delivery_retry_max_s": 2.0,
+        }
+    )
+    worker = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+
+    def failing_attempt(_rec: PendingRetryRecord) -> RetryAttemptResult:
+        nonlocal attempts
+        attempts += 1
+        raise RuntimeError("transient handler crash")
+
+    worker.register_identity(
+        IDENTITY_NAME,
+        retry_selected=failing_attempt,
+        give_up_selected=lambda rec: give_ups.append(rec.delivery_id),
+        retry_legacy=lambda _rec: RetryAttemptResult(outcome="refused"),
+    )
+
+    def make_record(delivery_id: str, expires_at: float) -> PendingRetryRecord:
+        payload = _mention_payload(event_id=delivery_id)
+        return PendingRetryRecord(
+            mode="selected",
+            slack_identity=IDENTITY_NAME,
+            lane="mention",
+            delivery_id=delivery_id,
+            event_id=delivery_id,
+            channel=CHANNEL_ID,
+            bot_user_id=BOT_USER_ID,
+            api_app_id=APP_ID,
+            bot_id=None,
+            authorized_team_id=None,
+            body=payload,
+            event=payload["event"],
+            placeholder=PLACEHOLDER_TS,
+            placeholder_attempted=True,
+            may_have_queued=False,
+            resolved_dm_text=None,
+            created_at=1000.0,
+            expires_at=expires_at,
+        )
+
+    try:
+        # 1. Expired before restart: checked BEFORE attempting -> 0 handler calls, settled.
+        assert worker.enqueue(make_record("EvExpiredBeforeAttempt", 1010.0))
+        now[0] = 1020.0
+        worker.process_due()
+        assert attempts == 0
+        assert give_ups == ["EvExpiredBeforeAttempt"]
+        assert not worker.store.has_pending((IDENTITY_NAME,))
+
+        # 2. Repeated handler exceptions reach reschedule and then give-up.
+        now[0] = 1000.0
+        assert worker.enqueue(make_record("EvExceptionThenGiveUp", 1010.0))
+        now[0] = 1003.0
+        worker.process_due()
+        assert attempts == 1
+        assert worker.store.has_pending((IDENTITY_NAME,))
+
+        now[0] = 1006.0
+        worker.process_due()
+        assert attempts == 2
+        assert worker.store.has_pending((IDENTITY_NAME,))
+
+        now[0] = 1011.0
+        worker.process_due()
+        assert attempts == 2
+        assert give_ups == ["EvExpiredBeforeAttempt", "EvExceptionThenGiveUp"]
+        assert not worker.store.has_pending((IDENTITY_NAME,))
+    finally:
+        worker.stop()
+
+
+@pytest.mark.parametrize("lane_kind", ["event", "action"])
+def test_legacy_and_action_retry_survives_crash_between_claim_and_enqueue(
+    retry_config: DispatcherConfig,
+    valkey_client: redis.Redis,
+    admission_server: _AdmissionState,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    lane_kind: str,
+) -> None:
+    from curie_channel_gateway.slack import handlers as handlers_mod
+    from curie_channel_gateway.slack.admission import build_admission
+    from curie_channel_gateway.slack.delivery_retry import DeliveryRetryWorker
+    from curie_channel_gateway.slack.handlers import (
+        process_action,
+        process_event,
+        register_handlers,
+    )
+    from slack_bolt import App
+
+    now = [time.time()]
+    admission_server.down = True
+    log = logging.getLogger(f"test.crash.{uuid.uuid4().hex}")
+    web = _web_client_mock()
+    cfg = retry_config.model_copy(
+        update={
+            "delivery_retry_window_s": 30.0,
+            "delivery_retry_initial_s": 1.0,
+            "delivery_retry_max_s": 1.0,
+        }
+    )
+    worker = DeliveryRetryWorker(
+        redis_client=valkey_client,
+        config=cfg,
+        logger=log,
+        clock=lambda: now[0],
+        auto_start_on_enqueue=False,
+    )
+    app = App(token="xoxb-test", authorize=_authorize)
+    register_handlers(
+        app,
+        web_client=web,
+        redis_client=valkey_client,
+        config=cfg,
+        slack_identity=IDENTITY_NAME,
+        admission=build_admission(cfg, valkey_client),
+        logger=log,
+        identity_client=None,
+        retry_worker=worker,
+    )
+    admission = build_admission(cfg, valkey_client)
+
+    try:
+        if lane_kind == "event":
+            payload = _mention_payload(event_id="EvLegacyCrash1")
+            assert (
+                process_event(
+                    body=payload,
+                    event=payload["event"],
+                    lane="mention",
+                    web_client=web,
+                    redis_client=valkey_client,
+                    config=cfg,
+                    slack_identity=IDENTITY_NAME,
+                    admission=admission,
+                    bot_user_id=BOT_USER_ID,
+                    logger=log,
+                    _retry_worker=worker,
+                )
+                is None
+            )
+        else:
+            action_body = {
+                "type": "block_actions",
+                "trigger_id": "trig-crash-1",
+                "token": "secret-verification-token",
+                "response_url": "https://hooks.slack.com/actions/T1/secret",
+                "api_app_id": APP_ID,
+                "user": {"id": SENDER_ID, "team_id": "T1"},
+                "channel": {"id": CHANNEL_ID},
+                "message": {
+                    "ts": "1700.0001",
+                    "text": "SENSITIVE_ORIGINAL_MESSAGE_TEXT",
+                    "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": "hidden"}}],
+                },
+                "actions": [
+                    {"action_id": "run_cmd", "value": "continue", "action_ts": "1700.0002"}
+                ],
+                "authorizations": [{"user_id": BOT_USER_ID, "is_bot": True}],
+            }
+            assert (
+                process_action(
+                    body=action_body,
+                    web_client=web,
+                    redis_client=valkey_client,
+                    config=cfg,
+                    slack_identity=IDENTITY_NAME,
+                    admission=admission,
+                    bot_user_id=BOT_USER_ID,
+                    logger=log,
+                    _retry_worker=worker,
+                )
+                is None
+            )
+
+        assert worker.store.has_pending((IDENTITY_NAME,))
+        if lane_kind == "action":
+            item_keys = list(valkey_client.scan_iter(f"{cfg.delivery_retry_prefix}item:*"))
+            assert len(item_keys) == 1
+            raw_persisted = str(valkey_client.get(item_keys[0]) or "")
+            assert "secret-verification-token" not in raw_persisted
+            assert "response_url" not in raw_persisted
+            assert "SENSITIVE_ORIGINAL_MESSAGE_TEXT" not in raw_persisted
+
+        # Admission recovers; first enqueue attempt crashes after taking the dedupe claim.
+        admission_server.down = False
+        real_enqueue = handlers_mod.enqueue
+        enqueue_calls = 0
+
+        def crash_once_enqueue(*args: Any, **kwargs: Any) -> str:
+            nonlocal enqueue_calls
+            enqueue_calls += 1
+            if enqueue_calls == 1:
+                raise RuntimeError("crash between claim and enqueue")
+            return real_enqueue(*args, **kwargs)
+
+        monkeypatch.setattr(handlers_mod, "enqueue", crash_once_enqueue)
+        now[0] += 2.0
+        worker.process_due()
+        assert enqueue_calls == 1
+        assert valkey_client.xlen(cfg.stream) == 0
+        assert worker.store.has_pending((IDENTITY_NAME,))
+
+        # Next attempt resumes its own claim and completes delivery once.
+        now[0] += 3.0
+        worker.process_due()
+        assert enqueue_calls == 2
+        assert valkey_client.xlen(cfg.stream) == 1
+        assert not worker.store.has_pending((IDENTITY_NAME,))
+
+        # Duplicate after successful delivery carries channel & bot identity in drop log.
+        with caplog.at_level(logging.INFO, logger=log.name):
+            if lane_kind == "event":
+                assert (
+                    process_event(
+                        body=payload,
+                        event=payload["event"],
+                        lane="mention",
+                        web_client=web,
+                        redis_client=valkey_client,
+                        config=cfg,
+                        slack_identity=IDENTITY_NAME,
+                        admission=admission,
+                        bot_user_id=BOT_USER_ID,
+                        logger=log,
+                        _retry_worker=worker,
+                    )
+                    is None
+                )
+            else:
+                assert (
+                    process_action(
+                        body=action_body,
+                        web_client=web,
+                        redis_client=valkey_client,
+                        config=cfg,
+                        slack_identity=IDENTITY_NAME,
+                        admission=admission,
+                        bot_user_id=BOT_USER_ID,
+                        logger=log,
+                        _retry_worker=worker,
+                    )
+                    is None
+                )
+        dup_logs = [
+            r.getMessage()
+            for r in caplog.records
+            if "dropped inbound slack delivery" in r.getMessage()
+            and "duplicate_delivery" in r.getMessage()
+        ]
+        assert len(dup_logs) == 1
+        assert CHANNEL_ID in dup_logs[0]
+        assert BOT_USER_ID in dup_logs[0]
+        assert APP_ID in dup_logs[0]
+        assert IDENTITY_NAME in dup_logs[0]
+    finally:
+        worker.stop()
+        _drain_bolt(app, shutdown=True)
