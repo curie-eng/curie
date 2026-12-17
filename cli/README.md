@@ -39,6 +39,10 @@ Install all bundled Software Factory workflows into your coding agent with one c
 curie factory skills install --agent codex
 ```
 
+Source builds from this branch also accept `curie software` as an alias for
+`curie factory`, including `curie software quickstart`. Keep using the
+`factory` spelling with a released CLI until the alias is included in a release.
+
 Choose `codex`, `claude-code`, `copilot`, `gemini` (Gemini CLI), or `cursor`.
 By default the skills are installed in the current repository root; outside Git,
 the current directory is used. `--dir DIR` selects exactly an existing directory.

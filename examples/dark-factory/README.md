@@ -69,7 +69,7 @@ does not enforce it, and a different bundle can choose differently.
 ## Inspect a pull request locally
 
 The companion `review-pr` skill runs in the human's existing coding agent.
-Install the local Software Factory skills with `curie factory skills install --agent codex`, or select
+Install the local software development AI co-worker skills with `curie factory skills install --agent codex`, or select
 `claude-code`, `copilot`, `gemini` or `cursor`. It explains components and calls,
 diff and behavior changes, new and regression tests, and guides local manual
 verification. It can publish approved feedback through existing host tools,

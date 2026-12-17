@@ -4,8 +4,8 @@ Curie connects supported agents to shared work. A workspace message or a labelle
 engineering issue enters through a configured integration. The platform
 authenticates the source, records work and authority in its own services, and
 runs an agent bundle in an isolated sandbox. The result returns to the
-originating workspace or work system. The [capability reference](capabilities.md)
-is the source for release status and integration limits; this page explains how
+originating workspace or work system. The [supported workflows](capabilities.md)
+show the product paths; this page explains how
 the platform pieces fit together. For a concise technical review of the system's
 components, boundaries, failure handling, extension points, and evidence, start
 with [Evaluating Curie](evaluating-curie.md).
@@ -34,18 +34,16 @@ separate service that supplies model inference.
 
 Adaptors translate external workspace events into platform requests and
 return replies through the workspace that received the work. The receiving
-route determines which agent and channel identity handle a message. Factory intake instead
-admits an issue from a configured tracker and code host pairing, then follows
+route determines which agent and channel identity handle a message. Issue intake
+admits work from a configured tracker and code host pairing, then follows
 the resulting pull request or merge request.
 
 A connection to one external workspace does not authorize another. Slack
-conversation support is released. Discord has a separate adaptor with limits. The shipped
-AgentMail adaptor currently refuses inbound email because it cannot establish
-sender authentication Curie can verify. There is no supported first party
-Teams channel. Factory support varies by tracker and code host pairing; consult
-[workspaces and integrations](capabilities.md#workspaces-and-integrations)
+conversations and a separately deployed Discord text adapter provide
+communication paths. Engineering work follows the configured tracker and code
+host pairing; consult [workspaces and integrations](capabilities.md#workspaces-and-integrations)
 before selecting one. See [message flow](diagrams/message-flow.md) and the
-[Software Factory overview](software-factory.md) for the two primary paths.
+[software development AI co-worker overview](software-factory.md) for the two primary paths.
 
 ## Authentication, authorization, and synchronization
 
@@ -57,12 +55,9 @@ the namespace where that workspace's native user ID is meaningful. An agent can
 name separate invocation and approver teams; the API checks current membership
 when a supported path invokes the agent or resolves an approval.
 
-These are scoped mechanisms, not a promise that every external workspace
-actor resolves to one person. The current account link resolver has a Slack realization;
-email resolution requires both an authenticated sender and a link in an IdP
-governed domain, while the shipped AgentMail inbound path remains unavailable.
-Factory tracker admission and code host publication use their own
-service specific authority checks. A bot identity by itself does not prove a shared human
+The current account link resolver supports Slack. Tracker admission and code
+host publication use their own service-specific authority checks. A bot identity
+by itself does not prove a shared human
 identity. See the [identity design](adr/0220-one-identity-provider-decides-who-may-invoke-and-approve-on-every-channel.md),
 [namespace design](adr/0198-identity-links-live-in-provider-identity-namespaces.md),
 and [administrator guidance](administering-co-workers.md#bind-workspaces-and-credentials-deliberately).
@@ -71,9 +66,8 @@ and [administrator guidance](administering-co-workers.md#bind-workspaces-and-cre
 
 The platform can load agent facts across that agent's bindings and channel
 facts for the current binding. Memory writes require enabled tools and scoped
-credentials. This does not copy complete conversations across channels or
-automatically extract facts from every turn. Factory issue, review and CI state
-is durable work item state, distinct from memory facts. See the
+credentials. Issue, review and CI state is durable work item state, distinct
+from memory facts. See the
 [memory contract](interfaces/memory/INTERFACE.md) and
 [memory administration](administering-co-workers.md#govern-what-is-remembered).
 
@@ -89,11 +83,10 @@ than the factory sandbox.
 Operators select implementation and reviewer models explicitly. Supported
 routes include Anthropic, OpenRouter, compatible provider endpoints and opt in
 local Ollama, subject to endpoint compatibility and allowed egress. The
-harness interface permits future extensions, but arbitrary agent runtimes and
-automatic model choice by task complexity are not supported promises. See
+harness interface defines the runtime extension point. See
 [execution architecture](../ARCHITECTURE.md#one-worker-two-hidden-seams-substrate-and-transport),
 [model providers](interfaces/model-provider/INTERFACE.md), and
-[existing agent limits](capabilities.md#existing-agents-and-models).
+[agent adoption](capabilities.md#existing-agents-and-models).
 
 ## Controls
 
@@ -105,16 +98,15 @@ the local quickstart opts into automatic initial publication. Neither mode
 merges the resulting pull request.
 
 Administrators can configure model roles, execution bounds and memory writes.
-The current USD budget field is a session ceiling passed to the SDK, not an
-aggregate daily ledger. Work item views expose status, CI outcomes, usage and
-estimated model cost. A pull request, passing checks or an estimate does not
-establish accepted work or measured return on investment. Those conclusions
-require a defined cohort, model service billing reconciliation and human effort.
+The current USD budget field sets a session ceiling in the SDK. Work item views
+expose status, CI outcomes, usage and estimated model cost. Assessing developer
+attention saved calls for accepted outcomes, model service billing reconciliation,
+and measured human effort.
 See [approvals](approvals.md), [factory review and publication](software-factory.md#what-review-and-publication-enforce),
 [budget limits](administering-co-workers.md#configure-model-roles-and-bounded-runs),
 and [outcome measurement](guides/measuring-factory-outcomes.md).
 
-## One Software Factory run
+## One software development AI co-worker run
 
 1. A permitted person labels a bounded issue in a configured tracker. Factory
    intake verifies the installation, repository or project policy, and sender
