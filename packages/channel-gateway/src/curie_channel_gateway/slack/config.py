@@ -68,6 +68,7 @@ from curie_internal.identity_context import CanonicalUUID
 from curie_internal.keyspace import (
     ADMISSION_KEY_PREFIX_DEFAULT,
     DEDUPE_KEY_PREFIX_DEFAULT,
+    DELIVERY_RETRY_KEY_PREFIX_DEFAULT,
     THREAD_CONTEXT_KEY_PREFIX_DEFAULT,
 )
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -183,6 +184,30 @@ class DispatcherConfig(BaseSettings):
     )
     dedupe_ttl_seconds: int = Field(
         default=3600, validation_alias="CURIE_DEDUPE_TTL_SECONDS"
+    )
+    # Bounded durable retry in Valkey for inbound Slack deliveries paused only
+    # because admission or the platform API is unavailable.
+    delivery_retry_prefix: str = Field(
+        default=DELIVERY_RETRY_KEY_PREFIX_DEFAULT,
+        validation_alias="CURIE_DELIVERY_RETRY_PREFIX",
+    )
+    delivery_retry_window_s: float = Field(
+        default=180.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="CURIE_DELIVERY_RETRY_WINDOW_SECONDS",
+    )
+    delivery_retry_initial_s: float = Field(
+        default=2.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="CURIE_DELIVERY_RETRY_INITIAL_SECONDS",
+    )
+    delivery_retry_max_s: float = Field(
+        default=30.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="CURIE_DELIVERY_RETRY_MAX_SECONDS",
     )
 
     # Platform API for the approval click-to-resolve flow (#246). Defaults match

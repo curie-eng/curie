@@ -282,6 +282,7 @@ class AdmissionGate:
         callers: Iterable[str],
         slack: dict[str, Any] | None = None,
         on_connect: Callable[[str], None] | None = None,
+        honor_backoff: bool = True,
     ) -> DropReason | None:
         """Use cached authority only under a currently verified stable fence.
 
@@ -300,7 +301,7 @@ class AdmissionGate:
             if self._generation() == generation:
                 return _final(cached)
             return self._fresh_refusal(address, adapter, ids, slack, on_connect)
-        if self._backing_off(generation):
+        if honor_backoff and self._backing_off(generation):
             if self._generation() == generation:
                 return self._stale_verdict(keys)
             return self._fresh_refusal(address, adapter, ids, slack, on_connect)

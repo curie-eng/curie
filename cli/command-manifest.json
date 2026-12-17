@@ -11491,7 +11491,10 @@
       ]
     },
     {
-      "about": "Set up a Software Factory or install its local skills",
+      "about": "Set up a software development co-worker or install its local skills",
+      "aliases": [
+        "software"
+      ],
       "hidden": false,
       "name": "factory",
       "subcommands": [

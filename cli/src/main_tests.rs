@@ -2602,7 +2602,12 @@ fn quickstart_multi_repo_clap_splits_a_comma_list() {
         repos(&["curie", "factory", "quickstart", "--repo", "a/x"]),
         vec!["a/x".to_string()]
     );
+    assert_eq!(
+        repos(&["curie", "software", "quickstart", "--repo", "a/x"]),
+        vec!["a/x".to_string()]
+    );
     assert!(try_parse_from(["curie", "factory", "quickstart"]).is_err());
+    assert!(try_parse_from(["curie", "software", "quickstart"]).is_err());
 }
 
 #[test]

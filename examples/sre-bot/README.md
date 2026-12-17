@@ -1,7 +1,7 @@
 # SRE bot example
 
 The SRE co-worker is a second use case of the same Curie platform behind the
-[Software Factory](../../docs/software-factory.md). Ask it to investigate an
+[software development AI co-worker](../../docs/software-factory.md). Ask it to investigate an
 operational problem in a connected workspace, inspect the evidence it gathers,
 and review its proposed action. Reads can run immediately; Kubernetes mutations
 require a fresh human approval. After an approved action, the agent can inspect
