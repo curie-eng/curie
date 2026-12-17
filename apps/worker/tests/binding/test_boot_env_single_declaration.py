@@ -394,6 +394,10 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_CONNECTOR_APP_NAME",
         "CURIE_RUNNER_IMAGE",
         "CURIE_SANDBOX_SUBSTRATE",
+        # Local filesystem vs S3 object-store selection (#6323), read by the
+        # curie-api and curie-worker processes only. Never injected into a sandbox.
+        "CURIE_OBJECT_STORE",
+        "CURIE_OBJECT_STORE_PATH",
         # Kubernetes quota admission policy, read by run._substrate_config from
         # the worker's env for the substrate. Never a sandbox boot key.
         "CURIE_SANDBOX_ADMISSION",

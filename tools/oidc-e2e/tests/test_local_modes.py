@@ -349,13 +349,18 @@ def assert_isolated(config: Mapping[str, Any], values: Mapping[str, str]) -> Non
     require(build_args.get("BASE_TAG") == tag, "the worker build BASE_TAG is not the image tag")
 
     allowed = {int(values[name]) for name in oidc_e2e.LOCAL_PORT_VARIABLES}
+    expected = (
+        allowed
+        if "rustfs" in services
+        else allowed - {int(values["CURIE_LOCAL_OIDC_S3_PORT"])}
+    )
     published: set[int] = set()
     for name, service in services.items():
         for port in service.get("ports") or []:
             require(port.get("host_ip") == "127.0.0.1", f"{name} publishes beyond loopback")
             require(int(port["published"]) in allowed, f"{name} publishes a port not in the file")
             published.add(int(port["published"]))
-    require(published == allowed, "a host port of the env file is not published")
+    require(published == expected, "a host port of the env file is not published")
     api_ports = {
         (int(port["published"]), int(port["target"])) for port in services["curie-api"]["ports"]
     }

@@ -101,7 +101,7 @@ from .remediation_forward import (
 from .remediation_limits import outcome_written, release_reservation
 from .remediation_predicate import SATISFIED, SUCCESSFUL_SAMPLES, evaluate_sample
 from .remediation_reads import OBSERVE_TOOL, ReadRefused, scheduled_read
-from .storage import BundleStore, ObjectStore
+from .storage import ObjectStore, build_bundle_store
 
 logger = logging.getLogger(__name__)
 
@@ -260,7 +260,7 @@ async def independence_refusal(
         return NOT_INDEPENDENT
     try:
         connectors = await _in_force_connectors(
-            session, store or BundleStore(get_settings()), agent_id
+            session, store or build_bundle_store(get_settings()), agent_id
         )
     except _Unreadable:
         return NOT_INDEPENDENT

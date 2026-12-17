@@ -277,9 +277,9 @@ def test_invariants_preserved_from_dev():
     assert "x-core-profiles: &core_profiles [core, full]" in out
     assert "x-ui-profiles: &ui_profiles [ui, full]" in out
     assert "x-observability-profiles: &observability_profiles [observability, full]" in out
-    assert out.count("profiles: *core_profiles") == 10
+    assert out.count("profiles: *core_profiles") == 7
     assert out.count("profiles: *ui_profiles") == 1
-    assert out.count("profiles: *observability_profiles") == 5
+    assert out.count("profiles: *observability_profiles") == 8
 
     # No service is added or dropped by the transforms.
     assert service_names(out) == service_names(DEV_TEXT)

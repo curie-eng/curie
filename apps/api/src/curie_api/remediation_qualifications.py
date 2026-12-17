@@ -85,7 +85,7 @@ from .remediation_verifier import (
     VERIFIED,
     independence_refusal,
 )
-from .storage import BundleStore, ObjectStore
+from .storage import ObjectStore, build_bundle_store
 
 logger = logging.getLogger(__name__)
 
@@ -206,7 +206,7 @@ async def qualification_refusal(
     ):
         return QUALIFICATION_MISSING
     digest = await in_force_connector_digest(
-        session, store or BundleStore(get_settings()), agent_id, record.connector
+        session, store or build_bundle_store(get_settings()), agent_id, record.connector
     )
     if digest != record.connector_digest:
         return QUALIFICATION_STALE

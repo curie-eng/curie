@@ -68,7 +68,7 @@ from .remediation_approvals import (
     route_card_channel,
 )
 from .remediation_forward import POLICY_AUTHORITY, declared_action, policy_generation
-from .storage import BundleStore, ObjectStore
+from .storage import ObjectStore, build_bundle_store
 
 logger = logging.getLogger(__name__)
 
@@ -331,7 +331,7 @@ async def escalate(
     )
     undo_approval_id = (
         await _offer_undo(
-            session, store or BundleStore(get_settings()), nomination, action,
+            session, store or build_bundle_store(get_settings()), nomination, action,
             identity_runtime=identity_runtime,
         )
         if action is not None and action.agent_id == nomination.agent_id

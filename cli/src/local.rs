@@ -139,8 +139,12 @@ const ENDPOINTS: &[(&str, &str, EndpointTier)] = &[
         "localhost:28123",
         EndpointTier::Observability,
     ),
-    ("RustFS S3", "localhost:29000", EndpointTier::Core),
-    ("RustFS console", "localhost:29001", EndpointTier::Core),
+    ("RustFS S3", "localhost:29000", EndpointTier::Observability),
+    (
+        "RustFS console",
+        "localhost:29001",
+        EndpointTier::Observability,
+    ),
     ("OTel gRPC", "localhost:24317", EndpointTier::Observability),
     ("OTel HTTP", "localhost:24318", EndpointTier::Observability),
 ];
@@ -1759,6 +1763,11 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
         }
     }
     ui.note(&stack_key_note(&stack.path));
+    if o.observability {
+        ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume); RustFS is running for Langfuse and optional S3-backed features.");
+    } else {
+        ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume). Pass --observability to also start RustFS, ClickHouse, Langfuse, and the OTel Collector.");
+    }
     let endpoints = advertised_endpoints(&o.resources, o.minimal, o.observability);
     Ok(LocalUpOutput::Up {
         endpoints,
@@ -3717,9 +3726,6 @@ mod tests {
     const CORE_SERVICES: &[&str] = &[
         "postgres",
         "valkey",
-        "rustfs-perms",
-        "rustfs",
-        "rustfs-init",
         "curie-migrate",
         "curie-api",
         "curie-worker",
@@ -3730,8 +3736,11 @@ mod tests {
     /// The 1 service that must carry `profiles: *ui_profiles`.
     const UI_SERVICES: &[&str] = &["curie-ui"];
 
-    /// The 5 services that must carry `profiles: *observability_profiles`.
+    /// The 8 services that must carry `profiles: *observability_profiles`.
     const OBSERVABILITY_SERVICES: &[&str] = &[
+        "rustfs-perms",
+        "rustfs",
+        "rustfs-init",
         "clickhouse",
         "langfuse-worker",
         "langfuse-web",
@@ -3837,30 +3846,14 @@ mod tests {
             .into_iter()
             .map(|(label, _)| label)
             .collect();
-        assert_eq!(
-            minimal,
-            vec![
-                "Curie API",
-                "Postgres",
-                "Valkey",
-                "RustFS S3",
-                "RustFS console",
-            ]
-        );
+        assert_eq!(minimal, vec!["Curie API", "Postgres", "Valkey"]);
         let default_ep: Vec<String> = advertised_endpoints(&resources, false, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         assert_eq!(
             default_ep,
-            vec![
-                "Curie API",
-                "Curie Console",
-                "Postgres",
-                "Valkey",
-                "RustFS S3",
-                "RustFS console",
-            ]
+            vec!["Curie API", "Curie Console", "Postgres", "Valkey"]
         );
         let obs_ep: Vec<String> = advertised_endpoints(&resources, false, true)
             .into_iter()
@@ -3868,6 +3861,8 @@ mod tests {
             .collect();
         assert!(obs_ep.iter().any(|l| l == "Langfuse UI"));
         assert!(obs_ep.iter().any(|l| l == "ClickHouse HTTP"));
+        assert!(obs_ep.iter().any(|l| l == "RustFS S3"));
+        assert!(obs_ep.iter().any(|l| l == "RustFS console"));
         assert!(obs_ep.iter().any(|l| l == "Curie Console"));
         let minimal_obs_ep: Vec<String> = advertised_endpoints(&resources, true, true)
             .into_iter()

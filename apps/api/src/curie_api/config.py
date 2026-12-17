@@ -435,6 +435,14 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     bundle_bucket: str = "curie-bundles"
+    object_store: Literal["s3", "filesystem"] = Field(
+        default="s3",
+        validation_alias="CURIE_OBJECT_STORE",
+    )
+    object_store_path: str = Field(
+        default="",
+        validation_alias="CURIE_OBJECT_STORE_PATH",
+    )
     # Bundle ingestion bounds (ADR-0059 decision 3). Three independent caps:
     # - bundle_upload_max_bytes gates the raw upload body, enforced before it
     #   is fully read into memory (routers/bundles.py's `_read_bounded_upload`,
@@ -1907,6 +1915,15 @@ class Settings(BaseSettings):
         gt=0,
         validation_alias="CURIE_HOOK_CLAIM_LEASE_S",
     )
+
+    @model_validator(mode="after")
+    def _filesystem_object_store_requires_path(self) -> "Settings":
+        """Fail closed when filesystem bundle storage has no root directory."""
+        if self.object_store == "filesystem" and not self.object_store_path.strip():
+            raise ValueError(
+                "CURIE_OBJECT_STORE=filesystem requires a non-empty CURIE_OBJECT_STORE_PATH"
+            )
+        return self
 
     @model_validator(mode="after")
     def _hook_claim_lease_covers_the_budget(self) -> "Settings":
