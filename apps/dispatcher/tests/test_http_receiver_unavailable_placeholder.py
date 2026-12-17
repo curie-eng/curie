@@ -23,6 +23,7 @@ from .test_http_receiver_dispatch import (
     UNAVAILABLE_TEXT,
     _answering,
     _deliver_selected,
+    _short_retry_config,
 )
 
 DEFINITE = "identity_authority_unavailable"
@@ -74,9 +75,10 @@ def test_channel_mention_placeholder_becomes_the_unavailable_sentence(
     api()
     rig = HttpRig(_answering(503, DEFINITE))
     body, _event = channel_native()
-    web = _deliver_selected(config, redis_client, rig, body)
+    cfg = _short_retry_config(config)
+    web = _deliver_selected(cfg, redis_client, rig, body, wait_retries=True)
     web.chat_postMessage.assert_called_once_with(
-        channel=CHANNEL, thread_ts="1700.0001", text=config.placeholder_text,
+        channel=CHANNEL, thread_ts="1700.0001", text=cfg.placeholder_text,
     )
     web.chat_update.assert_called_once_with(
         channel=CHANNEL, ts=PLACEHOLDER_TS, text=UNAVAILABLE_TEXT,
@@ -93,9 +95,12 @@ def test_direct_message_placeholder_becomes_the_unavailable_sentence(
     module = api()
     rig = HttpRig(_answering(503, DEFINITE))
     body, _event = dm_native()
-    web = _deliver_selected(config, redis_client, rig, body, bindings=dm_bindings(module))
+    cfg = _short_retry_config(config)
+    web = _deliver_selected(
+        cfg, redis_client, rig, body, bindings=dm_bindings(module), wait_retries=True,
+    )
     assert web.chat_postMessage.call_args_list == [
-        call(channel=DM_CHANNEL, thread_ts="1700.0004", text=config.placeholder_text),
+        call(channel=DM_CHANNEL, thread_ts="1700.0004", text=cfg.placeholder_text),
     ]
     web.chat_update.assert_called_once_with(
         channel=DM_CHANNEL, ts=PLACEHOLDER_TS, text=UNAVAILABLE_TEXT,
@@ -121,7 +126,8 @@ def test_any_other_unavailable_keeps_criterion_27(
     api()
     rig = HttpRig(handler)
     body, _event = channel_native()
-    web = _deliver_selected(config, redis_client, rig, body)
+    cfg = _short_retry_config(config)
+    web = _deliver_selected(cfg, redis_client, rig, body, wait_retries=True)
     web.chat_update.assert_not_called()
     web.chat_delete.assert_not_called()
     web.chat_postEphemeral.assert_called_once_with(
@@ -144,7 +150,8 @@ def test_a_failed_edit_falls_back_to_criterion_27s_notice(
 
     rig = HttpRig(handler)
     body, _event = channel_native()
-    web = _deliver_selected(config, redis_client, rig, body)
+    cfg = _short_retry_config(config)
+    web = _deliver_selected(cfg, redis_client, rig, body, wait_retries=True)
     web.chat_update.assert_called_once()
     web.chat_postEphemeral.assert_called_once_with(
         channel=CHANNEL, user=SENDER, thread_ts="1700.0001", text=UNAVAILABLE_TEXT,
@@ -161,17 +168,20 @@ def test_a_redelivered_event_deletes_its_own_placeholder_instead_of_a_second_not
     rig = HttpRig(_answering(503, DEFINITE))
     first, _event = channel_native()
     again, _event = channel_native()
+    cfg = _short_retry_config(config)
     web = _deliver_selected(
-        config, redis_client, rig, first, again, placeholders=(PLACEHOLDER_TS, "556.000"),
+        cfg, redis_client, rig, first, again,
+        placeholders=(PLACEHOLDER_TS, "556.000"), wait_retries=True,
     )
-    assert len(rig.requests) == 2
-    # Bolt's listener pool may run the two deliveries in either order: one
-    # placeholder becomes the notice and the other is deleted.
-    edited = [(c.kwargs["channel"], c.kwargs["ts"]) for c in web.chat_update.call_args_list]
-    deleted = [(c.kwargs["channel"], c.kwargs["ts"]) for c in web.chat_delete.call_args_list]
-    assert len(edited) == len(deleted) == 1
-    assert sorted(edited + deleted) == [(CHANNEL, PLACEHOLDER_TS), (CHANNEL, "556.000")]
-    assert web.chat_update.call_args.kwargs["text"] == UNAVAILABLE_TEXT
+    # The redelivered retry is deduplicated before posting a second placeholder,
+    # and the single queued entry gives up once into its placeholder.
+    assert web.chat_postMessage.call_args_list == [
+        call(channel=CHANNEL, thread_ts="1700.0001", text=cfg.placeholder_text),
+    ]
+    web.chat_update.assert_called_once_with(
+        channel=CHANNEL, ts=PLACEHOLDER_TS, text=UNAVAILABLE_TEXT,
+    )
+    web.chat_delete.assert_not_called()
     web.chat_postEphemeral.assert_not_called()
     rig.closed()
 
@@ -200,7 +210,9 @@ def test_real_identity_denial_keeps_the_access_message(
     api()
     unavailable = HttpRig(_answering(503, DEFINITE))
     body, _event = channel_native()
-    web = _deliver_selected(config, redis_client, unavailable, body)
+    web = _deliver_selected(
+        _short_retry_config(config), redis_client, unavailable, body, wait_retries=True,
+    )
     web.chat_update.assert_called_once_with(
         channel=CHANNEL, ts=PLACEHOLDER_TS, text=UNAVAILABLE_TEXT,
     )

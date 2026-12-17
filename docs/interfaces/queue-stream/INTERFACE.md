@@ -171,6 +171,7 @@ The complete runs capable producer set is:
 | Producer | Append sites | Purpose |
 |---|---|---|
 | `packages/curie-internal/src/curie_internal/turn_queue.py::enqueue` | Python `xadd` | Dispatcher intake after the event claim and placeholder |
+| `packages/channel-gateway/src/curie_channel_gateway/slack/handlers.py` | Lua `_ATOMIC_RETRY_ENQUEUE_LUA` | Atomic retry stream append with active lease fence check, dedupe claim promotion, and recorded placeholder cleanup |
 | `apps/api/src/curie_api/delivery.py` | Both `XADD` branches in `_ENQUEUE_SCRIPT` | Owner checked channel, hook, and review intake, with optional metadata |
 | `apps/api/src/curie_api/resumequeue.py::ResumeQueue.enqueue` | Python `xadd` | Approval resume |
 | `apps/api/src/curie_api/workitem_reconciler.py::WorkItemReconciler._xadd` | Direct Python append, retry append, and Lua `_MARK_AND_XADD` | WorkItem execute, terminate, and reconciliation wakes |

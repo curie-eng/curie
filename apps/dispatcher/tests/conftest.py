@@ -26,6 +26,7 @@ import pytest
 import redis
 from curie_channel_gateway.slack.approval_actions import ResolveOutcome
 from curie_channel_gateway.slack.config import DispatcherConfig
+from curie_channel_gateway.slack.delivery_retry import stop_delivery_retry_workers
 from curie_test_support.valkey import (
     VALKEY_HOST as _VALKEY_HOST,
 )
@@ -305,11 +306,14 @@ def config(
         # test gets its own prefix: tests reuse the same example channel, bot
         # and timestamps, and must never read each other's cached roots.
         thread_context_cache_prefix=f"test:curie:thread-context:{token}:",
+        delivery_retry_prefix=f"test:curie:delivery-retry:{token}:",
     )
     yield cfg
+    stop_delivery_retry_workers(prefix=cfg.delivery_retry_prefix)
     keys = list(redis_client.scan_iter(f"test:curie:dedupe:{token}:*"))
     keys.extend(redis_client.scan_iter(f"test:curie:admission:{token}:*"))
     keys.extend(redis_client.scan_iter(f"test:curie:thread-context:{token}:*"))
+    keys.extend(redis_client.scan_iter(f"test:curie:delivery-retry:{token}:*"))
     keys.append(cfg.stream)
     if keys:
         redis_client.delete(*keys)
