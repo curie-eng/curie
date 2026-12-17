@@ -211,6 +211,10 @@ priorityClasses:
 # ---------------------------------------------------------------------------
 langfuse:
   deploy: true
+  # Set disabled: true alongside deploy: false (and an empty host) to run
+  # without Langfuse at all (no Langfuse pods, empty LANGFUSE_HOST on api and
+  # worker). Conflicts with deploy: true or a non-empty host.
+  disabled: false
   # Langfuse writes every ingested event to <rustfs.bucket>/events/ and never
   # deletes it after ingest; ClickHouse keeps the trace. Each trace costs about
   # three inodes on the RustFS volume, and on a long-lived install those

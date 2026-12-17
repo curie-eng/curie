@@ -70,6 +70,15 @@ impl ClusterTargetSources {
 /// decision 4, #3243). The chart template owns the grant itself.
 pub(crate) const E2E_CONNECTOR_IDENTITY_SET: &str = "e2eConnectorIdentity.enabled=true";
 
+/// Helm value overrides applied by `curie cluster up --no-observability`.
+pub(crate) const NO_OBSERVABILITY_SETS: [&str; 5] = [
+    "langfuse.deploy=false",
+    "langfuse.disabled=true",
+    "clickhouse.deploy=false",
+    "otelCollector.deploy=false",
+    "otelCollector.telemetryDisabled=true",
+];
+
 pub(crate) fn cluster_action_target(action: &ClusterAction) -> (Option<&str>, Option<&str>) {
     match action {
         ClusterAction::Console {

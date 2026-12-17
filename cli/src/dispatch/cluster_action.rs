@@ -76,6 +76,7 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             release,
             chart,
             no_expose,
+            no_observability,
             adopt,
             fake_model,
             model,
@@ -91,7 +92,16 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             e2e_connector_identity,
         } => {
             let file_values = ops::load_values_files(&values_files).await?;
-            let mut set = set;
+            let mut set = if no_observability {
+                let mut combined: Vec<String> = NO_OBSERVABILITY_SETS
+                    .iter()
+                    .map(|entry| (*entry).to_string())
+                    .collect();
+                combined.extend(set);
+                combined
+            } else {
+                set
+            };
             if forward_only {
                 set.push("api.migrate.forwardOnly=true".to_string());
             }

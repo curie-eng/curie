@@ -2934,6 +2934,11 @@ export const commandManifest = {
               "positional": false
             },
             {
+              "id": "no_observability",
+              "long": "no-observability",
+              "positional": false
+            },
+            {
               "id": "adopt",
               "long": "adopt",
               "positional": false

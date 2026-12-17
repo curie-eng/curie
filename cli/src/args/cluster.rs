@@ -471,6 +471,10 @@ pub(crate) enum ClusterAction {
         /// Keep the UI and Langfuse services ClusterIP instead of NodePort.
         #[arg(long)]
         no_expose: bool,
+        /// Skip deploying the observability stack (Langfuse, ClickHouse, and
+        /// the OpenTelemetry Collector) for a lighter cluster footprint.
+        #[arg(long)]
+        no_observability: bool,
         /// Adopt a pre-existing namespace that already has its own labels or
         /// objects. Without this, such a namespace is refused. The adoption is
         /// recorded on the namespace (curietech.ai/adopted-by, adopted-in, and

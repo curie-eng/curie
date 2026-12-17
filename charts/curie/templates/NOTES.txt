@@ -3,6 +3,8 @@ Curie umbrella chart installed as release "{{ .Release.Name }}" in namespace "{{
 Components deployed:
 {{- if .Values.langfuse.deploy }}
   - Langfuse web + worker (v{{ .Values.langfuse.image.tag }})
+{{- else if .Values.langfuse.disabled }}
+  - Langfuse: disabled (traces, global metrics, and UI eval matrix unavailable)
 {{- else }}
   - Langfuse: BYO at {{ include "curie.langfuse.url" . }}
 {{- end }}
@@ -25,6 +27,8 @@ Components deployed:
 {{- end }}
 {{- end }}
   - ClickHouse ({{ include "curie.image" (dict "repository" .Values.clickhouse.image.repository "tag" .Values.clickhouse.image.tag "digest" .Values.clickhouse.image.digest) }}){{ if $sse42 }}  [SSE4.2-safe override]{{ else }}  [AVX required] on x86; not required on native ARM64{{ end }}
+{{- else if .Values.langfuse.disabled }}
+  - ClickHouse: disabled
 {{- else }}
   - ClickHouse: BYO at {{ .Values.clickhouse.host }}
 {{- end }}

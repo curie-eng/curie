@@ -536,7 +536,7 @@ spec:
               value: {{ include "curie.codeHostTrust.path" . | quote }}
             {{- end }}
             - name: LANGFUSE_HOST
-              value: {{ include "curie.langfuse.url" . }}
+              value: {{ include "curie.langfuse.url" . | quote }}
             - name: LANGFUSE_PUBLIC_KEY
               value: {{ .Values.langfuse.init.projectPublicKey | quote }}
             - name: LANGFUSE_SECRET_KEY
