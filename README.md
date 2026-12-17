@@ -45,12 +45,14 @@ acceptable pull request or merge request. Read the
 
 ## Improve with human judgment
 
-Review feedback may become a proposed repository rule. An authorized person
-accepts it before it can affect later work; Curie pins the accepted rules to
-each new work item. Bundle evals let people compare behavior and estimated
-cost across versions and models, then decide what to deploy. See
-[governed memory](docs/governed-memory.md) and
-[eval-informed improvement](docs/guides/eval-informed-improvement.md).
+Human judgment guides how Curie improves from completed work and evaluations.
+
+- **Rules from review feedback:** Review feedback may become a proposed
+  repository rule. An authorized person accepts it before it affects later work;
+  Curie pins accepted rules to each new work item. See [governed memory](docs/governed-memory.md).
+- **Eval-informed choices:** Bundle evals let people compare behavior and
+  estimated cost across versions and models, then decide what to deploy. See
+  [eval-informed improvement](docs/guides/eval-informed-improvement.md).
 
 ## Try Curie
 
