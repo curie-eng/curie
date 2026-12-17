@@ -1008,6 +1008,14 @@ class Settings(BaseSettings):
     # namespace are both bounded. Sizes are the serialized-JSON byte length.
     state_max_value_bytes: int = 64 * 1024  # 64 KiB per value
     state_max_namespace_bytes: int = 1024 * 1024  # 1 MiB per (agent, namespace)
+    # Hosted connector durable state limits (ADR 0311). Each hosted connector
+    # gets one isolated namespace backed by the same JSONB table, with a larger
+    # per-namespace byte budget and a per-registration Valkey request rate cap.
+    state_connector_max_namespace_bytes: int = Field(
+        default=16 * 1024 * 1024, gt=0
+    )  # 16 MiB per (agent, connector) namespace
+    state_connector_rate_limit: int = Field(default=120, gt=0)
+    state_connector_rate_window_seconds: int = Field(default=60, gt=0)
     # Conversation transcripts (ADR-0170, #3070) live in their own table, capped
     # per thread with no agent-wide total, so many threads never share a budget.
     # The runner bounds each turn to this cap less its append reserve and

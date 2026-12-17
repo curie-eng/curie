@@ -13,6 +13,7 @@ import math
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Annotated, cast
 
 from curie_connector_auth import ProofRefused
@@ -58,10 +59,12 @@ from ..schemas.connectors import (
     ApprovalRedemptionResponse,
     ApprovalWithdrawalRequest,
     ApprovalWithdrawalResponse,
+    ConnectorStateTokenOut,
     PeerExchangeRequest,
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
 )
+from . import state as state_router
 
 router = APIRouter(prefix="/v1/connector-proofs", tags=["connector proofs"])
 internal_router = APIRouter(
@@ -337,6 +340,18 @@ def _peer_unauthorized() -> HTTPException:
     )
 
 
+def _extract_peer_credential_digest(request: Request) -> str:
+    """Extract and digest ``Authorization: Bearer`` after verifying HTTPS."""
+    _require_https(request)
+    values = request.headers.getlist("Authorization")
+    if len(values) != 1 or not values[0].startswith(_BEARER_PREFIX):
+        raise _peer_unauthorized()
+    try:
+        return peer_credential_sha256(values[0][len(_BEARER_PREFIX) :])
+    except ValueError:
+        raise _peer_unauthorized() from None
+
+
 async def _authenticate_peer_caller(
     request: Request, session: SessionDep
 ) -> HostedConnectorRegistration:
@@ -345,14 +360,7 @@ async def _authenticate_peer_caller(
     Refuses cleartext HTTP with 403 ``https_required`` and a missing, repeated,
     malformed or unknown bearer with 401 before any body parsing.
     """
-    _require_https(request)
-    values = request.headers.getlist("Authorization")
-    if len(values) != 1 or not values[0].startswith(_BEARER_PREFIX):
-        raise _peer_unauthorized()
-    try:
-        digest = peer_credential_sha256(values[0][len(_BEARER_PREFIX) :])
-    except ValueError:
-        raise _peer_unauthorized() from None
+    digest = _extract_peer_credential_digest(request)
     caller = await crud_hosted_connectors.get_registration_by_peer_credential(session, digest)
     if caller is None:
         raise _peer_unauthorized()
@@ -360,6 +368,53 @@ async def _authenticate_peer_caller(
 
 
 PeerCallerDep = Annotated[HostedConnectorRegistration, Depends(_authenticate_peer_caller)]
+
+
+@router.post("/state-token", response_model=ConnectorStateTokenOut)
+async def refresh_connector_state_token(
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> ConnectorStateTokenOut:
+    """Self-refresh a 1-hour ``state.connector`` token using the connector's peer credential.
+
+    Amends ADR 0297 per ADR 0311: requires verified HTTPS and ``Authorization: Bearer``
+    matching ``HostedConnectorRegistration.peer_credential_sha256``, locks the registration
+    row with ``FOR UPDATE`` + ``populate_existing`` before re-checking the digest, effective
+    proof requirement, and active hosted admission (``admitted_agents is not None``), and
+    mints a short-lived token bound to the locked row's ``state_token_generation``.
+    """
+    digest = _extract_peer_credential_digest(request)
+    caller = await crud_hosted_connectors.get_registration_by_peer_credential(session, digest)
+    if caller is None:
+        raise _peer_unauthorized()
+    row = await crud_hosted_connectors.lock_registration_by_id(session, caller.id)
+    if row is None or row.peer_credential_sha256 != digest:
+        raise _peer_unauthorized()
+    settings = get_settings()
+    if not (settings.connector_proof_required or row.proof_required) or row.admitted_agents is None:
+        raise _refused("binding_mismatch")
+    token, credential_id, exp = state_router.mint_connector_state_token(
+        api_key=settings.api_key,
+        agent_id=row.agent_id,
+        connector=row.connector,
+        registration_id=row.id,
+        generation=row.state_token_generation,
+        ttl_s=state_router.CONNECTOR_STATE_SELF_REFRESH_TTL_S,
+    )
+    out = ConnectorStateTokenOut(
+        token=token,
+        credential_id=credential_id,
+        agent_id=row.agent_id,
+        connector=row.connector,
+        registration_id=row.id,
+        namespace=state_router.connector_namespace(row.connector),
+        generation=row.state_token_generation,
+        expires_at=datetime.fromtimestamp(exp, tz=UTC),
+    )
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return out
 
 
 @router.post("/peer-exchange", response_model=WorkloadExchangeResponse)

@@ -362,6 +362,8 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/connectors/{connector}",
     "/agents/{agent_id}/connectors/{connector}/proxy-key",
     "/agents/{agent_id}/connectors/{connector}/peer-credential",
+    "/agents/{agent_id}/connectors/{connector}/state-token",
+    "/agents/{agent_id}/connectors/{connector}/state-token/revoke",
     "/agents/{agent_id}/cost",
     "/agents/{agent_id}/factory-autonomy",
     "/agents/{agent_id}/factory-autonomy/default",
@@ -624,6 +626,7 @@ _HTTP_OPERATIONS = [
     "/v1/connector-proofs/approval-withdrawal",
     "/v1/connector-proofs/approval-grant-status",
     "/v1/connector-proofs/peer-exchange",
+    "/v1/connector-proofs/state-token",
     "/v1/internal/connector-proofs/approval-grants",
     # Forge credential health (#4630).
     "/forges/credentials/health",

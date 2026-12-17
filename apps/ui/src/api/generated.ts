@@ -679,6 +679,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/connectors/{connector}/state-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint Agent Connector State Token
+         * @description Mint one ``state.connector`` token scoped to an actively hosted connector (ADR 0311).
+         */
+        post: operations["mint_agent_connector_state_token_agents__agent_id__connectors__connector__state_token_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/state-token/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Agent Connector State Tokens
+         * @description Revoke one connector state token or all tokens via generation bump (ADR 0311).
+         */
+        post: operations["revoke_agent_connector_state_tokens_agents__agent_id__connectors__connector__state_token_revoke_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/cost": {
         parameters: {
             query?: never;
@@ -4068,6 +4108,32 @@ export interface paths {
          *     parent. A peer token is never exchanged again (no second hop).
          */
         post: operations["exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/state-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Connector State Token
+         * @description Self-refresh a 1-hour ``state.connector`` token using the connector's peer credential.
+         *
+         *     Amends ADR 0297 per ADR 0311: requires verified HTTPS and ``Authorization: Bearer``
+         *     matching ``HostedConnectorRegistration.peer_credential_sha256``, locks the registration
+         *     row with ``FOR UPDATE`` + ``populate_existing`` before re-checking the digest, effective
+         *     proof requirement, and active hosted admission (``admitted_agents is not None``), and
+         *     mints a short-lived token bound to the locked row's ``state_token_generation``.
+         */
+        post: operations["refresh_connector_state_token_v1_connector_proofs_state_token_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -9301,6 +9367,76 @@ export interface components {
             key_generation: number;
             /** Proxy Public Key */
             proxy_public_key: string;
+        };
+        /**
+         * ConnectorStateTokenOut
+         * @description A minted ``state.connector`` token scoped to one hosted connector namespace.
+         */
+        ConnectorStateTokenOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Credential Id */
+            credential_id: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Generation */
+            generation: number;
+            /** Namespace */
+            namespace: string;
+            /**
+             * Registration Id
+             * Format: uuid
+             */
+            registration_id: string;
+            /** Token */
+            token: string;
+        };
+        /**
+         * ConnectorStateTokenRequest
+         * @description Administrative mint request for a hosted connector state token (ADR 0311).
+         */
+        ConnectorStateTokenRequest: {
+            /**
+             * Ttl S
+             * @default 86400
+             */
+            ttl_s?: number;
+        };
+        /**
+         * ConnectorStateTokenRevokeOut
+         * @description Result of a connector state token revocation.
+         */
+        ConnectorStateTokenRevokeOut: {
+            /** Credential Id */
+            credential_id?: string | null;
+            /** Generation */
+            generation: number;
+            /**
+             * Revoked
+             * @enum {string}
+             */
+            revoked: "credential" | "all";
+        };
+        /**
+         * ConnectorStateTokenRevokeRequest
+         * @description Revoke one connector state token by ``credential_id`` or all via ``all=True``.
+         */
+        ConnectorStateTokenRevokeRequest: {
+            /**
+             * All
+             * @default false
+             */
+            all?: boolean;
+            /** Credential Id */
+            credential_id?: string | null;
         };
         /**
          * ConsoleLoginCodeMint
@@ -17800,6 +17936,82 @@ export interface operations {
             };
         };
     };
+    mint_agent_connector_state_token_agents__agent_id__connectors__connector__state_token_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorStateTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_agent_connector_state_tokens_agents__agent_id__connectors__connector__state_token_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorStateTokenRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenRevokeOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_cost_agents__agent_id__cost_get: {
         parameters: {
             query?: {
@@ -25826,6 +26038,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_connector_state_token_v1_connector_proofs_state_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenOut"];
                 };
             };
         };

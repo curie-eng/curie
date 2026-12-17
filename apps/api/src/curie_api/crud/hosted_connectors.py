@@ -68,6 +68,56 @@ async def get_registration_by_id(
     return row
 
 
+async def lock_registration(
+    session: AsyncSession, *, agent_id: uuid.UUID, connector: str
+) -> HostedConnectorRegistration | None:
+    """Lock and freshly load a connector registration by ``(agent_id, connector)`` (ADR 0311)."""
+    row: HostedConnectorRegistration | None = await session.scalar(
+        select(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.agent_id == agent_id,
+            HostedConnectorRegistration.connector == connector,
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return row
+
+
+async def lock_registration_by_id(
+    session: AsyncSession, connector_id: uuid.UUID
+) -> HostedConnectorRegistration | None:
+    """Lock and freshly load a connector registration by ``id`` (ADR 0311)."""
+    row: HostedConnectorRegistration | None = await session.scalar(
+        select(HostedConnectorRegistration)
+        .where(HostedConnectorRegistration.id == connector_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return row
+
+
+async def bump_state_token_generation(
+    session: AsyncSession, *, agent_id: uuid.UUID, connector: str
+) -> int | None:
+    """Atomically increment ``state_token_generation`` in SQL to revoke all state tokens."""
+    generation: int | None = await session.scalar(
+        update(HostedConnectorRegistration)
+        .where(
+            HostedConnectorRegistration.agent_id == agent_id,
+            HostedConnectorRegistration.connector == connector,
+        )
+        .values(
+            state_token_generation=HostedConnectorRegistration.state_token_generation + 1
+        )
+        .returning(HostedConnectorRegistration.state_token_generation)
+    )
+    if generation is None:
+        return None
+    await session.commit()
+    return generation
+
+
 async def list_registrations(
     session: AsyncSession, agent_id: uuid.UUID
 ) -> list[HostedConnectorRegistration]:
@@ -114,14 +164,27 @@ async def set_connector_proof_config(
         row.proxy_public_key = None
     if proxy_public_key_provided:
         row.proxy_public_key = proxy_public_key
+    clear_admitted = False
     if admitted_agents_provided:
-        row.admitted_agents = list(admitted_agents) if admitted_agents is not None else None
+        if admitted_agents is None:
+            clear_admitted = True
+        else:
+            row.admitted_agents = list(admitted_agents)
     if peer_callers_provided:
         row.peer_callers = (
             sorted({str(item) for item in peer_callers}) if peer_callers is not None else None
         )
     if peer_upload_url_provided:
         row.peer_upload_url = peer_upload_url
+    await session.flush()
+    if clear_admitted:
+        # SQL NULL, not JSON null, for the JSONB column; the 0217 trigger bumps
+        # state_token_generation once when active admission is withdrawn.
+        await session.execute(
+            update(HostedConnectorRegistration)
+            .where(HostedConnectorRegistration.id == row.id)
+            .values(admitted_agents=null())
+        )
     await session.commit()
     await session.refresh(row)
     return row

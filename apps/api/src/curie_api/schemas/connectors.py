@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..connector_proofs import validate_proxy_public_key
 
@@ -274,3 +274,47 @@ class ApprovalGrantStatusResponse(BaseModel):
     approval_state: Literal["approved"]
     grant_state: GrantState
     queued: bool
+
+
+class ConnectorStateTokenRequest(BaseModel):
+    """Administrative mint request for a hosted connector state token (ADR 0311)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_s: int = Field(default=86_400, ge=60, le=2_592_000)
+
+
+class ConnectorStateTokenOut(BaseModel):
+    """A minted ``state.connector`` token scoped to one hosted connector namespace."""
+
+    token: str
+    credential_id: str
+    agent_id: uuid.UUID
+    connector: str
+    registration_id: uuid.UUID
+    namespace: str
+    generation: int
+    expires_at: datetime
+
+
+class ConnectorStateTokenRevokeRequest(BaseModel):
+    """Revoke one connector state token by ``credential_id`` or all via ``all=True``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    credential_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    all: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_target(self) -> ConnectorStateTokenRevokeRequest:
+        if (self.credential_id is not None) == self.all:
+            raise ValueError("specify exactly one of credential_id or all=true")
+        return self
+
+
+class ConnectorStateTokenRevokeOut(BaseModel):
+    """Result of a connector state token revocation."""
+
+    revoked: Literal["credential", "all"]
+    credential_id: str | None = None
+    generation: int

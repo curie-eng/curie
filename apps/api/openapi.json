@@ -8429,6 +8429,132 @@
         "title": "ConnectorProxyKeyRegister",
         "type": "object"
       },
+      "ConnectorStateTokenOut": {
+        "description": "A minted ``state.connector`` token scoped to one hosted connector namespace.",
+        "properties": {
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "connector": {
+            "title": "Connector",
+            "type": "string"
+          },
+          "credential_id": {
+            "title": "Credential Id",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "namespace": {
+            "title": "Namespace",
+            "type": "string"
+          },
+          "registration_id": {
+            "format": "uuid",
+            "title": "Registration Id",
+            "type": "string"
+          },
+          "token": {
+            "title": "Token",
+            "type": "string"
+          }
+        },
+        "required": [
+          "token",
+          "credential_id",
+          "agent_id",
+          "connector",
+          "registration_id",
+          "namespace",
+          "generation",
+          "expires_at"
+        ],
+        "title": "ConnectorStateTokenOut",
+        "type": "object"
+      },
+      "ConnectorStateTokenRequest": {
+        "additionalProperties": false,
+        "description": "Administrative mint request for a hosted connector state token (ADR 0311).",
+        "properties": {
+          "ttl_s": {
+            "default": 86400,
+            "maximum": 2592000.0,
+            "minimum": 60.0,
+            "title": "Ttl S",
+            "type": "integer"
+          }
+        },
+        "title": "ConnectorStateTokenRequest",
+        "type": "object"
+      },
+      "ConnectorStateTokenRevokeOut": {
+        "description": "Result of a connector state token revocation.",
+        "properties": {
+          "credential_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Id"
+          },
+          "generation": {
+            "title": "Generation",
+            "type": "integer"
+          },
+          "revoked": {
+            "enum": [
+              "credential",
+              "all"
+            ],
+            "title": "Revoked",
+            "type": "string"
+          }
+        },
+        "required": [
+          "revoked",
+          "generation"
+        ],
+        "title": "ConnectorStateTokenRevokeOut",
+        "type": "object"
+      },
+      "ConnectorStateTokenRevokeRequest": {
+        "additionalProperties": false,
+        "description": "Revoke one connector state token by ``credential_id`` or all via ``all=True``.",
+        "properties": {
+          "all": {
+            "default": false,
+            "title": "All",
+            "type": "boolean"
+          },
+          "credential_id": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{32}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Credential Id"
+          }
+        },
+        "title": "ConnectorStateTokenRevokeRequest",
+        "type": "object"
+      },
       "ConsoleLoginCodeMint": {
         "description": "Administrative request for one immutable subject-bound console login.",
         "properties": {
@@ -28327,6 +28453,164 @@
         ]
       }
     },
+    "/agents/{agent_id}/connectors/{connector}/state-token": {
+      "post": {
+        "description": "Mint one ``state.connector`` token scoped to an actively hosted connector (ADR 0311).",
+        "operationId": "mint_agent_connector_state_token_agents__agent_id__connectors__connector__state_token_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "title": "Connector",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorStateTokenRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorStateTokenOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Mint Agent Connector State Token",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
+    "/agents/{agent_id}/connectors/{connector}/state-token/revoke": {
+      "post": {
+        "description": "Revoke one connector state token or all tokens via generation bump (ADR 0311).",
+        "operationId": "revoke_agent_connector_state_tokens_agents__agent_id__connectors__connector__state_token_revoke_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "connector",
+            "required": true,
+            "schema": {
+              "title": "Connector",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConnectorStateTokenRevokeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorStateTokenRevokeOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Agent Connector State Tokens",
+        "tags": [
+          "agents"
+        ]
+      }
+    },
     "/agents/{agent_id}/cost": {
       "get": {
         "operationId": "get_cost_agents__agent_id__cost_get",
@@ -43424,6 +43708,28 @@
           }
         },
         "summary": "Exchange Peer Workload Proof",
+        "tags": [
+          "connector proofs"
+        ]
+      }
+    },
+    "/v1/connector-proofs/state-token": {
+      "post": {
+        "description": "Self-refresh a 1-hour ``state.connector`` token using the connector's peer credential.\n\nAmends ADR 0297 per ADR 0311: requires verified HTTPS and ``Authorization: Bearer``\nmatching ``HostedConnectorRegistration.peer_credential_sha256``, locks the registration\nrow with ``FOR UPDATE`` + ``populate_existing`` before re-checking the digest, effective\nproof requirement, and active hosted admission (``admitted_agents is not None``), and\nmints a short-lived token bound to the locked row's ``state_token_generation``.",
+        "operationId": "refresh_connector_state_token_v1_connector_proofs_state_token_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectorStateTokenOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Refresh Connector State Token",
         "tags": [
           "connector proofs"
         ]

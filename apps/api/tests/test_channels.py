@@ -1521,6 +1521,7 @@ def test_a_channel_token_is_refused_on_every_other_router(
         ("POST", "/v1/connector-proofs/approval-withdrawal"),
         ("POST", "/v1/connector-proofs/approval-grant-status"),
         ("POST", "/v1/connector-proofs/peer-exchange"),
+        ("POST", "/v1/connector-proofs/state-token"),
     }:
         # Proxy-authenticated proof routes (ADR 0297), served on the internal
         # HTTPS listener only; plain HTTP refuses before auth, and HTTPS still

@@ -326,4 +326,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0307 | [Co-worker teams and work types](0307-coworker-teams-and-work-types.md) | Accepted |
 | 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
 | 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
+| 0311 | [Hosted connectors store durable state in a connector-scoped platform namespace](0311-hosted-connectors-durable-state-namespace.md) | Accepted |
 <!-- END GENERATED: adr-index -->
