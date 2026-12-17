@@ -91,5 +91,5 @@ def test_0216_admits_a_linear_label_and_refuses_a_downgrade_that_would_drop_it(
     with pytest.raises(IntegrityError, match="agent_channels_trigger_label_ck"):
         _bind("linear", "acme-linear-again", LABEL)
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, REVISION)
     assert stamped_revision() == REVISION
