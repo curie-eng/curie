@@ -13,6 +13,10 @@ CI, and brings back a pull request for review. When it needs a decision, it
 asks a focused question on the issue and resumes when an authorized person
 answers. It can also revise the same pull request after review feedback.
 
+![Curie autonomy controls showing which software decisions a co-worker makes and which require a person](docs/images/autonomy-boundaries.jpg)
+
+*Set a decision boundary for the team, then tune it for each work type.*
+
 ## Where Curie works
 
 | Surface | Supported path |
@@ -35,6 +39,10 @@ The console groups work around a **co-worker team**:
 | **Work and approvals** | Progress, blocked work, reviewable results, and decisions that need human input. |
 | **Co-workers** | Deployed agent logic, models, memory, evals, communication, and versions. |
 
+![Curie work types showing the objective and acceptable result for CI repair and selected issues](docs/images/work-types.jpg)
+
+*Define the result each kind of work should produce.*
+
 The [work type setup guide](docs/guides/co-worker-team-setup.md#configure-work-types)
 shows how to define the work, connect a trigger, and set its autonomy.
 
@@ -42,6 +50,14 @@ Developers keep using their tracker and code host: a configured trigger admits
 eligible work, Curie handles the workflow, and the team reviews and merges an
 acceptable pull request or merge request. Read the
 [user guide](docs/guides/factory-user-guide.md) for the issue-to-review flow.
+
+![Curie work board showing issue 6340 in the Working column](docs/images/work-board-running.jpg)
+
+*Follow active work from the team board.*
+
+![GitHub issue 6340 with Curie's Details expanded and its progress through eight stages](docs/images/github-issue-progress.jpg)
+
+*The issue itself shows what Curie is doing, with its current stage and completed steps.*
 
 ## Improve with human judgment
 
@@ -53,6 +69,10 @@ Human judgment guides how Curie improves from completed work and evaluations.
 - **Eval-informed choices:** Bundle evals let people compare behavior and
   estimated cost across versions and models, then decide what to deploy. See
   [eval-informed improvement](docs/guides/eval-informed-improvement.md).
+
+![Evaluation cases stored with the deployed co-worker definition](docs/images/eval-cases.jpg)
+
+*Inspect versioned evaluation cases alongside the deployed co-worker definition.*
 
 ## Try Curie
 
