@@ -20,7 +20,11 @@ const SHARED_NAV = new Set<string>([
   "work-items",
   "factory",
   "work",
+  "autonomy",
+  "co-workers",
+  "cost",
   "team",
+  "communication",
   "memory",
   "evals",
   "observability",
@@ -111,6 +115,8 @@ export function reducer(s: AppState, a: Action): AppState {
       return { ...s, agentDetail: null, nav: "overview" };
     case "deployStart":
       return { ...s, deploying: true, deployIssues: null, deployError: null };
+    case "deploySucceeded":
+      return { ...s, deploying: false, deployIssues: null, deployError: null };
     case "confettiFire":
       // Backend-driven deploy success: close the modal, land on Overview, and
       // fire confetti once. The wired shell renders its own honest post-deploy
@@ -353,7 +359,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const already =
       shownPath === path &&
       (path !== "/" || recorded === coreState.nav || (recorded === null && shown.nav === coreState.nav));
-    if (!already) window.history.pushState({ nav: coreState.nav }, "", path);
+    if (!already) window.history.pushState({ nav: coreState.nav }, "", `${path}${window.location.search}`);
   }, [coreState.nav, coreState.settingsSection]);
 
   const coreValue = useMemo<CoreStore>(

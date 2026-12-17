@@ -1,3 +1,4 @@
+import { openDetailedWork } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -85,7 +86,7 @@ async function stubWorkItems(page: Page, items: object[]) {
 
 async function openWorkItems(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await openDetailedWork(page);
   await page.getByRole("button", { name: "Work items", exact: true }).click();
 }
 

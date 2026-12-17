@@ -802,6 +802,30 @@ check_runner_env "$CHART" "credentials + in-cluster inference" \
   --set inference.persistence.enabled=true \
   || fail "widened render carries a runner env name that is not a declared boot-env key."
 
+python3 - "$CHART" <<'PYEOF'
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+chart = pathlib.Path(sys.argv[1])
+reserved = yaml.safe_load((chart / "files/reserved-env.yaml").read_text())
+assert "CURIE_DEFAULT_MODEL" in reserved["api"], "API default model must be reserved against api.extraEnv"
+
+def api_model(*args):
+    rendered = subprocess.check_output(["helm", "template", "default-model-check", str(chart), *args], text=True)
+    deployments = [row for row in yaml.safe_load_all(rendered) if row and row.get("kind") == "Deployment" and row["metadata"]["name"].endswith("-api")]
+    assert len(deployments) == 1, deployments
+    env = deployments[0]["spec"]["template"]["spec"]["containers"][0]["env"]
+    return next((row["value"] for row in env if row["name"] == "CURIE_DEFAULT_MODEL"), None)
+
+assert api_model() is None, "fake-model default must not claim the configured real model"
+assert api_model("--set", "agentSandbox.runner.fakeModel=false", "--set", "agentSandbox.runner.model=example-real-model") == "example-real-model"
+assert api_model("--set", "inference.deploy=true", "--set", "inference.persistence.enabled=true") is not None
+print("  ok: API default model is reserved and follows the real runner selection")
+PYEOF
+
 echo "=== Assertion 7: negative control -- a misspelled runner env name FAILS ==="
 # Mandatory: an assert that has never been shown failing is not a pin. Mutate a
 # TEMP COPY of the chart (never the real template) and require the check to

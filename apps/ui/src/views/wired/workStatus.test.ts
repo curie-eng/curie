@@ -60,12 +60,13 @@ describe("work status map", () => {
     for (const state of ALL_STATES) expect(workStatus(item({ state }))).toBe(expected[state]);
   });
 
-  it("reads waiting_on_people as Waiting on people on a completed item", () => {
-    const asked = item({ state: "completed_unpublished", waiting_on_people: true });
+  it("reads waiting_on_people as Needs human input on a running item", () => {
+    const asked = item({ state: "running", waiting_on_people: true });
     expect(workStatus(asked)).toBe("waiting-on-people");
     expect(workOutcome(asked)).toBeNull();
     const done = item({ state: "completed_unpublished", waiting_on_people: false });
     expect(workStatus(done)).toBe("completed");
+    expect(workStatus(item({ state: "failed", waiting_on_people: true }))).toBe("completed");
     expect(workOutcome(done)).toBe("Completed without a pull request");
   });
 

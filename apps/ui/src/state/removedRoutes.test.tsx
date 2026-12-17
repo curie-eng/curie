@@ -5,17 +5,17 @@ import { App } from "../App";
 import { initialState, navForPath, reducer } from "./store";
 import { ConsoleSessionGate } from "./session";
 import { WiredProvider } from "./wired";
-import { getAgents, getConfig, getConsoleSession, listApprovals, listDeployments } from "../api/client";
+import { getAgents, getConfig, getConsoleSession, listApprovals, listCoworkerTeams, listDeployments } from "../api/client";
 import type { Nav } from "./types";
 
 // The Traces, Logs, Metrics and Usage views were removed from the console. The
-// old Observability page now opens as Approvals (Approvals and Cost tabs) under
+// old Observability page now opens as Approvals under
 // the same nav key, so a saved entry that named it lands there. Any other removed
 // route has no page and must land on Overview, never on a blank page or an error.
 
 vi.mock("../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../api/client")>();
-  return { ...actual, getAgents: vi.fn(), getConfig: vi.fn(), listDeployments: vi.fn(), listApprovals: vi.fn(), getConsoleSession: vi.fn() };
+  return { ...actual, getAgents: vi.fn(), getConfig: vi.fn(), listDeployments: vi.fn(), listApprovals: vi.fn(), listCoworkerTeams: vi.fn(), getConsoleSession: vi.fn() };
 });
 
 const GONE = ["traces", "logs", "metrics", "usage"].map((n) => n as unknown as Nav);
@@ -25,6 +25,7 @@ beforeEach(() => {
   vi.mocked(getConfig).mockResolvedValue({ org_name: "Globex Corporation" });
   vi.mocked(listDeployments).mockResolvedValue([]);
   vi.mocked(listApprovals).mockResolvedValue([]);
+  vi.mocked(listCoworkerTeams).mockResolvedValue([]);
   vi.mocked(getConsoleSession).mockResolvedValue({
     subject: "U0AUTHENTICATED",
     expires_at: "2026-07-24T12:00:00+00:00",
@@ -75,7 +76,7 @@ describe("removed routes: Traces, Logs, Metrics, Usage", () => {
   it("a saved route naming a removed view renders Overview with only Overview marked current", async () => {
     window.history.replaceState({ nav: "traces" }, "", "/");
     renderApp();
-    expect(await screen.findByText("Welcome to Curie")).toBeInTheDocument();
+    expect(await screen.findByText(/No co-worker team yet/)).toBeInTheDocument();
     const nav = screen.getByRole("navigation");
     await waitFor(() => expect(within(nav).getByText("Overview").closest("button")).toHaveAttribute("aria-current", "page"));
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
@@ -89,19 +90,19 @@ describe("the old Observability nav key", () => {
     renderApp();
     const nav = await screen.findByRole("navigation");
     await waitFor(() => expect(within(nav).getByText("Approvals").closest("button")).toHaveAttribute("aria-current", "page"));
-    expect(await screen.findByText(/Resolve durable approvals/)).toBeInTheDocument();
+    expect(await screen.findByText(/Review and resolve durable requests/)).toBeInTheDocument();
     expect(screen.queryByText(/OpenTelemetry traces/)).toBeNull();
   });
 
-  it("the page has only the Approvals and Cost tabs", async () => {
+  it("the page keeps approvals and does not expose agent cost at team level", async () => {
     window.history.replaceState({ nav: "observability" }, "", "/");
     renderApp();
-    await screen.findByText(/Resolve durable approvals/);
+    await screen.findByText(/Review and resolve durable requests/);
     const main = document.querySelector(".app-main") as HTMLElement;
     const tabs = within(main).getAllByRole("button").map((b) => b.textContent);
     for (const gone of ["Traces", "Metrics", "Logs", "Usage"]) expect(tabs).not.toContain(gone);
-    expect(tabs).toContain("Approvals");
-    expect(tabs).toContain("Cost");
+    expect(within(main).getByText("Approvals")).toBeInTheDocument();
+    expect(tabs).not.toContain("Cost");
   });
 });
 

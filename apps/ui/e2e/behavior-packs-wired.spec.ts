@@ -1,3 +1,4 @@
+import { openAgentDirectory } from "./support/consoleNavigation";
 import { test, expect, type Page, type Route } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -66,7 +67,7 @@ test("view and save an agent's behavior packs", async ({ page }) => {
   await stub(page, rec);
 
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await page.getByTestId("agent-card-name").click();
 
   const panel = page.getByTestId("agent-behavior-packs");

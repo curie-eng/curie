@@ -3,7 +3,7 @@ import { C } from "../../tokens";
 import { Card, SectionTitle, Chip, Notice, CliHint, PARITY_TRACKING_ISSUE } from "../../primitives";
 import { useEvalMatrix } from "../../api/hooks";
 import type { EvalStatus, EvalModelSummary } from "../../api/client";
-import { ComingSoon } from "./WiredStubs";
+import { ComingSoon } from "./ComingSoon";
 
 // The wired Evals view (#868): renders the eval matrix from GET /evals/matrix
 // over the same-origin /api proxy. Rows = fixed eval cases, columns = the most
@@ -60,7 +60,7 @@ function formatPassRate(s: EvalModelSummary): string {
   return `${Math.round((s.passed / s.total) * 100)}%`;
 }
 
-function Matrix({ suite }: { suite: string }) {
+export function EvalResultsMatrix({ suite }: { suite: string }) {
   const { data, loading, error } = useEvalMatrix(suite, VERSION_COLUMNS);
 
   if (error) {
@@ -291,7 +291,7 @@ export function WiredEvals() {
           }}
         />
       </form>
-      <Matrix key={applied} suite={applied} />
+      <EvalResultsMatrix key={applied} suite={applied} />
     </div>
   );
 }

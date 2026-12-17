@@ -60,18 +60,18 @@ function Onboarding() {
   const { dispatch } = useStore();
   return (
     <div>
-      <SectionTitle title="Welcome to Curie" sub="Get your first agent live in Slack." />
+      <SectionTitle title="Welcome to Curie" sub="Get your first co-worker live in Slack." />
       <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 720 }}>
         <ConnectSlackPanel />
         <Card>
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 3 }}>Create your first agent</div>
+              <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 3 }}>Create your first co-worker</div>
               <div style={{ fontSize: 13, color: C.muted }}>
                 Write a skill.md, pick a channel, and deploy. You will see it here the moment it exists.
               </div>
             </div>
-            <Button label="New agent" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
+            <Button label="Create co-worker" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
           </div>
         </Card>
       </div>
@@ -118,7 +118,7 @@ function LiveOverview({
   const metric = (fmt: (d: NonNullable<typeof s>) => string): string =>
     s ? fmt(s) : summary.loading ? "…" : "—";
   const stats: [string, string][] = [
-    ["Agents", String(scoped.length)],
+    ["Co-workers", String(scoped.length)],
     ["Runs (7d)", metric((d) => String(d.runs))],
     ["Latency p95", metric((d) => formatLatency(d.latency_p95_ms))],
     ["Cost (7d)", metric((d) => "$" + d.cost_usd.toFixed(2))],
@@ -130,7 +130,7 @@ function LiveOverview({
       {justDeployed ? <DeployedPanel name={justDeployed.name} channel={justDeployed.channel} /> : null}
       <SectionTitle
         title="Overview"
-        sub={`${scoped.length} ${scoped.length === 1 ? "agent" : "agents"} · ${state.env} · live data`}
+        sub={`${scoped.length} ${scoped.length === 1 ? "co-worker" : "co-workers"} · ${state.env} · live data`}
         right={<CliHint command={cliCommand(state.env === "prod" ? "cluster.status" : "local.status")} />}
       />
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 14, marginBottom: 22 }}>
@@ -146,7 +146,7 @@ function LiveOverview({
           ) : traces.error ? (
             <Notice>Could not load traces: {traces.error}</Notice>
           ) : recent.length === 0 ? (
-            <Notice>No runs yet. Mention an agent in Slack to generate the first trace.</Notice>
+            <Notice>No runs yet. Mention a co-worker in Slack to generate the first trace.</Notice>
           ) : (
             recent.slice(0, 5).map((t, i) => (
               <div
@@ -168,7 +168,7 @@ function LiveOverview({
           )}
         </Card>
         <Card>
-          <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 14 }}>Agents</div>
+          <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 14 }}>Co-workers</div>
           {scoped.map((a, i) => (
             <button
               key={a.id}

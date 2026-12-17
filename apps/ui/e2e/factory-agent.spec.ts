@@ -1,3 +1,4 @@
+import { openDetailedWork } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -41,7 +42,7 @@ async function stub(page: Page) {
 
 async function openAgentTab(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Coworker", { exact: true }).click();
+  await openDetailedWork(page);
   await page.getByRole("button", { name: "Agent", exact: true }).last().click();
 }
 
@@ -56,7 +57,7 @@ test("Agent tab shows model, counts, grouped paths, and a subagent's declared mo
   await expect(page.getByTestId("factory-agent-path")).toHaveText(".claude-plugin/plugin.json");
   await page.getByTestId("factory-agent-file").filter({ hasText: "reviewer.md" }).click();
   await expect(page.getByTestId("factory-agent-text")).toContainText("body of reviewer");
-  await expect(page.getByText("declares model: sonnet")).toBeVisible();
+  await expect(page.getByTestId("factory-agent-text")).toContainText("model: sonnet");
 });
 
 test("at 390px the explorer stacks and the page does not scroll sideways", async ({ page }) => {
