@@ -1,4 +1,4 @@
-# Software Factory with Jira Cloud and GitHub
+# Software development AI co-worker with Jira Cloud and GitHub
 
 Delegate a Jira Cloud issue and review the resulting GitHub pull request. This
 walkthrough creates a disposable local kind cluster. Jira holds the ticket and

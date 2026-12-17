@@ -1,4 +1,4 @@
-# Software Factory with GitLab
+# Software development AI co-worker with GitLab
 
 Delegate a GitLab issue and review the resulting merge request. This walkthrough
 creates a disposable local kind cluster and uses GitLab for issues, code,
