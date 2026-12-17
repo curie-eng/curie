@@ -1,8 +1,15 @@
-# Software Factory
+# Software development co-worker
+
+Give developers more attention for decisions that need their judgment. The
+software development co-worker takes on selected engineering issues, carries
+them through implementation and review, and returns a change for a developer
+to inspect. It can also ask for clarification or report why it stopped.
 
 Start with the [user guide](guides/factory-user-guide.md) for a complete issue
-to PR walkthrough or the [administrator guide](guides/factory-admin-guide.md)
-for setup and improvement. This page explains the workflow and its limits.
+to PR walkthrough or the [team setup guide](guides/co-worker-team-setup.md)
+to configure the product. The [administrator guide](guides/factory-admin-guide.md)
+covers installation and ongoing care. This page explains the workflow and its
+limits.
 
 Delegate an issue to a Curie co-worker and get a pull request or merge request to review,
 or a stated reason it could not complete. You can leave the work running
@@ -10,9 +17,39 @@ asynchronously, inspect progress on the issue, and request revisions on the
 same change. Curie runs in your infrastructure; configured model providers,
 issue trackers and code hosts still receive the data needed for their work.
 
-Software Factory is the first developer adoption path for the broader
-[co-worker platform](co-workers.md). `dark-factory` remains the bundle name,
-agent identifier, and CLI example name. Existing commands and paths keep working.
+This is the first developer adoption path for the broader
+[co-worker platform](co-workers.md). The current bundle identifier and CLI
+commands still use `dark-factory` and `curie factory`. Existing commands and
+paths keep working.
+
+## What the team configures
+
+The console groups the workflow around a co-worker team. **Connections** hold
+external service and app identities. **Team setup** holds scope, routing,
+triggers, and work types. **Autonomy** sets the work policy. **Co-workers**
+holds each agent's bundle, model settings, memory, evals, and versions.
+**Work** and **Approvals** show what is moving and what requires a person.
+See [team setup](guides/co-worker-team-setup.md) for the object model and the
+first work item.
+
+The default bundle supports issue selection, review-driven revisions, and
+bounded CI repair. A team may configure other work types, such as bug triage,
+but a configured type is not proof that a new end-to-end workflow is supported.
+Check [capabilities](capabilities.md) for verified integration paths.
+
+## How it improves
+
+The co-worker can propose a reusable repository rule from review feedback on
+an open pull request. After the change merges, an authorized person decides
+whether to accept the proposal. Only accepted rules enter later work. The
+[administrator guide](guides/factory-admin-guide.md#let-the-factory-propose-rules-and-accept-them)
+explains how to enable and review proposals.
+
+Bundle evals help people compare behavior and estimated cost across candidate
+models and versions. They support an informed configuration choice, not
+automatic model routing or context optimization. See
+[eval-informed improvement](guides/eval-informed-improvement.md) and
+[outcome measurement](guides/measuring-factory-outcomes.md).
 
 **Start here:** choose your issues and code:
 

@@ -1,10 +1,17 @@
-# Software Factory quickstart
+# Software development co-worker quickstart
 
 <a id="dark-factory-quickstart"></a>
 
-Try the factory on a laptop. This article covers GitHub, GitLab, and Jira Cloud
-issues with their supported PR or merge request hosts. For an organizational
+Try a software development co-worker on a laptop. Select a small issue and
+inspect its pull request or merge request. This guide covers GitHub, GitLab,
+and Jira Cloud issues with their supported code hosts. The current path uses
+a local kind cluster and needs at least 16 GiB of Docker memory. For a remote
+cluster trial, see the [cloud guide](cloud-trial.md). For an organizational
 installation, use the [administrator guide](factory-admin-guide.md).
+
+The released CLI command still says `curie factory quickstart`. Source builds
+from this branch also accept `curie software quickstart`. The guide uses the
+product name while keeping commands that work in the released CLI today.
 
 ```mermaid
 flowchart LR

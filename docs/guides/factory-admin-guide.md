@@ -1,7 +1,10 @@
-# Software Factory administrator guide
+# Software development co-worker administrator guide
 
-Install a factory, prepare its repository runner, and improve it from
-observed outcomes. Developers then use the [user guide](factory-user-guide.md).
+Install a software development co-worker, connect it to a co-worker team,
+prepare its repository runner, and improve it from observed outcomes.
+Start with the [team setup guide](co-worker-team-setup.md) for the console's
+connections, routing, work types, autonomy, and co-worker assignment.
+Developers then use the [user guide](factory-user-guide.md).
 
 ```mermaid
 flowchart LR

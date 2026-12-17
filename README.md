@@ -5,278 +5,118 @@
 [![Latest release](https://img.shields.io/github/v/release/curie-eng/curie)](https://github.com/curie-eng/curie/releases)
 [![Docs](https://img.shields.io/badge/Docs-index-blue.svg)](docs/README.md)
 
-**Turn agents into co-workers. Run them in your infrastructure. Start with a Software Factory co-worker**
+**Give developers more attention for the work that needs their judgment.**
 
-Curie brings agents into the workspaces your team already uses. Delegate work,
-follow progress, approve restricted actions, and inspect the result. The platform
-is Apache-2.0 and runs in your infrastructure, with shared memory facilities,
-model configuration, and cost visibility.
+Engineering teams spend time triaging recurring issues, recovering broken CI,
+following up on review comments, and checking changes that look finished but
+are not. Curie lets teams configure AI co-workers to take on bounded work while
+developers keep control of priorities, approvals, and the changes they accept.
 
-Start with a **Software Factory co-worker**. Use Codex, Claude Code, or another
-coding agent to help investigate and specify a bounded GitHub, GitLab, or Jira
-Cloud issue. Delegate the issue to Curie for implementation and review; it
-returns a pull request or merge request for your team to accept. You can also
-deploy an **SRE co-worker** for Kubernetes investigations, or adapt an existing
-agent's instructions and tools to the same platform.
+Start with a software development co-worker. Connect an issue tracker and code
+host, decide which work it may take on, and let it investigate, implement, and
+revise a change. Developers follow the work in their existing tools and review
+the resulting pull request or merge request. Curie runs in your infrastructure;
+configured model providers and external services receive the data needed for
+their work.
 
-| Start here | First outcome |
+## See a co-worker handle an issue
+
+1. A permitted person selects a bounded issue in GitHub, GitLab, or Jira Cloud.
+2. Curie records the work, applies its configured admission and autonomy rules,
+   and starts the assigned co-worker.
+3. The co-worker plans, implements, checks, and proposes a change. It may ask a
+   question or report that it could not complete the task.
+4. A developer reviews the change and can request a revision on the same pull
+   request. Curie follows CI and reports the outcome; the team decides whether
+   to merge.
+
+[Watch the GitHub issue to pull request demo](https://vimeo.com/1231115133/eadc6eb936)
+or read the [software development workflow](docs/software-factory.md).
+The [capability reference](docs/capabilities.md) lists supported tracker and
+code host pairings.
+
+## Configure the work and the people around it
+
+| In the console | What your team decides |
 | --- | --- |
-| [Software Factory local quickstart](docs/guides/dark-factory-quickstart.md) | Try the factory on a laptop. |
-| [Software Factory administrator guide](docs/guides/factory-admin-guide.md) | Install it for your organization's repository and tune it. |
-| [Software Factory user guide](docs/guides/factory-user-guide.md) | Use an installed factory to prepare an issue, answer its questions on the ticket and verify its pull request or merge request. |
-| [Reviewing and revising a factory pull request](docs/guides/factory-pr-review.md) | Review the change, then request a revision with a plain comment on GitHub. |
-| [SRE co-worker](#sre-co-worker-on-your-laptop) | Ask about your local cluster in Slack; approve configured mutations. |
-| [Bring your existing agent](#make-your-existing-agent-a-co-worker) | Reuse its instructions and tools, then connect it to a workspace. |
+| **Team setup** | Which signals and work types belong to the co-worker team, and how trackers and code hosts route work to it. |
+| **Autonomy** | What work starts, where people must approve or answer, and when publication is allowed. |
+| **Co-workers** | Which agents take on the work, which bundle and models they use, and what memory and evals belong to each one. |
+| **Work and approvals** | What is moving, what needs human input, and what a person must decide. |
+| **Connections** | Which external services and app identities the installation uses. |
 
-## Platform capabilities
+Use the [co-worker team setup guide](docs/guides/co-worker-team-setup.md) to
+configure these pieces. The software development bundle supports issue work,
+review feedback, and bounded CI repair. Teams can define other work types;
+the [capability reference](docs/capabilities.md) distinguishes configured
+policy from a verified end-to-end workflow.
 
-Curie connects agents to supported external workspaces and work systems.
-Four capabilities let a team delegate work, share appropriate context, and
-control what happens:
+## Improve a co-worker with human judgment
 
-| Capability | What it provides |
-| --- | --- |
-| Workspace adaptors | Connect supported conversation channels, issue trackers, and code hosts to Curie. |
-| Authentication, authorization, and synchronization | Verify incoming authority, connect workspace accounts to people where supported, and sync identity and team data from an enterprise IdP. |
-| Memory and context | Supply scoped agent and channel facts alongside the work state an agent needs. |
-| Controls | Set tool permissions, approvals, model choices, execution bounds, and inspectable results. |
+Review feedback can teach a software development co-worker a reusable rule.
+With proposals enabled, a review-driven revision may propose a repository
+rule after its pull request is merged. An authorized person decides whether
+to accept it. Curie pins accepted rules when it admits later work, so a rule
+change does not silently alter a running ticket. See
+[learned rules](docs/guides/factory-admin-guide.md#let-the-factory-propose-rules-and-accept-them).
 
-This is a capability map. Each integration has its own supported path and
-limits. Read [platform capabilities and boundaries](docs/platform-capabilities.md)
-for how these capabilities interact, and
-[capabilities and release status](docs/capabilities.md) for what is
-available in a supported deployment.
+Bundle evals let developers check behavior and compare results and estimated
+model cost across versions and models. A person interprets those results and
+chooses what to change. Curie does not currently choose a model by work type or
+optimize context from eval results. See
+[evaluating and improving a co-worker](docs/guides/eval-informed-improvement.md).
 
-### See the Software Factory
+## Try Curie
 
-<a href="https://vimeo.com/1231115133/eadc6eb936">
-  <img src="https://i.vimeocdn.com/video/2206199274-0dcf4f345f0dfb2733cf53dfbdb85b3441e3f593dcd23cfdce0c45bb50d46146-d?f=webp&amp;region=us" width="720" alt="Watch the Curie Software Factory demo: GitHub issues to reviewed pull requests.">
-</a>
+Choose the environment that fits your trial. These are different ways to run
+the software development workflow, not stages an agent must pass through.
 
-[Watch the Software Factory demo](https://vimeo.com/1231115133/eadc6eb936),
-then choose the laptop trial, administrator, or user path below. The video
-features GitHub; the guides also cover supported GitLab and Jira Cloud paths.
+| Path | First result | Start here |
+| --- | --- | --- |
+| **Laptop trial** | Select a small issue and inspect a pull request or merge request. The tested path creates a local kind cluster and needs at least 16 GiB of Docker memory. | [Laptop quickstart](docs/guides/dark-factory-quickstart.md) |
+| **Cloud trial** | Run the same workflow against an explicitly selected remote Kubernetes context, with resources and credentials you control. | [Remote cluster trial](docs/guides/cloud-trial.md) |
+| **Organizational Kubernetes deployment** | Configure repositories, co-workers, controls, and operations for your team. | [Administrator guide](docs/guides/factory-admin-guide.md) and [operations](docs/operations.md) |
 
-## Quickstart
+The released CLI command is `curie factory quickstart`. Source builds from
+this branch also accept `curie software quickstart`; the alias will be usable
+in a released binary after it ships. The guides use **software development
+co-worker** as the product name while retaining the released command.
 
-### Choose a Software Factory path
+Already have an agent? [Bring its supported skills and tools into
+Curie](docs/bring-your-agent.md). To build a bundle from scratch, use the
+[bundle quickstart](QUICKSTART.md). The [SRE co-worker example](examples/sre-bot/README.md)
+shows another use of the same platform.
 
-If you want a quick local test on your laptop to get a feel for the factory,
-follow the [factory quickstart](docs/guides/dark-factory-quickstart.md).
+## What is under the hood
 
-If you want to install it for your organization's repository and tune it,
-follow the [factory administrator guide](docs/guides/factory-admin-guide.md).
+- **Governed memory.** Co-workers can keep agent and channel facts under
+  operator guidance. Learned engineering rules have separate proposal,
+  acceptance, scope, and provenance. The exact accepted rule set is pinned to
+  new work. Read [how memory works](docs/governed-memory.md) for its selection
+  and pinning algorithm.
+- **Policy-bound autonomy.** Work admission and publication use team and work
+  type policy as well as the authority of the incoming signal. The sandbox
+  does not hold the code host publication credential. Read the
+  [team and work type design](docs/adr/0307-coworker-teams-and-work-types.md)
+  and [execution architecture](ARCHITECTURE.md#factory-work-items-and-publication).
+- **Eval-informed changes.** Run the bundle's cases against candidate models
+  and versions, inspect outcomes and cost, and make an explicit configuration
+  decision. Automated context optimization and model routing remain future
+  work. Read the [eval guide](docs/guides/eval-informed-improvement.md).
 
-If the factory is already installed and you want to use it, follow the
-[factory user guide](docs/guides/factory-user-guide.md) to prepare an issue
-and verify its pull request or merge request. The
-[factory overview](docs/software-factory.md) explains review and CI limits.
+Curie's platform is Apache 2.0 and runs in infrastructure you control. Use
+[outcome measurement](docs/guides/measuring-factory-outcomes.md) to assess
+accepted work, developer review effort, and estimated model spend in your own
+trial. An opened pull request alone does not measure attention saved.
 
-### Set up the SRE and existing-agent examples
+## Documentation and contribution
 
-The examples below use the released CLI and an Anthropic or OpenRouter model
-credential. The SRE trial also needs Docker, kind, kubectl, Helm, and enough
-Docker memory and disk for its observability stack. Use a Bash terminal and
-keep the variables in that session.
+The [documentation index](docs/README.md) separates product guides, operations,
+capability status, and architecture. See [CONTRIBUTING.md](CONTRIBUTING.md)
+and [AGENTS.md](AGENTS.md) to work on Curie. Join the
+[Curie Discord community](https://discord.gg/YZASub2d5B).
 
-Install the released CLI:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/curie-eng/curie/main/get-curie.sh | bash
-if [ -w /usr/local/bin ]; then
-  export PATH="/usr/local/bin:$PATH"
-else
-  export PATH="$HOME/.local/bin:$PATH"
-fi
-hash -r
-curie --version
-```
-
-Enter your model credential without echoing it, then select a model available
-through that provider. For OpenRouter, use its full provider/model identifier.
-
-```bash
-read -rsp 'Model credential: ' CURIE_CREDENTIALS
-printf '\n'
-export CURIE_CREDENTIALS
-read -rp 'Model ID: ' CURIE_MODEL
-export CURIE_MODEL
-```
-
-### SRE co-worker on your laptop
-
-Create a Slack app with Socket Mode and interactivity, install it in your
-workspace, and invite it to a channel. Collect its app-level token, bot token,
-channel ID, and the Slack user ID of an approver. Follow
-[Slack app setup](docs/your-first-slack-agent.md#2-get-the-slack-tokens)
-using the [app manifest](apps/dispatcher/slack-app-manifest.yaml).
-
-**1. Create a local cluster and select your Slack channel.**
-
-```bash
-CURIE_SRE_CLUSTER="curie-sre-$(date +%s)"
-CURIE_SRE_KUBECONFIG="$(mktemp)"
-kind create cluster --name "$CURIE_SRE_CLUSTER" --kubeconfig "$CURIE_SRE_KUBECONFIG"
-read -rp 'Slack channel ID: ' CURIE_SRE_CHANNEL
-read -rp 'Approver Slack user ID: ' CURIE_SRE_APPROVER
-```
-
-**2. Install the co-worker and its observability stack.**
-
-```bash
-KUBECONFIG="$CURIE_SRE_KUBECONFIG" curie example sre-bot install \
-  --context "kind-$CURIE_SRE_CLUSTER" --observability \
-  --slack-channel "$CURIE_SRE_CHANNEL" --approvers "$CURIE_SRE_APPROVER"
-```
-
-The installer provisions Curie, Grafana, Loki, Tempo, and Prometheus, creates
-the Kubernetes connector identity, binds the approval route, and deploys the
-SRE bundle. The exported model credential from the quickstart is required for
-real replies.
-
-**3. Connect Slack.**
-
-Slack delivery requires a configured
-[provider gateway](apps/dispatcher/README.md#provider-gateway).
-Complete its TLS and caller-credential setup before connecting the workspace.
-
-```bash
-read -rsp 'Slack app-level token: ' SLACK_APP_TOKEN
-printf '\n'
-read -rsp 'Slack bot token: ' SLACK_BOT_TOKEN
-printf '\n'
-export SLACK_APP_TOKEN SLACK_BOT_TOKEN
-KUBECONFIG="$CURIE_SRE_KUBECONFIG" curie cluster comms \
-  --context "kind-$CURIE_SRE_CLUSTER" --slack
-```
-
-**4. Ask it to investigate.** Mention the bot in the bound Slack channel:
-
-> Which workloads in this cluster are unhealthy? Show the evidence and suggest a next step.
-
-Read-only Kubernetes tools run immediately. Configured mutations request a fresh
-human approval; the default write permissions are limited to the disposable
-`sre-demo` namespace. An approval does not expand those permissions.
-
-Use a dedicated Slack app for this trial: one app must connect to only one Curie
-release. GitHub is optional for triage; repository work needs the separate
-allowlist and GitHub App configuration in the
-[SRE guide](examples/sre-bot/README.md). That guide also covers installation
-details, permission boundaries, and demo scenarios.
-
-When finished with the trial, delete its local cluster:
-
-```bash
-kind delete cluster --name "$CURIE_SRE_CLUSTER"
-```
-
-## Make your existing agent a co-worker
-
-Keep your agent's useful instructions and tools. Curie provides workspace
-interaction, deployment, supervision, and operational controls around a
-supported bundle.
-
-[Watch how Curie turns an existing agent into a co-worker](https://vimeo.com/1230537103/2d607d04a5),
-then follow the steps below to adapt your own agent.
-
-1. **Adapt the package.** Put instructions into skills and declare tools through
-   MCP. Existing deterministic code can remain behind a tool wrapper.
-2. **Test a representative task locally.** Check tool discovery, run your agent
-   with a real model, and inspect which tools it used.
-3. **Connect a workspace.** Deploy the bundle and bind its Slack channel.
-4. **Configure shared controls.** Choose approval routes, memory scope, models,
-   and budgets appropriate to the job.
-
-For an existing directory, start by scaffolding the supported bundle alongside
-its files:
-
-```bash
-curie init --adopt ./my-existing-agent
-```
-
-Port the instructions and tool declarations using the
-[adoption guide](docs/bring-your-agent.md), then test them:
-
-```bash
-cd my-existing-agent
-curie skill check --json
-curie skill up --model "$CURIE_MODEL"
-curie skill message "Run a representative task using your tools."
-curie skill down
-```
-
-Scaffolding preserves existing files; adapting the agent's behavior is manual.
-The supported path reuses skills and tools in a Curie bundle. Attaching an
-arbitrary agent runtime unchanged requires a separate integration.
-
-Continue with [bringing your agent](docs/bring-your-agent.md),
-[connecting Slack](docs/your-first-slack-agent.md), and
-[administering co-workers](docs/administering-co-workers.md).
-
-## Run it in your infrastructure
-
-Both examples and your supported custom agents use the same platform.
-Administrators control deployment, credentials, approvals, model settings,
-memory, and bounded runs. Configured model providers and workspace services
-receive the integration data they need.
-
-1. [Production operations](docs/operations.md): installation, backing stores,
-   egress, upgrades, and operational limits.
-2. [Administrator guide](docs/administering-co-workers.md): approvals, memory,
-   models, budgets, inspection, and stop controls.
-3. [Factory outcome measurement](docs/guides/measuring-factory-outcomes.md):
-   accepted work, estimated spend, and human review effort.
-4. [Capabilities](docs/capabilities.md): supported integrations and their limits.
-5. [Documentation](docs/README.md): guides and technical references.
-
-Plain `curie cluster up` infers Anthropic or OpenRouter egress from an unambiguous
-credential prefix. Before Helm runs, a `NotFound` GET for the rendered gVisor
-RuntimeClass makes Curie apply `security.gvisor.mode=off`, unless the chart
-creates that RuntimeClass. A `Forbidden` GET retains one retry only after
-admission reports `RuntimeClass "gvisor" not found`. Other read errors and
-admission refusals stay closed. Each inference is printed with the equivalent
-override. Ambiguous credential shapes still need an explicit
-`--allow-egress-host`, and explicit values that contradict detected facts are
-errors.
-
-For the `skill`, `local`, and `cluster` tiers, see the
-[CLI target guide](cli/README.md#using-different-tiers) and
-[bundle quickstart](QUICKSTART.md). The architecture reference covers
-[local to production parity](ARCHITECTURE.md#local-to-production-parity) and
-[what is built vs deferred](ARCHITECTURE.md#what-is-built-vs-deferred).
-
-## Contributing to Curie
-
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor setup and checks, and
-[AGENTS.md](AGENTS.md) for repository instructions. Join the
-[Curie Discord community](https://discord.gg/YZASub2d5B) to discuss the project.
-
-## License and trademarks
-
-Curie is released under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE)
-for attribution and [TRADEMARKS.md](TRADEMARKS.md) for use of the Curie name.
-
-If Curie is useful to you, especially if you build on it commercially, we'd
-love a link back to [github.com/curie-eng/curie](https://github.com/curie-eng/curie).
-It is a friendly request, not a license condition: nothing in the Apache License
-requires it, and you are free to use Curie whether or not you do.
-
-## Where do I go next?
-- Open open the
-[interactive architecture atlas](https://htmlpreview.github.io/?https://github.com/curie-eng/curie/blob/main/docs/architecture-atlas/index.html)
-to explore current and planned flows, maturity-rated seams, ADRs, and versioned snapshots.
-- [`ARCHITECTURE.md`](ARCHITECTURE.md#component-map) -- the component diagram, the
-message-flow and deploy-flow sequence diagrams, and the built/in-progress
-split.
-- [docs/adr/](docs/adr/) -- the load-bearing architecture decisions (Agent
-Sandbox as substrate, stateless-first sessions, Langfuse as the
-observability backbone, the frozen ACI, security rails as chart defaults,
-adopt-not-build boundaries), each with the live-cluster evidence behind it.
-- [docs/agents.md](docs/agents.md): the verification contract for an agent
-driving Curie. The exact commands that prove an outcome, and the rule that a
-file existing or a string appearing in output is never evidence. This is for
-an agent using Curie, not one working in this repo.
-- [`AGENTS.md`](AGENTS.md) -- the operative rules for anyone (human or agent)
-working in this repo: the verify commands, the dev stack, the
-frozen-contract escalation rule, and the build gotchas. Each top-level
-directory also has its own scoped `CLAUDE.md` with rules specific to that area.
+Curie is released under the [Apache License 2.0](LICENSE). See
+[NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md). If Curie is useful to
+you, a link back to [the project](https://github.com/curie-eng/curie) is
+welcome and is not required by the license.

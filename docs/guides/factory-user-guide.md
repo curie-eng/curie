@@ -1,7 +1,9 @@
-# Software Factory user guide
+# Use a software development co-worker
 
-Prepare an issue locally. Curie implements it. You verify and merge the pull
-request or merge request.
+Select a bounded issue for a software development co-worker. Curie implements
+it and returns a pull request or merge request. You verify the result and
+decide whether to merge it. Configure the team first with the
+[team setup guide](co-worker-team-setup.md).
 
 ```mermaid
 flowchart LR
