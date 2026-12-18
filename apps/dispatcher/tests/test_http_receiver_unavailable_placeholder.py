@@ -6,6 +6,8 @@ recorded Slack doubles and a stand-in API; synthetic identifiers only.
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from typing import Any
 from unittest.mock import call
 
@@ -13,7 +15,11 @@ import httpx
 import pytest
 import redis
 from curie_channel_gateway.slack.config import DispatcherConfig
+from curie_channel_gateway.slack.delivery_retry import DeliveryRetryWorker
+from slack_bolt.adapter.socket_mode import SocketModeHandler
+from slack_sdk.socket_mode.request import SocketModeRequest
 
+from .conftest import FakeSocketClient
 from .test_http_receiver import CHANNEL, SENDER, HttpRig, api, receipt
 from .test_http_receiver import native as channel_native
 from .test_http_receiver_direct_messages import DM_CHANNEL, dm_bindings, dm_native
@@ -23,6 +29,8 @@ from .test_http_receiver_dispatch import (
     UNAVAILABLE_TEXT,
     _answering,
     _deliver_selected,
+    _finish_owned_listeners,
+    _selected,
     _short_retry_config,
 )
 
@@ -165,14 +173,73 @@ def test_a_redelivered_event_deletes_its_own_placeholder_instead_of_a_second_not
 ) -> None:
     """@spec HTTP-INVOCATION-EXECUTION-32: one notice per native event_id."""
     api()
-    rig = HttpRig(_answering(503, DEFINITE))
+    answer = _answering(503, DEFINITE)
+    first_in_http = threading.Event()
+    second_checked_queue = threading.Event()
+    http_lock = threading.Lock()
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        with http_lock:
+            pause_first = not first_in_http.is_set()
+            if pause_first:
+                first_in_http.set()
+        if pause_first:
+            await asyncio.to_thread(second_checked_queue.wait, 5.0)
+        return await answer(request)
+
+    rig = HttpRig(handler)
     first, _event = channel_native()
     again, _event = channel_native()
     cfg = _short_retry_config(config)
-    web = _deliver_selected(
-        cfg, redis_client, rig, first, again,
-        placeholders=(PLACEHOLDER_TS, "556.000"), wait_retries=True,
+    worker = DeliveryRetryWorker(
+        redis_client=redis_client,
+        config=cfg,
+        auto_start_on_enqueue=False,
     )
+    real_is_queued = worker.is_queued
+    first_tid: list[int] = []
+    tid_lock = threading.Lock()
+
+    def observe_is_queued(slack_identity: str, delivery_id: str) -> bool:
+        tid = threading.get_ident()
+        with tid_lock:
+            if not first_tid:
+                first_tid.append(tid)
+            is_second = tid != first_tid[0]
+        queued = real_is_queued(slack_identity, delivery_id)
+        if is_second:
+            second_checked_queue.set()
+        return queued
+
+    worker.is_queued = observe_is_queued  # type: ignore[method-assign]
+    app, legacy = _selected(cfg, redis_client, rig, retry_worker=worker)
+    rig.web.chat_postMessage.side_effect = [
+        {"ok": True, "ts": PLACEHOLDER_TS},
+        {"ok": True, "ts": "556.000"},
+    ]
+    sock = FakeSocketClient()
+    try:
+        try:
+            SocketModeHandler(app, app_token="xapp-test").handle(
+                sock,
+                SocketModeRequest(type="events_api", envelope_id="env-notice-0", payload=first),
+            )
+            assert first_in_http.wait(timeout=5.0)
+            SocketModeHandler(app, app_token="xapp-test").handle(
+                sock,
+                SocketModeRequest(type="events_api", envelope_id="env-notice-1", payload=again),
+            )
+            assert second_checked_queue.wait(timeout=5.0)
+        finally:
+            second_checked_queue.set()
+            _finish_owned_listeners(app)
+        worker.start()
+        assert worker.wait_until_empty(timeout=5.0)
+    finally:
+        worker.stop()
+    web = rig.web
+    assert sock.acked_envelope_ids == ["env-notice-0", "env-notice-1"]
+    assert legacy.calls == [] and redis_client.xlen(cfg.stream) == 0
     # The redelivered retry is deduplicated before posting a second placeholder,
     # and the single queued entry gives up once into its placeholder.
     assert web.chat_postMessage.call_args_list == [

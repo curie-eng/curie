@@ -63,7 +63,8 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from queue import Full, Queue
@@ -2267,6 +2268,37 @@ def register_handlers(
     driver_approval_probe = _DriverApprovalProbe()
     # @spec HTTP-INVOCATION-EXECUTION-19/26: only the selected mention and DM lanes notify.
     selected_notices = None if http_receiver is None else _SelectedNotices(web_client, log)
+    selected_inflight_lock = threading.Lock()
+    selected_inflight_locks: dict[str, tuple[threading.Lock, int]] = {}
+
+    @contextmanager
+    def _selected_delivery_lock(delivery_id: str) -> Iterator[None]:
+        if not delivery_id:
+            yield
+            return
+        with selected_inflight_lock:
+            entry = selected_inflight_locks.get(delivery_id)
+            if entry is None:
+                lock = threading.Lock()
+                selected_inflight_locks[delivery_id] = (lock, 1)
+            else:
+                lock, count = entry
+                selected_inflight_locks[delivery_id] = (lock, count + 1)
+        acquired = False
+        try:
+            lock.acquire()
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                lock.release()
+            with selected_inflight_lock:
+                current_lock, count = selected_inflight_locks[delivery_id]
+                if count <= 1:
+                    del selected_inflight_locks[delivery_id]
+                else:
+                    selected_inflight_locks[delivery_id] = (current_lock, count - 1)
+
     worker = (
         retry_worker
         if retry_worker is not None
@@ -2637,42 +2669,8 @@ def register_handlers(
                 **bot_identity,
             )
             return
-        delivery = submit_selected_mention(
-            runtime, web_client=web_client, config=config, log=log, body=body,
-            event=event, slack_identity=slack_identity,
-            bot_user_id=bot_user_id,
-        )
-        result = delivery.result
-        if result.status not in {"refused", "unavailable"}:
-            return
-        if result.status == "unavailable" and result.notice is None:
-            now = time.time()
-            api_app_id = bot_identity.get("api_app_id")
-            record = PendingRetryRecord(
-                mode="selected",
-                slack_identity=slack_identity,
-                lane=lane,
-                delivery_id=delivery_id or raw_event_id,
-                event_id=raw_event_id,
-                channel=channel,
-                bot_user_id=bot_user_id if isinstance(bot_user_id, str) else None,
-                api_app_id=api_app_id if isinstance(api_app_id, str) else None,
-                bot_id=None,
-                authorized_team_id=None,
-                body=body,
-                event=event,
-                placeholder=delivery.placeholder,
-                placeholder_attempted=delivery.placeholder_attempted,
-                may_have_queued=not result.nothing_queued,
-                resolved_dm_text=delivery.resolved_dm_text,
-                created_at=now,
-                expires_at=now + config.delivery_retry_window_s,
-            )
-            if delivery_id and not worker.enqueue(record):
-                if delivery.placeholder is not None:
-                    _delete_placeholder(
-                        web_client, log, channel=channel, ts=delivery.placeholder,
-                    )
+        with _selected_delivery_lock(delivery_id):
+            if delivery_id and worker.is_queued(slack_identity, delivery_id):
                 drop(
                     log,
                     DropReason.DUPLICATE_DELIVERY,
@@ -2682,15 +2680,68 @@ def register_handlers(
                     **bot_identity,
                 )
                 return
-            drop(
-                log,
-                DropReason.ADMISSION_UNAVAILABLE,
-                lane=lane,
-                event_id=raw_event_id,
-                channel=channel,
-                **bot_identity,
+            delivery = submit_selected_mention(
+                runtime,
+                web_client=web_client,
+                config=config,
+                log=log,
+                body=body,
+                event=event,
+                slack_identity=slack_identity,
+                bot_user_id=bot_user_id,
             )
-            return
+            result = delivery.result
+            if result.status not in {"refused", "unavailable"}:
+                return
+            if result.status == "unavailable" and result.notice is None:
+                now = time.time()
+                api_app_id = bot_identity.get("api_app_id")
+                record = PendingRetryRecord(
+                    mode="selected",
+                    slack_identity=slack_identity,
+                    lane=lane,
+                    delivery_id=delivery_id or raw_event_id,
+                    event_id=raw_event_id,
+                    channel=channel,
+                    bot_user_id=bot_user_id if isinstance(bot_user_id, str) else None,
+                    api_app_id=api_app_id if isinstance(api_app_id, str) else None,
+                    bot_id=None,
+                    authorized_team_id=None,
+                    body=body,
+                    event=event,
+                    placeholder=delivery.placeholder,
+                    placeholder_attempted=delivery.placeholder_attempted,
+                    may_have_queued=not result.nothing_queued,
+                    resolved_dm_text=delivery.resolved_dm_text,
+                    created_at=now,
+                    expires_at=now + config.delivery_retry_window_s,
+                )
+                if delivery_id and not worker.enqueue(record):
+                    if delivery.placeholder is not None:
+                        _delete_placeholder(
+                            web_client,
+                            log,
+                            channel=channel,
+                            ts=delivery.placeholder,
+                        )
+                    drop(
+                        log,
+                        DropReason.DUPLICATE_DELIVERY,
+                        lane=lane,
+                        event_id=delivery_id,
+                        channel=channel,
+                        **bot_identity,
+                    )
+                    return
+                drop(
+                    log,
+                    DropReason.ADMISSION_UNAVAILABLE,
+                    lane=lane,
+                    event_id=raw_event_id,
+                    channel=channel,
+                    **bot_identity,
+                )
+                return
         drop(
             log, DropReason.CALLER_NOT_ALLOWED if result.status == "refused"
             else DropReason.ADMISSION_UNAVAILABLE, lane=lane,
