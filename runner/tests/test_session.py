@@ -3045,12 +3045,12 @@ def test_steer_during_connector_recovery_is_refused_and_original_goes_first() ->
 def test_slow_session_confirmation_is_not_cancelled_by_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.03)
     completed: list[str] = []
 
     class _SlowConfirmSession(FakeModelSession):
         async def ensure_mcp_server(self, name: str) -> bool:
-            await anyio.sleep(0.3)
+            await anyio.sleep(0.07)
             completed.append(name)
             return True
 
@@ -3083,7 +3083,7 @@ def test_slow_session_confirmation_is_not_cancelled_by_the_budget(
 def test_connector_recovery_over_budget_keeps_failure_and_runs_the_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.03)
     availability = ConnectorAvailability()
 
     async def slow(_failures):
