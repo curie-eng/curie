@@ -38,7 +38,7 @@ def serve(handler: Any) -> Any:
 
 @pytest.fixture(scope="module")
 def private_key() -> str:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     return key.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,
@@ -323,7 +323,7 @@ def test_rotating_the_private_key_gets_a_new_resolver(private_key: str) -> None:
     first = credentials_for(app_settings(private_key))
     assert credentials_for(app_settings(private_key)) is first, "same config, same resolver"
 
-    other = rsa.generate_private_key(public_exponent=65537, key_size=1024)
+    other = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     rotated = other.private_bytes(
         encoding=serialization.Encoding.PEM,
         format=serialization.PrivateFormat.PKCS8,

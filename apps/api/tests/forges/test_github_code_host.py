@@ -979,7 +979,7 @@ def test_the_credential_renders_the_same_git_header_for_both_scopes() -> None:
 @pytest.fixture(scope="module")
 def installation_key() -> str:
     return (
-        rsa.generate_private_key(public_exponent=65537, key_size=1024)
+        rsa.generate_private_key(public_exponent=65537, key_size=2048)
         .private_bytes(
             serialization.Encoding.PEM,
             serialization.PrivateFormat.PKCS8,
