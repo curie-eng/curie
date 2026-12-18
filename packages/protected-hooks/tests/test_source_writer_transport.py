@@ -13,6 +13,7 @@ import inspect
 import json
 import secrets
 import socket
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
@@ -160,6 +161,25 @@ def assert_safe(error, owned):
         assert value not in repr(error) and value not in str(error)
 
 
+def assert_no_sessions(owned):
+    """No writer or default session survives, @spec PROTECTED-HOOK-SOURCE-6.
+
+    The broker lists a closed unauthenticated connection until it processes
+    the close, so wait bounded for the ids listed now to disappear rather
+    than assert at one instant. A session left open stays listed and fails
+    the deadline.
+    """
+    listed = {line.split()[0] for line in owned.sessions() + owned.sessions("default")}
+    deadline = time.monotonic() + 2
+    while listed:
+        current = {line.split()[0] for line in owned.sessions() + owned.sessions("default")}
+        if not listed & current:
+            break
+        assert time.monotonic() < deadline, "failed authentication session still listed"
+        time.sleep(0.02)
+    assert owned.sessions() == [] and owned.sessions("default") == []
+
+
 def wrong_ca():
     """@spec PROTECTED-HOOK-LANE-2/3."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -304,7 +324,140 @@ def test_failed_named_authentication_never_tries_default(owned):
         assert_safe(caught.value, owned)
         entries = broker.command("ACL", "LOG")
         assert entries and all(entry[b"username"] == owned.writer.encode() for entry in entries)
-        assert owned.sessions() == [] and owned.sessions("default") == []
+        assert_no_sessions(owned)
+    finally:
+        broker.command("ACL", "SETUSER", "default", "reset", "off")
+
+
+class _CloseHoldingRelay:
+    """TCP relay that holds one client close from the broker, @spec PROTECTED-HOOK-SOURCE-6.
+
+    Bytes flow both ways at once; when the client closes, the broker side
+    stays open until released, so the broker can only drop the session when
+    the client ends it by protocol rather than by socket close.
+    """
+
+    def __init__(self, broker_port):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        self._broker_port = broker_port
+        self._release = threading.Event()
+        self._closing = threading.Event()
+        self._listener = None
+        self._client = None
+        self._upstream = None
+        self._threads = []
+        self._errors = []
+
+    def __repr__(self):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        return "<close-holding-relay>"
+
+    @property
+    def port(self):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        return self._listener.getsockname()[1]
+
+    def _pump(self, source, destination, hold_close):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        try:
+            while True:
+                data = source.recv(16384)
+                if not data:
+                    break
+                destination.sendall(data)
+        except OSError as error:
+            if not self._closing.is_set():
+                self._errors.append(type(error).__name__)
+        finally:
+            if hold_close:
+                self._release.wait(timeout=30)
+                try:
+                    destination.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    destination.close()
+                except OSError:
+                    pass
+
+    def _accept(self):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        try:
+            self._listener.settimeout(5)
+            client, _ = self._listener.accept()
+            client.settimeout(30)
+            upstream = socket.create_connection(("127.0.0.1", self._broker_port), timeout=30)
+        except OSError as error:
+            if not self._closing.is_set():
+                self._errors.append(type(error).__name__)
+            return
+        self._client, self._upstream = client, upstream
+        for source, destination, hold in ((client, upstream, True), (upstream, client, False)):
+            thread = threading.Thread(
+                target=self._pump, args=(source, destination, hold), daemon=True
+            )
+            self._threads.append(thread)
+            thread.start()
+
+    def __enter__(self):
+        """@spec PROTECTED-HOOK-SOURCE-6."""
+        self._listener = socket.socket()
+        self._listener.bind(("127.0.0.1", 0))
+        self._listener.listen(1)
+        thread = threading.Thread(target=self._accept, daemon=True)
+        self._threads.append(thread)
+        thread.start()
+        return self
+
+    def __exit__(self, *_):
+        """Close the relay sockets, release the held close, and join the relay threads.
+
+        @spec PROTECTED-HOOK-SOURCE-6.
+        """
+        self._closing.set()
+        for sock in (self._listener, self._client, self._upstream):
+            if sock is None:
+                continue
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+        self._release.set()
+        for thread in self._threads:
+            thread.join(timeout=10)
+        assert not [thread for thread in self._threads if thread.is_alive()], (
+            "relay thread still running"
+        )
+        assert self._errors == [], "relay transport failed"
+
+
+def test_failed_authentication_frees_the_session_before_socket_close(owned):
+    """The failed session is gone while the socket close is still held back.
+
+    @spec PROTECTED-HOOK-SOURCE-6.
+    """
+    broker = owned.broker
+    default_secret = FixtureSecret(secrets.token_hex(24))
+    broker.command("ACL", "SETUSER", "default", "on", ">" + default_secret, "~*", "+@all")
+    try:
+        assert_no_sessions(owned)
+        before = {name: command_count(broker, name) for name in ("hello", "auth")}
+        with _CloseHoldingRelay(broker.port) as relay:
+            manifest = broker.manifest(
+                endpoint={"host": "127.0.0.1", "port": relay.port}, tls_server_name="127.0.0.1"
+            )
+            with pytest.raises(BrokerMetadataUnavailable) as caught:
+                owned.connect(manifest, password=default_secret)
+            assert command_count(broker, "hello") - before["hello"] == 1
+            assert command_count(broker, "auth") - before["auth"] == 0
+            assert_safe(caught.value, owned)
+            entries = broker.command("ACL", "LOG")
+            assert entries and all(entry[b"username"] == owned.writer.encode() for entry in entries)
+            assert owned.sessions() == [] and owned.sessions("default") == []
     finally:
         broker.command("ACL", "SETUSER", "default", "reset", "off")
 
