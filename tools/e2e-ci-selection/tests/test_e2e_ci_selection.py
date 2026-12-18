@@ -884,7 +884,7 @@ PYTEST_PLAN_KEYS = (
     "pytest_storage_shards",
     "pytest_full_shards",
 )
-PYTEST_SHARD_MAX = 6
+PYTEST_SHARD_MAX = 12
 # Paths under these always run the whole suite (the registry's
 # pytest_impact.everything), except the no-impact test directory.
 PYTEST_EVERYTHING_PREFIXES = (
@@ -929,8 +929,8 @@ def _pytest_plan_problems(
     scope = values["pytest_scope"]
     plan = [values[key] for key in PYTEST_PLAN_KEYS]
     if push:
-        if scope != "full" or plan != ["", "6", "6", "6"]:
-            return [f"push must be scope full, no targets, 6/6/6, got {scope} {plan}"]
+        if scope != "full" or plan != ["", "12", "12", "12"]:
+            return [f"push must be scope full, no targets, 12/12/12, got {scope} {plan}"]
         return []
     allowed = {expected_scope}
     if (
@@ -1047,10 +1047,10 @@ def _expected_output(
     lines.append("chart_legs=" + json.dumps(_expected_chart_legs(rendered), separators=(",", ":")))
     # Placeholders for the pytest plan; `_ExpectedOutput` checks the real values.
     if push:
-        plan = ["", "6", "6", "6"]
+        plan = ["", "12", "12", "12"]
     else:
         assert paths, "a pull request expectation must name its paths"
-        plan = ["<empty or sha256>", "<1..6>", "<0..shards>", "<0..storage>"]
+        plan = ["<empty or sha256>", "<1..12>", "<0..shards>", "<0..storage>"]
     lines.extend(f"{key}={value}" for key, value in zip(PYTEST_PLAN_KEYS, plan, strict=True))
     return _ExpectedOutput(
         "\n".join(lines) + "\n", paths=paths, push=push, pytest_needed=pytest_needed

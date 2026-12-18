@@ -191,11 +191,11 @@ jobs:
           done
           uv run pytest -q -n 4 -rsR "${ci_policy_files[@]}"
 
-  # The suite runs as six parallel shards, each with its own runner and dev
+  # The suite runs as twelve parallel shards, each with its own runner and dev
   # stack. On a pull request the selector's shard plan may narrow the run to
   # the test files the diff can affect (impact scope), use fewer active shards,
   # and boot only the stack tier each shard's tests need; an inactive shard
-  # records a skip. Every other event runs the whole suite on six shards with
+  # records a skip. Every other event runs the whole suite on twelve shards with
   # the full stack. Container fixtures run in `python-container-fixtures`, the
   # kind dry run regression in `python-dry-run-fixture`, static gates in
   # `python-static`, and workflow meta-tests in `ci-policy`. The required
@@ -204,9 +204,9 @@ jobs:
   # label). An unlabeled pull request skips them and the aggregate names each
   # selected one as deferred. `python-static` stays on every event.
   python-pytest:
-    name: Python pytest (shard ${{ matrix.shard }}/6)
+    name: Python pytest (shard ${{ matrix.shard }}/12)
     # Job-level gate (#3858, #5574): an unselected run (docs-only or
-    # version-only) skips the shards instead of booting six runners that only
+    # version-only) skips the shards instead of booting twelve runners that only
     # record a skip, and so does an unlabeled pull request, which defers the
     # suite to the merge queue. The required `python` job below still reports.
     # Its aggregate accepts the skipped shard job when pytest was not selected,
@@ -224,7 +224,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -263,7 +263,7 @@ jobs:
       # not select pytest. The shard still recomputes the selection itself and
       # records it, so the required job can cross-check that every shard agreed
       # with its own decision. Every event other than a pull request selects
-      # everything on six full tier shards, as `changes` does (#3858). From the
+      # everything on twelve full tier shards, as `changes` does (#3858). From the
       # shard plan the selector writes, this shard derives whether it is active
       # and which stack tier it boots; a pull request also writes the impact
       # targets file the Pytest step reads.
@@ -979,7 +979,7 @@ jobs:
                 !contains(format(',{0},', needs.changes.outputs.pytest_deselect), ',tools/factory-e2e/tests/test_c4_dry_run.py,') }}
           EVENT_NAME: ${{ github.event_name }}
           DEEP: ${{ needs.changes.outputs.deep }}
-          SHARD_COUNT: "6"
+          SHARD_COUNT: "12"
           SHARD_RESULTS_DIR: shard-results
         run: |
           set -euo pipefail
@@ -1056,7 +1056,7 @@ jobs:
               fi
             }
             if [[ "$PYTEST_SELECTED" == "true" ]]; then
-              defer "Deferred to the merge queue: Python pytest (shard n/6)"
+              defer "Deferred to the merge queue: Python pytest (shard n/12)"
             fi
             if [[ "$CONTAINER_SELECTED" == "true" ]]; then
               defer "Deferred to the merge queue: Python container fixtures (pytest)"
