@@ -606,7 +606,7 @@ def test_early_turn_waits_for_shared_preflight(
             await h.wait_served(timeout=_HEALTHZ_WITHIN_S)
 
             early = asyncio.create_task(h.turn("Start on the issue."))
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(0.5)
             assert not early.done(), "the early turn must wait for the preflight"
             assert h.model == _Model(), h.events
             assert h.verification == []
@@ -722,7 +722,7 @@ def test_rejected_verification_report_fails_every_turn_without_a_model(
             # check is released, so neither reads an already-settled outcome.
             first = asyncio.create_task(h.turn("Start on the issue."))
             second = asyncio.create_task(h.turn("Try again."))
-            await asyncio.sleep(0.06)
+            await asyncio.sleep(0.5)
             assert not first.done() and not second.done()
             assert h.verification == []
             assert h.model.constructed == 0
@@ -759,7 +759,7 @@ def test_fake_model_runs_no_declared_check_and_calls_nothing(
             await h.wait_served()
             assert await h.status_of("/healthz") == 200
             await h.wait_ready()
-            await asyncio.sleep(0.04)
+            await asyncio.sleep(0.3)
 
             assert not h.entered.exists()
             assert not h.pidfile.exists()
@@ -854,7 +854,7 @@ def test_cleanup_kills_a_descendant_holding_the_check_pipes(
                     await asyncio.sleep(0.01)
                 else:
                     raise AssertionError(f"check leader {leader} never exited")
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.5)
             # Initialization is still waiting on the open pipes.
             assert not _process_gone(descendant), "the descendant must still be running"
             assert h.verification == []
