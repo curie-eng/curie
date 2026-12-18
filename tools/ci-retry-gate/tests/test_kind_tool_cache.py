@@ -13,6 +13,7 @@ These tests read the real workflows and the composite action.
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -77,16 +78,58 @@ def test_kind_steps_install_the_versions_the_cache_holds() -> None:
     assert not wrong, "\n  ".join(wrong)
 
 
-def test_cache_action_restores_the_kind_action_tool_path_and_pins_hashes() -> None:
+def test_cache_action_restores_the_kind_action_tool_path_and_pins_hashes(tmp_path: Path) -> None:
     action = yaml.load(CACHE_ACTION.read_text(), Loader=_YAML_LOADER)
     restore, verify = action["runs"]["steps"]
     assert restore["uses"].startswith("actions/cache@")
     assert restore["with"]["path"] == f"${{{{ runner.tool_cache }}}}/kind/{KIND_VERSION}/amd64"
     key = restore["with"]["key"]
     assert KIND_VERSION in key and KUBECTL_VERSION in key
-    assert verify["if"] == "steps.restore.outputs.cache-hit == 'true'"
+    assert int(restore.get("env", {}).get("SEGMENT_DOWNLOAD_TIMEOUT_MINS", 0)) in range(1, 6)
+    assert restore.get("continue-on-error") is True
+    assert verify["if"] == "runner.os == 'Linux' && runner.arch == 'X64'"
     assert verify["env"]["TOOL_DIR"] == restore["with"]["path"]
+    assert verify["env"]["RESTORE_OUTCOME"] == "${{ steps.restore.outcome }}"
+    assert verify["env"]["CACHE_HIT"] == "${{ steps.restore.outputs.cache-hit }}"
     body = verify["run"]
     for binary in ("kind/bin/kind", "kubectl/bin/kubectl"):
         assert re.search(rf"^[0-9a-f]{{64}}  \$\{{TOOL_DIR\}}/{binary}$", body, re.M), binary
     assert 'rm -rf -- "${TOOL_DIR:?}"' in body
+
+    partial_dir = tmp_path / "tool_dir"
+    (partial_dir / "kind" / "bin").mkdir(parents=True)
+    (partial_dir / "kind" / "bin" / "kind").write_text("partial")
+    result = subprocess.run(
+        ["bash", "-c", body],
+        env={
+            "PATH": "/usr/bin:/bin",
+            "TOOL_DIR": str(partial_dir),
+            "RESTORE_OUTCOME": "failure",
+            "CACHE_HIT": "",
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert not partial_dir.exists()
+
+
+def test_every_kind_tool_cache_call_site_is_bounded() -> None:
+    unbounded: list[str] = []
+    found = 0
+    for filename, job_id, steps in _workflow_jobs():
+        for step in steps:
+            if not isinstance(step, dict) or step.get("uses") != CACHE_USES:
+                continue
+            found += 1
+            label = f"{filename} :: {job_id} :: {step.get('name')}"
+            timeout = step.get("timeout-minutes")
+            if not isinstance(timeout, int) or timeout <= 0 or timeout > 5:
+                unbounded.append(
+                    f"{label} must set timeout-minutes between 1 and 5 (got {timeout!r})"
+                )
+            if step.get("continue-on-error") is not True:
+                unbounded.append(f"{label} must set continue-on-error: true")
+    assert found, "no kind-tool-cache steps found; the scan is broken"
+    assert not unbounded, "\n  ".join(unbounded)
