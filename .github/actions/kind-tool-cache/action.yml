@@ -14,17 +14,26 @@ runs:
     - name: Restore the kind tool directory
       id: restore
       if: runner.os == 'Linux' && runner.arch == 'X64'
+      continue-on-error: true
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      env:
+        SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
       with:
         path: ${{ runner.tool_cache }}/kind/v0.24.0/amd64
         key: kind-tools-v0.24.0-kubectl-v1.37.1-linux-amd64
     - name: Verify the restored kind and kubectl binaries
-      if: steps.restore.outputs.cache-hit == 'true'
+      if: runner.os == 'Linux' && runner.arch == 'X64'
       shell: bash
       env:
         TOOL_DIR: ${{ runner.tool_cache }}/kind/v0.24.0/amd64
+        RESTORE_OUTCOME: ${{ steps.restore.outcome }}
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
       run: |
         set -euo pipefail
+        if [[ "${RESTORE_OUTCOME}" != "success" || "${CACHE_HIT}" != "true" ]]; then
+          rm -rf -- "${TOOL_DIR:?}"
+          exit 0
+        fi
         if ! sha256sum --check --status - <<EOF
         b89aada5a39d620da3fcd16435b7f28d858927dd53f92cbac77686b0588b600d  ${TOOL_DIR}/kind/bin/kind
         65691ff77eb6fa44c908b77a1082c9f092c3b9733b5cefabec0d1104890e21a8  ${TOOL_DIR}/kubectl/bin/kubectl

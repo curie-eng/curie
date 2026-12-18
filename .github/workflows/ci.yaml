@@ -577,6 +577,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -708,6 +710,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -1470,6 +1474,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -3397,6 +3403,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -3693,6 +3701,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -3887,6 +3897,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -4024,6 +4036,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -4141,6 +4155,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -4536,6 +4552,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -4775,6 +4793,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -5037,6 +5057,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -5467,6 +5489,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -5785,6 +5809,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
