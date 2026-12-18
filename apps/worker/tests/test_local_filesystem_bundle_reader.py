@@ -14,7 +14,6 @@ from curie_worker.bundle_store import (
 )
 from curie_worker.config import WorkerConfig
 from curie_worker.run import (
-    _UnavailableWorkspaceObjectStore,
     build,
     refuse_filesystem_object_store_on_kubernetes,
 )
@@ -75,20 +74,6 @@ def test_refuse_filesystem_object_store_on_kubernetes(tmp_path: Path) -> None:
     refuse_filesystem_object_store_on_kubernetes(cfg, {"CURIE_SANDBOX_SUBSTRATE": "docker"})
 
 
-def test_unavailable_workspace_object_store_raises_clear_error() -> None:
-    store = _UnavailableWorkspaceObjectStore()
-    with pytest.raises(RuntimeError, match="CURIE_OBJECT_STORE=s3"):
-        store.put_stream("k", [b"x"])
-    with pytest.raises(RuntimeError, match="CURIE_OBJECT_STORE=s3"):
-        store.get_stream("k")
-    with pytest.raises(RuntimeError, match="CURIE_OBJECT_STORE=s3"):
-        store.presign_get("k", expires_seconds=60)
-    with pytest.raises(RuntimeError, match="CURIE_OBJECT_STORE=s3"):
-        store.delete("k")
-    with pytest.raises(RuntimeError, match="CURIE_OBJECT_STORE=s3"):
-        store.list_keys("p")
-
-
 def test_worker_build_with_filesystem_skips_s3_client(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -97,7 +82,6 @@ def test_worker_build_with_filesystem_skips_s3_client(
 
     monkeypatch.setattr("curie_worker.run.build_s3_client", _boom)
     monkeypatch.setattr("curie_worker.run.build_recovery_s3_client", _boom)
-    monkeypatch.setattr("curie_worker.run.WorkspaceClaimCoordinator", _boom)
 
     cfg = WorkerConfig(
         CURIE_OBJECT_STORE="filesystem",

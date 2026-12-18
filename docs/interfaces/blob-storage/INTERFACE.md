@@ -108,11 +108,16 @@ Two backends (S3/RustFS and local filesystem for single-host dev) sit behind the
 7. **Worker workspace/attachment store:** `WorkspaceObjectPort`
   (`apps/worker/src/curie_worker/workspace.py::WorkspaceObjectPort`;
   `put_stream` / `get_stream` / `presign_get` / `delete` / `list_keys`), backed
-  by `WorkspaceObjectStore`
-  (`apps/worker/src/curie_worker/workspace.py::WorkspaceObjectStore`) and built
-  in `apps/worker/src/curie_worker/run.py::build`. The inbound-attachment lane
+  by `WorkspaceObjectStore` (S3/RustFS) or
+  `apps/worker/src/curie_worker/workspace_fs.py::LocalFilesystemWorkspaceStore`
+  (single-host filesystem with a lazy loopback-only HTTP server for
+  `presign_get`, keeping the strict HTTP(S) contract of `WorkspaceRef.decode`
+  and `decode_attachment_refs`) and built in
+  `apps/worker/src/curie_worker/run.py::build`. The inbound-attachment lane
   reuses this same port
   (`apps/worker/src/curie_worker/attachments.py::AttachmentCoordinator`).
+  Workspace recovery snapshots and publication candidate retention remain
+  S3-only (`RecoveryObjectStore` / `CandidateObjectStore`).
 8. **Chart workspace-init and attachments-init:**
   `charts/curie/templates/agent-sandbox.yaml` fetches workspace archives and
   parked attachments through presigned HTTP GET URLs from
