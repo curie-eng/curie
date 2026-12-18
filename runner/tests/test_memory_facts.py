@@ -417,12 +417,6 @@ def _probe():
     return _PROBE_CACHE["probe"]
 
 
-def __getattr__(name: str) -> Any:
-    if name == "_PROBE":
-        return _probe()
-    raise AttributeError(name)
-
-
 def _RunnerConfig():
     from curie_runner.config import RunnerConfig
 
