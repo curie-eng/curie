@@ -131,7 +131,9 @@ def _fast_mcp_probe_streams_session(_cap_fixture_mod, request):
             cmd and "mcp_tool_capability_server" in str(cmd)
         )
         if not is_fixture:
-            async with orig(config, plugin_dir=plugin_dir, inherited_env=inherited_env) as s:
+            async with orig(
+                config, plugin_dir=plugin_dir, inherited_env=inherited_env, relay=relay
+            ) as s:
                 yield s
             return
         _Srv, _mem, _ = _sdk()

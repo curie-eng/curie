@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -34,11 +33,9 @@ _TRANSCRIPT_CAP_HEADERS = {"X-Curie-Transcript-Max-Bytes": str(_STATE_VALUE_MAX_
 def _isolated_boot_declarations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host image and daemon declarations out of these prompt expectations."""
 
-    boot = sys.modules.get("curie_runner.__main__")
-    if boot is not None:
-        monkeypatch.setattr(
-            boot, "TOOL_MANIFEST_PATH", tmp_path / "tool-manifest.json", raising=False
-        )
+    from curie_runner import __main__ as boot
+
+    monkeypatch.setattr(boot, "TOOL_MANIFEST_PATH", tmp_path / "tool-manifest.json", raising=False)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.delenv("DOCKER_PUBLISHED_HOST", raising=False)
 

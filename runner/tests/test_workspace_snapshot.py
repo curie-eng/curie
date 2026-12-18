@@ -53,6 +53,16 @@ def _set_origin(repo: Path, url: str) -> None:
 _TEMPLATE_CACHE: dict[str, tuple[Path, str]] = {}
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _cleanup_template_cache():
+    yield
+    import shutil
+
+    for repo, _sha in _TEMPLATE_CACHE.values():
+        shutil.rmtree(repo.parent, ignore_errors=True)
+    _TEMPLATE_CACHE.clear()
+
+
 def _repo(tmp_path: Path) -> tuple[Path, str]:
     # Build the template repo once per worker process and clone it for each
     # test. Cloning a local repo is a single git invocation instead of
