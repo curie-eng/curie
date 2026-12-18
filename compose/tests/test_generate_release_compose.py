@@ -253,14 +253,22 @@ def test_rustfs_and_aws_bucket_bootstrap_preserve_the_s3_consumer_contract():
 
         bootstrap = services.get("rustfs-init")
         assert bootstrap is not None, f"{label} must bootstrap the Langfuse bucket through RustFS"
-        assert bootstrap.get("image") == "amazon/aws-cli:2.32.6"
+        assert bootstrap.get("image") == rustfs.get("image")
         assert (
             bootstrap.get("depends_on", {}).get("rustfs", {}).get("condition") == "service_healthy"
         )
         bootstrap_command = str(bootstrap.get("entrypoint", ""))
-        assert "aws " in bootstrap_command and "s3" in bootstrap_command
+        assert "curl " in bootstrap_command and "--aws-sigv4" in bootstrap_command
         assert "http://rustfs:9000" in bootstrap_command
         assert "mc " not in bootstrap_command
+        assert "/data" in (bootstrap.get("tmpfs") or ()), (
+            f"{label} rustfs-init must cover rustfs image's VOLUME /data with tmpfs"
+        )
+        for svc_name, svc in services.items():
+            image = str(svc.get("image", ""))
+            assert "amazon/aws-cli" not in image, (
+                f"{label} service {svc_name} still pulls heavy amazon/aws-cli image: {image}"
+            )
 
         for consumer in ("langfuse-web", "langfuse-worker"):
             consumer_env = env_map(services[consumer])
