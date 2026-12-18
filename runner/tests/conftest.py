@@ -40,20 +40,11 @@ def _zero_probe_retry_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
 collect_ignore_glob = ["fixtures/**"]
 
 
-def _load_mcp_fixture_module():
-    import importlib.util
-
-    path = Path(__file__).resolve().parent / "fixtures" / "mcp_tool_capability_server.py"
-    spec = importlib.util.spec_from_file_location("_cap_fixture_inproc", path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["_cap_fixture_inproc"] = mod
-    spec.loader.exec_module(mod)
-    return mod
-
-
 @pytest.fixture(scope="session")
 def _cap_fixture_mod():
-    return _load_mcp_fixture_module()
+    from fixtures import mcp_tool_capability_server
+
+    return mcp_tool_capability_server
 
 
 _MCP_PATCHED = False
