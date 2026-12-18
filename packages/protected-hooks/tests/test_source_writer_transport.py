@@ -176,7 +176,6 @@ def assert_no_sessions(owned):
         if not listed & current:
             break
         assert time.monotonic() < deadline, "failed authentication session still listed"
-        time.sleep(0.02)
     assert owned.sessions() == [] and owned.sessions("default") == []
 
 
