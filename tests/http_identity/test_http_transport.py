@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+pytestmark = pytest.mark.xdist_independent
 
 def test_exact_exchange_dedicated_bearer_no_ambient_state_and_no_cookie_cache(
     support: Any,
@@ -684,11 +685,11 @@ def test_earlier_caller_deadline_bounds_one_exchange(
             bearer=module.ProviderBearer(support.token),
             request=support.request(),
             limits=support.limits(),
-            deadline=start + 0.4,
+            deadline=start + 0.18,
         )
         support.refusal(result, "unavailable")
         elapsed = loop.time() - start
-        assert 0.35 <= elapsed < 0.75
+        assert 0.14 <= elapsed < 0.48
         with pytest.raises(ValueError, match="invalid_lookup_context"):
             await client.lookup(
                 target=support.target(module, listener.url),

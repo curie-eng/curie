@@ -188,6 +188,26 @@ def _install_fake_peers(scenario: str) -> None:
     discord.Client.start = fake_start  # type: ignore[method-assign]
 
 
+def prepare_environment() -> None:
+    # Subprocesses inherit the outer pytest env for any key driver_env did not
+    # set; if the host carries OTEL_* pointing at an unresolvable collector,
+    # its shutdown retry (+5s budget) dominates every driver run. Honour an
+    # explicit CURIE_DISCORD_TEST_OTLP_ENDPOINT marker set only on exporting paths.
+    if "CURIE_DISCORD_TEST_OTLP_ENDPOINT" in os.environ:
+        os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"] = os.environ.pop(
+            "CURIE_DISCORD_TEST_OTLP_ENDPOINT"
+        )
+    elif "OTEL_EXPORTER_OTLP_ENDPOINT" in os.environ and not os.environ.get(
+        "CURIE_DISCORD_TEST_SCENARIO", ""
+    ).startswith("__keep_outer_"):
+        os.environ.pop("OTEL_EXPORTER_OTLP_ENDPOINT", None)
+    for _k in [
+        k for k in os.environ if k.startswith("OTEL_") and k != "OTEL_EXPORTER_OTLP_ENDPOINT"
+    ]:
+        os.environ.pop(_k, None)
+
+
 if __name__ == "__main__":
+    prepare_environment()
     _install_fake_peers(os.environ[SCENARIO_ENV])
     main()
