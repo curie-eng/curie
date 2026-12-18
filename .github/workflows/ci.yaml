@@ -1936,21 +1936,25 @@ jobs:
       # `curie local up --minimal` selects `core`, default `curie local up`
       # selects `core` + `ui`, and `curie local up --observability` selects
       # `full`; assert the release stack renders those exact service counts.
-      - name: Core profile renders 10 services
+      - name: Core profile renders 7 services
         run: |
           services=$(docker compose -f compose.release.yaml --profile core config --services)
           count=$(printf '%s\n' "$services" | wc -l)
-          [ "$count" -eq 10 ] || { echo "core profile must render 10 services, got $count" >&2; exit 1; }
+          [ "$count" -eq 7 ] || { echo "core profile must render 7 services, got $count" >&2; exit 1; }
           printf '%s\n' "$services" | grep -qx curie-channel-gateway
           printf '%s\n' "$services" | grep -qx curie-gateway-replay-perms
-      - name: Default core+ui profiles render 11 services without observability
+      - name: Default core+ui profiles render 8 services without observability
         run: |
           services=$(docker compose -f compose.release.yaml --profile core --profile ui config --services)
           count=$(printf '%s\n' "$services" | wc -l)
-          [ "$count" -eq 11 ] || { echo "core+ui profiles must render 11 services, got $count" >&2; exit 1; }
+          [ "$count" -eq 8 ] || { echo "core+ui profiles must render 8 services, got $count" >&2; exit 1; }
           printf '%s\n' "$services" | grep -qx curie-ui
           if printf '%s\n' "$services" | grep -qx langfuse-web; then
             echo "langfuse-web must not be present under core+ui" >&2
+            exit 1
+          fi
+          if printf '%s\n' "$services" | grep -qx rustfs; then
+            echo "rustfs must not be present under core+ui" >&2
             exit 1
           fi
       - name: Full profile renders 16 services

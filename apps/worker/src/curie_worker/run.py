@@ -54,7 +54,7 @@ from .attachments import (
 )
 from .binding import BindingResolver
 from .boot_grace import BOOT_GRACE_S, is_dependency_not_ready
-from .bundle_store import BundleStore
+from .bundle_store import BundleReader, build_bundle_reader
 from .config import WorkerConfig
 from .connector_loop import ConnectorReconcileLoop, HttpManifestSource
 from .connector_probe import DbCapabilityRows, HttpProbeRequester, ProbeTrigger
@@ -461,7 +461,7 @@ def _static_pool_client(
     sub_config: SubstrateConfig,
     redis_client: Redis | None,
     *,
-    bundle_store: BundleStore | None = None,
+    bundle_store: BundleReader | None = None,
 ) -> StaticPoolSandboxClient:
     """The static shell pool (``CURIE_SANDBOX_SUBSTRATE=static``).
 
@@ -506,7 +506,7 @@ def _static_pool_client(
         redis_client=redis_client,
         control_token=env.get("CURIE_STATIC_SHELL_CONTROL_TOKEN", ""),
         ssl_context=shell_ssl_context(ca_file),
-        bundle_store=bundle_store if bundle_store is not None else BundleStore(config),
+        bundle_store=bundle_store if bundle_store is not None else build_bundle_reader(config),
         key_prefix=sub_config.key_prefix,
         bundle_max_uncompressed_bytes=config.bundle_max_uncompressed_bytes,
         bundle_max_compression_ratio=config.bundle_max_compression_ratio,
@@ -526,7 +526,7 @@ def _sandbox_client(
     sub_config: SubstrateConfig,
     *,
     redis_client: Redis | None = None,
-    bundle_store: BundleStore | None = None,
+    bundle_store: BundleReader | None = None,
 ) -> SandboxClient:
     """The cluster/Docker/static seam, chosen by ``CURIE_SANDBOX_SUBSTRATE``.
 
@@ -550,7 +550,7 @@ def _sandbox_client(
             config, env, sub_config, redis_client, bundle_store=bundle_store
         )
     if substrate == "docker":
-        bundle_store = bundle_store if bundle_store is not None else BundleStore(config)
+        bundle_store = bundle_store if bundle_store is not None else build_bundle_reader(config)
         has_credential = bool(config.credentials) or any(v in env for v in _MODEL_CREDENTIAL_ENV)
         has_local_model = bool(config.model_base_url)
         if not config.fake_model and not has_credential and not has_local_model:
@@ -645,6 +645,51 @@ def _attachment_coordinator(
     )
 
 
+def refuse_filesystem_object_store_on_kubernetes(
+    config: WorkerConfig, env: Mapping[str, str]
+) -> None:
+    """Local filesystem bundle storage requires a single-host substrate."""
+
+    if config.object_store == "filesystem" and sandbox_substrate(env) == "kubernetes":
+        raise ValueError(
+            "filesystem_object_store_requires_local_substrate: CURIE_OBJECT_STORE=filesystem "
+            "cannot be used with CURIE_SANDBOX_SUBSTRATE=kubernetes; use CURIE_OBJECT_STORE=s3"
+        )
+
+
+class _UnavailableWorkspaceObjectStore:
+    """Fail-closed ``WorkspaceObjectPort`` when the worker runs without S3."""
+
+    _MSG = (
+        "workspace and attachment storage require S3 (set CURIE_OBJECT_STORE=s3 with "
+        "RustFS or an external S3 endpoint); CURIE_OBJECT_STORE=filesystem supports "
+        "plugin bundles only"
+    )
+
+    def _fail(self) -> Any:
+        raise RuntimeError(self._MSG)
+
+    def put_stream(self, key: str, chunks: Any) -> None:
+        del key, chunks
+        self._fail()
+
+    def get_stream(self, key: str) -> Any:
+        del key
+        return self._fail()
+
+    def presign_get(self, key: str, *, expires_seconds: int) -> str:
+        del key, expires_seconds
+        return str(self._fail())
+
+    def delete(self, key: str) -> None:
+        del key
+        self._fail()
+
+    def list_keys(self, prefix: str) -> Any:
+        del prefix
+        return self._fail()
+
+
 def refuse_personal_without_kubernetes(config: WorkerConfig, env: Mapping[str, str]) -> None:
     """A personal installation needs the Kubernetes substrate (#5378, ADR 0268).
 
@@ -728,6 +773,7 @@ def build(
     """@spec PROTECTED-HOOK-SOURCE-2."""
     refuse_slack_tokens(env)
     refuse_personal_without_kubernetes(config, env)
+    refuse_filesystem_object_store_on_kubernetes(config, env)
     owner = resources if resources is not None else WorkerResources()
     owner.register_close("memory-drain", drain_pending_memory_closes, order=0)
     # Channel read revocations likewise (ADR 0100): one not finished leaves the
@@ -759,17 +805,35 @@ def build(
     )
     owner.register_close("pressure-redis", pressure_async_redis.aclose, order=41)
     sub_config = _substrate_config(env)
-    # One shared S3 client + BundleStore across workspace objects, Docker/static
-    # substrates, cron/sweep trigger reads, kernel channel-read grants, evals,
-    # and the action executor (avoids ~90-120 MB RSS per duplicate boto3 client).
-    shared_s3 = build_s3_client(
-        endpoint_url=config.s3_endpoint_url,
-        access_key=config.s3_access_key,
-        secret_key=config.s3_secret_key,
-        region=config.s3_region,
-    )
-    owner.register_close("workspace-s3", lambda: _close_sync(shared_s3.close), order=70)
-    shared_bundle_store = BundleStore(config, client=shared_s3)
+    s3_enabled = config.object_store == "s3"
+    shared_bundle_store: BundleReader
+    workspace_objects: WorkspaceObjectPort
+    if s3_enabled:
+        # One shared S3 client + BundleStore across workspace objects, Docker/static
+        # substrates, cron/sweep trigger reads, kernel channel-read grants, evals,
+        # and the action executor (avoids ~90-120 MB RSS per duplicate boto3 client).
+        shared_s3 = build_s3_client(
+            endpoint_url=config.s3_endpoint_url,
+            access_key=config.s3_access_key,
+            secret_key=config.s3_secret_key,
+            region=config.s3_region,
+        )
+        owner.register_close("workspace-s3", lambda: _close_sync(shared_s3.close), order=70)
+        shared_bundle_store = build_bundle_reader(config, client=shared_s3)
+        workspace_objects = WorkspaceObjectStore(
+            client=shared_s3,
+            bucket=config.workspace_bucket,
+            prefix=config.workspace_object_prefix,
+        )
+    else:
+        shared_bundle_store = build_bundle_reader(config)
+        workspace_objects = _UnavailableWorkspaceObjectStore()
+        logger.info(
+            "CURIE_OBJECT_STORE=filesystem active at %s; skipping S3 client initialization "
+            "(managed workspaces, workspace recovery, and publication candidate retention are "
+            "disabled without S3)",
+            config.object_store_path,
+        )
     sandbox_client = (
         _sandbox_client(config, env, sub_config, redis_client=sync_redis)
         if sandbox_substrate(env) == "kubernetes"
@@ -798,11 +862,6 @@ def build(
         ),
     )
     owner.register_close("runner", runner.close, order=10)
-    workspace_objects = WorkspaceObjectStore(
-        client=shared_s3,
-        bucket=config.workspace_bucket,
-        prefix=config.workspace_object_prefix,
-    )
     workspace = (
         WorkspaceClaimCoordinator(
             preparer=WorkspacePreparer(
@@ -819,7 +878,7 @@ def build(
             suspended_error=SuspendedThreadError,
             ownership_ttl_seconds=sub_config.route_ttl_seconds,
         )
-        if config.workspace_enabled
+        if s3_enabled and config.workspace_enabled
         else None
     )
     # The inbound-attachment lane (#2567). Wired only when the operator has
@@ -901,7 +960,8 @@ def build(
             secret_key=config.s3_secret_key,
             region=config.s3_region,
         )
-        if (config.workspace_recovery_enabled or config.publication_candidates_enabled)
+        if s3_enabled
+        and (config.workspace_recovery_enabled or config.publication_candidates_enabled)
         and config.internal_worker_token
         else None
     )
@@ -911,7 +971,7 @@ def build(
         )
     recovery_gc: RecoveryCollector | None = None
     recovery_capture: WorkspaceRecoveryCapture | None = None
-    if config.workspace_recovery_enabled and config.internal_worker_token:
+    if s3_enabled and config.workspace_recovery_enabled and config.internal_worker_token:
         assert recovery_s3 is not None
         recovery_ledger = WorkspaceRecoveryClient(
             api_base_url=config.api_base_url,
@@ -941,7 +1001,7 @@ def build(
     candidates_gc: RecoveryCollector | None = None
     candidate_capture: PublicationCandidateCapture | None = None
     candidate_reader: CandidateReader | None = None
-    if config.publication_candidates_enabled and config.internal_worker_token:
+    if s3_enabled and config.publication_candidates_enabled and config.internal_worker_token:
         assert recovery_s3 is not None
         candidate_ledger = PublicationCandidateClient(
             api_base_url=config.api_base_url,
@@ -1557,7 +1617,7 @@ def _build_action_executor(
     killswitch: KillSwitch,
     binding: BindingResolver,
     client: httpx.AsyncClient,
-    bundles: BundleStore,
+    bundles: BundleReader,
     manifests: HttpManifestSource | None = None,
 ) -> ActionExecutorLoop | None:
     """The connector action executor loop, or None when it is switched off.

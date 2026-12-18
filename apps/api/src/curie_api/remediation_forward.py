@@ -59,7 +59,7 @@ from .models import (
     RemediationPolicyGeneration,
 )
 from .schemas.action_executions import DIGEST_PATTERN
-from .storage import BundleStore, ObjectStore
+from .storage import ObjectStore, build_bundle_store
 
 # @spec AUTOMATED-REMEDIATION-13: the seam's key namespace for remediations.
 IDEMPOTENCY_PREFIX: Final = "remediation:"
@@ -303,7 +303,7 @@ async def create_remediation_forward(
             session, _UNAVAILABLE, "no policy generation declares the nominated action"
         )
     digest = await in_force_connector_digest(
-        session, store or BundleStore(get_settings()), nomination.agent_id, connector
+        session, store or build_bundle_store(get_settings()), nomination.agent_id, connector
     )
     if digest is None:
         raise await _refuse(

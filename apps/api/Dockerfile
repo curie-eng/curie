@@ -64,6 +64,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends git \
     && rm -rf /var/lib/apt/lists/*
 RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
+RUN mkdir -p /var/lib/curie/bundles && chown app:app /var/lib/curie/bundles
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 # Migration tree so the schema-migrate Job can apply Alembic (#2300)

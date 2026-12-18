@@ -1139,6 +1139,14 @@ class WorkerConfig(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     bundle_bucket: str = "curie-bundles"
+    object_store: Literal["s3", "filesystem"] = Field(
+        default="s3",
+        validation_alias="CURIE_OBJECT_STORE",
+    )
+    object_store_path: str = Field(
+        default="",
+        validation_alias="CURIE_OBJECT_STORE_PATH",
+    )
     # Managed repository workspaces use the same object-store endpoint but a
     # private prefix and an exact-object signed read capability. The internal
     # token is distinct from the operator/CLI API key and is mounted only into
@@ -1287,6 +1295,15 @@ class WorkerConfig(BaseSettings):
     attachment_thread_prepare_timeout_seconds: float = Field(
         default=15.0, gt=0, validation_alias="CURIE_ATTACHMENT_THREAD_PREPARE_TIMEOUT_SECONDS"
     )
+
+    @model_validator(mode="after")
+    def validate_object_store(self) -> WorkerConfig:
+        """Fail closed when filesystem bundle storage has no root directory."""
+        if self.object_store == "filesystem" and not self.object_store_path.strip():
+            raise ValueError(
+                "CURIE_OBJECT_STORE=filesystem requires a non-empty CURIE_OBJECT_STORE_PATH"
+            )
+        return self
 
     @model_validator(mode="after")
     def validate_workspace_recovery_capture(self) -> WorkerConfig:

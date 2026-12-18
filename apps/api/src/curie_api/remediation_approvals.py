@@ -78,7 +78,7 @@ from .remediation_tuning import (
     is_tune,
     tune_read_rows,
 )
-from .storage import BundleStore, ObjectStore
+from .storage import ObjectStore, build_bundle_store
 
 logger = logging.getLogger(__name__)
 
@@ -338,7 +338,7 @@ async def request_remediation_approval(
     tune_reads = (
         await tune_read_rows(
             session,
-            store or BundleStore(get_settings()),
+            store or build_bundle_store(get_settings()),
             nomination,
             generation_number,
             declared,

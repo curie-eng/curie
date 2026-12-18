@@ -319,7 +319,6 @@ class Stack:
         application_services = tuple(service for service in services if service != "dex") or (
             "postgres",
             "valkey",
-            "rustfs",
             "curie-api",
             "curie-channel-gateway",
             "curie-ui",

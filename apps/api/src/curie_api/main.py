@@ -155,7 +155,7 @@ from .routers import (
 )
 from .schema_compat import assert_servable
 from .slack_approvers import build_approver_set_selector
-from .storage import BundleStore
+from .storage import build_bundle_store
 from .sweeper import run_expiry_sweeper
 from .threadreset import ThreadResetRequests
 from .ui_evidence_reconciler import start_ui_evidence_reconciler
@@ -207,7 +207,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.http_client = http_client
     app.state.langfuse = LangfuseClient(settings, http_client)
-    store = BundleStore(settings)
+    store = build_bundle_store(settings)
     await store.ensure_bucket()
     app.state.bundle_store = store
     # Lazy: resolving the cluster/credentials is deferred to the first pod-log

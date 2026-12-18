@@ -283,10 +283,12 @@ Keep both files outside the checkout and delete them after teardown.
 ## The dev stack: compose.dev.yaml
 
 The compose stack separates `core`, `ui`, `observability`, and `full` profiles.
-`core` brings up the minimal local product loop (Postgres + Valkey + RustFS +
-API + worker + channel gateway). `ui` adds `curie-ui` without the observability
-stack. `observability` adds Langfuse v3, ClickHouse, and the OTel Collector.
-`full` brings up all three (`core` + `ui` + `observability`). `curie local up`
+`core` brings up the minimal local product loop (Postgres + Valkey +
+API + worker + channel gateway) using a shared `curie_bundles` volume and the
+local filesystem bundle store (`CURIE_OBJECT_STORE=filesystem`). `ui` adds
+`curie-ui` without the observability stack. `observability` adds RustFS (with
+`rustfs-perms` and `rustfs-init`), Langfuse v3, ClickHouse, and the OTel
+Collector. `full` brings up all three (`core` + `ui` + `observability`). `curie local up`
 defaults to `core` + `ui`; `--minimal` omits `ui`, and `--observability` adds
 `observability` (both flags compose cleanly). Every backend integration test and UI E2E runs against `full`.
 

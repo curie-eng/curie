@@ -1,7 +1,7 @@
 ---
 seam: Blob storage (S3/RustFS)
 kind: CLEAN
-impls: 1 backend (S3/RustFS) behind the ObjectStore port
+impls: 2 backends (S3/RustFS and local filesystem for single-host dev) behind the ObjectStore port
 grade: B+
 vision_row: Blob storage
 epics:
@@ -14,7 +14,7 @@ order: 9
 > Part of the Curie swappable-seam catalog — see the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 1 backend (S3/RustFS) behind the ObjectStore port &nbsp;·&nbsp; **Swap-readiness grade:** B+
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 2 backends (S3/RustFS and local filesystem for single-host dev) behind the ObjectStore port &nbsp;·&nbsp; **Swap-readiness grade:** B+
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol`/typed port class · SOFT = swap via env/URL/prefix/wire, no code interface · NONE = not built yet.
@@ -72,17 +72,21 @@ Cloudflare R2) needs no code, only env/settings:
 
 ## Implementations today
 
-One backend (S3/RustFS) behind the port, reached by one boto3 builder, three
-AWS CLI shell sites, and Langfuse's own S3 client:
+Two backends (S3/RustFS and local filesystem for single-host dev) sit behind the bundle port:
 
 1. **`ObjectStore` port:** `apps/api/src/curie_api/storage.py` (`Protocol`: the
   four ops `ensure_bucket` / `exists` / `put` / `get` + the write-once contract). Consumers (`deps`/`gitflow`/`deploy`) type
-  against it, so a second backend is a drop-in.
-2. **API writer:** `apps/api/src/curie_api/storage.py::BundleStore`, the S3/RustFS backing
-  (async-offloaded boto3); client built by the shared `build_s3_client` factory.
-3. **Worker reader:** `apps/worker/src/curie_worker/bundle_store.py::BundleReader`: a local `BundleReader`
-  Protocol (the read-only slice of the port; the worker does not import the API
-package) with `BundleStore` as its S3/RustFS backing.
+  against it, selected via `build_bundle_store` (`CURIE_OBJECT_STORE=s3|filesystem`).
+2. **API writers:** `apps/api/src/curie_api/storage.py::BundleStore` (S3/RustFS,
+  async-offloaded boto3 via `build_s3_client`) and
+  `apps/api/src/curie_api/storage.py::LocalFilesystemBundleStore` (atomic
+  write-once files under `CURIE_OBJECT_STORE_PATH`, used by default in local
+  Docker Compose).
+3. **Worker readers:** `apps/worker/src/curie_worker/bundle_store.py::BundleReader`
+  (the read-only slice of the port; the worker does not import the API
+  package) with `BundleStore` (S3/RustFS) and `LocalFilesystemBundleReader`
+  (local filesystem, refused on `CURIE_SANDBOX_SUBSTRATE=kubernetes`), selected
+  via `build_bundle_reader`.
 4. **Chart bundle-fetch init:** `charts/curie/templates/agent-sandbox.yaml`
   uses the AWS CLI (`aws s3 cp` after `aws configure set default.s3.addressing_style path`),
   a second dialect of the same S3 protocol. It has its own key-free branch, gated on

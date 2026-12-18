@@ -86,7 +86,7 @@ from ..models import (
 )
 from ..remediation_escalation import undo_route_approval
 from ..remediation_forward import APPROVAL_AUTHORITY, POLICY_AUTHORITY
-from ..storage import BundleStore, ObjectStore
+from ..storage import ObjectStore, build_bundle_store
 from ..team_authorization import TeamDecision
 
 logger = logging.getLogger(__name__)
@@ -850,7 +850,7 @@ async def rule_undo(
     # @spec ACTION-EXECUTOR-11: the ruling follows the derived ``undoable``. A
     # record missing any ingredient, or holding a live restore, is refused with
     # that code before any granted-undo audit row could be written.
-    code = await undo_refusal(session, store or BundleStore(get_settings()), action)
+    code = await undo_refusal(session, store or build_bundle_store(get_settings()), action)
     if code is not None:
         reason = _INGREDIENT_REASONS.get(code, "this action cannot be undone")
         if code == "refused_unsealed" and action.detail:
