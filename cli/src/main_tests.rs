@@ -2784,3 +2784,44 @@ fn cluster_factory_model_auth_mode_conflicts_with_disable_and_repository_updates
         );
     }
 }
+
+#[test]
+fn cluster_up_no_observability_flag_parses_and_defaults_false() {
+    let default_cli =
+        try_parse_from(["curie", "cluster", "up"]).expect("cluster up without flags should parse");
+    match default_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(!no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+
+    let lite_cli = try_parse_from(["curie", "cluster", "up", "--no-observability"])
+        .expect("cluster up --no-observability should parse");
+    match lite_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+}
+
+#[test]
+fn cluster_up_no_observability_sets_cover_full_observability_stack() {
+    assert_eq!(
+        crate::dispatch::NO_OBSERVABILITY_SETS,
+        [
+            "langfuse.deploy=false",
+            "langfuse.disabled=true",
+            "clickhouse.deploy=false",
+            "otelCollector.deploy=false",
+            "otelCollector.telemetryDisabled=true",
+        ]
+    );
+}

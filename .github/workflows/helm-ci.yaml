@@ -179,6 +179,18 @@ jobs:
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
             | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
 
+      - name: helm template + kubeconform (observability disabled)
+        run: |
+          set -euo pipefail
+          helm template "$CHART" \
+            --set langfuse.deploy=false \
+            --set langfuse.disabled=true \
+            --set clickhouse.deploy=false \
+            --set otelCollector.deploy=false \
+            --set otelCollector.telemetryDisabled=true \
+            | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+
 
       # Prove the credential Secret generates strong per-release values on the
       # sealed path (issue #195) while the dev overlay keeps its deterministic
@@ -428,6 +440,11 @@ jobs:
         run: |
           set -euo pipefail
           bash charts/curie/ci/langfuse-byo-assertions.sh
+
+      - name: helm render assertions (observability disabled)
+        run: |
+          set -euo pipefail
+          bash charts/curie/ci/no-observability-assertions.sh
 
       # Keep the shipped Helm and Compose Langfuse images on one exact,
       # reviewed migration set. A floating major tag can move between jobs and

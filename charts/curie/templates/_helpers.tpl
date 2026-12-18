@@ -347,11 +347,23 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- define "curie.langfuse.validate" -}}
+{{- $lf := .Values.langfuse -}}
+{{- if and $lf.disabled $lf.deploy -}}
+{{- fail "langfuse.disabled cannot be true while langfuse.deploy is true. Deploy the chart-managed Langfuse, or set deploy to false and keep disabled true." -}}
+{{- end -}}
+{{- if and $lf.disabled (not (empty $lf.host)) -}}
+{{- fail "langfuse.disabled cannot be true while langfuse.host is set. Set an external host or acknowledge that Langfuse is disabled." -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "curie.langfuse.webHost" -}}
+{{- include "curie.langfuse.validate" . -}}
 {{- if .Values.langfuse.deploy -}}
 {{- printf "%s-langfuse-web" (include "curie.fullname" .) -}}
+{{- else if .Values.langfuse.disabled -}}
 {{- else -}}
-{{- required "langfuse.deploy is false: set langfuse.host to your external Langfuse hostname" .Values.langfuse.host -}}
+{{- required "langfuse.deploy is false: set langfuse.host to your external Langfuse hostname (or set langfuse.disabled=true to run without Langfuse)" .Values.langfuse.host -}}
 {{- end -}}
 {{- end -}}
 
@@ -370,9 +382,12 @@ http
 {{- end -}}
 {{- end -}}
 
-{{/* The one Langfuse base URL; call sites include this helper rather than re-composing scheme://host:port (#2314). */}}
+{{/* The one Langfuse base URL; call sites include this helper rather than re-composing scheme://host:port (#2314). Empty when langfuse.disabled is true. */}}
 {{- define "curie.langfuse.url" -}}
+{{- include "curie.langfuse.validate" . -}}
+{{- if not .Values.langfuse.disabled -}}
 {{- include "curie.langfuse.scheme" . }}://{{ include "curie.langfuse.webHost" . }}:{{ .Values.langfuse.web.service.port }}
+{{- end -}}
 {{- end -}}
 
 {{/* Shared ServiceAccount name for both Langfuse Deployments; empty langfuse.serviceAccount.name falls back to <release>-langfuse (#2211). */}}
@@ -779,7 +794,7 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{/* Default-credential gate (#198): with security.checkDefaultCredentials on, refuse a Langfuse bootstrap input carrying the published dev default. The first two checks compare inputs and are cleared by an override or an existingSecret this chart does not manage (#169); do not guard on existingSecret merely being non-empty. The third, on the rendered collector header (#1563), is unconditional. */}}
 {{- define "curie.checkDefaultCredentials" -}}
 {{- if .Values.security.checkDefaultCredentials -}}
-{{- if eq (include "curie.storeSecretName" (dict "root" . "store" .Values.langfuse)) (include "curie.secretName" .) -}}
+{{- if and (not .Values.langfuse.disabled) (eq (include "curie.storeSecretName" (dict "root" . "store" .Values.langfuse)) (include "curie.secretName" .)) -}}
 {{- if eq .Values.langfuse.init.projectSecretKey "sk-lf-curie-dev" -}}
 {{- fail "security.checkDefaultCredentials is on but langfuse.init.projectSecretKey is still the published dev default \"sk-lf-curie-dev\". Override it (or set langfuse.existingSecret) before installing on a shared/production cluster -- this key also feeds the OTel Collector auth header." -}}
 {{- end -}}
@@ -787,6 +802,7 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{- fail "security.checkDefaultCredentials is on but langfuse.init.userPassword is still the published dev default \"curie-dev-password\". Override it (or set langfuse.existingSecret) before installing on a shared/production cluster -- the published admin password allows Langfuse admin takeover on a reachable UI." -}}
 {{- end -}}
 {{- end -}}
+{{- if not (and .Values.langfuse.disabled .Values.otelCollector.telemetryDisabled) -}}
 {{/* Outside the existingSecret guard on purpose (#1563): the header reaches the collector on every path. Operand is the rendered curie.otlpAuthHeader. Guards accidental shipping of the published credential, not an adversary: normalise only scheme case and whitespace, do not chase deliberate encodings. Independent of otelCollector.deploy. */}}
 {{- $header := trim (include "curie.otlpAuthHeader" .) -}}
 {{- $parts := regexSplit "[[:space:]]+" $header 2 -}}
@@ -799,6 +815,8 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{- fail "security.checkDefaultCredentials is on but the chart would ship the published dev header \"Basic cGstbGYtY3VyaWUtZGV2OnNrLWxmLWN1cmllLWRldg==\" as the OTel Collector auth credential in its Secret (auth scheme spelling, whitespace and base64 padding aside), which the collector authenticates with when deployed. That is the dev project key pk-lf-curie-dev:sk-lf-curie-dev, which anyone reading this repository holds. That header arrives either from otelCollector.otlpAuthHeader set to it directly, or from the chart composing it out of langfuse.init.projectPublicKey and langfuse.init.projectSecretKey when the chart-managed Secret is the one the collector reads. Set otelCollector.otlpAuthHeader from your own project keys, override those two langfuse.init values, or point langfuse.existingSecret at your own Secret and supply otlpAuthHeader there." -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- include "curie.langfuse.validate" . -}}
 {{- include "curie.otel.validate" . -}}
 {{- end -}}
 
