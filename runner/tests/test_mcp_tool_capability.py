@@ -8,8 +8,10 @@ from pathlib import Path
 
 import anyio
 import pytest
-from curie_runner.mcp_tool_capability import probe_mcp_tool_capability
 from plugin_format.approval_policy import connector_tool_prefix
+
+pytestmark = pytest.mark.xdist_independent
+
 
 _SERVER = Path(__file__).parent / "fixtures" / "mcp_tool_capability_server.py"
 
@@ -37,8 +39,14 @@ def _bundle(tmp_path: Path, *, mode: str) -> Path:
     return root
 
 
+def _probe_fn():
+    from curie_runner.mcp_tool_capability import probe_mcp_tool_capability
+
+    return probe_mcp_tool_capability
+
+
 def _probe(root: Path):
-    return anyio.run(probe_mcp_tool_capability, root, {})
+    return anyio.run(_probe_fn(), root, {})
 
 
 def test_all_tools_explicitly_read_only_proves_no_write_capability(tmp_path: Path) -> None:
@@ -151,7 +159,7 @@ def test_successful_observed_names_survive_a_sibling_probe_failure(
         }
     }
 
-    result = anyio.run(probe_mcp_tool_capability, root, derived)
+    result = anyio.run(_probe_fn(), root, derived)
 
     assert not result.complete
     assert result.has_potential_write_tool
@@ -217,7 +225,7 @@ def test_derived_connector_read_only_tool_uses_connector_runtime_prefix(
         }
     }
 
-    result = anyio.run(probe_mcp_tool_capability, root, derived)
+    result = anyio.run(_probe_fn(), root, derived)
 
     assert result.complete
     assert not result.has_potential_write_tool
