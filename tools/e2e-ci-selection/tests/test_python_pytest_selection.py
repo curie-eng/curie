@@ -93,7 +93,7 @@ MOVED_STATIC_STEPS = (
     "Release tests",
     "ACI wire-lock base gate",
 )
-SHARD_COUNT = 6
+SHARD_COUNT = 12
 CONTAINER_JOB = "python-container-fixtures"
 CI_POLICY_DIRS = (
     "tools/ci-retry-gate",
@@ -512,7 +512,7 @@ def test_required_python_job_keeps_ruleset_name_and_is_not_skippable() -> None:
     assert shards["if"] == SHARDS_SELECTED
     assert shards["strategy"]["fail-fast"] is False
     assert shards["strategy"]["matrix"]["shard"] == list(range(1, SHARD_COUNT + 1))
-    assert shards["name"] == "Python pytest (shard ${{ matrix.shard }}/6)"
+    assert shards["name"] == "Python pytest (shard ${{ matrix.shard }}/12)"
 
 
 def test_python_shards_require_postgres_and_valkey_tests() -> None:
@@ -2245,7 +2245,7 @@ def test_shard_download_runs_only_when_pytest_was_selected() -> None:
 
 
 DEFERRED_PREFIX = "Deferred to the merge queue: "
-PYTEST_DEFERRED = DEFERRED_PREFIX + "Python pytest (shard n/6)"
+PYTEST_DEFERRED = DEFERRED_PREFIX + "Python pytest (shard n/12)"
 CONTAINER_DEFERRED = DEFERRED_PREFIX + "Python container fixtures (pytest)"
 DRY_RUN_DEFERRED = DEFERRED_PREFIX + "Python dry run fixture (pytest)"
 POLICY_FILES = "tools/ci-workflow-paths/tests/test_workflow_paths.py"
@@ -3337,8 +3337,8 @@ def test_aggregate_rejects_a_tier_that_disagrees_with_the_plan(
 
 @pytest.mark.parametrize(("plan", "records_plan"), [
     (("0", "0", "0"), (0, 0, 0)),
-    (("7", "7", "7"), (7, 7, 7)),
-    (("7", "0", "0"), (7, 0, 0)),
+    (("13", "13", "13"), (13, 13, 13)),
+    (("13", "0", "0"), (13, 0, 0)),
     (("3", "1", "2"), (3, 1, 2)),
     (("2", "3", "0"), (2, 3, 0)),
     (("2", "3", "3"), (2, 3, 3)),
