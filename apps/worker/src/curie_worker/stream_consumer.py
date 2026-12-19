@@ -325,6 +325,8 @@ class StreamConsumer:
                 continue
             if not resp:
                 continue
+            if self._should_stop():
+                return
             streams = cast("list[tuple[str, list[StreamEntry]]]", resp)
             for _stream, entries in streams:
                 for entry_id, fields in entries:
@@ -526,11 +528,12 @@ class StreamConsumer:
     ) -> None:
         """Run one supervised consumer generation with structured teardown.
 
-        ``request_stop`` is graceful: stop/cancel new-work loops, drain existing
-        handlers while the lease refresher stays alive, then remove the alive
-        lease. A child/refresher failure is terminal: cancel and join every loop
-        and handler, reset generation-local ownership/accounting, and re-raise so
-        the process supervisor starts exactly one clean generation.
+        ``request_stop`` is graceful: let the blocking read finish, cancel the
+        other new-work loops, drain existing handlers while the lease refresher
+        stays alive, then remove the alive lease. A child/refresher failure is
+        terminal: cancel and join every loop and handler, reset
+        generation-local ownership/accounting, and re-raise so the process
+        supervisor starts exactly one clean generation.
         """
 
         self._reset_generation()
@@ -593,10 +596,13 @@ class StreamConsumer:
             if graceful:
                 # No new ownership after this point. Eval dispatch shields its
                 # inline handler; runs handlers already live in the in-flight set.
+                read_task = tasks.get("read")
                 background = {
-                    task for name, task in tasks.items() if name != "liveness"
+                    task for name, task in tasks.items() if name not in {"liveness", "read"}
                 }
                 await self._cancel_and_join(background)
+                if read_task is not None:
+                    await asyncio.gather(read_task, return_exceptions=True)
 
                 # Snapshot after producer loops are joined, so no new handler can
                 # appear while graceful drain is in progress.

@@ -2290,6 +2290,63 @@ def test_failed_capacity_grant_cannot_start_after_original_deadline(make_harness
     asyncio.run(go())
 
 
+def test_stopped_capacity_consumer_leaves_due_wake_readable(
+    make_harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from redis.asyncio.connection import Connection
+
+    real_disconnect = Connection.disconnect
+    held: list[Connection] = []
+
+    async def hold_disconnect(self: Connection, *args: Any, **kwargs: Any) -> None:
+        held.append(self)
+
+    async def go() -> None:
+        async with make_harness(
+            slack_no_edit_streaming=True,
+            claim_timeout_seconds=0.05,
+            capacity_wait_budget_s=1.0,
+        ) as h:
+            h.fake_k8s.quota_rejection = QuotaRejection(
+                quota_name="curie-sandbox-quota",
+                requested={"pods": "1"},
+                used={"pods": "2"},
+                hard={"pods": "2"},
+            )
+            event = _qevent("hello", thread="wake-after-stop", event_id="wake-after-stop-turn")
+            first = _capacity_consumer(h)
+            await first.ensure_group()
+            await h.async_redis.xadd(h.config.stream, to_stream_fields(event))
+            first_task = asyncio.create_task(first.run())
+            try:
+                await _wait_capacity_state(first, event.event_id, "waiting")
+            finally:
+                monkeypatch.setattr(Connection, "disconnect", hold_disconnect)
+                first.request_stop()
+                await first_task
+
+            owner = _capacity_consumer(h)
+            await owner.ensure_group()
+            await h.async_redis.zadd(owner._waits._due, {event.event_id: 0})
+            assert await owner._waits.wake_due() == 1
+            rows = await h.async_redis.xreadgroup(
+                h.config.consumer_group,
+                h.config.consumer_name,
+                {h.config.stream: ">"},
+                count=1,
+            )
+            try:
+                wake_id, wake_fields = rows[0][1][0]
+            finally:
+                monkeypatch.setattr(Connection, "disconnect", real_disconnect)
+                for conn in held:
+                    await real_disconnect(conn, nowait=True)
+            assert wake_id
+            assert wake_fields
+
+    asyncio.run(go())
+
+
 def test_lost_capacity_grant_response_recovers_started_turn(make_harness) -> None:
     async def go() -> None:
         async with make_harness(
