@@ -23,6 +23,7 @@ from curie_channel_gateway.slack.identities import (
     minted_adapter,
     resolve_identity_credentials,
 )
+from pydantic import ValidationError
 
 _ATTESTER = "dispatcher-attester-test-secret"
 
@@ -64,12 +65,18 @@ class _RecordingEnv(Mapping[str, str]):
         return len(self._values)
 
 
-def _config(*, declared: list[dict[str, object]] | None = None) -> DispatcherConfig:
+def _config(
+    *,
+    declared: list[dict[str, object]] | None = None,
+    omit_default: bool = False,
+    default_tokens: bool = True,
+) -> DispatcherConfig:
     kwargs: dict[str, object] = {
-        "slack_app_token": "xapp-default",
-        "slack_bot_token": "xoxb-default",
+        "slack_app_token": "xapp-default" if default_tokens else "",
+        "slack_bot_token": "xoxb-default" if default_tokens else "",
         "slack_signing_secret": "signing-default",
         "approval_chat_attester_secret": _ATTESTER,
+        "slack_omit_default_identity": omit_default,
     }
     if declared is not None:
         kwargs["slack_identities"] = json.dumps(declared)
@@ -138,6 +145,54 @@ def test_an_identity_with_a_blank_token_is_named_and_left_out(
     text = "\n".join(record.getMessage() for record in caplog.records)
     assert "ops-bot" in text and "CURIE_SLACK_BOT_TOKEN__1" in text
     assert "xapp-ops-sentinel" not in text
+
+
+_NAMED_ENV = {
+    "CURIE_SLACK_APP_TOKEN__1": "xapp-ops",
+    "CURIE_SLACK_BOT_TOKEN__1": "xoxb-ops",
+}
+
+
+def test_omitting_default_resolves_only_the_named_identities() -> None:
+    resolved = resolve_identity_credentials(
+        _config(declared=_DECLARED, omit_default=True, default_tokens=False),
+        logger=logging.getLogger("test-identities"),
+        environ=_NAMED_ENV,
+    )
+
+    assert [identity.name for identity in resolved] == ["ops-bot"]
+
+
+def test_leaving_the_setting_off_still_admits_default_first() -> None:
+    config = _config(declared=_DECLARED, default_tokens=False)
+
+    resolved = resolve_identity_credentials(
+        config, logger=logging.getLogger("test-identities"), environ=_NAMED_ENV
+    )
+
+    assert config.slack_omit_default_identity is False
+    assert [identity.name for identity in resolved] == ["default", "ops-bot"]
+
+
+def test_omitting_default_is_refused_while_a_default_token_is_present() -> None:
+    with pytest.raises(ValidationError, match="default Slack tokens"):
+        _config(declared=_DECLARED, omit_default=True)
+
+
+def test_omitting_default_is_refused_when_no_named_identity_is_declared() -> None:
+    only_default = [_DECLARED[0]]
+    for declared in (None, only_default):
+        with pytest.raises(ValidationError, match="besides 'default'"):
+            _config(declared=declared, omit_default=True, default_tokens=False)
+
+
+def test_omitting_default_is_refused_when_no_identity_is_selected() -> None:
+    config = _config(declared=_DECLARED, omit_default=True, default_tokens=False)
+
+    with pytest.raises(ValueError, match="no Slack identity has tokens"):
+        resolve_identity_credentials(
+            config, logger=logging.getLogger("test-identities"), environ={}
+        )
 
 
 def test_credentials_never_print_their_tokens() -> None:

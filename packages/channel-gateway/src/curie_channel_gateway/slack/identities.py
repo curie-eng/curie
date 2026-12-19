@@ -62,7 +62,8 @@ def resolve_identity_credentials(
     because the parser pins it to the legacy names. Any other identity's tokens
     come from the env names its declaration gives; one whose app or bot token
     is blank is logged and left out, so it cannot keep the others from
-    connecting.
+    connecting. With ``CURIE_SLACK_OMIT_DEFAULT_IDENTITY`` on, ``default`` is
+    left out of the result, and an empty result is refused rather than started.
     """
 
     if not config.slack_identities:
@@ -71,6 +72,8 @@ def resolve_identity_credentials(
     resolved: list[SlackIdentityCredentials] = []
     for declared in config.slack_identities:
         if declared.name == DEFAULT_IDENTITY:
+            if config.slack_omit_default_identity:
+                continue
             resolved.append(default_identity_credentials(config))
             continue
         app_token = env.get(declared.app_token_env) or ""
@@ -102,6 +105,11 @@ def resolve_identity_credentials(
                 bot_token=bot_token,
                 signing_secret=signing,
             )
+        )
+    if config.slack_omit_default_identity and not resolved:
+        raise ValueError(
+            "CURIE_SLACK_OMIT_DEFAULT_IDENTITY is set but no Slack identity has "
+            "tokens to connect; check the named identities' token variables"
         )
     return tuple(resolved)
 
