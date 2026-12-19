@@ -445,7 +445,7 @@
       "result": "RepoRunnerBuildOutput",
       "kind": "CliOutput",
       "schema": "repo-runner-build.schema.json",
-      "version": "1.0"
+      "version": "1.1"
     },
     {
       "result": "ResetThreadOutput",

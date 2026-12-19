@@ -1159,15 +1159,21 @@ dockerfile: ci/Dockerfile.runner
 probes:
   - name: terraform
     command: [terraform, version]
+    publicSafe: true           # optional boolean, default false
 ```
 
 `tools` selects pinned catalog entries (`cli/src/tool_catalog_v1.json`).
 `dockerfile` is a path inside the input file's directory, which is also its
 build context; its first `FROM` must be `${CURIE_RUNNER_IMAGE}`, which resolves
 to the platform runner with the catalog tools already layered on. `probes` adds
-version checks for tools the Dockerfile installs. Unknown keys and tools,
-duplicates, and a Dockerfile outside the directory are refused before anything
-builds.
+version checks for tools the Dockerfile installs; the optional operator-owned
+`publicSafe` boolean authorizes publishing only that probe ID (never its command,
+arguments, output, bounded reason, image or platform details), defaults to false,
+and is omitted from the receipt when false. Changing `publicSafe` does not change
+probe execution or the build probe input, so it is left out of the content tag;
+with a custom `dockerfile`, the build context still hashes the input file like
+every other file Docker can read there. Unknown keys and tools, duplicate probes,
+and a Dockerfile outside the directory are refused before anything builds.
 
 The platform runner (`--runner-image`, default the runner `curie skill up`
 uses) is resolved to a digest first. One `docker buildx bake` then builds

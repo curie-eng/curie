@@ -1273,6 +1273,74 @@ fn factory_runner_only_uses_installed_base_and_preserves_disabled_mixed_tracker_
 }
 
 #[test]
+fn factory_repository_runner_carries_public_safe_probe_ids_into_the_binding() {
+    let mut fx = Fixture::installed();
+    fx.record_repository_bindings(&["uv"]);
+    fx.runner_build = true;
+    let spec = fx.spec(
+        "runner.yaml",
+        "tools: [uv]\nprobes:\n  - name: cargo-clippy\n    command: [cargo, clippy, --version]\n    publicSafe: true\n  - name: private-probe\n    command: [private-probe]\n  - name: false-probe\n    command: [false-probe]\n    publicSafe: false\n",
+    );
+    let mut argv = repository_argv();
+    argv.extend([
+        "--repo-runner".into(),
+        format!("acme/bot={spec}"),
+        "--registry".into(),
+        "registry.example.com/acme".into(),
+    ]);
+    let output = fx.run(&strs(&argv));
+    assert!(output.status.success(), "{}", combined(&output));
+    let applied: serde_json::Value = serde_json::from_str(&fx.values_file()).expect("Helm values");
+    assert_eq!(
+        applied.pointer("/factory/bindings/0/repos/0/runner/probes"),
+        Some(&serde_json::json!([
+            {"name": "cargo-clippy", "command": ["cargo", "clippy", "--version"], "publicSafe": true},
+            {"name": "private-probe", "command": ["private-probe"]},
+            {"name": "false-probe", "command": ["false-probe"]},
+        ]))
+    );
+}
+
+#[test]
+fn factory_repository_runner_refuses_invalid_public_safe_probe_definitions() {
+    let mut fx = Fixture::installed();
+    fx.record_repository_bindings(&["uv"]);
+    fx.runner_build = true;
+    for field in [
+        "publicSafe: \"yes\"",
+        "publicSafe: 1",
+        "publicSafe: null",
+        "public_safe: true",
+    ] {
+        let spec = fx.spec(
+            "runner.yaml",
+            &format!(
+                "tools: [uv]\nprobes:\n  - name: cargo-clippy\n    command: [cargo, clippy]\n    {field}\n"
+            ),
+        );
+        let mut argv = repository_argv();
+        argv.extend([
+            "--repo-runner".into(),
+            format!("acme/bot={spec}"),
+            "--registry".into(),
+            "registry.example.com/acme".into(),
+        ]);
+        let output = fx.run(&strs(&argv));
+        let text = combined(&output);
+        assert_eq!(output.status.code(), Some(USAGE_EXIT), "{field}: {text}");
+        assert!(!text.contains("unexpected argument"), "{field}: {text}");
+        assert!(
+            text.contains("publicSafe")
+                || text.contains("public_safe")
+                || text.to_lowercase().contains("boolean"),
+            "{field}: {text}"
+        );
+        assert!(fx.github.recorded().is_empty());
+        fx.assert_no_mutation();
+    }
+}
+
+#[test]
 fn factory_unbound_repository_without_an_app_is_a_refusal_not_registration_success() {
     let fx = Fixture::installed();
     let mut argv = repository_argv();
