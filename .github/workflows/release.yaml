@@ -1234,7 +1234,7 @@ jobs:
       # after would mean an unverifiable release is already installed by the time
       # the workflow goes red (#629).
       - name: Create draft release with generated notes
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # Everything staged in dist is published: assets, their SBOMs, the
           # checksum manifest, and its signature.
