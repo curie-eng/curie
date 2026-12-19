@@ -667,6 +667,50 @@ performs read only plan or diff review where that improves confidence. The
 repository's instructions remain authoritative for branching, tests, reviews,
 runtime verification, commits, and pull requests.
 
+### Ticket readiness for the dark factory
+
+Before assigning a ticket to the dark factory runner (`examples/dark-factory`),
+check it against what that sandbox can do and finish. The points below are the
+ones where this repo changes the generic ticket answer.
+
+1. **Executor fit.** The runner carries Python 3.13, Node 22, Rust 1.95, uv,
+   pnpm, git, and build tools, and runs the checks declared in the repo's
+   verification config or delegated to a named required PR CI check (see
+   `examples/dark-factory/verification/contract.md`). Unless the bundle
+   declares otherwise it has no docker, kubectl, helm, gh, browser, GitHub
+   credentials, or open internet, and no cluster except through an ADR 0176
+   connector the bundle actually declares. Assume a smaller box than a staffed
+   worker. If a criterion needs anything the runner lacks, assign it to a
+   staffed worker instead, or split it so the factory part needs none of it.
+2. **Paths the factory cannot publish.** Publication refuses any diff that
+   touches `.github/`, including workflows and other metadata such as
+   `e2e-selection.yaml` or `CODEOWNERS`, through `_safe_changed_paths` in the
+   API publication schema (`apps/api/src/curie_api/schemas/publications.py`).
+   The refusal arrives only after the full run is spent, so route tickets
+   whose decisions touch `.github/` to a staffed worker, or split them.
+3. **Frozen contracts stay out.** Do not route a ticket through the frozen
+   packages named in "Frozen contracts" above when a design outside them
+   exists. In #4007 a new enum was first placed in `packages/aci-protocol`,
+   when the existing sibling type already lived in the worker, so the ticket
+   belonged in the worker. A standalone contract change follows that section.
+4. **Live criteria must name a pullable image.** On an unreleased line
+   (`next`, or `main` ahead of its tag) a bare chart install pulls
+   `appVersion` images that do not exist until the release the work feeds.
+   Probe what the criterion's `Verified by` command will actually pull, and
+   write the working pin into the command itself, for example
+   `sha-<full 40 character commit>` tags via
+   `curie factory quickstart --candidate <commit>`. Citing a prior run is not
+   a probe unless the criterion copies that run's exact image method; #4412
+   cited #4402, dropped its sha chart, and stalled until the release.
+5. **Merge gates need a working command.** Trace every gate the touched paths
+   trigger to its exact command, run that command on the base, and trace the
+   files its generators write against the ticket's scope. A stub, a status
+   check, or a printed plan is not proof. In #4103 and #4105 the factory tier
+   pointed at `curie dev factory-e2e scripted`, which at the time only ran
+   `helm status` and refused the contexts available to it, and the waiver
+   issue #3814 had already closed. A gate with no working command needs a
+   waiver citing an issue still open at dispatch, or it is not finishable.
+
 ## Decisions: ADR vs. GitHub issue
 
 Two different tools; do not conflate them.
