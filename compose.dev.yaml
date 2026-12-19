@@ -191,8 +191,10 @@ services:
     restart: unless-stopped
 
   # Creates every first-party bucket so no service races a missing store.
+  # Reuses the RustFS image's bundled curl (--aws-sigv4) instead of pulling
+  # amazon/aws-cli (~418 MB) or coupling backing-store setup to curie-api.
   rustfs-init:
-    image: amazon/aws-cli:2.32.6
+    image: rustfs/rustfs:1.0.0-beta.12
     profiles: *observability_profiles
     depends_on:
       rustfs:
@@ -201,15 +203,30 @@ services:
       AWS_ACCESS_KEY_ID: rustfs
       AWS_SECRET_ACCESS_KEY: rustfssecret
       AWS_DEFAULT_REGION: us-east-1
-      AWS_EC2_METADATA_DISABLED: "true"
+    # rustfs/rustfs declares VOLUME /data; mount a tmpfs there so Docker does
+    # not allocate an orphaned anonymous volume on each init run.
+    tmpfs:
+      - /data
     entrypoint:
       - /bin/sh
       - -ec
       - |
-        aws configure set default.s3.addressing_style path
         for bucket in langfuse curie-bundles curie-workspaces; do
-          if ! aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket "$$bucket" >/dev/null 2>&1; then
-            aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket "$$bucket"
+          url="http://rustfs:9000/$$bucket"
+          status="$$(printf 'user = "%s:%s"\n' "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" \
+            | curl -sS -o /dev/null -w '%{http_code}' -K - \
+              --aws-sigv4 "aws:amz:$${AWS_DEFAULT_REGION}:s3" \
+              -I "$$url")"
+          if [ "$$status" != "200" ]; then
+            create_status="$$(printf 'user = "%s:%s"\n' "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" \
+              | curl -sS -o /tmp/rustfs-init.out -w '%{http_code}' -K - \
+                --aws-sigv4 "aws:amz:$${AWS_DEFAULT_REGION}:s3" \
+                -X PUT -H "Content-Length: 0" "$$url")"
+            if [ "$$create_status" != "200" ] && [ "$$create_status" != "409" ]; then
+              echo "failed to create bucket $$bucket (HTTP $$create_status)" >&2
+              cat /tmp/rustfs-init.out >&2
+              exit 1
+            fi
           fi
           echo "bucket $$bucket ready"
         done

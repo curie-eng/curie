@@ -208,7 +208,7 @@ class Readiness:
             )
         return result
 
-    def state(self, service: str) -> str:
+    def _container_info(self, service: str) -> dict[str, object]:
         output = self.run("ps", "--all", "--format", "json", service).stdout.strip()
         try:
             if output.startswith("["):
@@ -219,10 +219,28 @@ class Readiness:
             raise RuntimeError("Langfuse readiness could not read container state") from None
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
             raise RuntimeError(f"Langfuse readiness requires one {service} container")
-        state = rows[0].get("State")
+        return rows[0]
+
+    def state(self, service: str) -> str:
+        state = self._container_info(service).get("State")
         if not isinstance(state, str):
             raise RuntimeError("Langfuse readiness container state is invalid")
         return state
+
+    def wait_bucket_init(self) -> None:
+        try:
+            self.run("wait", "rustfs-init")
+        except RuntimeError:
+            # Some Docker Compose versions exit 1 from `wait` when a fast
+            # one-shot init container has already exited before `wait` runs.
+            # Accept that case only when `ps --all` confirms exited with code 0.
+            try:
+                info = self._container_info("rustfs-init")
+            except RuntimeError:
+                info = {}
+            if info.get("State") == "exited" and info.get("ExitCode") == 0:
+                return
+            raise
 
     def pause(self) -> None:
         time.sleep(min(self.interval, self.remaining()))
@@ -313,7 +331,7 @@ class Readiness:
             "up", "-d", "--wait", "--wait-timeout", str(math.ceil(self.remaining())),
             *STORAGE_SERVICES,
         )
-        self.run("wait", "rustfs-init")
+        self.wait_bucket_init()
 
     def start(self, override: Path) -> None:
         override.write_text(
@@ -326,7 +344,7 @@ class Readiness:
             "up", "-d", "--wait", "--wait-timeout", str(math.ceil(self.remaining())),
             *BACKING_SERVICES,
         )
-        self.run("wait", "rustfs-init")
+        self.wait_bucket_init()
         self.run("up", "-d", "--no-deps", "langfuse-web")
         self.wait_web(retry_deadlock=True)
         self.run(
