@@ -110,8 +110,8 @@ PROBE_IMAGE = (
     "busybox:1.36.1@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662"
 )
 COMPOSE_IMAGE = (
-    "python:3.13.18-slim-bookworm"
-    "@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3"
+    "python:3.13.18-slim"
+    "@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 )
 # Bookworm like the runner, so the CLI links against the runner's glibc.
 PLATFORMS = "linux/amd64,linux/arm64"  # what the production catalog rebuild builds
