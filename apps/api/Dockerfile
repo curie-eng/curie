@@ -56,14 +56,15 @@ COPY . .
 RUN uv sync --frozen --no-dev --no-editable --package curie-api
 
 FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
 # git is a RUNTIME dependency: the git-flow engine (gitflow.py) shells out to
 # `git clone --mirror` / `git archive` to build a bundle from a pushed sha. The
 # slim base does not ship it, so without this a push webhook fails
-# `git.archive_failed` and no deploy is ever built.
+# `git.archive_failed` and no deploy is ever built. Keep the package list and
+# layer order identical to apps/worker/Dockerfile so both images share this layer.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
 RUN mkdir -p /var/lib/curie/bundles && chown app:app /var/lib/curie/bundles
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv

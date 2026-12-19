@@ -110,6 +110,19 @@ def test_floating_from_in_a_first_party_dockerfile_is_rejected() -> None:
     assert "missing sha256 digest" in errors
 
 
+def test_first_party_python_dockerfiles_share_one_base_image() -> None:
+    """All first-party Python Dockerfiles share one pinned Python base so layers deduplicate."""
+    python_bases: dict[str, set[str]] = {}
+    for relative in FIRST_PARTY_DOCKERFILES:
+        images = _from_images((_REPO_ROOT / relative).read_text(encoding="utf-8"))
+        for image in images:
+            if image.startswith("python:"):
+                python_bases.setdefault(image, set()).add(relative)
+    assert len(python_bases) == 1, (
+        f"first-party Python Dockerfiles must share one base image, found: {python_bases}"
+    )
+
+
 def _dependabot_ecosystem_blocks(text: str) -> dict[str, list[str]]:
     parts = re.split(r"(?m)^  - package-ecosystem:\s*", text)
     blocks: dict[str, list[str]] = {}
