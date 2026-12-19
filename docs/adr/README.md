@@ -326,5 +326,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0307 | [Co-worker teams and work types](0307-coworker-teams-and-work-types.md) | Accepted |
 | 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
 | 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
-| 0310 | [A person using another GitHub App can review factory work](0310-a-person-using-another-github-app-can-review-factory-work.md) | Draft |
+| 0310 | [Authorized people can give factory feedback through connected tools](0310-authorized-people-can-give-factory-feedback-through-connected-tools.md) | Draft |
 <!-- END GENERATED: adr-index -->
