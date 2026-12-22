@@ -29,6 +29,7 @@ fn plan_input() -> PlanInput {
         explicit_context: None,
         current_context: None,
         kind_name: DEFAULT_KIND_NAME.into(),
+        cluster_provider: Some(curie::factory_quickstart::ClusterProvider::Kind),
         existing_kind_clusters: Vec::new(),
         namespace: "curie".into(),
         release: "curie".into(),
@@ -79,13 +80,8 @@ fn a_non_kind_current_context_is_refused_without_a_terminal() {
 }
 
 #[test]
-fn a_kind_current_context_is_not_refused_without_a_terminal() {
-    let mut input = plan_input();
-    input.current_context = Some("kind-curie-factory".into());
-    let planned = quickstart_plan(&input).expect("kind context proceeds");
-    let text = describe(&planned).join("\n");
-    assert!(text.contains("kind context"), "{text}");
-    assert!(!text.contains("must confirm"), "{text}");
+fn a_kind_current_context_is_refused_without_a_terminal() {
+    refusal_names_context("kind-curie-factory");
 }
 
 #[test]
@@ -175,6 +171,7 @@ fn dry_run_plan_states_why_each_context_is_used() {
 
     let mut kind = plan_input();
     kind.current_context = Some("kind-acme".into());
+    kind.interactive = true;
     let kind_text = describe(&quickstart_plan(&kind).unwrap()).join("\n");
     assert!(
         kind_text.contains(
@@ -186,7 +183,7 @@ fn dry_run_plan_states_why_each_context_is_used() {
     let created = describe(&quickstart_plan(&plan_input()).unwrap()).join("\n");
     assert!(
         created.contains(
-            "Kubernetes context: kind-curie-factory because no current context is set, so a kind cluster is created"
+            "Kubernetes context: kind-curie-factory because no current context is set, so kind cluster curie-factory is created"
         ),
         "{created}"
     );
@@ -471,12 +468,16 @@ fn the_cli_does_not_prompt_for_kind_absent_or_explicit_contexts() {
         ),
         (
             "",
-            "because no current context is set, so a kind cluster is created",
+            "because no current context is set, so kind cluster curie-factory is created",
         ),
     ] {
         let tools = ToolDir::new();
         let (dir, config) = kubeconfig(current);
-        let (code, stdout, stderr) = run_piped(&tools, &config, &["--dry-run"]);
+        let (code, stdout, stderr) = run_piped(
+            &tools,
+            &config,
+            &["--dry-run", "--cluster-provider", "kind"],
+        );
         let shown = format!("{stdout}\n{stderr}");
         assert_eq!(code, 0, "{current:?} {shown}");
         assert!(stdout.contains(expected), "{current:?} {shown}");
@@ -499,6 +500,38 @@ fn the_cli_does_not_prompt_for_kind_absent_or_explicit_contexts() {
     );
     assert!(!shown.contains("must confirm"), "{shown}");
     assert!(!shown.contains("[y/N]"), "{shown}");
+    drop(dir);
+}
+
+#[test]
+fn the_cli_k3s_dry_run_selects_default_context_without_kind_or_prompt() {
+    let tools = ToolDir::new();
+    let (dir, config) = kubeconfig("");
+    let (code, stdout, stderr) =
+        run_piped(&tools, &config, &["--dry-run", "--cluster-provider", "k3s"]);
+    let shown = format!("{stdout}\n{stderr}");
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        stdout.contains("Kubernetes context: default because no current context is set, so k3s is selected (--cluster-provider k3s was passed)"),
+        "{shown}"
+    );
+    assert!(!stdout.contains("kind create"), "{shown}");
+    assert!(!stdout.contains("scale deployment/coredns"), "{shown}");
+    assert!(stdout.contains("--set security.gvisor.mode=off"), "{shown}");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    drop(dir);
+}
+
+#[test]
+fn the_cli_untargeted_run_refuses_without_a_terminal_and_names_provider() {
+    let tools = ToolDir::new();
+    let (dir, config) = kubeconfig("");
+    let (code, stdout, stderr) = run_piped(&tools, &config, &[]);
+    let shown = format!("{stdout}\n{stderr}");
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("--cluster-provider"), "{shown}");
+    assert!(!tools.log().contains("kind"), "{}", tools.log());
+    assert!(!tools.log().contains("helm"), "{}", tools.log());
     drop(dir);
 }
 

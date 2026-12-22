@@ -63,6 +63,117 @@ pub fn recorded_forge_entry<'a>(
 }
 
 pub const DEFAULT_KIND_NAME: &str = "curie-factory";
+pub const DEFAULT_K3S_CONTEXT: &str = "default";
+pub const K3S_INSTALL_CMD: &str = "curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC=\"--disable traefik --disable servicelb --disable metrics-server --write-kubeconfig-mode 644\" sh -";
+
+/// Local cluster provider created when no kubeconfig context is targeted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ClusterProvider {
+    Kind,
+    K3s,
+}
+
+impl ClusterProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterProvider::Kind => "kind",
+            ClusterProvider::K3s => "k3s",
+        }
+    }
+}
+
+/// Whether the current host can install and run single-node k3s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct K3sAvailability {
+    pub applicable: bool,
+    pub already_installed: bool,
+    pub reason: String,
+}
+
+/// Pure applicability probe so unit tests can cover Linux, macOS, WSL2, and
+/// unprivileged environments deterministically.
+pub fn k3s_availability_from(
+    is_linux: bool,
+    has_k3s: bool,
+    systemd_running: bool,
+    is_root: bool,
+    has_sudo: bool,
+) -> K3sAvailability {
+    if has_k3s {
+        return K3sAvailability {
+            applicable: true,
+            already_installed: true,
+            reason: "k3s is already installed on this host".into(),
+        };
+    }
+    if !is_linux {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "k3s is only supported natively on Linux".into(),
+        };
+    }
+    if !systemd_running {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "systemd is not running as PID 1 on this host".into(),
+        };
+    }
+    if !is_root && !has_sudo {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "k3s installation requires root or sudo".into(),
+        };
+    }
+    K3sAvailability {
+        applicable: true,
+        already_installed: false,
+        reason: "Linux host with systemd and root/sudo detected".into(),
+    }
+}
+
+pub fn detect_k3s_availability() -> K3sAvailability {
+    let is_linux = cfg!(target_os = "linux");
+    let has_k3s = crate::ops::on_path("k3s");
+    let systemd_running = std::path::Path::new("/run/systemd/system").is_dir();
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
+    let has_sudo = crate::ops::on_path("sudo");
+    k3s_availability_from(is_linux, has_k3s, systemd_running, is_root, has_sudo)
+}
+
+/// Choose the local cluster provider when no context is targeted.
+pub fn resolve_cluster_provider(
+    explicit: Option<ClusterProvider>,
+    availability: &K3sAvailability,
+) -> (ClusterProvider, String) {
+    if let Some(provider) = explicit {
+        return (
+            provider,
+            format!("--cluster-provider {} was passed", provider.as_str()),
+        );
+    }
+    if availability.applicable {
+        (ClusterProvider::K3s, availability.reason.clone())
+    } else {
+        (ClusterProvider::Kind, availability.reason.clone())
+    }
+}
+
+pub(super) fn creates_local_cluster(actions: &[Action]) -> bool {
+    actions.iter().any(|action| {
+        matches!(
+            action,
+            Action::External { program, args }
+                if (program == "kind" && args.first().is_some_and(|arg| arg == "create"))
+                    || program == "sh"
+        )
+    })
+}
 pub const DEFAULT_MODEL: &str = "z-ai/glm-5.3-flash";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
@@ -89,6 +200,7 @@ pub struct QuickstartOpts {
     pub release: String,
     pub org: Option<String>,
     pub kind_name: String,
+    pub cluster_provider: Option<ClusterProvider>,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
     pub budget_usd: f64,
@@ -544,6 +656,7 @@ pub struct PlanInput {
     pub explicit_context: Option<String>,
     pub current_context: Option<String>,
     pub kind_name: String,
+    pub cluster_provider: Option<ClusterProvider>,
     pub existing_kind_clusters: Vec<String>,
     pub namespace: String,
     pub release: String,
@@ -1093,19 +1206,21 @@ fn console_access_hint(context: &str, namespace: &str, release: &str) -> String 
     )
 }
 
+/// Confirm before installing onto any ambient `current-context` cluster
+/// (including `kind-*` contexts) unless `--context` was explicitly passed.
 fn unconfirmed_remote_context<'a>(
     explicit: Option<&'a str>,
     current: Option<&'a str>,
 ) -> Option<&'a str> {
     match (explicit, current) {
-        (None, Some(name)) if !is_kind_context(name) => Some(name),
+        (None, Some(name)) => Some(name),
         _ => None,
     }
 }
 
 fn unconfirmed_context_error(name: &str) -> anyhow::Error {
     CliError::usage(format!(
-        "refusing to install into Kubernetes context {name} because it is not a kind context and stdin is not a terminal. Pass --context {name} to proceed"
+        "refusing to install into existing Kubernetes context {name} without confirmation because stdin is not a terminal. Pass --context {name} to proceed"
     ))
     .with_fix(format!("rerun with --context {name}"))
     .into()
@@ -1126,7 +1241,7 @@ fn confirm_remote_context(name: &str, interactive: bool) -> Result<()> {
     if !interactive {
         return Err(unconfirmed_context_error(name));
     }
-    eprint!("Kubernetes context {name} is not a kind context. Install Curie into it? [y/N] ");
+    eprint!("Existing Kubernetes context {name} is active. Install Curie into it? [y/N] ");
     let _ = std::io::stderr().flush();
     let mut line = String::new();
     std::io::stdin()
@@ -1135,26 +1250,74 @@ fn confirm_remote_context(name: &str, interactive: bool) -> Result<()> {
     context_confirmation_line(name, &line)
 }
 
+fn provider_confirmation_line(provider: ClusterProvider, line: &str) -> Result<()> {
+    if matches!(line.trim(), "y" | "Y" | "yes" | "Yes") {
+        return Ok(());
+    }
+    let name = provider.as_str();
+    Err(CliError::usage(format!(
+        "refusing to create a local {name} cluster without confirmation. Pass --cluster-provider {name} to proceed"
+    ))
+    .with_fix(format!("rerun with --cluster-provider {name}"))
+    .into())
+}
+
+fn confirm_cluster_provider(
+    provider: ClusterProvider,
+    reason: &str,
+    command: &str,
+    interactive: bool,
+) -> Result<()> {
+    let name = provider.as_str();
+    if !interactive {
+        return Err(CliError::usage(format!(
+            "no Kubernetes context is set; selected local cluster provider {name} ({reason}), but stdin is not a terminal. Pass --cluster-provider {name} to proceed"
+        ))
+        .with_fix(format!("rerun with --cluster-provider {name}"))
+        .into());
+    }
+    eprintln!("No Kubernetes context is set. Selected local cluster provider: {name} ({reason}).");
+    eprintln!("Command: {command}");
+    eprint!("Proceed with creating this {name} cluster? [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|err| CliError::failure(format!("reading confirmation from stdin: {err}")))?;
+    provider_confirmation_line(provider, &line)
+}
+
 fn context_reason(
     explicit: Option<&str>,
     current: Option<&str>,
     context: &str,
     create_kind: bool,
     kind_cluster: Option<&str>,
+    provider: Option<(ClusterProvider, &str)>,
 ) -> String {
     if explicit.is_some() {
         format!("Kubernetes context: {context} because --context was passed")
     } else if let Some(name) = current {
         if is_kind_context(name) {
-            format!("Kubernetes context: {context} because the current context is a kind context")
+            format!(
+                "Kubernetes context: {context} because the current context is a kind context; a terminal must confirm before install, and a non-terminal run stops until --context {context} is passed"
+            )
         } else {
             format!(
                 "Kubernetes context: {context} because it is the current context and it is not a kind context; a terminal must confirm before install, and a non-terminal run stops until --context {context} is passed"
             )
         }
-    } else if create_kind {
+    } else if let Some((ClusterProvider::K3s, reason)) = provider {
         format!(
-            "Kubernetes context: {context} because no current context is set, so a kind cluster is created"
+            "Kubernetes context: {context} because no current context is set, so k3s is selected ({reason})"
+        )
+    } else if create_kind {
+        let name = kind_cluster.unwrap_or(context);
+        let extra = provider
+            .map(|(_, reason)| format!(" ({reason})"))
+            .unwrap_or_default();
+        format!(
+            "Kubernetes context: {context} because no current context is set, so kind cluster {name} is created{extra}"
         )
     } else {
         let name = kind_cluster.unwrap_or(context);
@@ -1355,6 +1518,7 @@ pub(super) struct InstallTarget<'a> {
     pub explicit_context: Option<&'a str>,
     pub current_context: Option<&'a str>,
     pub kind_name: &'a str,
+    pub cluster_provider: Option<ClusterProvider>,
     pub existing_kind_clusters: &'a [String],
     pub namespace: &'a str,
     pub release: &'a str,
@@ -1379,15 +1543,30 @@ pub(super) struct InstallSteps {
 
 pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     let untargeted = target.explicit_context.is_none() && target.current_context.is_none();
+    let provider_choice = if !target.add_agent && untargeted {
+        Some(resolve_cluster_provider(
+            target.cluster_provider,
+            &detect_k3s_availability(),
+        ))
+    } else {
+        None
+    };
+    let use_k3s = matches!(provider_choice, Some((ClusterProvider::K3s, _)));
     let context = target
         .explicit_context
         .or(target.current_context)
         .map(str::to_string)
-        .unwrap_or_else(|| kind_context_name(target.kind_name));
-    // Kind is created only when nothing is targeted. A kind context, including
-    // the one this command created on a previous run, still gets gVisor off
-    // and the CoreDNS scale. A remote context does not.
-    let kind_target = !target.add_agent && (untargeted || is_kind_context(&context));
+        .unwrap_or_else(|| {
+            if use_k3s {
+                DEFAULT_K3S_CONTEXT.to_string()
+            } else {
+                kind_context_name(target.kind_name)
+            }
+        });
+    // Kind is created only when nothing is targeted and kind is selected. A
+    // kind context, including the one this command created on a previous run,
+    // still gets gVisor off and the CoreDNS scale. A remote context does not.
+    let kind_target = !target.add_agent && !use_k3s && (untargeted || is_kind_context(&context));
     let kind_cluster = kind_target.then(|| {
         if is_kind_context(&context) {
             context.trim_start_matches("kind-").to_string()
@@ -1401,7 +1580,14 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
             .is_some_and(|name| !target.existing_kind_clusters.iter().any(|c| c == name));
 
     let mut actions = Vec::new();
-    if let Some(name) = &kind_cluster {
+    if use_k3s {
+        if !detect_k3s_availability().already_installed {
+            actions.push(Action::External {
+                program: "sh".into(),
+                args: vec!["-ec".into(), K3S_INSTALL_CMD.into()],
+            });
+        }
+    } else if let Some(name) = &kind_cluster {
         if create_kind {
             actions.push(Action::External {
                 program: "kind".into(),
@@ -1446,7 +1632,7 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     // on demand with `curie cluster access`, which holds loopback
     // port-forwards only while it runs.
     up.push("--no-expose".into());
-    if kind_target {
+    if kind_target || use_k3s {
         up.push("--set".into());
         up.push(GVISOR_OFF_SET.into());
     }
@@ -1479,6 +1665,9 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
         &context,
         create_kind,
         kind_cluster.as_deref(),
+        provider_choice
+            .as_ref()
+            .map(|(provider, reason)| (*provider, reason.as_str())),
     );
     InstallSteps {
         context,
@@ -1574,6 +1763,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         explicit_context: input.explicit_context.as_deref(),
         current_context: input.current_context.as_deref(),
         kind_name: &input.kind_name,
+        cluster_provider: input.cluster_provider,
         existing_kind_clusters: &input.existing_kind_clusters,
         namespace: &input.namespace,
         release: &input.release,
@@ -2118,6 +2308,8 @@ async fn run_install_action(
         Action::External { program, args } => {
             let step = if program == "kind" {
                 "Creating kind cluster"
+            } else if program == "sh" {
+                "Installing k3s cluster"
             } else {
                 "Scaling CoreDNS"
             };
@@ -2693,6 +2885,44 @@ fn ensure_credential(decision: &CredentialDecision) -> Result<()> {
     }
 }
 
+/// Resolve which local cluster provider to use when no kubeconfig context is
+/// targeted, prompt for confirmation on interactive runs (or refuse without
+/// `--cluster-provider` when non-interactive), and list existing kind clusters
+/// only when `kind` is selected.
+pub(super) async fn resolve_existing_kind_clusters(
+    opts: &QuickstartOpts,
+    current: Option<&str>,
+    real_interactive: bool,
+) -> Result<Vec<String>> {
+    if opts.context.is_some() || current.is_some() {
+        return Ok(Vec::new());
+    }
+    let availability = detect_k3s_availability();
+    let (provider, reason) = resolve_cluster_provider(opts.cluster_provider, &availability);
+    if !opts.dry_run && opts.cluster_provider.is_none() {
+        let cmd = match provider {
+            ClusterProvider::K3s if availability.already_installed => {
+                "use existing k3s cluster (context: default)".to_string()
+            }
+            ClusterProvider::K3s => K3S_INSTALL_CMD.to_string(),
+            ClusterProvider::Kind => format!("kind create cluster --name {}", opts.kind_name),
+        };
+        confirm_cluster_provider(provider, &reason, &cmd, real_interactive)?;
+    }
+    if provider == ClusterProvider::Kind {
+        match kind_clusters().await {
+            Ok(clusters) => Ok(clusters),
+            Err(err) if opts.dry_run => {
+                crate::ui::ui().note(&format!("kind was not queried: {err:#}"));
+                Ok(Vec::new())
+            }
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 async fn kind_clusters() -> Result<Vec<String>> {
     require_on_path("kind")?;
     let output = tokio::process::Command::new("kind")
@@ -2969,6 +3199,7 @@ mod tests {
             explicit_context: None,
             current_context: None,
             kind_name: DEFAULT_KIND_NAME.into(),
+            cluster_provider: Some(ClusterProvider::Kind),
             existing_kind_clusters: Vec::new(),
             namespace: "curie".into(),
             release: "curie".into(),
@@ -3291,6 +3522,86 @@ mod tests {
         assert!(context_confirmation_line(context, "y").is_ok());
         assert!(context_confirmation_line(context, "yes").is_ok());
         assert!(context_confirmation_line(context, "").is_err());
+    }
+
+    #[test]
+    fn an_existing_kind_context_requires_confirmation_without_explicit_flag() {
+        assert_eq!(
+            unconfirmed_remote_context(None, Some(KIND_CONTEXT)),
+            Some(KIND_CONTEXT)
+        );
+        assert_eq!(
+            unconfirmed_remote_context(Some(KIND_CONTEXT), Some(KIND_CONTEXT)),
+            None
+        );
+        let mut input = base();
+        input.current_context = Some(KIND_CONTEXT.into());
+        let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
+        assert!(text.contains("must confirm"), "{text}");
+    }
+
+    #[test]
+    fn k3s_availability_and_provider_resolution_cover_host_shapes() {
+        let linux_ready = k3s_availability_from(true, false, true, false, true);
+        assert!(linux_ready.applicable);
+        assert!(!linux_ready.already_installed);
+        assert_eq!(
+            resolve_cluster_provider(None, &linux_ready).0,
+            ClusterProvider::K3s
+        );
+        assert_eq!(
+            resolve_cluster_provider(Some(ClusterProvider::Kind), &linux_ready).0,
+            ClusterProvider::Kind
+        );
+
+        let existing_k3s = k3s_availability_from(false, true, false, false, false);
+        assert!(existing_k3s.applicable);
+        assert!(existing_k3s.already_installed);
+
+        let macos = k3s_availability_from(false, false, false, false, true);
+        assert!(!macos.applicable);
+        assert_eq!(
+            resolve_cluster_provider(None, &macos).0,
+            ClusterProvider::Kind
+        );
+
+        let no_systemd = k3s_availability_from(true, false, false, true, true);
+        assert!(!no_systemd.applicable);
+        assert_eq!(
+            resolve_cluster_provider(None, &no_systemd).0,
+            ClusterProvider::Kind
+        );
+
+        let no_sudo = k3s_availability_from(true, false, true, false, false);
+        assert!(!no_sudo.applicable);
+        assert_eq!(
+            resolve_cluster_provider(None, &no_sudo).0,
+            ClusterProvider::Kind
+        );
+    }
+
+    #[test]
+    fn provider_confirmation_accepts_yes_and_refuses_other_input() {
+        let err = provider_confirmation_line(ClusterProvider::K3s, "n").unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("--cluster-provider k3s"), "{shown}");
+        assert!(provider_confirmation_line(ClusterProvider::K3s, "y").is_ok());
+        assert!(provider_confirmation_line(ClusterProvider::Kind, "yes").is_ok());
+        assert!(provider_confirmation_line(ClusterProvider::Kind, "").is_err());
+    }
+
+    #[test]
+    fn k3s_provider_targets_default_context_without_kind_or_coredns_scale() {
+        let mut input = base();
+        input.cluster_provider = Some(ClusterProvider::K3s);
+        let planned = quickstart_plan(&input).unwrap();
+        assert_eq!(planned.context, DEFAULT_K3S_CONTEXT);
+        assert!(planned.kind_cluster.is_none());
+        let text = describe(&planned).join("\n");
+        assert!(!text.contains("kind create"), "{text}");
+        assert!(!text.contains("scale deployment/coredns"), "{text}");
+        assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
+        assert!(text.contains("k3s"), "{text}");
     }
 
     #[test]

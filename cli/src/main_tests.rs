@@ -2825,3 +2825,60 @@ fn cluster_up_no_observability_sets_cover_full_observability_stack() {
         ]
     );
 }
+
+#[test]
+fn factory_quickstart_cluster_provider_flag_parses_and_defaults_none() {
+    use curie::factory_quickstart::ClusterProvider;
+
+    let parse = |argv: &[&str]| {
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        match try_parse_from(owned).expect("should parse").command {
+            Some(Command::Factory {
+                action:
+                    FactoryAction::Quickstart {
+                        cluster_provider, ..
+                    },
+            }) => cluster_provider,
+            _ => panic!("expected FactoryAction::Quickstart"),
+        }
+    };
+
+    assert_eq!(
+        parse(&["curie", "factory", "quickstart", "--repo", "acme/widgets"]),
+        None
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "k3s",
+        ]),
+        Some(ClusterProvider::K3s)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "kind",
+        ]),
+        Some(ClusterProvider::Kind)
+    );
+    assert!(try_parse_from([
+        "curie",
+        "factory",
+        "quickstart",
+        "--repo",
+        "acme/widgets",
+        "--cluster-provider",
+        "minikube",
+    ])
+    .is_err());
+}

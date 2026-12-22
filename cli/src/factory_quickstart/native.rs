@@ -9,9 +9,9 @@ use anyhow::Result;
 
 use super::instance::{Observation, ReleaseWriteMark};
 use super::{
-    credential_decision, credit_check_key, ensure_credential, install_steps, kind_clusters,
-    quickstart_model, read_release, release_model_recorded, run_install_action, Action,
-    ClusterUpStep, CredentialDecision, InstallSteps, InstallTarget, QuickstartOpts,
+    credential_decision, credit_check_key, ensure_credential, install_steps, quickstart_model,
+    read_release, release_model_recorded, resolve_existing_kind_clusters, run_install_action,
+    Action, ClusterUpStep, CredentialDecision, InstallSteps, InstallTarget, QuickstartOpts,
 };
 use crate::exit::CliError;
 use crate::ops::CommonOpts;
@@ -32,18 +32,7 @@ pub(super) async fn plan_install(
     current: Option<&str>,
     real_interactive: bool,
 ) -> Result<NativeInstall> {
-    let existing = if opts.context.is_none() && current.is_none() {
-        match kind_clusters().await {
-            Ok(clusters) => clusters,
-            Err(err) if opts.dry_run => {
-                crate::ui::ui().note(&format!("kind was not queried: {err:#}"));
-                Vec::new()
-            }
-            Err(err) => return Err(err),
-        }
-    } else {
-        Vec::new()
-    };
+    let existing = resolve_existing_kind_clusters(opts, current, real_interactive).await?;
     let credential_in_env = crate::ops::model_credential_env()?.is_some();
     let targeted = opts.context.as_deref().or(current);
     if let (Some(context), false) = (targeted, opts.dry_run) {
@@ -78,6 +67,7 @@ pub(super) async fn plan_install(
         explicit_context: opts.context.as_deref(),
         current_context: current,
         kind_name: &opts.kind_name,
+        cluster_provider: opts.cluster_provider,
         existing_kind_clusters: &existing,
         namespace: &opts.namespace,
         release: &opts.release,

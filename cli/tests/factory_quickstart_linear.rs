@@ -534,6 +534,7 @@ fn input() -> PlanInput {
         explicit_context: Some("kind-curie-factory".into()),
         current_context: None,
         kind_name: DEFAULT_KIND_NAME.into(),
+        cluster_provider: Some(curie::factory_quickstart::ClusterProvider::Kind),
         existing_kind_clusters: Vec::new(),
         namespace: "curie".into(),
         release: RELEASE.into(),

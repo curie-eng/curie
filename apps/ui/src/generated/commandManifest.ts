@@ -6095,6 +6095,11 @@ export const commandManifest = {
               "positional": false
             },
             {
+              "id": "cluster_provider",
+              "long": "cluster-provider",
+              "positional": false
+            },
+            {
               "id": "model",
               "long": "model",
               "positional": false

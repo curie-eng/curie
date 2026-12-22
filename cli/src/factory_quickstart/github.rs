@@ -348,18 +348,8 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
             confirm_remote_context(name, real_interactive)?;
         }
     }
-    let existing = if opts.context.is_none() && current.is_none() {
-        match kind_clusters().await {
-            Ok(clusters) => clusters,
-            Err(err) if opts.dry_run => {
-                crate::ui::ui().note(&format!("kind was not queried: {err:#}"));
-                Vec::new()
-            }
-            Err(err) => return Err(err),
-        }
-    } else {
-        Vec::new()
-    };
+    let existing =
+        resolve_existing_kind_clusters(&opts, current.as_deref(), real_interactive).await?;
     let credential_in_env = crate::ops::model_credential_env()?.is_some();
     let targeted = opts.context.clone().or_else(|| current.clone());
     if let Some(context) = &targeted {
@@ -499,6 +489,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         explicit_context: opts.context.clone(),
         current_context: current,
         kind_name: opts.kind_name.clone(),
+        cluster_provider: opts.cluster_provider,
         existing_kind_clusters: existing,
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),

@@ -36,8 +36,8 @@ use super::{
     check_prerequisites, cluster_agent, confirm_remote_context, credential_line,
     deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
     install_plan_lines, keep_surface_plan_line, kept_surface_line, read_token, resolve_host,
-    run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags, Action,
-    CodeHostKind, EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags, CodeHostKind,
+    EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
 };
 use crate::exit::CliError;
 use crate::factory_intake::{
@@ -604,10 +604,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         }
     }
     let native = native::plan_install(&opts, current.as_deref(), real_interactive).await?;
-    let creates_kind = native.install.actions.iter().any(|action| {
-        matches!(action, Action::External { program, args }
-            if program == "kind" && args.first().is_some_and(|arg| arg == "create"))
-    });
+    let creates_kind = super::creates_local_cluster(&native.install.actions);
     let common = CommonOpts {
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),

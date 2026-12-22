@@ -23,8 +23,8 @@ use crate::factory_quickstart::{
     confirm_remote_context, credential_line, deployed_release_snapshot, ensure_factory_agent,
     forge_egress_line, initial_agent_line, install_plan_lines, keep_surface_plan_line,
     kept_surface_line, native, read_token, run_self, surface_to_keep, unconfirmed_remote_context,
-    validate_agent_flags, Action, CredentialDecision, InstallSteps, QuickstartOpts,
-    QuickstartOutput, DEFAULT_AGENT,
+    validate_agent_flags, CredentialDecision, InstallSteps, QuickstartOpts, QuickstartOutput,
+    DEFAULT_AGENT,
 };
 use crate::ops::CommonOpts;
 use crate::ui::DryRunPlan;
@@ -358,10 +358,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
         }
     }
     let planned = native::plan_install(&opts, current.as_deref(), real_interactive).await?;
-    let creates_kind = planned.install.actions.iter().any(|action| {
-        matches!(action, Action::External { program, args }
-            if program == "kind" && args.first().is_some_and(|arg| arg == "create"))
-    });
+    let creates_kind = super::super::creates_local_cluster(&planned.install.actions);
     let common = CommonOpts {
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),
