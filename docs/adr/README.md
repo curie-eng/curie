@@ -328,4 +328,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
 | 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
 | 0311 | [Hosted connectors store durable state in a connector-scoped platform namespace](0311-hosted-connectors-durable-state-namespace.md) | Accepted |
+| 0312 | [Code-defined signals create team-scoped work intents](0312-code-defined-signals-and-team-scoped-work-intents.md) | Draft |
 <!-- END GENERATED: adr-index -->
