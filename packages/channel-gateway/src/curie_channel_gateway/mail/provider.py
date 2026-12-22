@@ -26,7 +26,7 @@ from typing import Literal, Protocol, runtime_checkable
 # major.minor. An addition an older provider can safely lack raises the minor and
 # names what the adapter does without it; any change to the meaning of something
 # that exists raises the major.
-INTERFACE_VERSION: tuple[int, int] = (1, 0)
+INTERFACE_VERSION: tuple[int, int] = (1, 1)
 
 ENTRY_POINT_GROUP = "curie.mail_provider"
 BUILTIN_PROVIDER = "agentmail"
@@ -228,6 +228,31 @@ class MailProvider(Protocol):
         ...
 
 
+@dataclass(frozen=True)
+class MailAttachment:
+    """Metadata only. The provider ID identifies one file within its message."""
+
+    id: str
+    name: str
+    mime_type: str | None = None
+    size_bytes: int | None = None
+
+
+@runtime_checkable
+class AttachmentProvider(Protocol):
+    """Additional operations required by mail provider interface 1.1."""
+
+    def list_attachments(self, message_id: str) -> tuple[MailAttachment, ...] | Failure:
+        """List metadata without opening files. Preserve order and stable IDs."""
+        ...
+
+    def fetch_attachment(
+        self, message_id: str, attachment_id: str, max_bytes: int,
+    ) -> bytes | Failure:
+        """Read only this message's file. Return too_large at the first excess byte."""
+        ...
+
+
 ProviderFactory = Callable[[], MailProvider]
 
 
@@ -333,6 +358,12 @@ def provider_problems(provider: MailProvider) -> list[str]:
     version_problem = check_interface_version(provider)
     if version_problem:
         problems.append(version_problem)
+    if getattr(provider, "interface_version", None) == (1, 1) and not isinstance(
+        provider, AttachmentProvider
+    ):
+        problems.append(
+            f"{PROVIDER_ENV}: interface 1.1 requires list_attachments and fetch_attachment"
+        )
     inbox = getattr(provider, "inbox_address", "")
     if not _is_bare_address(inbox):
         problems.append(
