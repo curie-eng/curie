@@ -4,6 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted
 
+**Partially amended by [ADR 0312](0312-code-defined-signals-and-team-scoped-work-intents.md)** for Decision 2.1's fixed trigger matches and one-enabled-match constraints. Typed team intake rules replace those matches while the tracker-qualified one WorkItem per issue key remains in force.
+
 **Partially amended by [ADR 0308](0308-admission-outcomes-are-visible-without-exposing-operator-details.md)** for decisions 1.4 and 2 where environment readiness follows policy. A measured environment failure is a visible hold; unreadable evidence is unknown.
 
 **Amends [ADR 0299](0299-factory-autonomy-governs-work-item-decisions.md)** in
