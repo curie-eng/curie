@@ -523,6 +523,29 @@ fn the_cli_k3s_dry_run_selects_default_context_without_kind_or_prompt() {
 }
 
 #[test]
+fn the_cli_k3d_dry_run_selects_k3d_context_without_kind_or_prompt() {
+    let tools = ToolDir::new();
+    let (dir, config) = kubeconfig("");
+    let (code, stdout, stderr) =
+        run_piped(&tools, &config, &["--dry-run", "--cluster-provider", "k3d"]);
+    let shown = format!("{stdout}\n{stderr}");
+    assert_eq!(code, 0, "{shown}");
+    assert!(
+        stdout.contains("Kubernetes context: k3d-curie-factory because no current context is set, so k3d is selected (--cluster-provider k3d was passed)"),
+        "{shown}"
+    );
+    assert!(
+        stdout.contains("k3d cluster create curie-factory"),
+        "{shown}"
+    );
+    assert!(!stdout.contains("kind create"), "{shown}");
+    assert!(!stdout.contains("scale deployment/coredns"), "{shown}");
+    assert!(stdout.contains("--set security.gvisor.mode=off"), "{shown}");
+    assert!(!shown.contains("[y/N]"), "{shown}");
+    drop(dir);
+}
+
+#[test]
 fn the_cli_untargeted_run_refuses_without_a_terminal_and_names_provider() {
     let tools = ToolDir::new();
     let (dir, config) = kubeconfig("");

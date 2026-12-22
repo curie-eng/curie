@@ -71,6 +71,7 @@ pub const K3S_INSTALL_CMD: &str = "curl -sfL https://get.k3s.io | INSTALL_K3S_EX
 pub enum ClusterProvider {
     Kind,
     K3s,
+    K3d,
 }
 
 impl ClusterProvider {
@@ -78,8 +79,38 @@ impl ClusterProvider {
         match self {
             ClusterProvider::Kind => "kind",
             ClusterProvider::K3s => "k3s",
+            ClusterProvider::K3d => "k3d",
         }
     }
+}
+
+pub fn k3d_context_name(name: &str) -> String {
+    format!("k3d-{name}")
+}
+
+pub fn k3d_create_args(name: &str) -> Vec<String> {
+    vec![
+        "cluster".into(),
+        "create".into(),
+        name.into(),
+        "--k3s-arg".into(),
+        "--disable=traefik@server:0".into(),
+        "--k3s-arg".into(),
+        "--disable=servicelb@server:0".into(),
+        "--k3s-arg".into(),
+        "--disable=metrics-server@server:0".into(),
+    ]
+}
+
+/// Kubelet's ContainerManager parses `/proc/mounts` expecting 6 whitespace-
+/// separated fields per line. WSL2 with Docker Desktop mounted under
+/// `C:\Program Files\Docker\...` emits an unescaped space (7 fields), causing
+/// native host k3s to crash on startup.
+pub fn has_malformed_proc_mounts(contents: &str) -> bool {
+    contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .any(|line| line.split_whitespace().count() != 6)
 }
 
 /// Whether the current host can install and run single-node k3s.
@@ -98,6 +129,7 @@ pub fn k3s_availability_from(
     systemd_running: bool,
     is_root: bool,
     has_sudo: bool,
+    proc_mounts_malformed: bool,
 ) -> K3sAvailability {
     if has_k3s {
         return K3sAvailability {
@@ -111,6 +143,15 @@ pub fn k3s_availability_from(
             applicable: false,
             already_installed: false,
             reason: "k3s is only supported natively on Linux".into(),
+        };
+    }
+    if proc_mounts_malformed {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason:
+                "host /proc/mounts contains entries with unexpected fields (common on WSL2 with Docker Desktop)"
+                    .into(),
         };
     }
     if !systemd_running {
@@ -143,13 +184,23 @@ pub fn detect_k3s_availability() -> K3sAvailability {
         .output()
         .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
     let has_sudo = crate::ops::on_path("sudo");
-    k3s_availability_from(is_linux, has_k3s, systemd_running, is_root, has_sudo)
+    let proc_mounts_malformed = std::fs::read_to_string("/proc/mounts")
+        .is_ok_and(|contents| has_malformed_proc_mounts(&contents));
+    k3s_availability_from(
+        is_linux,
+        has_k3s,
+        systemd_running,
+        is_root,
+        has_sudo,
+        proc_mounts_malformed,
+    )
 }
 
 /// Choose the local cluster provider when no context is targeted.
 pub fn resolve_cluster_provider(
     explicit: Option<ClusterProvider>,
     availability: &K3sAvailability,
+    has_k3d: bool,
 ) -> (ClusterProvider, String) {
     if let Some(provider) = explicit {
         return (
@@ -159,6 +210,11 @@ pub fn resolve_cluster_provider(
     }
     if availability.applicable {
         (ClusterProvider::K3s, availability.reason.clone())
+    } else if has_k3d {
+        (
+            ClusterProvider::K3d,
+            format!("k3d is installed ({})", availability.reason),
+        )
     } else {
         (ClusterProvider::Kind, availability.reason.clone())
     }
@@ -170,6 +226,7 @@ pub(super) fn creates_local_cluster(actions: &[Action]) -> bool {
             action,
             Action::External { program, args }
                 if (program == "kind" && args.first().is_some_and(|arg| arg == "create"))
+                    || (program == "k3d" && args.first().is_some_and(|arg| arg == "cluster"))
                     || program == "sh"
         )
     })
@@ -1311,6 +1368,10 @@ fn context_reason(
         format!(
             "Kubernetes context: {context} because no current context is set, so k3s is selected ({reason})"
         )
+    } else if let Some((ClusterProvider::K3d, reason)) = provider {
+        format!(
+            "Kubernetes context: {context} because no current context is set, so k3d is selected ({reason})"
+        )
     } else if create_kind {
         let name = kind_cluster.unwrap_or(context);
         let extra = provider
@@ -1547,11 +1608,13 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
         Some(resolve_cluster_provider(
             target.cluster_provider,
             &detect_k3s_availability(),
+            crate::ops::on_path("k3d"),
         ))
     } else {
         None
     };
     let use_k3s = matches!(provider_choice, Some((ClusterProvider::K3s, _)));
+    let use_k3d = matches!(provider_choice, Some((ClusterProvider::K3d, _)));
     let context = target
         .explicit_context
         .or(target.current_context)
@@ -1559,6 +1622,8 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
         .unwrap_or_else(|| {
             if use_k3s {
                 DEFAULT_K3S_CONTEXT.to_string()
+            } else if use_k3d {
+                k3d_context_name(target.kind_name)
             } else {
                 kind_context_name(target.kind_name)
             }
@@ -1566,7 +1631,8 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     // Kind is created only when nothing is targeted and kind is selected. A
     // kind context, including the one this command created on a previous run,
     // still gets gVisor off and the CoreDNS scale. A remote context does not.
-    let kind_target = !target.add_agent && !use_k3s && (untargeted || is_kind_context(&context));
+    let kind_target =
+        !target.add_agent && !use_k3s && !use_k3d && (untargeted || is_kind_context(&context));
     let kind_cluster = kind_target.then(|| {
         if is_kind_context(&context) {
             context.trim_start_matches("kind-").to_string()
@@ -1587,6 +1653,11 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
                 args: vec!["-ec".into(), K3S_INSTALL_CMD.into()],
             });
         }
+    } else if use_k3d {
+        actions.push(Action::External {
+            program: "k3d".into(),
+            args: k3d_create_args(target.kind_name),
+        });
     } else if let Some(name) = &kind_cluster {
         if create_kind {
             actions.push(Action::External {
@@ -1632,7 +1703,7 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     // on demand with `curie cluster access`, which holds loopback
     // port-forwards only while it runs.
     up.push("--no-expose".into());
-    if kind_target || use_k3s {
+    if kind_target || use_k3s || use_k3d {
         up.push("--set".into());
         up.push(GVISOR_OFF_SET.into());
     }
@@ -2308,6 +2379,8 @@ async fn run_install_action(
         Action::External { program, args } => {
             let step = if program == "kind" {
                 "Creating kind cluster"
+            } else if program == "k3d" {
+                "Creating k3d cluster"
             } else if program == "sh" {
                 "Installing k3s cluster"
             } else {
@@ -2898,13 +2971,18 @@ pub(super) async fn resolve_existing_kind_clusters(
         return Ok(Vec::new());
     }
     let availability = detect_k3s_availability();
-    let (provider, reason) = resolve_cluster_provider(opts.cluster_provider, &availability);
+    let (provider, reason) = resolve_cluster_provider(
+        opts.cluster_provider,
+        &availability,
+        crate::ops::on_path("k3d"),
+    );
     if !opts.dry_run && opts.cluster_provider.is_none() {
         let cmd = match provider {
             ClusterProvider::K3s if availability.already_installed => {
                 "use existing k3s cluster (context: default)".to_string()
             }
             ClusterProvider::K3s => K3S_INSTALL_CMD.to_string(),
+            ClusterProvider::K3d => format!("k3d {}", k3d_create_args(&opts.kind_name).join(" ")),
             ClusterProvider::Kind => format!("kind create cluster --name {}", opts.kind_name),
         };
         confirm_cluster_provider(provider, &reason, &cmd, real_interactive)?;
@@ -3542,42 +3620,81 @@ mod tests {
 
     #[test]
     fn k3s_availability_and_provider_resolution_cover_host_shapes() {
-        let linux_ready = k3s_availability_from(true, false, true, false, true);
+        let valid_mounts = "/dev/sda1 / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n";
+        assert!(!has_malformed_proc_mounts(valid_mounts));
+        let wsl_mounts = "C:\\134Program\\040Files\\134Docker\\134Docker\\134resources /Docker/host 9p rw,aname=drvfs;path=C:\\Program Files\\Docker\\Docker\\resources 0 0\n";
+        assert!(has_malformed_proc_mounts(wsl_mounts));
+
+        let linux_ready = k3s_availability_from(true, false, true, false, true, false);
         assert!(linux_ready.applicable);
         assert!(!linux_ready.already_installed);
         assert_eq!(
-            resolve_cluster_provider(None, &linux_ready).0,
+            resolve_cluster_provider(None, &linux_ready, true).0,
             ClusterProvider::K3s
         );
         assert_eq!(
-            resolve_cluster_provider(Some(ClusterProvider::Kind), &linux_ready).0,
+            resolve_cluster_provider(Some(ClusterProvider::Kind), &linux_ready, true).0,
             ClusterProvider::Kind
         );
+        assert_eq!(
+            resolve_cluster_provider(Some(ClusterProvider::K3d), &linux_ready, false).0,
+            ClusterProvider::K3d
+        );
 
-        let existing_k3s = k3s_availability_from(false, true, false, false, false);
+        let existing_k3s = k3s_availability_from(false, true, false, false, false, false);
         assert!(existing_k3s.applicable);
         assert!(existing_k3s.already_installed);
 
-        let macos = k3s_availability_from(false, false, false, false, true);
+        let wsl_malformed = k3s_availability_from(true, false, true, false, true, true);
+        assert!(!wsl_malformed.applicable);
+        assert!(wsl_malformed.reason.contains("/proc/mounts"));
+        assert_eq!(
+            resolve_cluster_provider(None, &wsl_malformed, true).0,
+            ClusterProvider::K3d
+        );
+        assert_eq!(
+            resolve_cluster_provider(None, &wsl_malformed, false).0,
+            ClusterProvider::Kind
+        );
+
+        let macos = k3s_availability_from(false, false, false, false, true, false);
         assert!(!macos.applicable);
         assert_eq!(
-            resolve_cluster_provider(None, &macos).0,
+            resolve_cluster_provider(None, &macos, true).0,
+            ClusterProvider::K3d
+        );
+        assert_eq!(
+            resolve_cluster_provider(None, &macos, false).0,
             ClusterProvider::Kind
         );
 
-        let no_systemd = k3s_availability_from(true, false, false, true, true);
+        let no_systemd = k3s_availability_from(true, false, false, true, true, false);
         assert!(!no_systemd.applicable);
         assert_eq!(
-            resolve_cluster_provider(None, &no_systemd).0,
+            resolve_cluster_provider(None, &no_systemd, false).0,
             ClusterProvider::Kind
         );
 
-        let no_sudo = k3s_availability_from(true, false, true, false, false);
+        let no_sudo = k3s_availability_from(true, false, true, false, false, false);
         assert!(!no_sudo.applicable);
         assert_eq!(
-            resolve_cluster_provider(None, &no_sudo).0,
+            resolve_cluster_provider(None, &no_sudo, false).0,
             ClusterProvider::Kind
         );
+    }
+
+    #[test]
+    fn k3d_provider_targets_k3d_context_without_kind_or_coredns_scale() {
+        let mut input = base();
+        input.cluster_provider = Some(ClusterProvider::K3d);
+        let planned = quickstart_plan(&input).unwrap();
+        assert_eq!(planned.context, k3d_context_name(DEFAULT_KIND_NAME));
+        assert!(planned.kind_cluster.is_none());
+        let text = describe(&planned).join("\n");
+        assert!(!text.contains("kind create"), "{text}");
+        assert!(!text.contains("scale deployment/coredns"), "{text}");
+        assert!(text.contains("k3d cluster create curie-factory"), "{text}");
+        assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
     }
 
     #[test]

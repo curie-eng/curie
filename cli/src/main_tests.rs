@@ -2867,6 +2867,18 @@ fn factory_quickstart_cluster_provider_flag_parses_and_defaults_none() {
             "--repo",
             "acme/widgets",
             "--cluster-provider",
+            "k3d",
+        ]),
+        Some(ClusterProvider::K3d)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
             "kind",
         ]),
         Some(ClusterProvider::Kind)

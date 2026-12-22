@@ -1588,8 +1588,8 @@ pub(crate) enum FactoryAction {
         #[arg(long, default_value = curie::factory_quickstart::DEFAULT_KIND_NAME)]
         kind_name: String,
         /// Local cluster provider to create when no kube context is targeted.
-        /// Defaults to k3s when applicable (Linux with systemd and root/sudo),
-        /// and kind otherwise.
+        /// Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and
+        /// valid /proc/mounts), k3d if installed, and kind otherwise.
         #[arg(long, value_enum)]
         cluster_provider: Option<curie::factory_quickstart::ClusterProvider>,
         /// Model id installed by cluster up. Defaults to Claude Sonnet for
