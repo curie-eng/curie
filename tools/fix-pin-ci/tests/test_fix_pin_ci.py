@@ -1054,11 +1054,20 @@ def _workflow_trigger(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_required_workflows_reach_one_task_branch_without_widening_pushes() -> None:
+    # Heavy workflows whose full checks run on merge_group target only the
+    # protected release trains so stacked PRs on task/** do not duplicate CI;
+    # lightweight / PR-only metadata checks still run on task/**.
+    release_train_only_pr_workflows = {"ci.yaml", "codeql.yaml"}
     for path in REQUIRED_WORKFLOWS:
         trigger = _workflow_trigger(_load_workflow(path))
         pull_request = trigger.get("pull_request")
         assert isinstance(pull_request, dict), f"{path.name} must run for pull requests"
-        assert pull_request.get("branches") == ["main", "next", "task/**"], path.name
+        expected_pr_branches = (
+            ["main", "next"]
+            if path.name in release_train_only_pr_workflows
+            else ["main", "next", "task/**"]
+        )
+        assert pull_request.get("branches") == expected_pr_branches, path.name
 
         push = trigger.get("push")
         if path.name in {"pr-body.yaml", "fix-pin.yaml"}:

@@ -197,8 +197,9 @@ and convergence tiers to the merge queue, which runs them on the exact merge
 combination before anything lands. Add the `ci:deep` label and then push, or
 close and reopen the pull request, to run all of them on the pull request. A
 pull request with a broad Python change should carry the label before it is
-queued. A pull request targeting a task branch never enters a merge queue, so
-these deferred jobs run there only with the `ci:deep` label.
+queued. A pull request targeting a task branch never enters a merge queue and
+skips `ci.yaml` and `codeql.yaml` until it targets `main` or `next`
+(lightweight PR metadata and scan checks still run on `task/**`).
 
 ## Test policy
 
