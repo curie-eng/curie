@@ -91,11 +91,11 @@ _PUBLISH_SCHEMA = {
         },
         "body": {
             "type": "string",
-            "description": "Optional proposed pull request description.",
+            "description": "Required proposed pull request description. Must be nonblank.",
             "maxLength": 65_536,
         },
     },
-    "required": ["title"],
+    "required": ["title", "body"],
 }
 
 _TOOL_DESCRIPTION = (
