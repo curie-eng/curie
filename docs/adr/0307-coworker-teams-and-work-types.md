@@ -4,6 +4,8 @@ Date: 2026-12-13
 
 Status: Accepted
 
+**Partially amended by [ADR 0312](0312-code-defined-signals-and-team-scoped-work-intents.md)** for Decision 2.1's fixed trigger matches and one-enabled-match constraints. Typed team intake rules replace those matches while the tracker-qualified one WorkItem per issue key remains in force.
+
 **Partially amended by [ADR 0308](0308-admission-outcomes-are-visible-without-exposing-operator-details.md)** for decisions 1.4 and 2 where environment readiness follows policy. A measured environment failure is a visible hold; unreadable evidence is unknown.
 
 **Partially amended by [ADR 0313](0313-console-actions-belong-to-the-selected-co-worker.md)** for decision 6.1. Team setup, Co-workers and Autonomy are separate destinations, and a co-worker's details may edit, deploy, roll back and delete it.
