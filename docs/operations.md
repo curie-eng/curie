@@ -20,15 +20,96 @@ Targets, see the target comparison table in the
 | A reachable cluster | Every verb talks to the cluster's Kubernetes API server directly -- there's nothing to install onto or inspect without one. The chart's own preflights additionally need the `agents.x-k8s.io` Agent Sandbox CRDs (Custom Resource Definitions) installable and a NetworkPolicy-enforcing CNI (Container Network Interface) already present; see `charts/curie/README.md`. |
 | `runsc` (gVisor) on every node for full kernel isolation | Before Helm runs, plain `cluster up` reads the rendered preflight's RuntimeClass. A `NotFound` GET infers `security.gvisor.mode=off` unless the chart creates that RuntimeClass. A `Forbidden` GET retains one retry only after admission reports `RuntimeClass "gvisor" not found`. Other read errors and admission refusals stay closed. A present RuntimeClass whose nodeSelector matches no node also infers `security.gvisor.mode=off` before the first install, including fake-model auto installs with the preflight enabled; explicit `auto` is an error, while explicit `require` keeps the preflight gate for clusters that provision sandbox nodes on demand. |
 
-**For testing**, pick between **k3s**, **kind**, and **minikube** based on
-your host and how disposable the cluster needs to be. A single-node **k3s**
-cluster (8 GB+ memory) is the lasting recommendation if you're on Linux --
-its default kube-router CNI enforces NetworkPolicy out of the box, though
-k3s itself only runs on Linux. **kind** and **minikube** work anywhere
-Docker does and are fine for disposable local tests, but their Kubernetes
-API server typically binds loopback, which can make it unreachable from a
-pod; if `cluster message` can't auto-detect a pod-reachable host, pass
-`--listen-host` explicitly (see `cli/README.md`).
+**For testing**, pick between **k3s**, **k3d**, **kind**, and **minikube**
+based on your host and how disposable the cluster needs to be. A single-node
+**k3s** cluster (4 GB+ memory with `--no-observability`, 8 GB+ with
+observability) is the lasting recommendation if you're on Linux -- its default
+kube-router CNI enforces NetworkPolicy out of the box, though native k3s only
+runs on Linux (on WSL2, enable `systemd=true` in `/etc/wsl.conf`). **k3d** runs
+the same k3s stack inside Docker, so it works on macOS, Linux, and WSL2 with
+Docker Desktop while keeping kube-router NetworkPolicy enforcement and
+`local-path` PVCs. **kind** and **minikube** work anywhere Docker does and are
+fine for disposable local tests, but their Kubernetes API server typically
+binds loopback, which can make it unreachable from a pod; if `cluster message`
+can't auto-detect a pod-reachable host, pass `--listen-host` explicitly (see
+`cli/README.md`).
+
+### Lightweight single-node k3s setup
+
+Install k3s with unneeded add-ons disabled while keeping `kube-router`
+(NetworkPolicy enforcement) and `local-path` (Postgres, Valkey, and RustFS
+PVCs). On compatible Linux hosts (with `systemd`, root/`sudo`, and a valid
+6-field `/proc/mounts`), `curie factory quickstart` selects `k3s` by default
+when no kubeconfig context is set (falling back to `k3d` if installed, then
+`kind`). Pass `--cluster-provider k3s` explicitly to force it.
+
+```bash
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
+  --disable traefik \
+  --disable servicelb \
+  --disable metrics-server \
+  --write-kubeconfig-mode 644" sh -
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+```
+
+To install Curie without the observability stack and with lowered single-node
+requests (`agentSandbox.warmPool.replicas=0`, `runner-prewarm` disabled, and
+`security.gvisor.mode=off`):
+
+```bash
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
+```
+
+To load locally built Docker images into k3s without pushing to GHCR:
+
+```bash
+scripts/k3s-import-images.sh \
+  ghcr.io/curie-eng/curie-api:dev \
+  ghcr.io/curie-eng/curie-worker:dev \
+  ghcr.io/curie-eng/curie-runner:dev
+```
+
+Because k3s runs as a host `systemd` service, stop it with
+`sudo systemctl stop k3s` when you want to reclaim its idle RAM, or remove it
+<!-- doclint:ignore-line -->
+with `/usr/local/bin/k3s-uninstall.sh`.
+
+### Lightweight k3d setup
+
+`k3d` runs k3s inside Docker, keeping `kube-router` NetworkPolicy enforcement
+and `local-path` PVCs without installing a host `systemd` service. Use it
+wherever Docker is available -- on macOS, Linux, or WSL2 with Docker Desktop.
+`curie factory quickstart` selects `k3d` automatically when native `k3s` is not
+applicable and `k3d` is on `PATH`, or pass `--cluster-provider k3d` to choose
+it explicitly.
+
+On WSL2 with Docker Desktop, native host k3s can fail on startup with
+`system validation failed - wrong number of fields (expected 6, got 7)` because
+Docker Desktop mounts `/Docker/host` from `C:\Program Files\Docker\...` with an
+unescaped space in `/proc/mounts`. `k3d` avoids that issue without reinstalling
+Docker Desktop.
+
+Create a cluster with the same lightweight k3s add-on flags and install Curie
+using the shared `charts/curie/values-k3s-light.yaml` overlay:
+
+```bash
+k3d cluster create curie-light \
+  --k3s-arg "--disable=traefik@server:0" \
+  --k3s-arg "--disable=servicelb@server:0" \
+  --k3s-arg "--disable=metrics-server@server:0"
+k3d kubeconfig write curie-light --output ~/.kube/curie-light.yaml
+export KUBECONFIG=~/.kube/curie-light.yaml
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
+```
+
+To load locally built Docker images into k3d without pushing to GHCR:
+
+```bash
+k3d image import <image> [<image>...] -c curie-light
+```
+
+Stop the cluster with `k3d cluster stop curie-light` to reclaim idle memory,
+or remove it with `k3d cluster delete curie-light`.
 
 **On Apple Silicon (arm64)**, two caveats:
 

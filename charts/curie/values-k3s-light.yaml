@@ -1,0 +1,90 @@
+# Lightweight single-node k3s / k3d overlay for local laptop and dev clusters
+# (issue #6323).
+#
+#   curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
+#
+# Or with Helm directly:
+#
+#   helm upgrade --install curie charts/curie -n curie --create-namespace \
+#     -f charts/curie/values-k3s-light.yaml
+#
+# What this changes relative to values.yaml:
+# - Disables Langfuse, ClickHouse, and the OpenTelemetry Collector (same five
+#   keys as `curie cluster up --no-observability`).
+# - Keeps RustFS deployed (required for bundle and workspace storage in
+#   Kubernetes) while lowering its scheduling request to 256Mi (keeping the 2Gi
+#   OOM safety ceiling from #2706).
+# - Keeps single replicas and lowers CPU/memory requests on api, worker,
+#   dispatcher, ui, postgres, and valkey so the release packs comfortably onto a
+#   small single-node k3s or k3d host.
+# - Sets agentSandbox.warmPool.replicas=0 and disables the runner-prewarm
+#   DaemonSet to avoid pinning idle sleep containers on RAM/disk-constrained
+#   laptops. Claims still bind local images with IfNotPresent.
+# - Sets security.gvisor.mode=off because stock single-node k3s and k3d have no
+#   runsc. Every other security rail (kube-router NetworkPolicy default-deny
+#   egress, non-root, read-only rootfs, secret isolation) stays enabled.
+
+langfuse:
+  deploy: false
+  disabled: true
+
+clickhouse:
+  deploy: false
+
+otelCollector:
+  deploy: false
+  telemetryDisabled: true
+
+postgres:
+  persistence:
+    size: 2Gi
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 512Mi }
+
+valkey:
+  persistence:
+    size: 1Gi
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+rustfs:
+  persistence:
+    size: 2Gi
+  resources:
+    requests: { cpu: 50m, memory: 256Mi }
+    limits: { cpu: "1", memory: 2Gi }
+
+api:
+  resources:
+    requests: { cpu: 100m, memory: 128Mi }
+    limits: { cpu: "1", memory: 512Mi }
+
+dispatcher:
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { cpu: 250m, memory: 256Mi }
+
+worker:
+  replicas: 1
+  resources:
+    requests: { cpu: 100m, memory: 256Mi, ephemeral-storage: 2Gi }
+    limits: { cpu: "1", memory: 1Gi, ephemeral-storage: 8Gi }
+
+ui:
+  replicas: 1
+  resources:
+    requests: { cpu: 25m, memory: 64Mi }
+    limits: { cpu: 250m, memory: 128Mi }
+
+agentSandbox:
+  warmPool:
+    replicas: 0
+  runner:
+    prewarm:
+      enabled: false
+
+security:
+  gvisor:
+    mode: "off"

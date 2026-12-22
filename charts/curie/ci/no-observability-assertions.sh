@@ -154,4 +154,52 @@ if [[ "$out" != *"langfuse.host"* ]]; then
   fail "unexpected error for langfuse.deploy=false without host: $out"
 fi
 
+echo "=== Render: values-k3s-light.yaml overlay ==="
+helm template curie "$CHART" -f "$CHART/values-k3s-light.yaml" --output-dir "$TMP/k3s-light" >/dev/null
+
+python3 - "$TMP/k3s-light" <<'PY'
+import pathlib
+import sys
+
+import yaml
+
+
+def die(message: str) -> None:
+    raise SystemExit(message)
+
+
+root = pathlib.Path(sys.argv[1])
+docs = []
+for path in sorted(root.rglob("*.yaml")):
+    for doc in yaml.safe_load_all(path.read_text()):
+        if isinstance(doc, dict):
+            docs.append((path, doc))
+
+if not docs:
+    die("values-k3s-light.yaml rendered no YAML documents")
+
+forbidden_tokens = ("langfuse", "clickhouse", "otel-collector", "avx")
+unexpected = [
+    f"{doc.get('kind', '')}/{(doc.get('metadata') or {}).get('name', '')}"
+    for _, doc in docs
+    if any(token in (doc.get("metadata") or {}).get("name", "").lower() for token in forbidden_tokens)
+]
+if unexpected:
+    die(f"values-k3s-light.yaml rendered unexpected observability resources: {', '.join(unexpected)}")
+
+prewarm = [
+    doc
+    for _, doc in docs
+    if doc.get("kind") == "DaemonSet" and "prewarm" in (doc.get("metadata") or {}).get("name", "")
+]
+if prewarm:
+    die("values-k3s-light.yaml must not render the runner-prewarm DaemonSet")
+
+warm_pools = [doc for _, doc in docs if doc.get("kind") == "SandboxWarmPool"]
+if len(warm_pools) != 1 or warm_pools[0].get("spec", {}).get("replicas") != 0:
+    die(f"values-k3s-light.yaml must render one SandboxWarmPool with replicas=0, got {warm_pools!r}")
+
+print("Verified: values-k3s-light.yaml renders no observability resources, no runner-prewarm, and warmPool.replicas=0")
+PY
+
 echo "ALL NO-OBSERVABILITY ASSERTIONS PASSED"
