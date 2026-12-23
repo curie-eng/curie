@@ -21,8 +21,12 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  api:
-    name: Factory database tests (api)
+  api-shard:
+    name: Factory database tests (api) shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     if: >-
       contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
@@ -44,9 +48,10 @@ jobs:
       - name: Sync workspace
         run: uv sync --locked
       # Same execution model as ci.yaml's python-pytest job: four workers with
-      # loadgroup grouping and the primary-source env, so the full suites finish
-      # inside the factory CI wait instead of running single-threaded for ~100
-      # minutes and tripping serialization-lease timeouts (#6416).
+      # loadgroup grouping and the primary-source env, plus a four-way
+      # --ci-shard matrix for the api suite, so both suites finish inside the
+      # factory CI wait instead of running single-threaded for ~100 minutes
+      # and tripping serialization-lease timeouts (#6416).
       # Full tier: the delegated suites also dial RustFS (storage) and
       # Langfuse, not only Postgres and Valkey, so core would fail them on
       # missing services rather than on the code under test (#6416).
@@ -57,8 +62,22 @@ jobs:
       - name: Migrate the shared database
         working-directory: apps/api
         run: uv run alembic upgrade head
-      - name: Delegated api tests
-        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup
+      - name: Delegated api tests (one shard)
+        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup --ci-shard "${{ matrix.shard }}/4"
+
+  # The check the factory proof names. Matrix jobs cannot fail the aggregate
+  # by being skipped: this job runs whenever the label condition holds and
+  # passes only when every shard job succeeded (#6416).
+  api:
+    name: Factory database tests (api)
+    needs: [api-shard]
+    if: >-
+      always() && contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every api shard to succeed
+        run: test "${{ needs.api-shard.result }}" = "success"
 
   worker:
     name: Factory database tests (worker)

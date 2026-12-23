@@ -54,8 +54,17 @@ def test_every_delegated_row_names_a_scoped_workflow_job() -> None:
     assert targets == {API_JOB, WORKER_JOB}
 
     workflow = _scoped_workflow()
-    job_names = set(re.findall(r"(?m)^    name: (.+)$", workflow))
+    job_names = {
+        name.replace(" shard ${{ matrix.shard }}", "")
+        for name in re.findall(r"(?m)^    name: (.+)$", workflow)
+    }
     assert job_names == targets
+    # The api suite runs as a four-way matrix behind the aggregate check the
+    # proof names; the aggregate passes only when every shard succeeded.
+    assert "shard: [1, 2, 3, 4]" in workflow
+    assert '--ci-shard "${{ matrix.shard }}/4"' in workflow
+    assert "needs: [api-shard]" in workflow
+    assert 'test "${{ needs.api-shard.result }}" = "success"' in workflow
     # Jobs start on the labeled event (and later pushes carrying the label),
     # never on an unlabeled pull request.
     assert "labeled" in workflow
