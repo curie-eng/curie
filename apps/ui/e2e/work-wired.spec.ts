@@ -109,8 +109,8 @@ test("the Work board shows four lanes with counts and cards", async ({ page }, t
   await expect(lanes.nth(3)).toHaveAttribute("aria-label", "Completed");
   await expect(page.getByTestId("work-count-queued")).toHaveText("1");
   await expect(page.getByTestId("work-count-working")).toHaveText("1");
-  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("1");
-  await expect(page.getByTestId("work-count-completed")).toHaveText("4");
+  await expect(page.getByTestId("work-count-waiting-on-people")).toHaveText("2");
+  await expect(page.getByTestId("work-count-completed")).toHaveText("3");
 
   const completed = page.getByTestId("work-lane-completed");
   await expect(completed.getByRole("link", { name: "PR #5001" })).toBeVisible();

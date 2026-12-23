@@ -44,8 +44,11 @@ export const STATE_ROWS: Record<WorkItemState, StateRow> = {
   cancelled: { status: "completed", outcome: () => "Cancelled", dimmed: true },
 };
 
-// Terminal outcomes are complete even if an older row still has a waiting flag.
+// The API clears waiting_on_people for cancelled, failed and expired items and
+// for answered rounds, so a true flag on completed_unpublished means the
+// question round is still outstanding.
 export function workStatus(item: Pick<WorkItemOutcome, "state" | "waiting_on_people">): WorkStatusId {
+  if (item.state === "completed_unpublished" && item.waiting_on_people) return "waiting-on-people";
   if (["completed_unpublished", "published", "failed", "expired", "cancelled"].includes(item.state)) return "completed";
   if (item.state === "awaiting_approval" || item.waiting_on_people) return "waiting-on-people";
   return STATE_ROWS[item.state].status;
