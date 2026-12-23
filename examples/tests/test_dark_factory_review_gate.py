@@ -3660,6 +3660,14 @@ def test_initial_fingerprint_tolerates_slow_contended_checkout_within_hook_timeo
     assert digest is not None and re.fullmatch(r"[0-9a-f]{64}", digest)
     assert state["base"] is not None
 
+    # Exceeding the raised budget still fails closed (returns None).
+    def exhausted_observe(*args: Any, **kwargs: Any) -> Any:
+        clock[0] += gate.GIT_BUDGET_SECONDS + 1.0
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(ws, "_observe", exhausted_observe)
+    assert gate._prompt_fingerprint({"workspace": str(session.cwd), "base": state["base"]}) is None
+
     hooks = json.loads((BUNDLE / "hooks/hooks.json").read_text())["hooks"]
     review_timeouts = [
         hook["timeout"]
