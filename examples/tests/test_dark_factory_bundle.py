@@ -333,3 +333,18 @@ def test_base_claims_name_their_local_ref() -> None:
         flat = _flat(path.read_text()).lower()
         assert "local ref" in flat, path.name
         assert "last fetch" in flat, path.name
+
+
+def test_runner_dockerfile_installs_ui_playwright_chromium_outside_home() -> None:
+    """The dark-factory runner carries Chromium matching apps/ui's Playwright outside HOME."""
+    ui_pkg = json.loads((REPO_ROOT / "apps" / "ui" / "package.json").read_text())
+    pw_version = ui_pkg["devDependencies"]["@playwright/test"].lstrip("^~")
+    dockerfile = (BUNDLE / "runner.Dockerfile").read_text()
+
+    match = re.search(r"^ENV\s+PLAYWRIGHT_BROWSERS_PATH=(\S+)\s*$", dockerfile, re.MULTILINE)
+    assert match is not None, "runner.Dockerfile must set PLAYWRIGHT_BROWSERS_PATH"
+    browsers_path = match.group(1)
+    assert browsers_path.startswith("/")
+    assert not browsers_path.startswith(("/home/", "${HOME}", "$HOME"))
+    assert f"playwright-core@{pw_version} install chromium" in dockerfile
+    assert "install-deps chromium" in dockerfile
