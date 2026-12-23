@@ -1971,6 +1971,9 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
         "symlink_parent_dotdot_out",
         "relative_cwd",
         "malformed_cwd",
+        "symlink_before_dotdot",
+        "symlink_cwd",
+        "dotdot_cwd",
     ],
 )
 def test_approval_after_edit_doubtful_paths_clear_it(
@@ -2034,11 +2037,34 @@ def test_approval_after_edit_doubtful_paths_clear_it(
             monkeypatch.chdir(s.cwd)
             tool_input = {"file_path": "body.md", "content": "note\n"}
             extra["cwd"] = f"../{outside_dir.name}"
-        else:
+        elif case == "malformed_cwd":
             outside_body = tmp_path / "malformed.md"
             outside_body.write_text("note\n")
             tool_input = {"file_path": "malformed.md", "content": "note\n"}
             extra["cwd"] = {"bad": str(tmp_path)}
+        elif case == "symlink_before_dotdot":
+            notes = tmp_path / "notes"
+            (notes / "real").mkdir(parents=True)
+            (notes / "pkg").mkdir()
+            target = notes / "pkg" / "calc.py"
+            target.write_text("x = 1\n")
+            (notes / "current").symlink_to(notes / "real", target_is_directory=True)
+            tool_input = {"file_path": f"{notes}/current/../pkg/calc.py", "content": "x = 1\n"}
+        elif case == "symlink_cwd":
+            real_notes = tmp_path / "real-notes"
+            real_notes.mkdir()
+            (real_notes / "body.md").write_text("note\n")
+            link_notes = tmp_path / "link-notes"
+            link_notes.symlink_to(real_notes, target_is_directory=True)
+            tool_input = {"file_path": "body.md", "content": "note\n"}
+            extra["cwd"] = str(link_notes)
+        else:
+            notes = tmp_path / "dotdot-notes"
+            (notes / "real").mkdir(parents=True)
+            (notes / "body.md").write_text("note\n")
+            (notes / "current").symlink_to(notes / "real", target_is_directory=True)
+            tool_input = {"file_path": "body.md", "content": "note\n"}
+            extra["cwd"] = f"{notes}/current/.."
 
         s.fire(
             "PostToolUse",

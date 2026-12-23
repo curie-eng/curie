@@ -855,6 +855,8 @@ def _inside_checkout(path: str, workspace: str, cwd: object = None) -> bool:
             joined = os.path.join(cwd, path)
         else:
             return True
+        if ".." in Path(joined).parts:
+            return True
         normalized = os.path.normpath(joined)
         if Path(normalized).is_relative_to(root):
             return True
