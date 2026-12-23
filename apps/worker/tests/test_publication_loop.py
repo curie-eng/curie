@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -1247,6 +1248,11 @@ class _Cluster:
         if self.apply_error is not None:
             raise self.apply_error
 
+    def validate_existing_prepare(self, resources: Any) -> None:
+        self.validated_existing.append(resources)
+        if self.apply_error is not None:
+            raise self.apply_error
+
     def rejected_job_quiescent(self, job_name: str, job_uid: str) -> bool:
         self.quiescence_checks.append((job_name, job_uid))
         if self.quiescence_error is not None:
@@ -1656,6 +1662,87 @@ async def test_conflict_prepare_must_commit_the_sha_before_launching_a_push(
     assert [resource.names for resource in cluster.applied] == [prepare_names, push_names]
     assert _job_env(cluster.applied[1])["EXPECTED_MERGE_SHA"] == REVISION_HEAD
     assert len(credentials.calls) == 2
+
+
+def _register_previous_script(
+    monkeypatch: pytest.MonkeyPatch, module: Any, expected_script: str, previous_script: str
+) -> None:
+    expected_digest = hashlib.sha256(expected_script.encode()).hexdigest()
+    previous_digest = hashlib.sha256(previous_script.encode()).hexdigest()
+    monkeypatch.setitem(
+        module._PUBLICATION_SCRIPT_PREDECESSORS, expected_digest, frozenset({previous_digest})
+    )
+
+
+@pytest.mark.parametrize("phase", ["succeeded", "running"])
+async def test_existing_prepare_job_from_previous_script_reconciles(
+    publication: Any, phase: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    k8s = importlib.import_module("curie_worker.publication_k8s")
+    loop, store, credentials, cluster, code_host, _ = _loop(publication)
+    work = _conflict_work(publication)
+    code_host.pushed(PRIOR_HEAD)
+    logs = f"CURIE_PREPARED_MERGE_SHA={REVISION_HEAD}\n" if phase == "succeeded" else ""
+    prepare_names = publication.publication_resource_names(
+        work.publication_id, prepare_merge=True
+    )
+    cluster.active_jobs.add(prepare_names.job)
+    cluster.observation = _job(publication, phase, logs=logs)
+    previous_script = "#!/bin/bash\n# previous Curie release\n"
+    _register_previous_script(
+        monkeypatch, k8s, k8s._CONFLICT_PREPARE_SCRIPT, previous_script
+    )
+
+    def validate_old_script(resources: Any) -> None:
+        cluster.validated_existing.append(resources)
+        previous = deepcopy(resources.config_map)
+        previous["data"]["publish.sh"] = previous_script
+        k8s.validate_adopted_resource("ConfigMap", resources.config_map, previous)
+
+    cluster.validate_existing = validate_old_script  # type: ignore[method-assign]
+    await loop.reconcile(work)
+
+    assert cluster.validated_existing
+    assert store.retries == []
+    if phase == "running":
+        assert store.prepared_merges == []
+        assert store.releases == [PUBLICATION_ID]
+        assert credentials.calls == []
+        assert cluster.applied == []
+    else:
+        assert store.prepared_merges == [(PUBLICATION_ID, work.version, REVISION_HEAD)]
+
+
+async def test_prepare_script_upgrade_fails_closed_without_compatibility_validator(
+    publication: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    k8s = importlib.import_module("curie_worker.publication_k8s")
+    loop, store, _, cluster, code_host, _ = _loop(publication)
+    work = _conflict_work(publication)
+    code_host.pushed(PRIOR_HEAD)
+    prepare_names = publication.publication_resource_names(
+        work.publication_id, prepare_merge=True
+    )
+    cluster.active_jobs.add(prepare_names.job)
+    cluster.observation = _job(
+        publication, "succeeded", logs=f"CURIE_PREPARED_MERGE_SHA={REVISION_HEAD}\n"
+    )
+    previous_script = "#!/bin/bash\n# previous Curie release\n"
+    _register_previous_script(
+        monkeypatch, k8s, k8s._CONFLICT_PREPARE_SCRIPT, previous_script
+    )
+
+    def validate_old_script(resources: Any) -> None:
+        previous = deepcopy(resources.config_map)
+        previous["data"]["publish.sh"] = previous_script
+        k8s.validate_adopted_resource("ConfigMap", resources.config_map, previous)
+
+    cluster.validate_existing = validate_old_script  # type: ignore[method-assign]
+    monkeypatch.setattr(cluster, "validate_existing_prepare", None)
+    await loop.reconcile(work)
+
+    assert store.prepared_merges == []
+    assert store.retries
 
 
 @pytest.mark.parametrize("owner_running", [False, True])
