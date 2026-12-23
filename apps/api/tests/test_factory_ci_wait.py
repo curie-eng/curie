@@ -523,6 +523,40 @@ def test_delegated_proof_gate_labels_once_and_waits_for_one_complete_run(
 
     asyncio.run(seed())
 
+    async def pin_installation() -> None:
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.work_items SET code_host_installation_id = 5501 "
+                        "WHERE id = :id"
+                    ),
+                    {"id": published["work_item_id"]},
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE curie.thread_publication_lineages "
+                        "SET code_host_installation_id = 5501 WHERE pr_number = :pr"
+                    ),
+                    {"pr": published["pr"]},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(pin_installation())
+
+    from curie_api.github_app import GitHubCredentials, GitHubInstallationRefused
+
+    def fresh_installation_token(
+        _self: Any, repo: str, expected_installation_id: int | None = None
+    ) -> tuple[int, str]:
+        if repo != REPO or expected_installation_id != 5501:
+            raise GitHubInstallationRefused("installation was not rediscovered")
+        return 5501, "fixture-installation-token"
+
+    monkeypatch.setattr(GitHubCredentials, "fresh_installation_token", fresh_installation_token)
+
     sink.ci_scripts = {
         HEAD_A: [
             ci_entry(

@@ -80,7 +80,7 @@ from channel_protocol.work_item_events import (
     ci_event_id,
     ci_round_key,
 )
-from curie_internal.keyspace import WORK_ITEM_CI_RERUN_PREFIX
+from curie_internal.keyspace import WORK_ITEM_CI_DEEP_PREFIX, WORK_ITEM_CI_RERUN_PREFIX
 from curie_telemetry.redact import redact_text
 from redis.exceptions import RedisError
 from sqlalchemy import TIMESTAMP, cast, func, select
@@ -213,6 +213,12 @@ def ci_rerun_key(request_id: uuid.UUID, head_sha: str) -> str:
     """One flake rerun per request head. A later head gets its own key."""
 
     return f"{WORK_ITEM_CI_RERUN_PREFIX}:{request_id}:{head_sha}"
+
+
+def ci_deep_key(request_id: uuid.UUID, head_sha: str) -> str:
+    """One deep-label attempt marker per request head (#6416)."""
+
+    return f"{WORK_ITEM_CI_DEEP_PREFIX}:{request_id}:{head_sha}"
 
 
 @dataclass(frozen=True)
@@ -868,8 +874,12 @@ def decide(
         return Verdict(
             kind="unverified", reason="required_python_ci_failed_on_base", pending=pending
         )
+    proof_names = set(delegated_proof.jobs) if delegated_proof is not None else set()
     if any(
-        item.get("name") in delegated_checks or item.get("context") in delegated_checks
+        item.get("name") in delegated_checks
+        or item.get("context") in delegated_checks
+        or item.get("name") in proof_names
+        or item.get("context") in proof_names
         for item in preexisting
     ):
         return Verdict(kind="unverified", reason="delegated_ci_failed_on_base", pending=pending)
@@ -1408,8 +1418,13 @@ class _DeepLabeler(Protocol):
     """The deep-label trigger (#6416): add the binding's label to a pull request."""
 
     async def add_pull_request_labels(
-        self, pull_request: PullRequestRef, labels: Sequence[str]
+        self, pull_request: PullRequestRef, labels: Sequence[str], *, pinned: bool = False
     ) -> None: ...
+
+
+# How long an in-flight label claim suppresses competing polls. A claim whose
+# owner dies before posting expires on its own and the next poll retries.
+_DEEP_CLAIM_SECONDS = 120
 
 
 async def _apply_deep_label(
@@ -1426,9 +1441,11 @@ async def _apply_deep_label(
 
     The label triggers the repository's scoped delegated-test workflow; the
     pull request itself is never closed or reopened, so its CI is not
-    cancelled and a refusal cannot strand it. The marker is written only
-    after the label lands, so a transient read or write failure retries on
-    the next poll instead of suppressing this head's only attempt.
+    cancelled and a refusal cannot strand it. Attempts are serialized by a
+    short-lived Valkey claim, and the pull request's own labels are read
+    first: an already-applied label reconciles the marker without a second
+    POST, so a lost marker write cannot duplicate the label. A refused POST
+    releases the claim, so genuine transient failures retry next poll.
     """
 
     if not isinstance(code_host, _DeepLabeler):
@@ -1436,20 +1453,44 @@ async def _apply_deep_label(
     try:
         if await valkey.exists(marker_key):
             return False
+        current = await code_host.read_pull_request(pull_request)
     except RedisError:
         logger.warning("Deep-label marker unreadable pull_request=%s", pull_request.number)
         return False
+    except ForgeError as exc:
+        logger.warning(
+            "Deep label read refused pull_request=%s reason=%s",
+            pull_request.number,
+            type(exc).__name__,
+        )
+        return False
+    if current.state is not PullRequestState.OPEN or current.head_sha != head_sha:
+        return False
+    if deep_label in current.labels:
+        try:
+            await valkey.set(marker_key, "1", ex=ttl_s)
+        except RedisError:
+            logger.warning("Deep-label marker unwritten pull_request=%s", pull_request.number)
+        return True
     try:
-        current = await code_host.read_pull_request(pull_request)
-        if current.state is not PullRequestState.OPEN or current.head_sha != head_sha:
-            return False
-        await code_host.add_pull_request_labels(pull_request, [deep_label])
+        claimed = await valkey.set(marker_key, "1", ex=_DEEP_CLAIM_SECONDS, nx=True)
+    except RedisError:
+        logger.warning("Deep-label claim unreadable pull_request=%s", pull_request.number)
+        return False
+    if not claimed:
+        return False
+    try:
+        await code_host.add_pull_request_labels(pull_request, [deep_label], pinned=True)
     except ForgeError as exc:
         logger.warning(
             "Deep label refused pull_request=%s reason=%s",
             pull_request.number,
-            type(exc).__name__,
+            str(exc) or type(exc).__name__,
         )
+        try:
+            await valkey.delete(marker_key)
+        except RedisError:
+            pass
         return False
     try:
         await valkey.set(marker_key, "1", ex=ttl_s)
@@ -1564,7 +1605,7 @@ async def inspect_ci(
                 valkey,
                 code_host,
                 PullRequestRef(repository, str(lineage.pr_number)),
-                marker_key=f"curie:factory-ci-deep:{request.id}:{observed_sha}",
+                marker_key=ci_deep_key(request.id, observed_sha),
                 head_sha=observed_sha,
                 ttl_s=round_ttl(request, now),
                 deep_label=delegated_proof.deep_label,

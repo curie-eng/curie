@@ -40,6 +40,7 @@ from curie_api.workitems import lifecycle
 from forge_fakes.github import ci_view, forges_document, github_repository_binding
 from forge_fakes.github_comments import admitted, comments  # noqa: F401  (fixtures)
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -2087,12 +2088,12 @@ def test_delegated_proof_preexisting_job_failure_is_never_green() -> None:
         base_runs=(_proof_run(WORKER_JOB, 90, conclusion="failure"),),
     )
     waiting = _delegated_proof(detail, 130, delegated=(API_JOB,))
-    assert waiting.kind == "pending"
-    assert waiting.reason == "delegated_proof_missing"
+    assert waiting.kind == "unverified"
+    assert waiting.reason == "delegated_ci_failed_on_base"
 
     expired = _delegated_proof(detail, 1200, delegated=(API_JOB,))
     assert expired.kind == "unverified"
-    assert expired.reason == "delegated_proof_missing"
+    assert expired.reason == "delegated_ci_failed_on_base"
 
 
 def test_delegated_proof_mismatch_is_unverified() -> None:
@@ -2148,6 +2149,8 @@ class _FakeDeepValkey:
         self.values: dict[str, str] = {}
         self.exists_calls = 0
         self.sets = 0
+        self.nx_conflict = False
+        self.fail_final_set = False
 
     async def exists(self, key: str) -> bool:
         self.exists_calls += 1
@@ -2157,10 +2160,15 @@ class _FakeDeepValkey:
         self, key: str, value: str, *, ex: int | None = None, nx: bool = False
     ) -> bool | None:
         self.sets += 1
-        if nx and key in self.values:
+        if self.fail_final_set and not nx:
+            raise RedisError("marker write failed")
+        if nx and (self.nx_conflict or key in self.values):
             return None
         self.values[key] = value
         return True
+
+    async def delete(self, key: str) -> int:
+        return 1 if self.values.pop(key, None) is not None else 0
 
 
 class _FakeDeepHost:
@@ -2177,17 +2185,19 @@ class _FakeDeepHost:
         self.fail_label = fail_label
         self.fail_read = fail_read
         self.calls: list[tuple[str, object]] = []
+        self.labels: list[str] = []
 
     async def read_pull_request(self, ref: Any) -> Any:
         self.calls.append(("read", ref.number))
         if self.fail_read:
             raise Unavailable("github_error")
-        return SimpleNamespace(state=self.state, head_sha=self.head_sha)
+        return SimpleNamespace(state=self.state, head_sha=self.head_sha, labels=tuple(self.labels))
 
-    async def add_pull_request_labels(self, ref: Any, labels: Any) -> None:
-        self.calls.append(("labels", tuple(labels)))
+    async def add_pull_request_labels(self, ref: Any, labels: Any, *, pinned: bool = False) -> None:
+        self.calls.append(("labels", (tuple(labels), pinned)))
         if self.fail_label:
             raise Unavailable("github_forbidden")
+        self.labels.extend(labels)
 
 
 def _deep_ref() -> Any:
@@ -2211,15 +2221,15 @@ def test_deep_label_applies_once_per_head() -> None:
         host = _FakeDeepHost()
         valkey = _FakeDeepValkey()
         assert await _apply(valkey, host) is True
-        assert host.calls == [("read", "77"), ("labels", ("ci:deep",))]
+        assert host.calls == [("read", "77"), ("labels", (("ci:deep",), True))]
 
         assert await _apply(valkey, host) is False
         assert len(host.calls) == 2
 
         new_head = "d3" * 20
-        host.head_sha = new_head
-        assert await _apply(valkey, host, marker="deep:k2", head=new_head) is True
-        assert host.calls[-1] == ("labels", ("ci:deep",))
+        moved = _FakeDeepHost(head_sha=new_head)
+        assert await _apply(valkey, moved, marker="deep:k2", head=new_head) is True
+        assert moved.calls == [("read", "77"), ("labels", (("ci:deep",), True))]
 
     asyncio.run(run())
 
@@ -2233,7 +2243,9 @@ def test_deep_label_transient_failure_retries_next_poll() -> None:
 
         host.fail_read = False
         assert await _apply(valkey, host) is True
-        assert [call for call in host.calls if call[0] == "labels"] == [("labels", ("ci:deep",))]
+        assert [call for call in host.calls if call[0] == "labels"] == [
+            ("labels", (("ci:deep",), True))
+        ]
 
     asyncio.run(run())
 
@@ -2257,6 +2269,47 @@ def test_deep_label_skips_a_host_without_the_trigger() -> None:
         assert await _apply(valkey, SimpleNamespace()) is False
         assert valkey.exists_calls == 0
         assert valkey.sets == 0
+
+    asyncio.run(run())
+
+
+def test_deep_label_already_applied_reconciles_without_a_post() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        host.labels.append("ci:deep")
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is True
+        assert [call for call in host.calls if call[0] == "labels"] == []
+        assert valkey.values == {"deep:k": "1"}
+
+    asyncio.run(run())
+
+
+def test_deep_label_concurrent_claim_skips_the_post() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        valkey.nx_conflict = True
+        assert await _apply(valkey, host) is False
+        assert [call for call in host.calls if call[0] == "labels"] == []
+
+    asyncio.run(run())
+
+
+def test_deep_label_marker_write_failure_reconciles_next_poll_without_repost() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        valkey.fail_final_set = True
+        assert await _apply(valkey, host) is True
+        posts = [call for call in host.calls if call[0] == "labels"]
+        assert len(posts) == 1
+
+        valkey.values.clear()
+        valkey.fail_final_set = False
+        assert await _apply(valkey, host) is True
+        assert [call for call in host.calls if call[0] == "labels"] == posts
+        assert valkey.values == {"deep:k": "1"}
 
     asyncio.run(run())
 
