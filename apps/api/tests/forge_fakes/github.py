@@ -336,6 +336,7 @@ class GitHubAPI:
 
     def __init__(self) -> None:
         self.issue_state = "open"
+        self.visibility = "private"
         self.labels = [LABEL]
         self.permission = "write"
         self.permission_requests: list[httpx.Request] = []
@@ -385,7 +386,13 @@ class GitHubAPI:
         ):
             return httpx.Response(
                 200,
-                json={"id": self.repository_id, "full_name": REPO, "default_branch": "main"},
+                json={
+                    "id": self.repository_id,
+                    "full_name": REPO,
+                    "default_branch": "main",
+                    "visibility": self.visibility,
+                    "private": self.visibility != "public",
+                },
             )
         if self.answer_listings and request.method == "GET" and path in _POLL_LISTINGS:
             return httpx.Response(200, json=[])

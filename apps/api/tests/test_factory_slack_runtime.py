@@ -490,6 +490,7 @@ class Stack:
         tag: str,
         agent_id: str,
         deployment_id: str,
+        api_url: str = "",
     ) -> None:
         self.client = client
         self.slack = slack
@@ -498,6 +499,8 @@ class Stack:
         self.tag = tag
         self.agent_id = agent_id
         self.deployment_id = deployment_id
+        self.api_url = api_url
+        self.github: Any = None
         self.worker: Worker
 
     # API surfaces ------------------------------------------------------------
@@ -1011,7 +1014,9 @@ def stack(
             tag=base.tag,
             agent_id=base.agent_id,
             deployment_id=base.deployment_id,
+            api_url=base.api_url,
         )
+        built.github = github
         built.worker = base.owned.enter_context(
             base.client.portal.wrap_async_context_manager(
                 _worker(
@@ -1629,7 +1634,14 @@ async def _factory_gateway(slack_url: str, identity: str, factory_token: str) ->
 
 
 async def _switched_progress_pass(
-    worker: Worker, slack_url: str, identity: str, factory_token: str, *, enabled: bool
+    worker: Worker,
+    slack_url: str,
+    identity: str,
+    factory_token: str,
+    *,
+    enabled: bool,
+    api_url: str = "",
+    worker_token: str = "",
 ) -> bool:
     """One pass by the loop ``run.build`` assembles, or False when it builds none."""
 
@@ -1640,12 +1652,18 @@ async def _switched_progress_pass(
             "group": f"test:curie:factory-slack:{tag}:runs:group",
             "prefix": f"test:curie:factory-slack:{tag}:worker",
         }
+        overrides: dict[str, object] = {}
+        if api_url:
+            overrides["api_base_url"] = api_url
+        if worker_token:
+            overrides["internal_worker_token"] = worker_token
         config = make_config(
             names,
             channel_gateway_url=gateway_url,
             channel_gateway_token="test-worker-credential",
             channel_gateway_allow_insecure=True,
             factory_slack_progress_enabled=enabled,
+            **overrides,
         )
         sink = build_reply_sink(config)
         try:

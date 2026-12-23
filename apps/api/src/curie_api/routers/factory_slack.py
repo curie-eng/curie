@@ -16,7 +16,7 @@ from ..config import get_settings
 from ..deps import SessionDep
 from ..factory_slack import CodeHostUnavailable, steer
 from ..factory_slack_kickoff import kickoff
-from ..factory_slack_public import public_publication
+from ..factory_slack_public import public_issue_reference, public_publication
 from ..factory_slack_voice import SlackVoice, VoiceUnavailable
 from ..schemas.workitems import (
     FactorySlackKickoffIn,
@@ -147,5 +147,17 @@ async def get_public_publication(
 ) -> dict[str, str | int]:
     response.headers["Cache-Control"] = "no-store"
     return await public_publication(
+        session, work_item_id, settings=get_settings(), client=request.app.state.http_client
+    )
+
+
+@internal_router.get("/issue/{work_item_id}")
+async def get_public_issue(
+    work_item_id: uuid.UUID, request: Request, response: Response, session: SessionDep
+) -> dict[str, str]:
+    """The issue facts a public run root may show, only when verified shareable."""
+
+    response.headers["Cache-Control"] = "no-store"
+    return await public_issue_reference(
         session, work_item_id, settings=get_settings(), client=request.app.state.http_client
     )

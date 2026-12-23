@@ -563,6 +563,15 @@ def grant_notice_delivery_id(principal_id: uuid.UUID, generation: int) -> str:
 
 
 @dataclass(frozen=True)
+class PublicIssueReference:
+    """The verified shareable GitHub issue named in a public run root."""
+
+    repository_path: str
+    issue_id: str
+    url: str
+
+
+@dataclass(frozen=True)
 class FactorySlackWork:
     """One leased post: what to say and where to say it."""
 
@@ -670,6 +679,8 @@ class PostgresFactorySlackStore:
         console_origin: str = "",
         public_role: bool = False,
         publication: Callable[[uuid.UUID], Awaitable[str]] | None = None,
+        issue_reference: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]]
+        | None = None,
     ) -> None:
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
@@ -693,6 +704,7 @@ class PostgresFactorySlackStore:
         self._maintenance_events = f'"{schema}".factory_maintenance_events'
         self.public_role = public_role
         self.publication = publication
+        self.issue_reference = issue_reference
         self._reserve_public_root = f'"{schema}".reserve_factory_slack_public_root'
         self._origin_posts = f'"{schema}".factory_slack_posts'
         self._public_threads = f'"{schema}".factory_slack_public_threads'
@@ -1115,12 +1127,21 @@ class PostgresFactorySlackStore:
             ):
                 return f"Guidance closed without being applied ({_escaped(detail.refusal_code)})."
             return "Guidance closed without being applied."
-        if self.public_role and work.kind in {"root", "card"}:
-            return (
-                f"Factory run {work.work_item_id}"
-                if work.kind == "root"
-                else "Factory run starting."
+        if self.public_role and work.kind == "root":
+            reference = (
+                await self.issue_reference(work.work_item_id)
+                if self.issue_reference is not None
+                else None
             )
+            if reference is None:
+                return "Factory run"
+            line = (
+                f"Factory run: {_escaped(reference.repository_path)} "
+                f"#{_escaped(reference.issue_id)}"
+            )
+            return _with_url(line, reference.url)
+        if self.public_role and work.kind == "card":
+            return "Factory run starting."
         if self.public_role and work.kind == "maintenance":
             async with self._engine.connect() as connection:
                 result = await connection.execute(
