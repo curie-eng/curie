@@ -380,7 +380,7 @@ def test_publish_tool_is_always_listed_but_unmounted_invocation_refuses() -> Non
             None,
             mcp_types.CallToolRequestParams(
                 name="publish_changes",
-                arguments={"title": "Ship changes"},
+                arguments={"title": "Ship changes", "body": "The proposed change."},
             ),
         )
         payload = direct.model_dump()
@@ -1305,7 +1305,9 @@ def test_publish_tool_never_consumes_a_resume_grant_and_only_records() -> None:
         # build_approval_gate refuses to carry a publish grant (safe_grant_tool).
         assert gate.grant_tool is None
         result = await build_can_use_tool(gate)(
-            PLATFORM_PUBLISH_TOOL_NAME, {"title": "Ship changes"}, ToolPermissionContext()
+            PLATFORM_PUBLISH_TOOL_NAME,
+            {"title": "Ship changes", "body": "The proposed change."},
+            ToolPermissionContext(),
         )
         # An abstaining allow, never a grant-spending one that rewrites input.
         assert isinstance(result, PermissionResultAllow)
@@ -1314,7 +1316,9 @@ def test_publish_tool_never_consumes_a_resume_grant_and_only_records() -> None:
 
         # The body only records a request; the platform publishes after a
         # human approves it.
-        is_error, text = await _call_publish_body(gate, {"title": "Ship changes"})
+        is_error, text = await _call_publish_body(
+            gate, {"title": "Ship changes", "body": "The proposed change."}
+        )
         assert is_error is False
         assert "platform" in text.lower()
         assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
