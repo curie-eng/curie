@@ -312,9 +312,19 @@ def test_sdk_connect_validates_shell_launcher_once(monkeypatch: pytest.MonkeyPat
 
 
 def test_playwright_browsers_path_survives_shell_launcher() -> None:
-    """PLAYWRIGHT_BROWSERS_PATH passes through the sanitized Bash launcher while tokens do not."""
+    """The dark-factory runner's browser path is outside HOME and survives the Bash launcher."""
+    import re
+
+    dockerfile = (
+        Path(__file__).resolve().parents[2] / "examples" / "dark-factory" / "runner.Dockerfile"
+    ).read_text()
+    match = re.search(r"^ENV\s+PLAYWRIGHT_BROWSERS_PATH=(\S+)\s*$", dockerfile, re.MULTILINE)
+    assert match is not None, "dark-factory runner.Dockerfile must set PLAYWRIGHT_BROWSERS_PATH"
+    browsers_path = match.group(1)
+    assert browsers_path.startswith("/")
+    assert not browsers_path.startswith(("/home/", "${HOME}", "$HOME"))
+
     launcher = Path(subprocess_env.__file__).with_name("curie_bash.sh")
-    browsers_path = "/usr/local/share/ms-playwright"
     env = {
         **os.environ,
         "CURIE_SHELL_PYTHON": sys.executable,
