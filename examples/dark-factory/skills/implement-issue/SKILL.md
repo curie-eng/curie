@@ -557,11 +557,9 @@ A real review reply starts with `REVIEWER: diff-reviewer`.
 
 Read the `VERDICT:` line that follows:
 
-1. `VERDICT: APPROVE`: go to step 9. Do not edit the checkout after the
-   approval: a completed edit inside the checkout clears it, and publication
-   then needs a fresh diff review. A write outside the checkout (for example
-   `/tmp/pr-body.md`) keeps the approval. An approval can carry `NOTES:` (see
-   "Reviewer notes").
+1. `VERDICT: APPROVE`: go to step 9. Do not edit after the approval: a
+   completed edit clears it, and publication then needs a fresh diff review.
+   An approval can carry `NOTES:` (see "Reviewer notes").
 2. `VERDICT: CHANGES`: go back to step 7 for round n+1 of 5 and change what
    the findings ask for. Do not call the diff reviewer again on the unchanged
    checkout; the hook refuses that call. If this was round 5, stop (see "Loop
