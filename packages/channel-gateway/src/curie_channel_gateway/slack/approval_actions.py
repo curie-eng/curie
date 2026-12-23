@@ -491,7 +491,7 @@ def requester_context_block(requested_by: str) -> dict[str, Any] | None:
     }
 
 
-def _truncate_without_splitting_entity(text: str, limit: int) -> str:
+def truncate_escaped(text: str, limit: int) -> str:
     """Truncate to ``limit`` chars, backing off a trailing partial entity.
 
     The texts this bounds carry ``&amp;``/``&lt;``/``&gt;`` escapes (the
@@ -553,7 +553,7 @@ def settled_approval_card(
     if requester_block is not None:
         blocks.append(requester_block)
     blocks.append({"type": "context", "elements": [{"type": "mrkdwn", "text": verdict}]})
-    fallback = _truncate_without_splitting_entity(
+    fallback = truncate_escaped(
         f"{verdict}\n{summary}".strip(), _FALLBACK_TEXT_MAX
     )
     return fallback, blocks
@@ -663,7 +663,7 @@ def _fallback_text(verdict: str, message: dict[str, Any]) -> str:
     """
 
     combined = f"{verdict}\n{_card_summary_text(message)}".strip()
-    return _truncate_without_splitting_entity(combined, _FALLBACK_TEXT_MAX)
+    return truncate_escaped(combined, _FALLBACK_TEXT_MAX)
 
 
 def _resolved_card_blocks(
@@ -748,7 +748,7 @@ def _verdict_line(
         line = f"{line} on {_decision_time_token(resolved_at)}"
     if note:
         line = f"{line}\nNote: {escape_mrkdwn(note)}"
-    return _truncate_without_splitting_entity(line, _VERDICT_LINE_MAX)
+    return truncate_escaped(line, _VERDICT_LINE_MAX)
 
 
 def build_note_modal(
