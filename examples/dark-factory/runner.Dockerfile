@@ -84,4 +84,18 @@ RUN set -eu; \
     tar -xzf /tmp/helm.tar.gz -C /tmp "linux-${arch}/helm"; \
     install -m 0755 "/tmp/linux-${arch}/helm" /usr/local/bin/helm; \
     rm -rf /tmp/helm.tar.gz "/tmp/linux-${arch}"
+# Playwright Chromium for UI E2E checks under the read-only rootfs. Stored
+# outside ${HOME} because the sandbox mounts an emptyDir over the home
+# directory. Pinned to the Playwright versions on the active release branches
+# (next: 1.65.2, main: 1.66.0) so both target bases launch matching Chromium
+# binaries.
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright
+RUN set -eu; \
+    mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}"; \
+    npx --yes playwright-core@1.65.2 install-deps chromium; \
+    npx --yes playwright-core@1.66.0 install-deps chromium; \
+    npx --yes playwright-core@1.65.2 install chromium; \
+    npx --yes playwright-core@1.66.0 install chromium; \
+    chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}"; \
+    rm -rf /root/.npm /var/lib/apt/lists/*
 USER 1000:1000
