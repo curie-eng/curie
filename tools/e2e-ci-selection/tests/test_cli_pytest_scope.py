@@ -824,7 +824,7 @@ def test_pytest_step_passes_cli_files_only_in_cli_scope(
         "--dist",
         "loadgroup",
         "--ci-shard",
-        f"{shard}/6",
+        f"{shard}/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -913,7 +913,7 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
         "--dist",
         "loadgroup",
         "--ci-shard",
-        "2/6",
+        f"2/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -1001,7 +1001,12 @@ def test_pytest_aggregator_rejects_independent_scope_disagreement(
         scope=scope,
         shards=(
             PYTEST_TESTS._all_shards("true", "success", scope=other) if selected == "true"
-            else {1: ("false", "skipped", "skipped", "", other, "6", "none", "")}
+            else {
+                1: (
+                    "false", "skipped", "skipped", "", other,
+                    str(PYTEST_TESTS.SHARD_COUNT), "none", "",
+                )
+            }
         ),
         shards_result="success" if selected == "true" else "skipped",
         results_dir=results_dir,
@@ -1019,7 +1024,8 @@ def test_pytest_aggregator_rejects_shard_scope_disagreement(
 ) -> None:
     shards = PYTEST_TESTS._all_shards("true", "success", scope=scope)
     shards[shard] = (
-        "true", "success", "success", "", "full" if scope == "cli" else "cli", "6", "full", "",
+        "true", "success", "success", "", "full" if scope == "cli" else "cli",
+        str(PYTEST_TESTS.SHARD_COUNT), "full", "",
     )
     result = PYTEST_TESTS._run_pytest_aggregate(
         tmp_path,

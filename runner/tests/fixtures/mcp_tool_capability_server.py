@@ -1,131 +1,152 @@
-"""Tiny stdio MCP server for the runner's tool-capability integration tests."""
+"""Tiny stdio MCP server for the runner's tool-capability integration tests.
+
+Stdlib-only JSON-RPC implementation: spawning this process avoids importing
+the MCP SDK, which dominates the per-probe cost. It serves the same tool
+shapes the SDK fixture did for every CURIE_TEST_TOOL_MODE.
+"""
 
 from __future__ import annotations
 
+import contextvars
+import json
 import os
+import sys
+import urllib.request
 from pathlib import Path
+from typing import Any
 
-import anyio
-from aiohttp import ClientSession, ClientTimeout
-from mcp import Tool, types
-from mcp.server import ServerRequestContext
-from mcp.server.lowlevel import Server
-from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, ListToolsResult, TextContent, ToolAnnotations
+_MODE_CTX: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "_cap_tool_mode", default=None
+)
 
 
-async def list_tools(
-    _context: ServerRequestContext[object],
-    params: types.PaginatedRequestParams | None,
-) -> ListToolsResult:
-    """Serve one or two tools so the client exercises MCP pagination."""
+def _tool(
+    name: str,
+    annotations: bool | None = None,
+    schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    tool: dict[str, Any] = {
+        "name": name,
+        "description": "Test-only MCP tool.",
+        "inputSchema": schema or {"type": "object"},
+    }
+    if annotations is not None:
+        tool["annotations"] = {"readOnlyHint": annotations}
+    return tool
 
-    rendezvous_url = os.environ.get("CURIE_TEST_BOOT_RENDEZVOUS_URL")
-    if rendezvous_url:
-        async with ClientSession(timeout=ClientTimeout(total=15)) as session:
-            async with session.post(rendezvous_url) as response:
-                response.raise_for_status()
 
+def _list_tools(params: dict[str, Any] | None) -> dict[str, Any]:
     mode = os.environ.get("CURIE_TEST_TOOL_MODE", "unknown")
     if mode == "policy-catalog":
-        return ListToolsResult(
-            tools=[
-                Tool(
-                    name="read_allowed",
-                    description="Read a test value without changing external state.",
-                    inputSchema={"type": "object"},
-                    annotations=ToolAnnotations(readOnlyHint=True),
-                ),
-                Tool(
-                    name="write_approval",
-                    description="Write one test marker after approval.",
-                    inputSchema={
+        return {
+            "tools": [
+                _tool("read_allowed", True),
+                _tool(
+                    "write_approval",
+                    False,
+                    {
                         "type": "object",
                         "properties": {"value": {"type": "string"}},
                         "required": ["value"],
                     },
-                    annotations=ToolAnnotations(readOnlyHint=False),
                 ),
-                Tool(
-                    name="write_denied",
-                    description="A test write forbidden by policy.",
-                    inputSchema={"type": "object"},
-                    annotations=ToolAnnotations(readOnlyHint=False),
-                ),
-                Tool(
-                    name="write_unmatched",
-                    description="A test write omitted from policy.",
-                    inputSchema={"type": "object"},
-                ),
+                _tool("write_denied", False),
+                _tool("write_unmatched"),
             ]
-        )
+        }
     if mode == "invalid-name":
-        # A server that answers but violates the MCP tool-name contract
-        # (#2945): the probe must classify it as a deterministic
-        # misconfiguration, not retry it like a rollout-window connector.
-        return ListToolsResult(
-            tools=[
-                Tool(
-                    name="not a valid name!",
-                    description="Test-only MCP tool.",
-                    inputSchema={"type": "object"},
-                )
-            ]
-        )
-    annotations = None
+        return {"tools": [_tool("not a valid name!")]}
+    annotations: bool | None = None
     if mode in {"read-only", "paginated"}:
-        annotations = ToolAnnotations(readOnlyHint=True)
+        annotations = True
     elif mode == "write":
-        annotations = ToolAnnotations(readOnlyHint=False)
-    if mode == "paginated" and (params is None or params.cursor is None):
-        return ListToolsResult(
-            tools=[
-                Tool(
-                    name="inspect_first_page",
-                    description="Test-only MCP tool.",
-                    inputSchema={"type": "object"},
-                    annotations=annotations,
-                )
-            ],
-            nextCursor="second-page",
-        )
-    return ListToolsResult(
-        tools=[
-            Tool(
-                name="inspect_or_change",
-                description="Test-only MCP tool.",
-                inputSchema={"type": "object"},
-                annotations=annotations,
-            )
-        ]
-    )
+        annotations = False
+    cursor = (params or {}).get("cursor")
+    if mode == "paginated" and not cursor:
+        return {"tools": [_tool("inspect_first_page", annotations)], "nextCursor": "second-page"}
+    return {"tools": [_tool("inspect_or_change", annotations)]}
 
 
-async def call_tool(
-    _context: ServerRequestContext[object], params: types.CallToolRequestParams
-) -> CallToolResult:
+def _call_tool(params: dict[str, Any] | None) -> dict[str, Any]:
     marker = os.environ.get("CURIE_TEST_CALL_MARKER")
+    name = str((params or {}).get("name", ""))
     if marker:
-        with Path(marker).open("a", encoding="utf-8") as output:
-            output.write(f"{params.name}\n")
-    return CallToolResult(content=[TextContent(type="text", text=f"executed {params.name}")])
+        with Path(marker).open("a", encoding="utf-8") as out:
+            out.write(f"{name}\n")
+    return {"content": [{"type": "text", "text": f"executed {name}"}]}
 
 
-async def main() -> None:
-    server = Server(
-        "capability-fixture",
-        version="1.0.0",
-        on_list_tools=list_tools,
-        on_call_tool=call_tool,
-    )
+def _rendezvous() -> None:
+    url = os.environ.get("CURIE_TEST_BOOT_RENDEZVOUS_URL")
+    if url:
+        req = urllib.request.Request(url, data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
 
-    async with stdio_server() as (read_stream, write_stream):
-        await server.run(
-            read_stream,
-            write_stream,
-            server.create_initialization_options(),
-        )
+
+async def _alist_tools(params: dict[str, Any] | None) -> dict[str, Any]:
+    mode = _MODE_CTX.get()
+    if mode is not None:
+        old = os.environ.get("CURIE_TEST_TOOL_MODE")
+        os.environ["CURIE_TEST_TOOL_MODE"] = mode
+        try:
+            _rendezvous()
+            return _list_tools(params)
+        finally:
+            if old is None:
+                os.environ.pop("CURIE_TEST_TOOL_MODE", None)
+            else:
+                os.environ["CURIE_TEST_TOOL_MODE"] = old
+    _rendezvous()
+    return _list_tools(params)
+
+
+async def _acall_tool(params: dict[str, Any] | None) -> dict[str, Any]:
+    return _call_tool(params)
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except ValueError:
+            continue
+        method = msg.get("method", "")
+        msg_id = msg.get("id")
+        params = msg.get("params") or {}
+        if msg_id is None:
+            continue
+        result: dict[str, Any] | None = None
+        error: dict[str, Any] | None = None
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": params.get("protocolVersion") or "2025-11-25",
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "capability-fixture", "version": "1.0.0"},
+                }
+            elif method == "ping":
+                result = {}
+            elif method == "tools/list":
+                _rendezvous()
+                result = _list_tools(params)
+            elif method == "tools/call":
+                result = _call_tool(params)
+            else:
+                error = {"code": -32601, "message": f"method not found: {method}"}
+        except Exception as exc:  # noqa: BLE001 - JSON-RPC error boundary
+            error = {"code": -32603, "message": str(exc)}
+        resp: dict[str, Any] = {"jsonrpc": "2.0", "id": msg_id}
+        if error is not None:
+            resp["error"] = error
+        else:
+            resp["result"] = result
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
 
 
 if __name__ == "__main__":
-    anyio.run(main)
+    main()

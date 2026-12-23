@@ -90,8 +90,13 @@ def _identity() -> SlackIdentityCredentials:
 
 
 def _selected(
-    config: DispatcherConfig, redis_client: redis.Redis, rig: HttpRig, *,
-    bindings: Any = None, receiver_config: DispatcherConfig | None = None,
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
+    rig: HttpRig,
+    *,
+    bindings: Any = None,
+    receiver_config: DispatcherConfig | None = None,
+    retry_worker: Any = None,
 ) -> tuple[Any, Any]:
     """@spec HTTP-INVOCATION-EXECUTION-19: actual constructor and listener registration."""
     module = api()
@@ -109,6 +114,7 @@ def _selected(
         admission=legacy,
         identity_client=legacy,
         resolver=legacy,
+        retry_worker=retry_worker,
     )
     return app, legacy
 

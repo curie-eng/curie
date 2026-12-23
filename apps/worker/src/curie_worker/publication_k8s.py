@@ -77,6 +77,10 @@ class PublicationResourceError(RuntimeError):
     """A publication cannot be represented by the hardened Job contract."""
 
 
+class PublicationScriptMismatch(PublicationResourceError):
+    """An immutable ConfigMap matches except for a different publish.sh script."""
+
+
 @dataclass(frozen=True)
 class PublicationTransport:
     """Where and how the Job pushes, as the API's credential named it.
@@ -256,14 +260,135 @@ redact() {
 git_with_timeout() {
   # Git must not forward an operator credential to a redirected origin. Keep
   # this invocation-scoped so no credential or transport setting is persisted
-  # in the checkout configuration.
-  timeout --signal=TERM "${GIT_TIMEOUT_SECONDS}s" git -c http.followRedirects=false \
-    -c include.path=/tmp/curie-git-auth.config "$@"
+  # in the checkout configuration. Only a confirmed pre-connection failure of
+  # a network command is retried; a timeout or a failure after connecting may
+  # already have reached the server.
+  local max_attempts=1 attempt=1 network=0 status=0
+  local err_file=/tmp/curie-connect-error trace_file=/tmp/curie-git-curl-trace
+  if git_command_uses_network "$@"; then
+    network=1
+    max_attempts=3
+  fi
+  while true; do
+    if (( network )); then
+      : >"$trace_file"
+      export GIT_TRACE_CURL="$trace_file" GIT_TRACE_CURL_NO_DATA=1
+    else
+      unset GIT_TRACE_CURL GIT_TRACE_CURL_NO_DATA
+    fi
+    status=0
+    timeout --signal=TERM "${GIT_TIMEOUT_SECONDS}s" git -c http.followRedirects=false \
+    -c include.path=/tmp/curie-git-auth.config "$@" 2>"$err_file" || status=$?
+    redact <"$err_file" >&2
+    if (( status == 0 )); then
+      return 0
+    fi
+    if (( ! network )); then
+      return "$status"
+    fi
+    if ! is_preconnect_failure "$status" "$err_file" "$trace_file"; then
+      return "$status"
+    fi
+    log_connection_attempt "$attempt" "$max_attempts" "$trace_file"
+    if (( attempt >= max_attempts )); then
+      return "$status"
+    fi
+    attempt=$((attempt + 1))
+    sleep 1
+  done
+}
+
+git_command_uses_network() {
+  local arg skip_next=0 subcommand=
+  for arg in "$@"; do
+    if (( skip_next )); then
+      skip_next=0
+      continue
+    fi
+    case "$arg" in
+      -c|-C|--git-dir|--work-tree|--namespace|--exec-path|--config-env)
+        skip_next=1
+        ;;
+      -*)
+        ;;
+      *)
+        subcommand=$arg
+        break
+        ;;
+    esac
+  done
+  case "$subcommand" in
+    clone|fetch|ls-remote|push) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+trace_connected() {
+  grep -Eqi -- 'connected to |=> send header|<= recv ' "$1" 2>/dev/null
+}
+
+is_preconnect_failure() {
+  local status=$1 err_file=$2 trace_file=$3
+  if (( status == 124 || status == 137 )); then
+    if [[ -n "$(attempted_addresses "$trace_file")" ]] && ! trace_connected "$trace_file"; then
+      return 0
+    fi
+    return 1
+  fi
+  local failure_pattern='failed to connect to|connect to .+ failed'
+  failure_pattern+='|couldn.t connect to server|could not resolve host'
+  failure_pattern+='|temporary failure in name resolution|network is unreachable'
+  failure_pattern+='|no route to host'
+  if ! grep -Eqi -- "$failure_pattern" "$err_file"; then
+    return 1
+  fi
+  if trace_connected "$trace_file"; then
+    return 1
+  fi
+  return 0
+}
+
+validated_origin_host() {
+  local host=${CODE_HOST_ORIGIN:-}
+  host=${host#*://}
+  host=${host%%/*}
+  if [[ "$host" == \[* ]]; then
+    host=${host%%]*}]
+  else
+    host=${host%%:*}
+  fi
+  if [[ "$host" =~ ^[A-Za-z0-9.-]+$ || "$host" =~ ^\[[0-9A-Fa-f:]+\]$ ]]; then
+    printf '%s' "$host"
+  else
+    printf 'unknown'
+  fi
+}
+
+attempted_addresses() {
+  local trace_file=$1
+  sed -nE \
+    's/.*Trying (\[[0-9A-Fa-f:]+\]|[0-9A-Fa-f:.]+):[0-9]+.*/\1/p' \
+    "$trace_file" 2>/dev/null | awk '!seen[$0]++'
+}
+
+log_connection_attempt() {
+  local attempt=$1 max_attempts=$2 trace_file=$3 host address addresses
+  host=$(validated_origin_host)
+  addresses=$(attempted_addresses "$trace_file")
+  if [[ -z "$addresses" ]]; then
+    printf 'publication connection attempt %s/%s failed: host=%s address=unknown\n' \
+      "$attempt" "$max_attempts" "$host" >&2
+    return 0
+  fi
+  while IFS= read -r address; do
+    printf 'publication connection attempt %s/%s failed: host=%s address=%s\n' \
+      "$attempt" "$max_attempts" "$host" "$address" >&2
+  done <<<"$addresses"
 }
 
 cleanup_auth() {
   rm -f /tmp/curie-git-user /tmp/curie-git-pass /tmp/curie-askpass \
-    /tmp/curie-git-auth.config
+    /tmp/curie-git-auth.config /tmp/curie-connect-error /tmp/curie-git-curl-trace
 }
 trap cleanup_auth EXIT
 
@@ -556,6 +681,21 @@ fi
 echo "CURIE_COMMIT_SHA=$commit_sha" >&3
 """
 )
+
+# Exact predecessor scripts a worker may meet in an immutable ConfigMap created
+# by the release before the connect-retry change (#6436). The expected script's
+# digest selects the one supported predecessor; any other script is refused.
+_PUBLICATION_SCRIPT_PREDECESSORS: dict[str, frozenset[str]] = {
+    hashlib.sha256(_PUBLISH_SCRIPT.encode()).hexdigest(): frozenset({
+        "85fe5bd4116075bbb5b1f389f2e75d7ff26acbdc5f8f6a46f3f3575b3af54c37"
+    }),
+    hashlib.sha256(_CONFLICT_PREPARE_SCRIPT.encode()).hexdigest(): frozenset({
+        "6e6c581082f09be767818e5c5c8b038e6a7dddf696a2474eeb17a59d65bbaf83"
+    }),
+    hashlib.sha256(_CONFLICT_PUBLISH_SCRIPT.encode()).hexdigest(): frozenset({
+        "3c3f2bb76fe8307db127ffd0eda50da513a0c5edb5d08c042e8343bbd0905846"
+    }),
+}
 
 
 def _owner_reference(settings: PublicationJobSettings, owner_uid: str) -> list[dict[str, Any]]:
@@ -1035,6 +1175,36 @@ def validate_adopted_resource(
             "data": expected["data"],
         }
         if _expected_projection(actual, contract) != contract:
+            expected_data = contract["data"]
+            actual_data = actual.get("data")
+            expected_script = expected_data.get("publish.sh")
+            observed_script = (
+                actual_data.get("publish.sh") if isinstance(actual_data, dict) else None
+            )
+            predecessors = (
+                _PUBLICATION_SCRIPT_PREDECESSORS.get(
+                    hashlib.sha256(expected_script.encode()).hexdigest(), frozenset()
+                )
+                if isinstance(expected_script, str)
+                else frozenset()
+            )
+            script_only = (
+                actual.get("immutable") is expected["immutable"]
+                and _expected_projection(actual.get("binaryData"), contract["binaryData"])
+                == contract["binaryData"]
+                and isinstance(actual_data, dict)
+                and set(actual_data) == set(expected_data)
+                and isinstance(observed_script, str)
+                and hashlib.sha256(observed_script.encode()).hexdigest() in predecessors
+                and all(
+                    key == "publish.sh" or actual_data.get(key) == value
+                    for key, value in expected_data.items()
+                )
+            )
+            if script_only:
+                raise PublicationScriptMismatch(
+                    f"refusing to adopt ConfigMap {expected_metadata['name']!r}: payload mismatch"
+                )
             raise PublicationResourceError(
                 f"refusing to adopt ConfigMap {expected_metadata['name']!r}: payload mismatch"
             )
@@ -1204,20 +1374,43 @@ class KubernetesPublicationCluster:
         # matching label on a hostile or stale object from authorizing partial
         # adoption. Reads are exact-name GETs; publication RBAC needs no Secret
         # list permission.
+        config_map_needs_replace = False
         for obj in objects:
             kind = str(obj["kind"])
             if existing[kind] is not None:
-                validate_adopted_resource(
-                    kind,
-                    obj,
-                    existing[kind],
-                    # A stale immutable Secret is replaced by UID below when
-                    # no Job exists, so reading/comparing credential bytes is
-                    # unnecessary in that recovery shape.
-                    compare_secret_value=not (kind == "Secret" and existing["Job"] is None),
-                )
+                try:
+                    validate_adopted_resource(
+                        kind,
+                        obj,
+                        existing[kind],
+                        # A stale immutable Secret is replaced by UID below when
+                        # no Job exists, so reading/comparing credential bytes is
+                        # unnecessary in that recovery shape.
+                        compare_secret_value=not (kind == "Secret" and existing["Job"] is None),
+                    )
+                except PublicationScriptMismatch:
+                    if kind != "ConfigMap" or existing["Job"] is not None:
+                        raise
+                    config_map_needs_replace = True
 
         config_map, secret, job = objects
+        if config_map_needs_replace:
+            serialized_config_map = _as_serialized_mapping(existing["ConfigMap"])
+            config_map_uid = (serialized_config_map.get("metadata") or {}).get("uid")
+            if not config_map_uid:
+                raise PublicationResourceError(
+                    f"refusing to replace ConfigMap {resources.names.config_map!r} "
+                    "without a stable UID"
+                )
+            self._core.delete_namespaced_config_map(
+                resources.names.config_map,
+                self.namespace,
+                body=cast(
+                    k8s_client.V1DeleteOptions,
+                    {"preconditions": {"uid": config_map_uid}},
+                ),
+            )
+            existing["ConfigMap"] = None
         if existing["ConfigMap"] is None:
             self._create("ConfigMap", config_map)
 
@@ -1271,6 +1464,44 @@ class KubernetesPublicationCluster:
                 observed,
                 compare_secret_value=kind != "Secret",
             )
+
+    def validate_existing_prepare(self, resources: PublicationResources) -> None:
+        """Validate an existing prepare Job across an immutable publish.sh upgrade.
+
+        Everything stays exact: owner and metadata contract, patch bytes,
+        ConfigMap keys other than publish.sh, Secret shape and the whole Job
+        spec. Only a ConfigMap carrying an older Curie publish.sh is allowed;
+        an existing prepare Job already references that immutable ConfigMap,
+        and the later push Job reconstructs the commit and checks the stored
+        merge SHA before pushing.
+        """
+
+        owner_name = resources.config_map["metadata"]["ownerReferences"][0]["name"]
+        live_uid = self.owner_uid(str(owner_name))
+        objects = [
+            copy.deepcopy(resources.config_map),
+            copy.deepcopy(resources.secret),
+            copy.deepcopy(resources.job),
+        ]
+        for obj in objects:
+            obj["metadata"]["ownerReferences"][0]["uid"] = live_uid
+        for obj in objects:
+            kind = str(obj["kind"])
+            observed = self._read_existing(kind, obj)
+            if observed is None:
+                raise PublicationResourceError(
+                    f"in-flight publication is missing deterministic {kind}"
+                )
+            try:
+                validate_adopted_resource(
+                    kind,
+                    obj,
+                    observed,
+                    compare_secret_value=kind != "Secret",
+                )
+            except PublicationScriptMismatch:
+                if kind != "ConfigMap":
+                    raise
 
     def observe(self, job_name: str) -> PublicationJobObservation:
         # Local import avoids a module import cycle: publication_loop owns the

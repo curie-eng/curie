@@ -46,12 +46,12 @@ from curie_runner.propose_rule import (
 from runner_boot_session import initialized_session
 
 from .test_memory_facts import (
-    _PROBE,
     MEMORY_TOKEN,
     TURN_TOKEN,
     FakeStateApi,
     _env,
     _is_error,
+    _probe,
     _ScriptedSession,
     _text,
 )
@@ -487,7 +487,7 @@ def _boot(
             kwargs: dict[str, Any] = {
                 "memory_facts_preamble": fetches.memory_facts_preamble,
                 "memory_guidance": fetches.memory_guidance,
-                "mcp_capability": _PROBE,
+                "mcp_capability": _probe(),
             }
             if pass_rules:
                 kwargs["channel_rules"] = rules
@@ -649,7 +649,7 @@ def _fetch(
     api = RulesApi()
 
     async def probe(*_args: Any, **_kwargs: Any) -> Any:
-        return _PROBE
+        return _probe()
 
     async def go() -> ChannelRules | None:
         monkeypatch.delenv(ISSUE_READ_URL_ENV, raising=False)
@@ -718,7 +718,7 @@ def test_a_work_item_run_without_wir_neither_reads_renders_nor_mounts(
     api = RulesApi()
 
     async def probe(*_args: Any, **_kwargs: Any) -> Any:
-        return _PROBE
+        return _probe()
 
     async def go() -> Any:
         monkeypatch.delenv(ISSUE_READ_URL_ENV, raising=False)
@@ -737,7 +737,7 @@ def test_a_work_item_run_without_wir_neither_reads_renders_nor_mounts(
                 fake_model=False,
                 memory_facts_preamble=fetches.memory_facts_preamble,
                 memory_guidance=fetches.memory_guidance,
-                mcp_capability=_PROBE,
+                mcp_capability=_probe(),
                 channel_rules=ON,
             )
             return await initialized_session(runner)

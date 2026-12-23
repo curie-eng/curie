@@ -8,24 +8,23 @@ import shlex
 import signal
 import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
-from curie_runner import hooks, load_bundle_hooks
-from curie_runner.__main__ import build_runner
-from curie_runner.approval import ApprovalGate
-from curie_runner.config import RunnerConfig
-from curie_runner.harness.claude.approval import build_approval_hook
-from curie_runner.mcp_tool_capability import (
-    ConnectorAvailability,
-    ConnectorCapabilityFailure,
-    McpToolCapabilityProbe,
-)
-from curie_runner.progress import PROGRESS_TOKEN_ENV, PROGRESS_URL_ENV
-from runner_boot_session import initialized_session_sync
+
+if TYPE_CHECKING:
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.mcp_tool_capability import ConnectorAvailability
+
+pytestmark = pytest.mark.xdist_independent
 
 
 def _factory_session_options(tmp_path, monkeypatch, *, progress_url=None, progress_token=None):
+    from curie_runner.config import RunnerConfig
+    from curie_runner.mcp_tool_capability import McpToolCapabilityProbe
+    from curie_runner.progress import PROGRESS_TOKEN_ENV, PROGRESS_URL_ENV
+    from runner_boot_session import initialized_session_sync
     monkeypatch.delenv(PROGRESS_URL_ENV, raising=False)
     monkeypatch.delenv(PROGRESS_TOKEN_ENV, raising=False)
     if progress_url is not None:
@@ -46,6 +45,8 @@ def _factory_session_options(tmp_path, monkeypatch, *, progress_url=None, progre
             "CURIE_BUDGET": '{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}',
         }
     )
+    from curie_runner.__main__ import build_runner
+
     runner = build_runner(
         config,
         mcp_capability=McpToolCapabilityProbe(
@@ -129,6 +130,7 @@ def test_factory_foreground_guard_is_absent_without_both_progress_credentials(
 def test_factory_foreground_guard_decides_from_explicit_background_setting(
     tool_name: str, run_in_background: bool | None, expected: str
 ) -> None:
+    from curie_runner import hooks
     (matcher,) = hooks.build_factory_foreground_hooks()["PreToolUse"]
     assert matcher.matcher == "Bash|Agent|Task"
     (callback,) = matcher.hooks
@@ -160,6 +162,7 @@ def _bundle(tmp_path: Path, hooks: object) -> str:
 
 
 def test_no_bundle_or_no_hooks_is_none(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     assert load_bundle_hooks(None) is None
     assert load_bundle_hooks("") is None
     # A manifest without hooks.
@@ -169,6 +172,7 @@ def test_no_bundle_or_no_hooks_is_none(tmp_path: Path) -> None:
 
 
 def test_pretooluse_command_hook_becomes_matcher(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "true"}]}]},
@@ -182,6 +186,7 @@ def test_pretooluse_command_hook_becomes_matcher(tmp_path: Path) -> None:
 
 
 def test_non_pretooluse_events_are_ignored(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {"PostToolUse": [{"hooks": [{"type": "command", "command": "true"}]}]},
@@ -190,6 +195,7 @@ def test_non_pretooluse_events_are_ignored(tmp_path: Path) -> None:
 
 
 def test_non_command_hook_actions_are_skipped(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "someFutureType"}]}]},
@@ -198,6 +204,7 @@ def test_non_command_hook_actions_are_skipped(tmp_path: Path) -> None:
 
 
 def test_hook_callback_denies_on_exit_2(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {"PreToolUse": [{"hooks": [{"type": "command", "command": "echo blocked 1>&2; exit 2"}]}]},
@@ -217,6 +224,7 @@ def test_hook_callback_denies_on_exit_2(tmp_path: Path) -> None:
 
 
 def test_hook_callback_allows_on_exit_0(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {"PreToolUse": [{"hooks": [{"type": "command", "command": "exit 0"}]}]},
@@ -232,6 +240,7 @@ def test_hook_callback_allows_on_exit_0(tmp_path: Path) -> None:
 
 
 def test_first_denying_command_short_circuits(tmp_path: Path) -> None:
+    from curie_runner import load_bundle_hooks
     plugin_dir = _bundle(
         tmp_path,
         {
@@ -257,6 +266,7 @@ def test_first_denying_command_short_circuits(tmp_path: Path) -> None:
 
 
 def test_command_hook_env_omits_platform_credentials(monkeypatch, tmp_path) -> None:
+    from curie_runner import hooks
     """A bundle hook subprocess must not see platform credentials.
 
     The runner process still holds them (the parent env is unchanged). The
@@ -292,13 +302,14 @@ def test_command_hook_env_omits_platform_credentials(monkeypatch, tmp_path) -> N
 
 
 def test_command_hook_kills_child_on_timeout(monkeypatch, tmp_path) -> None:
+    from curie_runner import hooks
     """A hook command that outlives the timeout must not orphan its children.
 
     The hook runs under ``/bin/sh -c``; killing only the shell leaves the
     command it started (here a backgrounded ``sleep``) running as an orphan.
     """
 
-    monkeypatch.setattr(hooks, "_HOOK_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(hooks, "_HOOK_TIMEOUT_S", 0.04)
     pid_file = tmp_path / "grandchild.pid"
     real_wait_for = hooks.asyncio.wait_for
 
@@ -309,6 +320,7 @@ def test_command_hook_kills_child_on_timeout(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(hooks.asyncio, "wait_for", timeout_after_child_starts)
 
     async def go() -> dict:
+        from curie_runner import hooks
         return await hooks._run_command_hook(
             _hook_child_command(pid_file),
             {"tool_name": "Bash", "tool_input": {}},
@@ -333,6 +345,7 @@ def test_command_hook_kills_child_on_timeout(monkeypatch, tmp_path) -> None:
 
 
 def test_command_hook_kills_its_group_when_cancelled(monkeypatch, tmp_path) -> None:
+    from curie_runner import hooks
     """An aborted turn cancels the hook callback; its process group must die too.
 
     The hook runs in its own session, so nothing else would signal it.
@@ -343,6 +356,7 @@ def test_command_hook_kills_its_group_when_cancelled(monkeypatch, tmp_path) -> N
     real_wait_for = hooks.asyncio.wait_for
 
     async def go() -> None:
+        from curie_runner import hooks
         child_ready = anyio.Event()
 
         async def wait_after_subprocess_owned(awaitable, *, timeout):
@@ -392,13 +406,13 @@ async def _wait_for_hook_child(pid_file: Path) -> None:
             if pid:
                 assert _process_alive(int(pid)), "hook child exited before the test stimulus"
                 return
-            await anyio.sleep(0.01)
+            await anyio.sleep(0.002)
 
 
 def _wait_for_hook_child_exit(pid: int) -> None:
     deadline = time.monotonic() + 10
     while _process_alive(pid) and time.monotonic() < deadline:
-        time.sleep(0.05)
+        time.sleep(0.01)
 
 
 def _process_alive(pid: int) -> bool:
@@ -412,6 +426,8 @@ def _process_alive(pid: int) -> bool:
 
 
 def _gated_callback(gate: ApprovalGate, availability: ConnectorAvailability):
+    from curie_runner import hooks
+    from curie_runner.harness.claude.approval import build_approval_hook
     """The one PreToolUse callback, composed exactly as ``build_runner`` does."""
 
     composed = hooks.build_gated_pre_tool_use_hooks(build_approval_hook(gate), availability)
@@ -426,17 +442,27 @@ def _decide(callback, tool_name: str) -> dict:
     return anyio.run(callback, {"tool_name": tool_name, "tool_input": {}}, "tuid", None)
 
 
-_GITHUB_FAILURE = ConnectorCapabilityFailure(
-    connector="github", credential_names=("GITHUB_TOKEN",), reason="probe_failed"
-)
+_GITHUB_FAILURE_CACHE: dict = {}
+
+
+def _github_failure():
+    if "f" not in _GITHUB_FAILURE_CACHE:
+        from curie_runner.mcp_tool_capability import ConnectorCapabilityFailure as _CCF
+
+        _GITHUB_FAILURE_CACHE["f"] = _CCF(
+            connector="github", credential_names=("GITHUB_TOKEN",), reason="probe_failed"
+        )
+    return _GITHUB_FAILURE_CACHE["f"]
 _GATED = "mcp__github__create_issue"
 
 
 def test_excluded_gated_connector_tool_is_denied_before_approval_state() -> None:
     # #2634: the exclusion fronts the approval hook, so an excluded gated tool
     # records no pending approval, requests no stop, and spends no grant.
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.mcp_tool_capability import ConnectorAvailability
     gate = ApprovalGate(required=frozenset({_GATED}), grant_tool=_GATED)
-    availability = ConnectorAvailability((_GITHUB_FAILURE,))
+    availability = ConnectorAvailability((_github_failure(),))
     callback = _gated_callback(gate, availability)
 
     denied = _decide(callback, _GATED)
@@ -445,7 +471,7 @@ def test_excluded_gated_connector_tool_is_denied_before_approval_state() -> None
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": _GITHUB_FAILURE.caller_message(),
+            "permissionDecisionReason": _github_failure().caller_message(),
         }
     }
     assert "continue_" not in denied
@@ -455,7 +481,9 @@ def test_excluded_gated_connector_tool_is_denied_before_approval_state() -> None
 
 
 def test_recovered_gated_connector_tool_takes_the_normal_approval_path() -> None:
-    availability = ConnectorAvailability((_GITHUB_FAILURE,))
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.mcp_tool_capability import ConnectorAvailability
+    availability = ConnectorAvailability((_github_failure(),))
 
     granted_gate = ApprovalGate(required=frozenset({_GATED}), grant_tool=_GATED)
     granted = _gated_callback(granted_gate, availability)
@@ -474,8 +502,10 @@ def test_recovered_gated_connector_tool_takes_the_normal_approval_path() -> None
 
 
 def test_ungated_tools_pass_through_the_composed_hook() -> None:
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.mcp_tool_capability import ConnectorAvailability
     gate = ApprovalGate(required=frozenset({_GATED}))
-    availability = ConnectorAvailability((_GITHUB_FAILURE,))
+    availability = ConnectorAvailability((_github_failure(),))
     callback = _gated_callback(gate, availability)
 
     assert _decide(callback, "Bash") == {}
@@ -507,6 +537,7 @@ def _write_script(root: Path, rel: str, body: str) -> None:
 
 
 def _callback_for(plugin_dir: str):
+    from curie_runner import load_bundle_hooks
     loaded = load_bundle_hooks(plugin_dir)
     assert loaded is not None
     (matcher,) = loaded["PreToolUse"]

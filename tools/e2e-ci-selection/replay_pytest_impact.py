@@ -67,7 +67,7 @@ from typing import Any, cast
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parents[1]
 WORKERS = 4
-BASELINE_SHARDS = 6
+BASELINE_SHARDS = 12
 SUBCOMMANDS = ("build-input", "run")
 _TRAILING_NUMBER = re.compile(r"(\d+)$")
 

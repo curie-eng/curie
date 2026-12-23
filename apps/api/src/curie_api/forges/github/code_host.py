@@ -318,11 +318,7 @@ def _latest_ci_entries(
                     return False
         return later(candidate, earlier)
 
-    return [
-        entry
-        for entry in entries
-        if not any(supersedes(other, entry) for other in entries)
-    ]
+    return [entry for entry in entries if not any(supersedes(other, entry) for other in entries)]
 
 
 def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedCheck, ...]:
@@ -1034,6 +1030,16 @@ class GitHubCodeHost:
             else PullRequestState.OPEN
         )
         title, body = payload.get("title"), payload.get("body")
+        raw_labels = payload.get("labels")
+        labels = (
+            tuple(
+                item["name"]
+                for item in raw_labels
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            )
+            if isinstance(raw_labels, list)
+            else ()
+        )
         return PullRequest(
             ref=PullRequestRef(repository, str(number)),
             head_sha=head_sha.lower(),
@@ -1046,6 +1052,7 @@ class GitHubCodeHost:
             draft=payload.get("draft") is True,
             conflicted=conflicted(payload),
             updated_at=_timestamp(payload.get("updated_at")),
+            labels=labels,
             node_id=payload["node_id"] if isinstance(payload.get("node_id"), str) else None,
         )
 
@@ -1232,14 +1239,47 @@ class GitHubCodeHost:
         )
         return self._pull_request(repository, payload, require_sides=True)
 
+    async def _pinned_installation_token(self, repository: RepositoryRef) -> str:
+        """A Bearer token minted for this repository's pinned App installation.
+
+        Unlike ``_token``, no operator token is accepted: the installation
+        stored at admission must still own the repository, revalidated by
+        discovery on every mint (#6416).
+        """
+
+        installation_id = self._installations.get(repository.path.casefold())
+        if installation_id is None:
+            raise Unauthorized("installation_refused")
+        try:
+            found_id, token = await run_in_threadpool(
+                self._credentials.fresh_installation_token,
+                repository.path,
+                installation_id,
+            )
+        except GitHubInstallationRefused:
+            raise Unauthorized("installation_refused") from None
+        except GitHubAppError:
+            raise Unavailable("installation_credential_unavailable") from None
+        if found_id != installation_id:
+            raise Unauthorized("installation_refused")
+        return f"Bearer {token}"
+
     async def add_pull_request_labels(
-        self, pull_request: PullRequestRef, labels: Sequence[str]
+        self, pull_request: PullRequestRef, labels: Sequence[str], *, pinned: bool = False
     ) -> None:
         repository = pull_request.repository
+        if pinned:
+            if repository.kind != self.kind or repository.host != self.host:
+                raise NotFound("repository")
+            if not pull_request.number.isdigit():
+                raise NotFound("pull_request_number_invalid")
+            token = await self._pinned_installation_token(repository)
+        else:
+            token = await self._token(repository.path)
         await self._send(
             "POST",
             f"{self._repo(repository.path)}/issues/{int(pull_request.number)}/labels",
-            token=await self._token(repository.path),
+            token=token,
             body={"labels": list(labels)},
         )
 

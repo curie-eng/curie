@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import importlib
 import json
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -27,8 +28,13 @@ from curie_api.identity.http_transport import HttpIdentityClient
 from curie_internal import identity_context
 from principal_adoption_support import ISSUER
 from role_policy_support import change, run
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import event, text
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 
 from apps.api.tests.test_http_invocation_membership import GROUP
 from apps.api.tests.test_http_invocation_membership import synthetic_provider as synthetic_provider
@@ -324,39 +330,126 @@ def test_public_creation_cannot_hide_selected_scope_or_reuse_its_dedupe_key(
     assert len(case.provider.requests) == lookups
 
 
+@contextmanager
+def _task_backend_pids(engine: AsyncEngine) -> Iterator[Callable[[], list[int]]]:
+    """Track PostgreSQL backend PIDs currently checked out per asyncio task on ``engine``."""
+    owners: dict[int, tuple[asyncio.Task[Any], int]] = {}
+
+    def on_checkout(dbapi_connection: Any, connection_record: Any, _proxy: Any) -> None:
+        task = asyncio.current_task()
+        if task is None:
+            return
+        # asyncpg exposes the backend PID synchronously via get_server_pid().
+        pid = int(dbapi_connection.driver_connection.get_server_pid())
+        owners[id(connection_record)] = (task, pid)
+
+    def on_checkin(_dbapi_connection: Any, connection_record: Any) -> None:
+        owners.pop(id(connection_record), None)
+
+    sync_engine = engine.sync_engine
+    event.listen(sync_engine, "checkout", on_checkout)
+    event.listen(sync_engine, "checkin", on_checkin)
+    try:
+        def current_pids() -> list[int]:
+            task = asyncio.current_task()
+            if task is None:
+                return []
+            return [pid for owner, pid in owners.values() if owner is task]
+
+        yield current_pids
+    finally:
+        event.remove(sync_engine, "checkout", on_checkout)
+        event.remove(sync_engine, "checkin", on_checkin)
+
+
+async def _observe_task_transactions_and_writers(pids: list[int]) -> tuple[int, int]:
+    """@spec HTTP-APPROVAL-CONTINUITY-9: inspect real PostgreSQL state for the given PIDs."""
+    observer = create_async_engine(get_settings().database_url)
+    try:
+        async with observer.connect() as connection:
+            # FastAPI lifespan background tasks share the worker's disposable database
+            # and main engine, so scope pg_stat_activity to PIDs owned by the request task.
+            if pids:
+                active = await connection.scalar(
+                    text(
+                        "SELECT count(*) FROM pg_stat_activity "
+                        "WHERE datname=current_database() "
+                        "AND pid<>pg_backend_pid() "
+                        "AND backend_type='client backend' "
+                        "AND xact_start IS NOT NULL "
+                        "AND pid = ANY(CAST(:pids AS integer[]))"
+                    ),
+                    {"pids": pids},
+                )
+            else:
+                active = 0
+            # Advisory locks are per database and each xdist worker has its own,
+            # so the count is scoped to this request's database.
+            writers = await connection.scalar(text(
+                "SELECT count(*) FROM pg_locks WHERE locktype='advisory' "
+                "AND granted AND objid=2250220 AND pid<>pg_backend_pid() "
+                "AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"
+            ))
+            return int(active or 0), int(writers or 0)
+    finally:
+        await observer.dispose()
+
+
 def test_creation_external_lookup_holds_no_sql_transaction_or_writer_fence(
     creation_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """@spec HTTP-APPROVAL-CONTINUITY-9: inspect actual PostgreSQL locks during external work."""
     case = creation_case
     original = HttpIdentityClient.lookup
-    checks = []
+    checks: list[tuple[int, int]] = []
 
-    async def lookup(client: HttpIdentityClient, **kwargs: Any) -> Any:
-        """@spec HTTP-APPROVAL-CONTINUITY-9: independent connection observes the request owner."""
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with engine.connect() as connection:
-                active = await connection.scalar(text(
-                    "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
-                    "AND pid<>pg_backend_pid() AND backend_type='client backend' "
-                    "AND xact_start IS NOT NULL"
-                ))
-                # Advisory locks are per database and each xdist worker has its own,
-                # so the count is scoped to this request's database.
-                writers = await connection.scalar(text(
-                    "SELECT count(*) FROM pg_locks WHERE locktype='advisory' "
-                    "AND granted AND objid=2250220 AND pid<>pg_backend_pid() "
-                    "AND database=(SELECT oid FROM pg_database WHERE datname=current_database())"
-                ))
-                checks.append((active, writers))
-        finally:
-            await engine.dispose()
-        return await original(client, **kwargs)
+    with _task_backend_pids(case.client.app.state.engine) as current_pids:
+        async def lookup(client: HttpIdentityClient, **kwargs: Any) -> Any:
+            """@spec HTTP-APPROVAL-CONTINUITY-9: observe only the request task's connections."""
+            checks.append(await _observe_task_transactions_and_writers(current_pids()))
+            return await original(client, **kwargs)
 
-    monkeypatch.setattr(HttpIdentityClient, "lookup", lookup)
-    accepted(post(case), case.request)
+        monkeypatch.setattr(HttpIdentityClient, "lookup", lookup)
+        accepted(post(case), case.request)
     assert checks == [(0, 0)]
+
+
+def test_creation_lookup_observer_ignores_sibling_task_and_catches_request_transaction(
+    creation_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@spec HTTP-APPROVAL-CONTINUITY-9: isolate request task from shared-engine sibling tasks."""
+    case = creation_case
+    app_engine: AsyncEngine = case.client.app.state.engine
+    original = HttpIdentityClient.lookup
+    observed: list[tuple[tuple[int, int], tuple[int, int]]] = []
+
+    with _task_backend_pids(app_engine) as current_pids:
+        async def lookup(client: HttpIdentityClient, **kwargs: Any) -> Any:
+            ready = asyncio.Event()
+            release = asyncio.Event()
+
+            async def sibling_transaction() -> None:
+                async with app_engine.begin() as conn:
+                    await conn.execute(text("SELECT 1"))
+                    ready.set()
+                    await release.wait()
+
+            sibling = asyncio.create_task(sibling_transaction())
+            try:
+                await ready.wait()
+                with_sibling_only = await _observe_task_transactions_and_writers(current_pids())
+                async with app_engine.begin() as own_conn:
+                    await own_conn.execute(text("SELECT 1"))
+                    with_own_tx = await _observe_task_transactions_and_writers(current_pids())
+                observed.append((with_sibling_only, with_own_tx))
+            finally:
+                release.set()
+                await sibling
+            return await original(client, **kwargs)
+
+        monkeypatch.setattr(HttpIdentityClient, "lookup", lookup)
+        accepted(post(case), case.request)
+    assert observed == [((0, 0), (1, 0))]
 
 
 def resolve_and_resume(

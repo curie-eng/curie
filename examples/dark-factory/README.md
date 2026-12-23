@@ -172,7 +172,8 @@ incomplete and may be retried. It refuses a second plan review, a diff review
 of a checkout the diff reviewer already approved, and a diff review of the
 exact checkout that last got `CHANGES` (no progress, so no round is spent),
 and it stops the run when the diff loop reaches its cap. A completed edit
-after a diff approval clears that approval. It refuses `publish_changes` until
+inside the checkout after a diff approval clears that approval; an edit outside
+the checkout keeps it. It refuses `publish_changes` until
 the diff reviewer approves the current checkout. It writes the `plan_review`
 and `review_diff` phase lines, with the round, to the pod log, along with
 `curie_gate` lines such as `review_refused` (its causes include `round_cap`,

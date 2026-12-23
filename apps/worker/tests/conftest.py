@@ -13,21 +13,39 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
-import redis
-from curie_test_support.valkey import connect_or_skip
+
+# Deferred to first redis fixture use: pure unit tests here (heartbeat,
+# slack sink) must not pay the redis/valkey import graph at collection.
+redis: Any = None
+connect_or_skip: Any = None
+_lazy_done = False
+
+
+def _lazy_imports() -> None:
+    global _lazy_done, redis, connect_or_skip
+    if _lazy_done:
+        return
+    import redis as _redis
+    from curie_test_support.valkey import connect_or_skip as _connect
+
+    redis = _redis
+    connect_or_skip = _connect
+    _lazy_done = True
 
 
 @pytest.fixture
-def sync_redis() -> Iterator[redis.Redis]:
+def sync_redis() -> Iterator[Any]:
+    _lazy_imports()
     client = connect_or_skip(decode_responses=True)
     yield client
     client.close()
 
 
 @pytest.fixture
-def names(sync_redis: redis.Redis) -> Iterator[dict[str, str]]:
+def names(sync_redis: Any) -> Iterator[dict[str, str]]:
     """Per-test-unique stream / group / key prefixes on the shared Valkey.
 
     ``sandbox_prefix`` is written to by the kernel harness's sandbox substrate
@@ -49,7 +67,7 @@ def names(sync_redis: redis.Redis) -> Iterator[dict[str, str]]:
     _purge_names(sync_redis, ns)
 
 
-def _purge_names(sync_redis: redis.Redis, ns: dict[str, str]) -> None:
+def _purge_names(sync_redis: Any, ns: dict[str, str]) -> None:
     """Remove every key under one test's names, on a clean start and at the end.
 
     A test killed before its teardown leaves its stream, consumer group, pending

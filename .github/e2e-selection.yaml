@@ -164,7 +164,7 @@ pytest_impact:
   reader_only:
     - docs
   min_shard_share: 24
-  max_shards: 6
+  max_shards: 12
 conditional_pytest_files:
   examples/tests/test_sre_bot_observability_runtime.py:
     - examples/sre-bot

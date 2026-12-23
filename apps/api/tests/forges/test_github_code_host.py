@@ -266,6 +266,58 @@ def test_add_pull_request_labels_uses_the_documented_issue_endpoint_and_credenti
     assert github.issues[1]["labels"] == [{"name": "SMOKE"}, {"name": "ready"}]
 
 
+def test_pinned_labels_refuse_without_the_admitted_installation() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            host = _code_host(client, credentials=_CiCredentials())
+            await host.add_pull_request_labels(
+                PullRequestRef(_repository(), "123"), ["ci:deep"], pinned=True
+            )
+
+    with pytest.raises(Unauthorized):
+        asyncio.run(run())
+
+    assert requests == []
+
+
+def test_pinned_labels_post_with_the_admitted_installation_token() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[{"name": "ci:deep"}])
+
+    expected: list[int | None] = []
+
+    class Recording(_CiCredentials):
+        def fresh_installation_token(
+            self, repo_full_name: str, expected_installation_id: int | None = None
+        ) -> tuple[int, str]:
+            expected.append(expected_installation_id)
+            return super().fresh_installation_token(repo_full_name, expected_installation_id)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            host = _code_host(client, credentials=Recording(), installations={REPO.upper(): 41})
+            await host.add_pull_request_labels(
+                PullRequestRef(_repository(), "123"), ["ci:deep"], pinned=True
+            )
+
+    asyncio.run(run())
+
+    assert expected == [41]
+    [request] = requests
+    assert request.url.path == f"/repos/{REPO}/issues/123/labels"
+    assert request.headers["Authorization"] == "Bearer fixture-ci-token"
+    assert json.loads(request.content) == {"labels": ["ci:deep"]}
+
+
 def test_add_pull_request_labels_reports_an_external_forge_failure() -> None:
     requests: list[httpx.Request] = []
 

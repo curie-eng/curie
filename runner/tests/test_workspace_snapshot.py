@@ -11,10 +11,9 @@ from typing import Any
 
 import anyio
 import pytest
-from aiohttp.test_utils import TestClient, TestServer
-from curie_runner import RunTracer, SideEffectClassifier, create_app
-from curie_runner.fake import FakeModelSession
-from curie_runner.session import SessionRunner
+
+pytestmark = pytest.mark.xdist_independent
+
 
 TOKEN = "runner-token-value"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
@@ -36,26 +35,71 @@ def _git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+def _set_origin(repo: Path, url: str) -> None:
+    if any(c in url for c in '#;"\\'):
+        _git(repo, "remote", "set-url", "origin", url)
+        return
+    config = repo / ".git" / "config"
+    text = config.read_text()
+    import re as _re
+
+    new = _re.sub(r"url = [^\n]*", lambda _m: f"url = {url}", text, count=1)
+    if new == text:
+        _git(repo, "remote", "set-url", "origin", url)
+    else:
+        config.write_text(new)
+
+
+_TEMPLATE_CACHE: dict[str, tuple[Path, str]] = {}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _cleanup_template_cache():
+    yield
+    import shutil
+
+    for repo, _sha in _TEMPLATE_CACHE.values():
+        shutil.rmtree(repo.parent, ignore_errors=True)
+    _TEMPLATE_CACHE.clear()
+
+
 def _repo(tmp_path: Path) -> tuple[Path, str]:
+    # Build the template repo once per worker process and clone it for each
+    # test. Cloning a local repo is a single git invocation instead of
+    # init+remote+add+commit+rev-parse, and the cloned .git carries the same
+    # origin, HEAD and object store, so snapshot behaviour is unchanged.
+    import shutil
+    import tempfile
+
+    key = "template"
+    if key not in _TEMPLATE_CACHE:
+        root = Path(tempfile.mkdtemp(prefix="snapshot-template-"))
+        repo = root / "workspace"
+        repo.mkdir(parents=True)
+        _git(repo, "init", "--quiet")
+        _git(repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+        (repo / "README.md").write_text("base\n")
+        (repo / "asset.bin").write_bytes(b"\x00base\xff")
+        _git(repo, "add", ".")
+        _git(
+            repo,
+            "-c",
+            "user.name=Curie Test",
+            "-c",
+            "user.email=curie@example.com",
+            "commit",
+            "--quiet",
+            "-m",
+            "Initial fixture",
+        )
+        sha = _git(repo, "rev-parse", "HEAD")
+        _TEMPLATE_CACHE[key] = (repo, sha)
+    template, sha = _TEMPLATE_CACHE[key]
     repo = tmp_path / "workspace"
-    repo.mkdir(parents=True)
-    _git(repo, "init", "--quiet")
-    _git(repo, "remote", "add", "origin", f"https://github.com/{REPO}.git")
-    (repo / "README.md").write_text("base\n")
-    (repo / "asset.bin").write_bytes(b"\x00base\xff")
-    _git(repo, "add", ".")
-    _git(
-        repo,
-        "-c",
-        "user.name=Curie Test",
-        "-c",
-        "user.email=curie@example.com",
-        "commit",
-        "--quiet",
-        "-m",
-        "Initial fixture",
-    )
-    return repo, _git(repo, "rev-parse", "HEAD")
+    repo.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(template, repo, symlinks=True)
+    # copytree preserves .git; ensure a fresh index lock-free copy is writable.
+    return repo, sha
 
 
 def test_snapshot_captures_staged_unstaged_untracked_and_binary_changes(
@@ -141,7 +185,7 @@ def test_snapshot_accepts_a_ghes_origin_named_by_the_boot_env(
 ) -> None:
     repo, base_sha = _repo(tmp_path)
     html_base = f"https://github.example.com{prefix}"
-    _git(repo, "remote", "set-url", "origin", f"{html_base}/{REPO}.git")
+    _set_origin(repo, f"{html_base}/{REPO}.git")
     (repo / "README.md").write_text("GHES change\n")
 
     captured = snapshot.capture_workspace_snapshot(
@@ -178,7 +222,7 @@ def test_snapshot_refuses_noncanonical_or_foreign_origins(
     snapshot: Any, tmp_path: Path, origin: str
 ) -> None:
     repo, base_sha = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", origin)
+    _set_origin(repo, origin)
     (repo / "README.md").write_text("must not publish\n")
 
     with pytest.raises(
@@ -224,7 +268,7 @@ def test_snapshot_accepts_a_declared_path_of_any_depth_under_the_trusted_origin(
     snapshot: Any, tmp_path: Path, path: str
 ) -> None:
     repo, base_sha = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", f"{DEEP_ORIGIN}/{path}.git")
+    _set_origin(repo, f"{DEEP_ORIGIN}/{path}.git")
     (repo / "README.md").write_text("GitLab change\n")
 
     captured = snapshot.capture_workspace_snapshot(
@@ -265,7 +309,7 @@ def test_snapshot_refuses_any_origin_but_the_declared_path_on_the_trusted_host(
     snapshot: Any, tmp_path: Path, origin: str
 ) -> None:
     repo, base_sha = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", origin)
+    _set_origin(repo, origin)
     (repo / "README.md").write_text("must not publish\n")
 
     with pytest.raises(snapshot.WorkspaceSnapshotError, match="origin"):
@@ -288,7 +332,7 @@ def test_snapshot_fails_closed_on_a_malformed_trusted_origin(
     snapshot: Any, tmp_path: Path, trusted_origin: str
 ) -> None:
     repo, base_sha = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", f"{DEEP_ORIGIN}/{DEEP_PATH}.git")
+    _set_origin(repo, f"{DEEP_ORIGIN}/{DEEP_PATH}.git")
 
     with pytest.raises(snapshot.WorkspaceSnapshotError, match="origin is invalid"):
         snapshot.capture_workspace_snapshot(
@@ -301,7 +345,7 @@ def test_snapshot_refuses_a_declared_path_that_is_not_a_repository_path(
     snapshot: Any, tmp_path: Path, declared: str
 ) -> None:
     repo, base_sha = _repo(tmp_path)
-    _git(repo, "remote", "set-url", "origin", f"{DEEP_ORIGIN}/{declared}.git")
+    _set_origin(repo, f"{DEEP_ORIGIN}/{declared}.git")
 
     with pytest.raises(snapshot.WorkspaceSnapshotError, match="declared repository path"):
         snapshot.capture_workspace_snapshot(
@@ -447,7 +491,10 @@ def test_snapshot_refuses_missing_empty_and_wrong_repository(
         )
 
 
-def _runner() -> SessionRunner:
+def _runner():
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
     fake = FakeModelSession()
     return SessionRunner(
         max_usd_per_day=None,
@@ -474,6 +521,9 @@ def test_snapshot_route_requires_runner_token_and_returns_base64_binary_patch(
     )
 
     async def go() -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from curie_runner import create_app
+
         runner = _runner()
         await runner.start()
         async with TestClient(
@@ -504,6 +554,9 @@ def test_snapshot_route_requires_runner_token_and_returns_base64_binary_patch(
 
 def test_snapshot_route_returns_intentional_conflict_without_managed_workspace() -> None:
     async def go() -> None:
+        from aiohttp.test_utils import TestClient, TestServer
+        from curie_runner import create_app
+
         runner = _runner()
         await runner.start()
         async with TestClient(TestServer(create_app(runner, token=TOKEN))) as client:

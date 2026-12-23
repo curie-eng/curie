@@ -33,6 +33,7 @@ from .publication_k8s import (
     PublicationPayload,
     PublicationResourceError,
     PublicationResourceNames,
+    PublicationScriptMismatch,
     PublicationTransport,
     build_publication_resources,
     clean_origin,
@@ -1362,7 +1363,15 @@ class PublicationReconciler:
                 settings=self._job_settings,
                 prepare_merge=prepare,
             )
-            await _cluster_call(self._cluster.validate_existing, resources)
+            try:
+                await _cluster_call(self._cluster.validate_existing, resources)
+            except PublicationScriptMismatch:
+                if not prepare:
+                    raise
+                validator = getattr(self._cluster, "validate_existing_prepare", None)
+                if validator is None:
+                    raise
+                await _cluster_call(validator, resources)
             if observation.phase in {"pending", "running"}:
                 await self._release_in_flight(work)
                 return

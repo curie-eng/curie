@@ -3711,9 +3711,9 @@ def test_open_daemon_stream_is_bounded_when_the_port_forward_hangs(
 
     started = time.monotonic()
     with pytest.raises(SandboxError):
-        with client.open_daemon_stream(_DAEMON_NS, "claim-d", 2376, timeout_seconds=0.3):
+        with client.open_daemon_stream(_DAEMON_NS, "claim-d", 2376, timeout_seconds=0.1):
             pass
-    assert time.monotonic() - started < 0.3 + 0.5
+    assert time.monotonic() - started < 0.1 + 0.3
 
     # The connect that finished after the caller gave up is closed, not leaked.
     release.set()

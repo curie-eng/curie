@@ -916,3 +916,94 @@ fn workload_and_node_reads_agree_for_one_or_many_targets() {
         }
     }
 }
+
+#[test]
+fn barriered_capture_decouples_pause_budget_from_command_timeout() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let real_dir = fixture.0.path().join("real");
+    fs::create_dir(&real_dir).unwrap();
+    for name in ["helm", "kubectl"] {
+        let real_path = real_dir.join(name);
+        fs::write(&real_path, include_str!("data/convergence-driver.py")).unwrap();
+        fs::set_permissions(&real_path, fs::Permissions::from_mode(0o755)).unwrap();
+        let wrapper = fixture.0.path().join(name);
+        fs::write(
+            &wrapper,
+            r#"#!/usr/bin/env python3
+import os, socket, subprocess, sys
+tool = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+result = subprocess.run([os.path.join(os.path.dirname(sys.argv[0]), "real", tool), *args],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+if tool == "kubectl" and args[:2] == ["get", "deployments,statefulsets,daemonsets,pods,jobs"]:
+    host, port = os.environ["CURIE_CONVERGENCE_BARRIER"].split(":")
+    with socket.create_connection((host, int(port)), timeout=30) as sock:
+        sock.settimeout(30)
+        sock.sendall(b"workloads:after\n")
+        if sock.recv(1) != b"+":
+            raise RuntimeError("convergence barrier closed")
+sys.stdout.buffer.write(result.stdout)
+sys.stderr.buffer.write(result.stderr)
+sys.exit(result.returncode)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let barrier_thread = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "workloads:after");
+        // Pause past the 10-second non-barrier capture budget so reverting
+        // the product fix deterministically fails capture().
+        std::thread::sleep(Duration::from_millis(10500));
+        stream.write_all(b"+").unwrap();
+        true
+    });
+
+    let output = Command::new(env!("CARGO_BIN_EXE_curie"))
+        .args([
+            "--json",
+            "cluster",
+            "status",
+            "--namespace",
+            "convergence-test",
+            "--release",
+            "acme-bot",
+        ])
+        .current_dir(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap(),
+        )
+        .env(
+            "PATH",
+            crate::support::executable::isolated_fixture_path(fixture.0.path()),
+        )
+        .env("KUBECONFIG", fixture.0.path().join("kubeconfig"))
+        .env("CONVERGENCE_DRIVER_ROOT", fixture.0.path())
+        .env("CONVERGENCE_DRIVER_SCENARIO", "healthy")
+        .env("CURIE_CONVERGENCE_BARRIER", addr.to_string())
+        .output()
+        .unwrap();
+
+    assert!(
+        barrier_thread.join().unwrap(),
+        "barrier thread did not observe workloads:after"
+    );
+    assert!(
+        output.status.success(),
+        "{} / {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(Fixture::json(&output)["healthy"], true);
+}
