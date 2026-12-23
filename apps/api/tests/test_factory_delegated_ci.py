@@ -1,14 +1,12 @@
 """Guard for delegated verification rows (#6416).
 
-``.curie/verification.json`` hands the ``api`` and ``worker`` tests to a
-required CI check. That delegation is proof only while the named check's
-test jobs actually run on a factory pull request head, so this guard ties
-the three declarations together: the verification rows, the workflow that
-defers the Python shards on an unlabeled pull request, and the factory
-gate that applies the deep label and holds proof to the shards. If a row
-is repointed at a check that skips its tests on a factory pull request,
-the first test fails; if the gate ever accepts the aggregate alone, the
-second fails.
+``.curie/verification.json`` hands the ``api`` and ``worker`` tests to named
+CI jobs. That delegation is proof only while those jobs actually run on a
+factory pull request head, so this guard ties the three declarations
+together: the verification rows, the scoped workflow that runs the tests
+when the deep label lands, and the binding proof policy the gate enforces.
+Repointing a row at a check that skips its tests on a factory pull request,
+renaming a workflow job, or loosening the verdict fails here.
 """
 
 from __future__ import annotations
@@ -20,13 +18,16 @@ from pathlib import Path
 from typing import Any
 
 from curie_api import factory_ci
-from curie_api.forges.config import CiPolicyConfig, RequiredCheckConfig
+from curie_api.forges.config import CiPolicyConfig, RepositoryBindingConfig
 from curie_api.forges.github.ci import CiDetail
 from forge_fakes.github import ci_view
 
 ROOT = Path(__file__).resolve().parents[3]
 HEAD = "a1" * 20
 PUBLISHED = datetime(2026, 9, 24, 12, 0, 0, tzinfo=UTC)
+RUN_URL = "https://github.com/acme-corp/acme-bot/actions/runs/777/job/1"
+API_JOB = "Factory database tests (api)"
+WORKER_JOB = "Factory database tests (worker)"
 
 
 def _delegated_targets() -> set[str]:
@@ -38,81 +39,109 @@ def _delegated_targets() -> set[str]:
     }
 
 
-def _workflow() -> str:
-    return (ROOT / ".github" / "workflows" / "ci.yaml").read_text()
+def _scoped_workflow() -> str:
+    return (ROOT / ".github" / "workflows" / "factory-delegated-tests.yaml").read_text()
 
 
-def test_every_delegated_row_names_the_deep_gated_python_aggregate() -> None:
-    targets = _delegated_targets()
-    assert targets
-
-    workflow = _workflow()
-    aggregate = re.search(r"(?m)^  python:\n    name: (.+)$", workflow)
-    assert aggregate is not None
-    # Every delegated row names the aggregate whose shards the deep tiers run.
-    assert targets == {aggregate.group(1).strip()}
-    # The shard jobs run only when the deep selection is true, which a pull
-    # request reaches only through the label the factory applies.
-    assert "needs.changes.outputs.deep == 'true'" in workflow
-    assert "Python pytest (shard" in workflow
+def _workflow_label(workflow: str) -> str:
     label = re.search(r"pull_request\.labels\.\*\.name, '([^']+)'", workflow)
     assert label is not None
-    # The label is repository configuration, carried by the binding into the
-    # gate's Python policy; no label name is baked into the factory.
-    required = RequiredCheckConfig.model_validate(
+    return label.group(1)
+
+
+def test_every_delegated_row_names_a_scoped_workflow_job() -> None:
+    targets = _delegated_targets()
+    assert targets == {API_JOB, WORKER_JOB}
+
+    workflow = _scoped_workflow()
+    job_names = set(re.findall(r"(?m)^    name: (.+)$", workflow))
+    assert job_names == targets
+    # Jobs start on the labeled event (and later pushes carrying the label),
+    # never on an unlabeled pull request.
+    assert "labeled" in workflow
+    assert _workflow_label(workflow)
+    # Both delegated suites always run, with Postgres required, not skipped.
+    assert "pytest apps/api/tests" in workflow
+    assert "pytest apps/worker/tests" in workflow
+    assert "CI_REQUIRE_POSTGRES_TESTS" in workflow
+
+
+def test_binding_proof_policy_carries_the_workflow_label_and_jobs() -> None:
+    workflow = _scoped_workflow()
+    binding = RepositoryBindingConfig.model_validate(
         {
-            "key": aggregate.group(1).strip(),
-            "paths": ["apps/api"],
-            "pending_key_prefix": "Python pytest (shard ",
-            "deep_label": label.group(1),
+            "alias": "repo",
+            "code_host": "github",
+            "project_id": "4401",
+            "path": "acme-corp/acme-bot",
+            "ci": CiPolicyConfig.model_validate(
+                {
+                    "delegated_proof": {
+                        "deep_label": _workflow_label(workflow),
+                        "jobs": sorted(_delegated_targets()),
+                    }
+                }
+            ).model_dump(),
         }
     )
-    python_ci, _ = factory_ci.ci_policies(CiPolicyConfig(required=required))
-    assert python_ci is not None
-    assert python_ci.deep_label == label.group(1)
+    proof = factory_ci.delegated_proof_policy(binding)
+    assert proof is not None
+    assert proof.deep_label == _workflow_label(workflow)
+    assert set(proof.jobs) == _delegated_targets()
 
 
-def test_delegated_rows_are_held_to_the_shard_jobs_on_the_head() -> None:
-    for target in _delegated_targets():
-        detail = CiDetail(
+def _job(name: str, run_id: int, conclusion: str = "success") -> dict[str, Any]:
+    return {
+        "id": run_id,
+        "name": name,
+        "status": "completed",
+        "conclusion": conclusion,
+        "details_url": RUN_URL,
+        "app": {"slug": "github-actions"},
+    }
+
+
+def _decide(detail: CiDetail, seconds: float) -> Any:
+    return factory_ci.decide(
+        ci_view(detail),
+        now=PUBLISHED + timedelta(seconds=seconds),
+        published_at=PUBLISHED,
+        execution_deadline=PUBLISHED + timedelta(seconds=1800),
+        ci_wait_seconds=1200,
+        changed_paths=["apps/api/tests/test_example.py"],
+        python_ci=None,
+        metadata_ci=None,
+        delegated_checks=(API_JOB, WORKER_JOB),
+        delegated_proof=factory_ci.DelegatedProofPolicy(
+            deep_label=_workflow_label(_scoped_workflow()), jobs=(API_JOB, WORKER_JOB)
+        ),
+    )
+
+
+def test_delegated_rows_are_held_to_one_complete_native_run() -> None:
+    partial = _decide(
+        CiDetail(
             state="observed",
             reason=None,
             head_sha=HEAD,
-            check_runs=[
-                {"id": 1, "name": "lint", "status": "completed", "conclusion": "success"},
-                {
-                    "id": 2,
-                    "name": target,
-                    "status": "completed",
-                    "conclusion": "success",
-                    "app": {"slug": "github-actions"},
-                },
-                {
-                    "id": 3,
-                    "name": "Python pytest (shard 1/12)",
-                    "status": "completed",
-                    "conclusion": "skipped",
-                },
-            ],
+            check_runs=[_job(API_JOB, 1)],
             statuses=[],
             annotations={},
-        )
-        verdict: Any = factory_ci.decide(
-            ci_view(detail),
-            now=PUBLISHED + timedelta(seconds=130),
-            published_at=PUBLISHED,
-            execution_deadline=PUBLISHED + timedelta(seconds=1800),
-            ci_wait_seconds=1200,
-            changed_paths=["apps/api/tests/test_example.py"],
-            python_ci=factory_ci.PythonCiPolicy(
-                check=target,
-                paths=("apps/api",),
-                pending_check_prefix="Python pytest (shard ",
-                deep_label="ci:deep",
-            ),
-            metadata_ci=None,
-            delegated_checks=(target,),
-        )
-        assert verdict.kind == "pending"
-        assert verdict.reason == "delegated_ci_shards_skipped"
-        assert "ci:deep" in (verdict.note or "")
+        ),
+        130,
+    )
+    assert partial.kind == "pending"
+    assert partial.reason == "delegated_ci_missing"
+
+    complete = _decide(
+        CiDetail(
+            state="observed",
+            reason=None,
+            head_sha=HEAD,
+            check_runs=[_job(API_JOB, 1), _job(WORKER_JOB, 2)],
+            statuses=[],
+            annotations={},
+        ),
+        130,
+    )
+    assert complete.kind == "green"

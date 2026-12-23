@@ -1,0 +1,82 @@
+name: Factory delegated tests
+
+# Scoped proof for factory runs whose sandbox lacks the backing services
+# (#6416). The factory gate applies the binding's deep label (ci:deep here)
+# and changes nothing else about the pull request: this workflow starts on
+# the labeled event, and on later synchronize or reopened events while the
+# label is present. It always runs both delegated suites, so one run on the
+# head covers the api and worker rows. Pull requests without the label
+# never start these jobs, and this workflow has its own concurrency group,
+# so it cannot cancel the pull request's own CI.
+on:
+  pull_request:
+    branches: [main, next]
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  api:
+    name: Factory database tests (api)
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    env:
+      CI_REQUIRE_POSTGRES_TESTS: "1"
+      CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked
+      # Core tier only: Postgres and Valkey, the services whose absence in
+      # the factory sandbox forced these rows to delegate (#6416).
+      - name: Start dev stack (core tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier core --timeout-seconds 480
+      - name: Migrate the shared database
+        working-directory: apps/api
+        run: uv run alembic upgrade head
+      - name: Delegated api tests
+        run: uv run pytest apps/api/tests -x -q
+
+  worker:
+    name: Factory database tests (worker)
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    env:
+      CI_REQUIRE_POSTGRES_TESTS: "1"
+      CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked
+      - name: Start dev stack (core tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier core --timeout-seconds 480
+      - name: Migrate the shared database
+        working-directory: apps/api
+        run: uv run alembic upgrade head
+      - name: Delegated worker tests
+        run: uv run pytest apps/worker/tests -x -q
