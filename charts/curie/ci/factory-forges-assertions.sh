@@ -760,11 +760,12 @@ refused "a negative model credit minimum" "minModelCreditUsd" \
   render --set-json 'factory.admission.minModelCreditUsd=-1'
 
 # delegatedProof (#6416) must parse through the API loader, not only render
-# as snake_case above. The helm CI job has no uv workspace, so this runs
-# only where uv is available; the dict assertion in check() always runs.
+# as snake_case above. This needs the uv workspace, so helm-ci runs this
+# script after `uv sync`; a missing uv is a failure, never a skip.
+# `uv run` must start from the repo root: apps/api is a workspace member.
+command -v uv >/dev/null 2>&1 || { echo "FAIL: uv is required to parse CURIE_FORGES through load_forges_json" >&2; exit 1; }
 ROOT="$(cd "$CHART/../.." && pwd)"
-if command -v uv >/dev/null 2>&1; then
-  (cd "$ROOT" && uv run --python 3.13 python - "$CHART" "$WORK/factory.yaml" <<'PY'
+(cd "$ROOT" && uv run --python 3.13 python - "$CHART" "$WORK/factory.yaml" <<'PY'
 import json, pathlib, subprocess, sys, tempfile
 import yaml
 chart, factory_yaml = sys.argv[1], sys.argv[2]
@@ -792,9 +793,6 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (proof.deep_label, list(proof.jobs)) == ("ci-deep", ["api tests", "worker tests"]), proof
 print("  ok: delegatedProof in CURIE_FORGES parses through load_forges_json")
 PY
-  )
-else
-  echo "  ok: delegatedProof renders as snake_case delegated_proof (uv unavailable, loader parse skipped)"
-fi
+)
 
 echo "factory-forges-assertions: all assertions passed"

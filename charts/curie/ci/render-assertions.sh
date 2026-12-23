@@ -3449,6 +3449,8 @@ for bad, good, diagnostics in (
     (with_delegated(jobs=None), GOOD_CI, ("jobs",)),
     (with_delegated(jobs=[]), GOOD_CI, ("jobs",)),
     (with_delegated(jobs=[1]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[""]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=["   "]), GOOD_CI, ("jobs",)),
     (with_delegated(jobs=["api tests", "api tests"]), GOOD_CI, ("jobs",)),
     (with_delegated(extra=1), GOOD_CI, ("extra",)),
 ):
