@@ -30,6 +30,7 @@ jobs:
     env:
       CI_REQUIRE_POSTGRES_TESTS: "1"
       CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_PRIMARY_SOURCE_RESOURCES: "1"
       CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
     steps:
       - uses: actions/checkout@v7
@@ -42,6 +43,10 @@ jobs:
           enable-cache: true
       - name: Sync workspace
         run: uv sync --locked
+      # Same execution model as ci.yaml's python-pytest job: four workers with
+      # loadgroup grouping and the primary-source env, so the full suites finish
+      # inside the factory CI wait instead of running single-threaded for ~100
+      # minutes and tripping serialization-lease timeouts (#6416).
       # Full tier: the delegated suites also dial RustFS (storage) and
       # Langfuse, not only Postgres and Valkey, so core would fail them on
       # missing services rather than on the code under test (#6416).
@@ -53,7 +58,7 @@ jobs:
         working-directory: apps/api
         run: uv run alembic upgrade head
       - name: Delegated api tests
-        run: uv run pytest apps/api/tests -x -q
+        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup
 
   worker:
     name: Factory database tests (worker)
@@ -64,6 +69,7 @@ jobs:
     env:
       CI_REQUIRE_POSTGRES_TESTS: "1"
       CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_PRIMARY_SOURCE_RESOURCES: "1"
       CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
     steps:
       - uses: actions/checkout@v7
@@ -84,4 +90,4 @@ jobs:
         working-directory: apps/api
         run: uv run alembic upgrade head
       - name: Delegated worker tests
-        run: uv run pytest apps/worker/tests -x -q
+        run: uv run pytest apps/worker/tests -q -n 4 --dist loadgroup
