@@ -305,7 +305,11 @@ def main() -> None:
             logger.error("%s", exc)
             raise SystemExit(1) from exc
 
-        identities = resolve_identity_credentials(config, logger=logger)
+        try:
+            identities = resolve_identity_credentials(config, logger=logger)
+        except ValueError as exc:
+            logger.error("%s", exc)
+            raise SystemExit(1) from exc
         try:
             admitted = check_slack_channel_capabilities(
                 config,
