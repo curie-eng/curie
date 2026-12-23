@@ -72,6 +72,9 @@ factory:
               paths: [apps/api, packages]
               pendingKeyPrefix: "python-ci / shard"
             metadataRerunKeys: [pr-body, "status:docs"]
+            delegatedProof:
+              deepLabel: ci-deep
+              jobs: ["api tests", "worker tests"]
 YAML
 
 render() {
@@ -196,6 +199,7 @@ if (repo["bases"], repo["default_base"]) != (["main", "next"], "next"):
 if repo["ci"] != {
     "required": {"key": "python-ci", "paths": ["apps/api", "packages"], "pending_key_prefix": "python-ci / shard"},
     "metadata_rerun_keys": ["pr-body", "status:docs"],
+    "delegated_proof": {"deep_label": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }:
     fail("ci policy %s" % (repo["ci"],))
 
@@ -754,5 +758,43 @@ fi
 echo "  ok: a zero model credit minimum still renders"
 refused "a negative model credit minimum" "minModelCreditUsd" \
   render --set-json 'factory.admission.minModelCreditUsd=-1'
+
+# delegatedProof (#6416) must parse through the API loader, not only render
+# as snake_case above. The helm CI job has no uv workspace, so this runs
+# only where uv is available; the dict assertion in check() always runs.
+ROOT="$(cd "$CHART/../.." && pwd)"
+if command -v uv >/dev/null 2>&1; then
+  (cd "$ROOT" && uv run --python 3.13 python - "$CHART" "$WORK/factory.yaml" <<'PY'
+import json, pathlib, subprocess, sys, tempfile
+import yaml
+chart, factory_yaml = sys.argv[1], sys.argv[2]
+rendered = subprocess.run(
+    ["helm", "template", "rel", chart, "-f", f"{chart}/values-dev.yaml", "-f", factory_yaml],
+    text=True, capture_output=True, check=True,
+).stdout
+docs = [d for d in yaml.safe_load_all(rendered) if d]
+api = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-curie-api"))
+container = next(c for c in api["spec"]["template"]["spec"]["containers"] if c["name"] == "api")
+raw = next(e["value"] for e in container["env"] if e["name"] == "CURIE_FORGES")
+document = json.loads(raw)
+with tempfile.TemporaryDirectory() as tmp:
+    key_file = pathlib.Path(tmp) / "private_key"
+    key_file.write_text("acme-placeholder-key\n")
+    for section in ("code_hosts", "trackers"):
+        for entry in document[section]:
+            for field in list(entry["credential"]):
+                if field.endswith("_file"):
+                    entry["credential"][field] = str(key_file)
+    from curie_api.forges.loader import load_forges_json
+    config = load_forges_json(json.dumps(document))
+    proof = config.bindings[0].repos[0].ci.delegated_proof
+    assert proof is not None, "delegated_proof did not survive load_forges_json"
+    assert (proof.deep_label, list(proof.jobs)) == ("ci-deep", ["api tests", "worker tests"]), proof
+print("  ok: delegatedProof in CURIE_FORGES parses through load_forges_json")
+PY
+  )
+else
+  echo "  ok: delegatedProof renders as snake_case delegated_proof (uv unavailable, loader parse skipped)"
+fi
 
 echo "factory-forges-assertions: all assertions passed"

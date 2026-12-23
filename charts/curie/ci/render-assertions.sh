@@ -3338,6 +3338,7 @@ CREDENTIAL = {
 GOOD_CI = {
     "required": {"key": "python", "paths": ["src/", "tests/"], "pendingKeyPrefix": "python/"},
     "metadataRerunKeys": ["check:pr-body", "status:lint"],
+    "delegatedProof": {"deepLabel": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }
 
 
@@ -3401,6 +3402,7 @@ def rendered_ci(ci):
 assert rendered_ci(GOOD_CI) == {
     "required": {"key": "python", "paths": ["src/", "tests/"], "pending_key_prefix": "python/"},
     "metadata_rerun_keys": ["check:pr-body", "status:lint"],
+    "delegated_proof": {"deep_label": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }, "factory repo ci must render as the snake_case CiPolicyConfig"
 
 retained = forges(yaml.safe_load_all(pathlib.Path(sys.argv[2]).read_text()))
@@ -3414,6 +3416,16 @@ def with_required(**changes):
             ci["required"].pop(key)
         else:
             ci["required"][key] = value
+    return ci
+
+
+def with_delegated(**changes):
+    ci = copy.deepcopy(GOOD_CI)
+    for key, value in changes.items():
+        if value is None:
+            ci["delegatedProof"].pop(key)
+        else:
+            ci["delegatedProof"][key] = value
     return ci
 
 
@@ -3431,6 +3443,14 @@ for bad, good, diagnostics in (
     (with_required(pendingKeyPrefix=""), GOOD_CI, ("pendingKeyPrefix",)),
     (dict(GOOD_CI, metadataRerunKeys="check:pr-body"), GOOD_CI, ("metadataRerunKeys",)),
     (dict(GOOD_CI, metadataRerunKeys=[1]), GOOD_CI, ("metadataRerunKeys",)),
+    (with_delegated(deepLabel=None), GOOD_CI, ("deepLabel",)),
+    (with_delegated(deepLabel=""), GOOD_CI, ("deepLabel",)),
+    (with_delegated(deepLabel="   "), GOOD_CI, ("deepLabel",)),
+    (with_delegated(jobs=None), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[1]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=["api tests", "api tests"]), GOOD_CI, ("jobs",)),
+    (with_delegated(extra=1), GOOD_CI, ("extra",)),
 ):
     rendered_ci(good)
     result = render(bad)
