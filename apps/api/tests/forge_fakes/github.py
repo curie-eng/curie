@@ -2193,7 +2193,7 @@ class GitHubRepositoryFake:
         matched = re.fullmatch(rf"{repo}/pulls/(\d+)", path)
         if request.method == "PATCH" and matched and int(matched[1]) in self.pulls:
             pull = self.pulls[int(matched[1])]
-            pull.update({key: body[key] for key in ("title", "body") if key in body})
+            pull.update({key: body[key] for key in ("title", "body", "state") if key in body})
             return httpx.Response(200, json=self._pull_payload(int(matched[1])))
         matched = re.fullmatch(rf"{repo}/pulls/(\d+)/comments/(\d+)/replies", path)
         if request.method == "POST" and matched:

@@ -318,11 +318,7 @@ def _latest_ci_entries(
                     return False
         return later(candidate, earlier)
 
-    return [
-        entry
-        for entry in entries
-        if not any(supersedes(other, entry) for other in entries)
-    ]
+    return [entry for entry in entries if not any(supersedes(other, entry) for other in entries)]
 
 
 def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedCheck, ...]:
@@ -1242,6 +1238,40 @@ class GitHubCodeHost:
             token=await self._token(repository.path),
             body={"labels": list(labels)},
         )
+
+    async def close_and_reopen_pull_request(
+        self, pull_request: PullRequestRef, *, expected_head_sha: str
+    ) -> PullRequest:
+        """Close and reopen under the same head so a labeled run starts (#6416).
+
+        CI reads labels from the event payload, so a label added later needs
+        a reopened event; the head commit does not move. Reopen retries once.
+        """
+
+        repository = pull_request.repository
+        if not pull_request.number.isdigit():
+            raise NotFound("pull_request_number_invalid")
+        path = f"{self._repo(repository.path)}/pulls/{int(pull_request.number)}"
+        token = await self._token(repository.path)
+
+        async def set_state(state: str) -> PullRequest:
+            payload = await self._json("PATCH", path, token=token, body={"state": state})
+            return self._checked(pull_request, payload)
+
+        closed = await set_state("closed")
+        # Reopen even on a mismatch: never leave the pull request closed.
+        try:
+            reopened = await set_state("open")
+        except ForgeError:
+            reopened = await set_state("open")
+        if (
+            closed.state is not PullRequestState.CLOSED
+            or closed.head_sha != expected_head_sha
+            or reopened.state is not PullRequestState.OPEN
+            or reopened.head_sha != expected_head_sha
+        ):
+            raise Unavailable("pull_request_mismatch")
+        return reopened
 
     async def update_pull_request(
         self, pull_request: PullRequestRef, *, title: str | None, body: str | None

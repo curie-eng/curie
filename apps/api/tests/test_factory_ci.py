@@ -25,12 +25,14 @@ from channel_protocol.work_item_events import WorkItemEventId, parse_work_item_e
 from curie_api import factory_ci, factory_notices
 from curie_api.config import Settings, get_settings
 from curie_api.forges.config import ForgesConfig
+from curie_api.forges.errors import Unavailable
 from curie_api.forges.github.ci import CiDetail
 from curie_api.forges.registry import ForgeRegistry, build_registry, forges_registry
 from curie_api.forges.types import (
     CheckSource,
     CheckState,
     NormalizedCheck,
+    PullRequestState,
     check_run_key,
     status_key,
 )
@@ -314,9 +316,7 @@ def test_default_ci_wait_budget_keeps_1500_pending() -> None:
     assert wait == 3600
     long_deadline = PUBLISHED + timedelta(seconds=10800)
     pending_detail = _detail(_run("build", status="in_progress"))
-    pending = _decide(
-        pending_detail, 1500, execution_deadline=long_deadline, ci_wait_seconds=wait
-    )
+    pending = _decide(pending_detail, 1500, execution_deadline=long_deadline, ci_wait_seconds=wait)
     assert pending.kind == "pending"
     green = _decide(
         _detail(_run("build")), 1800, execution_deadline=long_deadline, ci_wait_seconds=wait
@@ -1852,9 +1852,7 @@ def test_tried_summary_lists_each_fix_round() -> None:
 
 
 def test_tried_summary_names_the_refused_operation_without_a_permission_claim() -> None:
-    verdict = factory_ci.Verdict(
-        kind="unverified", reason="github_forbidden_get_branch_rules"
-    )
+    verdict = factory_ci.Verdict(kind="unverified", reason="github_forbidden_get_branch_rules")
     summary = factory_ci.tried_summary([], verdict, PR_URL)
     assert "Reason: github_forbidden_get_branch_rules" in summary
     # The status names the read GitHub refused (#5222).
@@ -2000,6 +1998,243 @@ def test_every_delegated_check_must_be_present() -> None:
     verdict = _decide(detail, 1200, delegated_checks=(DELEGATED, "e2e"))
     assert verdict.kind == "unverified"
     assert verdict.reason == "delegated_ci_missing"
+
+
+# --- delegated proof is the test shards on the head, not the aggregate (#6416) ---
+
+AGGREGATE = "Python (ruff + mypy + pytest)"
+SHARD_1 = "Python pytest (shard 1/12)"
+SHARD_2 = "Python pytest (shard 2/12)"
+
+
+def _python_aggregate_ci() -> factory_ci.PythonCiPolicy:
+    return factory_ci.PythonCiPolicy(
+        check=AGGREGATE, paths=("apps/api",), pending_check_prefix="Python pytest (shard "
+    )
+
+
+def _native_run(name: str, run_id: int, conclusion: str = "success") -> dict[str, Any]:
+    run = _run(name, conclusion=conclusion, run_id=run_id)
+    run["app"] = {"slug": "github-actions"}
+    return run
+
+
+def _delegated_python(detail: CiDetail, seconds: float) -> Any:
+    return _decide(
+        detail,
+        seconds,
+        changed_paths=["apps/api/tests/test_example.py"],
+        python_ci=_python_aggregate_ci(),
+        delegated_checks=(AGGREGATE,),
+    )
+
+
+def test_delegated_aggregate_passing_on_skipped_shards_is_never_proof() -> None:
+    detail = _detail(
+        _run("lint"),
+        _native_run(AGGREGATE, run_id=2),
+        _run(SHARD_1, conclusion="skipped", run_id=3),
+        _run(SHARD_2, conclusion="skipped", run_id=4),
+    )
+
+    waiting = _delegated_python(detail, 130)
+    assert waiting.kind == "pending"
+    assert waiting.reason == "delegated_ci_shards_skipped"
+    assert "ci:deep" in (waiting.note or "")
+
+    expired = _delegated_python(detail, 1200)
+    assert expired.kind == "unverified"
+    assert expired.reason == "delegated_ci_shards_skipped"
+    assert "ci:deep" in (expired.note or "")
+
+
+def test_delegated_aggregate_without_shard_runs_waits_then_stops() -> None:
+    detail = _detail(_run("lint"), _native_run(AGGREGATE, run_id=2))
+
+    waiting = _delegated_python(detail, 130)
+    assert waiting.kind == "pending"
+    assert waiting.reason == "delegated_ci_shards_missing"
+
+    expired = _delegated_python(detail, 1200)
+    assert expired.kind == "unverified"
+    assert expired.reason == "delegated_ci_shards_missing"
+    assert "ci:deep" in (expired.note or "")
+
+
+def test_delegated_shards_success_on_this_head_prove_the_aggregate() -> None:
+    detail = _detail(
+        _run("lint"),
+        _native_run(AGGREGATE, run_id=2),
+        _run(SHARD_1, run_id=3),
+        _run(SHARD_2, run_id=4),
+    )
+    assert _delegated_python(detail, 130).kind == "green"
+
+
+def test_delegated_latest_shard_run_replaces_the_deferred_one() -> None:
+    detail = _detail(
+        _run("lint"),
+        _native_run(AGGREGATE, run_id=2),
+        _run(SHARD_1, conclusion="skipped", run_id=3),
+        _native_run(AGGREGATE, run_id=4),
+        _run(SHARD_1, run_id=5),
+    )
+    assert _delegated_python(detail, 130).kind == "green"
+
+
+def test_delegated_shard_failure_takes_the_failing_path() -> None:
+    detail = _detail(
+        _run("lint"),
+        _native_run(AGGREGATE, 2, "failure"),
+        _run(SHARD_1, conclusion="failure", run_id=3),
+    )
+    verdict = _delegated_python(detail, 130)
+    assert verdict.kind == "failing"
+    assert SHARD_1 in _names(verdict.failing)
+
+
+def test_delegated_shard_results_from_another_head_are_stale() -> None:
+    old_head = "c2" * 20
+    runs = (
+        NormalizedCheck(
+            key=AGGREGATE, state=CheckState.SUCCESS, head_sha=old_head, name=AGGREGATE, native=True
+        ),
+        NormalizedCheck(
+            key=SHARD_1, state=CheckState.SUCCESS, head_sha=old_head, name=SHARD_1, native=True
+        ),
+    )
+    view = factory_ci.CiView(HEAD, runs, conflicted=False, merged=False, closed_unmerged=False)
+    verdict = factory_ci.decide(
+        view,
+        now=PUBLISHED + timedelta(seconds=130),
+        published_at=PUBLISHED,
+        execution_deadline=DEADLINE,
+        ci_wait_seconds=1200,
+        changed_paths=["apps/api/tests/test_example.py"],
+        python_ci=_python_aggregate_ci(),
+        metadata_ci=None,
+        delegated_checks=(AGGREGATE,),
+    )
+    assert verdict.kind == "pending"
+    assert verdict.reason == "delegated_ci_shards_missing"
+
+
+def test_undelegated_python_change_keeps_todays_deferred_shard_verdict() -> None:
+    detail = _detail(
+        _run("lint"),
+        _native_run(AGGREGATE, run_id=2),
+        _run(SHARD_1, conclusion="skipped", run_id=3),
+    )
+    verdict = _decide(
+        detail,
+        130,
+        changed_paths=["apps/api/tests/test_example.py"],
+        python_ci=_python_aggregate_ci(),
+    )
+    assert verdict.kind == "green"
+
+
+class _FakeDeepValkey:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.sets = 0
+
+    async def set(
+        self, key: str, value: str, *, ex: int | None = None, nx: bool = False
+    ) -> bool | None:
+        self.sets += 1
+        if nx and key in self.values:
+            return None
+        self.values[key] = value
+        return True
+
+
+class _FakeDeepHost:
+    def __init__(
+        self,
+        *,
+        state: PullRequestState = PullRequestState.OPEN,
+        head_sha: str = HEAD,
+        fail_label: bool = False,
+    ) -> None:
+        self.state = state
+        self.head_sha = head_sha
+        self.fail_label = fail_label
+        self.calls: list[tuple[str, object]] = []
+
+    async def read_pull_request(self, ref: Any) -> Any:
+        self.calls.append(("read", ref.number))
+        return SimpleNamespace(state=self.state, head_sha=self.head_sha)
+
+    async def add_pull_request_labels(self, ref: Any, labels: Any) -> None:
+        self.calls.append(("labels", tuple(labels)))
+        if self.fail_label:
+            raise Unavailable("github_forbidden")
+
+    async def close_and_reopen_pull_request(self, ref: Any, *, expected_head_sha: str) -> Any:
+        self.calls.append(("cycle", expected_head_sha))
+        return SimpleNamespace(state=PullRequestState.OPEN, head_sha=expected_head_sha)
+
+
+def _deep_ref() -> Any:
+    return SimpleNamespace(number="77")
+
+
+def test_deep_cycle_labels_and_cycles_once_per_head() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        first = await factory_ci._ensure_delegated_deep_run(
+            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+        )
+        assert first is True
+        assert host.calls == [("read", "77"), ("labels", ("ci:deep",)), ("cycle", HEAD)]
+
+        again = await factory_ci._ensure_delegated_deep_run(
+            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+        )
+        assert again is False
+        assert len(host.calls) == 3
+
+        new_head = "d3" * 20
+        host.head_sha = new_head
+        moved = await factory_ci._ensure_delegated_deep_run(
+            valkey, host, _deep_ref(), marker_key="deep:k2", head_sha=new_head, ttl_s=60
+        )
+        assert moved is True
+        assert host.calls[-1] == ("cycle", new_head)
+
+    asyncio.run(run())
+
+
+def test_deep_cycle_skips_a_host_without_the_trigger() -> None:
+    async def run() -> None:
+        valkey = _FakeDeepValkey()
+        result = await factory_ci._ensure_delegated_deep_run(
+            valkey, SimpleNamespace(), _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+        )
+        assert result is False
+        assert valkey.sets == 0
+
+    asyncio.run(run())
+
+
+def test_deep_cycle_refusal_is_not_retried_for_the_same_head() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost(fail_label=True)
+        valkey = _FakeDeepValkey()
+        first = await factory_ci._ensure_delegated_deep_run(
+            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+        )
+        assert first is False
+        second = await factory_ci._ensure_delegated_deep_run(
+            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+        )
+        assert second is False
+        assert [call for call in host.calls if call[0] == "labels"] == [("labels", ("ci:deep",))]
+        assert [call for call in host.calls if call[0] == "cycle"] == []
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

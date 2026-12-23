@@ -73,7 +73,11 @@ When a row is validly delegated, neither reviewer asks for that test's local
 run results, real-service evidence, or an observed red-on-base run. None of
 them can be produced in this sandbox. The platform holds the run until the
 named check has run and passed on the pull request's head commit, and a
-failure there returns the run to `implement`.
+failure there returns the run to `implement`. When the named check is a
+Python aggregate whose test shards an unlabeled pull request defers, the
+platform applies the deep-tier label and cycles the pull request once per
+head before reading checks, and proof is the shard jobs' own success on
+that head, never the aggregate alone while its shards were skipped.
 
 ## 3. Required prepublication evidence
 

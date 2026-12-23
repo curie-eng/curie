@@ -303,6 +303,17 @@ Failures can trigger up to three repair rounds on the same PR or merge request.
 Failed GitHub Actions jobs are rerun once before repair when the App has Actions write access;
 without it, check summaries remain available but logs/reruns can be unavailable.
 
+When sandbox verification delegates a row to the required Python aggregate
+check, the gate applies the `ci:deep` label and closes and reopens the pull
+request once per head before it reads any check result. Labeling alone starts
+no run, because pull request CI reads labels from the event that opens,
+synchronizes, or reopens it; the cycle is what runs the deferred Python test
+shards on that same head. Proof is then the shard jobs' own latest success on
+the head, never an aggregate that passed while its shards were skipped. A
+shard failure returns the run to implementation. If the shards never run, the
+run stops unverified and the notice says to add the label and reopen or push
+to the pull request.
+
 GitLab uses pipeline status on the merge-request head; GitHub Actions log and
 rerun behavior does not apply to it. Jira Cloud with GitHub uses GitHub CI.
 

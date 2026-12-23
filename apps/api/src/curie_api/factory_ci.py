@@ -15,7 +15,12 @@ pure ``decide``:
   to a named required check (``delegated_to``, #3873) holds the request until
   that check run or commit status has run and passed. Missing waits until the
   CI deadline and is then unverified; skipped or neutral is unverified; a
-  failure takes the failing path below. It is never green or no CI;
+  failure takes the failing path below. It is never green or no CI. When the
+  delegated check is the configured Python aggregate, the gate first applies
+  the ``ci:deep`` label and cycles the pull request once per head so the
+  deferred test shards run on that head (#6416), and proof is the shard
+  jobs' own latest success on the head, never an aggregate that passed
+  while its shards were skipped;
 - a failure of jobs the code host's own CI ran is rerun once at that same head
   before anyone is asked to fix it (#3741), when the code host supports it.
   The rerun does not consume a round. Only a failure that is still present
@@ -60,12 +65,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 import redis.asyncio as redis
@@ -77,6 +83,7 @@ from channel_protocol.work_item_events import (
 )
 from curie_internal.keyspace import WORK_ITEM_CI_RERUN_PREFIX
 from curie_telemetry.redact import redact_text
+from redis.exceptions import RedisError
 from sqlalchemy import TIMESTAMP, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -98,6 +105,7 @@ from .forges.types import (
     CheckState,
     CiDiagnostic,
     NormalizedCheck,
+    PullRequest,
     PullRequestRef,
     PullRequestState,
     RepositoryRef,
@@ -135,6 +143,12 @@ CI_CAUSES = frozenset(
     }
 )
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
+logger = logging.getLogger(__name__)
+# The label that makes this repository's CI run its deep tiers (the Python
+# test shards) on a pull request instead of deferring them to the merge
+# queue (#6416). The gate applies it only when sandbox verification
+# delegated to the configured Python aggregate.
+DEEP_LABEL = "ci:deep"
 
 # Reason codes that can never become readable by waiting.
 PERMANENT_UNREADABLE = frozenset(
@@ -899,6 +913,25 @@ def decide(
             reason="delegated_ci_missing",
         )
 
+    if not failing and python_ci is not None and python_ci.check in delegated_checks:
+        # The aggregate passes while its shards are deferred (#6416), so it
+        # proves a delegated row only on the shards' own latest success here.
+        # Failing or pending shards fall through to those verdicts below.
+        shards = _latest_shard_runs(check_runs, python_ci, view.head_sha)
+        proven = bool(shards) and all(run.state is CheckState.SUCCESS for run in shards)
+        if (
+            not proven
+            and not any(run.state in _FAILING for run in shards)
+            and not any(run.state is CheckState.PENDING for run in shards)
+        ):
+            unproven = any(run.state in _UNPROVEN for run in shards)
+            return Verdict(
+                kind="unverified" if expired else "pending",
+                pending=pending,
+                reason="delegated_ci_shards_skipped" if unproven else "delegated_ci_shards_missing",
+                note=_delegated_shards_note(),
+            )
+
     if failed_verdict is not None:
         return failed_verdict
 
@@ -921,6 +954,42 @@ def decide(
     if preexisting:
         return Verdict(kind="green", note=_preexisting_note(preexisting))
     return Verdict(kind="green")
+
+
+def _run_recency(run: NormalizedCheck) -> tuple[str, int]:
+    return (_stamp(run.started_at) or "", _job_id(run) or 0)
+
+
+def _latest_shard_runs(
+    check_runs: Sequence[NormalizedCheck], python_ci: PythonCiPolicy, head_sha: str | None
+) -> list[NormalizedCheck]:
+    """The newest run of each shard job on exactly ``head_sha`` (#6416).
+
+    The newest run wins when one commit holds a deferred and a deep run;
+    another commit's runs are a stale head's evidence, never this one's.
+    """
+
+    prefix = python_ci.pending_check_prefix
+    if not prefix:
+        return []
+    latest: dict[str, NormalizedCheck] = {}
+    for run in check_runs:
+        if not run.key.startswith(prefix):
+            continue
+        if head_sha is not None and run.head_sha != head_sha:
+            continue
+        current = latest.get(run.key)
+        if current is None or _run_recency(run) >= _run_recency(current):
+            latest[run.key] = run
+    return list(latest.values())
+
+
+def _delegated_shards_note() -> str:
+    return (
+        "The delegated tests did not run on this pull request head: their test jobs "
+        f"were skipped or never started. Add the {DEEP_LABEL} label and close and "
+        "reopen the pull request, or push to it, so the test jobs run on this head."
+    )
 
 
 def _required_absent_note(names: Sequence[str]) -> str:
@@ -1293,6 +1362,60 @@ def enqueue_marker(request_id: uuid.UUID, round_: int) -> str:
 Dispatch = Callable[[ExecutionRequest, int, str], Awaitable[bool]]
 
 
+@runtime_checkable
+class _DeepCycle(Protocol):
+    """The deep-run trigger (#6416): label a pull request and cycle it under one head."""
+
+    async def add_pull_request_labels(
+        self, pull_request: PullRequestRef, labels: Sequence[str]
+    ) -> None: ...
+
+    async def close_and_reopen_pull_request(
+        self, pull_request: PullRequestRef, *, expected_head_sha: str
+    ) -> PullRequest: ...
+
+
+async def _ensure_delegated_deep_run(
+    valkey: redis.Redis,
+    code_host: CodeHost,
+    pull_request: PullRequestRef,
+    *,
+    marker_key: str,
+    head_sha: str,
+    ttl_s: int,
+) -> bool:
+    """Apply ``ci:deep`` and cycle the pull request once per head (#6416).
+
+    Labeling alone starts no run (CI reads labels from the opening,
+    synchronize or reopened event), so the cycle runs the deep tiers on this
+    head. The marker is claimed first, so a refusal is not retried per poll.
+    """
+
+    if not isinstance(code_host, _DeepCycle):
+        return False
+    try:
+        claimed = await valkey.set(marker_key, "1", ex=ttl_s, nx=True)
+    except RedisError:
+        logger.warning("Deep-run marker unreadable pull_request=%s", pull_request.number)
+        return False
+    if not claimed:
+        return False
+    try:
+        current = await code_host.read_pull_request(pull_request)
+        if current.state is not PullRequestState.OPEN or current.head_sha != head_sha:
+            return False
+        await code_host.add_pull_request_labels(pull_request, [DEEP_LABEL])
+        await code_host.close_and_reopen_pull_request(pull_request, expected_head_sha=head_sha)
+    except ForgeError as exc:
+        logger.warning(
+            "Deep-run cycle refused pull_request=%s reason=%s",
+            pull_request.number,
+            type(exc).__name__,
+        )
+        return False
+    return True
+
+
 async def inspect_ci(
     sessionmaker: async_sessionmaker[AsyncSession],
     valkey: redis.Redis,
@@ -1304,10 +1427,17 @@ async def inspect_ci(
     *,
     may_observe: Callable[[], bool],
     require_complete_evidence: bool = False,
+    ensure_deep: bool = False,
     nightly_run_id: int | None = None,
     pending_nightly_runs: Callable[[frozenset[int]], Awaitable[frozenset[int]]] | None = None,
 ) -> tuple[Verdict | None, CiView | None, datetime | None, MetadataCiPolicy | None, datetime]:
-    """Read current CI policy and evidence without execution or publication effects."""
+    """Read current CI policy and evidence without execution or publication effects.
+
+    With ``ensure_deep`` (the gate only, #6416), first apply the deep label
+    and cycle the pull request once per head when verification delegated to
+    the Python aggregate, so its test shards run on this head before any
+    check is read.
+    """
 
     request, work_item, lineage = facts.request, facts.work_item, facts.lineage
     assert request.execution_deadline is not None
@@ -1380,6 +1510,22 @@ async def inspect_ci(
     else:
         if not may_observe():
             return None, None, None, metadata_ci, now
+        if (
+            ensure_deep
+            and subject.kind == "publication"
+            and lineage.pr_number is not None
+            and python_ci is not None
+            and python_ci.check in delegated_checks
+            and python_ci.pending_check_prefix
+        ):
+            await _ensure_delegated_deep_run(
+                valkey,
+                code_host,
+                PullRequestRef(repository, str(lineage.pr_number)),
+                marker_key=f"{ci_key(request.id, round_)}:deep:{observed_sha}",
+                head_sha=observed_sha,
+                ttl_s=round_ttl(request, now),
+            )
         view = await observe(
             code_host,
             repository,
@@ -1442,9 +1588,7 @@ async def inspect_ci(
                 reason = str(failure) or type(failure).__name__.lower()
                 # A permanent required-check failure is immediate. It is not
                 # hidden behind a transient check-run read.
-                if view.reason is None or (
-                    view.reason in TRANSIENT and reason not in TRANSIENT
-                ):
+                if view.reason is None or (view.reason in TRANSIENT and reason not in TRANSIENT):
                     quote = getattr(failure, "provider_message", None)
                     view = replace(
                         view,
@@ -1594,6 +1738,7 @@ async def gate(
         facts,
         now,
         may_observe=lambda: may_observe(request.id),
+        ensure_deep=True,
         nightly_run_id=nightly_dispatch if isinstance(nightly_dispatch, int) else None,
         pending_nightly_runs=(
             pending_nightly_runs
