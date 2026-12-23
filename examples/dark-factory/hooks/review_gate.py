@@ -279,7 +279,7 @@ One script handles every hook event the bundle registers:
     starts a new run there, keeping the parked runs: the reset state is
     saved with them, then the checkout's HEAD is recorded as the base and the
     checkout fingerprint is taken, with at most two attempts sharing a
-    seven-second deadline that also bounds reading the base and hashing
+    fingerprint budget that also bounds reading the base and hashing
     files. If neither succeeds, the run stops with the prerequisite failure.
     A CI fix round starts at ``implement`` with planning complete, records
     its base the same way (its fresh checkout's HEAD) and takes no
@@ -398,9 +398,9 @@ PHASE_ORDER = (
 )
 TEST_DIRS = {"test", "tests", "spec", "specs", "__tests__", "testing"}
 TEST_FILES = ("test_*", "*_test.*", "*.test.*", "*.spec.*", "*_spec.*", "conftest.py")
-# The hook itself has 10 seconds; the git calls share most of it.
-GIT_BUDGET_SECONDS = 7.0
-GIT_CALL_SECONDS = 3.0
+# The hook itself has 30 seconds; the git and hashing calls share most of it.
+GIT_BUDGET_SECONDS = 25.0
+GIT_CALL_SECONDS = 10.0
 # Linux's own limit on symlinks followed in one path lookup.
 SYMLINK_HOPS = 40
 # Domain separation for the candidate fingerprint (see ``fingerprint``).
@@ -408,7 +408,7 @@ CANDIDATE_DIGEST_TAG = b"curie-candidate-v1\0"
 UNVERIFIABLE = "Diff checkout is unverifiable; restore it before review."
 FINGERPRINT_MISSING = (
     "The initial checkout fingerprint could not be captured (checkout_unverifiable). "
-    "Ensure the checkout is readable by Git within the seven-second budget, "
+    "Ensure the checkout is readable by Git within the fingerprint budget, "
     "then submit a new prompt before plan review."
 )
 # The one verification contract for the implementer and both reviewers (#3874).
@@ -1954,7 +1954,7 @@ def _same_checkout(state: dict[str, Any], workspace: str) -> bool:
 
 
 def _prompt_fingerprint(state: dict[str, Any]) -> str | None:
-    """At most two attempts sharing one seven-second deadline. Each first
+    """At most two attempts sharing one fingerprint budget. Each first
     records a missing base as the checkout's HEAD."""
     deadline = time.monotonic() + GIT_BUDGET_SECONDS
     for _ in range(2):
