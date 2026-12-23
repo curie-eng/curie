@@ -42,10 +42,13 @@ jobs:
           enable-cache: true
       - name: Sync workspace
         run: uv sync --locked
-      # Core tier only: Postgres and Valkey, the services whose absence in
-      # the factory sandbox forced these rows to delegate (#6416).
-      - name: Start dev stack (core tier)
-        run: python3 scripts/wait-for-langfuse.py --start --tier core --timeout-seconds 480
+      # Full tier: the delegated suites also dial RustFS (storage) and
+      # Langfuse, not only Postgres and Valkey, so core would fail them on
+      # missing services rather than on the code under test (#6416).
+      - name: Start dev stack (full tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier full --timeout-seconds 480
+      - name: Wait for Langfuse to serve
+        run: python3 scripts/wait-for-langfuse.py
       - name: Migrate the shared database
         working-directory: apps/api
         run: uv run alembic upgrade head
@@ -73,8 +76,10 @@ jobs:
           enable-cache: true
       - name: Sync workspace
         run: uv sync --locked
-      - name: Start dev stack (core tier)
-        run: python3 scripts/wait-for-langfuse.py --start --tier core --timeout-seconds 480
+      - name: Start dev stack (full tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier full --timeout-seconds 480
+      - name: Wait for Langfuse to serve
+        run: python3 scripts/wait-for-langfuse.py
       - name: Migrate the shared database
         working-directory: apps/api
         run: uv run alembic upgrade head
