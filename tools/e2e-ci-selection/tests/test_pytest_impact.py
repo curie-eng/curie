@@ -1505,7 +1505,7 @@ def test_push_non_pull_request_event_runs_full_scope_on_six_shards(tmp_path: Pat
     assert completed.returncode == 0, completed.stderr
     assert output["pytest_scope"] == "full"
     assert output["pytest_targets"] == ""
-    assert _shard_outputs(output) == (6, 6, 6)
+    assert _shard_outputs(output) == (12, 12, 12)
     assert targets_out.read_text(encoding="utf-8").strip() == ""
 
 
@@ -1515,9 +1515,9 @@ def test_push_without_targets_out_still_writes_the_shard_outputs(tmp_path: Path)
     assert completed.returncode == 0, completed.stderr
     assert output["pytest_scope"] == "full"
     assert output["pytest_targets"] == ""
-    assert output["pytest_shards"] == "6"
-    assert output["pytest_storage_shards"] == "6"
-    assert output["pytest_full_shards"] == "6"
+    assert output["pytest_shards"] == "12"
+    assert output["pytest_storage_shards"] == "12"
+    assert output["pytest_full_shards"] == "12"
 
 
 def test_runner_pull_request_writes_impact_targets_and_shard_plan(
@@ -1542,7 +1542,7 @@ def test_runner_pull_request_writes_impact_targets_and_shard_plan(
     assert output["pytest_targets"] == hashlib.sha256("\n".join(lines).encode()).hexdigest()
     assert output["pytest_targets"] == _impact().targets_digest(lines)
     shards, storage, full = _shard_outputs(output)
-    assert 1 <= shards <= 6
+    assert 1 <= shards <= 12
     assert 0 <= full <= storage <= shards
     assert "impact" in completed.stdout
 
@@ -1559,7 +1559,7 @@ def test_path_mode_workflow_or_registry_change_is_full_scope_on_six_shards(
     assert output["pytest_scope"] == "full"
     assert output["pytest_targets"] == ""
     shards, storage, full = _shard_outputs(output)
-    assert shards == 6
+    assert shards == 12
     assert 1 <= full <= storage <= shards
     assert targets_out.read_text(encoding="utf-8").strip() == ""
 
@@ -1639,7 +1639,7 @@ def test_merge_queue_revision_mode_keeps_the_full_pytest_plan(
     assert output["pytest"] == "true"
     assert output["pytest_scope"] == "full"
     assert output["pytest_targets"] == ""
-    assert _shard_outputs(output) == (6, 6, 6)
+    assert _shard_outputs(output) == (12, 12, 12)
     assert targets_out.read_text(encoding="utf-8") == ""
 
 

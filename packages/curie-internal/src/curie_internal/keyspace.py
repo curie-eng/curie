@@ -28,6 +28,7 @@ WORK_ITEM_CI_RERUN_PREFIX = "curie:work-item:ci-rerun"
 WORK_ITEM_REVIEW_FEEDBACK_PREFIX = "curie:work-item:review-feedback"
 SLACK_MENTION_RECEIPT_PREFIX = "curie:slack-mention-receipt:"
 SLACK_VOICE_SOURCE_PREFIX = "curie:slack-voice-source:"
+WORK_ITEM_CI_DEEP_PREFIX = "curie:factory-ci-deep"
 
 
 def kill_key(agent_id: uuid.UUID) -> str:

@@ -1215,7 +1215,7 @@ def _recorded_pytest_commands(
     workflow would hand to the pinned pytest CLI.
     """
     recorded = []
-    for shard in range(1, 7):
+    for shard in range(1, 13):
         for deselect in ("", "examples/tests/test_sre_bot_observability_runtime.py"):
             environment = {
                 **os.environ,
@@ -1223,9 +1223,9 @@ def _recorded_pytest_commands(
                 bindings["shard"]: str(shard),
                 bindings["deselect"]: deselect,
                 bindings["scope"]: "full",
-                bindings["shards"]: "6",
-                bindings["storage_shards"]: "6",
-                bindings["full_shards"]: "6",
+                bindings["shards"]: "12",
+                bindings["storage_shards"]: "12",
+                bindings["full_shards"]: "12",
                 bindings["stack_tier"]: "full",
                 bindings["event_name"]: "push",
             }
@@ -1256,7 +1256,7 @@ def _assert_full_suite(command: list[str], shard: int, deselect: str) -> None:
         "--dist",
         "loadgroup",
         "--ci-shard",
-        f"{shard}/6",
+        f"{shard}/12",
         "--reruns",
         "1",
     ]

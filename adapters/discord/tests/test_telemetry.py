@@ -72,6 +72,8 @@ import pytest
 from opentelemetry.proto.collector.logs.v1.logs_service_pb2 import ExportLogsServiceRequest
 
 SERVICE_NAME = "curie-discord-adapter"
+
+pytestmark = pytest.mark.xdist_independent
 DRIVER_PATH = Path(__file__).with_name("_telemetry_process.py")
 
 # A synthetic Curie-minted channel token in the exact `chn.{payload}.{signature}`
@@ -123,7 +125,7 @@ def wait_until(predicate: object, timeout: float, message: str) -> None:
     while time.monotonic() < deadline:
         if predicate():  # type: ignore[operator]
             return
-        time.sleep(0.02)
+        time.sleep(0.005)
     raise AssertionError(f"timed out after {timeout}s waiting for: {message}")
 
 
@@ -235,7 +237,9 @@ def otlp() -> Iterator[tuple[OtlpReceiver, str]]:
     receiver = OtlpReceiver()
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     server.receiver = receiver  # type: ignore[attr-defined]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     try:
         yield receiver, f"http://127.0.0.1:{server.server_address[1]}"
@@ -289,7 +293,7 @@ def run_driver(env: dict[str, str], *, timeout: float = 60.0) -> tuple[int, str]
     let an escapee hide in the one nobody asserted on.
     """
     process = subprocess.run(
-        [sys.executable, str(DRIVER_PATH)],
+        [sys.executable, "-B", str(DRIVER_PATH)],
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -411,7 +415,7 @@ def test_log_records_actually_reach_a_local_otlp_collector_redacted(
     this test fails with zero requests received rather than with a wrong value.
     """
     receiver, base_url = otlp
-    env = driver_env(tmp_path, "planted_secret", OTEL_EXPORTER_OTLP_ENDPOINT=base_url)
+    env = driver_env(tmp_path, "planted_secret", CURIE_DISCORD_TEST_OTLP_ENDPOINT=base_url)
 
     code, output = run_driver(env)
     assert code == 0, f"the driver did not exit cleanly; output:\n{output}"
@@ -526,7 +530,7 @@ def test_telemetry_is_flushed_on_an_error_exit_too(
     Paired with the normal-exit delivery proved above, this covers both exits.
     """
     receiver, base_url = otlp
-    env = driver_env(tmp_path, "error_exit", OTEL_EXPORTER_OTLP_ENDPOINT=base_url)
+    env = driver_env(tmp_path, "error_exit", CURIE_DISCORD_TEST_OTLP_ENDPOINT=base_url)
 
     code, output = run_driver(env)
 
@@ -592,7 +596,7 @@ def test_a_third_party_library_warning_also_leaves_as_redacted_json(
     """
     receiver, base_url = otlp
     code, output = run_driver(
-        driver_env(tmp_path, "third_party", OTEL_EXPORTER_OTLP_ENDPOINT=base_url)
+        driver_env(tmp_path, "third_party", CURIE_DISCORD_TEST_OTLP_ENDPOINT=base_url)
     )
 
     assert code == 0, f"the driver did not exit cleanly; output:\n{output}"
@@ -705,7 +709,7 @@ def test_telemetry_is_flushed_when_the_process_exits_on_a_base_exception(
     process by far and nothing arrives without the force-flush.
     """
     receiver, base_url = otlp
-    env = driver_env(tmp_path, "base_exception_exit", OTEL_EXPORTER_OTLP_ENDPOINT=base_url)
+    env = driver_env(tmp_path, "base_exception_exit", CURIE_DISCORD_TEST_OTLP_ENDPOINT=base_url)
 
     code, output = run_driver(env)
 

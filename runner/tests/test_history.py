@@ -7,35 +7,23 @@ round-trip over real HTTP without the API. The write side is exercised by drivin
 a real turn through the SessionRunner with the fake model.
 """
 
+from __future__ import annotations
+
 import hashlib
 import json
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 from aiohttp import web
-from aiohttp.test_utils import TestServer
-from curie_runner import __main__ as boot
-from curie_runner.adapter import ClaudeAgentSession, build_options, build_structured_resume
-from curie_runner.history import (
-    HISTORY_APPEND_RESERVE_BYTES,
-    ApprovalContext,
-    ConversationMessage,
-    HarnessReplayState,
-    HistoryCapacityError,
-    HistoryError,
-    NullTranscriptStore,
-    StateApiTranscriptStore,
-    SummaryRecord,
-    TranscriptStore,
-    TurnRecord,
-    bound_turn_record,
-    build_conversation_replay,
-    resolve_history,
-)
-from curie_runner.sender_frame import frame_user_turn
 from runner_boot_session import initialized_session_sync
 from runner_state_fake import CappedCasState
+
+if TYPE_CHECKING:
+    from curie_runner.history import HarnessReplayState, TranscriptStore, TurnRecord
+
+pytestmark = pytest.mark.xdist_independent
 
 _STATE_VALUE_MAX_BYTES = 65_536
 _TRANSCRIPT_CAP_HEADERS = {"X-Curie-Transcript-Max-Bytes": str(_STATE_VALUE_MAX_BYTES)}
@@ -45,9 +33,9 @@ _TRANSCRIPT_CAP_HEADERS = {"X-Curie-Transcript-Max-Bytes": str(_STATE_VALUE_MAX_
 def _isolated_boot_declarations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep host image and daemon declarations out of these prompt expectations."""
 
-    monkeypatch.setattr(
-        boot, "TOOL_MANIFEST_PATH", tmp_path / "tool-manifest.json", raising=False
-    )
+    from curie_runner import __main__ as boot
+
+    monkeypatch.setattr(boot, "TOOL_MANIFEST_PATH", tmp_path / "tool-manifest.json", raising=False)
     monkeypatch.delenv("DOCKER_HOST", raising=False)
     monkeypatch.delenv("DOCKER_PUBLISHED_HOST", raising=False)
 
@@ -60,6 +48,7 @@ def _assert_digest_marker(value: object, original: str) -> None:
 
 
 def test_turn_record_round_trip() -> None:
+    from curie_runner.history import TurnRecord
     rec = TurnRecord(
         user="what changed?", assistant="the deploy bumped v3", ts="2026-07-14T00:00:00+00:00"
     )
@@ -67,6 +56,12 @@ def test_turn_record_round_trip() -> None:
 
 
 def test_structured_turn_round_trip_preserves_tools_and_approval_context() -> None:
+    from curie_runner.history import (
+        ApprovalContext,
+        ConversationMessage,
+        HarnessReplayState,
+        TurnRecord,
+    )
     record = TurnRecord(
         user="deploy release",
         assistant="approval required",
@@ -121,6 +116,7 @@ def test_structured_turn_round_trip_preserves_tools_and_approval_context() -> No
 
 
 def test_legacy_turn_becomes_structured_user_assistant_messages() -> None:
+    from curie_runner.history import ConversationMessage, TurnRecord
     record = TurnRecord.from_dict(
         {"user": "old question", "assistant": "old answer", "ts": "2026-07-14T00:00:00Z"}
     )
@@ -132,6 +128,7 @@ def test_legacy_turn_becomes_structured_user_assistant_messages() -> None:
 
 
 def test_malformed_structured_turn_is_rejected_instead_of_falling_back_to_legacy() -> None:
+    from curie_runner.history import HistoryError, TurnRecord
     with pytest.raises(HistoryError, match="structured conversation messages"):
         TurnRecord.from_dict(
             {
@@ -143,6 +140,7 @@ def test_malformed_structured_turn_is_rejected_instead_of_falling_back_to_legacy
 
 
 def test_long_history_compacts_once_then_keeps_prefix_stable_until_next_boundary() -> None:
+    from curie_runner.history import TurnRecord, build_conversation_replay
     records = [
         TurnRecord(user=f"u{i}", assistant=f"a{i}", ts=f"2026-08-30T00:00:0{i}Z") for i in range(6)
     ]
@@ -171,6 +169,7 @@ def test_long_history_compacts_once_then_keeps_prefix_stable_until_next_boundary
 
 
 def test_changed_compacted_prefix_changes_summary_digest() -> None:
+    from curie_runner.history import TurnRecord, build_conversation_replay
     records = [TurnRecord(user=f"u{i}", assistant=f"a{i}") for i in range(6)]
     _, original = build_conversation_replay(records, max_turns=4, max_bytes=None)
     changed = list(records)
@@ -183,6 +182,7 @@ def test_changed_compacted_prefix_changes_summary_digest() -> None:
 
 
 def test_summary_digest_ignores_optional_harness_checkpoint_metadata() -> None:
+    from curie_runner.history import HarnessReplayState, TurnRecord, build_conversation_replay
     def records(entry_uuid: str) -> list[TurnRecord]:
         return [
             TurnRecord(
@@ -208,6 +208,8 @@ def test_summary_digest_ignores_optional_harness_checkpoint_metadata() -> None:
 def test_structured_resume_materializes_ordered_sdk_entries_without_rendering_text(
     tmp_path,
 ) -> None:
+    from curie_runner.adapter import build_structured_resume
+    from curie_runner.history import ConversationMessage
     messages = (
         ConversationMessage(role="user", content="run it"),
         ConversationMessage(
@@ -262,6 +264,8 @@ def test_structured_resume_materializes_ordered_sdk_entries_without_rendering_te
 
 
 def test_claude_native_checkpoint_is_restored_and_then_exports_only_a_delta(tmp_path) -> None:
+    from curie_runner.adapter import ClaudeAgentSession, build_options, build_structured_resume
+    from curie_runner.history import ConversationMessage, HarnessReplayState
     checkpoint = HarnessReplayState(
         harness="claude",
         kind="checkpoint",
@@ -321,10 +325,13 @@ def _prompt_snapshot(system_prompt: str) -> dict[str, object]:
     }
 
 
-_PRIOR_TURN = (
-    ConversationMessage(role="user", content="what can you do?"),
-    ConversationMessage(role="assistant", content=[{"type": "text", "text": "four things"}]),
-)
+def _prior_turn():
+    from curie_runner.history import ConversationMessage
+
+    return (
+        ConversationMessage(role="user", content="what can you do?"),
+        ConversationMessage(role="assistant", content=[{"type": "text", "text": "four things"}]),
+    )
 _PRIOR_NATIVE_USER = {
     "type": "user",
     "uuid": "entry-1",
@@ -336,6 +343,8 @@ _PRIOR_NATIVE_USER = {
 def test_native_checkpoint_under_another_system_prompt_replays_the_portable_prefix(
     tmp_path,
 ) -> None:
+    from curie_runner.adapter import build_structured_resume
+    from curie_runner.history import HarnessReplayState
     checkpoint = HarnessReplayState(
         harness="claude",
         kind="checkpoint",
@@ -343,7 +352,7 @@ def test_native_checkpoint_under_another_system_prompt_replays_the_portable_pref
     )
 
     resume = build_structured_resume(
-        _PRIOR_TURN,
+        _prior_turn(),
         curie_session_id="curie-thread-attachment",
         cwd=str(tmp_path),
         harness_replay=checkpoint,
@@ -357,10 +366,12 @@ def test_native_checkpoint_under_another_system_prompt_replays_the_portable_pref
     entries = anyio.run(resume.session_store.load, resume.session_key)
     assert entries is not None
     assert [entry["type"] for entry in entries] == ["user", "assistant"]
-    assert [entry["message"] for entry in entries] == [m.to_dict() for m in _PRIOR_TURN]
+    assert [entry["message"] for entry in entries] == [m.to_dict() for m in _prior_turn()]
 
 
 def test_native_checkpoint_under_this_system_prompt_is_restored(tmp_path) -> None:
+    from curie_runner.adapter import build_structured_resume
+    from curie_runner.history import HarnessReplayState
     checkpoint = HarnessReplayState(
         harness="claude",
         kind="checkpoint",
@@ -372,14 +383,14 @@ def test_native_checkpoint_under_this_system_prompt_is_restored(tmp_path) -> Non
                 "type": "assistant",
                 "uuid": "entry-2",
                 "timestamp": "1970-01-01T00:00:00.000Z",
-                "message": {"role": "assistant", "content": _PRIOR_TURN[1].content},
+                "message": {"role": "assistant", "content": _prior_turn()[1].content},
             },
             _prompt_snapshot("bundle prompt"),
         ),
     )
 
     resume = build_structured_resume(
-        _PRIOR_TURN,
+        _prior_turn(),
         curie_session_id="curie-thread-attachment",
         cwd=str(tmp_path),
         harness_replay=checkpoint,
@@ -391,6 +402,13 @@ def test_native_checkpoint_under_this_system_prompt_is_restored(tmp_path) -> Non
 
 
 def test_dropped_native_export_requests_a_fresh_adapter_checkpoint(tmp_path) -> None:
+    from curie_runner.adapter import ClaudeAgentSession, build_options, build_structured_resume
+    from curie_runner.history import (
+        ConversationMessage,
+        HarnessReplayState,
+        TurnRecord,
+        bound_turn_record,
+    )
     resume = build_structured_resume((), curie_session_id="curie-thread-bounded", cwd=str(tmp_path))
     assert resume.session_store is not None
     options = build_options(
@@ -431,8 +449,11 @@ def test_dropped_native_export_requests_a_fresh_adapter_checkpoint(tmp_path) -> 
 
 def test_runner_resets_native_export_after_bounded_state_api_write(tmp_path) -> None:
     from aci_protocol import Event, Final, SessionStatus, parse_ndjson_line
+    from aiohttp.test_utils import TestServer
     from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.adapter import ClaudeAgentSession, build_options, build_structured_resume
     from curie_runner.fake import FakeModelSession, default_turn
+    from curie_runner.history import HarnessReplayState, StateApiTranscriptStore
     from curie_runner.session import SessionRunner
 
     resume = build_structured_resume(
@@ -503,6 +524,7 @@ def test_runner_resets_native_export_after_bounded_state_api_write(tmp_path) -> 
 
 
 def test_replay_folds_native_checkpoint_and_deltas_but_drops_them_at_compaction() -> None:
+    from curie_runner.history import HarnessReplayState, TurnRecord, build_conversation_replay
     turns = [
         TurnRecord(
             user="u0",
@@ -538,6 +560,7 @@ def test_replay_folds_native_checkpoint_and_deltas_but_drops_them_at_compaction(
 
 
 def _over_bound_turn(tag: str, harness_replay: HarnessReplayState | None = None) -> TurnRecord:
+    from curie_runner.history import ConversationMessage, TurnRecord
     """One coding-shaped turn whose messages alone exceed the 16 KB replay bound."""
 
     return TurnRecord(
@@ -572,6 +595,12 @@ def _over_bound_turn(tag: str, harness_replay: HarnessReplayState | None = None)
 
 
 def test_bounded_middle_turn_breaks_native_checkpoint_delta_chain() -> None:
+    from curie_runner.history import (
+        HarnessReplayState,
+        TurnRecord,
+        bound_turn_record,
+        build_conversation_replay,
+    )
     checkpoint = TurnRecord(
         user="checkpoint request",
         assistant="checkpoint answer",
@@ -620,6 +649,7 @@ def test_bounded_middle_turn_breaks_native_checkpoint_delta_chain() -> None:
 
 
 def test_single_over_bound_turn_replays_plainly_without_a_summary() -> None:
+    from curie_runner.history import HarnessReplayState, build_conversation_replay
     """#2927: one turn cannot be compacted, so crossing the bound makes no summary.
 
     The old path built a SummaryRecord that compacted nothing and re-embedded
@@ -641,6 +671,7 @@ def test_single_over_bound_turn_replays_plainly_without_a_summary() -> None:
 
 
 def test_prior_summary_plus_one_over_bound_turn_makes_no_new_summary() -> None:
+    from curie_runner.history import SummaryRecord, build_conversation_replay
     prior = SummaryRecord(
         content="earlier work summarized",
         digest="d" * 64,
@@ -657,6 +688,7 @@ def test_prior_summary_plus_one_over_bound_turn_makes_no_new_summary() -> None:
 
 
 def test_summary_with_no_turns_over_the_bound_replays_the_summary_not_nothing() -> None:
+    from curie_runner.history import SummaryRecord, build_conversation_replay
     prior = SummaryRecord(
         content="long summary " + ("s" * 20_000),
         digest="e" * 64,
@@ -672,6 +704,7 @@ def test_summary_with_no_turns_over_the_bound_replays_the_summary_not_nothing() 
 
 
 def test_resolve_absent_ref_is_null_store() -> None:
+    from curie_runner.history import NullTranscriptStore, TurnRecord, resolve_history
     store = resolve_history(None, {})
     assert isinstance(store, NullTranscriptStore)
     assert anyio.run(store.load) == []
@@ -680,11 +713,13 @@ def test_resolve_absent_ref_is_null_store() -> None:
 
 
 def test_resolve_http_ref_is_state_store() -> None:
+    from curie_runner.history import StateApiTranscriptStore, resolve_history
     store = resolve_history("http://api:8000/agents/A/state/transcript/t1", {})
     assert isinstance(store, StateApiTranscriptStore)
 
 
 def test_resolve_unsupported_scheme_raises() -> None:
+    from curie_runner.history import HistoryError, resolve_history
     # An old SDK-resume id (or any non-http ref) is rejected loudly, not silently
     # dropped, so a misconfigured ref fails visibly at boot.
     with pytest.raises(HistoryError):
@@ -694,6 +729,8 @@ def test_resolve_unsupported_scheme_raises() -> None:
 
 
 def test_state_store_load_empty_is_empty() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import StateApiTranscriptStore
     app = CappedCasState().app()
 
     async def go() -> None:
@@ -706,6 +743,8 @@ def test_state_store_load_empty_is_empty() -> None:
 
 
 def test_state_store_append_then_load_round_trip() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import StateApiTranscriptStore, TurnRecord
     state = CappedCasState()
     app = state.app()
 
@@ -739,7 +778,9 @@ def test_state_store_append_errors_carry_only_the_http_status(
     status: int,
     error_type_name: str,
 ) -> None:
+    from aiohttp.test_utils import TestServer
     from curie_runner import history as history_module
+    from curie_runner.history import StateApiTranscriptStore, TurnRecord
 
     error_type = getattr(history_module, error_type_name)
     sensitive_body = (
@@ -775,6 +816,8 @@ def test_state_store_append_errors_carry_only_the_http_status(
 
 
 def test_state_store_load_error_carries_no_response_body() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import HistoryError, StateApiTranscriptStore
     sensitive_body = (
         "https://state.example.com/agents/A/state/transcript/private-key "
         "private transcript text token-PLACEHOLDER"
@@ -800,6 +843,15 @@ def test_state_store_load_error_carries_no_response_body() -> None:
 
 
 def test_oversized_first_turn_is_bounded_before_append_and_cold_replays_in_order() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import (
+        HISTORY_APPEND_RESERVE_BYTES,
+        ConversationMessage,
+        HarnessReplayState,
+        StateApiTranscriptStore,
+        TurnRecord,
+        build_conversation_replay,
+    )
     """The live-sized first record must fit before the state API sees it (#2271)."""
 
     from aci_protocol import Event, Final, SessionStatus, parse_ndjson_line
@@ -911,6 +963,7 @@ def test_oversized_first_turn_is_bounded_before_append_and_cold_replays_in_order
     app = state.app()
 
     async def go() -> None:
+        from curie_runner.history import TurnRecord
         async with TestServer(app) as server:
             key_url = str(server.make_url("/agents/A/state/transcript/t1"))
             session = ReplayExportingFake(script)
@@ -982,6 +1035,7 @@ def test_oversized_first_turn_is_bounded_before_append_and_cold_replays_in_order
 
 
 def test_irreducibly_large_turn_fails_durability_before_store_append(caplog) -> None:
+    from curie_runner.history import ConversationMessage, TurnRecord
     """Role/order overhead cannot be dropped merely to manufacture a small record."""
 
     from aci_protocol import Event, SessionStatus
@@ -1113,6 +1167,8 @@ def test_history_durability_failure_is_sticky_after_later_successful_append() ->
 
 
 def test_state_store_load_rejects_non_array() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import HistoryError, StateApiTranscriptStore
     app = web.Application()
 
     async def get_key(_request: web.Request) -> web.Response:
@@ -1134,6 +1190,8 @@ def test_state_store_load_rejects_non_array() -> None:
 
 
 def test_state_store_load_rejects_malformed_log_entry() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.history import HistoryError, StateApiTranscriptStore
     app = web.Application()
 
     async def get_key(_request: web.Request) -> web.Response:
@@ -1196,6 +1254,12 @@ class _BoundedRecordingStore(_RecordingStore):
         self.append_attempts = 0
 
     async def append(self, record: TurnRecord) -> bool:
+        from curie_runner.history import (
+            HISTORY_APPEND_RESERVE_BYTES,
+            HistoryCapacityError,
+            HistoryError,
+            bound_turn_record,
+        )
         try:
             bounded = bound_turn_record(
                 record,
@@ -1264,6 +1328,7 @@ def test_failed_transcript_append_fails_closed_for_runner_replacement() -> None:
 
     class FailingStore(_RecordingStore):
         async def append(self, record: TurnRecord) -> bool:
+            from curie_runner.history import HistoryError
             del record
             raise HistoryError("injected append failure")
 
@@ -1279,6 +1344,7 @@ def test_failed_transcript_append_fails_closed_for_runner_replacement() -> None:
 
 def test_accepted_steer_is_persisted_in_ordered_structured_history() -> None:
     from aci_protocol import Event
+    from curie_runner.sender_frame import frame_user_turn
 
     store = _RecordingStore()
     runner = _recording_runner(store)
@@ -1501,6 +1567,7 @@ def test_record_turn_swallows_store_failure() -> None:
             return []
 
         async def append(self, record: TurnRecord) -> bool:
+            from curie_runner.history import HistoryError
             raise HistoryError("state API unavailable")
 
     runner = SessionRunner(
@@ -1534,6 +1601,7 @@ def test_successful_turn_survives_transcript_store_failure() -> None:
             return []
 
         async def append(self, record: TurnRecord) -> bool:
+            from curie_runner.history import HistoryError
             self.append_attempts += 1
             raise HistoryError("state API unavailable")
 

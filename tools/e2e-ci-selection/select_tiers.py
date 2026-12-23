@@ -107,7 +107,7 @@ REGISTRY_PATH = ".github/e2e-selection.yaml"
 WORKFLOW_HEADER = "<header>"
 # Registry sections that never change what pytest runs on a pull request.
 NON_PYTEST_REGISTRY_SECTIONS = ("chart_scenarios", "ci_policy_tests")
-PYTEST_SHARDS = 6
+PYTEST_SHARDS = 12
 CHART_JOB = "e2e-cluster-chart-regressions"
 CHART_LEGS = ("chart", "upgrade", "workload-1", "workload-2")
 SCENARIO_SCRIPT = re.compile(r"^(?:charts/curie/ci|scripts)/[^\s]+\.sh(?:$|[;|&])")
@@ -1002,7 +1002,7 @@ def _pytest_plan(
     """Narrow a pull request's full scope to impact targets and plan its shards.
 
     Every other event, a run without pytest, or a registry without a
-    pytest_impact section keeps `scope` on all six shards at the full tier.
+    pytest_impact section keeps `scope` on all twelve shards at the full tier.
     """
     config = registry.pytest_impact
     if not pull_request:

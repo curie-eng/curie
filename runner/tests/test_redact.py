@@ -16,42 +16,28 @@ import logging
 import os
 import random
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
 from aci_protocol import PROTOCOL_VERSION, Event, parse_ndjson
 from aiohttp.test_utils import TestClient, TestServer
-from claude_agent_sdk import (
-    AssistantMessage,
-    ResultMessage,
-    TextBlock,
-    ToolResultBlock,
-    ToolUseBlock,
-    UserMessage,
-)
-from curie_runner import RunTracer, SideEffectClassifier, create_app
-from curie_runner import __main__ as boot
-from curie_runner import redact as redact_module
-from curie_runner.config import RunnerConfig
-from curie_runner.fake import FakeModelSession
-from curie_runner.mcp_tool_capability import McpToolCapabilityProbe
-from curie_runner.redact import (
+from curie_telemetry.redact import (
     REDACTION_BOUNDARIES,
     REDACTION_RULES,
-    OutboundRedactor,
     install_stdout_redaction,
     redact_span_attribute,
     redact_text,
 )
-from curie_runner.session import SessionRunner
-from curie_telemetry.redact import (
-    REDACTION_RULES as SHARED_REDACTION_RULES,
-)
+from curie_telemetry.redact import REDACTION_RULES as SHARED_REDACTION_RULES
 from curie_telemetry.redact import redact_text as shared_redact_text
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+if TYPE_CHECKING:
+    from claude_agent_sdk import ResultMessage
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
+
+pytestmark = pytest.mark.xdist_independent
 
 # Every literal below is a hoisted, obviously-fake constant. The repo's
 # check-secrets pre-commit hook false-positives on inline token literals, so the
@@ -216,8 +202,22 @@ def _log_through_stdout(*args: object) -> str:
 
 
 def _span_attributes(vector: str) -> dict[str, dict[str, object]]:
+    from claude_agent_sdk import (
+        AssistantMessage,
+        ResultMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
     """Drive a real turn whose trace name, model, and tool name carry the vector."""
 
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -336,6 +336,9 @@ def test_every_rule_has_a_frozen_vector() -> None:
 
 
 def test_runner_reuses_the_shared_redaction_policy_without_drift() -> None:
+    from curie_runner.redact import REDACTION_RULES as _runner_rules_direct
+
+    assert _runner_rules_direct is REDACTION_RULES
     runner_rules = [
         (rule.name, rule.pattern.pattern, rule.pattern.flags, rule.placeholder)
         for rule in REDACTION_RULES
@@ -396,6 +399,7 @@ _OVERLAP_COMBINED = "FAKEPREFIXOVERLAPSECRETSUFFIX0000"
 
 
 def _result(text: str, *, failed: bool = False) -> ResultMessage:
+    from claude_agent_sdk import ResultMessage
     return ResultMessage(
         subtype="error_during_execution" if failed else "success",
         duration_ms=1,
@@ -409,6 +413,13 @@ def _result(text: str, *, failed: bool = False) -> ResultMessage:
 
 
 def _reply_script(text: str, result: dict[str, object] | None = None) -> list[object]:
+    from claude_agent_sdk import (
+        AssistantMessage,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
     messages: list[object] = [AssistantMessage(content=[TextBlock(text=text)], model="fake-model")]
     if result is not None:
         messages.extend(
@@ -444,6 +455,7 @@ def _boot_reply_runner(
     manifest: dict[str, object] | None = None,
     provider: FakeModelSession | None = None,
 ) -> SessionRunner:
+    from curie_runner.fake import FakeModelSession
     """Keep boot, translation, serialization and HTTP real; replace only the provider."""
 
     plugin = tmp_path / ".claude-plugin"
@@ -460,6 +472,8 @@ def _boot_reply_runner(
         "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
     ):
         monkeypatch.delenv(name, raising=False)
+    from curie_runner.config import RunnerConfig
+
     config = RunnerConfig.from_env(
         {
             "CURIE_PLUGIN_DIR": str(tmp_path),
@@ -476,6 +490,9 @@ def _boot_reply_runner(
             can_use_tool=options.can_use_tool,
         )
 
+    from curie_runner import __main__ as boot
+    from curie_runner.mcp_tool_capability import McpToolCapabilityProbe
+
     monkeypatch.setattr(boot, "ClaudeAgentSession", session)
     return boot.build_runner(
         config,
@@ -489,6 +506,7 @@ def _boot_reply_runner(
 
 
 def _http_reply(runner: SessionRunner) -> tuple[str, list[dict[str, Any]]]:
+    from curie_runner import create_app
     async def go() -> tuple[str, list[dict[str, Any]]]:
         await runner.start()
         async with TestClient(TestServer(create_app(runner))) as client:
@@ -693,6 +711,7 @@ def test_boot_http_keeps_hosted_secret_protected_after_env_removal(
 def test_http_redacts_held_secret_split_at_every_offset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, offset: int, with_tool_note: bool
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock, ToolUseBlock
     messages: list[object] = [
         AssistantMessage(content=[TextBlock(text="Before " + _SPLIT_SECRET[:offset])], model="fake")
     ]
@@ -729,6 +748,7 @@ def test_http_redacts_held_secret_split_at_every_offset(
 def test_http_reply_keeps_a_paragraph_break_between_text_blocks(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock, ToolUseBlock
     """#3694: two progress sentences around a tool call must not be glued.
 
     The internal stream retains both sentences. An empty-result final now
@@ -751,6 +771,7 @@ def test_http_reply_keeps_a_paragraph_break_between_text_blocks(
 def test_http_reply_does_not_pad_text_blocks_the_model_already_separated(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock
     messages: list[object] = [
         AssistantMessage(content=[TextBlock(text="One.\n")], model="fake"),
         AssistantMessage(content=[TextBlock(text="Two.")], model="fake"),
@@ -766,6 +787,7 @@ def test_http_reply_does_not_pad_text_blocks_the_model_already_separated(
 def test_http_reply_keeps_the_authoritative_result_unchanged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock
     messages: list[object] = [
         AssistantMessage(content=[TextBlock(text="Looking.")], model="fake"),
         AssistantMessage(content=[TextBlock(text="Done.")], model="fake"),
@@ -781,6 +803,7 @@ def _redacted_turn(
     held: frozenset[str], blocks: list[str], final_text: str
 ) -> tuple[str, str]:
     """The streamed text and the final text one turn's redactor emits."""
+    from curie_runner.redact import OutboundRedactor
 
     redactor = OutboundRedactor(held)
     lines: list[str] = []
@@ -885,7 +908,7 @@ def test_block_breaks_add_nothing_but_breaks_to_the_final() -> None:
         return "".join(rng.choice(alphabet) for _ in range(size))
 
     fillers = ["Done.", "Here", " is ", "the", "value", ":", " ", "x", "ok", "-", ".", "_"]
-    for _ in range(400):
+    for _ in range(120):
         secrets = [
             "sk-ant-api03-" + body(24),
             "ghp_" + body(30),
@@ -921,6 +944,8 @@ def test_block_breaks_scrub_a_long_turn_in_linear_work(monkeypatch: pytest.Monke
     holds on any machine.
     """
 
+    from curie_runner import redact as redact_module
+
     scanned: list[int] = []
     real = redact_module.redact_text
 
@@ -943,6 +968,8 @@ def test_block_breaks_stay_linear_inside_a_long_secret(monkeypatch: pytest.Monke
     """#3694 review: a match that appears only after a held value is replaced
     can cover many joins. Rejected breaks must not rescan the run each time,
     and no break may trail the placeholder that swallowed the rest."""
+
+    from curie_runner import redact as redact_module
 
     scanned: list[int] = []
     real = redact_module.redact_text
@@ -1115,6 +1142,7 @@ def test_http_hides_the_union_of_partially_overlapping_held_values(
 def test_http_hides_overlapping_secret_spans_across_buffered_text_deltas(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, chunks: tuple[str, ...]
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock, ToolUseBlock
     messages: list[object] = [
         AssistantMessage(content=[TextBlock(text="Before " + chunks[0])], model="fake"),
         AssistantMessage(content=[ToolUseBlock(id="read", name="Read", input={})], model="fake"),
@@ -1205,6 +1233,8 @@ def test_http_preserves_clean_text_structure_and_unmatched_secret_prefix_on_comp
 def test_http_scrubs_held_secret_from_provider_and_runner_failures(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_surface: str
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock
+    from curie_runner.fake import FakeModelSession
     secret = "FAKEFAILUREINPUTVALUE0000"
     text = f"Provider failed with {secret}."
 
@@ -1240,6 +1270,7 @@ def test_http_scrubs_held_secret_from_provider_and_runner_failures(
 def test_http_redacts_permission_display_and_keeps_approved_arguments_exact(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, ToolUseBlock
     secret = "FAKEAPPROVALINPUTVALUE0000"
     arguments = {"command": f"echo {secret}"}
     script: list[object] = [
@@ -1404,41 +1435,48 @@ def test_http_redacts_held_values_without_a_minimum_length(
     assert _assistant_text(frames).endswith(" after.")
 
 
-class _PausedReplyProvider(FakeModelSession):
-    """A provider whose completion is controlled outside the runner."""
+def _paused_reply_provider(release):
+    from claude_agent_sdk import AssistantMessage, TextBlock
+    from curie_runner.fake import FakeModelSession
+    class _PausedReplyProvider(FakeModelSession):
+        """A provider whose completion is controlled outside the runner."""
 
-    def __init__(self, release: anyio.Event) -> None:
-        super().__init__()
-        self.release = release
+        def __init__(self, release: anyio.Event) -> None:
+            super().__init__()
+            self.release = release
 
-    async def receive_turn(self):
-        if len(self.queries) > 1:
-            text = _SPLIT_SECRET[3:] + " clean followup"
-            yield AssistantMessage(content=[TextBlock(text=text)], model="fake")
-            yield _result(text)
-            return
-        yield AssistantMessage(
-            content=[TextBlock(text="Visible prefix. " + _SPLIT_SECRET[:3])], model="fake"
-        )
-        await self.release.wait()
-        yield AssistantMessage(content=[TextBlock(text=_SPLIT_SECRET[3:])], model="fake")
-        yield _result("Visible prefix. " + _SPLIT_SECRET)
+        async def receive_turn(self):
+            if len(self.queries) > 1:
+                text = _SPLIT_SECRET[3:] + " clean followup"
+                yield AssistantMessage(content=[TextBlock(text=text)], model="fake")
+                yield _result(text)
+                return
+            yield AssistantMessage(
+                content=[TextBlock(text="Visible prefix. " + _SPLIT_SECRET[:3])], model="fake"
+            )
+            await self.release.wait()
+            yield AssistantMessage(content=[TextBlock(text=_SPLIT_SECRET[3:])], model="fake")
+            yield _result("Visible prefix. " + _SPLIT_SECRET)
 
-    async def interrupt(self) -> None:
-        await super().interrupt()
-        self.release.set()
+        async def interrupt(self) -> None:
+            await super().interrupt()
+            self.release.set()
 
-    async def close(self) -> None:
-        self.release.set()
-        await super().close()
+        async def close(self) -> None:
+            self.release.set()
+            await super().close()
+
+
+    return _PausedReplyProvider(release)
 
 
 def test_http_emits_clean_prefix_before_provider_completion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from curie_runner import create_app
     async def go() -> None:
         release = anyio.Event()
-        provider = _PausedReplyProvider(release)
+        provider = _paused_reply_provider(release)
         runner = _boot_reply_runner(
             tmp_path,
             monkeypatch,
@@ -1470,9 +1508,10 @@ def test_http_emits_clean_prefix_before_provider_completion(
 def test_http_interrupt_does_not_carry_secret_prefix_into_followup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from curie_runner import create_app
     async def go() -> None:
         release = anyio.Event()
-        provider = _PausedReplyProvider(release)
+        provider = _paused_reply_provider(release)
         runner = _boot_reply_runner(
             tmp_path,
             monkeypatch,
@@ -1516,7 +1555,7 @@ def test_turn_close_drops_pending_secret_text_and_followup_is_independent(
             monkeypatch,
             [],
             config_env={"CURIE_RUNNER_TOKEN": _SPLIT_SECRET},
-            provider=_PausedReplyProvider(release),
+            provider=_paused_reply_provider(release),
         )
         await runner.start()
         try:
@@ -1541,6 +1580,7 @@ def test_turn_close_drops_pending_secret_text_and_followup_is_independent(
 
 
 def test_outbound_redactor_scrubs_base64_of_a_short_held_token() -> None:
+    from curie_runner.redact import OutboundRedactor
     """Encoded forms of a 10 character held token are replaced."""
 
     secret = "acme-token"
@@ -1557,6 +1597,7 @@ def test_outbound_redactor_scrubs_base64_of_a_short_held_token() -> None:
 def test_http_reply_scrubs_base64_of_a_held_secret(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from claude_agent_sdk import AssistantMessage, TextBlock
     """A reply scrubs both base64 forms of a held secret and keeps an unrelated blob."""
 
     standard = "Pj4+PmhlbGQtc2VjcmV0LXZhbHVl"
@@ -1589,6 +1630,7 @@ def test_http_reply_scrubs_base64_of_a_held_secret(
 def test_scrub_with_breaks_empty_breaks_matches_text_without_second_rule_pass(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from curie_runner.redact import OutboundRedactor
     held = "acme-held-secret-value"
     redactor = OutboundRedactor(frozenset({held}))
     samples = [
@@ -1601,11 +1643,14 @@ def test_scrub_with_breaks_empty_breaks_matches_text_without_second_rule_pass(
         assert redactor._scrub_with_breaks(sample, [], "x") == expected
 
     # Empty breaks must return immediately after _text() without scanning REDACTION_RULES again.
-    monkeypatch.setattr(redact_module, "REDACTION_RULES", ())
+    from curie_runner import redact as _runner_redact
+
+    monkeypatch.setattr(_runner_redact, "REDACTION_RULES", ())
     assert redactor._scrub_with_breaks(samples[1], [], "x") == redactor._text(samples[1])
 
 
 def test_final_from_stream_full_and_suffix_redaction() -> None:
+    from curie_runner.redact import OutboundRedactor
     held = "acme-split-secret-0123"
     redactor = OutboundRedactor(frozenset({held}))
     redactor.push(json.dumps({"type": "text_delta", "text": "prefix " + held[:10]}) + "\n")

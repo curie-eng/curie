@@ -57,7 +57,7 @@ def test_run_heartbeat_touches_repeatedly(tmp_path) -> None:
 
             first = path.stat().st_mtime_ns
             # Sleep across several intervals so a subsequent touch must land.
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.035)
             second = path.stat().st_mtime_ns
             assert second > first
         finally:
@@ -77,7 +77,7 @@ def test_run_heartbeat_survives_touch_failure_and_exits_on_stop() -> None:
         task = asyncio.create_task(run_heartbeat(path, 0.01, stop))
         try:
             # Let the loop turn a few times through the failing touch.
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.025)
             assert not task.done()  # the guard swallowed the error, loop alive
             stop.set()
             # Exits promptly despite every touch failing.

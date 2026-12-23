@@ -191,34 +191,64 @@ fn convergence_timeout_secs() -> u64 {
     convergence_timeout_secs_from(raw.as_deref())
 }
 
+const DEFAULT_CAPTURE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_OBSERVATION_TIMEOUT_SECS: u64 = 30;
+#[cfg(debug_assertions)]
+const BARRIER_ENV: &str = "CURIE_CONVERGENCE_BARRIER";
+#[cfg(debug_assertions)]
+const BARRIER_CAPTURE_TIMEOUT_SECS: u64 = 45;
+#[cfg(debug_assertions)]
+const BARRIER_OBSERVATION_TIMEOUT_SECS: u64 = 60;
+
+fn capture_timeout_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(BARRIER_ENV).is_some() {
+        return BARRIER_CAPTURE_TIMEOUT_SECS;
+    }
+    DEFAULT_CAPTURE_TIMEOUT_SECS
+}
+
+fn observation_timeout_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(BARRIER_ENV).is_some() {
+        return BARRIER_OBSERVATION_TIMEOUT_SECS;
+    }
+    DEFAULT_OBSERVATION_TIMEOUT_SECS
+}
+
 #[derive(Clone, Copy)]
 struct Deadlines {
-    observation: Instant,
+    observation: (Instant, u64),
     convergence: Option<(Instant, u64)>,
 }
 
 impl Deadlines {
     fn outer(self) -> (Instant, String) {
+        let (observation, obs_secs) = self.observation;
         match self.convergence {
-            Some((deadline, secs)) if deadline <= self.observation => (
+            Some((deadline, secs)) if deadline <= observation => (
                 deadline,
                 format!("post-Helm convergence timed out after {secs} seconds"),
             ),
             _ => (
-                self.observation,
-                "convergence observation timed out after 30 seconds".to_owned(),
+                observation,
+                format!("convergence observation timed out after {obs_secs} seconds"),
             ),
         }
     }
 }
 
 async fn capture(command: OpsCommand, description: &str, deadlines: Deadlines) -> Result<String> {
-    let inner = Instant::now() + Duration::from_secs(10);
+    let capture_secs = capture_timeout_secs();
+    let inner = Instant::now() + Duration::from_secs(capture_secs);
     let (outer, message) = deadlines.outer();
     let (deadline, message) = if outer <= inner {
         (outer, message)
     } else {
-        (inner, format!("{description} timed out after 10 seconds"))
+        (
+            inner,
+            format!("{description} timed out after {capture_secs} seconds"),
+        )
     };
     let (command, _secret_files) = command
         .materialize_secret_files()
@@ -1207,8 +1237,12 @@ async fn observe_pinned(
     manifest_cache: Option<&mut ManifestCache>,
     in_wait_loop: bool,
 ) -> Result<Observation> {
+    let observation_secs = observation_timeout_secs();
     let deadlines = Deadlines {
-        observation: Instant::now() + Duration::from_secs(30),
+        observation: (
+            Instant::now() + Duration::from_secs(observation_secs),
+            observation_secs,
+        ),
         convergence,
     };
     let result = observe_inner(
@@ -1467,7 +1501,10 @@ mod timestamp_tests {
 
         let now = Instant::now();
         let default_deadlines = Deadlines {
-            observation: now + Duration::from_secs(30),
+            observation: (
+                now + Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
+                DEFAULT_OBSERVATION_TIMEOUT_SECS,
+            ),
             convergence: Some((
                 now + Duration::from_secs(10),
                 DEFAULT_CONVERGENCE_TIMEOUT_SECS,
@@ -1478,7 +1515,10 @@ mod timestamp_tests {
             "post-Helm convergence timed out after 300 seconds"
         );
         let short_deadlines = Deadlines {
-            observation: now + Duration::from_secs(30),
+            observation: (
+                now + Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
+                DEFAULT_OBSERVATION_TIMEOUT_SECS,
+            ),
             convergence: Some((now + Duration::from_secs(7), 7)),
         };
         assert_eq!(
@@ -1677,11 +1717,9 @@ import os
 import socket
 import subprocess
 import sys
-import time
 
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-started = time.monotonic()
 event = ''
 if tool == 'helm' and args[:1] == ['status']:
     event = 'status'
@@ -1691,16 +1729,20 @@ if tool == 'kubectl' and args[:2] == ['get', 'deployments,statefulsets,daemonset
 def barrier(phase):
     if event:
         host, port = os.environ['CURIE_CONVERGENCE_BARRIER'].split(':')
-        with socket.create_connection((host, int(port)), timeout=7) as sock:
-            remaining = max(0.001, 8 - (time.monotonic() - started))
-            sock.settimeout(min(7, remaining))
-            sock.sendall((event + ':' + phase + ':' + str(remaining) + '\n').encode())
+        wait_budget = 30.0
+        with socket.create_connection((host, int(port)), timeout=wait_budget) as sock:
+            sock.settimeout(wait_budget)
+            sock.sendall((event + ':' + phase + ':' + str(wait_budget) + '\n').encode())
             if sock.recv(1) != b'+':
                 raise RuntimeError('convergence barrier closed')
 
 barrier('before')
-result = subprocess.run([os.environ['CURIE_CONVERGENCE_REAL_' + tool.upper()], *args],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    result = subprocess.run([os.environ['CURIE_CONVERGENCE_REAL_' + tool.upper()], *args],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+except subprocess.TimeoutExpired:
+    sys.stderr.write(f'{tool} timed out after 10 seconds\n')
+    sys.exit(124)
 barrier('after')
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
@@ -2597,6 +2639,7 @@ sys.exit(result.returncode)
 
     struct Permit {
         stream: Option<TcpStream>,
+        budget: Duration,
         deadline: Instant,
     }
 
@@ -2613,7 +2656,8 @@ sys.exit(result.returncode)
         fn resume(mut self) -> Result<()> {
             anyhow::ensure!(
                 Instant::now() < self.deadline,
-                "fixture barrier exceeded 6.5 seconds; preserve the ten-second capture budget"
+                "fixture barrier exceeded {:.1} seconds; preserve the capture barrier budget",
+                self.budget.as_secs_f64()
             );
             acknowledge(self.stream.take().unwrap())
         }
@@ -2653,7 +2697,7 @@ sys.exit(result.returncode)
         }
 
         fn pause(&mut self, kind: &str, ordinal: usize, phase: &str) -> Result<Permit> {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Some((event, stream)) = self.event()? {
                     let mut fields = event.split(':');
@@ -2666,9 +2710,11 @@ sys.exit(result.returncode)
                         *count += 1;
                     }
                     if observed_kind == kind && *count == ordinal && observed_phase == phase {
+                        let budget = Duration::from_secs_f64(remaining.min(25.0));
                         return Ok(Permit {
                             stream: Some(stream),
-                            deadline: Instant::now() + Duration::from_secs_f64(remaining.min(6.5)),
+                            budget,
+                            deadline: Instant::now() + budget,
                         });
                     }
                     acknowledge(stream)?;
@@ -2680,6 +2726,57 @@ sys.exit(result.returncode)
                 thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn barrier_budget_is_independent_of_command_duration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let forwarder = dir.path().join("kubectl");
+        std::fs::write(&forwarder, FORWARDER)?;
+        std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o700))?;
+
+        let real_kubectl = dir.path().join("real-kubectl");
+        std::fs::write(
+            &real_kubectl,
+            "#!/bin/sh\nsleep 3\nprintf '{\"items\":[]}\\n'\n",
+        )?;
+        std::fs::set_permissions(&real_kubectl, std::fs::Permissions::from_mode(0o700))?;
+
+        let mut barrier = Barrier::new()?;
+        let mut command = Command::new(&forwarder);
+        command
+            .args([
+                "get",
+                "deployments,statefulsets,daemonsets,pods,jobs",
+                "-n",
+                "default",
+                "-o",
+                "json",
+            ])
+            .env(
+                "CURIE_CONVERGENCE_BARRIER",
+                barrier.listener.local_addr()?.to_string(),
+            )
+            .env("CURIE_CONVERGENCE_REAL_KUBECTL", &real_kubectl);
+
+        let mut process = Process::spawn(command)?;
+        let permit = barrier.pause("workloads", 1, "after")?;
+        anyhow::ensure!(
+            permit.remaining() > Duration::from_secs(20),
+            "post-command barrier budget must not shrink by command duration: {:?}",
+            permit.remaining()
+        );
+        // Hold past the former 6.5s wall-clock cap to confirm the independent barrier budget.
+        thread::sleep(Duration::from_millis(7500));
+        permit.resume()?;
+
+        let output = process.wait(Duration::from_secs(5))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "forwarder failed after post-command pause: {}",
+            stderr_tail(&output.stderr)
+        );
+        Ok(())
     }
 
     #[test]

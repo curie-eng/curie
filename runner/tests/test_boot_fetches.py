@@ -18,16 +18,16 @@ import pytest
 from aci_protocol import ErrorEvent, Final, SessionStatus, parse_ndjson
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from curie_runner import __main__ as boot
-from curie_runner.config import RunnerConfig
-from curie_runner.history import HistoryError, TurnRecord, build_conversation_replay
-from curie_runner.mcp_tool_capability import probe_mcp_tool_capability
-from curie_runner.memory import MemoryError, MemoryRecord, format_memory_preamble
-from curie_runner.server import create_app
+
+pytestmark = pytest.mark.xdist_independent
+
+def _boot():
+    from curie_runner import __main__ as boot
+    return boot
 
 _BUDGET = '{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}'
 _SERVER = Path(__file__).parent / "fixtures" / "mcp_tool_capability_server.py"
-_DELAY = 1.5
+_DELAY = 0.005
 _TRANSCRIPT_CAP_HEADERS = {"X-Curie-Transcript-Max-Bytes": "65536"}
 _BOOT_FETCH_ENDPOINTS = frozenset({"memory", "history", "mcp"})
 
@@ -180,7 +180,9 @@ def _state_app(
     return app
 
 
-def _config(plugin_dir: Path, *, memory_ref: str, history_ref: str) -> RunnerConfig:
+def _config(plugin_dir: Path, *, memory_ref: str, history_ref: str):
+    from curie_runner.config import RunnerConfig
+
     return RunnerConfig.from_env(
         {
             "CURIE_PLUGIN_DIR": str(plugin_dir),
@@ -198,10 +200,10 @@ async def _run_fetches(
     plugin_dir: Path,
     *,
     fake_model: bool = False,
-) -> boot._BootFetches:
+) -> Any:
     memory_ref = str(server.make_url("/agents/A/state/memory"))
     history_ref = str(server.make_url("/agents/A/state/transcript/t1"))
-    return await boot._load_boot_fetches(
+    return await _boot()._load_boot_fetches(
         _config(plugin_dir, memory_ref=memory_ref, history_ref=history_ref),
         fake_model,
         None,
@@ -232,9 +234,13 @@ def test_boot_fetches_overlap_three_delayed_endpoints(tmp_path: Path) -> None:
             try:
                 fetches = await _run_fetches(server, plugin_dir)
                 rendezvous.assert_overlap()
+                from curie_runner.memory import MemoryRecord, format_memory_preamble
+
                 assert fetches.memory_preamble == format_memory_preamble(
                     [MemoryRecord.from_dict(_MEMORY_ITEM)]
                 )
+                from curie_runner.history import TurnRecord, build_conversation_replay
+
                 expected_replay, _summary = build_conversation_replay(
                     [TurnRecord.from_dict(_HISTORY_ITEM)]
                 )
@@ -260,8 +266,10 @@ def test_boot_fetches_match_sequential_same_inputs(tmp_path: Path) -> None:
                 memory_ref=str(server.make_url("/agents/A/state/memory")),
                 history_ref=str(server.make_url("/agents/A/state/transcript/t1")),
             )
-            memory_store, memory_preamble = await boot._load_memory(config)
-            history_store, conversation_replay, _capped = await boot._load_history(config)
+            memory_store, memory_preamble = await _boot()._load_memory(config)
+            history_store, conversation_replay, _capped = await _boot()._load_history(config)
+            from curie_runner.mcp_tool_capability import probe_mcp_tool_capability
+
             capability = await probe_mcp_tool_capability(plugin_dir, {}, None)
             assert concurrent.memory_preamble == memory_preamble
             assert concurrent.conversation_replay == conversation_replay
@@ -283,6 +291,8 @@ def test_boot_fetches_memory_failure_degrades_independently(
     caplog.set_level(logging.WARNING, logger="curie_runner")
 
     async def go() -> None:
+        from curie_runner.history import TurnRecord, build_conversation_replay
+
         async with TestServer(app) as server:
             fetches = await _run_fetches(server, plugin_dir)
             assert fetches.memory_preamble is None
@@ -316,6 +326,8 @@ def test_boot_fetches_history_failure_fails_loud(
     caplog.set_level(logging.ERROR, logger="curie_runner")
 
     async def go() -> None:
+        from curie_runner.history import HistoryError
+
         async with TestServer(app) as server:
             with pytest.raises(BaseExceptionGroup) as caught:
                 await _run_fetches(server, plugin_dir)
@@ -372,6 +384,8 @@ def _capped_history_app(
 
 
 def _compactable_records() -> list[dict[str, Any]]:
+    from curie_runner.history import TurnRecord, build_conversation_replay
+
     records = [
         TurnRecord(
             user=f"question {index}",
@@ -415,20 +429,22 @@ def test_boot_summary_capacity_failure_serves_the_append_path_refusal(
     async def reject_probe(*args: object, **kwargs: object) -> object:
         raise AssertionError("fake model boot must not start connector tools")
 
-    monkeypatch.setattr(boot, "probe_mcp_tool_capability", reject_probe)
+    monkeypatch.setattr(_boot(), "probe_mcp_tool_capability", reject_probe)
     caplog.set_level(logging.INFO, logger="curie_runner")
     token = "t" * 40
 
     async def go() -> list[list[object]]:
+        from curie_runner import create_app
+
         async with TestServer(app) as state_server:
             config = _config(
                 plugin_dir,
                 memory_ref=str(state_server.make_url("/agents/A/state/memory")),
                 history_ref=str(state_server.make_url("/agents/A/state/transcript/t1")),
             )
-            fetches = await boot._load_boot_fetches(config, True, None)
+            fetches = await _boot()._load_boot_fetches(config, True, None)
             assert fetches.history_capacity_exceeded is True
-            runner = boot.build_runner(
+            runner = _boot().build_runner(
                 config,
                 fake_model=True,
                 memory_store=fetches.memory_store,
@@ -495,7 +511,7 @@ def test_boot_summary_non_capacity_failure_stays_fatal(
     async def reject_probe(*args: object, **kwargs: object) -> object:
         raise AssertionError("fake model boot must not start connector tools")
 
-    monkeypatch.setattr(boot, "probe_mcp_tool_capability", reject_probe)
+    monkeypatch.setattr(_boot(), "probe_mcp_tool_capability", reject_probe)
 
     async def go() -> None:
         async with TestServer(app) as server:
@@ -505,7 +521,7 @@ def test_boot_summary_non_capacity_failure_stays_fatal(
                 history_ref=str(server.make_url("/agents/A/state/transcript/t1")),
             )
             with pytest.raises(BaseExceptionGroup) as caught:
-                await boot._load_boot_fetches(config, True, None)
+                await _boot()._load_boot_fetches(config, True, None)
             assert "configured structured history could not be loaded" in repr(
                 caught.value
             )
@@ -522,6 +538,9 @@ def test_boot_fetches_probe_failure_degrades_independently(tmp_path: Path) -> No
     app = _state_app(memory_value=[_MEMORY_ITEM], history_value=[_HISTORY_ITEM])
 
     async def go() -> None:
+        from curie_runner.history import TurnRecord, build_conversation_replay
+        from curie_runner.memory import MemoryRecord, format_memory_preamble
+
         async with TestServer(app) as server:
             fetches = await _run_fetches(server, plugin_dir)
             assert fetches.memory_preamble == format_memory_preamble(
@@ -547,8 +566,10 @@ def test_boot_fetches_bad_memory_ref_fails_visibly(tmp_path: Path) -> None:
     )
 
     async def go() -> None:
+        from curie_runner.memory import MemoryError
+
         with pytest.raises(MemoryError, match="unsupported CURIE_MEMORY_REF scheme"):
-            await boot._load_boot_fetches(config, False, None)
+            await _boot()._load_boot_fetches(config, False, None)
 
     anyio.run(go)
 
@@ -573,7 +594,7 @@ def test_boot_fetches_diagnoses_empty_expansion_on_fake_model_without_probing(
     async def boom(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("fake-model must not HTTP-probe a connector")
 
-    monkeypatch.setattr(boot, "probe_mcp_tool_capability", boom)
+    monkeypatch.setattr(_boot(), "probe_mcp_tool_capability", boom)
     app = _state_app(memory_value=[_MEMORY_ITEM], history_value=[_HISTORY_ITEM])
 
     async def go() -> None:
@@ -583,7 +604,7 @@ def test_boot_fetches_diagnoses_empty_expansion_on_fake_model_without_probing(
                 memory_ref=str(server.make_url("/agents/A/state/memory")),
                 history_ref=str(server.make_url("/agents/A/state/transcript/t1")),
             )
-            fetches = await boot._load_boot_fetches(config, True, {"GITHUB_TOKEN": ""})
+            fetches = await _boot()._load_boot_fetches(config, True, {"GITHUB_TOKEN": ""})
             assert fetches.mcp_capability is None
             assert fetches.connector_failures
             assert fetches.connector_failures[0].connector == "github"
@@ -628,6 +649,8 @@ def test_the_capability_probe_derives_the_caller_header_too(
     app = _state_app(memory_value=[_MEMORY_ITEM], history_value=[_HISTORY_ITEM])
 
     async def go() -> None:
+        from curie_runner.config import RunnerConfig
+
         async with TestServer(app) as server:
             config = RunnerConfig.from_env(
                 {
@@ -643,7 +666,7 @@ def test_the_capability_probe_derives_the_caller_header_too(
                     "CURIE_CONNECTOR_CALLER_TOKEN": "cct.payload.signature",
                 }
             )
-            fetches = await boot._load_boot_fetches(config, True, None)
+            fetches = await _boot()._load_boot_fetches(config, True, None)
             assert [
                 (failure.connector, failure.credential_names)
                 for failure in fetches.connector_failures

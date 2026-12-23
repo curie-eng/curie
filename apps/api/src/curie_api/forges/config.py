@@ -543,13 +543,44 @@ class RequiredCheckConfig(_Model):
         return value
 
 
+class DelegatedProofConfig(_Model):
+    """How sandbox-delegated verification is proven on a pull request (#6416).
+
+    ``deep_label`` names this repository's pull request label that triggers
+    its scoped delegated-test workflow; the factory applies it before reading
+    checks. ``jobs`` are that workflow's job check names. Delegated proof is
+    every listed job passing as a native job of one run on the head commit,
+    so a repository declares the complete set its delegation relies on.
+    """
+
+    deep_label: str = Field(min_length=1)
+    jobs: tuple[str, ...]
+
+    @field_validator("deep_label")
+    @classmethod
+    def check_deep_label(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("a deep label must be non-blank")
+        return value
+
+    @field_validator("jobs")
+    @classmethod
+    def check_jobs(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        if not value or not all(job.strip() for job in value) or _duplicates(value):
+            raise ValueError("delegated proof jobs must be unique non-blank check names")
+        return value
+
+
 class CiPolicyConfig(_Model):
     """Per-repository CI policy, keyed on normalized check keys (ADR 0197
     consequence 7). ``metadata_rerun_keys`` are the checks a metadata-only edit
-    reruns, so only their fresh results judge a metadata revision."""
+    reruns, so only their fresh results judge a metadata revision.
+    ``delegated_proof``, when set, is the only accepted proof shape for rows
+    sandbox verification delegated to CI (#6416)."""
 
     required: RequiredCheckConfig | None = None
     metadata_rerun_keys: tuple[str, ...] = ()
+    delegated_proof: DelegatedProofConfig | None = None
 
     @field_validator("metadata_rerun_keys")
     @classmethod

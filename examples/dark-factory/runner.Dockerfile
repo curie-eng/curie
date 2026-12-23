@@ -63,7 +63,7 @@ RUN set -eu; \
         arm64) target=aarch64-unknown-linux-gnu; sha256=b2e33d7c72de7ade0ff7b3a948ac37516b24f8a836b7a8870c1f634a94be9de9 ;; \
         *) echo "unsupported cargo-nextest architecture" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}/cargo-nextest-${version}-${target}.tar.gz" -o /tmp/cargo-nextest.tar.gz; \
+    curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 --retry-all-errors "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${version}/cargo-nextest-${version}-${target}.tar.gz" -o /tmp/cargo-nextest.tar.gz; \
     echo "${sha256}  /tmp/cargo-nextest.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/cargo-nextest.tar.gz -C /usr/local/cargo/bin cargo-nextest; \
     rm /tmp/cargo-nextest.tar.gz
@@ -79,9 +79,23 @@ RUN set -eu; \
         arm64) sha256=4c29e286b279d170fa048ddfc3e4e83dcd069ca9c52102766ba672d7149e694d ;; \
         *) echo "unsupported helm architecture: ${arch}" >&2; exit 1 ;; \
     esac; \
-    curl -fsSL "https://get.helm.sh/helm-v${version}-linux-${arch}.tar.gz" -o /tmp/helm.tar.gz; \
+    curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-delay 2 --retry-all-errors "https://get.helm.sh/helm-v${version}-linux-${arch}.tar.gz" -o /tmp/helm.tar.gz; \
     echo "${sha256}  /tmp/helm.tar.gz" | sha256sum -c -; \
     tar -xzf /tmp/helm.tar.gz -C /tmp "linux-${arch}/helm"; \
     install -m 0755 "/tmp/linux-${arch}/helm" /usr/local/bin/helm; \
     rm -rf /tmp/helm.tar.gz "/tmp/linux-${arch}"
+# Playwright Chromium for UI E2E checks under the read-only rootfs. Stored
+# outside ${HOME} because the sandbox mounts an emptyDir over the home
+# directory. Pinned to the Playwright versions on the active release branches
+# (next: 1.65.2, main: 1.66.0) so both target bases launch matching Chromium
+# binaries.
+ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright
+RUN set -eu; \
+    mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}"; \
+    npx --yes playwright-core@1.65.2 install-deps chromium; \
+    npx --yes playwright-core@1.66.0 install-deps chromium; \
+    npx --yes playwright-core@1.65.2 install chromium; \
+    npx --yes playwright-core@1.66.0 install chromium; \
+    chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}"; \
+    rm -rf /root/.npm /var/lib/apt/lists/*
 USER 1000:1000

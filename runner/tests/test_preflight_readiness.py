@@ -51,16 +51,18 @@ _BLOCKED_PREFIX = (
 _HOLD_COMMAND = "hold-check"
 # One 30 s watchdog bounds both sides of the barrier: the test gives up waiting
 # for the check to enter it, and the barrier's own shell loop exits on its own
-# after the same time (0.05 s polls), so a lost test never leaves a process
+# after the same time (0.01 s polls), so a lost test never leaves a process
 # behind for long.
 _WATCHDOG_S = 30.0
 _ENTER_WATCHDOG_S = _WATCHDOG_S
-_HOLD_POLLS = int(_WATCHDOG_S / 0.05)
+_HOLD_POLLS = int(_WATCHDOG_S / 0.01)
 _HEALTHZ_WITHIN_S = 5.0
 _CAPABILITY = "wir.example-capability.signature"
 _ISSUE_READ_PATH = "/v1/runner/work-items/issue-read"
 _CONTRACT_PATH = "/v1/runner/work-items/completion-contract"
 
+
+pytestmark = pytest.mark.xdist_independent
 
 def _hold_record(exit_status: int) -> dict[str, Any]:
     return {
@@ -145,7 +147,7 @@ class _Harness:
             while not await self.serve_if_captured():
                 if self.thread_errors:
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert self.app_runner is not None, (
             "the runner never handed an app to run_app "
             f"(boot error: {self._thread_failure() or 'none'})"
@@ -159,7 +161,7 @@ class _Harness:
                 await self.serve_if_captured()
                 if self.thread_errors and not self.entered.exists():
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert self.entered.exists(), (
             f"the declared check never entered its barrier within {_ENTER_WATCHDOG_S:g} s "
             f"(boot error: {self._thread_failure() or 'none'})"
@@ -189,7 +191,7 @@ class _Harness:
     async def wait_ready(self, timeout: float = 20.0) -> None:
         with anyio.move_on_after(timeout):
             while not (await self.runner_status())["ready"]:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert (await self.runner_status())["ready"] is True, "runner never became ready"
 
     async def turn(self, text: str) -> list[Any]:
@@ -242,7 +244,7 @@ def _barrier(h: _Harness, exit_status: int) -> str:
         f"while [ ! -e '{h.release}' ]; do\n"
         "  i=$((i + 1))\n"
         f'  if [ "$i" -ge {_HOLD_POLLS} ]; then exit 70; fi\n'
-        "  sleep 0.05\n"
+        "  sleep 0.01\n"
         "done\n"
         f"exit {exit_status}\n"
     )
@@ -409,7 +411,7 @@ async def _harness(
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 30
                 while h.thread.is_alive() and loop.time() < deadline:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 if h.app_runner is not None and not h.cleaned:
                     with anyio.fail_after(30):
                         await h.app_runner.cleanup()
@@ -514,7 +516,7 @@ def test_http_ready_while_declared_check_running(
                     healthz_status = await h.status_of("/healthz")
                     if healthz_status == 200:
                         break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert healthz_status == 200, (
                 f"GET /healthz answered {healthz_status} while the declared check ran; "
                 "the listener must bind before the preflight finishes"
@@ -559,7 +561,7 @@ def test_interrupt_before_session_connected_is_a_noop(
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 10
                 while h.model.connecting < 1 and loop.time() < deadline:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 assert h.model.constructed == 1 and h.model.connecting == 1
                 assert h.model.connected == 0
                 assert (await h.runner_status())["ready"] is False
@@ -790,7 +792,7 @@ def test_cleanup_while_check_held_kills_the_check_and_leaves_no_task(
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 2
             while not _process_gone(pid) and loop.time() < deadline:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert _process_gone(pid), f"check process {pid} survived cleanup"
 
             def pending() -> list[asyncio.Task[Any]]:
@@ -799,7 +801,7 @@ def test_cleanup_while_check_held_kills_the_check_and_leaves_no_task(
 
             deadline = loop.time() + 1
             while pending() and loop.time() < deadline:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert pending() == [], pending()
             assert h.model.constructed == 0
 
@@ -849,7 +851,7 @@ def test_cleanup_kills_a_descendant_holding_the_check_pipes(
                 while loop.time() < deadline:
                     if _leader_exited(leader):
                         break
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 else:
                     raise AssertionError(f"check leader {leader} never exited")
             await asyncio.sleep(0.5)
@@ -869,7 +871,7 @@ def test_cleanup_kills_a_descendant_holding_the_check_pipes(
             while loop.time() < deadline and not (
                 _process_gone(descendant) and _process_gone(leader)
             ):
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert _process_gone(descendant), (
                 f"descendant {descendant} of the check survived cleanup"
             )

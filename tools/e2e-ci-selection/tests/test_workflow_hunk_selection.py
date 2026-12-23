@@ -482,7 +482,7 @@ def test_merge_group_payload_selects_pr_tiers_and_full_pytest(
         assert outputs["pytest_targets"] == ""
         assert outputs["pytest_deselect"] == ""
         assert (outputs["pytest_shards"], outputs["pytest_storage_shards"],
-                outputs["pytest_full_shards"]) == ("6", "6", "6")
+                outputs["pytest_full_shards"]) == ("12", "12", "12")
     if changed == "tools/factory-e2e/queue-example.py":
         assert outputs["factory"] == outputs["cluster"] == "true"
     if changed in {
