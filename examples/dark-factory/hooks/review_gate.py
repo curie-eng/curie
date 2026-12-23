@@ -105,12 +105,15 @@ One script handles every hook event the bundle registers:
     refusal writes a ``curie_gate: edit_refused`` line.
 
 ``PostToolUse`` on ``Edit``/``Write``/``MultiEdit``/``NotebookEdit``
-    A completed edit while the diff reviewer's approval stands clears that
-    approval and writes ``curie_gate: diff_approval_cleared``. A completed test
-    edit during ``failing_test`` is the evidence: the first one writes the
-    ``failing_test`` phase line. Only an edit to a test path, or one the
-    ``PreToolUse`` gate allowed as a test edit, counts; a requested, failed or
-    never-allowed edit counts for nothing.
+    A completed edit to a path inside the checkout while the diff reviewer's
+    approval stands clears that approval and writes ``curie_gate:
+    diff_approval_cleared``: an edit outside the checkout cannot change what
+    gets published, so it keeps the approval. The path is resolved through
+    symlinks and ``..``, so any path reaching the checkout counts as inside.
+    A completed test edit during ``failing_test`` is the evidence: the first one
+    writes the ``failing_test`` phase line. Only an edit to a test path, or one
+    the ``PreToolUse`` gate allowed as a test edit, counts; a requested, failed
+    or never-allowed edit counts for nothing.
 
 ``PreToolUse`` on ``Bash``
     Refuses background shell commands and forces the foreground. With timing
@@ -828,6 +831,21 @@ def _github_step(path: str, root: str) -> str | None:
     if relative.parts and relative.parts[0].casefold() == ".github":
         return relative.as_posix()
     return None
+
+
+def _inside_checkout(path: str, workspace: str) -> bool:
+    """Whether ``path`` resolves to the checkout root or a path under it.
+
+    Symlinks and ``..`` are resolved first, so a path that reaches the checkout
+    through either counts as inside, and one lexically under the root that
+    resolves outside does not. An unknown path or workspace stays inside,
+    conservatively clearing the approval.
+    """
+    if not path or not workspace:
+        return True
+    root = os.path.realpath(workspace)
+    resolved = os.path.realpath(os.path.join(root, path))
+    return Path(resolved).is_relative_to(Path(root))
 
 
 def _is_commit(value: object) -> TypeGuard[str]:
@@ -1715,15 +1733,16 @@ def pre_edit(state: dict[str, Any], tool: str, tool_input: dict[str, Any]) -> di
 
 
 def post_edit(state: dict[str, Any], tool_input: dict[str, Any]) -> None:
-    if state["diff"]["verdict"] == "APPROVE":
-        # The approval covers the checkout it read; a completed edit ends it,
-        # even one that writes the same bytes back.
+    path = edit_path(tool_input)
+    if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(path, state["workspace"]):
+        # The approval covers the checkout it read; a completed inside edit ends
+        # it, even one that writes the same bytes back. An outside write cannot
+        # change the checkout the publication captures, so it keeps the approval.
         state["diff"]["verdict"] = None
         state.pop("diff_approved_fingerprint", None)
         emit_gate(state, "diff_approval_cleared", cause="edit")
     if state["stage"] != "failing_test" or state["test_edited"]:
         return
-    path = edit_path(tool_input)
     if is_test_path(path, state["workspace"]) or path in state["test_edit_paths"]:
         state["test_edited"] = True
         emit_phase(state, "failing_test", 1, "first test edit after plan approval")

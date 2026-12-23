@@ -121,6 +121,30 @@ def _edit_source(s: Any, label: str) -> None:
     )
 
 
+def _complete_edit(s: Any, tool: str, path: str, content: str) -> None:
+    """One accepted completed edit to ``path``: hook allows it, the file changes, it completes."""
+    target = Path(path)
+    before = target.read_text() if target.exists() else ""
+    if tool == "Write":
+        tool_input = {"file_path": path, "content": content}
+    elif tool == "Edit":
+        tool_input = {
+            "file_path": path,
+            "old_string": content if before == content else before,
+            "new_string": content,
+        }
+    else:
+        raise AssertionError(tool)
+    assert gate.allowed(s.edit_with(tool, tool_input))
+    target.write_text(content)
+    s.fire(
+        "PostToolUse",
+        tool_name=tool,
+        tool_input=tool_input,
+        tool_response={"filePath": path, "success": True},
+    )
+
+
 def _capped(s: Any, last: str) -> str:
     """Five diff CHANGES on five candidates, the last carrying ``last``; its context."""
     for round_ in range(1, 5):
@@ -1849,6 +1873,81 @@ def test_approval_after_edit_requested_but_never_run_keeps_it(tmp_path: Path) ->
     assert _gates(s, "diff_approval_cleared") == []
     assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+
+@pytest.mark.parametrize("tool", ["Edit", "Write"])
+def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+    approved = _state(s)["diff_approved_fingerprint"]
+
+    # A completed edit outside the checkout leaves the checkout and its approval alone.
+    outside = tmp_path / f"pr-body-{tool}.md"
+    outside.write_text("old body\n")
+    _complete_edit(s, tool, str(outside), "new body\n")
+
+    assert _gates(s, "diff_approval_cleared") == []
+    state = _state(s)
+    assert state["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert state["diff_approved_fingerprint"] == approved
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    # Contrast: a same-bytes edit directly inside the checkout still clears it.
+    _complete_edit(s, "Write", str(s.cwd / SOURCE), (s.cwd / SOURCE).read_text())
+    assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
+    state = _state(s)
+    assert state["diff"]["verdict"] is None
+    assert "diff_approved_fingerprint" not in state
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+    _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert "round 2: APPROVED" in context
+    _complete_edit(s, tool, str(outside), "another body\n")
+    assert len(_gates(s, "diff_approval_cleared")) == 1
+    assert _state(s)["diff"]["verdict"] == "APPROVE"
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+
+@pytest.mark.parametrize("route", ["symlink", "parent"])
+@pytest.mark.parametrize("tool", ["Edit", "Write"])
+def test_approval_after_edit_reaching_the_checkout_clears_it(
+    tmp_path: Path, route: str, tool: str
+) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+
+    # An outside edit keeps the approval, so this test is red on the base rule.
+    outside = tmp_path / "outside-note.md"
+    _complete_edit(s, "Write", str(outside), "note\n")
+    assert _gates(s, "diff_approval_cleared") == []
+    assert _state(s)["diff"]["verdict"] == "APPROVE"
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    if route == "symlink":
+        alias = tmp_path / "checkout-alias"
+        alias.symlink_to(s.cwd, target_is_directory=True)
+        path = str(alias / SOURCE)
+    else:
+        # Start in an existing sibling outside the checkout, then use ``..`` to reach it.
+        sibling = tmp_path / "sibling"
+        sibling.mkdir()
+        path = str(sibling / ".." / s.cwd.name / SOURCE)
+        assert ".." in path
+        assert not path.startswith(str(s.cwd))
+        assert sibling.resolve() != s.cwd.resolve()
+    _complete_edit(s, tool, path, (s.cwd / SOURCE).read_text())
+
+    # Assert the clearing itself before publication, so a fingerprint refusal cannot hide it.
+    assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
+    state = _state(s)
+    assert state["diff"]["verdict"] is None
+    assert "diff_approved_fingerprint" not in state
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
 
 
 # --- The root .github stays protected through symlinks --------------------------
