@@ -105,8 +105,12 @@ One script handles every hook event the bundle registers:
     refusal writes a ``curie_gate: edit_refused`` line.
 
 ``PostToolUse`` on ``Edit``/``Write``/``MultiEdit``/``NotebookEdit``
-    A completed edit while the diff reviewer's approval stands clears that
-    approval and writes ``curie_gate: diff_approval_cleared``. A completed test
+    A completed edit to a path inside the checkout while the diff reviewer's
+    approval stands clears that approval and writes ``curie_gate:
+    diff_approval_cleared``: an edit outside the checkout cannot change what
+    gets published, so it keeps the approval. The path is resolved strictly
+    through symlinks and ``..``, and any missing, non-existent, unreadable or
+    unresolvable path fails closed and clears the approval. A completed test
     edit during ``failing_test`` is the evidence: the first one writes the
     ``failing_test`` phase line. Only an edit to a test path, or one the
     ``PreToolUse`` gate allowed as a test edit, counts; a requested, failed or
@@ -828,6 +832,43 @@ def _github_step(path: str, root: str) -> str | None:
     if relative.parts and relative.parts[0].casefold() == ".github":
         return relative.as_posix()
     return None
+
+
+def _inside_checkout(path: str, workspace: str, cwd: object = None) -> bool:
+    """Whether ``path`` may have touched the checkout rooted at ``workspace``.
+
+    Keeps approval only for a straight, existing, single-link path outside the
+    checkout: no symlinks along the path, an absolute string ``cwd`` for
+    relative inputs, and a strict resolution outside ``workspace``. Any
+    symlink, multi-link target, missing, non-existent, unreadable, cyclic or
+    malformed-cwd path fails closed and clears the approval.
+    """
+    if not path or not workspace:
+        return True
+    try:
+        root = Path(os.path.realpath(workspace, strict=True))
+        if os.path.isabs(path):
+            joined = path
+        elif isinstance(cwd, str) and os.path.isabs(cwd):
+            if not os.path.isdir(os.path.realpath(cwd, strict=True)):
+                return True
+            joined = os.path.join(cwd, path)
+        else:
+            return True
+        if ".." in Path(joined).parts:
+            return True
+        normalized = os.path.normpath(joined)
+        if Path(normalized).is_relative_to(root):
+            return True
+        parent_raw = os.path.dirname(joined.rstrip(os.sep) or os.sep)
+        if Path(os.path.realpath(parent_raw, strict=True)).is_relative_to(root):
+            return True
+        resolved = Path(os.path.realpath(joined, strict=True))
+        if str(resolved) != normalized or os.stat(resolved).st_nlink > 1:
+            return True
+    except (OSError, ValueError):
+        return True
+    return resolved.is_relative_to(root)
 
 
 def _is_commit(value: object) -> TypeGuard[str]:
@@ -1714,16 +1755,17 @@ def pre_edit(state: dict[str, Any], tool: str, tool_input: dict[str, Any]) -> di
     return _deny(reason)
 
 
-def post_edit(state: dict[str, Any], tool_input: dict[str, Any]) -> None:
-    if state["diff"]["verdict"] == "APPROVE":
-        # The approval covers the checkout it read; a completed edit ends it,
-        # even one that writes the same bytes back.
+def post_edit(state: dict[str, Any], tool_input: dict[str, Any], cwd: object = None) -> None:
+    path = edit_path(tool_input)
+    if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(path, state["workspace"], cwd):
+        # The approval covers the checkout it read; a completed inside edit ends
+        # it, even one that writes the same bytes back. An outside write cannot
+        # change the checkout the publication captures, so it keeps the approval.
         state["diff"]["verdict"] = None
         state.pop("diff_approved_fingerprint", None)
         emit_gate(state, "diff_approval_cleared", cause="edit")
     if state["stage"] != "failing_test" or state["test_edited"]:
         return
-    path = edit_path(tool_input)
     if is_test_path(path, state["workspace"]) or path in state["test_edit_paths"]:
         state["test_edited"] = True
         emit_phase(state, "failing_test", 1, "first test edit after plan approval")
@@ -2097,7 +2139,7 @@ def handle(data: dict[str, Any]) -> dict[str, Any] | None:
     elif event == "PostToolUse" and tool.endswith("get_issue"):
         post_issue_read(state, data.get("tool_response"))
     elif event == "PostToolUse" and tool in EDIT_TOOLS:
-        post_edit(state, tool_input)
+        post_edit(state, tool_input, data.get("cwd"))
     elif event in ("PostToolUse", "PostToolUseFailure") and tool == "Bash":
         post_bash(state, event)
     elif event == "PreToolUse" and tool in EDIT_TOOLS:
