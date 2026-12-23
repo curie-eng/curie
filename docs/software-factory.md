@@ -303,6 +303,17 @@ Failures can trigger up to three repair rounds on the same PR or merge request.
 Failed GitHub Actions jobs are rerun once before repair when the App has Actions write access;
 without it, check summaries remain available but logs/reruns can be unavailable.
 
+When sandbox verification delegates a row and the binding declares a
+delegated proof policy, the gate applies the binding's deep label (`ci:deep`
+for this repository) once per head before it reads any check result. The
+label starts the repository's scoped delegated-test workflow on that head;
+the pull request itself is never closed or reopened, so its own CI is not
+cancelled. Proof is every configured job passing in one native run on the
+head, never a check that passed while its tests were skipped or deferred.
+A job failure returns the run to implementation. If the jobs never run, the
+run stops unverified and the notice says to add the label or push with it
+present.
+
 GitLab uses pipeline status on the merge-request head; GitHub Actions log and
 rerun behavior does not apply to it. Jira Cloud with GitHub uses GitHub CI.
 

@@ -1,0 +1,112 @@
+name: Factory delegated tests
+
+# Scoped proof for factory runs whose sandbox lacks the backing services
+# (#6416). The factory gate applies the binding's deep label (ci:deep here)
+# and changes nothing else about the pull request: this workflow starts on
+# the labeled event, and on later synchronize or reopened events while the
+# label is present. It always runs both delegated suites, so one run on the
+# head covers the api and worker rows. Pull requests without the label
+# never start these jobs, and this workflow has its own concurrency group,
+# so it cannot cancel the pull request's own CI.
+on:
+  pull_request:
+    branches: [main, next]
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  api-shard:
+    name: Factory database tests (api) shard ${{ matrix.shard }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    env:
+      CI_REQUIRE_POSTGRES_TESTS: "1"
+      CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_PRIMARY_SOURCE_RESOURCES: "1"
+      CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked
+      # Same execution model as ci.yaml's python-pytest job: four workers with
+      # loadgroup grouping and the primary-source env, plus a four-way
+      # --ci-shard matrix for the api suite, so both suites finish inside the
+      # factory CI wait instead of running single-threaded for ~100 minutes
+      # and tripping serialization-lease timeouts (#6416).
+      # Full tier: the delegated suites also dial RustFS (storage) and
+      # Langfuse, not only Postgres and Valkey, so core would fail them on
+      # missing services rather than on the code under test (#6416).
+      - name: Start dev stack (full tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier full --timeout-seconds 480
+      - name: Wait for Langfuse to serve
+        run: python3 scripts/wait-for-langfuse.py
+      - name: Migrate the shared database
+        working-directory: apps/api
+        run: uv run alembic upgrade head
+      - name: Delegated api tests (one shard)
+        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup --ci-shard "${{ matrix.shard }}/4"
+
+  # The check the factory proof names. Matrix jobs cannot fail the aggregate
+  # by being skipped: this job runs whenever the label condition holds and
+  # passes only when every shard job succeeded (#6416).
+  api:
+    name: Factory database tests (api)
+    needs: [api-shard]
+    if: >-
+      always() && contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every api shard to succeed
+        run: test "${{ needs.api-shard.result }}" = "success"
+
+  worker:
+    name: Factory database tests (worker)
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    env:
+      CI_REQUIRE_POSTGRES_TESTS: "1"
+      CI_REQUIRE_VALKEY_TESTS: "1"
+      CURIE_PRIMARY_SOURCE_RESOURCES: "1"
+      CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - name: Sync workspace
+        run: uv sync --locked
+      - name: Start dev stack (full tier)
+        run: python3 scripts/wait-for-langfuse.py --start --tier full --timeout-seconds 480
+      - name: Wait for Langfuse to serve
+        run: python3 scripts/wait-for-langfuse.py
+      - name: Migrate the shared database
+        working-directory: apps/api
+        run: uv run alembic upgrade head
+      - name: Delegated worker tests
+        run: uv run pytest apps/worker/tests -q -n 4 --dist loadgroup

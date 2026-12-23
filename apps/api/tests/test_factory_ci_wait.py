@@ -460,6 +460,123 @@ def test_pending_ci_keeps_the_request_running_until_green_completes_it(
     assert _ci_turns(published["id"]) == []
 
 
+def test_delegated_proof_gate_labels_once_and_waits_for_one_complete_run(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, github, sink = admitted
+    api_job = "Factory database tests (api)"
+    worker_job = "Factory database tests (worker)"
+    settings = get_settings()
+    from curie_api.forges.config import BindingConfig
+
+    binding = BindingConfig.model_validate(
+        github_repository_binding(
+            ci={
+                "delegated_proof": {
+                    "deep_label": "ci:deep",
+                    "jobs": [api_job, worker_job],
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        settings,
+        "forges",
+        settings.forges.model_copy(update={"bindings": (binding,)}),
+    )
+
+    def job(name: str, run_id: int, conclusion: str = "success") -> dict[str, Any]:
+        run = check_run(name, conclusion=conclusion, run_id=run_id)
+        run["app"] = {"slug": "github-actions"}
+        run["details_url"] = "https://github.com/acme-corp/acme-bot/actions/runs/777/job/1"
+        return run
+
+    number = 9891
+    published = _published(client, github, sink, number)
+
+    async def seed() -> None:
+        from curie_api.factory_progress import VerificationObservation, record_verification
+
+        engine = create_async_engine(settings.database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            for check, delegated_to in (("api", api_job), ("worker", worker_job)):
+                async with maker() as session:
+                    result = await record_verification(
+                        session,
+                        token_request_id=published["id"],
+                        body=VerificationObservation.model_validate(
+                            {
+                                "check": check,
+                                "command": f"uv run pytest apps/{check}/tests -x -q",
+                                "outcome": "unavailable",
+                                "exit_status": None,
+                                "missing_binaries": [],
+                                "blocked_services": ["postgres"],
+                                "delegated_to": delegated_to,
+                            }
+                        ),
+                    )
+                    assert result.outcome == "recorded", result
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed())
+
+    async def pin_installation() -> None:
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.work_items SET code_host_installation_id = 5501 "
+                        "WHERE id = :id"
+                    ),
+                    {"id": published["work_item_id"]},
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE curie.thread_publication_lineages "
+                        "SET code_host_installation_id = 5501 WHERE pr_number = :pr"
+                    ),
+                    {"pr": published["pr"]},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(pin_installation())
+
+    from curie_api.github_app import GitHubCredentials, GitHubInstallationRefused
+
+    def fresh_installation_token(
+        _self: Any, repo: str, expected_installation_id: int | None = None
+    ) -> tuple[int, str]:
+        if repo != REPO or expected_installation_id != 5501:
+            raise GitHubInstallationRefused("installation was not rediscovered")
+        return 5501, "fixture-installation-token"
+
+    monkeypatch.setattr(GitHubCredentials, "fresh_installation_token", fresh_installation_token)
+
+    sink.ci_scripts = {
+        HEAD_A: [
+            ci_entry(
+                job("lint", 1),
+                job(api_job, 2),
+                job(worker_job, 3, conclusion="skipped"),
+            )
+        ]
+    }
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert "ci:deep" in sink.issue_labels.get(published["pr"], set())
+
+    sink.ci_scripts = {HEAD_A: [ci_entry(job("lint", 1), job(api_job, 2), job(worker_job, 3))]}
+    _reconcile()
+
+    assert _terminal(number) == ("completed", "completed")
+
+
 def test_green_ci_ignores_the_combined_status_pending_state(admitted: Any) -> None:
     """GitHub's combined ``state`` reads pending with no statuses; only the list counts."""
 
