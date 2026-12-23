@@ -309,3 +309,26 @@ def test_sdk_connect_validates_shell_launcher_once(monkeypatch: pytest.MonkeyPat
     assert observed_parent_env[0]["CURIE_SHELL_PYTHON"] == sys.executable
     assert observed_options_env[0]["CLAUDE_CODE_SHELL"] == expected_shell
     assert observed_options_env[0]["CURIE_SHELL_PYTHON"] == sys.executable
+
+
+def test_playwright_browsers_path_survives_shell_launcher() -> None:
+    """PLAYWRIGHT_BROWSERS_PATH passes through the sanitized Bash launcher while tokens do not."""
+    launcher = Path(subprocess_env.__file__).with_name("curie_bash.sh")
+    browsers_path = "/usr/local/share/ms-playwright"
+    env = {
+        **os.environ,
+        "CURIE_SHELL_PYTHON": sys.executable,
+        "CURIE_RUNNER_TOKEN": "runner-secret-token",
+        "PLAYWRIGHT_BROWSERS_PATH": browsers_path,
+    }
+    assert subprocess_env.shell_and_hook_env(env)["PLAYWRIGHT_BROWSERS_PATH"] == browsers_path
+    cmd = 'printf "%s|%s" "$PLAYWRIGHT_BROWSERS_PATH" "${CURIE_RUNNER_TOKEN:-}"'
+    result = subprocess.run(
+        [str(launcher), "-c", cmd],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    assert result.stdout == f"{browsers_path}|"
