@@ -93,6 +93,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright
 RUN set -eu; \
     mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}"; \
     npx --yes playwright-core@1.65.2 install-deps chromium; \
+    npx --yes playwright-core@1.66.0 install-deps chromium; \
     npx --yes playwright-core@1.65.2 install chromium; \
     npx --yes playwright-core@1.66.0 install chromium; \
     chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}"; \
