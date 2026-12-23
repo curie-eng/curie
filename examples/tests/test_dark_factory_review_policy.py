@@ -2058,8 +2058,9 @@ def test_approval_after_edit_doubtful_paths_clear_it(
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
 
 
+@pytest.mark.parametrize("direction", ["inside_to_outside", "outside_inside_outside"])
 def test_approval_after_edit_symlink_retargeted_before_completion_clears_it(
-    tmp_path: Path,
+    tmp_path: Path, direction: str
 ) -> None:
     s = _prompted(tmp_path)
     _plan_approved(s)
@@ -2072,15 +2073,24 @@ def test_approval_after_edit_symlink_retargeted_before_completion_clears_it(
     same_bytes = (s.cwd / SOURCE).read_text()
     (outside_dir / SOURCE).write_text(same_bytes)
 
-    # Point the link at the checkout for preflight and same-byte write, then retarget outside.
     alias = tmp_path / "retarget-link"
-    alias.symlink_to(s.cwd, target_is_directory=True)
     path = str(alias / SOURCE)
     tool_input = {"file_path": path, "content": same_bytes}
-    assert gate.allowed(s.fire("PreToolUse", tool_name="Write", tool_input=tool_input))
-    Path(path).write_text(same_bytes)
-    alias.unlink()
-    alias.symlink_to(outside_dir, target_is_directory=True)
+    if direction == "inside_to_outside":
+        alias.symlink_to(s.cwd, target_is_directory=True)
+        assert gate.allowed(s.fire("PreToolUse", tool_name="Write", tool_input=tool_input))
+        Path(path).write_text(same_bytes)
+        alias.unlink()
+        alias.symlink_to(outside_dir, target_is_directory=True)
+    else:
+        # Point outside at preflight, switch inside for the write, then restore outside.
+        alias.symlink_to(outside_dir, target_is_directory=True)
+        assert gate.allowed(s.fire("PreToolUse", tool_name="Write", tool_input=tool_input))
+        alias.unlink()
+        alias.symlink_to(s.cwd, target_is_directory=True)
+        Path(path).write_text(same_bytes)
+        alias.unlink()
+        alias.symlink_to(outside_dir, target_is_directory=True)
     s.fire(
         "PostToolUse",
         tool_name="Write",
@@ -2093,6 +2103,39 @@ def test_approval_after_edit_symlink_retargeted_before_completion_clears_it(
     assert state["diff"]["verdict"] is None
     assert "diff_approved_fingerprint" not in state
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+def test_approval_after_failed_checkout_write_then_external_same_spelling_keeps_it(
+    tmp_path: Path,
+) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    # A checkout write allowed by PreToolUse then aborted/failed carries no stale state.
+    failed_input = {"file_path": "body.md", "content": "inside\n"}
+    assert gate.allowed(
+        s.fire("PreToolUse", tool_name="Write", tool_input=failed_input, cwd=str(s.cwd))
+    )
+    s.fire(
+        "PostToolUseFailure",
+        tool_name="Write",
+        tool_input=failed_input,
+        error="refused by runner",
+        cwd=str(s.cwd),
+    )
+    assert _gates(s, "diff_approval_cleared") == []
+    assert _state(s)["diff"]["verdict"] == "APPROVE"
+
+    # An independent straight external write with the same relative spelling keeps approval.
+    outside_dir = tmp_path / "notes"
+    outside_dir.mkdir()
+    _complete_edit(s, "Write", "body.md", "external note\n", cwd=outside_dir)
+    assert _gates(s, "diff_approval_cleared") == []
+    assert _state(s)["diff"]["verdict"] == "APPROVE"
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
 def test_approval_after_edit_in_nested_checkout(tmp_path: Path) -> None:
@@ -2165,16 +2208,13 @@ def test_approval_after_edit_post_check_mutation_refused_at_publish(
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
     if mutation == "symlink_swap":
-        outside_dir = tmp_path / "outside-dir"
-        outside_dir.mkdir()
-        alias = tmp_path / "swappable-link"
-        alias.symlink_to(outside_dir, target_is_directory=True)
-        _complete_edit(s, "Write", str(alias / "note.md"), "outside\n")
+        outside_note = tmp_path / "pr-body.md"
+        _complete_edit(s, "Write", str(outside_note), "outside\n")
         assert _gates(s, "diff_approval_cleared") == []
         assert _state(s)["diff"]["verdict"] == "APPROVE"
 
-        # Swap the symlink to the checkout after the check and mutate checkout content.
-        alias.unlink()
+        # Mutate checkout content through a symlink after the external write check.
+        alias = tmp_path / "swappable-link"
         alias.symlink_to(s.cwd, target_is_directory=True)
         (alias / SOURCE).write_text("def add(a, b):\n    return 999\n")
     else:
