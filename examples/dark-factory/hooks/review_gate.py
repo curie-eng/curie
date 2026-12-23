@@ -108,12 +108,13 @@ One script handles every hook event the bundle registers:
     A completed edit to a path inside the checkout while the diff reviewer's
     approval stands clears that approval and writes ``curie_gate:
     diff_approval_cleared``: an edit outside the checkout cannot change what
-    gets published, so it keeps the approval. The path is resolved through
-    symlinks and ``..``, so any path reaching the checkout counts as inside.
-    A completed test edit during ``failing_test`` is the evidence: the first one
-    writes the ``failing_test`` phase line. Only an edit to a test path, or one
-    the ``PreToolUse`` gate allowed as a test edit, counts; a requested, failed
-    or never-allowed edit counts for nothing.
+    gets published, so it keeps the approval. The path is resolved strictly
+    through symlinks and ``..``, and any missing, non-existent, unreadable or
+    unresolvable path fails closed and clears the approval. A completed test
+    edit during ``failing_test`` is the evidence: the first one writes the
+    ``failing_test`` phase line. Only an edit to a test path, or one the
+    ``PreToolUse`` gate allowed as a test edit, counts; a requested, failed or
+    never-allowed edit counts for nothing.
 
 ``PreToolUse`` on ``Bash``
     Refuses background shell commands and forces the foreground. With timing
@@ -833,19 +834,34 @@ def _github_step(path: str, root: str) -> str | None:
     return None
 
 
-def _inside_checkout(path: str, workspace: str) -> bool:
-    """Whether ``path`` resolves to the checkout root or a path under it.
+def _inside_checkout(path: str, workspace: str, cwd: str = "") -> bool:
+    """Whether ``path`` may have touched the checkout rooted at ``workspace``.
 
-    Symlinks and ``..`` are resolved first, so a path that reaches the checkout
-    through either counts as inside, and one lexically under the root that
-    resolves outside does not. An unknown path or workspace stays inside,
-    conservatively clearing the approval.
+    Resolves symlinks and ``..`` strictly so any path reaching the checkout, or
+    any path residing in the checkout even if it links outside, counts as
+    inside. Missing, non-existent, unreadable or unresolvable paths fail closed
+    and clear the approval.
     """
     if not path or not workspace:
         return True
-    root = os.path.realpath(workspace)
-    resolved = os.path.realpath(os.path.join(root, path))
-    return Path(resolved).is_relative_to(Path(root))
+    try:
+        root = Path(os.path.realpath(workspace, strict=True))
+        if os.path.isabs(path):
+            joined = path
+        elif cwd:
+            joined = os.path.join(cwd, path)
+        else:
+            return True
+        normalized = os.path.normpath(joined)
+        if Path(normalized).is_relative_to(root):
+            return True
+        parent = Path(os.path.realpath(os.path.dirname(normalized), strict=True))
+        if parent.is_relative_to(root):
+            return True
+        resolved = Path(os.path.realpath(joined, strict=True))
+    except (OSError, ValueError):
+        return True
+    return resolved.is_relative_to(root)
 
 
 def _is_commit(value: object) -> TypeGuard[str]:
@@ -1732,9 +1748,9 @@ def pre_edit(state: dict[str, Any], tool: str, tool_input: dict[str, Any]) -> di
     return _deny(reason)
 
 
-def post_edit(state: dict[str, Any], tool_input: dict[str, Any]) -> None:
+def post_edit(state: dict[str, Any], tool_input: dict[str, Any], cwd: str = "") -> None:
     path = edit_path(tool_input)
-    if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(path, state["workspace"]):
+    if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(path, state["workspace"], cwd):
         # The approval covers the checkout it read; a completed inside edit ends
         # it, even one that writes the same bytes back. An outside write cannot
         # change the checkout the publication captures, so it keeps the approval.
@@ -2116,7 +2132,7 @@ def handle(data: dict[str, Any]) -> dict[str, Any] | None:
     elif event == "PostToolUse" and tool.endswith("get_issue"):
         post_issue_read(state, data.get("tool_response"))
     elif event == "PostToolUse" and tool in EDIT_TOOLS:
-        post_edit(state, tool_input)
+        post_edit(state, tool_input, str(data.get("cwd") or ""))
     elif event in ("PostToolUse", "PostToolUseFailure") and tool == "Bash":
         post_bash(state, event)
     elif event == "PreToolUse" and tool in EDIT_TOOLS:

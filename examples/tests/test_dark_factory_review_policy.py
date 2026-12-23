@@ -121,9 +121,9 @@ def _edit_source(s: Any, label: str) -> None:
     )
 
 
-def _complete_edit(s: Any, tool: str, path: str, content: str) -> None:
+def _complete_edit(s: Any, tool: str, path: str, content: str, *, cwd: Path | None = None) -> None:
     """One accepted completed edit to ``path``: hook allows it, the file changes, it completes."""
-    target = Path(path)
+    target = Path(path) if os.path.isabs(path) else (cwd or s.cwd) / path
     before = target.read_text() if target.exists() else ""
     if tool == "Write":
         tool_input = {"file_path": path, "content": content}
@@ -135,13 +135,15 @@ def _complete_edit(s: Any, tool: str, path: str, content: str) -> None:
         }
     else:
         raise AssertionError(tool)
-    assert gate.allowed(s.edit_with(tool, tool_input))
+    extra = {"cwd": str(cwd)} if cwd is not None else {}
+    assert gate.allowed(s.fire("PreToolUse", tool_name=tool, tool_input=tool_input, **extra))
     target.write_text(content)
     s.fire(
         "PostToolUse",
         tool_name=tool,
         tool_input=tool_input,
         tool_response={"filePath": path, "success": True},
+        **extra,
     )
 
 
@@ -1911,7 +1913,7 @@ def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
-@pytest.mark.parametrize("route", ["symlink", "parent"])
+@pytest.mark.parametrize("route", ["symlink", "parent", "relative_parent"])
 @pytest.mark.parametrize("tool", ["Edit", "Write"])
 def test_approval_after_edit_reaching_the_checkout_clears_it(
     tmp_path: Path, route: str, tool: str
@@ -1928,11 +1930,12 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
     assert _state(s)["diff"]["verdict"] == "APPROVE"
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
+    edit_cwd: Path | None = None
     if route == "symlink":
         alias = tmp_path / "checkout-alias"
         alias.symlink_to(s.cwd, target_is_directory=True)
         path = str(alias / SOURCE)
-    else:
+    elif route == "parent":
         # Start in an existing sibling outside the checkout, then use ``..`` to reach it.
         sibling = tmp_path / "sibling"
         sibling.mkdir()
@@ -1940,7 +1943,10 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
         assert ".." in path
         assert not path.startswith(str(s.cwd))
         assert sibling.resolve() != s.cwd.resolve()
-    _complete_edit(s, tool, path, (s.cwd / SOURCE).read_text())
+    else:
+        edit_cwd = s.cwd / "pkg"
+        path = f"../{SOURCE}"
+    _complete_edit(s, tool, path, (s.cwd / SOURCE).read_text(), cwd=edit_cwd)
 
     # Assert the clearing itself before publication, so a fingerprint refusal cannot hide it.
     assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
@@ -1948,6 +1954,163 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
     assert state["diff"]["verdict"] is None
     assert "diff_approved_fingerprint" not in state
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nonexistent", "missing_path", "unreadable", "symlink_loop", "inside_symlink_out"],
+)
+def test_approval_after_edit_doubtful_paths_clear_it(tmp_path: Path, case: str) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    locked: Path | None = None
+    try:
+        if case == "nonexistent":
+            tool_input: dict[str, Any] = {
+                "file_path": str(tmp_path / "not-created-yet" / "body.md"),
+                "content": "draft\n",
+            }
+        elif case == "missing_path":
+            tool_input = {"content": "draft\n"}
+        elif case == "unreadable":
+            if os.geteuid() == 0:
+                pytest.skip("root bypasses directory mode 000")
+            locked = tmp_path / "locked"
+            locked.mkdir()
+            secret = locked / "note.md"
+            secret.write_text("x\n")
+            locked.chmod(0o000)
+            tool_input = {"file_path": str(secret), "content": "y\n"}
+        elif case == "symlink_loop":
+            loop_a = tmp_path / "loop_a"
+            loop_b = tmp_path / "loop_b"
+            loop_a.symlink_to(loop_b)
+            loop_b.symlink_to(loop_a)
+            tool_input = {"file_path": str(loop_a), "content": "y\n"}
+        else:
+            outside = tmp_path / "outside-target.md"
+            outside.write_text("before\n")
+            inside_link = s.cwd / "out_link.md"
+            inside_link.symlink_to(outside)
+            tool_input = {"file_path": str(inside_link), "content": "after\n"}
+
+        s.fire(
+            "PostToolUse",
+            tool_name="Write",
+            tool_input=tool_input,
+            tool_response={"success": True},
+        )
+    finally:
+        if locked is not None:
+            locked.chmod(0o700)
+
+    assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
+    state = _state(s)
+    assert state["diff"]["verdict"] is None
+    assert "diff_approved_fingerprint" not in state
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+def test_approval_after_edit_in_nested_checkout(tmp_path: Path) -> None:
+    s = _session(tmp_path)
+    nested = s.cwd / "nested"
+    nested.mkdir()
+    gate._git(nested, "init", "-q", "-b", "main")
+    gate._git(nested, "config", "user.email", "test@example.com")
+    gate._git(nested, "config", "user.name", "Test")
+    nested_file = nested / "sub.py"
+    nested_file.write_text("x = 1\n")
+    gate._git(nested, "add", "sub.py")
+    gate._git(nested, "commit", "-q", "-m", "init nested")
+    (s.cwd / ".gitignore").write_text("nested/\n")
+    gate._git(s.cwd, "add", ".gitignore")
+    gate._git(s.cwd, "commit", "-q", "-m", "ignore nested checkout")
+    assert gate.contract() in gate.context_of(s.fire("UserPromptSubmit", prompt=ISSUE))
+    s.load_workflow()
+
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    # Editing inside a nested checkout under the active workspace clears approval.
+    _complete_edit(s, "Write", str(nested_file), "x = 2\n")
+    assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
+    assert _state(s)["diff"]["verdict"] is None
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+    # When the nested checkout is the active workspace, editing the parent checkout keeps it.
+    inner = _session(tmp_path / "outer-wrap")
+    inner_repo = inner.cwd / "nested-repo"
+    inner_repo.mkdir()
+    gate._git(inner_repo, "init", "-q", "-b", "main")
+    gate._git(inner_repo, "config", "user.email", "test@example.com")
+    gate._git(inner_repo, "config", "user.name", "Test")
+    (inner_repo / "pkg").mkdir()
+    (inner_repo / SOURCE).write_text("def add(a, b):\n    return -1\n")
+    gate._git(inner_repo, "add", SOURCE)
+    gate._git(inner_repo, "commit", "-q", "-m", "init inner")
+    parent_file = inner.cwd / "parent.txt"
+    parent_file.write_text("outer\n")
+    inner.cwd = inner_repo
+    inner.env["DARK_FACTORY_WORKSPACE"] = str(inner_repo)
+    assert gate.contract() in gate.context_of(inner.fire("UserPromptSubmit", prompt=ISSUE))
+    inner.load_workflow()
+    _plan_approved(inner)
+    _edit_source(inner, "inner fix")
+    inner.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert inner.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _complete_edit(inner, "Write", str(parent_file), "outer updated\n")
+    assert _gates(inner, "diff_approval_cleared") == []
+    assert inner.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _complete_edit(inner, "Write", str(inner_repo / SOURCE), (inner_repo / SOURCE).read_text())
+    assert [e["cause"] for e in _gates(inner, "diff_approval_cleared")] == ["edit"]
+    assert inner.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("mutation", ["symlink_swap", "bash_edit"])
+def test_approval_after_edit_post_check_mutation_refused_at_publish(
+    tmp_path: Path, mutation: str
+) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    if mutation == "symlink_swap":
+        outside_dir = tmp_path / "outside-dir"
+        outside_dir.mkdir()
+        alias = tmp_path / "swappable-link"
+        alias.symlink_to(outside_dir, target_is_directory=True)
+        _complete_edit(s, "Write", str(alias / "note.md"), "outside\n")
+        assert _gates(s, "diff_approval_cleared") == []
+        assert _state(s)["diff"]["verdict"] == "APPROVE"
+
+        # Swap the symlink to the checkout after the check and mutate checkout content.
+        alias.unlink()
+        alias.symlink_to(s.cwd, target_is_directory=True)
+        (alias / SOURCE).write_text("def add(a, b):\n    return 999\n")
+    else:
+        bash_input = {"command": "printf changed >> pkg/calc.py"}
+        assert s.pre("Bash", bash_input)["permissionDecision"] == "allow"
+        (s.cwd / SOURCE).write_text("def add(a, b):\n    return 999\n")
+        s.fire("PostToolUse", tool_name="Bash", tool_input=bash_input, tool_response={"exit": 0})
+
+    # Publishing still compares the checkout fingerprint with the approved one.
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+    assert [e["cause"] for e in _gates(s, "diff_approval_refused")] == [
+        "checkout_changed_or_unverifiable"
+    ]
+    state = _state(s)
+    assert state["diff"]["verdict"] is None
+    assert "diff_approved_fingerprint" not in state
 
 
 # --- The root .github stays protected through symlinks --------------------------
