@@ -17,6 +17,9 @@
 # - Keeps single replicas and lowers CPU/memory requests on api, worker,
 #   dispatcher, ui, postgres, and valkey so the release packs comfortably onto a
 #   small single-node k3s or k3d host.
+# - Sets image.pullPolicy=IfNotPresent on api, worker, dispatcher, and ui
+#   (matching agentSandbox.runner) so locally imported images work without extra
+#   pullPolicy overrides while published GHCR images still pull automatically.
 # - Sets agentSandbox.warmPool.replicas=0 and disables the runner-prewarm
 #   DaemonSet to avoid pinning idle sleep containers on RAM/disk-constrained
 #   laptops. Claims still bind local images with IfNotPresent.
@@ -57,23 +60,31 @@ rustfs:
     limits: { cpu: "1", memory: 2Gi }
 
 api:
+  image:
+    pullPolicy: IfNotPresent
   resources:
     requests: { cpu: 100m, memory: 128Mi }
     limits: { cpu: "1", memory: 512Mi }
 
 dispatcher:
+  image:
+    pullPolicy: IfNotPresent
   resources:
     requests: { cpu: 25m, memory: 64Mi }
     limits: { cpu: 250m, memory: 256Mi }
 
 worker:
   replicas: 1
+  image:
+    pullPolicy: IfNotPresent
   resources:
     requests: { cpu: 100m, memory: 256Mi, ephemeral-storage: 2Gi }
     limits: { cpu: "1", memory: 1Gi, ephemeral-storage: 8Gi }
 
 ui:
   replicas: 1
+  image:
+    pullPolicy: IfNotPresent
   resources:
     requests: { cpu: 25m, memory: 64Mi }
     limits: { cpu: 250m, memory: 128Mi }

@@ -40,10 +40,10 @@ NO_OBS_ARGS=(
   --set otelCollector.telemetryDisabled=true
 )
 
-echo "=== Render: observability disabled (default credentials) ==="
-helm template curie "$CHART" --output-dir "$TMP/no-obs" "${NO_OBS_ARGS[@]}" >/dev/null
-
-python3 - "$TMP/no-obs" <<'PY'
+assert_rendered_manifests() {
+  local dir="$1"
+  local mode="$2"
+  python3 - "$dir" "$mode" <<'PY'
 import pathlib
 import sys
 
@@ -55,6 +55,7 @@ def die(message: str) -> None:
 
 
 root = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
 docs = []
 for path in sorted(root.rglob("*.yaml")):
     for doc in yaml.safe_load_all(path.read_text()):
@@ -62,19 +63,19 @@ for path in sorted(root.rglob("*.yaml")):
             docs.append((path, doc))
 
 if not docs:
-    die("Helm wrote no YAML documents")
+    die(f"{mode}: Helm wrote no YAML documents")
 
 forbidden_tokens = ("langfuse", "clickhouse", "otel-collector", "avx")
-unexpected = []
-for path, doc in docs:
-    name = (doc.get("metadata") or {}).get("name", "")
-    kind = doc.get("kind", "")
-    lowered = name.lower()
-    if any(token in lowered for token in forbidden_tokens):
-        unexpected.append(f"{kind}/{name} ({path.name})")
-
+unexpected = [
+    f"{doc.get('kind', '')}/{(doc.get('metadata') or {}).get('name', '')} ({path.name})"
+    for path, doc in docs
+    if any(
+        token in (doc.get("metadata") or {}).get("name", "").lower()
+        for token in forbidden_tokens
+    )
+]
 if unexpected:
-    die(f"unexpected observability resources rendered: {', '.join(unexpected)}")
+    die(f"{mode}: unexpected observability resources rendered: {', '.join(unexpected)}")
 
 
 def find_deployment(name: str) -> dict:
@@ -101,24 +102,62 @@ def env_entries(deployment: dict, var_name: str) -> list[dict]:
     ]
 
 
-for deploy_name in ("curie-api", "curie-worker"):
-    dep = find_deployment(deploy_name)
-    lf_entries = env_entries(dep, "LANGFUSE_HOST")
-    if len(lf_entries) != 1:
-        die(f"Deployment/{deploy_name}: expected one LANGFUSE_HOST entry, found {len(lf_entries)}")
-    value = lf_entries[0].get("value")
-    if value != "":
-        die(f"Deployment/{deploy_name}: expected LANGFUSE_HOST='', got {value!r}")
+if mode == "no-obs":
+    for deploy_name in ("curie-api", "curie-worker"):
+        dep = find_deployment(deploy_name)
+        lf_entries = env_entries(dep, "LANGFUSE_HOST")
+        if len(lf_entries) != 1:
+            die(
+                f"Deployment/{deploy_name}: expected one LANGFUSE_HOST entry, found {len(lf_entries)}"
+            )
+        value = lf_entries[0].get("value")
+        if value != "":
+            die(f"Deployment/{deploy_name}: expected LANGFUSE_HOST='', got {value!r}")
 
-    otel_entries = env_entries(dep, "OTEL_EXPORTER_OTLP_ENDPOINT")
-    if otel_entries:
+        otel_entries = env_entries(dep, "OTEL_EXPORTER_OTLP_ENDPOINT")
+        if otel_entries:
+            die(
+                f"Deployment/{deploy_name}: expected no OTEL_EXPORTER_OTLP_ENDPOINT when telemetryDisabled=true, "
+                f"found {otel_entries!r}"
+            )
+    print(
+        "Verified: zero observability resources rendered, LANGFUSE_HOST='' on api and worker, no OTLP endpoint"
+    )
+elif mode == "k3s-light":
+    prewarm = [
+        doc
+        for _, doc in docs
+        if doc.get("kind") == "DaemonSet"
+        and "prewarm" in (doc.get("metadata") or {}).get("name", "")
+    ]
+    if prewarm:
+        die("values-k3s-light.yaml must not render the runner-prewarm DaemonSet")
+
+    warm_pools = [doc for _, doc in docs if doc.get("kind") == "SandboxWarmPool"]
+    if len(warm_pools) != 1 or warm_pools[0].get("spec", {}).get("replicas") != 0:
         die(
-            f"Deployment/{deploy_name}: expected no OTEL_EXPORTER_OTLP_ENDPOINT when telemetryDisabled=true, "
-            f"found {otel_entries!r}"
+            f"values-k3s-light.yaml must render one SandboxWarmPool with replicas=0, got {warm_pools!r}"
         )
 
-print("Verified: zero observability resources rendered, LANGFUSE_HOST='' on api and worker, no OTLP endpoint")
+    for deploy_name in ("curie-api", "curie-worker", "curie-ui"):
+        dep = find_deployment(deploy_name)
+        containers = dep.get("spec", {}).get("template", {}).get("spec", {}).get("containers", [])
+        policies = [c.get("imagePullPolicy") for c in containers]
+        if not policies or any(p != "IfNotPresent" for p in policies):
+            die(
+                f"values-k3s-light.yaml: Deployment/{deploy_name} expected imagePullPolicy=IfNotPresent, got {policies!r}"
+            )
+    print(
+        "Verified: values-k3s-light.yaml renders no observability resources, no runner-prewarm, warmPool.replicas=0, and IfNotPresent pullPolicy"
+    )
+else:
+    die(f"unknown assertion mode: {mode}")
 PY
+}
+
+echo "=== Render: observability disabled (default credentials) ==="
+helm template curie "$CHART" --output-dir "$TMP/no-obs" "${NO_OBS_ARGS[@]}" >/dev/null
+assert_rendered_manifests "$TMP/no-obs" no-obs
 
 echo "=== Render: observability disabled with security.checkDefaultCredentials=true ==="
 helm template curie "$CHART" \
@@ -156,50 +195,6 @@ fi
 
 echo "=== Render: values-k3s-light.yaml overlay ==="
 helm template curie "$CHART" -f "$CHART/values-k3s-light.yaml" --output-dir "$TMP/k3s-light" >/dev/null
-
-python3 - "$TMP/k3s-light" <<'PY'
-import pathlib
-import sys
-
-import yaml
-
-
-def die(message: str) -> None:
-    raise SystemExit(message)
-
-
-root = pathlib.Path(sys.argv[1])
-docs = []
-for path in sorted(root.rglob("*.yaml")):
-    for doc in yaml.safe_load_all(path.read_text()):
-        if isinstance(doc, dict):
-            docs.append((path, doc))
-
-if not docs:
-    die("values-k3s-light.yaml rendered no YAML documents")
-
-forbidden_tokens = ("langfuse", "clickhouse", "otel-collector", "avx")
-unexpected = [
-    f"{doc.get('kind', '')}/{(doc.get('metadata') or {}).get('name', '')}"
-    for _, doc in docs
-    if any(token in (doc.get("metadata") or {}).get("name", "").lower() for token in forbidden_tokens)
-]
-if unexpected:
-    die(f"values-k3s-light.yaml rendered unexpected observability resources: {', '.join(unexpected)}")
-
-prewarm = [
-    doc
-    for _, doc in docs
-    if doc.get("kind") == "DaemonSet" and "prewarm" in (doc.get("metadata") or {}).get("name", "")
-]
-if prewarm:
-    die("values-k3s-light.yaml must not render the runner-prewarm DaemonSet")
-
-warm_pools = [doc for _, doc in docs if doc.get("kind") == "SandboxWarmPool"]
-if len(warm_pools) != 1 or warm_pools[0].get("spec", {}).get("replicas") != 0:
-    die(f"values-k3s-light.yaml must render one SandboxWarmPool with replicas=0, got {warm_pools!r}")
-
-print("Verified: values-k3s-light.yaml renders no observability resources, no runner-prewarm, and warmPool.replicas=0")
-PY
+assert_rendered_manifests "$TMP/k3s-light" k3s-light
 
 echo "ALL NO-OBSERVABILITY ASSERTIONS PASSED"

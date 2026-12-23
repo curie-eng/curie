@@ -12,6 +12,12 @@ set -euo pipefail
 #     ghcr.io/curie-eng/curie-api:dev \
 #     ghcr.io/curie-eng/curie-worker:dev \
 #     ghcr.io/curie-eng/curie-runner:dev
+#
+# Note: charts/curie/values-k3s-light.yaml sets image.pullPolicy=IfNotPresent
+# on api, worker, dispatcher, and ui (matching agentSandbox.runner), so locally
+# imported tags work with just --set <service>.image.tag=dev. If you deploy
+# without values-k3s-light.yaml, also pass --set <service>.image.pullPolicy=Never
+# (or IfNotPresent) because values.yaml defaults those services to Always.
 
 if [[ $# -lt 1 || "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   echo "usage: $0 <image> [<image>...]" >&2
@@ -47,3 +53,4 @@ fi
 echo "Importing $# image(s) into k3s containerd..."
 docker save "$@" | "${k3s_import[@]}"
 echo "Imported: $*"
+echo "Tip: with -f charts/curie/values-k3s-light.yaml (IfNotPresent), pass --set <service>.image.tag=<tag>. Without that overlay, also pass --set <service>.image.pullPolicy=Never."

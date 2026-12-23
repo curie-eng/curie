@@ -23,13 +23,13 @@ Targets, see the target comparison table in the
 **For testing**, pick between **k3s**, **k3d**, **kind**, and **minikube**
 based on your host and how disposable the cluster needs to be. A single-node
 **k3s** cluster (4 GB+ memory with `--no-observability`, 8 GB+ with
-observability) is the lasting recommendation if you're on Linux -- its default
-kube-router CNI enforces NetworkPolicy out of the box, though native k3s only
-runs on Linux (on WSL2, enable `systemd=true` in `/etc/wsl.conf`). **k3d** runs
-the same k3s stack inside Docker, so it works on macOS, Linux, and WSL2 with
-Docker Desktop while keeping kube-router NetworkPolicy enforcement and
-`local-path` PVCs. **kind** and **minikube** work anywhere Docker does and are
-fine for disposable local tests, but their Kubernetes API server typically
+observability) is the lasting recommendation if you're on Linux, because its
+default kube-router CNI enforces NetworkPolicy out of the box, though native
+k3s only runs on Linux (on WSL2, enable `systemd=true` in `/etc/wsl.conf`).
+**k3d** runs the same k3s stack inside Docker, so it works on macOS, Linux, and
+WSL2 with Docker Desktop while keeping kube-router NetworkPolicy enforcement
+and `local-path` PVCs. **kind** and **minikube** work anywhere Docker does and
+are fine for disposable local tests, but their Kubernetes API server typically
 binds loopback, which can make it unreachable from a pod; if `cluster message`
 can't auto-detect a pod-reachable host, pass `--listen-host` explicitly (see
 `cli/README.md`).
@@ -69,6 +69,18 @@ scripts/k3s-import-images.sh \
   ghcr.io/curie-eng/curie-runner:dev
 ```
 
+`charts/curie/values-k3s-light.yaml` sets `image.pullPolicy: IfNotPresent` on
+`api`, `worker`, `dispatcher`, and `ui` (matching `agentSandbox.runner`), so
+locally imported tags work with just `--set <service>.image.tag=dev` while
+published GHCR images still pull automatically when absent:
+
+```bash
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml \
+  --set api.image.tag=dev \
+  --set worker.image.tag=dev \
+  --set agentSandbox.runner.tag=dev
+```
+
 Because k3s runs as a host `systemd` service, stop it with
 `sudo systemctl stop k3s` when you want to reclaim its idle RAM, or remove it
 <!-- doclint:ignore-line -->
@@ -78,10 +90,10 @@ with `/usr/local/bin/k3s-uninstall.sh`.
 
 `k3d` runs k3s inside Docker, keeping `kube-router` NetworkPolicy enforcement
 and `local-path` PVCs without installing a host `systemd` service. Use it
-wherever Docker is available -- on macOS, Linux, or WSL2 with Docker Desktop.
-`curie factory quickstart` selects `k3d` automatically when native `k3s` is not
-applicable and `k3d` is on `PATH`, or pass `--cluster-provider k3d` to choose
-it explicitly.
+wherever Docker is available, including macOS, Linux, and WSL2 with Docker
+Desktop. `curie factory quickstart` selects `k3d` automatically when native
+`k3s` is not applicable and `k3d` is on `PATH`, or pass `--cluster-provider k3d`
+to choose it explicitly.
 
 On WSL2 with Docker Desktop, native host k3s can fail on startup with
 `system validation failed - wrong number of fields (expected 6, got 7)` because
@@ -102,7 +114,9 @@ export KUBECONFIG=~/.kube/curie-light.yaml
 curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
 ```
 
-To load locally built Docker images into k3d without pushing to GHCR:
+To load locally built Docker images into k3d without pushing to GHCR (with
+`charts/curie/values-k3s-light.yaml`, `IfNotPresent` is already set so you only
+need `--set <service>.image.tag=dev`):
 
 ```bash
 k3d image import <image> [<image>...] -c curie-light
