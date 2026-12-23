@@ -30,7 +30,9 @@ fn plan_input() -> PlanInput {
         current_context: None,
         kind_name: DEFAULT_KIND_NAME.into(),
         cluster_provider: Some(curie::factory_quickstart::ClusterProvider::Kind),
+        host_env: curie::factory_quickstart::HostClusterEnv::default(),
         existing_kind_clusters: Vec::new(),
+        existing_k3d_clusters: Vec::new(),
         namespace: "curie".into(),
         release: "curie".into(),
         model: DEFAULT_MODEL.into(),
@@ -213,6 +215,10 @@ struct ToolDir {
 
 impl ToolDir {
     fn new() -> Self {
+        Self::with_tools(&["helm", "kubectl", "kind", "docker", "k3d", "curl", "sh"])
+    }
+
+    fn with_tools(names: &[&str]) -> Self {
         let root = std::env::temp_dir().join(format!(
             "curie-quickstart-context-{}-{}",
             std::process::id(),
@@ -225,7 +231,7 @@ impl ToolDir {
         fs::create_dir_all(&bin).unwrap();
         let log = root.join("tool.log");
         fs::write(&log, "").unwrap();
-        for name in ["helm", "kubectl", "kind", "docker"] {
+        for name in names {
             let path = bin.join(name);
             fs::write(
                 &path,
@@ -505,7 +511,8 @@ fn the_cli_does_not_prompt_for_kind_absent_or_explicit_contexts() {
 
 #[test]
 fn the_cli_k3s_dry_run_selects_default_context_without_kind_or_prompt() {
-    let tools = ToolDir::new();
+    // k3s must not require docker or kind on PATH.
+    let tools = ToolDir::with_tools(&["helm", "kubectl", "curl", "sh"]);
     let (dir, config) = kubeconfig("");
     let (code, stdout, stderr) =
         run_piped(&tools, &config, &["--dry-run", "--cluster-provider", "k3s"]);
@@ -524,7 +531,8 @@ fn the_cli_k3s_dry_run_selects_default_context_without_kind_or_prompt() {
 
 #[test]
 fn the_cli_k3d_dry_run_selects_k3d_context_without_kind_or_prompt() {
-    let tools = ToolDir::new();
+    // k3d must not require kind on PATH.
+    let tools = ToolDir::with_tools(&["helm", "kubectl", "docker", "k3d"]);
     let (dir, config) = kubeconfig("");
     let (code, stdout, stderr) =
         run_piped(&tools, &config, &["--dry-run", "--cluster-provider", "k3d"]);
@@ -546,6 +554,18 @@ fn the_cli_k3d_dry_run_selects_k3d_context_without_kind_or_prompt() {
 }
 
 #[test]
+fn the_cli_refuses_ambient_kind_context_without_a_terminal() {
+    let tools = ToolDir::new();
+    let (dir, config) = kubeconfig("kind-curie-factory");
+    let (code, stdout, stderr) = run_piped(&tools, &config, &[]);
+    let shown = format!("{stdout}\n{stderr}");
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("--context kind-curie-factory"), "{shown}");
+    assert!(!tools.log().contains("helm"), "{}", tools.log());
+    drop(dir);
+}
+
+#[test]
 fn the_cli_untargeted_run_refuses_without_a_terminal_and_names_provider() {
     let tools = ToolDir::new();
     let (dir, config) = kubeconfig("");
@@ -554,6 +574,21 @@ fn the_cli_untargeted_run_refuses_without_a_terminal_and_names_provider() {
     assert_eq!(code, 2, "{shown}");
     assert!(shown.contains("--cluster-provider"), "{shown}");
     assert!(!tools.log().contains("kind"), "{}", tools.log());
+    assert!(!tools.log().contains("k3d"), "{}", tools.log());
+    assert!(!tools.log().contains("helm"), "{}", tools.log());
+    drop(dir);
+}
+
+#[test]
+fn the_cli_terminal_declining_provider_confirmation_stops_before_creation() {
+    let tools = ToolDir::new();
+    let (dir, config) = kubeconfig("");
+    let (code, shown) = run_on_terminal(&tools, &config, "n\n");
+    assert_eq!(code, 2, "{shown}");
+    assert!(shown.contains("[y/N]"), "{shown}");
+    assert!(shown.contains("--cluster-provider"), "{shown}");
+    assert!(!tools.log().contains("kind"), "{}", tools.log());
+    assert!(!tools.log().contains("k3d"), "{}", tools.log());
     assert!(!tools.log().contains("helm"), "{}", tools.log());
     drop(dir);
 }

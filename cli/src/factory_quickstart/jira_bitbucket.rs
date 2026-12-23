@@ -33,11 +33,13 @@ use super::jira_cloud::{self, preflight_site, JiraSite, TrackerPlan};
 use super::native::{self, NativeInstall};
 use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
-    check_prerequisites, cluster_agent, confirm_remote_context, credential_line,
-    deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
-    install_plan_lines, keep_surface_plan_line, kept_surface_line, read_token, resolve_host,
-    run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags, CodeHostKind,
-    EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    check_prerequisites, cluster_agent, confirm_existing_context, credential_line,
+    deployed_release_snapshot, ensure_factory_agent, ensure_k3s_kubeconfig_in_env,
+    forge_egress_line, initial_agent_line, install_plan_lines, keep_surface_plan_line,
+    kept_surface_line, read_token, resolve_cluster_provider, resolve_host, run_self,
+    surface_to_keep, unconfirmed_existing_context, validate_agent_flags, ClusterProvider,
+    CodeHostKind, EgressEntry, ForgeFlags, HostClusterEnv, QuickstartOpts, QuickstartOutput,
+    DEFAULT_AGENT,
 };
 use crate::exit::CliError;
 use crate::factory_intake::{
@@ -585,9 +587,14 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
     } else {
         crate::kube_context::current_context_name()
     };
+    let host_env = HostClusterEnv::detect();
+    let planned_provider = (opts.context.is_none() && current.is_none())
+        .then(|| resolve_cluster_provider(opts.cluster_provider, &host_env).0);
     check_prerequisites(
         opts.context.as_deref(),
         current.as_deref(),
+        planned_provider,
+        host_env.k3s.already_installed,
         crate::ops::on_path,
     )?;
 
@@ -598,20 +605,25 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
     // Confirm before any write. A non-terminal refusal here mutates nothing.
     let real_interactive = std::io::stdin().is_terminal();
     if !opts.dry_run {
-        if let Some(name) = unconfirmed_remote_context(opts.context.as_deref(), current.as_deref())
+        if let Some(name) =
+            unconfirmed_existing_context(opts.context.as_deref(), current.as_deref())
         {
-            confirm_remote_context(name, real_interactive)?;
+            confirm_existing_context(name, real_interactive)?;
         }
     }
-    let native = native::plan_install(&opts, current.as_deref(), real_interactive).await?;
-    let creates_kind = super::creates_local_cluster(&native.install.actions);
+    let native =
+        native::plan_install(&opts, current.as_deref(), &host_env, real_interactive).await?;
+    let creates_cluster = super::creates_local_cluster(&native.install.actions);
     let common = CommonOpts {
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),
         dry_run: false,
     };
-    let reads = !opts.dry_run && !creates_kind;
+    let reads = !opts.dry_run && !creates_cluster;
     let snapshot = if reads {
+        if native.install.local_provider == Some(ClusterProvider::K3s) {
+            ensure_k3s_kubeconfig_in_env();
+        }
         crate::kube_context::pin_for_cluster_command(Some(&native.install.context))?;
         deployed_release_snapshot(&common).await?
     } else {

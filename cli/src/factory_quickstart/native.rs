@@ -9,9 +9,10 @@ use anyhow::Result;
 
 use super::instance::{Observation, ReleaseWriteMark};
 use super::{
-    credential_decision, credit_check_key, ensure_credential, install_steps, quickstart_model,
-    read_release, release_model_recorded, resolve_existing_kind_clusters, run_install_action,
-    Action, ClusterUpStep, CredentialDecision, InstallSteps, InstallTarget, QuickstartOpts,
+    credential_decision, credit_check_key, ensure_credential, ensure_k3s_kubeconfig_in_env,
+    install_steps, prepare_local_cluster_provider, quickstart_model, read_release,
+    release_model_recorded, run_install_action, Action, ClusterProvider, ClusterUpStep,
+    CredentialDecision, HostClusterEnv, InstallSteps, InstallTarget, QuickstartOpts,
 };
 use crate::exit::CliError;
 use crate::ops::CommonOpts;
@@ -30,9 +31,11 @@ pub(super) struct NativeInstall {
 pub(super) async fn plan_install(
     opts: &QuickstartOpts,
     current: Option<&str>,
+    host_env: &HostClusterEnv,
     real_interactive: bool,
 ) -> Result<NativeInstall> {
-    let existing = resolve_existing_kind_clusters(opts, current, real_interactive).await?;
+    let local_prep =
+        prepare_local_cluster_provider(opts, current, host_env, false, real_interactive).await?;
     let credential_in_env = crate::ops::model_credential_env()?.is_some();
     let targeted = opts.context.as_deref().or(current);
     if let (Some(context), false) = (targeted, opts.dry_run) {
@@ -68,7 +71,9 @@ pub(super) async fn plan_install(
         current_context: current,
         kind_name: &opts.kind_name,
         cluster_provider: opts.cluster_provider,
-        existing_kind_clusters: &existing,
+        host_env,
+        existing_kind_clusters: &local_prep.existing_kind_clusters,
+        existing_k3d_clusters: &local_prep.existing_k3d_clusters,
         namespace: &opts.namespace,
         release: &opts.release,
         model: &model,
@@ -117,14 +122,17 @@ pub(super) async fn run_install(
     observation: &mut Observation,
 ) -> Result<bool> {
     let ui = crate::ui::ui();
-    ui.note(&format!("Kubernetes context: {}", install.context));
+    ui.note(&install.context_reason);
     if install.cluster_up == ClusterUpStep::Skipped {
         ui.note("release already at the target chart and values; skipping cluster up");
     }
     let mut prompted_model = None;
     for action in &install.actions {
         if matches!(action, Action::Cluster { .. }) {
-            if install.kind_cluster.is_some() {
+            if install.kind_cluster.is_some() || install.local_provider.is_some() {
+                if install.local_provider == Some(ClusterProvider::K3s) {
+                    ensure_k3s_kubeconfig_in_env();
+                }
                 // The plan could not read the release: the context did not
                 // exist yet. Read it now, before `cluster up` records a key.
                 release_has_real_model =

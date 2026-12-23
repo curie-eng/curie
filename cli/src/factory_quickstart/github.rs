@@ -299,9 +299,14 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
     } else {
         crate::kube_context::current_context_name()
     };
+    let host_env = HostClusterEnv::detect();
+    let planned_provider = (opts.context.is_none() && current.is_none())
+        .then(|| resolve_cluster_provider(opts.cluster_provider, &host_env).0);
     check_prerequisites(
         opts.context.as_deref(),
         current.as_deref(),
+        planned_provider,
+        host_env.k3s.already_installed,
         crate::ops::on_path,
     )?;
     // The finishing pass discovers repository needs before pinning a kube
@@ -343,13 +348,20 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
     // release, and a declined prompt never installs.
     let real_interactive = std::io::stdin().is_terminal();
     if !opts.dry_run {
-        if let Some(name) = unconfirmed_remote_context(opts.context.as_deref(), current.as_deref())
+        if let Some(name) =
+            unconfirmed_existing_context(opts.context.as_deref(), current.as_deref())
         {
-            confirm_remote_context(name, real_interactive)?;
+            confirm_existing_context(name, real_interactive)?;
         }
     }
-    let existing =
-        resolve_existing_kind_clusters(&opts, current.as_deref(), real_interactive).await?;
+    let local_prep = prepare_local_cluster_provider(
+        &opts,
+        current.as_deref(),
+        &host_env,
+        false,
+        real_interactive,
+    )
+    .await?;
     let credential_in_env = crate::ops::model_credential_env()?.is_some();
     let targeted = opts.context.clone().or_else(|| current.clone());
     if let Some(context) = &targeted {
@@ -490,7 +502,9 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         current_context: current,
         kind_name: opts.kind_name.clone(),
         cluster_provider: opts.cluster_provider,
-        existing_kind_clusters: existing,
+        host_env,
+        existing_kind_clusters: local_prep.existing_kind_clusters,
+        existing_k3d_clusters: local_prep.existing_k3d_clusters,
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),
         model,
@@ -703,7 +717,7 @@ async fn execute(
     // tracker write itself, and read again before the first later write when
     // an equivalent recorded tracker needs no write at all.
     let mut tracker_fence = tracker_observation;
-    crate::ui::ui().note(&format!("Kubernetes context: {}", planned.context));
+    crate::ui::ui().note(&planned.context_reason);
     if planned.cluster_up == ClusterUpStep::Skipped {
         crate::ui::ui().note("release already at the target chart and values; skipping cluster up");
     }
@@ -717,7 +731,10 @@ async fn execute(
         }
         if matches!(action, Action::Cluster { .. }) && !prompted {
             prompted = true;
-            if planned.kind_cluster.is_some() {
+            if planned.kind_cluster.is_some() || planned.local_provider.is_some() {
+                if planned.local_provider == Some(ClusterProvider::K3s) {
+                    ensure_k3s_kubeconfig_in_env();
+                }
                 // The plan could not read the release: the context did not
                 // exist yet. Read it now, before `cluster up` records a key.
                 // It only picks the key the credit check reads, so a failed
@@ -783,6 +800,13 @@ async fn execute(
                     org: org.as_deref(),
                 });
                 carry_rerun_flags(&mut steps, rerun_flags);
+                if planned.local_provider == Some(ClusterProvider::K3s) {
+                    for step in &mut steps {
+                        if let Some(rest) = step.strip_prefix("Rerun: ") {
+                            *step = format!("Rerun: KUBECONFIG={K3S_KUBECONFIG_PATH} {rest}");
+                        }
+                    }
+                }
                 return Ok(QuickstartOutput::Registration {
                     context: planned.context.clone(),
                     url,

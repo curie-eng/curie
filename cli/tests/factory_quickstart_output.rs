@@ -663,11 +663,20 @@ impl Fixture {
         );
         let start = Instant::now();
         let mut bytes = Vec::new();
+        let mut confirmed = false;
         loop {
             let mut buf = [0u8; 4096];
             match primary.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if !confirmed && String::from_utf8_lossy(&bytes).contains("[y/N]") {
+                        use std::io::Write;
+                        primary.write_all(b"y\n").unwrap();
+                        let _ = primary.flush();
+                        confirmed = true;
+                    }
+                }
                 Err(err)
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.raw_os_error() == Some(libc::EIO) =>
@@ -1193,9 +1202,17 @@ fn assert_short_pass(code: i32, shown: &str, second: bool, surface: &str) {
         "{shown}"
     );
     // The ready pass grew by exactly one line, the reviewer model and run
-    // credit line (#3935).
+    // credit line (#3935). An interactive first pass adds 3 confirmation lines
+    // before creating a local cluster (#6323).
+    let max_lines = if second {
+        19
+    } else if surface == "terminal" {
+        17
+    } else {
+        14
+    };
     assert!(
-        shown.lines().count() <= if second { 19 } else { 14 },
+        shown.lines().count() <= max_lines,
         "line budget exceeded: {shown}"
     );
     for noise in [

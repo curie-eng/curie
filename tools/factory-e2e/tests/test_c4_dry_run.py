@@ -1353,6 +1353,8 @@ def test_fresh_install_plan_is_unconditional(
             "gitlab",
             "--kind-name",
             kind_name,
+            "--cluster-provider",
+            "kind",
             "--namespace",
             NAMESPACE,
             "--release",
