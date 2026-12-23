@@ -492,17 +492,28 @@ class RequiredCheckConfig(_Model):
     ``key`` and ``pending_key_prefix`` are normalized check keys
     (`types.NormalizedCheck.key`). A check whose key starts with the prefix is
     a shard that precedes ``key``, so its presence keeps the verdict waiting.
+    ``deep_label``, when set, names the pull request label that makes this
+    repository's CI run its deferred test shards on the pull request itself
+    (#6416); the factory applies it before reading delegated proof.
     """
 
     key: str = Field(min_length=1)
     paths: tuple[str, ...]
     pending_key_prefix: str | None = Field(default=None, min_length=1)
+    deep_label: str | None = Field(default=None, min_length=1)
 
     @field_validator("key")
     @classmethod
     def check_key(cls, value: str) -> str:
         if not value.strip():
             raise ValueError("a required check key must be non-blank")
+        return value
+
+    @field_validator("deep_label")
+    @classmethod
+    def check_deep_label(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("a deep label must be non-blank")
         return value
 
     @field_validator("paths")

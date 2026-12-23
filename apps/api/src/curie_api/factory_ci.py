@@ -17,7 +17,7 @@ pure ``decide``:
   CI deadline and is then unverified; skipped or neutral is unverified; a
   failure takes the failing path below. It is never green or no CI. When the
   delegated check is the configured Python aggregate, the gate first applies
-  the ``ci:deep`` label and cycles the pull request once per head so the
+  the binding's deep label and cycles the pull request once per head so the
   deferred test shards run on that head (#6416), and proof is the shard
   jobs' own latest success on the head, never an aggregate that passed
   while its shards were skipped;
@@ -144,11 +144,6 @@ CI_CAUSES = frozenset(
 )
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
 logger = logging.getLogger(__name__)
-# The label that makes this repository's CI run its deep tiers (the Python
-# test shards) on a pull request instead of deferring them to the merge
-# queue (#6416). The gate applies it only when sandbox verification
-# delegated to the configured Python aggregate.
-DEEP_LABEL = "ci:deep"
 
 # Reason codes that can never become readable by waiting.
 PERMANENT_UNREADABLE = frozenset(
@@ -426,12 +421,15 @@ class PythonCiPolicy:
     prefixes that check selects (an unselected Python path fails closed);
     ``pending_check_prefix`` is the key prefix of shard jobs that precede the
     aggregate check, so their presence keeps the verdict waiting for it. A
-    check run's key is its name (ADR 0197 consequence 7).
+    check run's key is its name (ADR 0197 consequence 7). ``deep_label`` is
+    this repository's configured label that runs the deferred shards on a
+    pull request (#6416); unset repositories get no cycle.
     """
 
     check: str
     paths: tuple[str, ...]
     pending_check_prefix: str | None = None
+    deep_label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -470,6 +468,7 @@ def ci_policies(config: CiPolicyConfig) -> tuple[PythonCiPolicy | None, Metadata
             check=required.key,
             paths=required.paths,
             pending_check_prefix=required.pending_key_prefix,
+            deep_label=required.deep_label,
         )
         if required is not None
         else None
@@ -929,7 +928,7 @@ def decide(
                 kind="unverified" if expired else "pending",
                 pending=pending,
                 reason="delegated_ci_shards_skipped" if unproven else "delegated_ci_shards_missing",
-                note=_delegated_shards_note(),
+                note=_delegated_shards_note(python_ci.deep_label),
             )
 
     if failed_verdict is not None:
@@ -984,12 +983,19 @@ def _latest_shard_runs(
     return list(latest.values())
 
 
-def _delegated_shards_note() -> str:
-    return (
+def _delegated_shards_note(deep_label: str | None) -> str:
+    text = (
         "The delegated tests did not run on this pull request head: their test jobs "
-        f"were skipped or never started. Add the {DEEP_LABEL} label and close and "
-        "reopen the pull request, or push to it, so the test jobs run on this head."
+        "were skipped or never started. "
     )
+    if deep_label:
+        text += (
+            f"Add the {deep_label} label and close and reopen the pull request, or push "
+            "to it, so the test jobs run on this head."
+        )
+    else:
+        text += "Push to the pull request so its test jobs run on this head."
+    return text
 
 
 def _required_absent_note(names: Sequence[str]) -> str:
@@ -1383,8 +1389,9 @@ async def _ensure_delegated_deep_run(
     marker_key: str,
     head_sha: str,
     ttl_s: int,
+    deep_label: str,
 ) -> bool:
-    """Apply ``ci:deep`` and cycle the pull request once per head (#6416).
+    """Apply the binding's deep label and cycle the pull request once per head (#6416).
 
     Labeling alone starts no run (CI reads labels from the opening,
     synchronize or reopened event), so the cycle runs the deep tiers on this
@@ -1404,7 +1411,7 @@ async def _ensure_delegated_deep_run(
         current = await code_host.read_pull_request(pull_request)
         if current.state is not PullRequestState.OPEN or current.head_sha != head_sha:
             return False
-        await code_host.add_pull_request_labels(pull_request, [DEEP_LABEL])
+        await code_host.add_pull_request_labels(pull_request, [deep_label])
         await code_host.close_and_reopen_pull_request(pull_request, expected_head_sha=head_sha)
     except ForgeError as exc:
         logger.warning(
@@ -1510,11 +1517,13 @@ async def inspect_ci(
     else:
         if not may_observe():
             return None, None, None, metadata_ci, now
+        deep_label = python_ci.deep_label if python_ci is not None else None
         if (
             ensure_deep
             and subject.kind == "publication"
             and lineage.pr_number is not None
             and python_ci is not None
+            and deep_label
             and python_ci.check in delegated_checks
             and python_ci.pending_check_prefix
         ):
@@ -1525,6 +1534,7 @@ async def inspect_ci(
                 marker_key=f"{ci_key(request.id, round_)}:deep:{observed_sha}",
                 head_sha=observed_sha,
                 ttl_s=round_ttl(request, now),
+                deep_label=deep_label,
             )
         view = await observe(
             code_host,

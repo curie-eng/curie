@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from curie_api import factory_ci
+from curie_api.forges.config import CiPolicyConfig, RequiredCheckConfig
 from curie_api.forges.github.ci import CiDetail
 from forge_fakes.github import ci_view
 
@@ -54,8 +55,21 @@ def test_every_delegated_row_names_the_deep_gated_python_aggregate() -> None:
     # request reaches only through the label the factory applies.
     assert "needs.changes.outputs.deep == 'true'" in workflow
     assert "Python pytest (shard" in workflow
-    assert factory_ci.DEEP_LABEL == "ci:deep"
-    assert f"'{factory_ci.DEEP_LABEL}'" in workflow
+    label = re.search(r"pull_request\.labels\.\*\.name, '([^']+)'", workflow)
+    assert label is not None
+    # The label is repository configuration, carried by the binding into the
+    # gate's Python policy; no label name is baked into the factory.
+    required = RequiredCheckConfig.model_validate(
+        {
+            "key": aggregate.group(1).strip(),
+            "paths": ["apps/api"],
+            "pending_key_prefix": "Python pytest (shard ",
+            "deep_label": label.group(1),
+        }
+    )
+    python_ci, _ = factory_ci.ci_policies(CiPolicyConfig(required=required))
+    assert python_ci is not None
+    assert python_ci.deep_label == label.group(1)
 
 
 def test_delegated_rows_are_held_to_the_shard_jobs_on_the_head() -> None:
@@ -94,9 +108,11 @@ def test_delegated_rows_are_held_to_the_shard_jobs_on_the_head() -> None:
                 check=target,
                 paths=("apps/api",),
                 pending_check_prefix="Python pytest (shard ",
+                deep_label="ci:deep",
             ),
             metadata_ci=None,
             delegated_checks=(target,),
         )
         assert verdict.kind == "pending"
         assert verdict.reason == "delegated_ci_shards_skipped"
+        assert "ci:deep" in (verdict.note or "")

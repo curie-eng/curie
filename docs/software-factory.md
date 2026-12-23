@@ -304,7 +304,8 @@ Failed GitHub Actions jobs are rerun once before repair when the App has Actions
 without it, check summaries remain available but logs/reruns can be unavailable.
 
 When sandbox verification delegates a row to the required Python aggregate
-check, the gate applies the `ci:deep` label and closes and reopens the pull
+check, the gate applies the binding's deep label (`ci:deep` for this
+repository) and closes and reopens the pull
 request once per head before it reads any check result. Labeling alone starts
 no run, because pull request CI reads labels from the event that opens,
 synchronizes, or reopens it; the cycle is what runs the deferred Python test

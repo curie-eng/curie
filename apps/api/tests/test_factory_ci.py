@@ -2009,7 +2009,10 @@ SHARD_2 = "Python pytest (shard 2/12)"
 
 def _python_aggregate_ci() -> factory_ci.PythonCiPolicy:
     return factory_ci.PythonCiPolicy(
-        check=AGGREGATE, paths=("apps/api",), pending_check_prefix="Python pytest (shard "
+        check=AGGREGATE,
+        paths=("apps/api",),
+        pending_check_prefix="Python pytest (shard ",
+        deep_label="ci:deep",
     )
 
 
@@ -2185,13 +2188,25 @@ def test_deep_cycle_labels_and_cycles_once_per_head() -> None:
         host = _FakeDeepHost()
         valkey = _FakeDeepValkey()
         first = await factory_ci._ensure_delegated_deep_run(
-            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+            valkey,
+            host,
+            _deep_ref(),
+            marker_key="deep:k",
+            head_sha=HEAD,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert first is True
         assert host.calls == [("read", "77"), ("labels", ("ci:deep",)), ("cycle", HEAD)]
 
         again = await factory_ci._ensure_delegated_deep_run(
-            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+            valkey,
+            host,
+            _deep_ref(),
+            marker_key="deep:k",
+            head_sha=HEAD,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert again is False
         assert len(host.calls) == 3
@@ -2199,7 +2214,13 @@ def test_deep_cycle_labels_and_cycles_once_per_head() -> None:
         new_head = "d3" * 20
         host.head_sha = new_head
         moved = await factory_ci._ensure_delegated_deep_run(
-            valkey, host, _deep_ref(), marker_key="deep:k2", head_sha=new_head, ttl_s=60
+            valkey,
+            host,
+            _deep_ref(),
+            marker_key="deep:k2",
+            head_sha=new_head,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert moved is True
         assert host.calls[-1] == ("cycle", new_head)
@@ -2211,7 +2232,13 @@ def test_deep_cycle_skips_a_host_without_the_trigger() -> None:
     async def run() -> None:
         valkey = _FakeDeepValkey()
         result = await factory_ci._ensure_delegated_deep_run(
-            valkey, SimpleNamespace(), _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+            valkey,
+            SimpleNamespace(),
+            _deep_ref(),
+            marker_key="deep:k",
+            head_sha=HEAD,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert result is False
         assert valkey.sets == 0
@@ -2224,11 +2251,23 @@ def test_deep_cycle_refusal_is_not_retried_for_the_same_head() -> None:
         host = _FakeDeepHost(fail_label=True)
         valkey = _FakeDeepValkey()
         first = await factory_ci._ensure_delegated_deep_run(
-            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+            valkey,
+            host,
+            _deep_ref(),
+            marker_key="deep:k",
+            head_sha=HEAD,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert first is False
         second = await factory_ci._ensure_delegated_deep_run(
-            valkey, host, _deep_ref(), marker_key="deep:k", head_sha=HEAD, ttl_s=60
+            valkey,
+            host,
+            _deep_ref(),
+            marker_key="deep:k",
+            head_sha=HEAD,
+            ttl_s=60,
+            deep_label="ci:deep",
         )
         assert second is False
         assert [call for call in host.calls if call[0] == "labels"] == [("labels", ("ci:deep",))]
