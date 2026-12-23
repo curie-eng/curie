@@ -34,7 +34,10 @@ def _section(text: str, heading: str) -> str:
 
 
 def _model_script() -> Any:
-    spec = importlib.util.spec_from_file_location("dark_factory_contract_model_script", MODEL_SCRIPT)
+    spec = importlib.util.spec_from_file_location(
+        "dark_factory_contract_model_script",
+        MODEL_SCRIPT,
+    )
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
