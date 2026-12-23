@@ -856,8 +856,8 @@ const DECISION_LAYERS = [
 
 function AutonomyDial({ team, value, onChange, inherit = false, label, disabled }: { team: CoworkerTeam; value: Override; onChange: (value: Override) => void; inherit?: boolean; label: string; disabled: boolean }) {
   return <div role="group" aria-label={label} style={{ display: "inline-flex", maxWidth: "100%", overflow: "hidden", border: "1px solid " + C.borderStrong, borderRadius: 8, background: C.input }}>
-    {inherit ? <button type="button" disabled={disabled} aria-pressed={value === "inherit"} onClick={() => onChange("inherit")} style={dialStyle(value === "inherit", true, false, true)}>Default</button> : null}
-    {sortedLevels(team).map((level, index) => <button key={level.level} type="button" disabled={disabled} aria-label={`${label}: ${level.name}`} aria-pressed={value === level.level} title={level.description} onClick={() => onChange(level.level)} style={dialStyle(value === level.level, !inherit && index === 0, level.level === lowestLevel(team))}>{level.level === lowestLevel(team) ? "Off" : level.level}</button>)}
+    {inherit ? <button type="button" disabled={disabled} aria-label={`${label}: Default`} aria-pressed={value === "inherit"} onClick={(e) => { e.stopPropagation(); onChange("inherit"); }} style={dialStyle(value === "inherit", true, false, true)}>Default</button> : null}
+    {sortedLevels(team).map((level, index) => <button key={level.level} type="button" disabled={disabled} aria-label={`${label}: ${level.name}`} aria-pressed={value === level.level} title={level.description} onClick={(e) => { e.stopPropagation(); onChange(level.level); }} style={dialStyle(value === level.level, !inherit && index === 0, level.level === lowestLevel(team))}>{level.level === lowestLevel(team) ? "Off" : level.level}</button>)}
   </div>;
 }
 
@@ -947,8 +947,9 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
           <div>{team.work_types.map((workType) => {
             const override = overrides[workType.id] ?? workType.autonomy_override;
             const effective = override === "inherit" ? draftDefault : override;
-            return <div key={workType.id} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? C.hover : "transparent", borderRadius: selectedId === workType.id ? 7 : 0, overflowX: "auto" }}>
-              <div><button type="button" onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
+            const selected = selectedId === workType.id;
+            return <div key={workType.id} data-testid={`team-autonomy-row-${workType.slug}`} data-selected={selected ? "true" : "false"} onClick={() => setSelectedId(workType.id)} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selected ? C.hover : "transparent", boxShadow: selected ? `inset 3px 0 0 ${C.brand}` : undefined, borderRadius: selected ? 7 : 0, cursor: "pointer", overflowX: "auto" }}>
+              <div><button type="button" aria-pressed={selected} onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
               <AutonomyDial team={team} value={override} onChange={(value) => { setSelectedId(workType.id); setOverride(workType.id, value); }} inherit label={`${workType.name} autonomy`} disabled={busy} />
               <div style={{ color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{decisionSummary(effective, lowestLevel(team))}</div>
             </div>;

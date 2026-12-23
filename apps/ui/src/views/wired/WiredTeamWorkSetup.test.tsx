@@ -210,6 +210,115 @@ describe("WiredTeamWorkSetup", () => {
     expect(writes[1].body).toMatchObject({ expected_version: 6, autonomy_override: 1 });
   });
 
+  it("selects a work type from any part of its autonomy row without writing", async () => {
+    const user = userEvent.setup();
+    renderTab(team(), "autonomy");
+    const autonomyRow = (name: string) => {
+      const button = screen.getByRole("button", { name: `${name} →` });
+      return button.parentElement!.parentElement as HTMLElement;
+    };
+    const preview = () => {
+      const heading = screen.getByRole("heading", { name: /^(Selected issue|CI repair) · / });
+      return heading.parentElement as HTMLElement;
+    };
+    const details: Record<string, { subtitle: string; summary: string; heading: string }> = {
+      "Selected issue": {
+        subtitle: "Uses team default · Guided",
+        summary: "Asks about architecture and service boundaries and structure in a service",
+        heading: "Selected issue · Level 2 · Guided",
+      },
+      "CI repair": {
+        subtitle: "Override · Trusted",
+        summary: "Asks about architecture and service boundaries",
+        heading: "CI repair · Level 3 · Trusted",
+      },
+    };
+
+    for (const start of ["Selected issue", "CI repair"]) {
+      const target = start === "Selected issue" ? "CI repair" : "Selected issue";
+      const actions: Array<[string, () => HTMLElement]> = [
+        ["subtitle", () => within(autonomyRow(target)).getByText(details[target].subtitle)],
+        ["summary", () => within(autonomyRow(target)).getByText(details[target].summary)],
+        ["name", () => within(autonomyRow(target)).getByRole("button", { name: `${target} →` })],
+        ["background", () => autonomyRow(target)],
+      ];
+      for (const [, targetElement] of actions) {
+        await user.click(within(autonomyRow(start)).getByRole("button", { name: `${start} →` }));
+        expect(screen.getByRole("heading", { name: details[start].heading })).toBeInTheDocument();
+        await user.click(targetElement());
+        expect(screen.getByRole("heading", { name: details[target].heading })).toBeInTheDocument();
+        expect(screen.getByRole("button", { name: `${target} →` })).toHaveAttribute("aria-pressed", "true");
+        expect(screen.getByRole("button", { name: `${start} →` })).toHaveAttribute("aria-pressed", "false");
+        expect(within(preview()).getAllByText("Ask a person").length).toBe(target === "CI repair" ? 2 : 3);
+        expect(within(preview()).getAllByText("Co-worker decides").length).toBe(target === "CI repair" ? 2 : 1);
+      }
+    }
+    expect(screen.queryByText(/Unsaved preview/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save policy" })).not.toBeInTheDocument();
+    expect(writes).toHaveLength(0);
+  });
+
+  it("keeps keyboard selection and drafts while saving only the restored default once", async () => {
+    const user = userEvent.setup();
+    const saved = team({
+      version: 6,
+      work_types: [
+        workType(),
+        ciWorkType({ autonomy_override: "inherit", effective_autonomy: { level: 2, source: "default" } }),
+      ],
+    });
+    renderTab(team(), "autonomy");
+    const autonomyRow = (name: string) => {
+      const button = screen.getByRole("button", { name: `${name} →` });
+      return button.parentElement!.parentElement as HTMLElement;
+    };
+
+    const ciName = screen.getByRole("button", { name: "CI repair →" });
+    ciName.focus();
+    expect(ciName).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByRole("heading", { name: "CI repair · Level 3 · Trusted" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "CI repair autonomy: Trusted" })).toHaveAttribute("aria-pressed", "true");
+
+    await user.click(within(autonomyRow("Selected issue")).getByText("Uses team default · Guided"));
+    expect(screen.getByRole("heading", { name: "Selected issue · Level 2 · Guided" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Selected issue →" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "CI repair →" })).toHaveAttribute("aria-pressed", "false");
+    expect(writes).toHaveLength(0);
+
+    // A dial level on the unselected row selects it and applies the draft once.
+    await user.click(screen.getByRole("button", { name: "CI repair autonomy: Guided" }));
+    expect(screen.getByRole("heading", { name: "CI repair · Level 2 · Guided" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "CI repair →" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "CI repair autonomy: Guided" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Unsaved preview");
+    expect(writes).toHaveLength(0);
+
+    await user.click(within(autonomyRow("Selected issue")).getByText("Asks about architecture and service boundaries and structure in a service"));
+    expect(screen.getByRole("heading", { name: "Selected issue · Level 2 · Guided" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Selected issue →" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "CI repair →" })).toHaveAttribute("aria-pressed", "false");
+    expect(within(autonomyRow("CI repair")).getByText("Override · Guided")).toBeInTheDocument();
+    expect(writes).toHaveLength(0);
+
+    // Default on the unselected row also selects it, restoring the draft without writing.
+    await user.click(screen.getByRole("button", { name: "CI repair autonomy: Default" }));
+    expect(screen.getByRole("button", { name: "CI repair →" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "CI repair autonomy: Default" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("heading", { name: "CI repair · Level 2 · Guided" })).toBeInTheDocument();
+    expect(within(autonomyRow("CI repair")).getByText("Uses team default · Guided")).toBeInTheDocument();
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Unsaved preview");
+    expect(writes).toHaveLength(0);
+
+    responses.push(() => jsonResponse(200, saved));
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+    expect(writes).toHaveLength(1);
+    expect(writes[0].method).toBe("PUT");
+    expect(writes[0].url).toBe(`/api/coworker-teams/${TEAM_ID}/work-types/${WT_CI}`);
+    expect(writes[0].body).toMatchObject({ expected_version: 5, autonomy_override: "inherit", slug: "scheduled-ci-repair" });
+  });
+
   it("renders levels, descriptions, always-ask and answer surfaces from the readback only", () => {
     renderTab();
     expect(optionTexts(screen.getByTestId("team-work-default-level"))).toEqual([
