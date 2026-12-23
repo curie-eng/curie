@@ -293,3 +293,65 @@ def test_ci_fix_round_needs_no_initial_fingerprint(capture_run: CaptureRun) -> N
     c.case("healthy")
     assert "APPROVED" in c.run.review(c.helpers.DIFF, "APPROVE")
     assert c.state()["fingerprint"] is None
+
+
+def test_initial_fingerprint_tolerates_slow_contended_checkout_within_hook_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A contended checkout past the old 7s limit still fingerprints within the hook timeout."""
+    import curie_runner.workspace_snapshot as ws
+
+    repo_root = Path(__file__).resolve().parents[2]
+    bundle = repo_root / "examples" / "dark-factory"
+    helper_path = repo_root / "examples/tests/test_dark_factory_review_gate.py"
+    helper_spec = importlib.util.spec_from_file_location("factory_fp_budget_helpers", helper_path)
+    assert helper_spec is not None and helper_spec.loader is not None
+    helpers = importlib.util.module_from_spec(helper_spec)
+    helper_spec.loader.exec_module(helpers)
+
+    session = helpers.Session(tmp_path)
+    gate_spec = importlib.util.spec_from_file_location(
+        "review_gate_budget_test", bundle / "hooks/review_gate.py"
+    )
+    assert gate_spec is not None and gate_spec.loader is not None
+    gate = importlib.util.module_from_spec(gate_spec)
+    gate_spec.loader.exec_module(gate)
+
+    clock = [100.0]
+
+    def fake_monotonic() -> float:
+        return clock[0]
+
+    real_observe = ws._observe
+
+    def slow_observe(*args: Any, **kwargs: Any) -> Any:
+        clock[0] += 4.5
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(gate.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(ws.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(ws, "_observe", slow_observe)
+
+    state: dict[str, Any] = {"workspace": str(session.cwd), "base": None}
+    digest = gate._prompt_fingerprint(state)
+    assert digest is not None and re.fullmatch(r"[0-9a-f]{64}", digest)
+    assert state["base"] is not None
+
+    # Exceeding the raised budget still fails closed (returns None).
+    def exhausted_observe(*args: Any, **kwargs: Any) -> Any:
+        clock[0] += gate.GIT_BUDGET_SECONDS + 1.0
+        return real_observe(*args, **kwargs)
+
+    monkeypatch.setattr(ws, "_observe", exhausted_observe)
+    assert gate._prompt_fingerprint({"workspace": str(session.cwd), "base": state["base"]}) is None
+
+    hooks = json.loads((bundle / "hooks/hooks.json").read_text())["hooks"]
+    review_timeouts = [
+        hook["timeout"]
+        for entries in hooks.values()
+        for entry in entries
+        for hook in entry["hooks"]
+        if "review_gate.py" in hook["command"]
+    ]
+    assert review_timeouts
+    assert all(timeout > gate.GIT_BUDGET_SECONDS for timeout in review_timeouts)
