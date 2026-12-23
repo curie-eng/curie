@@ -391,6 +391,51 @@ echo "  ok: negative control (empty guard file) no longer refuses $probe"
 # 1918 addresses and any concrete TCP port (self-managed GitLab, Bitbucket DC).
 BUILTIN="$SCRIPT_DIR/fixtures/factory-github-builtin-egress.yaml"
 [ -f "$BUILTIN" ] || { echo "FAIL: $BUILTIN is missing" >&2; exit 1; }
+META="$SCRIPT_DIR/fixtures/github-meta.json"
+[ -f "$META" ] || { echo "FAIL: $META is missing" >&2; exit 1; }
+python3 "$SCRIPT_DIR/github-egress-check.py" "$BUILTIN" "$META"
+
+# Negative control: remove the same range from the built-in helper and the
+# pinned expected fixture (leaving the meta snapshot intact) and require the
+# snapshot guard to fail naming that missing range.
+NEG="$WORK/chart-github-meta-negative"
+cp -R "$CHART" "$NEG"
+removed_cidr=$(python3 - "$NEG" <<'PY'
+import pathlib, re, sys, yaml
+
+neg = pathlib.Path(sys.argv[1])
+builtin_path = neg / "ci/fixtures/factory-github-builtin-egress.yaml"
+helper_path = neg / "templates/_helpers.tpl"
+builtin = yaml.safe_load(builtin_path.read_text(encoding="utf-8"))
+helper = helper_path.read_text(encoding="utf-8")
+match = re.search(r'\{\{- range splitList " " "([^"]+)" \}\}', helper)
+if match is None:
+    raise SystemExit("built-in GitHub egress helper not found")
+words = match.group(1).split()
+cidr = next((candidate for candidate in builtin["cidrs"] if candidate in words), None)
+if cidr is None:
+    raise SystemExit("built-in GitHub egress fixture and helper disagree")
+builtin["cidrs"] = [candidate for candidate in builtin["cidrs"] if candidate != cidr]
+builtin_path.write_text(yaml.safe_dump(builtin, sort_keys=False), encoding="utf-8")
+words = [candidate for candidate in words if candidate != cidr]
+helper_path.write_text(helper[:match.start(1)] + " ".join(words) + helper[match.end(1):],
+                       encoding="utf-8")
+print(cidr)
+PY
+)
+if python3 "$SCRIPT_DIR/github-egress-check.py" \
+    "$NEG/ci/fixtures/factory-github-builtin-egress.yaml" \
+    "$NEG/ci/fixtures/github-meta.json" >/dev/null 2>"$WORK/github-meta-negative.err"; then
+  echo "FAIL: the GitHub meta snapshot guard passed after removing $removed_cidr from the built-in set" >&2
+  exit 1
+fi
+if ! grep -qF "missing" "$WORK/github-meta-negative.err" \
+    || ! grep -qF "$removed_cidr" "$WORK/github-meta-negative.err"; then
+  echo "FAIL: the GitHub meta snapshot guard did not name missing $removed_cidr" >&2
+  cat "$WORK/github-meta-negative.err" >&2
+  exit 1
+fi
+echo "  ok: negative control (one built-in range removed from helper and fixture) fails the snapshot guard"
 SANDBOX=(--set agentSandbox.deploy=true --set agentSandbox.controller.deploy=false)
 
 # The same factory block, with operator egress on both entries: a private
@@ -441,21 +486,75 @@ def labels(doc):
     return (doc.get("metadata") or {}).get("labels") or {}
 
 
+def is_dns_rule(ports):
+    return len(ports) == 2 and {
+        (port.get("protocol"), port.get("port")) for port in ports
+    } == {("UDP", 53), ("TCP", 53)}
+
+
+def strict_builtin_publication(policy):
+    """The built-in GitHub default allows only DNS and TCP 443 to builtin CIDRs."""
+    name = policy["metadata"]["name"]
+    egress = policy["spec"].get("egress") or []
+    if len(egress) != 2:
+        fail(f"{name} built-in publication egress must have exactly DNS and GitHub TCP 443 rules")
+    dns_rules, https_rules = [], []
+    for rule in egress:
+        ports = rule.get("ports") or []
+        if is_dns_rule(ports):
+            dns_rules.append(rule)
+        else:
+            https_rules.append((rule, ports))
+    if len(dns_rules) != 1 or len(https_rules) != 1:
+        fail(f"{name} built-in publication egress must have exactly one DNS rule and one GitHub HTTPS rule")
+    dns_to = dns_rules[0].get("to") or []
+    if len(dns_to) != 1 or set(dns_to[0]) != {"namespaceSelector"}:
+        fail(f"{name} DNS rule must target only a namespaceSelector, got {dns_to}")
+    https_rule, ports = https_rules[0]
+    if (
+        len(ports) != 1
+        or set(ports[0]) != {"protocol", "port"}
+        or ports[0].get("protocol") != "TCP"
+        or ports[0].get("port") != 443
+    ):
+        fail(f"{name} GitHub rule must allow only TCP 443, got {ports}")
+    https_to = https_rule.get("to") or []
+    if not https_to:
+        fail(f"{name} GitHub rule has an empty to:")
+    cidrs = set()
+    for peer in https_to:
+        if set(peer) != {"ipBlock"}:
+            fail(f"{name} GitHub rule peer must be an ipBlock: {peer}")
+        block = peer["ipBlock"]
+        if set(block) != {"cidr"}:
+            fail(f"{name} built-in GitHub CIDR must not carry extra fields: {block}")
+        cidrs.add(block["cidr"])
+    expected = {cidr for cidr, _ in BUILTIN}
+    if cidrs != expected:
+        fail(
+            f"{name} built-in GitHub egress: missing {sorted(expected - cidrs)}, "
+            f"unexpected {sorted(cidrs - expected)}"
+        )
+
+
 def ip_rules(policy):
     """(cidr, port) pairs and per-cidr excepts of every non-DNS egress rule."""
     pairs, excepts = set(), {}
     for index, rule in enumerate(policy["spec"].get("egress") or []):
         ports = rule.get("ports") or []
-        if {p.get("port") for p in ports} == {53}:
-            continue
-        peers = rule.get("to") or fail(f"{policy['metadata']['name']} rule {index} has an empty to:")
         if not ports:
             fail(f"{policy['metadata']['name']} rule {index} names no port (every port allowed)")
+        for port in ports:
+            if "endPort" in port:
+                fail(f"{policy['metadata']['name']} renders an endPort range")
+            if "port" not in port:
+                fail(f"{policy['metadata']['name']} rule {index} names a portless entry")
+        if is_dns_rule(ports):
+            continue
+        peers = rule.get("to") or fail(f"{policy['metadata']['name']} rule {index} has an empty to:")
         for peer in peers:
             block = peer.get("ipBlock") or fail(f"{policy['metadata']['name']} rule {index} has a non-ipBlock peer {peer}")
             for port in ports:
-                if "endPort" in port:
-                    fail(f"{policy['metadata']['name']} renders an endPort range")
                 pairs.add((block["cidr"], port["port"]))
             excepts[block["cidr"]] = block.get("except") or []
     return pairs, excepts
@@ -476,6 +575,8 @@ if "publication" in spec:
     want = expand(pub["pairs"])
     if got != want:
         fail(f"publication egress: missing {sorted(want - got)}, unexpected {sorted(got - want)}")
+    if pub["pairs"] == "builtin":
+        strict_builtin_publication(publications[0])
     # The publication Job carves exactly what the sandbox policy carves
     # (curie.egress.ipBlockExcept): an entry's own except plus private ranges.
     for cidr, needed in (pub.get("excepts") or {}).items():

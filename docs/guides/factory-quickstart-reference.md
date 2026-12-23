@@ -448,6 +448,19 @@ reads as a single forge configuration document:
    the selection label is applied before the factory reads the current base
    labels at sandbox acquisition. It defaults to 60 seconds; zero is valid.
 
+The built-in GitHub set is checked in at
+`charts/curie/ci/fixtures/github-meta.json`: it holds the `git`, `web` and `api`
+ranges from `https://api.github.com/meta` and records the capture date in
+`captured_on`. To refresh it, fetch the endpoint
+(`curl --fail --silent --show-error https://api.github.com/meta`), store its
+`git`, `web` and `api` lists under `response` with the current UTC date in
+`captured_on`, and replace the built-in list in
+`charts/curie/templates/_helpers.tpl` (`curie.factory.egress`) and
+`charts/curie/ci/fixtures/factory-github-builtin-egress.yaml` with the sorted
+union of those three lists. Run `charts/curie/ci/factory-forges-assertions.sh`
+and `charts/curie/ci/remote-dev-capability-assertions.sh` with `bash`; the
+first fails if the built-in set and the checked-in snapshot differ.
+
 Base changes restart unpublished work or durably rebase and retarget its PR.
 A clean replay uses an expected-head fence, and required CI runs on a distinct
 same-tree commit pushed after retargeting. Conflicts leave the branch and PR
