@@ -88,9 +88,14 @@ template that starts with the reserved prefix. Runtime type or missing-key
 failure does not fail the gate: the runner falls back to the machine string
 so a bad argument shape cannot strand an approval.
 
-Interpolated scalars are collapsed to one line, length-capped, and escaped
-for Slack mrkdwn (`&`, `<`, `>`). Counts and lengths are integers. The model
-supplies the arguments; the template is trusted, the values are not.
+Interpolated scalars are collapsed to one line, length-capped, and stripped
+of the Markdown link, bold and heading characters (`[`, `]`, `*`, `#`) a
+renderer could rewrite into markup. They are not entity-escaped here: the
+rendered sentence is plain text, and each surface that formats it (the Slack
+card's plain_text section and fallback text, the plain notice) escapes
+`&`, `<` and `>` exactly once at render time, so a value is shown as written
+on every surface. Counts and lengths are integers. The model supplies the
+arguments; the template is trusted, the values are not.
 
 ### 3. Two strings on the wire; one string on the durable row
 

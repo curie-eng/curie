@@ -65,6 +65,22 @@ def _truncate(text: str, limit: int) -> str:
         return text
     return text[: limit - 1] + "…"
 
+
+def _truncate_escaped(text: str, limit: int) -> str:
+    """Truncate already-escaped text without cutting an entity in half.
+
+    The cut backs off to before a trailing ``&`` that has no ``;`` after it,
+    so the result never ends in a partial ``&amp`` (or ``&lt``/``&gt``) that
+    Slack would show as literal entity text.
+    """
+    if len(text) <= limit:
+        return text
+    cut = text[: limit - 1]
+    amp = cut.rfind("&")
+    if amp != -1 and ";" not in cut[amp:]:
+        cut = cut[:amp]
+    return cut + "…"
+
 _FENCE = re.compile(r"```curie-reply\s*\n(.*?)\n```", re.DOTALL)
 _FENCE_OPEN = "```curie-reply"
 
@@ -345,8 +361,8 @@ def approval_card(
     reject_action = REJECT_NOTE_ACTION_ID if allow_free_text else REJECT_ACTION_ID
 
     escaped = _approval_summary(summary)
-    clamped = _truncate(escaped, _APPROVAL_SUMMARY_MAX)
-    fallback = _truncate(f"Approval required: {escaped}", _SLACK_TEXT_MAX)
+    clamped = _truncate_escaped(escaped, _APPROVAL_SUMMARY_MAX)
+    fallback = _truncate_escaped(f"Approval required: {escaped}", _SLACK_TEXT_MAX)
     # The one requester-line renderer, shared with the settled card (#5515):
     # a mention only for a Slack user id, literal text for anything else, and
     # None (line omitted) for an empty requester.
@@ -455,7 +471,7 @@ def resolved_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate_escaped(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict=settled_verdict_line(
             decision=decision, resolver=resolver, note=note, resolved_at=resolved_at
@@ -483,7 +499,7 @@ def expired_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate_escaped(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict="This request expired and can no longer be approved or rejected.",
         header=settled_card_header("expired"),
@@ -506,7 +522,7 @@ def withdrawn_approval_card(
     )
 
     return settled_approval_card(
-        summary=_truncate(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
+        summary=_truncate_escaped(_approval_summary(summary), _APPROVAL_SUMMARY_MAX),
         requested_by=requested_by,
         verdict=(
             "This request was withdrawn by its requester and can no longer be"
