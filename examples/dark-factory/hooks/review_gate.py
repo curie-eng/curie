@@ -834,13 +834,19 @@ def _github_step(path: str, root: str) -> str | None:
     return None
 
 
-def _inside_checkout(path: str, workspace: str, cwd: str = "") -> bool:
+def _inside_checkout(
+    path: str,
+    workspace: str,
+    cwd: object = None,
+    *,
+    allow_missing_leaf: bool = False,
+) -> bool:
     """Whether ``path`` may have touched the checkout rooted at ``workspace``.
 
-    Resolves symlinks and ``..`` strictly so any path reaching the checkout, or
-    any path residing in the checkout even if it links outside, counts as
-    inside. Missing, non-existent, unreadable or unresolvable paths fail closed
-    and clear the approval.
+    Resolves symlinks and ``..`` strictly so any path reaching the checkout, any
+    path whose original parent resolves into the checkout, or any multi-link
+    target counts as inside. Missing, non-existent, unreadable, cyclic or
+    malformed-cwd paths fail closed and clear the approval.
     """
     if not path or not workspace:
         return True
@@ -848,17 +854,23 @@ def _inside_checkout(path: str, workspace: str, cwd: str = "") -> bool:
         root = Path(os.path.realpath(workspace, strict=True))
         if os.path.isabs(path):
             joined = path
-        elif cwd:
-            joined = os.path.join(cwd, path)
+        elif isinstance(cwd, str) and os.path.isabs(cwd):
+            cwd_real = os.path.realpath(cwd, strict=True)
+            if not os.path.isdir(cwd_real):
+                return True
+            joined = os.path.join(cwd_real, path)
         else:
             return True
-        normalized = os.path.normpath(joined)
-        if Path(normalized).is_relative_to(root):
+        if Path(os.path.normpath(joined)).is_relative_to(root):
             return True
-        parent = Path(os.path.realpath(os.path.dirname(normalized), strict=True))
-        if parent.is_relative_to(root):
+        parent_raw = os.path.dirname(joined.rstrip(os.sep) or os.sep)
+        if Path(os.path.realpath(parent_raw, strict=True)).is_relative_to(root):
             return True
+        if allow_missing_leaf and not os.path.lexists(joined):
+            return False
         resolved = Path(os.path.realpath(joined, strict=True))
+        if os.stat(resolved).st_nlink > 1:
+            return True
     except (OSError, ValueError):
         return True
     return resolved.is_relative_to(root)
@@ -1642,6 +1654,7 @@ def pre_agent(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, An
                 return _deny("The diff reviewer already approved this checkout; go to publish.")
             diff["verdict"] = None
             state.pop("diff_approved_fingerprint", None)
+            state.pop("approved_inside_edits", None)
         if (refused := _timing_check(state, "review_diff")) is not None:
             return _deny(refused)
     contract = contract_text()
@@ -1713,7 +1726,9 @@ def pre_bash(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, Any
     return _allow("Bash runs in the foreground", updated)
 
 
-def pre_edit(state: dict[str, Any], tool: str, tool_input: dict[str, Any]) -> dict[str, Any] | None:
+def pre_edit(
+    state: dict[str, Any], tool: str, tool_input: dict[str, Any], cwd: object = None
+) -> dict[str, Any] | None:
     path = edit_path(tool_input)
     if state["stopped"]:
         reason = _stop_text(state["stopped"], state)
@@ -1743,19 +1758,30 @@ def pre_edit(state: dict[str, Any], tool: str, tool_input: dict[str, Any]) -> di
         # judged here and remembered for post_edit.
         if state["stage"] == "failing_test":
             state["test_edit_paths"].append(path)
+        if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(
+            path, state["workspace"], cwd, allow_missing_leaf=True
+        ):
+            state.setdefault("approved_inside_edits", []).append(path)
         return None
     emit_gate(state, "edit_refused", tool=tool, path=path)
     return _deny(reason)
 
 
-def post_edit(state: dict[str, Any], tool_input: dict[str, Any], cwd: str = "") -> None:
+def post_edit(state: dict[str, Any], tool_input: dict[str, Any], cwd: object = None) -> None:
     path = edit_path(tool_input)
-    if state["diff"]["verdict"] == "APPROVE" and _inside_checkout(path, state["workspace"], cwd):
+    exposed = state.get("approved_inside_edits")
+    was_inside = isinstance(exposed, list) and path in exposed
+    if was_inside and isinstance(exposed, list):
+        exposed.remove(path)
+    if state["diff"]["verdict"] == "APPROVE" and (
+        was_inside or _inside_checkout(path, state["workspace"], cwd)
+    ):
         # The approval covers the checkout it read; a completed inside edit ends
         # it, even one that writes the same bytes back. An outside write cannot
         # change the checkout the publication captures, so it keeps the approval.
         state["diff"]["verdict"] = None
         state.pop("diff_approved_fingerprint", None)
+        state.pop("approved_inside_edits", None)
         emit_gate(state, "diff_approval_cleared", cause="edit")
     if state["stage"] != "failing_test" or state["test_edited"]:
         return
@@ -1908,6 +1934,7 @@ def _post_diff(
     if verdict == "APPROVE":
         diff["verdict"] = "APPROVE"
         state["diff_approved_fingerprint"] = digest
+        state.pop("approved_inside_edits", None)
         state["rejected"] = None
         state["findings"] = None
         return _context(event, f"review_diff round {round_}: APPROVED. Go to phase publish.")
@@ -1940,6 +1967,7 @@ def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, 
     if digest is None or approved is None or digest != approved:
         state["diff"]["verdict"] = None
         state.pop("diff_approved_fingerprint", None)
+        state.pop("approved_inside_edits", None)
         emit_gate(state, "diff_approval_refused", cause="checkout_changed_or_unverifiable")
         return _deny("Fresh diff review required: checkout changed or is unverifiable.")
     try:
@@ -2065,6 +2093,7 @@ def _continue_run(path: Path, state: dict[str, Any], prompt: str) -> dict[str, A
             workflow=True, stage="implement", diff={"round": 0, "verdict": None}, rejected=None
         )
         state.pop("diff_approved_fingerprint", None)
+        state.pop("approved_inside_edits", None)
         state.pop("diff_review_fingerprint", None)
         state.pop("diff_review_patch", None)
         state["ci_round"] = ci_round
@@ -2132,11 +2161,11 @@ def handle(data: dict[str, Any]) -> dict[str, Any] | None:
     elif event == "PostToolUse" and tool.endswith("get_issue"):
         post_issue_read(state, data.get("tool_response"))
     elif event == "PostToolUse" and tool in EDIT_TOOLS:
-        post_edit(state, tool_input, str(data.get("cwd") or ""))
+        post_edit(state, tool_input, data.get("cwd"))
     elif event in ("PostToolUse", "PostToolUseFailure") and tool == "Bash":
         post_bash(state, event)
     elif event == "PreToolUse" and tool in EDIT_TOOLS:
-        out = pre_edit(state, tool, tool_input)
+        out = pre_edit(state, tool, tool_input, data.get("cwd"))
     elif event == "PreToolUse" and tool == "Bash":
         out = pre_bash(state, tool_input)
     elif event == "PreToolUse" and tool.endswith("report_progress"):

@@ -128,9 +128,10 @@ def _complete_edit(s: Any, tool: str, path: str, content: str, *, cwd: Path | No
     if tool == "Write":
         tool_input = {"file_path": path, "content": content}
     elif tool == "Edit":
+        assert before != content, "Edit requires a real replacement; use Write for same-byte proof"
         tool_input = {
             "file_path": path,
-            "old_string": content if before == content else before,
+            "old_string": before,
             "new_string": content,
         }
     else:
@@ -1946,7 +1947,9 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
     else:
         edit_cwd = s.cwd / "pkg"
         path = f"../{SOURCE}"
-    _complete_edit(s, tool, path, (s.cwd / SOURCE).read_text(), cwd=edit_cwd)
+    original = (s.cwd / SOURCE).read_text()
+    updated = original if tool == "Write" else f"{original}# edit via {route}\n"
+    _complete_edit(s, tool, path, updated, cwd=edit_cwd)
 
     # Assert the clearing itself before publication, so a fingerprint refusal cannot hide it.
     assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
@@ -1958,9 +1961,21 @@ def test_approval_after_edit_reaching_the_checkout_clears_it(
 
 @pytest.mark.parametrize(
     "case",
-    ["nonexistent", "missing_path", "unreadable", "symlink_loop", "inside_symlink_out"],
+    [
+        "nonexistent",
+        "missing_path",
+        "unreadable",
+        "symlink_loop",
+        "inside_symlink_out",
+        "hardlink",
+        "symlink_parent_dotdot_out",
+        "relative_cwd",
+        "malformed_cwd",
+    ],
 )
-def test_approval_after_edit_doubtful_paths_clear_it(tmp_path: Path, case: str) -> None:
+def test_approval_after_edit_doubtful_paths_clear_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
     s = _prompted(tmp_path)
     _plan_approved(s)
     _edit_source(s, "fix")
@@ -1968,6 +1983,7 @@ def test_approval_after_edit_doubtful_paths_clear_it(tmp_path: Path, case: str) 
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
     locked: Path | None = None
+    extra: dict[str, Any] = {}
     try:
         if case == "nonexistent":
             tool_input: dict[str, Any] = {
@@ -1991,22 +2007,86 @@ def test_approval_after_edit_doubtful_paths_clear_it(tmp_path: Path, case: str) 
             loop_a.symlink_to(loop_b)
             loop_b.symlink_to(loop_a)
             tool_input = {"file_path": str(loop_a), "content": "y\n"}
-        else:
+        elif case == "inside_symlink_out":
             outside = tmp_path / "outside-target.md"
             outside.write_text("before\n")
             inside_link = s.cwd / "out_link.md"
             inside_link.symlink_to(outside)
             tool_input = {"file_path": str(inside_link), "content": "after\n"}
+        elif case == "hardlink":
+            hard = tmp_path / "body-hardlink.md"
+            os.link(s.cwd / SOURCE, hard)
+            same_bytes = (s.cwd / SOURCE).read_text()
+            hard.write_text(same_bytes)
+            tool_input = {"file_path": str(hard), "content": same_bytes}
+        elif case == "symlink_parent_dotdot_out":
+            outside_note = tmp_path / "note.md"
+            outside_note.write_text("before\n")
+            (s.cwd / "body.md").symlink_to(outside_note)
+            jump = tmp_path / "jump"
+            jump.symlink_to(s.cwd / "pkg", target_is_directory=True)
+            tool_input = {"file_path": f"{jump}/../body.md", "content": "after\n"}
+        elif case == "relative_cwd":
+            outside_dir = tmp_path / "rel-outside"
+            outside_dir.mkdir()
+            outside_body = outside_dir / "body.md"
+            outside_body.write_text("note\n")
+            monkeypatch.chdir(s.cwd)
+            tool_input = {"file_path": "body.md", "content": "note\n"}
+            extra["cwd"] = f"../{outside_dir.name}"
+        else:
+            outside_body = tmp_path / "malformed.md"
+            outside_body.write_text("note\n")
+            tool_input = {"file_path": "malformed.md", "content": "note\n"}
+            extra["cwd"] = {"bad": str(tmp_path)}
 
         s.fire(
             "PostToolUse",
             tool_name="Write",
             tool_input=tool_input,
             tool_response={"success": True},
+            **extra,
         )
     finally:
         if locked is not None:
             locked.chmod(0o700)
+
+    assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
+    state = _state(s)
+    assert state["diff"]["verdict"] is None
+    assert "diff_approved_fingerprint" not in state
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+def test_approval_after_edit_symlink_retargeted_before_completion_clears_it(
+    tmp_path: Path,
+) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _edit_source(s, "fix")
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    outside_dir = tmp_path / "outside-mirror"
+    (outside_dir / "pkg").mkdir(parents=True)
+    same_bytes = (s.cwd / SOURCE).read_text()
+    (outside_dir / SOURCE).write_text(same_bytes)
+
+    # Point the link at the checkout for preflight and same-byte write, then retarget outside.
+    alias = tmp_path / "retarget-link"
+    alias.symlink_to(s.cwd, target_is_directory=True)
+    path = str(alias / SOURCE)
+    tool_input = {"file_path": path, "content": same_bytes}
+    assert gate.allowed(s.fire("PreToolUse", tool_name="Write", tool_input=tool_input))
+    Path(path).write_text(same_bytes)
+    alias.unlink()
+    alias.symlink_to(outside_dir, target_is_directory=True)
+    s.fire(
+        "PostToolUse",
+        tool_name="Write",
+        tool_input=tool_input,
+        tool_response={"filePath": path, "success": True},
+    )
 
     assert [e["cause"] for e in _gates(s, "diff_approval_cleared")] == ["edit"]
     state = _state(s)
