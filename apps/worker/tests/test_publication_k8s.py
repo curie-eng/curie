@@ -2446,6 +2446,7 @@ class _FakeCoreApi:
         }
         self.secrets: dict[str, dict[str, Any]] = {}
         self.created: list[tuple[str, str]] = []
+        self.config_map_deletes: list[tuple[str, dict[str, Any]]] = []
         self.secret_deletes: list[tuple[str, dict[str, Any]]] = []
 
     def _read(self, rows: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
@@ -2474,6 +2475,12 @@ class _FakeCoreApi:
         }
         self.secrets[body["metadata"]["name"]] = value
         self.created.append(("Secret", body["metadata"]["name"]))
+
+    def delete_namespaced_config_map(
+        self, name: str, namespace: str, *, body: dict[str, Any]
+    ) -> None:
+        self.config_map_deletes.append((name, deepcopy(body)))
+        del self.config_maps[name]
 
     def delete_namespaced_secret(self, name: str, namespace: str, *, body: dict[str, Any]) -> None:
         self.secret_deletes.append((name, deepcopy(body)))
@@ -3456,3 +3463,431 @@ def test_rejected_job_quiescence_rereads_the_uid_after_the_pod_inventory(
 
     assert cluster.rejected_job_quiescent("publication-job", "rejected-job-uid") is False
     assert reads == ["rejected-job-uid", "replacement-job-uid"]
+
+
+def _connect_failure_transport(
+    tmp_path: Path, *, name: str, mode: str, failure: str = "rejected_push"
+) -> tuple[Path, dict[str, str]]:
+    """A fake git that records pushes and can fail connections after clone."""
+
+    wrapper_dir = tmp_path / f"transport-{name}"
+    wrapper_dir.mkdir()
+    state = tmp_path / f"state-{name}"
+    state.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        """#!/bin/bash
+set -eu
+subcommand=
+skip_next=0
+for arg in "$@"; do
+  if (( skip_next )); then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    -c|-C|--git-dir|--work-tree|--namespace|--exec-path|--config-env) skip_next=1 ;;
+    -*) ;;
+    *) subcommand=$arg; break ;;
+  esac
+done
+if [[ "$subcommand" == push ]]; then
+  printf '%s\\n' "${BRANCH:-branch}" >> "$TEST_STATE/pushes"
+fi
+case "$subcommand" in
+  clone|fetch|ls-remote|push) ;;
+  *) exec "$TEST_GIT" "$@" ;;
+esac
+if [[ "$subcommand" == clone ]]; then
+  "$TEST_GIT" "$@"
+  status=$?
+  if [[ $status -eq 0 ]]; then
+    : >"$TEST_STATE/cloned"
+  fi
+  exit $status
+fi
+if [[ ! -f "$TEST_STATE/cloned" ]]; then
+  exec "$TEST_GIT" "$@"
+fi
+emit_connect_failure() {
+  printf '== Info:   Trying 203.0.113.7:443...\\n' >"${GIT_TRACE_CURL:-/dev/null}"
+  local abort="fatal: unable to access 'https://github.com/acme-corp/acme-bot.git/':"
+  abort+=" Failed to connect to github.com port 443 after 5 ms: Couldn't connect to server"
+  echo "$abort" >&2
+  exit 1
+}
+case "$TEST_MODE" in
+  recover-once)
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      emit_connect_failure
+    fi
+    ;;
+  never-connect)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/connect-attempts"
+    emit_connect_failure
+    ;;
+  stall-once)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      printf '== Info:   Trying 203.0.113.7:443...\\n' >"${GIT_TRACE_CURL:-/dev/null}"
+      exec sleep 30
+    fi
+    ;;
+  post-connect-timeout)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    {
+      printf '== Info:   Trying 203.0.113.7:443...\\n'
+      printf '== Info: Connected to github.com (203.0.113.7) port 443\\n'
+    } >"${GIT_TRACE_CURL:-/dev/null}"
+    exec sleep 30
+    ;;
+  ambiguous-timeout)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    exec sleep 30
+    ;;
+  multi-address-stall)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      {
+        printf '== Info:   Trying [2606:50c0::1]:443...\\n'
+        printf '== Info: connect to 2606:50c0::1 port 443 failed: Connection refused\\n'
+        printf '== Info:   Trying 203.0.113.7:443...\\n'
+      } >"${GIT_TRACE_CURL:-/dev/null}"
+      exec sleep 30
+    fi
+    ;;
+  terminal-after-recovery)
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      emit_connect_failure
+    fi
+    if [[ "$subcommand" == push ]]; then
+      if [[ "$TEST_FAILURE" == rejected_push ]]; then
+        echo " ! [remote rejected] HEAD -> ${BRANCH:-branch} (protected branch hook declined)" >&2
+        echo "error: failed to push some refs to 'https://github.com/acme-corp/acme-bot.git'" >&2
+      else
+        echo "fatal: Authentication failed for 'https://github.com/acme-corp/acme-bot.git/'" >&2
+      fi
+      exit 1
+    fi
+    ;;
+esac
+exec "$TEST_GIT" "$@"
+"""
+    )
+    wrapper.chmod(0o755)
+    # A post-failure lookup would find this address, not the one Git tried.
+    getent = wrapper_dir / "getent"
+    getent.write_text('#!/bin/sh\nprintf "198.51.100.99 STREAM %s\\n" "$2"\n')
+    getent.chmod(0o755)
+    return wrapper_dir, {
+        "TEST_GIT": _git(),
+        "TEST_STATE": str(state),
+        "TEST_MODE": mode,
+        "TEST_FAILURE": failure,
+    }
+
+
+def _retry_resources(module: Any, tmp_path: Path) -> tuple[Path, Any]:
+    remote, base_sha = _seed_remote(tmp_path)
+    patch = _approved_patch(tmp_path / "seed")
+    resources = _publication_resources_for_commit(
+        module,
+        publication_id=PUBLICATION_ID,
+        revision_id=REVISION_ID,
+        revision_number=1,
+        base_sha=base_sha,
+        expected_remote_head=None,
+        patch=patch,
+    )
+    return remote, resources
+
+
+def test_publish_retries_connect_failure_then_pushes_once(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="recover", mode="recover-once"
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="recover",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    pushes = (tmp_path / "state-recover" / "pushes").read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert f"CURIE_COMMIT_SHA={_branch_head(remote)}" in result.stdout
+
+
+def test_publish_stops_after_connect_attempts_and_logs_host_and_attempted_address(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="never", mode="never-connect"
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="never",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode != 0
+    attempts = (tmp_path / "state-never" / "connect-attempts").read_text().splitlines()
+    assert attempts == ["ls-remote", "ls-remote", "ls-remote"]
+    assert not (tmp_path / "state-never" / "pushes").exists()
+    assert updates.read_text() == ""
+    assert "CURIE_COMMIT_SHA=" not in result.stdout
+    assert "host=github.com" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+    assert "198.51.100.99" not in result.stderr
+
+
+@pytest.mark.parametrize("failure", ["rejected_push", "authentication"])
+def test_publish_does_not_retry_terminal_push_failures(
+    publication_k8s: Any, tmp_path: Path, failure: str
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path,
+        name=f"terminal-{failure}",
+        mode="terminal-after-recovery",
+        failure=failure,
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal=f"terminal-{failure}",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    _assert_no_publication(remote, result)
+    pushes = (
+        tmp_path / f"state-terminal-{failure}" / "pushes"
+    ).read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert updates.read_text() == ""
+
+
+def test_publish_retries_confirmed_connect_stall_within_deadline(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="stall", mode="stall-once"
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="stall",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    attempts = (tmp_path / "state-stall" / "network-attempts").read_text().splitlines()
+    assert attempts.count("ls-remote") == 2
+    pushes = (tmp_path / "state-stall" / "pushes").read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert "host=github.com" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+    assert "198.51.100.99" not in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["post-connect-timeout", "ambiguous-timeout"])
+def test_publish_does_not_retry_post_connect_or_ambiguous_timeout(
+    publication_k8s: Any, tmp_path: Path, mode: str
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name=mode, mode=mode
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal=mode,
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode != 0
+    assert (tmp_path / f"state-{mode}" / "network-attempts").read_text().splitlines() == [
+        "ls-remote"
+    ]
+    assert not (tmp_path / f"state-{mode}" / "pushes").exists()
+    assert updates.read_text() == ""
+    assert "CURIE_COMMIT_SHA=" not in result.stdout
+
+
+def test_publish_logs_every_attempted_address_from_a_multi_address_stall(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="multi", mode="multi-address-stall"
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="multi",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    attempts = (tmp_path / "state-multi" / "network-attempts").read_text().splitlines()
+    assert attempts.count("ls-remote") == 2
+    assert (tmp_path / "state-multi" / "pushes").read_text().splitlines() == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert "host=github.com" in result.stderr
+    assert "address=[2606:50c0::1]" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+
+
+def _register_previous_script(
+    monkeypatch: pytest.MonkeyPatch,
+    module: Any,
+    expected_script: str,
+    previous_script: str,
+) -> None:
+    expected_digest = hashlib.sha256(expected_script.encode()).hexdigest()
+    previous_digest = hashlib.sha256(previous_script.encode()).hexdigest()
+    monkeypatch.setitem(
+        module._PUBLICATION_SCRIPT_PREDECESSORS, expected_digest, frozenset({previous_digest})
+    )
+
+
+def test_prepare_resources_tolerate_only_an_immutable_script_upgrade(
+    publication_k8s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = replace(
+        _payload(publication_k8s),
+        publication_mode="base_conflict_merge",
+        base_sha="c" * 40,
+        expected_prior_head=PRIOR_HEAD,
+        expected_remote_head=PRIOR_HEAD,
+        lineage_base_sha="f" * 40,
+    )
+    resources = publication_k8s.build_publication_resources(
+        payload,
+        credential=WRITE_CREDENTIAL,
+        settings=_settings(publication_k8s),
+        prepare_merge=True,
+    )
+    cluster, core, batch = _fake_cluster(publication_k8s)
+    cluster.apply(resources)
+    observed = core.config_maps[resources.names.config_map]
+    previous_script = "#!/bin/bash\n# previous Curie release\n"
+    observed["data"]["publish.sh"] = previous_script
+
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.validate_existing_prepare(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+
+    _register_previous_script(
+        monkeypatch,
+        publication_k8s,
+        publication_k8s._CONFLICT_PREPARE_SCRIPT,
+        previous_script,
+    )
+    with pytest.raises(publication_k8s.PublicationScriptMismatch):
+        cluster.validate_existing(resources)
+    cluster.validate_existing_prepare(resources)
+
+    batch.jobs[resources.names.job]["spec"]["backoffLimit"] = 1
+    with pytest.raises(publication_k8s.PublicationResourceError, match="spec mismatch"):
+        cluster.validate_existing_prepare(resources)
+    batch.jobs[resources.names.job]["spec"]["backoffLimit"] = 0
+
+    observed["binaryData"]["changes.patch"] = base64.b64encode(b"tampered").decode()
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.validate_existing_prepare(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+
+
+def test_apply_replaces_validated_predecessor_configmap_without_job_and_keeps_checks(
+    publication_k8s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster, core, batch = _fake_cluster(publication_k8s)
+    resources = _resources(publication_k8s)
+    cluster.apply(resources)
+    config_name = resources.names.config_map
+    secret_name = resources.names.secret
+    job_name = resources.names.job
+    old_script = "#!/bin/bash\n# previous Curie release\n"
+    old_config_map = core.config_maps[config_name]
+    old_config_map["data"]["publish.sh"] = old_script
+    old_config_map_uid = old_config_map["metadata"]["uid"]
+    old_secret = core.secrets[secret_name]
+    old_secret_uid = old_secret["metadata"]["uid"]
+    old_secret["data"]["credential"] = base64.b64encode(b"old-credential").decode()
+    del batch.jobs[job_name]
+    created_before = (list(core.created), list(batch.created))
+
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.apply(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+    assert core.config_map_deletes == []
+    assert core.secret_deletes == []
+    assert (core.created, batch.created) == created_before
+
+    _register_previous_script(
+        monkeypatch,
+        publication_k8s,
+        publication_k8s._PUBLISH_SCRIPT,
+        old_script,
+    )
+    original_owner_uid = old_config_map["metadata"]["ownerReferences"][0]["uid"]
+    old_config_map["metadata"]["ownerReferences"][0]["uid"] = "foreign-owner-uid"
+    with pytest.raises(publication_k8s.PublicationResourceError, match="metadata contract"):
+        cluster.apply(resources)
+    assert core.config_map_deletes == []
+    assert core.secret_deletes == []
+    assert (core.created, batch.created) == created_before
+    old_config_map["metadata"]["ownerReferences"][0]["uid"] = original_owner_uid
+
+    cluster.apply(resources)
+
+    assert core.config_map_deletes == [
+        (config_name, {"preconditions": {"uid": old_config_map_uid}})
+    ]
+    assert core.secret_deletes == [
+        (secret_name, {"preconditions": {"uid": old_secret_uid}})
+    ]
+    assert (
+        core.config_maps[config_name]["data"]["publish.sh"]
+        == resources.config_map["data"]["publish.sh"]
+    )
+    assert (
+        base64.b64decode(core.secrets[secret_name]["data"]["credential"]).decode()
+        == WRITE_CREDENTIAL
+    )
+    assert batch.created == [job_name, job_name]
