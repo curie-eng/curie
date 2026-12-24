@@ -139,6 +139,7 @@ jobs:
           helm lint "$CHART" -f "$CHART/values-dev.yaml"
           helm lint "$CHART" -f "$CHART/values-dev.yaml" -f "$CHART/values-e2e-nogvisor.yaml"
           helm lint "$CHART" -f "$CHART/values-external.yaml"
+          helm lint "$CHART" -f "$CHART/values-k3s-light.yaml"
 
       # Render each overlay and schema-validate the output with kubeconform.
       #
@@ -190,6 +191,13 @@ jobs:
             --set clickhouse.deploy=false \
             --set otelCollector.deploy=false \
             --set otelCollector.telemetryDisabled=true \
+            | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+
+      - name: helm template + kubeconform (k3s light overlay)
+        run: |
+          set -euo pipefail
+          helm template "$CHART" -f "$CHART/values-k3s-light.yaml" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
             | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
 

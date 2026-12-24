@@ -447,6 +447,7 @@ rules:
     charts/curie/values-e2e-nogvisor.yaml: [released-upgrade]
     charts/curie/values-e2e-two-release-consumer.yaml: [released-upgrade]
     charts/curie/values-external.yaml: [released-upgrade]
+    charts/curie/values-k3s-light.yaml: [released-upgrade]
     charts/curie/values.schema.json: [released-upgrade]
     charts/curie/values.yaml: [released-upgrade]
     compose: [local-release]
