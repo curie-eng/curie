@@ -1,11 +1,87 @@
 """The shared GitHub REST transport: headers, single reads and paged listings."""
 
+import re
+from dataclasses import dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from curie_api.github_review_events import FeedbackIgnored, FeedbackUnavailable
+
+# Phrases GitHub returns in HTTP 403 JSON ``message`` bodies for primary and
+# secondary rate limits (including the legacy abuse-detection wording).
+# https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+_RATE_LIMIT_MESSAGE_MARKERS = ("rate limit", "abuse detection")
+_MEDIA_TYPE_ESSENCE = re.compile(r"[a-z0-9!#$&^_.+-]{1,64}/[a-z0-9!#$&^_.+-]{1,64}")
+
+
+@dataclass(frozen=True)
+class ForbiddenClassification:
+    """Classification and safe diagnostic flags for a GitHub HTTP 403 response."""
+
+    reason: Literal["github_rate_limited", "github_error", "github_forbidden"]
+    has_request_id: bool
+    has_retry_after: bool
+    ratelimit_exhausted: bool
+    has_json_message: bool
+    content_type: str
+
+
+def _content_type_essence(response: httpx.Response) -> str:
+    raw = response.headers.get("content-type") or ""
+    essence = raw.split(";", 1)[0].strip().lower()
+    if _MEDIA_TYPE_ESSENCE.fullmatch(essence):
+        return essence
+    return "unknown" if essence else "none"
+
+
+def _json_message_text(response: httpx.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    raw = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    return text or None
+
+
+def classify_github_403(response: httpx.Response) -> ForbiddenClassification:
+    """Classify a GitHub HTTP 403 as rate-limited, edge/WAF error, or forbidden.
+
+    Primary rate limits carry ``x-ratelimit-remaining: 0``; secondary rate
+    limits carry ``retry-after`` or a rate-limit / abuse-detection JSON
+    ``message``. A 403 with neither ``X-GitHub-Request-Id`` nor a non-empty
+    JSON string ``message`` did not come from GitHub's REST API authorization
+    layer (for example, an edge or WAF block) and is treated as transient.
+    """
+
+    ratelimit_exhausted = (response.headers.get("x-ratelimit-remaining") or "").strip() == "0"
+    has_retry_after = bool((response.headers.get("retry-after") or "").strip())
+    has_request_id = bool((response.headers.get("X-GitHub-Request-Id") or "").strip())
+    raw_message = _json_message_text(response)
+    has_json_message = raw_message is not None
+    content_type = _content_type_essence(response)
+    rate_limited_message = raw_message is not None and any(
+        marker in raw_message.casefold() for marker in _RATE_LIMIT_MESSAGE_MARKERS
+    )
+    reason: Literal["github_rate_limited", "github_error", "github_forbidden"]
+    if ratelimit_exhausted or has_retry_after or rate_limited_message:
+        reason = "github_rate_limited"
+    elif not has_request_id and not has_json_message:
+        reason = "github_error"
+    else:
+        reason = "github_forbidden"
+    return ForbiddenClassification(
+        reason=reason,
+        has_request_id=has_request_id,
+        has_retry_after=has_retry_after,
+        ratelimit_exhausted=ratelimit_exhausted,
+        has_json_message=has_json_message,
+        content_type=content_type,
+    )
 
 
 def parse_time(value: Any) -> datetime | None:

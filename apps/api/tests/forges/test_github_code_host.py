@@ -1178,6 +1178,11 @@ def _ci_handler(
                 200, json=[{"path": "src/app.py", "start_line": 7, "message": "assert 1 == 2"}]
             )
         if path.endswith("/rerun-failed-jobs"):
+            if rerun_status == 403:
+                # https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run
+                return httpx.Response(
+                    rerun_status, json={"message": "Resource not accessible by integration"}
+                )
             return httpx.Response(rerun_status)
         return httpx.Response(404)
 
@@ -1475,10 +1480,16 @@ def test_observe_ci_failures_carry_a_fixed_reason(
     reason: str,
     ci_credentials: _CiCredentials,
 ) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if status == 403:
+            # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+            return httpx.Response(status, json={"message": "BODYTEXT ghs_secret"})
+        return httpx.Response(status, text="BODYTEXT ghs_secret")
+
     with pytest.raises(error, match=f"^{reason}$"):
         _with_ci_host(
             ci_credentials,
-            lambda _request: httpx.Response(status, text="BODYTEXT ghs_secret"),
+            respond,
             lambda host: host.observe_ci(_repository(), REVISION_HEAD),
         )
 

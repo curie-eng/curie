@@ -82,11 +82,23 @@ def ci_entry(
     # The combined state reads "pending" when no status exists; only the
     # statuses list is meaningful (the trap the gate must not fall into).
     combined = "pending" if not statuses else statuses[0]["state"]
+    # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+    # Authentic GitHub REST API 403 responses carry a JSON ``message`` body.
+    check_body: dict[str, Any] = (
+        {"message": "Resource not accessible by integration"}
+        if check_status == 403
+        else {"total_count": len(runs) if total is None else total, "check_runs": list(runs)}
+    )
+    status_body: dict[str, Any] = (
+        {"message": "Resource not accessible by integration"}
+        if status_status == 403
+        else {"state": combined, "statuses": list(statuses), "total_count": len(statuses)}
+    )
     return (
         check_status,
-        {"total_count": len(runs) if total is None else total, "check_runs": list(runs)},
+        check_body,
         status_status,
-        {"state": combined, "statuses": list(statuses), "total_count": len(statuses)},
+        status_body,
     )
 
 
@@ -162,7 +174,8 @@ class _GitHubComments(BaseHTTPRequestHandler):
     def _send(self, status: int, payload: object, *, headers: dict[str, str] | None = None) -> None:
         body = payload.encode() if isinstance(payload, str) else json.dumps(payload).encode()
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        if not any(name.lower() == "content-type" for name in (headers or {})):
+            self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         for name, value in (headers or {}).items():
             self.send_header(name, value)
@@ -307,7 +320,7 @@ class _GitHubComments(BaseHTTPRequestHandler):
                 payload = {**payload, field: payload[field][start : start + per_page]}
                 if (sha, kind, page) in server.ci_page_totals:
                     payload["total_count"] = server.ci_page_totals[(sha, kind, page)]
-            self._send(status, payload)
+            self._send(status, payload, headers=server.ci_headers.get((sha, kind, index)))
             return True
         annotations = re.fullmatch(rf"/repos/{repo}/check-runs/([0-9]+)/annotations", path)
         if annotations is not None:
@@ -477,6 +490,7 @@ class _CommentServer(ThreadingHTTPServer):
         self.on_ci_read: Any = None
         self.ci_script: list[CiEntry] = [ci_green()]
         self.ci_scripts: dict[str, list[CiEntry]] = {}
+        self.ci_headers: dict[tuple[str, str, int], dict[str, str]] = {}
         self.ci_cursor: dict[str, int] = {}
         self.ci_observations: list[str] = []
         # #4263. Pull reads default to a mergeable head; scripts can replay the
