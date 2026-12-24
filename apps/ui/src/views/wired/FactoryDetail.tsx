@@ -116,6 +116,11 @@ function DetailBody({
 }) {
   const stages = item.progress?.stages ?? [];
   const note = item.progress?.note;
+  const showCause =
+    item.state === "failed" ||
+    item.state === "expired" ||
+    item.waiting_on_people ||
+    item.state === "awaiting_approval";
   return (
     <div data-testid="factory-detail">
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -136,6 +141,14 @@ function DetailBody({
       </Section>
 
       <Section label="Outcome">
+        {showCause && item.actionable_cause ? (
+          <div
+            data-testid="work-detail-cause"
+            style={{ fontSize: 12, lineHeight: 1.4, color: C.warn, marginBottom: 8 }}
+          >
+            {item.actionable_cause}
+          </div>
+        ) : null}
         <Row label="Pull request">
           {item.pr ? (
             <span>

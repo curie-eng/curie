@@ -288,6 +288,22 @@ describe("WiredWork", () => {
     expect(getWorkItem).toHaveBeenCalledWith("wi-1");
   });
 
+  it.each<[string, State, Record<string, unknown>]>([
+    ["failed", "failed", {}],
+    ["expired", "expired", {}],
+    ["awaiting approval", "awaiting_approval", {}],
+    ["waiting on a person", "published", { waiting_on_people: true }],
+  ])("shows the API cause in the detail for %s items", async (_label, state, extra) => {
+    const item = outcome("wi-1", state, extra);
+    serve([item]);
+    vi.mocked(getWorkItem).mockResolvedValue(item);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    await userEvent.click(screen.getByTestId("work-card"));
+    const detail = await screen.findByTestId("factory-detail");
+    expect(within(detail).getByText(`cause-${state}`)).toBeInTheDocument();
+  });
+
   it("says so when there are no work items, and when the list is truncated", async () => {
     serve([]);
     const { unmount } = render(<WiredWork />, { wrapper: wrapper() });

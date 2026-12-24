@@ -156,6 +156,15 @@ test("a card opens the read-only detail panel", async ({ page }, testInfo) => {
   await testInfo.attach("work-detail", { path: shot, contentType: "image/png" });
 });
 
+test("a failed item's detail shows the API cause", async ({ page }) => {
+  await stubWork(page);
+  await openWork(page);
+
+  await page.getByRole("button", { name: /Open acme-corp\/acme-bot#206/ }).click();
+  const detail = page.getByTestId("factory-detail");
+  await expect(detail.getByText("cause for failed", { exact: true })).toBeVisible();
+});
+
 test("clicking the last card at 1493px keeps the detail heading in view", async ({ page }) => {
   await page.setViewportSize({ width: 1493, height: 900 });
   await stubWork(page, MANY_ITEMS);
