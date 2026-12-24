@@ -70,6 +70,18 @@ describe("work status map", () => {
     expect(workOutcome(done)).toBe("Completed without a pull request");
   });
 
+  it("puts an unanswered completed_unpublished item in Needs human input", () => {
+    const outstanding = item({ state: "completed_unpublished", waiting_on_people: true });
+    expect(workStatus(outstanding)).toBe("waiting-on-people");
+    const answered = item({ state: "completed_unpublished", waiting_on_people: false });
+    expect(workStatus(answered)).toBe("completed");
+    const cancelled = item({ state: "cancelled", waiting_on_people: true });
+    expect(workStatus(cancelled)).toBe("completed");
+    const counts = countByStatus([outstanding, answered]);
+    expect(counts.find((row) => row.key === "waiting-on-people")?.count).toBe(1);
+    expect(counts.find((row) => row.key === "completed")?.count).toBe(1);
+  });
+
   it("shows cancelled as Completed with the outcome Cancelled, dimmed", () => {
     const cancelled = item({ state: "cancelled" });
     expect(workStatus(cancelled)).toBe("completed");
