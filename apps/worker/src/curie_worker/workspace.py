@@ -709,44 +709,115 @@ def _is_full_sha(value: str | None) -> bool:
     return value is not None and _FULL_SHA.fullmatch(value) is not None
 
 
-# The schema window gate's supported release versions, as in
-# scripts/check-schema-window.py. A chart version outside this shape names
-# no fetchable tag there either.
+# A repository names the chart whose appVersion becomes its release tag in
+# .curie/checkout.json, so this generic preparation path carries no
+# repository-specific layout.
+_CHECKOUT_CONFIG_PARTS = (".curie", "checkout.json")
+_CHECKOUT_CONFIG_LIMIT_BYTES = 4096
+_CHECKOUT_POINTER_MAX_PARTS = 32
+# The supported release version shapes. A version outside this shape names
+# no fetchable release tag.
 _CHART_RELEASE_VERSION = re.compile(
     r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?"
 )
 _CHART_READ_LIMIT_BYTES = 64 * 1024
 
 
+def _read_checkout_regular_file(
+    checkout: Path, parts: Sequence[str], limit_bytes: int
+) -> bytes | None:
+    """Read one checkout-relative regular file without following symlinks.
+
+    Every directory component is opened by file descriptor with
+    ``O_DIRECTORY | O_NOFOLLOW`` relative to its parent and the leaf with
+    ``O_NOFOLLOW``, so a symlinked parent or leaf, an oversized file, or a
+    missing path yields None instead of content from outside the checkout.
+    """
+
+    try:
+        current = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        for part in parts[:-1]:
+            try:
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            except OSError:
+                return None
+            os.close(current)
+            current = parent
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit_bytes:
+                return None
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                data = stream.read(limit_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return data if len(data) <= limit_bytes else None
+    finally:
+        os.close(current)
+
+
+def _checkout_chart_parts(checkout: Path) -> tuple[str, ...] | None:
+    """The validated chart path from ``.curie/checkout.json``, if well formed."""
+
+    raw = _read_checkout_regular_file(
+        checkout, _CHECKOUT_CONFIG_PARTS, _CHECKOUT_CONFIG_LIMIT_BYTES
+    )
+    if raw is None:
+        return None
+    try:
+        payload: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {"release_tag_from_chart"}:
+        return None
+    value = payload["release_tag_from_chart"]
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
+        return None
+    parts = value.split("/")
+    if len(parts) > _CHECKOUT_POINTER_MAX_PARTS or any(
+        _PATH_SEGMENT.fullmatch(part) is None or part in {".", ".."} for part in parts
+    ):
+        return None
+    return tuple(parts)
+
+
 def _chart_release_tag(checkout: Path) -> str | None:
     """The ``v<appVersion>`` tag named by the checkout's chart, if well formed.
 
-    Only a regular chart file is read, and only its first ``appVersion``
-    line, mirroring the gate that consumes the tag. A symlinked, oversized,
-    missing, or malformed chart yields no tag rather than a refspec built
-    from untrusted text.
+    Only the chart the checkout pointer names is read, and only its first
+    ``appVersion`` line. A symlinked, oversized, missing, or malformed
+    pointer or chart yields no tag rather than a refspec built from
+    untrusted text.
     """
 
-    chart = checkout / "charts" / "curie" / "Chart.yaml"
-    try:
-        if not stat.S_ISREG(chart.lstat().st_mode):
-            return None
-        with chart.open("rb") as stream:
-            text = stream.read(_CHART_READ_LIMIT_BYTES).decode("utf-8", errors="replace")
-    except OSError:
+    parts = _checkout_chart_parts(checkout)
+    if parts is None:
         return None
+    raw = _read_checkout_regular_file(checkout, parts, _CHART_READ_LIMIT_BYTES)
+    if raw is None:
+        return None
+    text = raw.decode("utf-8", errors="replace")
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped.startswith("appVersion:"):
             continue
-        raw = stripped[len("appVersion:") :].strip()
-        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
-            raw = raw[1:-1].strip()
+        version = stripped[len("appVersion:") :].strip()
+        if len(version) >= 2 and version[0] == version[-1] and version[0] in "\"'":
+            version = version[1:-1].strip()
         else:
-            raw = raw.strip('"').strip()
-        if raw[:1] in {"v", "V"}:
-            raw = raw[1:].strip()
-        return f"v{raw}" if _CHART_RELEASE_VERSION.fullmatch(raw) else None
+            version = version.strip('"').strip()
+        if version[:1] in {"v", "V"}:
+            version = version[1:].strip()
+        return f"v{version}" if _CHART_RELEASE_VERSION.fullmatch(version) else None
     return None
 
 
@@ -1607,15 +1678,16 @@ class WorkspacePreparer:
     def _fetch_chart_release_tag(
         self, checkout: Path, clone_env: dict[str, str], real_started: float
     ) -> None:
-        """Fetch the chart's release tag at depth 1 without moving HEAD.
+        """Fetch the pointer-named chart's release tag at depth 1.
 
         The clone and pin fetches stay tagless, so a repository with any
         number of tags costs one shallow tag tree here at most. The refspec
         writes only ``refs/tags/v<appVersion>``; HEAD stays pinned by the
         clone or pin checkout above. A tag that is not pushed yet (the
         interval between registering a release and tagging it) or a host
-        that cannot serve it leaves preparation intact, and the schema
-        window gate reports the missing tag itself.
+        that cannot serve it leaves preparation intact, and the consumer of
+        the tag reports the missing tag itself. Repositories without a
+        checkout pointer fetch nothing.
         """
 
         tag = _chart_release_tag(checkout)

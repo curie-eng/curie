@@ -19,6 +19,7 @@ import importlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -117,6 +118,12 @@ class _FakeCommands:
                 chart.mkdir(parents=True)
                 (chart / "Chart.yaml").write_text(
                     f'appVersion: "{self.chart_app_version}"\n', encoding="utf-8"
+                )
+                curie_dir = checkout / ".curie"
+                curie_dir.mkdir(parents=True)
+                (curie_dir / "checkout.json").write_text(
+                    json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}),
+                    encoding="utf-8",
                 )
             return _CommandResult()
 
@@ -419,6 +426,143 @@ def test_malformed_chart_app_version_is_never_fetched_as_a_ref(
     assert not any(
         "refs/heads/main" in part for call in commands.calls for part in call.get("argv", [])
     )
+
+
+def _pointer_checkout(root: Path, *, pointer: str = "charts/curie/Chart.yaml") -> Path:
+    checkout = root / "checkout"
+    (checkout / ".curie").mkdir(parents=True)
+    (checkout / ".curie" / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": pointer}), encoding="utf-8"
+    )
+    chart = checkout / "charts" / "curie"
+    chart.mkdir(parents=True)
+    (chart / "Chart.yaml").write_text('appVersion: "1.2.3"\n', encoding="utf-8")
+    return checkout
+
+
+def _external_chart(root: Path, relative: str = "curie/Chart.yaml") -> Path:
+    external = root / "external" / relative
+    external.parent.mkdir(parents=True, exist_ok=True)
+    external.write_text('appVersion: "9.9.9"\n', encoding="utf-8")
+    return external
+
+
+def test_chart_release_tag_follows_a_custom_valid_pointer(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / ".curie").mkdir(parents=True)
+    (checkout / ".curie" / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": "deploy/custom.yaml"}), encoding="utf-8"
+    )
+    (checkout / "deploy").mkdir()
+    (checkout / "deploy" / "custom.yaml").write_text('appVersion: "1.2.3"\n', encoding="utf-8")
+
+    assert workspace._chart_release_tag(checkout) == "v1.2.3"
+
+
+def test_chart_release_tag_refuses_a_symlinked_top_level_parent(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    _external_chart(tmp_path)
+    chart_link = checkout / "charts"
+    shutil.rmtree(chart_link)
+    chart_link.symlink_to(tmp_path / "external", target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_nested_parent(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    _external_chart(tmp_path)
+    nested = checkout / "charts" / "curie"
+    shutil.rmtree(nested)
+    nested.symlink_to(tmp_path / "external" / "curie", target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_chart_leaf(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external = _external_chart(tmp_path)
+    leaf = checkout / "charts" / "curie" / "Chart.yaml"
+    leaf.unlink()
+    leaf.symlink_to(external)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_pointer_directory(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external_dir = tmp_path / "external-curie"
+    external_dir.mkdir()
+    (external_dir / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}), encoding="utf-8"
+    )
+    shutil.rmtree(checkout / ".curie")
+    (checkout / ".curie").symlink_to(external_dir, target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_pointer_leaf(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external = tmp_path / "external-checkout.json"
+    external.write_text(
+        json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}), encoding="utf-8"
+    )
+    pointer = checkout / ".curie" / "checkout.json"
+    pointer.unlink()
+    pointer.symlink_to(external)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    [
+        "../outside.yaml",
+        "charts/../Chart.yaml",
+        "/etc/curie-chart.yaml",
+        "charts//Chart.yaml",
+        "charts/curie/",
+        "",
+    ],
+)
+def test_chart_release_tag_refuses_unclean_pointer_paths(
+    workspace: Any, tmp_path: Path, pointer: str
+) -> None:
+    checkout = _pointer_checkout(tmp_path, pointer=pointer)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "not json",
+        '["charts/curie/Chart.yaml"]',
+        '{"other": "charts/curie/Chart.yaml"}',
+        '{"release_tag_from_chart": "charts/curie/Chart.yaml", "extra": true}',
+        '{"release_tag_from_chart": 3}',
+    ],
+)
+def test_chart_release_tag_refuses_malformed_checkout_pointer(
+    workspace: Any, tmp_path: Path, config_text: str
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    (checkout / ".curie" / "checkout.json").write_text(config_text, encoding="utf-8")
+
+    assert workspace._chart_release_tag(checkout) is None
 
 
 def test_lineage_prepare_clones_the_stored_branch_at_the_exact_expected_head(
@@ -2834,6 +2978,8 @@ def _schema_window_files(
     }
     compat = {"schema_min": "0217", "schema_head": candidate_head}
     files = {
+        ".curie/checkout.json": json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"})
+        + "\n",
         "charts/curie/Chart.yaml": (
             'apiVersion: v2\nname: curie\nversion: 0.18.5\nappVersion: "0.18.5"\n'
         ),
