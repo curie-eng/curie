@@ -470,15 +470,20 @@ def test_a_renewal_confirmed_after_the_local_deadline_cannot_restore_authority(
             entered = asyncio.Event()
             release = asyncio.Event()
             calls = 0
+            first_result: list[Any] = []
             real_heartbeat = store.heartbeat
 
             async def late_first_heartbeat(*args: Any, **kwargs: Any) -> Any:
                 nonlocal calls
                 calls += 1
-                if calls == 1:
+                first = calls == 1
+                if first:
                     entered.set()
                     await release.wait()
-                return await real_heartbeat(*args, **kwargs)
+                result = await real_heartbeat(*args, **kwargs)
+                if first:
+                    first_result.append(result)
+                return result
 
             store.heartbeat = late_first_heartbeat  # type: ignore[method-assign]
             consumer = Consumer(
@@ -510,6 +515,10 @@ def test_a_renewal_confirmed_after_the_local_deadline_cannot_restore_authority(
                 lease.local_deadline_monotonic = time.monotonic() - 1
                 release.set()
                 await _wait_until(lambda: lease.lost.is_set())
+                assert first_result and first_result[0] is not None, (
+                    "the renewal was refused or raised instead of confirming late, "
+                    "so the post-deadline guard was never exercised"
+                )
                 hold.set()
                 await _settle(consumer)
                 assert entry_id in await _pending_rows(h), (
