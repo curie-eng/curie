@@ -71,7 +71,7 @@ def render_gate_summary(template: str, args: dict[str, Any]) -> str | None:
         if filt is None:
             if not isinstance(value, _SCALARS):
                 raise TypeError(name)
-            return _escape_scalar(str(value))
+            return _scalar_text(str(value))
         if isinstance(value, _COUNTED):
             return str(len(value))
         raise TypeError(name)
@@ -87,19 +87,22 @@ def render_gate_summary(template: str, args: dict[str, Any]) -> str | None:
     return rendered
 
 
-def _escape_scalar(value: str) -> str:
+def _scalar_text(value: str) -> str:
     collapsed = " ".join(value.split())
     if len(collapsed) > _SCALAR_MAX:
         collapsed = collapsed[:_SCALAR_MAX]
-    # Neutralize Markdown constructs ``to_mrkdwn`` would rewrite into Slack
-    # markup ([text](url) -> <url|text>, **bold**, ATX headings). The card
-    # renderer always runs ``to_mrkdwn``, so escaping ``& < >`` alone is not
-    # enough: a model-supplied ``[Review](https://evil.example.com)`` would
-    # become a live link on the card.
-    collapsed = (
+    # Strip the Markdown constructs a renderer could rewrite into markup
+    # ([text](url) links, **bold**, ATX headings), so a model-supplied
+    # ``[Review](https://evil.example.com)`` cannot become a live link on a
+    # surface that runs Markdown conversion. The ``& < >`` characters stay
+    # as written: escaping them is each rendering surface's own job, done
+    # once where the text is formatted (the Slack card renderer escapes for
+    # its plain_text section and its fallback text). Escaping here too made
+    # the Slack renderer escape a second time, so approvers saw entity text
+    # such as ``&amp;amp;`` for a value written as ``R&D``.
+    return (
         collapsed.replace("[", "")
         .replace("]", "")
         .replace("*", "")
         .replace("#", "")
     )
-    return collapsed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
