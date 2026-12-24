@@ -154,6 +154,32 @@ class DarkFactoryContractPolicyTests(unittest.TestCase):
                 )
                 self.assertTrue(key.endswith(contract + candidate), (name, "diff"))
 
+    def test_learned_rules_recordings_embed_the_current_contract(self) -> None:
+        # These recordings word the reviewer prompts differently, so select the
+        # reviewer lanes by the contract title instead of the lane phrases.
+        ms = _model_script()
+        contract = ms.scrub(CONTRACT.read_text(encoding="utf-8"))
+        candidate = ms.scrub(_candidate_block("0" * 40, "2" * 40))
+        for chain in "abc":
+            name = f"learned-rules-chain-{chain}.json"
+            exchanges = json.loads((TRANSCRIPTS / name).read_text(encoding="utf-8"))[
+                "exchanges"
+            ]
+            keys = [
+                e["lane_key"]
+                for e in exchanges
+                if "# Factory verification contract" in e["lane_key"]
+            ]
+            diff = [key for key in keys if "CANDIDATE:" in key]
+            self.assertTrue(diff, (name, "diff"))
+            self.assertGreater(len(keys), len(diff), (name, "plan"))
+            for key in keys:
+                self.assertEqual(
+                    key.count("# Factory verification contract"), 1, (name, "titles")
+                )
+                expected = contract + candidate if key in diff else contract
+                self.assertTrue(key.endswith(expected), (name, "contract"))
+
 
 if __name__ == "__main__":
     unittest.main()
