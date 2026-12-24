@@ -709,6 +709,47 @@ def _is_full_sha(value: str | None) -> bool:
     return value is not None and _FULL_SHA.fullmatch(value) is not None
 
 
+# The schema window gate's supported release versions, as in
+# scripts/check-schema-window.py. A chart version outside this shape names
+# no fetchable tag there either.
+_CHART_RELEASE_VERSION = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?"
+)
+_CHART_READ_LIMIT_BYTES = 64 * 1024
+
+
+def _chart_release_tag(checkout: Path) -> str | None:
+    """The ``v<appVersion>`` tag named by the checkout's chart, if well formed.
+
+    Only a regular chart file is read, and only its first ``appVersion``
+    line, mirroring the gate that consumes the tag. A symlinked, oversized,
+    missing, or malformed chart yields no tag rather than a refspec built
+    from untrusted text.
+    """
+
+    chart = checkout / "charts" / "curie" / "Chart.yaml"
+    try:
+        if not stat.S_ISREG(chart.lstat().st_mode):
+            return None
+        with chart.open("rb") as stream:
+            text = stream.read(_CHART_READ_LIMIT_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("appVersion:"):
+            continue
+        raw = stripped[len("appVersion:") :].strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1].strip()
+        else:
+            raw = raw.strip('"').strip()
+        if raw[:1] in {"v", "V"}:
+            raw = raw[1:].strip()
+        return f"v{raw}" if _CHART_RELEASE_VERSION.fullmatch(raw) else None
+    return None
+
+
 @dataclass(frozen=True)
 class CommandResult:
     stdout: str = ""
@@ -1561,6 +1602,45 @@ class WorkspacePreparer:
                     self._real_remaining(real_started),
                 ),
             )
+        self._fetch_chart_release_tag(checkout, clone_env, real_started)
+
+    def _fetch_chart_release_tag(
+        self, checkout: Path, clone_env: dict[str, str], real_started: float
+    ) -> None:
+        """Fetch the chart's release tag at depth 1 without moving HEAD.
+
+        The clone and pin fetches stay tagless, so a repository with any
+        number of tags costs one shallow tag tree here at most. The refspec
+        writes only ``refs/tags/v<appVersion>``; HEAD stays pinned by the
+        clone or pin checkout above. A tag that is not pushed yet (the
+        interval between registering a release and tagging it) or a host
+        that cannot serve it leaves preparation intact, and the schema
+        window gate reports the missing tag itself.
+        """
+
+        tag = _chart_release_tag(checkout)
+        if tag is None:
+            return
+        ref = f"refs/tags/{tag}"
+        timeout_seconds = min(
+            self.limits.clone_timeout_seconds,
+            self._real_remaining(real_started),
+        )
+        try:
+            self.commands.run(
+                ["git", "fetch", "--depth=1", "--no-tags", "origin", f"+{ref}:{ref}"],
+                cwd=checkout,
+                env=clone_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except GitCommandError as exc:
+            logger.warning(
+                "release tag %s fetch exited %s; continuing without it",
+                tag,
+                exc.exit_status,
+            )
+        except TimeoutError:
+            logger.warning("release tag %s fetch timed out; continuing without it", tag)
 
     def _checkout_conflict(
         self,
@@ -1631,6 +1711,7 @@ class WorkspacePreparer:
                     "the history limit prevents proving complete ancestry"
                 )
         git("checkout", "--detach", pins.base_sha)
+        self._fetch_chart_release_tag(checkout, clone_env, started)
 
     def prepare_lineage_base(
         self,

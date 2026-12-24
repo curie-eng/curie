@@ -21,6 +21,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import traceback
@@ -69,6 +70,7 @@ class _FakeCommands:
         self.available = True
         self.fail_stage: str | None = None
         self.head_sha = "a" * 40
+        self.chart_app_version: str | None = None
         self.clone_url = clone_url
         self.authenticated_url = clone_url.replace(
             "https://", "https://redeemed-credential-value@", 1
@@ -110,6 +112,12 @@ class _FakeCommands:
                 "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
             )
             (checkout / "README.md").write_text("workspace ready\n")
+            if self.chart_app_version is not None:
+                chart = checkout / "charts" / "curie"
+                chart.mkdir(parents=True)
+                (chart / "Chart.yaml").write_text(
+                    f'appVersion: "{self.chart_app_version}"\n', encoding="utf-8"
+                )
             return _CommandResult()
 
         if "fetch" in args:
@@ -341,6 +349,76 @@ def test_clone_is_private_full_blob_shallow_and_refuses_redirects(
     assert "http.followRedirects=false" in config_entries
     assert GIT_CREDENTIAL in config_entries
     assert stat.S_IMODE(prepared.checkout_mode) == 0o700
+
+
+def test_clone_fetches_only_the_chart_release_tag_shallowly(workspace: Any, tmp_path: Path) -> None:
+    """The clone stays tagless; exactly the chart version tag is fetched at depth 1."""
+    commands = _FakeCommands()
+    commands.chart_app_version = "0.18.5"
+    preparer, _, _ = _preparer(workspace, tmp_path, commands=commands)
+    _prepare(preparer)
+
+    clone_call = next(call for call in commands.calls if "clone" in call.get("argv", []))
+    assert "--no-tags" in clone_call["argv"]
+    tag_fetches = [
+        call
+        for call in commands.calls
+        if "fetch" in call.get("argv", []) and any("refs/tags/" in part for part in call["argv"])
+    ]
+    assert len(tag_fetches) == 1
+    assert tag_fetches[0]["argv"] == [
+        "git",
+        "fetch",
+        "--depth=1",
+        "--no-tags",
+        "origin",
+        "+refs/tags/v0.18.5:refs/tags/v0.18.5",
+    ]
+    assert GIT_CREDENTIAL in tag_fetches[0]["env"]["GIT_CONFIG_VALUE_1"]
+    assert not any(
+        "checkout" in call.get("argv", []) and any("v0.18.5" in part for part in call["argv"])
+        for call in commands.calls
+    )
+
+
+def test_missing_chart_release_tag_does_not_fail_preparation(
+    workspace: Any, tmp_path: Path
+) -> None:
+    """A version whose tag is not pushed yet prepares without the tag."""
+
+    class _MissingTagCommands(_FakeCommands):
+        def run(self, argv: Sequence[str], **kwargs: Any) -> Any:
+            if "fetch" in [str(part) for part in argv] and any(
+                "refs/tags/" in str(part) for part in argv
+            ):
+                raise workspace.GitCommandError(
+                    "fetch", 128, "fatal: couldn't find remote ref refs/tags/v0.18.5"
+                )
+            return super().run(argv, **kwargs)
+
+    commands = _MissingTagCommands()
+    commands.chart_app_version = "0.18.5"
+    preparer, _, objects = _preparer(workspace, tmp_path, commands=commands)
+    prepared = _prepare(preparer)
+
+    assert objects.objects[prepared.object_key]
+
+
+def test_malformed_chart_app_version_is_never_fetched_as_a_ref(
+    workspace: Any, tmp_path: Path
+) -> None:
+    commands = _FakeCommands()
+    commands.chart_app_version = "0.18.5:refs/heads/main"
+    preparer, _, _ = _preparer(workspace, tmp_path, commands=commands)
+    _prepare(preparer)
+
+    assert not any(
+        "fetch" in call.get("argv", []) and any("refs/tags/" in part for part in call["argv"])
+        for call in commands.calls
+    )
+    assert not any(
+        "refs/heads/main" in part for call in commands.calls for part in call.get("argv", [])
+    )
 
 
 def test_lineage_prepare_clones_the_stored_branch_at_the_exact_expected_head(
@@ -2739,6 +2817,160 @@ def test_prepare_batches_skip_worktree_for_many_escaping_links(
         assert size <= workspace._UPDATE_INDEX_ARG_BUDGET + prefix_bytes
     assert sorted(path for argv in update_calls for path in argv[len(prefix) :]) == sorted(names)
     assert len(_workspace_warnings(caplog)) == 1
+
+
+def _schema_window_files(
+    *, revisions: list[str], candidate_head: str, graph: dict[str, list[str]]
+) -> dict[str, str]:
+    catalog = {
+        "revisions": revisions,
+        "candidate": {"schema_min": "0217", "schema_head": candidate_head},
+        "windows": {"0.18.5": {"schema_min": "0217", "schema_head": "0217"}},
+    }
+    serving = {
+        "schema_min": "0217",
+        "schema_head": candidate_head,
+        "revision_parents": graph,
+    }
+    compat = {"schema_min": "0217", "schema_head": candidate_head}
+    files = {
+        "charts/curie/Chart.yaml": (
+            'apiVersion: v2\nname: curie\nversion: 0.18.5\nappVersion: "0.18.5"\n'
+        ),
+        "cli/src/application_schema_windows.json": json.dumps(catalog, indent=2) + "\n",
+        "packages/protected-hooks/src/curie_protected_hooks/schema_serving.json": (
+            json.dumps(serving, indent=2, sort_keys=True) + "\n"
+        ),
+        "apps/api/src/curie_api/schema_compat.json": json.dumps(compat) + "\n",
+        "docs/architecture-atlas/versions.json": json.dumps({"versions": [{"id": "v0.18.5"}]})
+        + "\n",
+    }
+    for revision in revisions:
+        down = None if revision == "0217" else "0217"
+        files[f"apps/api/alembic/versions/{revision}_rev.py"] = (
+            f"revision = {revision!r}\ndown_revision = {down!r}\n"
+        )
+    return files
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def test_shallow_sandbox_checkout_carries_the_release_tag_for_the_schema_gate(
+    workspace: Any, tmp_path: Path
+) -> None:
+    """A migration on next passes the real schema window gate in the archived checkout.
+
+    The bare remote mirrors the live shape: commit ``0217`` is tagged
+    ``v0.18.5``, main advances past it, and next adds migration ``0218`` and
+    moves only the candidate. The shallow clone is checked out at the next
+    tip, so the release tag is not HEAD and not reached at depth 1.
+    """
+    source = tmp_path / "schema-source"
+    source.mkdir()
+    _git(source, "init", "--quiet", "--initial-branch=main")
+    _write_files(
+        source,
+        _schema_window_files(revisions=["0217"], candidate_head="0217", graph={"0217": []}),
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Release 0.18.5")
+    release = _git(source, "rev-parse", "HEAD").strip()
+    _git(
+        source,
+        "-c",
+        "user.name=Workspace Test",
+        "-c",
+        "user.email=workspace-test@example.com",
+        "tag",
+        "-a",
+        "v0.18.5",
+        "-m",
+        "v0.18.5",
+    )
+    (source / "main.txt").write_text("main advances\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Main advance")
+    _git(source, "checkout", "--quiet", "-b", "next", "v0.18.5")
+    _write_files(
+        source,
+        _schema_window_files(
+            revisions=["0217", "0218"],
+            candidate_head="0218",
+            graph={"0217": [], "0218": ["0217"]},
+        ),
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Add migration 0218")
+    next_head = _git(source, "rev-parse", "HEAD").strip()
+    bare = tmp_path / "schema-bare.git"
+    _git(tmp_path, "clone", "--quiet", "--bare", str(source), str(bare))
+
+    class _BareRemoteCommands(workspace.SubprocessCommands):
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, argv: Sequence[str], **kwargs: Any) -> Any:
+            args = [str(part) for part in argv]
+            self.calls.append(args)
+            if len(args) > 1 and args[1] in {"clone", "fetch"}:
+                kwargs["env"] = {**(kwargs.get("env") or {}), "GIT_ALLOW_PROTOCOL": "file"}
+                argv = [
+                    "git",
+                    "-c",
+                    "protocol.version=0",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    f"url.{bare.as_uri()}.insteadOf={CLEAN_URL}",
+                    *args[1:],
+                ]
+            return super().run(argv, **kwargs)
+
+    class _NextCredentials:
+        def redeem(self, deployment_id: uuid.UUID, conversation_id: str) -> Any:
+            assert conversation_id == "1700000000.000100"
+            return workspace.WorkspaceCredential(
+                repo_full_name="acme-corp/acme-bot",
+                clone_url=CLEAN_URL,
+                authorization_header=GIT_CREDENTIAL,
+                origin="https://github.com",
+                header_form="authorization_basic",
+                base_branch="next",
+            )
+
+    commands = _BareRemoteCommands()
+    preparer = workspace.WorkspacePreparer(
+        credentials=_NextCredentials(),
+        commands=commands,
+        objects=_StreamingObjectStore(),
+        scratch_root=tmp_path / "clone-scratch",
+        limits=_limits(workspace),
+    )
+    prepared = _prepare(preparer)
+    checkout = _extract_archive(
+        preparer.objects.objects[prepared.object_key], tmp_path / "sandbox-checkout"
+    )
+
+    assert prepared.base_sha == next_head
+    assert _git(checkout, "rev-parse", "--is-shallow-repository").strip() == "true"
+    assert _git(checkout, "rev-parse", "HEAD").strip() == next_head
+    assert _git(checkout, "rev-parse", "--verify", "refs/tags/v0.18.5^{commit}").strip() == release
+    assert any("+refs/tags/v0.18.5:refs/tags/v0.18.5" in call for call in commands.calls)
+    checker = Path(__file__).resolve().parents[3] / "scripts" / "check-schema-window.py"
+    result = subprocess.run(
+        [sys.executable, str(checker), "--repo-root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "schema-window OK" in result.stdout
+    assert "0218" in result.stdout
 
 
 def test_redact_git_diagnostic_strips_header_schemes_without_a_redeemed_credential(
