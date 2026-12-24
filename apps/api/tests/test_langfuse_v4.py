@@ -11,12 +11,14 @@ Contract: https://cloud.langfuse.com/generated/api/openapi.yml
 
 import asyncio
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 import httpx
 import pytest
+from curie_api import langfuse as langfuse_module
 from curie_api.config import Settings, get_settings
 from curie_api.deps import get_langfuse
 from curie_api.evalcase import trace_to_eval_case
@@ -34,6 +36,23 @@ from fastapi.testclient import TestClient
 
 _OBS = "/api/public/v2/observations"
 _METRICS = "/api/public/v2/metrics"
+
+# Existing fixtures use 2026-11-17 timestamps; freeze the clock inside the
+# seven-day trace-list window so the bounded read stays deterministic.
+_FROZEN_NOW = datetime(2026, 11, 17, 12, 0, tzinfo=UTC)
+_TRACE_LOOKBACK = timedelta(days=7)
+
+
+@pytest.fixture(autouse=True)
+def _frozen_langfuse_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            if tz is None:
+                return _FROZEN_NOW.replace(tzinfo=None)
+            return _FROZEN_NOW.astimezone(tz)
+
+    monkeypatch.setattr(langfuse_module, "datetime", FrozenClock)
 
 
 class _V2Upstream:
@@ -501,6 +520,201 @@ def _headers() -> dict[str, str]:
     return {"X-API-Key": get_settings().api_key}
 
 
+@contextmanager
+def _route_client(
+    handler: Callable[[httpx.Request], httpx.Response],
+    version: Literal["v3", "v4"],
+) -> Iterator[TestClient]:
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    app = FastAPI()
+    app.include_router(router)
+    app.dependency_overrides[get_langfuse] = lambda: LangfuseClient(
+        Settings(langfuse_api_version=version), http
+    )
+    with TestClient(app, raise_server_exceptions=False) as client:
+        yield client
+
+
+def _trace_list_handler(
+    requests: list[httpx.Request],
+) -> Callable[[httpx.Request], httpx.Response]:
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.path == "/api/public/traces":
+            return httpx.Response(200, json={"data": [], "meta": {"totalPages": 1}})
+        if request.url.path == _OBS:
+            return httpx.Response(200, json={"data": [], "meta": {}})
+        return httpx.Response(404, json={"message": "unexpected upstream path"})
+
+    return handle
+
+
+@pytest.mark.parametrize("version", ["v3", "v4"])
+@pytest.mark.parametrize("agent_id", [None, "agent-A"])
+def test_runs_router_bounds_trace_list_to_seven_days(
+    version: Literal["v3", "v4"], agent_id: str | None
+) -> None:
+    requests: list[httpx.Request] = []
+    url = "/langfuse/traces"
+    if agent_id is not None:
+        url += f"?agent_id={agent_id}"
+    with _route_client(_trace_list_handler(requests), version) as client:
+        response = client.get(url, headers=_headers())
+
+    assert response.status_code == 200, response.text
+    assert requests, "expected an upstream trace-list request"
+    expected = _FROZEN_NOW - _TRACE_LOOKBACK
+    if version == "v3":
+        assert all(request.url.path == "/api/public/traces" for request in requests)
+        for request in requests:
+            sent = datetime.fromisoformat(request.url.params["fromTimestamp"])
+            assert sent == expected
+    else:
+        assert all(request.url.path == _OBS for request in requests)
+        for request in requests:
+            conditions = json.loads(request.url.params["filter"])
+            time_bounds = [
+                condition
+                for condition in conditions
+                if condition.get("column") == "startTime"
+                and condition.get("operator") == ">="
+            ]
+            assert len(time_bounds) == 1
+            assert datetime.fromisoformat(time_bounds[0]["value"]) == expected
+            if agent_id is not None:
+                name_filters = [
+                    condition
+                    for condition in conditions
+                    if condition.get("column") == "traceName"
+                    and condition.get("operator") == "contains"
+                ]
+                assert [condition["value"] for condition in name_filters] == [
+                    f"agent-{agent_id}"
+                ]
+
+
+_FAILURES: list[int | Literal["connect"]] = [422, 500, "connect"]
+_ERROR_DETAILS: dict[int | str, str] = {
+    422: "langfuse read failed: upstream 422",
+    500: "langfuse read failed: upstream 500",
+    "connect": "langfuse read failed: upstream unreachable",
+}
+
+
+def _failing_handler(
+    *,
+    version: Literal["v3", "v4"],
+    failure: int | Literal["connect"],
+    target: Literal["all", "trace", "observations"] = "all",
+    trace_id: str = "abc",
+) -> Callable[[httpx.Request], httpx.Response]:
+    def is_trace_read(request: httpx.Request) -> bool:
+        if version == "v3":
+            return request.url.path == f"/api/public/traces/{trace_id}"
+        return (
+            request.url.path == _OBS
+            and request.url.params.get("isRootObservation") == "true"
+        )
+
+    def is_observations_read(request: httpx.Request) -> bool:
+        if version == "v3":
+            return request.url.path == "/api/public/observations"
+        return (
+            request.url.path == _OBS
+            and request.url.params.get("isRootObservation") != "true"
+        )
+
+    def should_fail(request: httpx.Request) -> bool:
+        if target == "all":
+            return True
+        if target == "trace":
+            return is_trace_read(request)
+        return is_observations_read(request)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if should_fail(request):
+            if failure == "connect":
+                raise httpx.ConnectError("upstream refused", request=request)
+            return httpx.Response(failure, json={"message": "upstream failure body"})
+        if version == "v3" and request.url.path == f"/api/public/traces/{trace_id}":
+            return httpx.Response(200, json={"id": trace_id, "name": "demo"})
+        if version == "v4" and is_trace_read(request):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": f"root-{trace_id}",
+                            "traceId": trace_id,
+                            "type": "SPAN",
+                            "name": "agent.run",
+                            "traceName": f"curie-run:agent-A-thread-{trace_id}",
+                            "startTime": "2026-11-17T10:00:00.000Z",
+                            "parentObservationId": None,
+                            "isRootObservation": True,
+                            "tags": [],
+                        }
+                    ],
+                    "meta": {},
+                },
+            )
+        return httpx.Response(200, json={"data": [], "meta": {"totalPages": 1}})
+
+    return handle
+
+
+@pytest.mark.parametrize("version", ["v3", "v4"])
+@pytest.mark.parametrize("failure", _FAILURES, ids=["422", "500", "connect"])
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("get", "/langfuse/traces"),
+        ("get", "/langfuse/traces/abc"),
+        ("post", "/langfuse/traces/abc/eval-case"),
+    ],
+    ids=["list", "detail", "promote"],
+)
+def test_runs_router_maps_langfuse_read_failures_to_502(
+    version: Literal["v3", "v4"],
+    failure: int | Literal["connect"],
+    method: str,
+    path: str,
+) -> None:
+    handler = _failing_handler(version=version, failure=failure)
+    with _route_client(handler, version) as client:
+        response = client.request(method.upper(), path, headers=_headers())
+
+    assert response.status_code == 502
+    assert response.json() == {"detail": _ERROR_DETAILS[failure]}
+    assert "upstream failure body" not in response.text
+
+
+@pytest.mark.parametrize("version", ["v3", "v4"])
+@pytest.mark.parametrize("failure", _FAILURES, ids=["422", "500", "connect"])
+@pytest.mark.parametrize("target", ["trace", "observations"])
+@pytest.mark.parametrize(
+    "method,path",
+    [
+        ("get", "/langfuse/traces/abc"),
+        ("post", "/langfuse/traces/abc/eval-case"),
+    ],
+    ids=["detail", "promote"],
+)
+def test_runs_router_maps_each_failed_upstream_read(
+    version: Literal["v3", "v4"],
+    failure: int | Literal["connect"],
+    target: Literal["trace", "observations"],
+    method: str,
+    path: str,
+) -> None:
+    handler = _failing_handler(version=version, failure=failure, target=target)
+    with _route_client(handler, version) as client:
+        response = client.request(method.upper(), path, headers=_headers())
+
+    assert response.status_code == 502, response.text
+    assert response.json() == {"detail": _ERROR_DETAILS[failure]}
+
+
 def test_runs_router_serves_a_v4_trace_tree() -> None:
     root = {**_root("abc", "2026-11-17T10:00:00.000Z"), "id": "root"}
     child = {
@@ -525,6 +739,14 @@ def test_runs_router_serves_a_v4_trace_tree() -> None:
 def test_runs_router_maps_a_missing_v4_trace_to_not_ready() -> None:
     with _runs_client(_V2Upstream([])) as client:
         response = client.get("/langfuse/traces/abc", headers=_headers())
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "trace has no observations yet"
+
+
+def test_runs_router_maps_a_missing_v4_trace_to_not_ready_on_promote() -> None:
+    with _runs_client(_V2Upstream([])) as client:
+        response = client.post("/langfuse/traces/abc/eval-case", headers=_headers())
 
     assert response.status_code == 404
     assert response.json()["detail"] == "trace has no observations yet"
