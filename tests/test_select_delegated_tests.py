@@ -245,3 +245,45 @@ def test_cli_fails_closed_on_bad_ref(tmp_path: Path) -> None:
 def test_verification_round_trip_matches_real_file(tmp_path: Path) -> None:
     data = json.loads(VERIFICATION.read_text())
     assert {check["id"] for check in data["checks"]} == {"api", "worker"}
+
+
+def test_whitespace_padded_paths_fail_closed() -> None:
+    assert SELECT.classify_paths([" apps/ui/a.tsx"], PATTERNS) is True
+    assert SELECT.classify_paths(["apps/ui/a.tsx "], PATTERNS) is True
+    assert SELECT.classify_paths(["apps/ui/café x.tsx"], PATTERNS) is False
+
+
+def test_git_boundary_rename_from_api_runs_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = _scratch_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    _git(repo, "mv", "apps/api/b.py", "apps/ui/b.py")
+    _git(repo, "commit", "-qm", "rename api file into ui")
+    head = _git(repo, "rev-parse", "HEAD")
+    assert SELECT.changed_paths_for(base, head) == ["apps/api/b.py", "apps/ui/b.py"]
+    assert SELECT.decide_run_db(base, head, VERIFICATION) is True
+
+
+def test_git_boundary_moved_base_still_classifies_by_merge_base(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = _scratch_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    _git(repo, "checkout", "-qb", "pr")
+    pr_head = _commit(repo, "apps/ui/a.tsx", "pr change\n")
+    _git(repo, "checkout", "-q", "main")
+    moved_base = _commit(repo, "apps/api/b.py", "base change\n")
+    assert SELECT.changed_paths_for(moved_base, pr_head) == ["apps/ui/a.tsx"]
+    assert SELECT.decide_run_db(moved_base, pr_head, VERIFICATION) is False
+    assert SELECT.decide_run_db(base, pr_head, VERIFICATION) is False
+
+
+def test_git_boundary_non_ascii_and_spaced_ui_filename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, base = _scratch_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    head = _commit(repo, "apps/ui/café x.tsx", "new\n")
+    assert SELECT.changed_paths_for(base, head) == ["apps/ui/café x.tsx"]
+    assert SELECT.decide_run_db(base, head, VERIFICATION) is False

@@ -29,7 +29,7 @@ Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
 def _is_unsafe_path(path: str) -> bool:
-    if not path or path.startswith("/"):
+    if not path or path != path.strip() or path.startswith("/"):
         return True
     if "\\" in path:
         return True
@@ -43,8 +43,7 @@ def classify_paths(changed_paths: Sequence[str], patterns: Sequence[str]) -> boo
 
     if not changed_paths:
         return True
-    for raw_path in changed_paths:
-        path = raw_path.strip()
+    for path in changed_paths:
         if _is_unsafe_path(path):
             return True
         if not path.startswith(UI_PREFIX):
@@ -98,15 +97,19 @@ def changed_paths_for(base: str, head: str, run: Runner = subprocess.run) -> lis
         )
         if resolved.returncode != 0 or not resolved.stdout.strip():
             return None
+    # Three-dot diffs from the merge base, so a UI-only branch behind a
+    # moved base still classifies by its own changes. --no-renames with -z
+    # makes both sides of any rename appear unquoted, so a moved api file
+    # is never dropped from the listing.
     diff = run(
-        ["git", "diff", "--name-only", base, head],
+        ["git", "diff", "-z", "--no-renames", "--name-only", f"{base}...{head}"],
         capture_output=True,
         text=True,
         check=False,
     )
     if diff.returncode != 0:
         return None
-    return [line for line in diff.stdout.splitlines() if line.strip()]
+    return [line for line in diff.stdout.split("\0") if line]
 
 
 def decide_run_db(
