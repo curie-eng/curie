@@ -4,10 +4,14 @@ name: Factory delegated tests
 # (#6416). The factory gate applies the binding's deep label (ci:deep here)
 # and changes nothing else about the pull request: this workflow starts on
 # the labeled event, and on later synchronize or reopened events while the
-# label is present. It always runs both delegated suites, so one run on the
-# head covers the api and worker rows. Pull requests without the label
-# never start these jobs, and this workflow has its own concurrency group,
-# so it cannot cancel the pull request's own CI.
+# label is present. A fast classify job scopes the run: UI only changes
+# skip the database suites, while the aggregate api and worker checks still
+# succeed in the same run, so delegated_proof receives both native passing
+# checks from one run. Anything that cannot be classified as UI only runs
+# the full suites, and a failed or cancelled classify also fails closed.
+# Pull requests without the label never start these jobs, and this workflow
+# has its own concurrency group, so it cannot cancel the pull request's
+# own CI.
 on:
   pull_request:
     branches: [main, next]
@@ -21,15 +25,35 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  classify:
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
+    runs-on: ubuntu-24.04
+    outputs:
+      run_db: ${{ steps.classify.outputs.run_db }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python3 scripts/select-delegated-tests.py
+
   api-shard:
     name: Factory database tests (api) shard ${{ matrix.shard }}
+    needs: [classify]
+    if: >-
+      always() && contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep') &&
+      (needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false')
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    if: >-
-      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
-      (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
     runs-on: ubuntu-24.04
     env:
       CI_REQUIRE_POSTGRES_TESTS: "1"
@@ -65,24 +89,34 @@ jobs:
       - name: Delegated api tests (one shard)
         run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup --ci-shard "${{ matrix.shard }}/4"
 
-  # The check the factory proof names. Matrix jobs cannot fail the aggregate
-  # by being skipped: this job runs whenever the label condition holds and
-  # passes only when every shard job succeeded (#6416).
+  # The check the factory proof names. For UI only changes the shards are
+  # skipped and this aggregate passes on the classify result alone, so the
+  # proof still receives a native passing api check in the same run. In
+  # every other case it passes only when classify succeeded and every shard
+  # job succeeded (#6416).
   api:
     name: Factory database tests (api)
-    needs: [api-shard]
+    needs: [classify, api-shard]
     if: >-
       always() && contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
     runs-on: ubuntu-24.04
     steps:
-      - name: Require every api shard to succeed
-        run: test "${{ needs.api-shard.result }}" = "success"
+      - name: Require every api shard to succeed, unless UI only
+        run: |
+          if [ "${{ needs.classify.result }}" = "success" ] && [ "${{ needs.classify.outputs.run_db }}" = "false" ]; then
+            echo "UI-only pull request: delegated API database tests are not applicable, skipping all api shards."
+            exit 0
+          fi
+          test "${{ needs.api-shard.result }}" = "success"
+          test "${{ needs.classify.result }}" = "success"
+          test "${{ needs.classify.outputs.run_db }}" = "true"
 
   worker:
     name: Factory database tests (worker)
+    needs: [classify]
     if: >-
-      contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
+      always() && contains(github.event.pull_request.labels.*.name, 'ci:deep') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:deep')
     runs-on: ubuntu-24.04
     env:
@@ -91,22 +125,33 @@ jobs:
       CURIE_PRIMARY_SOURCE_RESOURCES: "1"
       CURIE_SETTLEMENT_TEST_REDIS_URL: "redis://:valkeypass@127.0.0.1:26379/0"
     steps:
+      - name: UI-only fast path
+        if: needs.classify.result == 'success' && needs.classify.outputs.run_db == 'false'
+        run: |
+          echo "UI-only pull request: delegated worker database tests are not applicable, skipping Docker, uv sync, and pytest."
       - uses: actions/checkout@v7
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         with:
           fetch-depth: 0
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         with:
           python-version: "3.13"
           enable-cache: true
       - name: Sync workspace
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         run: uv sync --locked
       - name: Start dev stack (full tier)
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         run: python3 scripts/wait-for-langfuse.py --start --tier full --timeout-seconds 480
       - name: Wait for Langfuse to serve
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         run: python3 scripts/wait-for-langfuse.py
       - name: Migrate the shared database
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         working-directory: apps/api
         run: uv run alembic upgrade head
       - name: Delegated worker tests
+        if: needs.classify.result != 'success' || needs.classify.outputs.run_db != 'false'
         run: uv run pytest apps/worker/tests -q -n 4 --dist loadgroup
