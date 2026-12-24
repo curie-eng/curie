@@ -296,7 +296,13 @@ def test_a_second_replica_is_refused_while_the_first_holds_a_live_lease(
     """
 
     async def go() -> None:
-        async with make_harness(**_LEASE_KNOBS) as h:
+        # Stall-proof clocks for this scenario only: the first replica's
+        # handler stays held while the second replica is refused and then
+        # acked, so both leases must survive harness latency under parallel
+        # load. The fence itself does not depend on the clock sizes.
+        async with make_harness(
+            **{**_LEASE_KNOBS, "delivery_lease_ttl_s": 10.0, "delivery_lease_heartbeat_s": 3.0}
+        ) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             cfg_a = h.config.model_copy(update={"consumer_name": "worker-a"})
             cfg_b = h.config.model_copy(update={"consumer_name": "worker-b"})
@@ -357,6 +363,86 @@ def test_a_second_replica_is_refused_while_the_first_holds_a_live_lease(
 
             hold.set()
             await _settle(consumer_a)
+
+    asyncio.run(go())
+
+
+def test_a_renewal_slower_than_the_cadence_but_inside_the_window_still_confirms(
+    make_harness,
+) -> None:
+    """A renewal round trip may take longer than one heartbeat interval.
+
+    Red on revert of the attempt bound in ``_heartbeat_lease``: the attempt
+    timeout was ``min(interval, remaining)``, so a store whose round trip
+    passes the cadence but lands well inside the ownership window fences
+    out a healthy owner on every attempt. The bound is the local deadline
+    (ADR-0207); every renewal here is held 2.5s against a 2.0s cadence
+    and a 7.0s ownership window, then the held handler settles and acks
+    normally. The hold is released per attempt by the wait below rather
+    than by a new real sleep, which the test-time ratchets reject.
+    """
+
+    async def go() -> None:
+        async with make_harness(
+            **{**_LEASE_KNOBS, "delivery_lease_ttl_s": 9.0, "delivery_lease_heartbeat_s": 2.0}
+        ) as h:
+            store = DeliveryLeaseStore(h.async_redis, h.config)
+            renewed = asyncio.Event()
+            pending: list[tuple[float, asyncio.Event]] = []
+            real_heartbeat = store.heartbeat
+
+            async def slow_heartbeat(*args: Any, **kwargs: Any) -> Any:
+                release = asyncio.Event()
+                pending.append((time.monotonic(), release))
+                await release.wait()
+                result = await real_heartbeat(*args, **kwargs)
+                if result is not None:
+                    renewed.set()
+                return result
+
+            store.heartbeat = slow_heartbeat  # type: ignore[method-assign]
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=store,
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            spy = _ProcessEventSpy(h.kernel)
+
+            hold = asyncio.Event()
+            h.runner.hold = hold
+            h.runner.default_script = [TextDelta(text="working")]
+            h.runner.tail = [Final(text="done", status=DONE)]
+
+            await h.async_redis.xadd(
+                h.config.stream,
+                to_stream_fields(_qevent("slow renewal", thread="slow-renew", event_id="slow-1")),
+            )
+            entry_id, fields = await _read_one(h, h.config.consumer_name)
+            await consumer._dispatch(entry_id, fields)
+            try:
+                await _wait_until(lambda: h.runner.turn_active)
+
+                def release_slow_renewals() -> bool:
+                    now = time.monotonic()
+                    for started, release in pending:
+                        if now > started + 2.5:
+                            release.set()
+                    return renewed.is_set()
+
+                await _wait_until(release_slow_renewals)
+                (lease,) = spy.leases_for("slow-1")
+                assert lease is not None and not lease.lost.is_set(), (
+                    "a renewal slower than the cadence fenced out a healthy owner"
+                )
+                hold.set()
+                await _settle(consumer)
+                assert entry_id not in await _pending_rows(h), "the granted delivery never acked"
+            finally:
+                hold.set()
+                await _settle(consumer)
 
     asyncio.run(go())
 

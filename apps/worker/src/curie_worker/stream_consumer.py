@@ -1111,9 +1111,16 @@ class StreamConsumer:
                 try:
                     # Waiting for terminal settlement is part of the attempt
                     # bound too; a blocked lock cannot carry authority past TTL.
-                    async with asyncio.timeout(
-                        min(interval_s, deadline - attempt_send)
-                    ), lease.settlement_lock:
+                    # The bound is the local deadline, not the heartbeat
+                    # cadence: a renewal round trip slower than one interval
+                    # but faster than the remaining ownership window still
+                    # confirms authority, and capping the attempt at one
+                    # interval would fence out a healthy owner whenever the
+                    # store's latency passes the cadence.
+                    async with (
+                        asyncio.timeout(lease.local_deadline_monotonic - attempt_send),
+                        lease.settlement_lock,
+                    ):
                         if lease.acknowledged.is_set():
                             return
                         if lease.lost.is_set():
