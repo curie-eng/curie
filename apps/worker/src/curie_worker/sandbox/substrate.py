@@ -60,7 +60,13 @@ from .docker import DockerSandboxClient
 from .k8s import KubernetesSandboxClient
 from .quota import admission_quota_headroom, resource_vector
 from .static import StaticPoolSandboxClient
-from .tool_probe import PROBE_PREFIX, ProbeResult, ProbeSelection, pinned_runner_digest
+from .tool_probe import (
+    PROBE_PREFIX,
+    DeclaredProbe,
+    ProbeResult,
+    ProbeSelection,
+    pinned_runner_digest,
+)
 from .types import (
     AGENT_LABEL,
     EXECUTOR_THREAD_KEY_PREFIX,
@@ -2348,6 +2354,26 @@ class SandboxSubstrate:
         )
         return runner, self._claim_pool(env=env, agent_name=agent_name, runner=runner)
 
+    def declared_repo_probes(self, workspace_repo: str | None) -> tuple[DeclaredProbe, ...]:
+        """The repository's operator-declared probes, from startup input only.
+
+        Config lookup without cluster contact (#6236): the observer can name a
+        bounded ``unknown`` outcome for every declared probe ID even when the
+        selected pool or template cannot be inspected. A repository without a
+        binding declares none, and an absent probe ID is never inferred from
+        the fixed PATH catalog.
+        """
+
+        if isinstance(self._k8s, DockerSandboxClient):
+            return ()
+        found = repo_runner_entry(workspace_repo, self._config.repo_runner_pools)
+        if found is None:
+            return ()
+        return tuple(
+            DeclaredProbe(probe.name, tuple(probe.command), probe.public_safe)
+            for probe in found[1].probes
+        )
+
     def inspect_tools(
         self, *, workspace_repo: str, agent_name: str, selector_env: Mapping[str, str]
     ) -> tuple[ProbeSelection, bool]:
@@ -2367,7 +2393,15 @@ class SandboxSubstrate:
             declared = frozenset() if platform is None else frozenset({platform})
         if pinned_runner_digest(selection) not in declared:
             declared = frozenset()
-        return replace(selection, declared_digests=declared), bool(
+        probes = (
+            ()
+            if runner is None
+            else tuple(
+                DeclaredProbe(probe.name, tuple(probe.command), probe.public_safe)
+                for probe in runner.probes
+            )
+        )
+        return replace(selection, declared_digests=declared, probes=probes), bool(
             runner is not None and runner.docker and runner.daemon is not None
         )
 
@@ -2402,7 +2436,9 @@ class SandboxSubstrate:
                 if claim is not None and claim.quota_rejection is not None:
                     raise CapacityExhaustedError(claim.quota_rejection)
                 if claim is not None and claim.sandbox_name is not None:
-                    result = self._k8s.read_tool_probe(claim.sandbox_name, deadline=deadline - 30)
+                    result = self._k8s.read_tool_probe(
+                        claim.sandbox_name, deadline=deadline - 30, probes=selection.probes
+                    )
                     if result is not None:
                         return result
                 time.sleep(min(0.2, max(0, deadline - 30 - _probe_monotonic())))
