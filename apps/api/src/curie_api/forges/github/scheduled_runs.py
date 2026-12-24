@@ -96,7 +96,7 @@ from curie_api.forges.types import RepositoryRef
 from curie_api.github_review_events import FeedbackIgnored
 
 from .scheduled_test_evidence import assertion_file, file_counts, unchanged_test_inputs
-from .transport import get_github_json, github_headers, parse_time
+from .transport import classify_github_403, get_github_json, github_headers, parse_time
 
 ACTIONS_BOT_LOGIN = "github-actions[bot]"
 # A dispatch answer in this range is GitHub's definite refusal, except a
@@ -109,11 +109,14 @@ def _dispatch_refused(response: httpx.Response) -> bool:
 
     GitHub signals an exhausted primary budget as a 403 with
     ``x-ratelimit-remaining: 0`` and a secondary limit as a 403 or 429 with
-    ``retry-after``. Both pass when sent again, so they stay ambiguous.
+    ``retry-after``. An edge/WAF 403 with neither a request id nor a JSON
+    ``message`` is also transient. All of those stay ambiguous.
     """
 
     if not 400 <= response.status_code < 500 or response.status_code in _TRANSIENT_CLIENT_ERRORS:
         return False
+    if response.status_code == 403:
+        return classify_github_403(response).reason == "github_forbidden"
     return (
         response.headers.get("x-ratelimit-remaining") != "0"
         and "retry-after" not in response.headers

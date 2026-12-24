@@ -2629,10 +2629,13 @@ def test_ci_unavailable_when_the_token_mint_fails(
 def test_ci_http_refusals_map_to_fixed_reasons(
     monkeypatch: pytest.MonkeyPatch, status: int, reason: str
 ) -> None:
-    observation, _ = _observe(
-        monkeypatch,
-        lambda r: httpx.Response(status, text=f"BODYTEXT {SECRET_SENTINEL}"),
-    )
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if status == 403:
+            # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+            return httpx.Response(status, json={"message": f"BODYTEXT {SECRET_SENTINEL}"})
+        return httpx.Response(status, text=f"BODYTEXT {SECRET_SENTINEL}")
+
+    observation, _ = _observe(monkeypatch, respond)
     assert (observation.state, observation.reason) == ("unavailable", reason)
     _reason_is_clean(observation)
 
@@ -4010,9 +4013,13 @@ def test_ci_detail_uses_the_statuses_list_not_the_combined_state(
 def test_ci_detail_refusals_map_to_fixed_reasons(
     monkeypatch: pytest.MonkeyPatch, status: int, reason: str
 ) -> None:
-    view, _ = _observe_detail(
-        monkeypatch, lambda r: httpx.Response(status, text=f"BODYTEXT {SECRET_SENTINEL}")
-    )
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if status == 403:
+            # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+            return httpx.Response(status, json={"message": f"BODYTEXT {SECRET_SENTINEL}"})
+        return httpx.Response(status, text=f"BODYTEXT {SECRET_SENTINEL}")
+
+    view, _ = _observe_detail(monkeypatch, respond)
     assert (view.reason, view.checks) == (reason, ())
     _reason_is_clean(view)
 
