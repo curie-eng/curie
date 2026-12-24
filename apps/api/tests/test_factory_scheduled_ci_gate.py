@@ -133,6 +133,7 @@ def test_recovery_green_cannot_upgrade_an_unverified_scheduled_repair(admitted) 
     with _clock_offset(180):
         _reconcile()
     assert _terminal(9852) == ("failed", "ci_unverified")
+    # One timestamp for the whole statement keeps the observation window exact.
     _execute(
         """
         INSERT INTO curie.factory_ci_observations (
@@ -140,12 +141,18 @@ def test_recovery_green_cannot_upgrade_an_unverified_scheduled_repair(admitted) 
             created_at, expires_at, next_due_at, reason
         )
         SELECT :request, w.id, w.publication_lineage_id, :head, 'observing',
-            clock_timestamp(), clock_timestamp() + interval '1 day', clock_timestamp(),
+            statement_timestamp(), statement_timestamp() + interval '86400 seconds', statement_timestamp(),
             'ci_unverified'
         FROM curie.work_items AS w WHERE w.id = :item
         """,
         {"request": published["id"], "item": published["work_item_id"], "head": HEAD_A},
     )
+    [window] = _rows(
+        "SELECT EXTRACT(EPOCH FROM expires_at - created_at) AS seconds "
+        "FROM curie.factory_ci_observations WHERE request_id = :request",
+        {"request": published["id"]},
+    )
+    assert window["seconds"] == 86400
     sink.ci_script = [ci_green()]
     with _clock_offset(210):
         _reconcile()
