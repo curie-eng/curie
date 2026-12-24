@@ -63,13 +63,14 @@ def test_every_delegated_row_names_a_scoped_workflow_job() -> None:
     # proof names; the aggregate passes only when every shard succeeded.
     assert "shard: [1, 2, 3, 4]" in workflow
     assert '--ci-shard "${{ matrix.shard }}/4"' in workflow
-    assert "needs: [api-shard]" in workflow
+    assert "needs: [select-delegated-tests, api-shard]" in workflow
     assert 'test "${{ needs.api-shard.result }}" = "success"' in workflow
+    assert 'test "${{ needs.select-delegated-tests.result }}" = "success"' in workflow
     # Jobs start on the labeled event (and later pushes carrying the label),
     # never on an unlabeled pull request.
     assert "labeled" in workflow
     assert _workflow_label(workflow)
-    # Both delegated suites always run, with Postgres required, not skipped.
+    # Both delegated suites run, with Postgres required, not skipped.
     assert "pytest apps/api/tests" in workflow
     assert "pytest apps/worker/tests" in workflow
     assert "CI_REQUIRE_POSTGRES_TESTS" in workflow
@@ -154,3 +155,70 @@ def test_delegated_rows_are_held_to_one_complete_native_run() -> None:
         130,
     )
     assert complete.kind == "green"
+
+
+def test_classify_job_scopes_the_delegated_suites() -> None:
+    workflow = _scoped_workflow()
+    # The fast job runs the zero-dependency classifier before uv sync and
+    # publishes run_db from the pull request base and head.
+    assert "  select-delegated-tests:\n" in workflow
+    assert "run_db: ${{ steps.select-delegated-tests.outputs.run_db }}" in workflow
+    assert "python3 scripts/select-delegated-tests.py" in workflow
+    assert "BASE_SHA: ${{ github.event.pull_request.base.sha }}" in workflow
+    assert "HEAD_SHA: ${{ github.event.pull_request.head.sha }}" in workflow
+    # exact pinned action SHAs are reused, never a bare third-party tag
+    assert "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951" in workflow
+
+
+def test_ui_only_fast_path_still_reports_both_proof_jobs() -> None:
+    workflow = _scoped_workflow()
+    fast_path = "needs.select-delegated-tests.outputs.run_db == 'false'"
+    # The aggregate and the worker recognize a successful UI-only classify
+    # and say so in their logs, so delegated_proof receives both named
+    # checks as native passes in this one run.
+    assert "needs.select-delegated-tests.result == 'success'" in workflow
+    assert fast_path in workflow
+    assert "delegated API database tests are not applicable" in workflow
+    assert "delegated worker database tests are not applicable" in workflow
+    # The proven job names are unchanged.
+    assert f"name: {API_JOB}" in workflow
+    assert f"name: {WORKER_JOB}" in workflow
+
+
+def test_delegated_jobs_fail_closed_when_classify_fails() -> None:
+    workflow = _scoped_workflow()
+    # Anything other than a literal false output runs the full suites.
+    assert "needs.select-delegated-tests.outputs.run_db != 'false'" in workflow
+    # A failed or cancelled classify still starts the shards and the
+    # worker suite through always().
+    assert "needs.select-delegated-tests.result != 'success'" in workflow
+    assert workflow.count("always()") >= 3
+    shards_start = workflow.index("  api-shard:")
+    api_start = workflow.index("\n  api:")
+    shard_block = workflow[shards_start:api_start]
+    assert "always()" in shard_block
+    assert "needs.select-delegated-tests.outputs.run_db != 'false'" in shard_block
+    # The aggregate requires every shard and a successful classify outside
+    # the UI-only fast path, so it cannot report success on a skipped or
+    # failed classify.
+    assert 'test "${{ needs.select-delegated-tests.outputs.run_db }}" = "true"' in workflow
+    # Every full-suite worker step is guarded by the negated fast-path
+    # condition, so Docker, uv, and pytest never run for UI-only changes,
+    # while a failed classify runs all of them.
+    guarded = (
+        "needs.select-delegated-tests.result != 'success' || "
+        "needs.select-delegated-tests.outputs.run_db != 'false'"
+    )
+    assert workflow.count(guarded) >= 8
+    worker_start = workflow.index("\n  worker:")
+    worker_block = workflow[worker_start:]
+    assert "pytest apps/worker/tests" in worker_block
+    assert "needs: [select-delegated-tests]" in worker_block
+
+
+def test_api_shards_are_skipped_only_on_literal_false() -> None:
+    workflow = _scoped_workflow()
+    shards_start = workflow.index("  api-shard:")
+    shard_if = workflow[shards_start : shards_start + 900]
+    assert "needs.select-delegated-tests.outputs.run_db != 'false'" in shard_if
+    assert "needs: [select-delegated-tests]" in shard_if
