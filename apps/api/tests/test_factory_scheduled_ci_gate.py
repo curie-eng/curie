@@ -141,8 +141,9 @@ def test_recovery_green_cannot_upgrade_an_unverified_scheduled_repair(admitted) 
             created_at, expires_at, next_due_at, reason
         )
         SELECT :request, w.id, w.publication_lineage_id, :head, 'observing',
-            statement_timestamp(), statement_timestamp() + interval '86400 seconds', statement_timestamp(),
-            'ci_unverified'
+            statement_timestamp(),
+            statement_timestamp() + interval '86400 seconds',
+            statement_timestamp(), 'ci_unverified'
         FROM curie.work_items AS w WHERE w.id = :item
         """,
         {"request": published["id"], "item": published["work_item_id"], "head": HEAD_A},
