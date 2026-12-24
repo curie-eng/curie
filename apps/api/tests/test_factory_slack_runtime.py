@@ -2826,13 +2826,23 @@ async def _steering_worker(
 
 
 async def _consume_one(worker: SteeringWorker) -> str | None:
-    """Read one new entry as the runs consumer and handle it to completion."""
+    """Read one new entry as the runs consumer and handle it to completion.
+
+    The read blocks, as the production consumer's does: delivery enqueues
+    from the dispatcher's listener thread, so a single non-blocking read
+    can observe an empty group when the read lands before the enqueue
+    under parallel load. The bound matches the settle timeout below;
+    reaching it with no entry still returns ``None``.
+    """
 
     config = worker.config
     consumer = worker.runtime.consumer
-    rows = await worker.runtime.async_redis.xreadgroup(
-        config.consumer_group, config.consumer_name, {config.stream: ">"}, count=1
-    )
+    rows: list[Any] = []
+    deadline = time.monotonic() + 25
+    while not rows and time.monotonic() < deadline:
+        rows = await worker.runtime.async_redis.xreadgroup(
+            config.consumer_group, config.consumer_name, {config.stream: ">"}, count=1, block=1000
+        )
     if not rows:
         return None
     entry_id, fields = rows[0][1][0]
