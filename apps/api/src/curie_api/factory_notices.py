@@ -2111,7 +2111,13 @@ async def _render(
             {"phases": [], "loops": []}, reports, request.status, cause
         )
         latest_live_note = next(
-            (report for report in reversed(reports) if report.note and report.note.strip()),
+            (
+                report
+                for report in reversed(reports)
+                if report.phase != VERIFICATION_PREFLIGHT_PHASE
+                and report.note
+                and report.note.strip()
+            ),
             None,
         )
         state_line, update_line = live_lines(

@@ -74,6 +74,7 @@ from .factory_notices import (
     questions_asked_completion,
     start_failed_sentence,
 )
+from .factory_progress import VERIFICATION_PREFLIGHT_PHASE
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
     Approval,
@@ -919,7 +920,14 @@ def _progress(
     slots = view.stages if view.staged else view.phases
     return WorkItemProgressOut(
         current=view.current,
-        note=next((report.note for report in reversed(reports) if report.note), None),
+        note=next(
+            (
+                report.note
+                for report in reversed(reports)
+                if report.phase != VERIFICATION_PREFLIGHT_PHASE and report.note
+            ),
+            None,
+        ),
         stages=[
             WorkItemStageOut(
                 id=slot.id,

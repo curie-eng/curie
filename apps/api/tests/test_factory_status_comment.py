@@ -110,6 +110,11 @@ STATE_LABELS = {
 }
 WAITING = "_Waiting for the agent to report progress._"
 CARD_BASE = "https://curie.example.com"
+_PREFLIGHT_NOTE = (
+    '{"blocked_services":[],"check":"worker","command":"env '
+    'CI_REQUIRE_POSTGRES_TESTS=1 uv run pytest apps/worker/tests -x -q",'
+    '"exit_status":0,"missing_binaries":[],"outcome":"passed"}'
+)
 
 
 def _writes(sink: Any) -> list[tuple[str, str, str | None]]:
@@ -985,6 +990,72 @@ def test_a_note_is_not_rendered_into_the_comment(admitted: Any) -> None:  # noqa
     (comment,) = _marked(sink, request_id)
     assert "@octocat" not in comment["body"]
     assert "evil.example" not in comment["body"]
+
+
+def test_live_status_comment_and_card_skip_verification_preflight_after_agent_note(
+    admitted: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, github, sink = admitted
+    _set_card_base_url(monkeypatch, tmp_path)
+    number = 9948
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    assert report(client, request_id, "plan", round=1, note="Planning the fix").status_code == 201
+    _execute(
+        "INSERT INTO curie.execution_request_phase_reports (execution_request_id, phase, note) "
+        "VALUES (:id, 'verification_preflight', :note)",
+        {"id": request_id, "note": _PREFLIGHT_NOTE},
+    )
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    assert "Planning the fix" in body
+    assert "blocked_services" not in body
+    assert "verification_preflight" not in body
+    matched = re.search(
+        rf"!\[Curie status\]\({re.escape(CARD_BASE)}(/v1/factory/cards/[0-9a-f]{{64}}\.svg)\)",
+        body,
+    )
+    assert matched is not None
+    card = client.get(matched.group(1))
+    assert card.status_code == 200, card.text
+    assert "Planning the fix" in card.text
+    assert "blocked_services" not in card.text
+
+
+def test_live_status_comment_and_card_show_no_note_when_only_preflight_exists(
+    admitted: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, github, sink = admitted
+    _set_card_base_url(monkeypatch, tmp_path)
+    number = 9949
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    _execute(
+        "INSERT INTO curie.execution_request_phase_reports (execution_request_id, phase, note) "
+        "VALUES (:id, 'verification_preflight', :note)",
+        {"id": request_id, "note": _PREFLIGHT_NOTE},
+    )
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    assert "No progress note reported" in body
+    assert "blocked_services" not in body
+    matched = re.search(
+        rf"!\[Curie status\]\({re.escape(CARD_BASE)}(/v1/factory/cards/[0-9a-f]{{64}}\.svg)\)",
+        body,
+    )
+    assert matched is not None
+    card = client.get(matched.group(1))
+    assert card.status_code == 200, card.text
+    assert "No progress note reported" in card.text
+    assert "blocked_services" not in card.text
 
 
 def test_diff_review_failure_keeps_completed_phases_after_renewed_plan_review(
