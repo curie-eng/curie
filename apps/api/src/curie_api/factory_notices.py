@@ -464,7 +464,7 @@ def result_section(
     """
 
     if successor is not None:
-        return _retrying_section(cause, successor, feedback_url=feedback_url)
+        return _retrying_section(cause, successor, feedback_url=feedback_url, detail=detail)
 
     if cause == "completed":
         if unchanged:
@@ -679,7 +679,13 @@ def retry_state_time(row: ExecutionRequest) -> datetime:
     return row.dispatch_due
 
 
-def _retrying_section(cause: str, successor: RetrySuccessor, *, feedback_url: str | None) -> str:
+def _retrying_section(
+    cause: str,
+    successor: RetrySuccessor,
+    *,
+    feedback_url: str | None,
+    detail: str | None = None,
+) -> str:
     retry = f"automatic retry {successor.slot} of {AUTOMATIC_RETRY_LIMIT}"
     if successor.owner_loss:
         # ADR 0206: the teardown is proven, the absence of earlier effects is not.
@@ -700,7 +706,10 @@ def _retrying_section(cause: str, successor: RetrySuccessor, *, feedback_url: st
     state = retry_state_line(
         dispatch_not_before=successor.dispatch_not_before, blocked_on=successor.blocked_on
     )
-    text += f"{state}\nCause: {cause}\n"
+    text += f"{state}\n"
+    if cause == "publication_failed" and detail is not None and detail.strip():
+        text += f"Details: {_inert_line(detail)}\n"
+    text += f"Cause: {cause}\n"
     failure_class = _FAILURE_CLASS_BY_CAUSE.get(cause)
     if failure_class is not None:
         text += f"Failure class: {failure_class}\n"
