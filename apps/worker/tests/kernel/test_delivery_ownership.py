@@ -447,6 +447,81 @@ def test_a_renewal_slower_than_the_cadence_but_inside_the_window_still_confirms(
     asyncio.run(go())
 
 
+def test_a_renewal_confirmed_after_the_local_deadline_cannot_restore_authority(
+    make_harness,
+) -> None:
+    """A late renewal confirmation must not resurrect a fenced lease (ADR-0207).
+
+    Red on revert of the post-response recheck in ``_heartbeat_lease``:
+    without it, a confirmation delivered after the prior local deadline
+    elapsed (an event loop stall can deliver the response ahead of the
+    attempt's own timeout callback) extends the deadline from the new
+    budget and the stale owner settles again. Here the deadline is spent
+    deterministically while the first renewal is in flight, the real
+    confirmation then arrives, and the owner must stay fenced: the lease
+    is lost and the held delivery never acks.
+    """
+
+    async def go() -> None:
+        async with make_harness(
+            **{**_LEASE_KNOBS, "delivery_lease_ttl_s": 9.0, "delivery_lease_heartbeat_s": 2.0}
+        ) as h:
+            store = DeliveryLeaseStore(h.async_redis, h.config)
+            entered = asyncio.Event()
+            release = asyncio.Event()
+            calls = 0
+            real_heartbeat = store.heartbeat
+
+            async def late_first_heartbeat(*args: Any, **kwargs: Any) -> Any:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    entered.set()
+                    await release.wait()
+                return await real_heartbeat(*args, **kwargs)
+
+            store.heartbeat = late_first_heartbeat  # type: ignore[method-assign]
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=store,
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            spy = _ProcessEventSpy(h.kernel)
+
+            hold = asyncio.Event()
+            h.runner.hold = hold
+            h.runner.default_script = [TextDelta(text="working")]
+            h.runner.tail = [Final(text="done", status=DONE)]
+
+            await h.async_redis.xadd(
+                h.config.stream,
+                to_stream_fields(_qevent("late renewal", thread="late-renew", event_id="late-1")),
+            )
+            entry_id, fields = await _read_one(h, h.config.consumer_name)
+            await consumer._dispatch(entry_id, fields)
+            try:
+                await _wait_until(lambda: h.runner.turn_active)
+                await _wait_until(lambda: entered.is_set())
+                (lease,) = spy.leases_for("late-1")
+                assert lease is not None, "the kernel was handed no lease"
+                lease.local_deadline_monotonic = time.monotonic() - 1
+                release.set()
+                await _wait_until(lambda: lease.lost.is_set())
+                hold.set()
+                await _settle(consumer)
+                assert entry_id in await _pending_rows(h), (
+                    "a renewal confirmed after the local deadline restored settlement authority"
+                )
+            finally:
+                hold.set()
+                await _settle(consumer)
+
+    asyncio.run(go())
+
+
 def test_distinct_approval_resume_deliveries_run_once_while_first_turn_is_live(
     make_harness,
 ) -> None:

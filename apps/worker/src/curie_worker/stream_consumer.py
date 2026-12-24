@@ -1145,6 +1145,17 @@ class StreamConsumer:
                         if budget is None:
                             # Drop authority before probing the vanished entry.
                             lease.lost.set()
+                        elif (
+                            lease.lost.is_set()
+                            or time.monotonic() >= lease.local_deadline_monotonic
+                        ):
+                            # A confirmation delivered after the prior local
+                            # deadline elapsed cannot restore authority
+                            # (ADR-0207): the fence already moved, however
+                            # the response beat its own timeout callback.
+                            budget = None
+                            reason = "renewal confirmed after the local lease deadline"
+                            lease.lost.set()
                         else:
                             lease.budget = budget
                             lease.local_deadline_monotonic = (
