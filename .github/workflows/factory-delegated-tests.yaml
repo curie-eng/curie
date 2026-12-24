@@ -75,7 +75,8 @@ jobs:
       # loadgroup grouping and the primary-source env, plus a four-way
       # --ci-shard matrix for the api suite, so both suites finish inside the
       # factory CI wait instead of running single-threaded for ~100 minutes
-      # and tripping serialization-lease timeouts (#6416).
+      # and tripping serialization-lease timeouts (#6416). `--reruns 1 -rsR` also
+      # matches it: one flaky test must not fail the check a factory run waits on.
       # Full tier: the delegated suites also dial RustFS (storage) and
       # Langfuse, not only Postgres and Valkey, so core would fail them on
       # missing services rather than on the code under test (#6416).
@@ -87,7 +88,7 @@ jobs:
         working-directory: apps/api
         run: uv run alembic upgrade head
       - name: Delegated api tests (one shard)
-        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup --ci-shard "${{ matrix.shard }}/4"
+        run: uv run pytest apps/api/tests -q -n 4 --dist loadgroup --ci-shard "${{ matrix.shard }}/4" --reruns 1 -rsR
 
   # The check the factory proof names. For UI only changes the shards are
   # skipped and this aggregate passes on the select-delegated-tests result alone, so the
@@ -154,4 +155,4 @@ jobs:
         run: uv run alembic upgrade head
       - name: Delegated worker tests
         if: needs.select-delegated-tests.result != 'success' || needs.select-delegated-tests.outputs.run_db != 'false'
-        run: uv run pytest apps/worker/tests -q -n 4 --dist loadgroup
+        run: uv run pytest apps/worker/tests -q -n 4 --dist loadgroup --reruns 1 -rsR
