@@ -395,8 +395,9 @@ def test_repeated_and_dangling_imports_cost_a_bounded_number_of_opens(
     assert section.count("BIG-RULE") == 1 and "LOCAL-RULE" in section
     # The root file, the imported file and the local file: one read each.
     assert len(reads) == 3
-    # The named files and the rules directory, then the capped import attempts.
-    assert len(opens) <= workspace_instructions.MAX_IMPORT_ATTEMPTS + 4
+    # The named files, the rules directory and the reserved AGENTS lookup, then
+    # the capped import attempts.
+    assert len(opens) <= workspace_instructions.MAX_IMPORT_ATTEMPTS + 5
     assert "stopped following `@path` imports after 256 attempts" in section
 
 
@@ -516,3 +517,113 @@ def test_a_new_model_session_gets_the_nested_file_again(workspace: Path) -> None
     assert "PKG-RULE" in read_context(instructions, target, session="session-2")
     assert read_context(instructions, target, session="session-2") == ""
     assert read_context(instructions, Path("pkg/module.py"), session="session-3").count("PKG") == 1
+
+
+def test_agents_only_workspace_loads_agents_md(workspace: Path) -> None:
+    write(workspace / "AGENTS.md", "AGENTS-ONLY-RULE\n@docs/agents-imported.md\n")
+    write(workspace / "docs" / "agents-imported.md", "AGENTS-IMPORT-RULE\n")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    assert "Contents of AGENTS.md:" in section
+    assert "AGENTS-ONLY-RULE" in section
+    assert "Contents of docs/agents-imported.md (imported by AGENTS.md):" in section
+    assert "AGENTS-IMPORT-RULE" in section
+
+
+def test_agents_precedence_puts_claude_md_before_agents_md(workspace: Path) -> None:
+    write(workspace / "CLAUDE.md", "CLAUDE-PRECEDENCE-RULE\n@AGENTS.md\n")
+    write(workspace / "AGENTS.md", "AGENTS-PRECEDENCE-RULE\n")
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    assert "CLAUDE-PRECEDENCE-RULE" in section
+    assert "AGENTS-PRECEDENCE-RULE" in section
+    assert section.index("Contents of CLAUDE.md:") < section.index("Contents of AGENTS.md:")
+    assert section.index("CLAUDE-PRECEDENCE-RULE") < section.index("AGENTS-PRECEDENCE-RULE")
+    assert "Contents of AGENTS.md:" in section
+    assert "Contents of AGENTS.md (imported by CLAUDE.md):" not in section
+    assert section.count("AGENTS-PRECEDENCE-RULE") == 1
+    assert "CLAUDE.md takes precedence over AGENTS.md" in section
+
+    (workspace / "AGENTS.md").unlink()
+    write(workspace / "docs" / "guidance.md", "AGENTS-PRECEDENCE-RULE\n")
+    (workspace / "AGENTS.md").symlink_to("docs/guidance.md")
+    linked = WorkspaceInstructions(workspace).load()
+
+    assert linked is not None
+    assert "CLAUDE-PRECEDENCE-RULE" in linked and "AGENTS-PRECEDENCE-RULE" in linked
+    assert "Contents of docs/guidance.md:" in linked
+    assert "Contents of docs/guidance.md (imported by CLAUDE.md):" not in linked
+    assert linked.count("AGENTS-PRECEDENCE-RULE") == 1
+    assert linked.index("CLAUDE-PRECEDENCE-RULE") < linked.index("AGENTS-PRECEDENCE-RULE")
+
+
+def test_agents_symlink_to_outside_workspace_is_skipped(workspace: Path, tmp_path: Path) -> None:
+    outside = write(tmp_path / "outside" / "AGENTS.md", "OUTSIDE-AGENTS-SECRET\n")
+    write(workspace / "AGENTS.md", "INSIDE-AGENTS-RULE\n")
+    write(workspace / "CLAUDE.md", "ROOT-RULE\n")
+
+    before = WorkspaceInstructions(workspace).load()
+    assert before is not None and "INSIDE-AGENTS-RULE" in before
+
+    (workspace / "AGENTS.md").unlink()
+    (workspace / "AGENTS.md").symlink_to(outside)
+    after = WorkspaceInstructions(workspace).load()
+
+    assert after is not None
+    assert "ROOT-RULE" in after
+    assert "OUTSIDE-AGENTS-SECRET" not in after
+    assert "Contents of AGENTS.md:" not in after
+
+
+def test_reserved_agents_descriptor_survives_symlink_swap(
+    workspace: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(workspace / "docs" / "first.md", "AGENTS-FIRST-RULE\n")
+    write(workspace / "docs" / "second.md", "AGENTS-SECOND-RULE\n")
+    link = workspace / "AGENTS.md"
+    link.symlink_to("docs/first.md")
+    write(workspace / "CLAUDE.md", "CLAUDE-RULE\n@docs/first.md\n")
+    real_open = workspace_instructions._open_beneath
+    calls = 0
+
+    def swapping_open(*args: Any) -> Any:
+        nonlocal calls
+        opened = real_open(*args)
+        calls += 1
+        if calls == 1:
+            link.unlink()
+            link.symlink_to("docs/second.md")
+        return opened
+
+    monkeypatch.setattr(workspace_instructions, "_open_beneath", swapping_open)
+
+    section = WorkspaceInstructions(workspace).load()
+
+    assert section is not None
+    assert "CLAUDE-RULE" in section
+    assert "Contents of docs/first.md:" in section
+    assert section.count("AGENTS-FIRST-RULE") == 1
+    assert "AGENTS-SECOND-RULE" not in section
+
+
+def test_agents_nested_is_delivered_on_first_read_below_it(workspace: Path, tmp_path: Path) -> None:
+    write(workspace / "CLAUDE.md", "ROOT-RULE\n")
+    write(workspace / "pkg" / "AGENTS.md", "PKG-AGENTS-RULE\n")
+    target = write(workspace / "pkg" / "module.py", "x = 1\n")
+    outside = write(tmp_path / "outside" / "file.py", "y = 2\n")
+    write(tmp_path / "outside" / "AGENTS.md", "OUTSIDE-AGENTS-SECRET\n")
+    instructions = WorkspaceInstructions(workspace)
+    instructions.load()
+
+    assert read_context(instructions, outside) == ""
+    first = read_context(instructions, target)
+    assert f"{NESTED_OPEN_PREFIX} directory=pkg " in first
+    assert "PKG-AGENTS-RULE" in first
+    assert "OUTSIDE-AGENTS-SECRET" not in first
+    assert read_context(instructions, target) == ""
+    assert "PKG-AGENTS-RULE" in read_context(instructions, target, agent="a1")
+    assert hook(instructions, "PostToolUse", {"tool_input": {"pattern": "x"}}) == {}

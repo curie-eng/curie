@@ -383,12 +383,15 @@ def test_workspace_instruction_files_reach_the_model_without_any_setting_source(
     workspace = case.installation.workspace
     _git(workspace, "init", "--quiet")
     _text(workspace / "CLAUDE.md", "ROOT-MD-MARK\n@docs/imported.md\n`@docs/span.md`\n")
+    _text(workspace / "AGENTS.md", "ROOT-AGENTS-MARK\n@docs/agents-imported.md\n")
     _text(workspace / ".claude" / "CLAUDE.md", "DOT-CLAUDE-MD-MARK\n")
     _text(workspace / ".claude" / "rules" / "style.md", "RULE-MARK\n")
     _text(workspace / "CLAUDE.local.md", "LOCAL-MD-MARK\n")
-    _text(workspace / "docs" / "imported.md", "IMPORT-MARK\n")
+    _text(workspace / "docs" / "imported.md", "CLAUDE-IMPORT-MARK\n")
+    _text(workspace / "docs" / "agents-imported.md", "AGENTS-IMPORT-MARK\n")
     _text(workspace / "docs" / "span.md", "SPAN-MARK\n")
     _text(workspace / "nested" / "CLAUDE.md", "NESTED-MARK\n")
+    _text(workspace / "nested" / "AGENTS.md", "NESTED-AGENTS-MARK\n")
     nested_file = _text(workspace / "nested" / "file.txt", "hello\n")
     _text(case.installation.home / ".claude" / "CLAUDE.md", "USER-MD-MARK\n")
     _text(workspace.parent / "CLAUDE.md", "PARENT-MARK\n")
@@ -427,23 +430,29 @@ def test_workspace_instruction_files_reach_the_model_without_any_setting_source(
     section = section[: section.index(">>>", section.index(CLOSE_PREFIX)) + 3]
     for marker in (
         "ROOT-MD-MARK",
+        "ROOT-AGENTS-MARK",
         "DOT-CLAUDE-MD-MARK",
         "RULE-MARK",
         "LOCAL-MD-MARK",
-        "IMPORT-MARK",
+        "CLAUDE-IMPORT-MARK",
+        "AGENTS-IMPORT-MARK",
     ):
         assert marker in section, f"{marker} did not reach the model"
+    assert section.index("ROOT-MD-MARK") < section.index("ROOT-AGENTS-MARK")
     everything = json.dumps([r.body for r in case.installation.proxy.model_requests()])
     for marker in ("SPAN-MARK", "USER-MD-MARK", "PARENT-MARK"):
         assert marker not in everything, f"{marker} reached the model"
     # The first request is sent before any file is read, so it has no nested file.
     assert "NESTED-MARK" not in json.dumps(own[0].body)
+    assert "NESTED-AGENTS-MARK" not in json.dumps(own[0].body)
     after_read = [r for r in own if "toolu_read" in json.dumps(r.body.get("messages"))]
     assert after_read and NESTED_OPEN_PREFIX in json.dumps(after_read[-1].body["messages"])
     assert "NESTED-MARK" in json.dumps(after_read[-1].body["messages"])
+    assert "NESTED-AGENTS-MARK" in json.dumps(after_read[-1].body["messages"])
     subagent = [r for r in requests if "SUBAGENT-PROMPT" in json.dumps(r.body["messages"][:1])]
     assert subagent, "the subagent sent no request"
     assert "ROOT-MD-MARK" in json.dumps(subagent[0].body["messages"])
+    assert "ROOT-AGENTS-MARK" in json.dumps(subagent[0].body["messages"])
 
 
 def test_oversized_instruction_files_do_not_stop_the_session(case: Case, tmp_path: Path) -> None:
