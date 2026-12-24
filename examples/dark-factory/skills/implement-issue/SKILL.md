@@ -292,6 +292,9 @@ A question follow-up is answered at the start of this step, before this phase's 
 
 Call report_progress with phase `investigate`.
 
+This phase decides whether to build, not how. A ticket with a clear expected
+outcome can still need a question first.
+
 Establish the current behaviour the ticket starts from with bounded shell
 probes before you pin criteria or plan. For a reported bug, attempt a
 reproduction and record the result whether it reproduced or not. For a
@@ -331,18 +334,56 @@ command ran that did not.
 The investigation hook records every completed Bash call as an observation and
 refuses `mcp__curie__ask_questions` until the session has at least one.
 
-Then decide. When one permissible direction follows from the ticket thread,
+Before you decide, answer two questions from evidence and write both answers
+down with the place each rests on:
+
+1. Is this behaviour intended? Search the documents, the tests, the ADRs or
+   other recorded decisions and the history for it. A document that describes
+   it or a test that expects it means yes, even when the result looks harmful.
+   Code that does something, even explicitly, is not evidence that anyone
+   chose it: when no record supports it and a documented rule says otherwise,
+   it is a bug to fix, not a choice to ask about.
+2. Is the cause inside this repository, so that a change here would fix it? A
+   stalled download, an outage or a fault in another system is outside.
+
+When the behaviour looks intended or the cause looks outside, check once more
+for evidence against that: a later decision, a rule the behaviour breaks, or
+code here that produces the failure.
+
+Then decide. In two cases ask on the ticket and do not build:
+
+1. The behaviour is intended, and the ticket reports it as a fault to fix
+   without mentioning the document, the decision or the reason behind it. The
+   reporter may not know that it was chosen. Do not read such a report as a
+   request to change the design, however clearly it states the outcome it
+   wants and however right it seems to you: the choice can be a mistake, but a
+   person decides that. Say that it looks intended, quote where that is
+   written, and ask whether to change it anyway.
+2. The cause is outside, no change here can fix it, and the ticket does not
+   ask for a mitigation such as a retry. Show the evidence, suggest a
+   mitigation if one would help, and ask whether it is wanted. When the
+   ticket's own evidence shows the outside failure, that choice is what is
+   missing, not a reproduction, even if the failure does not happen again
+   here.
+
+Neither case covers a thread that shows the choice is known or has changed, or
+a ticket that is not a fault report: one that says how something works now and
+asks for another value or an added option. Build those without asking, even
+when a document or a test states the current value, and update both.
+
+Otherwise, when one permissible direction follows from the ticket thread,
 existing requirements, tests and conventions, continue to step 3. When two
 supported behaviours remain and the thread does not settle the choice, or a
 required fact is missing, ask on the ticket, even when a probe reproduced the
 failure. When a reported bug does not reproduce, or already works on this
-checkout, the thread alone gives nothing to build: ask for the input that
-shows the failure, or whether the ticket is already settled, and include the
-reproduction result. When a missing service, credential or tool keeps the
-reported behaviour from being exercised at all, the ticket's people cannot
-supply it inside this session: that is a run reason, so stop with
-`Could not complete:` and name the missing prerequisite instead of asking.
-Never invent the product convention or silently expand scope.
+checkout, and the evidence does not point outside the repository, the thread
+alone gives nothing to build: ask for the input that shows the failure, or
+whether the ticket is already settled, and include the reproduction result.
+When a missing service, credential or tool keeps the reported behaviour from
+being exercised at all, the ticket's people cannot supply it inside this
+session: that is a run reason, so stop with `Could not complete:` and name the
+missing prerequisite instead of asking. Never invent the product convention or
+silently expand scope.
 
 ### Ask on the ticket
 

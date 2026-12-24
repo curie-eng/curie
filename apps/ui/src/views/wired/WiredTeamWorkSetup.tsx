@@ -82,6 +82,16 @@ function lowestLevel(team: CoworkerTeam): number {
   return sortedLevels(team)[0]?.level ?? 0;
 }
 
+// Levels 1 to 4 govern only work admitted from an enabled scheduled CI workflow
+// trigger; every other trigger today applies only Off or on (#6435).
+function hasEnabledCiTrigger(workType: CoworkerWorkType): boolean {
+  return workType.triggers.some((trigger) => trigger.trigger_kind === "ci_workflow" && trigger.enabled);
+}
+
+function hasEnabledNonCiTrigger(workType: CoworkerWorkType): boolean {
+  return workType.triggers.some((trigger) => trigger.trigger_kind !== "ci_workflow" && trigger.enabled);
+}
+
 // The lowest level means matching signals are not admitted; say so wherever it is chosen or shown.
 function levelOptionLabel(team: CoworkerTeam, level: number): string {
   const name = levelName(team, level);
@@ -854,10 +864,22 @@ const DECISION_LAYERS = [
   { name: "Implementation detail", detail: "Code, tests, and small fixes" },
 ] as const;
 
-function AutonomyDial({ team, value, onChange, inherit = false, label, disabled }: { team: CoworkerTeam; value: Override; onChange: (value: Override) => void; inherit?: boolean; label: string; disabled: boolean }) {
+type DialScope = "scheduled" | "mixed" | "limited" | "team";
+
+// Only an enabled scheduled CI workflow uses levels 1 to 4 today; qualify the
+// level tooltip wherever the dial governs or previews other work (#6435).
+function levelTooltip(level: Level, off: number, scope: DialScope): string {
+  if (scope === "scheduled" || level.level === off) return level.description;
+  if (scope === "limited") return "Only Off and on apply today; levels 1–4 govern only scheduled CI repair.";
+  if (scope === "mixed") return `${level.description} (levels 1–4 apply only to scheduled CI work)`;
+  return `${level.description} (levels 1–4 govern only scheduled CI work)`;
+}
+
+function AutonomyDial({ team, value, onChange, inherit = false, label, disabled, scope = "scheduled" }: { team: CoworkerTeam; value: Override; onChange: (value: Override) => void; inherit?: boolean; label: string; disabled: boolean; scope?: DialScope }) {
+  const off = lowestLevel(team);
   return <div role="group" aria-label={label} style={{ display: "inline-flex", maxWidth: "100%", overflow: "hidden", border: "1px solid " + C.borderStrong, borderRadius: 8, background: C.input }}>
     {inherit ? <button type="button" disabled={disabled} aria-pressed={value === "inherit"} onClick={() => onChange("inherit")} style={dialStyle(value === "inherit", true, false, true)}>Default</button> : null}
-    {sortedLevels(team).map((level, index) => <button key={level.level} type="button" disabled={disabled} aria-label={`${label}: ${level.name}`} aria-pressed={value === level.level} title={level.description} onClick={() => onChange(level.level)} style={dialStyle(value === level.level, !inherit && index === 0, level.level === lowestLevel(team))}>{level.level === lowestLevel(team) ? "Off" : level.level}</button>)}
+    {sortedLevels(team).map((level, index) => <button key={level.level} type="button" disabled={disabled} aria-label={`${label}: ${level.name}`} aria-pressed={value === level.level} title={levelTooltip(level, off, scope)} onClick={() => onChange(level.level)} style={dialStyle(value === level.level, !inherit && index === 0, level.level === off)}>{level.level === off ? "Off" : level.level}</button>)}
   </div>;
 }
 
@@ -869,6 +891,16 @@ function decisionSummary(level: number, off: number): string {
   if (level === off) return "No work is admitted";
   const names = DECISION_LAYERS.slice(0, 5 - level).map((layer) => layer.name.toLowerCase());
   return names.length === 4 ? "Asks about every decision" : `Asks about ${names.join(" and ")}`;
+}
+
+const ONLY_OFF_AND_ON_TEXT = "Only Off and on apply today. Levels 1–4 govern only scheduled CI repair.";
+const MIXED_LIMIT_TEXT = "Levels 1–4 apply only to its scheduled CI work.";
+
+function workTypeDecisionSummary(team: CoworkerTeam, workType: CoworkerWorkType, effective: number): string {
+  if (effective === lowestLevel(team)) return "No work is admitted";
+  if (!hasEnabledCiTrigger(workType)) return "Only Off and on apply today.";
+  const summary = decisionSummary(effective, lowestLevel(team));
+  return hasEnabledNonCiTrigger(workType) ? `${summary}. ${MIXED_LIMIT_TEXT}` : summary;
 }
 
 function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSaved: (team: CoworkerTeam) => void; onConflict: (error: CoworkerTeamConflictError) => void }) {
@@ -922,9 +954,21 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
     }
   };
 
+  const selectedCiGoverned = selected ? hasEnabledCiTrigger(selected) : true;
+  const selectedMixed = selected !== null && selectedCiGoverned && hasEnabledNonCiTrigger(selected);
+  const teamDefaultOnly = selected === null;
+  const summary = decisionSummary(previewLevel, lowestLevel(team)).toLowerCase();
+  const previewText = selected && !selectedCiGoverned
+    ? ONLY_OFF_AND_ON_TEXT
+    : selectedMixed
+    ? `For its scheduled CI work, at this level the co-worker ${summary}. Questions are routed through the configured identity and channel. ${team.always_ask} Existing PR review and merge rules still apply.`
+    : teamDefaultOnly
+    ? `For scheduled CI work, at this level the co-worker ${summary}. Questions are routed through the configured identity and channel. ${team.always_ask} Existing PR review and merge rules still apply.`
+    : `At this level, the co-worker ${summary}. Questions are routed through the configured identity and channel. ${team.always_ask} Existing PR review and merge rules still apply.`;
+
   return <div data-testid="team-autonomy" style={{ display: "grid", gap: 15 }}>
     {dirty ? <div style={{ border: "1px solid " + C.warn, background: C.card, borderRadius: 9, padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 14, flexWrap: "wrap", color: C.warn, fontSize: 13 }}>
-      <span><strong>Unsaved preview.</strong> The decision boundaries below reflect your changes; saved policy still governs work.</span>
+      <span><strong>Unsaved preview.</strong> The autonomy preview below reflects your changes; saved policy still governs work.</span>
       <div style={{ display: "flex", gap: 8 }}><Button label="Discard" size="sm" variant="ghost" onClick={discard} disabled={busy} /><Button label={busy ? "Saving…" : "Save policy"} size="sm" variant="primary" onClick={() => void savePolicy()} disabled={busy} /></div>
     </div> : null}
     {saveError ? <div role="alert" style={{ color: C.destructive, fontSize: 13 }}>{saveError}</div> : null}
@@ -932,25 +976,26 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
       <div style={{ display: "grid", gap: 15 }}>
         <Card>
           <h2 style={{ margin: "0 0 8px", fontSize: 15, color: C.text }}>Team default</h2>
-          <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.5, color: C.text2 }}>Applies to work types set to Default. Off does not admit matching signals; levels 1–4 change which decisions need a person.</p>
+          <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.5, color: C.text2 }}>Applies to work types set to Default. Off does not admit matching signals; levels 1–4 govern only scheduled CI work.</p>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-            <AutonomyDial team={team} value={draftDefault} onChange={(value) => setDraftDefault(Number(value))} label="Team default autonomy" disabled={busy} />
+            <AutonomyDial team={team} value={draftDefault} onChange={(value) => setDraftDefault(Number(value))} label="Team default autonomy" disabled={busy} scope="team" />
             <Chip color={C.brand}>{draftDefault === lowestLevel(team) ? "Off" : `L${draftDefault} · ${levelName(team, draftDefault)}`}</Chip>
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 14 }}>{sortedLevels(team).map((level) => <Chip key={level.level} color={C.text2}>{level.level === lowestLevel(team) ? "Off" : `${level.level} · ${level.name}`}</Chip>)}</div>
-          <div style={{ marginTop: 12, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{levelDescription(team, draftDefault)}</div>
+          <div data-testid="team-autonomy-default-detail" style={{ marginTop: 12, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{draftDefault === lowestLevel(team) ? levelDescription(team, draftDefault) : `For scheduled CI work only: ${levelDescription(team, draftDefault)}`}</div>
         </Card>
         <Card>
           <h2 style={{ margin: "0 0 8px", fontSize: 15, color: C.text }}>By work type</h2>
-          <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.5, color: C.text2 }}>Select a work type to inspect its decision boundary. Set an override or return it to the team default.</p>
+          <p style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.5, color: C.text2 }}>Select a work type to inspect its autonomy policy. Set an override or return it to the team default.</p>
           {team.work_types.length === 0 ? <div style={{ color: C.muted, fontSize: 13 }}>No work types yet. Add one in Team setup.</div> : null}
           <div>{team.work_types.map((workType) => {
             const override = overrides[workType.id] ?? workType.autonomy_override;
             const effective = override === "inherit" ? draftDefault : override;
+            const dialScope: DialScope = !hasEnabledCiTrigger(workType) ? "limited" : hasEnabledNonCiTrigger(workType) ? "mixed" : "scheduled";
             return <div key={workType.id} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? C.hover : "transparent", borderRadius: selectedId === workType.id ? 7 : 0, overflowX: "auto" }}>
               <div><button type="button" onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
-              <AutonomyDial team={team} value={override} onChange={(value) => { setSelectedId(workType.id); setOverride(workType.id, value); }} inherit label={`${workType.name} autonomy`} disabled={busy} />
-              <div style={{ color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{decisionSummary(effective, lowestLevel(team))}</div>
+              <AutonomyDial team={team} value={override} onChange={(value) => { setSelectedId(workType.id); setOverride(workType.id, value); }} inherit label={`${workType.name} autonomy`} disabled={busy} scope={dialScope} />
+              <div style={{ color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{workTypeDecisionSummary(team, workType, effective)}</div>
             </div>;
           })}</div>
         </Card>
@@ -958,12 +1003,15 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
       <div style={{ display: "grid", gap: 15 }}>
         <Card>
           <h2 style={{ margin: "0 0 8px", fontSize: 15, color: C.text }}>{selected ? `${selected.name} · ${previewLevel === lowestLevel(team) ? "Off" : `Level ${previewLevel} · ${levelName(team, previewLevel)}`}` : `Team default · ${levelName(team, draftDefault)}`}</h2>
-          <p style={{ margin: "0 0 14px", color: C.text2, fontSize: 13, lineHeight: 1.5 }}>Move a dial to preview which decisions the co-worker makes and which need human input.</p>
-          {previewLevel === lowestLevel(team) ? <div style={{ padding: 14, border: "1px solid " + C.border, borderRadius: 8, color: C.text2, fontSize: 13 }}>Matching signals are not admitted; no work item is created.</div> : <div style={{ display: "grid", gap: 5 }}>{DECISION_LAYERS.map((layer, index) => {
-            const asks = index < 5 - previewLevel;
-            return <div key={layer.name} style={{ border: "1px solid " + (asks ? C.warn : C.brand), borderRadius: 8, padding: 12, display: "grid", gridTemplateColumns: "minmax(110px, 150px) minmax(0, 1fr) auto", gap: 12, alignItems: "center", background: asks ? C.card : C.darkest, fontSize: 13 }}><strong style={{ color: C.text }}>{layer.name}</strong><span style={{ color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
-          })}</div>}
-          <div style={{ marginTop: 14, padding: "11px 13px", border: "1px solid " + C.borderStrong, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{previewLevel === lowestLevel(team) ? "This team does not pick up matching work." : `At this level, the co-worker ${decisionSummary(previewLevel, lowestLevel(team)).toLowerCase()}. Questions are routed through the configured identity and channel.`} {team.always_ask} Existing PR review and merge rules still apply.</div>
+          <p style={{ margin: "0 0 14px", color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{selected && !selectedCiGoverned ? "The dial previews the work type's autonomy level; Save policy applies it. Only Off and on apply today; levels 1–4 govern only scheduled CI repair." : selectedMixed ? "Move a dial to preview the decision guidance below. Levels 1–4 apply only to its scheduled CI work." : teamDefaultOnly ? "Move a dial to preview the decision guidance below. Levels 1–4 apply only to scheduled CI work." : "Move a dial to preview which decisions the co-worker makes and which need human input."}</p>
+          {previewLevel === lowestLevel(team) ? <div style={{ padding: 14, border: "1px solid " + C.border, borderRadius: 8, color: C.text2, fontSize: 13 }}>Matching signals are not admitted; no work item is created.</div> : selected && !selectedCiGoverned ? <div data-testid="team-autonomy-limit" style={{ padding: 14, border: "1px solid " + C.border, borderRadius: 8, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{ONLY_OFF_AND_ON_TEXT}</div> : <>
+            {selectedMixed || teamDefaultOnly ? <div data-testid="team-autonomy-limit" style={{ marginBottom: 10, padding: "11px 13px", border: "1px solid " + C.warn, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{selectedMixed ? MIXED_LIMIT_TEXT : "Levels 1–4 apply only to scheduled CI work."}</div> : null}
+            <div data-testid="team-autonomy-decision-table" style={{ display: "grid", gap: 5 }}>{DECISION_LAYERS.map((layer, index) => {
+              const asks = index < 5 - previewLevel;
+              return <div key={layer.name} style={{ border: "1px solid " + (asks ? C.warn : C.brand), borderRadius: 8, padding: 12, display: "grid", gridTemplateColumns: "minmax(110px, 150px) minmax(0, 1fr) auto", gap: 12, alignItems: "center", background: asks ? C.card : C.darkest, fontSize: 13 }}><strong style={{ color: C.text }}>{layer.name}</strong><span style={{ color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
+            })}</div>
+            <div style={{ marginTop: 14, padding: "11px 13px", border: "1px solid " + C.borderStrong, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{previewText}</div>
+          </>}
         </Card>
       </div>
     </div>

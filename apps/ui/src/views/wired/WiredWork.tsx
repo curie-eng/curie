@@ -24,6 +24,8 @@ export function WiredWork() {
   const team = teamSelection?.team;
   const teamAgentIds = team?.members.map((m) => m.agent_id) ?? [];
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const selectionActivationRef = useRef(0);
+  const [pendingReveal, setPendingReveal] = useState<number | null>(null);
   const [view, setView] = useState<"board" | "list">("board");
   const [filtersOpen, setFiltersOpen] = useState(false);
   const filterMenuRef = useRef<HTMLDivElement>(null);
@@ -67,8 +69,17 @@ export function WiredWork() {
   const visible = useMemo(() => items.filter((item) => (statusFilter === ALL || workStatus(item) === statusFilter) && (typeFilter === ALL || item.work_type?.name === typeFilter) && (triggerFilter === ALL || item.origin === triggerFilter) && (coworkerFilter === ALL || item.agent_id === coworkerFilter) && (!search || `${item.title ?? ""} ${issueRef(item)}`.toLowerCase().includes(search.trim().toLowerCase()))), [items, statusFilter, typeFilter, triggerFilter, coworkerFilter, search]);
   const activeFilters = Number(statusFilter !== ALL) + Number(typeFilter !== ALL) + Number(triggerFilter !== ALL) + Number(coworkerFilter !== ALL);
   const clearFilters = () => { setStatusFilter(ALL); setTypeFilter(ALL); setTriggerFilter(ALL); setCoworkerFilter(ALL); setSearch(""); };
+  const selectCard = (id: string) => {
+    const next = selectionActivationRef.current + 1;
+    selectionActivationRef.current = next;
+    setSelectedId(id);
+    setPendingReveal(next);
+  };
   const selected = visible.find((i) => i.id === selectedId) ?? null;
   const shownSelectedId = selected?.id ?? null;
+  useEffect(() => {
+    if (!shownSelectedId) setPendingReveal(null);
+  }, [shownSelectedId]);
   const queued = visible.filter((item) => workStatus(item) === "queued").length;
   const working = visible.filter((item) => workStatus(item) === "working").length;
   const waiting = visible.filter((item) => workStatus(item) === "waiting-on-people").length;
@@ -165,12 +176,12 @@ export function WiredWork() {
                 <WorkKpi label="Needs human input" value={waiting} detail={waiting ? "Questions and approvals" : "nothing needs attention"} alert />
                 <WorkKpi label="Completed" value={completed} detail="Finished work and outcomes" />
               </div> : null}
-              <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "stretch" }}>
                 <div style={{ flex: "1 1 520px", minWidth: 0 }}>
-                  {view === "board" ? <Board items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} /> : <WorkList items={visible} selectedId={shownSelectedId} onSelect={setSelectedId} />}
+                  {view === "board" ? <Board items={visible} selectedId={shownSelectedId} onSelect={selectCard} /> : <WorkList items={visible} selectedId={shownSelectedId} onSelect={selectCard} />}
                 </div>
-                <div style={{ flex: "0 1 420px", minWidth: 0, maxWidth: "100%", display: "grid", gap: 12 }}>
-                  {shownSelectedId ? <>{selected ? <IntakeDetail item={selected} /> : null}<FactoryDetail key={shownSelectedId} id={shownSelectedId} /></> : <Card style={{ padding: 18 }}><Notice>Select a card to see its stages, outcome, and cost.</Notice></Card>}
+                <div style={{ flex: "0 1 420px", minWidth: 0, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 12 }}>
+                  {shownSelectedId ? <>{selected ? <IntakeDetail item={selected} /> : null}<FactoryDetail key={shownSelectedId} id={shownSelectedId} scrollable revealToken={pendingReveal} onRevealed={() => setPendingReveal(null)} /></> : <Card style={{ padding: 18 }}><Notice>Select a card to see its stages, outcome, and cost.</Notice></Card>}
                 </div>
               </div>
             </>

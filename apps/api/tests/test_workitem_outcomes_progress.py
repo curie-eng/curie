@@ -45,6 +45,11 @@ OWNER = "curie-workers-SENTINELOWNER"
 CLAIM_NAME = "curie-thread-SENTINELCLAIM"
 SANDBOX_NAME = "sbx-curie-thread-SENTINELSANDBOX"
 TITLE = "Add a temperature converter"
+_PREFLIGHT_NOTE = (
+    '{"blocked_services":[],"check":"worker","command":"env '
+    'CI_REQUIRE_POSTGRES_TESTS=1 uv run pytest apps/worker/tests -x -q",'
+    '"exit_status":0,"missing_binaries":[],"outcome":"passed"}'
+)
 
 DECLARATION: dict[str, Any] = {
     "phases": [
@@ -432,6 +437,37 @@ def test_work_item_progress_note_is_the_latest_non_empty_note(
     for body in _both(stack, auth_headers, seeded.work_item_id):
         assert body["progress"]["note"] == "Pinned three criteria"
         assert body["progress"]["current"] == "plan"
+
+
+def test_work_item_progress_note_skips_verification_preflight(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    seeded = _running(_agent(stack, auth_headers), 4109)
+    _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
+    _report(
+        seeded.request_id,
+        [
+            ("plan", 1, "Planning the fix"),
+            ("verification_preflight", None, _PREFLIGHT_NOTE),
+        ],
+    )
+
+    for body in _both(stack, auth_headers, seeded.work_item_id):
+        assert body["progress"]["note"] == "Planning the fix"
+
+
+def test_work_item_progress_note_is_null_when_only_preflight_is_reported(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    seeded = _running(_agent(stack, auth_headers), 4110)
+    _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
+    _report(
+        seeded.request_id,
+        [("verification_preflight", None, _PREFLIGHT_NOTE)],
+    )
+
+    for body in _both(stack, auth_headers, seeded.work_item_id):
+        assert body["progress"]["note"] is None
 
 
 def test_work_item_without_status_comment_has_null_title_and_progress(

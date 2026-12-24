@@ -20,7 +20,7 @@ from sqlalchemy import and_, case, exists, func, literal, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, defer
 from sqlalchemy.sql.elements import ColumnElement
 
 from .. import (
@@ -2234,6 +2234,9 @@ async def terminalize_execution(
     ):
         # Refused past the round cap (#5785, decision 14): however this
         # request fails, it is terminal and needs a human.
+        if cause.strip() == "publication_failed":
+            # The publication detail belongs only to its own failure notice.
+            detail = None
         cause = factory_questions.QUESTION_ROUNDS_EXHAUSTED
     # The Python check above allows a pull request that already opened to
     # complete after the deadline. The UPDATE has to use the same exception,
@@ -2380,6 +2383,7 @@ async def fail_execution(
     expected_request_version: int,
     retry_safety: RetrySafety | None,
     retry_condition: RetryConditionFact | None,
+    detail: str | None = None,
 ) -> WorkItemResult:
     return await terminalize_execution(
         session,
@@ -2389,7 +2393,7 @@ async def fail_execution(
         expected_request_version=expected_request_version,
         status="failed",
         cause=cause,
-        detail=None,
+        detail=detail,
         ci_fix_round=None,
         extra_where=(),
         retry_safety=retry_safety,
@@ -3853,6 +3857,12 @@ _PUBLICATION_CAUSES = {
 }
 
 
+def publication_failure_detail(publication_id: uuid.UUID) -> str:
+    """The fixed, tracker-safe detail for any failed publication (#6437)."""
+
+    return f"The reason is recorded for publication {publication_id}."
+
+
 @dataclass(frozen=True)
 class PublicationSettlement:
     work_item_id: uuid.UUID
@@ -3890,6 +3900,7 @@ async def claim_publication_settlement(
                 ThreadPublicationLineage,
                 ThreadPublicationLineage.id == Publication.lineage_id,
             )
+            .options(defer(Publication.error, raiseload=True))
             .where(
                 ExecutionRequest.status == "running",
                 Publication.status.in_(("denied", "expired", "failed", "succeeded")),

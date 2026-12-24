@@ -227,6 +227,13 @@ ran. An `approval_routes` write, including `--clear-routes` or an empty routes f
 would drop a route declared by any active deployment of the agent, in either environment,
 is refused on the same terms.
 
+Eval turns are explicitly exempt from that configuration-time check (#2447).
+`POST /evals/trigger` boots a version's bundle for grading without creating a deployment,
+so it does not run the declared-route binding check: a gated bundle whose route is unbound
+is still accepted for an eval. This is deliberate, not an oversight: an eval is
+non-interactive, so an escalation there leaves nobody waiting. The worker's request-time
+escalation described above stays in place for eval turns as the backstop.
+
 The `curie` verbs check the same join locally first, so the gap is reported before
 anything is uploaded. `curie local deploy` and `curie cluster deploy` (including
 `--all-targets`, `deploy-local`, and the SRE bot installer) read the routes the bundle

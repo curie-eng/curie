@@ -601,6 +601,11 @@ class WorkItemReconciler:
                         expected_request_version=settlement.request_version,
                         retry_safety=None,
                         retry_condition=None,
+                        detail=(
+                            lifecycle.publication_failure_detail(settlement.subject.id)
+                            if settlement.cause == "publication_failed"
+                            else None
+                        ),
                     )
                     continue
                 # No network call under the claim's row lock.

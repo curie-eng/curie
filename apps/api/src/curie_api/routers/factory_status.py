@@ -37,6 +37,7 @@ from ..factory_notices import (
 )
 from ..factory_progress import (
     PROGRESS_SCOPE,
+    VERIFICATION_PREFLIGHT_PHASE,
     ProgressReport,
     VerificationObservation,
     record_report,
@@ -214,7 +215,14 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
     terminal = request.terminal_cause if request.terminal_at is not None else None
     # Any automatic successor, owner loss or ordinary failure (ADR 0269).
     retrying = await retry_successor(session, request) is not None
-    latest_note = next((report for report in reversed(reports) if report.note), None)
+    latest_note = next(
+        (
+            report
+            for report in reversed(reports)
+            if report.phase != VERIFICATION_PREFLIGHT_PHASE and report.note
+        ),
+        None,
+    )
     latest_wait = next(
         (report for report in reversed(reports) if report.phase == WAIT_CI_PHASE), None
     )

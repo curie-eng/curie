@@ -233,11 +233,6 @@ jobs:
       - name: helm render assertions (connector proof workload)
         run: bash charts/curie/ci/connector-proof-workload-assertions.sh
 
-      # Prove the factory.* block renders CURIE_FORGES with mounted credential
-      # files and that a removed api.* factory key is refused (#4397).
-      - name: helm render assertions (factory forges)
-        run: bash charts/curie/ci/factory-forges-assertions.sh
-
       # Prove factory.modelAuthMode renders one FACTORY_MODEL_AUTH_MODE into
       # both the api and the worker, and that extraEnv cannot set it.
       - name: helm render assertions (factory model auth mode)
@@ -1102,6 +1097,15 @@ jobs:
         run: |
           set -euo pipefail
           bash charts/curie/ci/slack-identities-assertions.sh
+
+      # Prove the factory.* block renders CURIE_FORGES with mounted credential
+      # files and that a removed api.* factory key is refused (#4397), and
+      # that the rendered document, including delegatedProof (#6416), parses
+      # through load_forges_json. Needs the uv workspace above, which is why
+      # it sits here rather than beside the other factory assertions earlier
+      # in this job; the script fails closed when uv is missing.
+      - name: helm render assertions (factory forges)
+        run: bash charts/curie/ci/factory-forges-assertions.sh
 
       # Prove a BYO object store gets a runner egress allow for S3 (and STS on
       # the key-free path). Rail 1 is fail-closed and the in-chart rustfs pod

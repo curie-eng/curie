@@ -1111,9 +1111,16 @@ class StreamConsumer:
                 try:
                     # Waiting for terminal settlement is part of the attempt
                     # bound too; a blocked lock cannot carry authority past TTL.
-                    async with asyncio.timeout(
-                        min(interval_s, deadline - attempt_send)
-                    ), lease.settlement_lock:
+                    # The bound is the local deadline, not the heartbeat
+                    # cadence: a renewal round trip slower than one interval
+                    # but faster than the remaining ownership window still
+                    # confirms authority, and capping the attempt at one
+                    # interval would fence out a healthy owner whenever the
+                    # store's latency passes the cadence.
+                    async with (
+                        asyncio.timeout(lease.local_deadline_monotonic - attempt_send),
+                        lease.settlement_lock,
+                    ):
                         if lease.acknowledged.is_set():
                             return
                         if lease.lost.is_set():
@@ -1137,6 +1144,17 @@ class StreamConsumer:
                             reason = "renewal refused by Valkey"
                         if budget is None:
                             # Drop authority before probing the vanished entry.
+                            lease.lost.set()
+                        elif (
+                            lease.lost.is_set()
+                            or time.monotonic() >= lease.local_deadline_monotonic
+                        ):
+                            # A confirmation delivered after the prior local
+                            # deadline elapsed cannot restore authority
+                            # (ADR-0207): the fence already moved, however
+                            # the response beat its own timeout callback.
+                            budget = None
+                            reason = "renewal confirmed after the local lease deadline"
                             lease.lost.set()
                         else:
                             lease.budget = budget

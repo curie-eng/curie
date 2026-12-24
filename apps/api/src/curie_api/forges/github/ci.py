@@ -16,6 +16,7 @@ import anyio
 import httpx
 from curie_telemetry.redact import redact_text
 
+from curie_api.forges.github.transport import classify_github_403
 from curie_api.github_app import GitHubAppError, GitHubInstallationRefused
 from curie_api.repo_full_name import repo_url_path
 from curie_api.schemas.workitems import WorkItemCiOut
@@ -455,10 +456,35 @@ async def read_ci_detail(
                 return None, "timeout"
             except httpx.HTTPError:
                 return None, "github_error"
+            if response.status_code == 403:
+                classification = classify_github_403(response)
+                if classification.reason == "github_forbidden":
+                    reason = (
+                        _FORBIDDEN_REASONS.get(operation, "github_forbidden")
+                        if operation is not None
+                        else "github_forbidden"
+                    )
+                else:
+                    reason = classification.reason
+                if operation is not None:
+                    # Fixed fields only: no response body, header, URL, token
+                    # or repository path reaches a log or the issue status.
+                    logger.warning(
+                        "GitHub CI read refused operation=%s status=%s outcome=%s "
+                        "has_request_id=%s has_retry_after=%s ratelimit_exhausted=%s "
+                        "has_json_message=%s content_type=%s",
+                        operation,
+                        response.status_code,
+                        reason,
+                        classification.has_request_id,
+                        classification.has_retry_after,
+                        classification.ratelimit_exhausted,
+                        classification.has_json_message,
+                        classification.content_type,
+                    )
+                return None, reason
             if response.status_code in _STATUS_REASONS:
                 reason = _STATUS_REASONS[response.status_code]
-                if response.status_code == 403 and operation is not None:
-                    reason = _FORBIDDEN_REASONS.get(operation, reason)
                 if operation is not None:
                     # Fixed fields only: no response body, header, URL, token
                     # or repository path reaches a log or the issue status.
@@ -690,9 +716,15 @@ async def github_send(
         return ActionsRerun("unconfirmed", "github_error")
 
 
-def status_rerun(status_code: int, *, ok: int) -> ActionsRerun | None:
+def status_rerun(response: httpx.Response, *, ok: int) -> ActionsRerun | None:
+    status_code = response.status_code
     if status_code == ok:
         return None
+    if status_code == 403:
+        classification = classify_github_403(response)
+        if classification.reason in {"github_rate_limited", "github_error"}:
+            return ActionsRerun("retry", classification.reason)
+        return ActionsRerun("refused", "github_forbidden")
     if status_code == 429 or status_code >= 500:
         reason = "github_rate_limited" if status_code == 429 else "github_error"
         return ActionsRerun("retry", reason)
@@ -716,7 +748,7 @@ async def lookup_run_id(
     sent = await github_send(client, "GET", f"{base}/actions/jobs/{job_id}", headers, timeout)
     if isinstance(sent, ActionsRerun):
         return sent
-    refused = status_rerun(sent.status_code, ok=200)
+    refused = status_rerun(sent, ok=200)
     if refused is not None:
         return refused
     try:
@@ -753,7 +785,7 @@ async def post_failed_run(
     )
     if isinstance(sent, ActionsRerun):
         return sent
-    refused = status_rerun(sent.status_code, ok=201)
+    refused = status_rerun(sent, ok=201)
     if refused is not None:
         return refused
     return ActionsRerun("requested", run_id=run_id)

@@ -254,7 +254,11 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   bundle attachment onto a version an active deployment already references,
   and the `approval_routes` write. It checks presence of a binding, not its
   validity -- the worker keeps the validity backstop. Do not duplicate this
-  check per entry point.
+  check per entry point. Eval triggers are explicitly exempt (#2447):
+  `POST /evals/trigger` boots a bundle for grading without a deployment and
+  does not run this check, because an eval is non-interactive, so an
+  escalation there leaves nobody waiting; the worker's request-time escalation
+  stays as the backstop.
 - **Observability endpoints are read-only proxies, not new stores.** The
   `/observability/metrics/*` endpoints compute aggregates from Langfuse's
   public API (`metrics.py` + `langfuse.py`); the runner-pod-log endpoint
