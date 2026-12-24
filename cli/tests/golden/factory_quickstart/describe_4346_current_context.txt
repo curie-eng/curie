@@ -3,7 +3,7 @@
 # Compare directly, without runtime substitutions.
 # ---
 infer repository toolchains before Helm from App-authenticated workflows and manifests; compare requirements with observed tools after selecting the runner image
-Kubernetes context: kind-curie-factory because the current context is a kind context
+Kubernetes context: kind-curie-factory because the current context is a kind context; a terminal must confirm before install, and a non-terminal run stops until --context kind-curie-factory is passed
 model credential: use CURIE_CREDENTIALS (no prompt)
 kubectl --context kind-curie-factory -n kube-system scale deployment/coredns --replicas=1
 curie cluster up --context kind-curie-factory --namespace curie --release curie --model z-ai/glm-5.3-flash --chart charts/curie --no-expose --set security.gvisor.mode=off
