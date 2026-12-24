@@ -736,6 +736,90 @@ def test_approval_card_keeps_interpolated_markdown_literal() -> None:
     assert "evil.example.com|Review" not in section
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("R&D", "R&amp;D"),
+        ("a < b > c", "a &lt; b &gt; c"),
+        ("<!channel>", "&lt;!channel&gt;"),
+        ("[Review](https://evil.example.com)", "Review(https://evil.example.com)"),
+        ("&amp;", "&amp;amp;"),
+    ],
+)
+def test_templated_value_reaches_the_slack_card_escaped_once(
+    value: str, expected: str
+) -> None:
+    from curie_channel_gateway.slack.blocks import approval_card
+    from plugin_format.gate_summary import render_gate_summary
+
+    rendered = render_gate_summary("Approve {title}?", {"title": value})
+    assert rendered is not None
+    fallback, blocks = approval_card(approval_id="appr-1", summary=rendered, requested_by="")
+    assert blocks[1]["text"] == {
+        "type": "plain_text",
+        "text": f"Approve {expected}?",
+        "emoji": False,
+    }
+    assert f"Approval required: Approve {expected}?" == fallback
+
+
+def test_templated_value_reaches_settled_cards_escaped_once() -> None:
+    from curie_channel_gateway.slack.blocks import (
+        expired_approval_card,
+        resolved_approval_card,
+        withdrawn_approval_card,
+    )
+    from plugin_format.gate_summary import render_gate_summary
+
+    rendered = render_gate_summary("Approve {title}?", {"title": "R&D <!channel>"})
+    assert rendered == "Approve R&D <!channel>?"
+    expected = "Approve R&amp;D &lt;!channel&gt;?"
+    cards = (
+        resolved_approval_card(
+            summary=rendered,
+            requested_by="",
+            decision="approved",
+            resolver="U_MANAGER",
+            note=None,
+        ),
+        expired_approval_card(summary=rendered),
+        withdrawn_approval_card(summary=rendered),
+    )
+    for fallback, blocks in cards:
+        assert blocks[1]["text"] == {"type": "plain_text", "text": expected, "emoji": False}
+        assert expected in fallback
+        assert "&amp;amp;" not in fallback
+
+
+def test_templated_value_reaches_the_plain_notice_escaped_once() -> None:
+    from curie_channel_gateway.slack.slack_sink import _plain_payload
+    from plugin_format.gate_summary import render_gate_summary
+
+    rendered = render_gate_summary("Approve {title}?", {"title": "R&D &amp;"})
+    assert rendered == "Approve R&D &amp;?"
+    fallback, blocks = _plain_payload(f"Awaiting approval (appr-1): {rendered}")
+    assert fallback == "Awaiting approval (appr-1): Approve R&amp;D &amp;amp;?"
+    assert blocks[0]["text"] == {
+        "type": "plain_text",
+        "text": "Awaiting approval (appr-1): Approve R&amp;D &amp;amp;?",
+        "emoji": False,
+    }
+
+
+def test_approval_card_truncation_never_cuts_an_entity_in_half() -> None:
+    import re
+
+    from curie_channel_gateway.slack.blocks import approval_card
+
+    _fallback, blocks = approval_card(
+        approval_id="appr-1", summary="&" * 2000, requested_by=""
+    )
+    section = blocks[1]["text"]["text"]
+    assert len(section) <= 2900
+    assert section.endswith("\u2026")
+    assert re.fullmatch(r"(&amp;|[^&])*", section[:-1])
+
+
 def test_resolved_card_with_a_human_sentence_puts_the_verdict_first() -> None:
     """#2565: once the section is a sentence, fallback starts with the verdict.
 
