@@ -407,6 +407,10 @@
       "schema_head": "0215",
       "schema_min": "0215"
     },
+    "0.18.6": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
     "0.8.0": {
       "schema_head": "0036",
       "schema_min": "0001"

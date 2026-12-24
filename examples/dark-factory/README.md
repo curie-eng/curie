@@ -19,7 +19,11 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
 2. `investigate`: establish the current behaviour with bounded shell probes.
    For a reported bug it attempts a reproduction and records the result
    whether it reproduced or not; for a feature it records the behaviour the
-   change starts from. Then it continues, or calls `mcp__curie__ask_questions`
+   change starts from. It also checks whether the behaviour is intended and
+   whether the cause is inside the repository. If a document, test or recorded
+   decision shows that the behaviour was chosen and the ticket does not
+   acknowledge that, or if no change here can fix the cause, it asks before it
+   builds anything. Then it continues, or calls `mcp__curie__ask_questions`
    with a short summary of its findings (about 600 characters) and 1 to 10
    numbered questions. Once the questions are posted the platform ends the
    session: no further tool call runs, and the run is not prompted to continue.

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Card, Notice } from "../../primitives";
@@ -40,7 +40,19 @@ function isTerminalDetail(data: Found<WorkItemOutcome> | undefined): boolean {
   return data.value !== null && TERMINAL_STATES.has(data.value.state);
 }
 
-export function FactoryDetail({ id }: { id: string }) {
+export function FactoryDetail({
+  id,
+  scrollable = false,
+  revealToken,
+  onRevealed,
+}: {
+  id: string;
+  scrollable?: boolean;
+  revealToken?: number | null;
+  onRevealed?: () => void;
+}) {
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const noticeRef = useRef<HTMLDivElement>(null);
   const queryClient = useQueryClient();
   const detail = useQuery({
     queryKey: ["factory", "workItem", id],
@@ -55,19 +67,39 @@ export function FactoryDetail({ id }: { id: string }) {
   });
 
   const item = detail.data?.value ?? null;
+  const itemId = item?.id;
+
+  const settled = !detail.isPending;
+  useEffect(() => {
+    if (revealToken == null || !settled) return;
+    const frame = requestAnimationFrame(() => {
+      (headingRef.current ?? noticeRef.current)?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      onRevealed?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [revealToken, settled, itemId, detail.data?.notFound, detail.error, onRevealed]);
 
   return (
-    <Card style={{ padding: 18, position: "sticky", top: 16 }}>
-      {detail.isPending ? <Notice>Loading work item…</Notice> : null}
-      {detail.error ? <Notice>{`Could not load work item: ${String(detail.error)}`}</Notice> : null}
-      {detail.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
+    <Card
+      style={{
+        padding: 18,
+        position: "sticky",
+        top: scrollable ? 64 : 16,
+        ...(scrollable ? { maxHeight: "calc(100vh - 80px)", overflowY: "auto" } : {}),
+      }}
+    >
+      <div ref={noticeRef}>
+        {detail.isPending ? <Notice>Loading work item…</Notice> : null}
+        {detail.error ? <Notice>{`Could not load work item: ${String(detail.error)}`}</Notice> : null}
+        {detail.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
+      </div>
       {item ? <>
         {item.decision ? <WorkItemDecisionCard key={item.decision.id} agentId={item.agent_id} workItemId={item.id} decision={item.decision} onChanged={() => {
           void queryClient.invalidateQueries({ queryKey: ["factory", "workItem", id] });
           void queryClient.invalidateQueries({ queryKey: ["work", "items"] });
           void queryClient.invalidateQueries({ queryKey: ["factory", "workItems"] });
         }} /> : null}
-        <DetailBody item={item} usage={usage} />
+        <DetailBody item={item} usage={usage} headingRef={headingRef} />
       </> : null}
     </Card>
   );
@@ -76,12 +108,19 @@ export function FactoryDetail({ id }: { id: string }) {
 function DetailBody({
   item,
   usage,
+  headingRef,
 }: {
   item: WorkItemOutcome;
   usage: { data?: Found<WorkItemUsage>; isPending: boolean; error: unknown };
+  headingRef: RefObject<HTMLHeadingElement | null>;
 }) {
   const stages = item.progress?.stages ?? [];
   const note = item.progress?.note;
+  const showCause =
+    item.state === "failed" ||
+    item.state === "expired" ||
+    item.waiting_on_people ||
+    item.state === "awaiting_approval";
   return (
     <div data-testid="factory-detail">
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
@@ -90,7 +129,7 @@ function DetailBody({
         </ExtLink>
         <StatePill state={item.state} />
       </div>
-      <h2 style={{ fontSize: 15, fontWeight: 600, margin: "6px 0 2px", lineHeight: 1.35, color: C.text }}>
+      <h2 ref={headingRef} style={{ fontSize: 15, fontWeight: 600, margin: "6px 0 2px", lineHeight: 1.35, color: C.text }}>
         {item.title ?? issueRef(item)}
       </h2>
 
@@ -102,6 +141,14 @@ function DetailBody({
       </Section>
 
       <Section label="Outcome">
+        {showCause && item.actionable_cause ? (
+          <div
+            data-testid="work-detail-cause"
+            style={{ fontSize: 12, lineHeight: 1.4, color: C.warn, marginBottom: 8 }}
+          >
+            {item.actionable_cause}
+          </div>
+        ) : null}
         <Row label="Pull request">
           {item.pr ? (
             <span>

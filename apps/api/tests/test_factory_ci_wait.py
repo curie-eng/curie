@@ -1853,6 +1853,49 @@ def test_unreadable_ci_ends_unverified_at_once(admitted: Any, entry: Any, reason
     assert _ci_turns(published["id"]) == []
 
 
+@pytest.mark.parametrize(
+    ("status_payload", "headers", "label"),
+    [
+        ("", {"Content-Type": "text/html"}, "edge_waf_403"),
+        (
+            {"message": "You have exceeded a secondary rate limit."},
+            {"Retry-After": "30"},
+            "secondary_rate_limit_403",
+        ),
+    ],
+    ids=["edge_waf_403", "secondary_rate_limit_403"],
+)
+def test_transient_403_during_check_runs_retries_and_recovers_to_green(
+    admitted: Any,
+    status_payload: Any,
+    headers: dict[str, str],
+    label: str,
+) -> None:
+    """Transient edge/WAF and secondary rate-limit 403s stay pending and recover.
+
+    https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+    """
+
+    client, github, sink = admitted
+    number = 9718 if label == "edge_waf_403" else 9719
+    sink.ci_script = [
+        (403, status_payload, 200, {"state": "pending", "statuses": [], "total_count": 0}),
+        ci_green(),
+    ]
+    sink.ci_headers[(HEAD_A, "check-runs", 0)] = headers
+    published = _published(client, github, sink, number)
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert _ci_turns(published["id"]) == []
+
+    _reconcile_later(30)
+
+    assert _terminal(number) == ("completed", "completed")
+    assert _recorded_result(_body(sink, published["id"])).startswith("Completed:")
+
+
 # --- AC4: bounded, cannot hang --------------------------------------------------------------
 
 

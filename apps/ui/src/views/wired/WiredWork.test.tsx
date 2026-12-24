@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
@@ -167,6 +167,52 @@ describe("WiredWork", () => {
     expect(within(screen.getByTestId("work-list")).getByText("Completed without a pull request")).toBeInTheDocument();
   });
 
+  it("shows an outstanding question on a completed_unpublished item in Needs human input across board, list and tile", async () => {
+    serve([outcome("wi-1", "completed_unpublished", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished")]);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(1);
+    expect(within(lane("waiting-on-people")).getByText("title-wi-1")).toBeInTheDocument();
+    expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(1);
+    expect(within(lane("completed")).getByText("title-wi-2")).toBeInTheDocument();
+    expect(count("waiting-on-people")).toBe("1");
+    const tile = screen.getByText("Questions and approvals").parentElement!;
+    expect(within(tile).getByText("Needs human input")).toBeInTheDocument();
+    expect(within(tile).getByText("1")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    const list = screen.getByTestId("work-list");
+    expect(within(within(list).getByText("title-wi-1").closest("tr")!).getByText("Needs human input")).toBeInTheDocument();
+    expect(within(within(list).getByText("title-wi-2").closest("tr")!).getByText("Completed")).toBeInTheDocument();
+  });
+
+  it("moves an item out of Needs human input when the question is answered or the item is cancelled", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const Wrapper = ({ children }: PropsWithChildren) => (
+      <QueryClientProvider client={client}>
+        <StoreProvider>
+          <WiredProvider>{children}</WiredProvider>
+        </StoreProvider>
+      </QueryClientProvider>
+    );
+    serve([outcome("wi-1", "completed_unpublished", { waiting_on_people: true }), outcome("wi-2", "completed_unpublished", { waiting_on_people: true })]);
+    render(<WiredWork />, { wrapper: Wrapper });
+    await screen.findByTestId("work-board");
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(2);
+    expect(within(screen.getByText("Questions and approvals").parentElement!).getByText("2")).toBeInTheDocument();
+    serve([outcome("wi-1", "completed_unpublished", { waiting_on_people: false }), outcome("wi-2", "cancelled")]);
+    await act(async () => {
+      await client.invalidateQueries();
+    });
+    await waitFor(() => expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(2));
+    expect(within(lane("waiting-on-people")).queryAllByTestId("work-card")).toHaveLength(0);
+    expect(count("waiting-on-people")).toBe("0");
+    expect(screen.getByText("nothing needs attention")).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "List" }));
+    const list = screen.getByTestId("work-list");
+    expect(within(within(list).getByText("title-wi-1").closest("tr")!).getByText("Completed")).toBeInTheDocument();
+    expect(within(within(list).getByText("title-wi-2").closest("tr")!).getByText("Completed")).toBeInTheDocument();
+  });
+
   it("shows a cancelled item as Completed with one raw state pill", async () => {
     serve([outcome("wi-1", "cancelled")]);
     render(<WiredWork />, { wrapper: wrapper() });
@@ -240,6 +286,22 @@ describe("WiredWork", () => {
     await userEvent.click(screen.getByTestId("work-card"));
     await waitFor(() => expect(screen.getByTestId("factory-detail")).toBeInTheDocument());
     expect(getWorkItem).toHaveBeenCalledWith("wi-1");
+  });
+
+  it.each<[string, State, Record<string, unknown>]>([
+    ["failed", "failed", {}],
+    ["expired", "expired", {}],
+    ["awaiting approval", "awaiting_approval", {}],
+    ["waiting on a person", "published", { waiting_on_people: true }],
+  ])("shows the API cause in the detail for %s items", async (_label, state, extra) => {
+    const item = outcome("wi-1", state, extra);
+    serve([item]);
+    vi.mocked(getWorkItem).mockResolvedValue(item);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await screen.findByTestId("work-board");
+    await userEvent.click(screen.getByTestId("work-card"));
+    const detail = await screen.findByTestId("factory-detail");
+    expect(within(detail).getByText(`cause-${state}`)).toBeInTheDocument();
   });
 
   it("says so when there are no work items, and when the list is truncated", async () => {

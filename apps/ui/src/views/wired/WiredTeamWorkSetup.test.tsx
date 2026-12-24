@@ -169,10 +169,10 @@ describe("WiredTeamWorkSetup", () => {
   it("previews the team and work type autonomy dials before saving", async () => {
     const user = userEvent.setup();
     renderTab(team(), "autonomy");
-    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("served-always-ask: architecture and unknown scope");
     expect(screen.getByTestId("team-autonomy")).not.toHaveTextContent("Policy version");
     expect(screen.getByTestId("team-autonomy")).toHaveTextContent("1 · Supervised");
-    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Asks about architecture and service boundaries and structure in a service");
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Only Off and on apply today");
+    expect(screen.queryByTestId("team-autonomy-decision-table")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Team default autonomy: Trusted" }));
     expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Unsaved preview");
     expect(screen.getByTestId("team-autonomy")).toHaveTextContent("served-3: decide structure in one service");
@@ -180,6 +180,113 @@ describe("WiredTeamWorkSetup", () => {
     expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Matching signals are not admitted; no work item is created.");
     await user.click(screen.getByRole("button", { name: "Discard" }));
     expect(screen.queryByText(/Unsaved preview/)).not.toBeInTheDocument();
+  });
+
+  it("says only Off and on apply for a label, Slack and API work type at levels 1 to 4", async () => {
+    const user = userEvent.setup();
+    const labelOnly = workType({
+      triggers: [
+        { id: "t1", trigger_kind: "label", repository: null, workflow_id: null, enabled: true },
+        { id: "t2", trigger_kind: "slack_kickoff", repository: null, workflow_id: null, enabled: true },
+        { id: "t4", trigger_kind: "manual_api", repository: null, workflow_id: null, enabled: true },
+      ],
+    });
+    renderTab(team({ work_types: [labelOnly] }), "autonomy");
+    for (const name of ["Supervised", "Guided", "Trusted", "Autonomous"]) {
+      await user.click(screen.getByRole("button", { name: `Selected issue autonomy: ${name}` }));
+      const panel = screen.getByTestId("team-autonomy");
+      expect(panel).toHaveTextContent("Only Off and on apply today");
+      expect(panel).not.toHaveTextContent(/Asks about/);
+      expect(screen.queryByText("Ask a person")).not.toBeInTheDocument();
+      expect(screen.queryByText("Co-worker decides")).not.toBeInTheDocument();
+      expect(screen.queryByText("Architecture")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("team-autonomy-decision-table")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: `Selected issue autonomy: ${name}` })).toHaveAttribute(
+        "title",
+        expect.stringContaining("Only Off and on apply today"),
+      );
+    }
+    await user.click(screen.getByRole("button", { name: "Selected issue autonomy: Off" }));
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Matching signals are not admitted; no work item is created.");
+    expect(screen.queryByTestId("team-autonomy-decision-table")).not.toBeInTheDocument();
+  });
+
+  it("keeps the decision table for scheduled CI repair at every level and limits a mixed work type", async () => {
+    const user = userEvent.setup();
+    const mixed = workType({
+      id: "33333333-3333-3333-3333-333333333334",
+      slug: "mixed-work",
+      name: "Mixed work",
+      triggers: [
+        { id: "m1", trigger_kind: "label", repository: null, workflow_id: null, enabled: true },
+        {
+          id: "m2",
+          trigger_kind: "ci_workflow",
+          repository: { kind: "github", host: "github.com", project_id: "R_kgDOexample", path: "acme/widgets" },
+          workflow_id: 4242,
+          enabled: true,
+        },
+      ],
+    });
+    renderTab(team({ work_types: [ciWorkType(), mixed] }), "autonomy");
+    for (const name of ["Supervised", "Guided", "Trusted", "Autonomous"]) {
+      await user.click(screen.getByRole("button", { name: `CI repair autonomy: ${name}` }));
+      expect(screen.getByTestId("team-autonomy-decision-table")).toBeInTheDocument();
+      expect(screen.getAllByText("Ask a person").length).toBeGreaterThan(0);
+      expect(screen.getByText("Architecture")).toBeInTheDocument();
+    }
+    expect(screen.getByTestId("team-autonomy")).toHaveTextContent("served-always-ask: architecture and unknown scope");
+    await user.click(screen.getByRole("button", { name: "Mixed work →" }));
+    for (const name of ["Supervised", "Guided", "Trusted", "Autonomous"]) {
+      await user.click(screen.getByRole("button", { name: `Mixed work autonomy: ${name}` }));
+      expect(screen.getByTestId("team-autonomy")).toHaveTextContent("Levels 1–4 apply only to its scheduled CI work.");
+      expect(screen.getByTestId("team-autonomy-decision-table")).toBeInTheDocument();
+    }
+  });
+
+  it("qualifies team default and dial guidance as scheduled-CI-only", () => {
+    renderTab(team({ work_types: [workType()] }), "autonomy");
+    const panel = screen.getByTestId("team-autonomy");
+    expect(panel).toHaveTextContent("levels 1–4 govern only scheduled CI work");
+    expect(panel).not.toHaveTextContent("levels 1–4 change which decisions need a person");
+    expect(screen.getByTestId("team-autonomy-default-detail")).toHaveTextContent("For scheduled CI work only:");
+    expect(screen.getByRole("button", { name: "Selected issue autonomy: Trusted" })).toHaveAttribute(
+      "title",
+      expect.stringContaining("Only Off and on apply today"),
+    );
+    expect(screen.getByRole("button", { name: "Team default autonomy: Trusted" })).toHaveAttribute(
+      "title",
+      expect.stringContaining("scheduled CI work"),
+    );
+  });
+
+  it("saves a non-CI override unchanged and shows the saved level with the limit after readback", async () => {
+    const user = userEvent.setup();
+    const saved = team({
+      version: 6,
+      work_types: [workType({ autonomy_override: 3, effective_autonomy: { level: 3, source: "override" } })],
+    });
+    responses.push(() => jsonResponse(200, saved));
+    const { rerender } = renderTab(team({ work_types: [workType()] }), "autonomy");
+    await user.click(screen.getByRole("button", { name: "Selected issue autonomy: Trusted" }));
+    await user.click(screen.getByRole("button", { name: "Save policy" }));
+    await waitFor(() => expect(onSaved).toHaveBeenCalledWith(saved));
+    expect(writes[0]).toEqual({
+      method: "PUT",
+      url: `/api/coworker-teams/${TEAM_ID}/work-types/${WT_SELECTED}`,
+      body: expect.objectContaining({ expected_version: 5, autonomy_override: 3 }),
+    });
+    rerender(
+      <StoreProvider>
+        <ToastProbe />
+        <WiredTeamWorkSetup team={saved} section="autonomy" onSaved={onSaved} onConflict={onConflict} />
+      </StoreProvider>,
+    );
+    const panel = screen.getByTestId("team-autonomy");
+    expect(panel).toHaveTextContent("Only Off and on apply today");
+    expect(panel).toHaveTextContent("Override · Trusted");
+    expect(screen.getByRole("button", { name: "Selected issue autonomy: Trusted" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("team-autonomy-decision-table")).not.toBeInTheDocument();
   });
 
   it("saves a work type override from the autonomy screen with the team version", async () => {

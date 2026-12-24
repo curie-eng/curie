@@ -34,6 +34,7 @@ apps/worker/tests/test_protected_process_migration.py
 apps/worker/tests/test_publication_candidates_live.py
 apps/worker/tests/test_publication_validation.py
 apps/worker/tests/test_stream_retention.py
+apps/worker/tests/test_workspace.py
 apps/worker/tests/test_workspace_recovery_storage.py
 charts/curie/ci/runtime/test_docker_daemon_fixture.py
 charts/curie/ci/runtime/test_quota_observation_clock.py
@@ -91,6 +92,7 @@ tests/http_identity/test_role_filter_artifact.py
 tests/test_approval_resume_ownership_probe.py
 tests/test_repository_facts.py
 tests/test_scripts_pipefail_grep.py
+tests/test_select_delegated_tests.py
 tests/test_wire_state.py
 tools/ci-release-target-parity/tests/test_release_target_parity.py
 tools/ci-retry-gate/tests/test_ci_flake_retries.py

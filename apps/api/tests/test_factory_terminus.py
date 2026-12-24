@@ -47,6 +47,7 @@ from curie_api.factory_notices import (
 from curie_api.forges.registry import forges_registry
 from curie_api.workitem_dispatch import DispatchConflict, acquire, get_request, start
 from curie_api.workitem_reconciler import WorkItemReconciler
+from curie_api.workitems import lifecycle
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
 from forge_fakes import factory_wake
 from forge_fakes.github import INSTALLATION_ID, LABEL, REPO, REPO_ID, GitHubAPI, _issue_event, _post
@@ -59,7 +60,7 @@ from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     admitted,
     comments,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.usefixtures("clean_db")
@@ -1303,6 +1304,92 @@ def test_publication_expiry_and_failure_each_post_one_comment(admitted: Any) -> 
             assert f"Could not complete: {_PUBLICATION_FAILED_SENTENCE}" in body
 
 
+def test_publication_failed_comment_shows_fixed_detail_without_stored_error(
+    admitted: Any,
+) -> None:
+    client, github, sink = admitted
+    credential = "ghp_FakeCredentialForTestOnly1234567890"
+    private_url = "https://internal.example.invalid/private-project"
+    unknown_marker = "worker-diag-marker-unknown-xyz"
+    cases = (
+        (
+            9220,
+            "fatal: could not read remote\n"
+            f"Authorization: Bearer {credential}\n"
+            f"remote: {private_url}",
+        ),
+        (9221, unknown_marker),
+        (9222, ""),
+        (9223, None),
+    )
+    publications: list[tuple[int, uuid.UUID]] = []
+    for number, error in cases:
+        _label(client, github, number)
+        row = _request(number)
+        _start_running(client, row["id"])
+        publication_id = _attach_publication(
+            row["work_item_id"], status="failed", pr=None, error=error
+        )
+        publications.append((number, publication_id))
+    _reconcile()
+    assert sink.posts == len(cases)
+    bodies = [comment["body"] for comment in sink.comments]
+    details: set[str] = set()
+    for number, publication_id in publications:
+        row = _request(number)
+        assert (row["status"], row["terminal_cause"]) == ("failed", "publication_failed")
+        body = _assert_one_final_comment(bodies, row["id"])
+        line = f"Details: The reason is recorded for publication {publication_id}.\n"
+        assert line in body
+        assert "Cause: publication_failed\n" in body
+        details.add(line.replace(str(publication_id), "<publication-id>"))
+        for raw in (credential, private_url, unknown_marker, "Authorization: Bearer"):
+            assert raw not in body
+    assert details == {"Details: The reason is recorded for publication <publication-id>.\n"}
+
+
+def test_publication_settlement_read_never_selects_stored_error(admitted: Any) -> None:
+    client, github, _sink = admitted
+    number = 9225
+    _label(client, github, number)
+    row = _request(number)
+    _start_running(client, row["id"])
+    credential = "ghp_FakeCredentialForTestOnly1234567890"
+    private_url = "https://internal.example.invalid/private-project"
+    publication_id = _attach_publication(
+        row["work_item_id"],
+        status="failed",
+        pr=None,
+        error=f"Authorization: Bearer {credential}\nremote: {private_url}",
+    )
+    statements: list[str] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            maker = async_sessionmaker(engine, expire_on_commit=False)
+            async with maker() as session:
+                settlement = await lifecycle.claim_publication_settlement(
+                    session, exclude=frozenset()
+                )
+                await session.rollback()
+                assert settlement is not None
+                assert settlement.cause == "publication_failed"
+                assert settlement.subject.id == publication_id
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+            await engine.dispose()
+
+    asyncio.run(go())
+    publication_queries = [statement for statement in statements if "publications" in statement]
+    assert publication_queries
+    assert all("publications.error" not in statement for statement in publication_queries)
+
+
 def test_failure_and_opened_pull_request_each_post_one_final_comment(
     admitted: Any,
 ) -> None:
@@ -1343,8 +1430,9 @@ def _attach_publication(
     pr: int | None,
     head_sha: str = HEAD_A,
     bind_lineage: bool = True,
-) -> None:
-    async def go() -> None:
+    error: str | None = None,
+) -> uuid.UUID:
+    async def go() -> uuid.UUID:
         engine = create_async_engine(get_settings().database_url)
         try:
             async with engine.begin() as conn:
@@ -1462,12 +1550,12 @@ def _attach_publication(
                         "(id, approval_id, deployment_id, workspace_conversation_id, "
                         "lineage_id, execution_request_id, revision_number, repo_full_name, "
                         "status, base_sha, changed_paths, title, body, reply_kind, "
-                        "reply_channel, result_url, terminal_at) "
+                        "reply_channel, result_url, error, terminal_at) "
                         "VALUES (:id, :approval, :deployment, :conversation, :lineage, "
                         ":request_id, 1, :repo, :status, :base, "
                         "CAST('[\"README.md\"]' AS jsonb), "
                         "'Update README', 'Approved platform publication.', 'github', "
-                        ":channel, :result, clock_timestamp())"
+                        ":channel, :result, :error, clock_timestamp())"
                     ),
                     {
                         "id": publication_id,
@@ -1481,6 +1569,7 @@ def _attach_publication(
                         "base": item["base_commit"],
                         "channel": item["repository_path"],
                         "result": pr_url,
+                        "error": error,
                     },
                 )
                 if pr is not None and bind_lineage:
@@ -1499,10 +1588,11 @@ def _attach_publication(
                         raise AssertionError(f"work item {work_item_id} was not linked")
                 if request["id"] is None:
                     raise AssertionError("running request is missing")
+                return publication_id
         finally:
             await engine.dispose()
 
-    asyncio.run(go())
+    return asyncio.run(go())
 
 
 def _set_base_ref(work_item_id: uuid.UUID, base_ref: str) -> None:
