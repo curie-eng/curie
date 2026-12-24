@@ -76,6 +76,19 @@ def test_every_delegated_row_names_a_scoped_workflow_job() -> None:
     assert "CI_REQUIRE_POSTGRES_TESTS" in workflow
 
 
+def test_both_delegated_suites_give_a_failed_test_one_visible_rerun() -> None:
+    """One flaky test must not fail the check a factory run waits on, as in ci.yaml."""
+
+    commands = re.findall(
+        r"(?m)^ +run: (uv run pytest apps/(?:api|worker)/tests .*)$", _scoped_workflow()
+    )
+    assert len(commands) == 2
+    for command in commands:
+        assert re.search(r" --reruns 1( |$)", command), command
+        # ``R`` lists every rerun test, so a flake stays visible.
+        assert re.search(r" -rsR( |$)", command), command
+
+
 def test_binding_proof_policy_carries_the_workflow_label_and_jobs() -> None:
     workflow = _scoped_workflow()
     binding = RepositoryBindingConfig.model_validate(
