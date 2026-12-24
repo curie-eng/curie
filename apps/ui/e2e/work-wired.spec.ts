@@ -77,16 +77,30 @@ const ITEMS = [
   item(207, "cancelled", { requests: [request("cancelled", "issue_cancelled")] }),
 ];
 
-async function stubWork(page: Page) {
+async function stubWork(
+  page: Page,
+  items: Array<Record<string, unknown>> = ITEMS,
+  options: { detailDelay?: number; detailStatus?: number } = {},
+) {
   await page.route(/\/api\/agents(\?.*)?$/, (route) => route.fulfill(json(200, [AGENT])));
-  await page.route(/\/api\/work-items(\?.*)?$/, (route) => route.fulfill(json(200, { items: ITEMS, limit: 200, truncated: false })));
+  await page.route(/\/api\/work-items(\?.*)?$/, (route) => route.fulfill(json(200, { items, limit: 200, truncated: false })));
   await page.route(/\/api\/work-items\/[^/?]+\/usage(\?.*)?$/, (route) =>
     route.fulfill(json(200, { work_item_id: "wi-205", estimated_cost_usd: "2.50", cost_complete: true, models: [] })),
   );
-  await page.route(/\/api\/work-items\/[^/?]+(\?.*)?$/, (route) => {
+  await page.route(/\/api\/work-items\/[^/?]+(\?.*)?$/, async (route) => {
+    if (options.detailDelay) await new Promise((resolve) => setTimeout(resolve, options.detailDelay));
+    if (options.detailStatus) return route.fulfill(json(options.detailStatus, { detail: "failed" }));
     const id = new URL(route.request().url()).pathname.split("/").pop();
-    return route.fulfill(json(200, ITEMS.find((i) => i.id === id) ?? ITEMS[0]));
+    return route.fulfill(json(200, items.find((i) => i.id === id) ?? items[0]));
   });
+}
+
+const MANY_ITEMS = Array.from({ length: 28 }, (_, i) => item(300 + i, "queued", { requests: [request("queued", null)] }));
+const LAST_ITEM_TITLE = "Item 300 (queued)";
+
+function tallItem() {
+  const requests = Array.from({ length: 60 }, (_, i) => ({ ...request("completed", "completed"), sequence: i + 1 }));
+  return item(350, "published", { requests });
 }
 
 async function openWork(page: Page) {
@@ -140,4 +154,119 @@ test("a card opens the read-only detail panel", async ({ page }, testInfo) => {
   const shot = testInfo.outputPath("work-detail.png");
   await page.screenshot({ path: shot, fullPage: true });
   await testInfo.attach("work-detail", { path: shot, contentType: "image/png" });
+});
+
+test("clicking the last card at 1493px keeps the detail heading in view", async ({ page }) => {
+  await page.setViewportSize({ width: 1493, height: 900 });
+  await stubWork(page, MANY_ITEMS);
+  await openWork(page);
+
+  const last = page.getByTestId("work-card").last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
+  const scrollBeforeClick = await page.evaluate(() => window.scrollY);
+  await last.click();
+
+  const heading = page.getByTestId("factory-detail").getByRole("heading", { name: LAST_ITEM_TITLE });
+  await expect(heading).toBeInViewport();
+  const box = await heading.boundingBox();
+  expect(box).not.toBeNull();
+  expect(box!.y).toBeGreaterThanOrEqual(48);
+  expect(box!.y + box!.height).toBeLessThanOrEqual(900);
+  expect(await page.evaluate(() => window.scrollY)).toBe(scrollBeforeClick);
+});
+
+test("clicking the last card at 390px brings the detail into view without sideways scroll", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubWork(page, MANY_ITEMS);
+  await openWork(page);
+
+  const last = page.getByTestId("work-card").last();
+  await last.scrollIntoViewIfNeeded();
+  await expect(last).toBeInViewport();
+  await last.click();
+
+  await expect(page.getByTestId("factory-detail").getByRole("heading", { name: LAST_ITEM_TITLE })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("pressing Enter on the last card at 390px brings the detail into view without sideways scroll", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubWork(page, MANY_ITEMS);
+  await openWork(page);
+
+  const last = page.getByTestId("work-card").last();
+  await last.scrollIntoViewIfNeeded();
+  await last.focus();
+  await last.press("Enter");
+
+  await expect(page.getByTestId("factory-detail").getByRole("heading", { name: LAST_ITEM_TITLE })).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("a detail taller than the viewport can be scrolled to its end", async ({ page }) => {
+  await page.setViewportSize({ width: 1493, height: 600 });
+  await stubWork(page, [tallItem()]);
+  await openWork(page);
+
+  await page.getByTestId("work-card").first().click();
+  await expect(page.getByTestId("factory-detail").getByRole("heading", { name: "Item 350 (published)" })).toBeVisible();
+
+  const panel = page.getByTestId("factory-detail").locator("..");
+  const panelBox = await panel.boundingBox();
+  expect(panelBox).not.toBeNull();
+  expect(panelBox!.height).toBeLessThanOrEqual(600);
+
+  const lastRequest = page.getByTestId("factory-requests").getByText("#60", { exact: true });
+  await lastRequest.scrollIntoViewIfNeeded();
+  await expect(lastRequest).toBeInViewport();
+});
+
+test("clearing a search that hid the selected card does not move the viewport", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubWork(page, MANY_ITEMS);
+  await openWork(page);
+
+  await page.getByTestId("work-card").last().click();
+  await expect(page.getByTestId("factory-detail").getByRole("heading", { name: LAST_ITEM_TITLE })).toBeInViewport();
+
+  const search = page.getByLabel("Search work");
+  await search.fill("Item 305");
+  await expect(page.getByTestId("factory-detail")).toHaveCount(0);
+  const scrollBeforeClear = await page.evaluate(() => window.scrollY);
+  await search.fill("");
+  await expect(page.getByTestId("factory-detail")).toBeVisible();
+  await page.waitForTimeout(100);
+  expect(Math.abs((await page.evaluate(() => window.scrollY)) - scrollBeforeClear)).toBeLessThanOrEqual(1);
+});
+
+test("hiding a selected card before its detail loads cancels the pending reveal", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubWork(page, MANY_ITEMS, { detailDelay: 800 });
+  await openWork(page);
+
+  await page.getByTestId("work-card").last().click();
+  const search = page.getByLabel("Search work");
+  await search.fill("Item 305");
+  await expect(page.getByTestId("factory-detail")).toHaveCount(0);
+  await page.waitForTimeout(1000);
+  const scrollBeforeClear = await page.evaluate(() => window.scrollY);
+  await search.fill("");
+  await expect(page.getByTestId("work-card").last()).toBeVisible();
+  await expect(page.getByTestId("factory-detail")).toBeVisible();
+  await page.waitForTimeout(100);
+  expect(Math.abs((await page.evaluate(() => window.scrollY)) - scrollBeforeClear)).toBeLessThanOrEqual(1);
+});
+
+test("a missing detail notice is brought into view at 390px", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await stubWork(page, MANY_ITEMS, { detailStatus: 404 });
+  await openWork(page);
+
+  const last = page.getByTestId("work-card").last();
+  await last.scrollIntoViewIfNeeded();
+  await last.click();
+
+  await expect(page.getByText("This work item no longer exists.")).toBeInViewport();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
