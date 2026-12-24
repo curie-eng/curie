@@ -114,6 +114,12 @@ jobs:
         with:
           version: v3.17.3
 
+      - name: Restore kind and kubectl from the Actions cache
+        if: steps.filter.outputs.run == 'true' && matrix.provider == 'kind'
+        uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 5
+        continue-on-error: true
+
       - name: Install kind CLI
         if: steps.filter.outputs.run == 'true' && matrix.provider == 'kind'
         uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
@@ -144,14 +150,15 @@ jobs:
         run: |
           set -euo pipefail
           start_ts=$(date +%s)
-          steps_to_start=0
+          kubeconfig="$RUNNER_TEMP/curie-nightly.yaml"
+          steps_to_start=2
           if [[ "$PROVIDER" == "k3s" ]]; then
             curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
               --disable traefik \
               --disable servicelb \
               --disable metrics-server \
               --write-kubeconfig-mode 644" sh -
-            steps_to_start=$((steps_to_start + 1))
+            steps_to_start=1
             kubeconfig=/etc/rancher/k3s/k3s.yaml
             context=default
           elif [[ "$PROVIDER" == "k3d" ]]; then
@@ -159,14 +166,10 @@ jobs:
               --k3s-arg "--disable=traefik@server:0" \
               --k3s-arg "--disable=servicelb@server:0" \
               --k3s-arg "--disable=metrics-server@server:0"
-            kubeconfig="$RUNNER_TEMP/curie-nightly.yaml"
             k3d kubeconfig write curie-nightly --output "$kubeconfig"
-            steps_to_start=$((steps_to_start + 2))
             context=k3d-curie-nightly
           else
-            kubeconfig="$RUNNER_TEMP/curie-nightly.yaml"
             kind create cluster --name curie-nightly --kubeconfig "$kubeconfig"
-            steps_to_start=$((steps_to_start + 1))
             context=kind-curie-nightly
           fi
           echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
@@ -175,11 +178,11 @@ jobs:
           kubectl --context "$context" wait --for=condition=Ready nodes --all --timeout=180s
           if [[ "$PROVIDER" == "kind" ]]; then
             kubectl --context "$context" -n kube-system scale deployment/coredns --replicas=1
-            steps_to_start=$((steps_to_start + 1))
           fi
           elapsed=$(( $(date +%s) - start_ts ))
           echo "bootstrap_seconds=$elapsed" >> "$GITHUB_OUTPUT"
           echo "steps_to_start=$steps_to_start" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
 
       - name: Install Curie with values-k3s-light.yaml
         if: steps.filter.outputs.run == 'true'
@@ -250,25 +253,47 @@ jobs:
             gh issue close "$issue_num" --repo "$FACTORY_REPO" --comment "Nightly verification finished." || true
           }
           trap cleanup EXIT
-          deadline=$(( start_ts + 900 ))
-          while (( $(date +%s) < deadline )); do
-            pr_url="$(gh pr list --repo "$FACTORY_REPO" --state open --search "in:body #${issue_num}" --json url --jq '.[0].url // empty')"
-            if [[ -n "$pr_url" ]]; then
-              elapsed=$(( $(date +%s) - start_ts ))
-              echo "issue_to_pr_seconds=$elapsed" >> "$GITHUB_OUTPUT"
-              echo "issue_to_pr_status=passed" >> "$GITHUB_OUTPUT"
-              gh pr close "$pr_url" --repo "$FACTORY_REPO" --delete-branch || true
-              exit 0
-            fi
-            sleep 20
-          done
-          echo "issue_to_pr_seconds=" >> "$GITHUB_OUTPUT"
-          echo "issue_to_pr_status=timeout" >> "$GITHUB_OUTPUT"
-          echo "Timed out waiting for a PR linked to #$issue_num on $FACTORY_REPO" >&2
-          exit 1
+          python3 - "$FACTORY_REPO" "$issue_num" "$start_ts" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+
+          repo, issue_num, start_ts_s, gh_output, _summary = sys.argv[1:6]
+          def emit(seconds: str, status: str) -> None:
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write(f"issue_to_pr_seconds={seconds}\n")
+                  out.write(f"issue_to_pr_status={status}\n")
+
+          start_ts = int(start_ts_s)
+          deadline = start_ts + 900
+          while time.time() < deadline:
+              proc = subprocess.run(
+                  [
+                      "gh", "pr", "list",
+                      "--repo", repo,
+                      "--state", "open",
+                      "--search", f"in:body #{issue_num}",
+                      "--json", "url",
+                  ],
+                  text=True, capture_output=True, check=False,
+              )
+              if proc.returncode == 0:
+                  items = json.loads(proc.stdout or "[]")
+                  if items:
+                      pr_url = items[0]["url"]
+                      elapsed = int(time.time()) - start_ts
+                      emit(str(elapsed), "passed")
+                      subprocess.run(["gh", "pr", "close", pr_url, "--repo", repo, "--delete-branch"], check=False)
+                      raise SystemExit(0)
+              time.sleep(20)
+          emit("", "timeout")
+          print(f"Timed out waiting for a PR linked to #{issue_num} on {repo}", file=sys.stderr)
+          raise SystemExit(1)
+          PY
 
       - name: Record and export structured metrics
-        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outcome == 'success'
+        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outputs.ready == 'true'
         env:
           PROVIDER: ${{ matrix.provider }}
           BASELINE_RAM_MB: ${{ steps.baseline.outputs.ram_used_mb }}
@@ -328,31 +353,30 @@ jobs:
               else None
           )
 
-          record = {
-              "provider": os.environ["PROVIDER"],
-              "run_id": os.environ.get("GITHUB_RUN_ID"),
-              "sha": os.environ.get("GITHUB_SHA"),
-              "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-              "steps_to_start": steps_to_start,
-              "timings_seconds": {
-                  "bootstrap": bootstrap_s,
-                  "curie_install": install_s,
-                  "helm_test": helm_test_s,
-                  "total_startup": total_startup,
-                  "issue_to_pr": to_int("ISSUE_TO_PR_S"),
-              },
-              "issue_to_pr_status": os.environ.get("ISSUE_TO_PR_STATUS") or "not_run",
-              "footprint": {
-                  "ram_baseline_mb": ram_baseline,
-                  "ram_used_mb": ram_used,
-                  "ram_delta_mb": ram_delta,
-                  "ram_total_mb": ram_total,
-                  "disk_baseline_mb": disk_baseline,
-                  "disk_used_mb": disk_used,
-                  "disk_delta_mb": disk_delta,
-                  "disk_total_mb": disk_total,
-              },
-          }
+          timings = dict(
+              bootstrap=bootstrap_s,
+              curie_install=install_s,
+              helm_test=helm_test_s,
+              total_startup=total_startup,
+              issue_to_pr=to_int("ISSUE_TO_PR_S"))
+          footprint = dict(
+              ram_baseline_mb=ram_baseline,
+              ram_used_mb=ram_used,
+              ram_delta_mb=ram_delta,
+              ram_total_mb=ram_total,
+              disk_baseline_mb=disk_baseline,
+              disk_used_mb=disk_used,
+              disk_delta_mb=disk_delta,
+              disk_total_mb=disk_total)
+          record = dict(
+              provider=os.environ["PROVIDER"],
+              run_id=os.environ.get("GITHUB_RUN_ID"),
+              sha=os.environ.get("GITHUB_SHA"),
+              timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              steps_to_start=steps_to_start,
+              timings_seconds=timings,
+              issue_to_pr_status=os.environ.get("ISSUE_TO_PR_STATUS") or "not_run",
+              footprint=footprint)
           with open(sys.argv[1], "w", encoding="utf-8") as fh:
               json.dump(record, fh, indent=2)
               fh.write("\n")
@@ -374,7 +398,7 @@ jobs:
           echo "Saved metrics to $out"
 
       - name: Upload structured metrics artifact
-        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outcome == 'success'
+        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outputs.ready == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: metrics-${{ matrix.provider }}-${{ github.run_id }}
