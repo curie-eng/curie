@@ -74,6 +74,10 @@ async def trigger_eval(
     # enqueue the SAME EvalJob onto curie:evals, minus the push-only
     # gate. This does NOT parse the eval-case format (worker/CLI concern); it
     # only resolves and emits agent_id/version_id/sha/suite/bundle_ref.
+    # Deliberately exempt from the declared/bound approval-route check (#2447),
+    # so a gated bundle with an unbound route is still accepted for an eval: an
+    # eval is non-interactive, so an escalation there leaves nobody waiting; the
+    # worker's request-time escalation remains the backstop.
     agent = await crud_agents.get_agent(session, body.agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
