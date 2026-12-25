@@ -8,7 +8,7 @@
 # binary for the target arch with rust-lld, so a multi-arch build needs no
 # emulation: only the final stage, which copies files, is per target platform.
 
-FROM --platform=$BUILDPLATFORM rust:1.99.0-alpine3.24@sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627 AS build
+FROM --platform=$BUILDPLATFORM rust:1.100.1-alpine3.24@sha256:8dff9d92dbf2ec89a5f1dca2cc9f1e8fff245268023e8697a1c219c5c175f31d AS build
 ARG TARGETARCH
 RUN rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 WORKDIR /src
@@ -24,7 +24,7 @@ RUN set -eu; \
       cargo build --locked --release --target "$t"; \
     cp "target/$t/release/curie-docker-authz" /curie-docker-authz
 
-FROM docker:29.9.3-dind@sha256:7bf70dcb85c822e3fa6f2d332143e474b99147b9d7b39102b0cfe8b04a7dd61b
+FROM docker:29.10.2-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c
 COPY --from=build /curie-docker-authz /usr/local/bin/curie-docker-authz
 COPY daemon.json /etc/docker/daemon.json
 COPY --chmod=0755 entrypoint.sh /usr/local/bin/curie-docker-daemon-entrypoint
