@@ -9,7 +9,7 @@ prototypes/observability/read_tree.py).
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from itertools import batched
 from typing import Any
 
@@ -24,6 +24,10 @@ from .config import Settings
 # and keep the matches. Langfuse's list API has no substring filter, so the
 # match is applied client-side over a bounded, newest-first scan.
 _TRACE_SCAN_LIMIT = 500
+
+# Bound every trace-list read to the recent window that large installs answer:
+# an unbounded or 30-day query can exhaust ClickHouse and return 422.
+_TRACE_LOOKBACK = timedelta(days=7)
 
 # Langfuse's public list API caps page size at 100 and 400s anything larger, so
 # every list request is clamped to this and paginated to gather more.
@@ -423,15 +427,16 @@ class LangfuseClient:
         return items
 
     async def _list_traces_v4(
-        self, limit: int, name_contains: str | None
+        self, limit: int, name_contains: str | None, from_timestamp: str
     ) -> list[dict[str, Any]]:
         if limit <= 0:
             return []
-        params = {"fields": "core"}
+        conditions = [_v2_condition("datetime", "startTime", ">=", from_timestamp)]
         if name_contains is not None:
-            params["filter"] = json.dumps(
-                [_v2_condition("string", "traceName", "contains", name_contains)]
+            conditions.append(
+                _v2_condition("string", "traceName", "contains", name_contains)
             )
+        params = {"fields": "core", "filter": json.dumps(conditions)}
         # The first match per trace determines recent activity rank. Fetch the
         # summary separately because an earlier root can be on a later page.
         activity = await self._get_cursor_all(params, max_traces=limit)
@@ -480,14 +485,18 @@ class LangfuseClient:
     async def list_traces(
         self, limit: int, name_contains: str | None = None
     ) -> list[dict[str, Any]]:
+        from_timestamp = (datetime.now(UTC) - _TRACE_LOOKBACK).isoformat(
+            timespec="milliseconds"
+        )
         if self._v4:
-            return await self._list_traces_v4(limit, name_contains)
+            return await self._list_traces_v4(limit, name_contains, from_timestamp)
+        params = {"fromTimestamp": from_timestamp}
         if name_contains is None:
-            return await self._get_all("/api/public/traces", {}, max_items=limit)
+            return await self._get_all("/api/public/traces", params, max_items=limit)
         # Filter to one agent's traces. Langfuse's list API has no substring
         # filter, so scan the most recent traces and match `name contains` here.
         scanned = await self._get_all(
-            "/api/public/traces", {}, max_items=_TRACE_SCAN_LIMIT
+            "/api/public/traces", params, max_items=_TRACE_SCAN_LIMIT
         )
         return matching_traces(scanned, name_contains, limit)
 

@@ -2,10 +2,12 @@
 
 import asyncio
 import re
+from collections.abc import Callable, Coroutine
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
 
 from curie_api.schemas.evals import EvalCaseOut
 from curie_api.schemas.observability import TraceTree
@@ -22,10 +24,35 @@ from ..langfuse import (
 )
 from ..metrics import agent_trace_filter
 
+
+class LangfuseRoute(APIRoute):
+    """Map upstream Langfuse read failures to a readable 502 across the router."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def read_failure(request: Request) -> Response:
+            try:
+                return await handler(request)
+            except httpx.HTTPStatusError as exc:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    f"langfuse read failed: upstream {exc.response.status_code}",
+                ) from exc
+            except httpx.TransportError as exc:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    "langfuse read failed: upstream unreachable",
+                ) from exc
+
+        return read_failure
+
+
 router = APIRouter(
     prefix="/langfuse",
     tags=["langfuse"],
     dependencies=[Depends(require_api_key)],
+    route_class=LangfuseRoute,
 )
 
 # Trace ids reach Langfuse's URL path (`/api/public/traces/{id}`), so restrict
@@ -85,6 +112,8 @@ async def _load_trace_and_observations(
         raise trace_result
     if isinstance(obs_result, BaseException):
         raise obs_result
+    if isinstance(trace_result, (httpx.HTTPStatusError, httpx.TransportError)):
+        raise trace_result
     if not obs_result:
         raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
     if isinstance(trace_result, BaseException):
