@@ -368,7 +368,7 @@ async def slack_mention_user(
         .where(WorkItem.id == thread.work_item_id)
         .having(func.count() == 1)
     )
-    return cast(str | None, user)
+    return user
 
 
 async def _choose_address(

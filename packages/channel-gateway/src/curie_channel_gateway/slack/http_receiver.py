@@ -756,7 +756,10 @@ class HttpReceiverRuntime:
                 "interaction_user_team_id": None, "is_ext_shared_channel": None,
                 **slack,
             }
-            evidence["enterprise_ids"] = tuple(evidence.get("enterprise_ids", ()))
+            enterprise_ids = evidence.get("enterprise_ids", ())
+            if enterprise_ids is None:
+                raise TypeError("enterprise_ids")
+            evidence["enterprise_ids"] = tuple(enterprise_ids)
             proof = approval_wire.ApprovalAnswerProofV1(
                 schema_version=1, purpose="approval_answer", operation="resolve",
                 receiver_id=scope.receiver_id, receiver_generation=scope.receiver_generation,

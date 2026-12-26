@@ -70,7 +70,7 @@ class _JsonFormatter(logging.Formatter):
             "trace_id": f"{span_context.trace_id:032x}" if span_context.is_valid else None,
             "span_id": f"{span_context.span_id:016x}" if span_context.is_valid else None,
         }
-        if record.exc_info is not None:
+        if record.exc_info:
             if (
                 state is not None
                 and state[4] is record.exc_info
@@ -137,7 +137,7 @@ def _otlp_safe_record(record: logging.LogRecord) -> logging.LogRecord:
     safe_record.pathname = _redacted_otlp_pathname(
         record.pathname, held_secrets_version()
     )
-    exception_type = record.exc_info[0] if record.exc_info is not None else None
+    exception_type = record.exc_info[0] if record.exc_info else None
     safe_record.exc_info = None
     safe_record.exc_text = None
     for key in tuple(safe_record.__dict__):
@@ -182,7 +182,7 @@ def _redacted_diagnostic_record(record: logging.LogRecord) -> logging.LogRecord:
     safe_record = copy(record)
     safe_record.msg = redact_text(record.getMessage())
     safe_record.args = ()
-    if record.exc_info is not None:
+    if record.exc_info:
         traceback = _EXCEPTION_FORMATTER.formatException(record.exc_info)
         safe_record.exc_text = redact_text(traceback)
         safe_record.exc_info = None

@@ -605,7 +605,7 @@ async def _prepare_boot_thread_set(
         ceiling = max(0.0, deadline_epoch - clock.time.time()) + (
             constants._THREAD_SET_PREPARE_GRACE_S
         )
-        return await asyncio.wait_for(
+        prepared: PreparedThreadSet = await asyncio.wait_for(
             asyncio.to_thread(
                 lane.prepare_thread_set,
                 thread_key=thread_key,
@@ -620,6 +620,7 @@ async def _prepare_boot_thread_set(
             ),
             timeout=ceiling,
         )
+        return prepared
     except Exception as exc:  # noqa: BLE001 - an earlier file never fails the boot
         reason = "deadline" if isinstance(exc, TimeoutError) else "fetch_failed"
         logger.warning(

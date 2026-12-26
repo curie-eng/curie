@@ -2691,16 +2691,13 @@ async def running_for_conversation(
             work_item = candidate
     if work_item is None:
         return "absent", None
-    running = cast(
-        ExecutionRequest | None,
-        await session.scalar(
-            select(ExecutionRequest).where(
-                ExecutionRequest.work_item_id == work_item.id,
-                ExecutionRequest.status == "running",
-                ExecutionRequest.runtime_epoch.is_not(None),
-                ExecutionRequest.execution_deadline.is_not(None),
-            )
-        ),
+    running = await session.scalar(
+        select(ExecutionRequest).where(
+            ExecutionRequest.work_item_id == work_item.id,
+            ExecutionRequest.status == "running",
+            ExecutionRequest.runtime_epoch.is_not(None),
+            ExecutionRequest.execution_deadline.is_not(None),
+        )
     )
     if running is None:
         return "ended", None
@@ -2756,10 +2753,7 @@ async def running_for_conversation(
 
 
 async def get_request(session: AsyncSession, request_id: uuid.UUID) -> ExecutionRequest | None:
-    return cast(
-        ExecutionRequest | None,
-        await session.scalar(select(ExecutionRequest).where(ExecutionRequest.id == request_id)),
-    )
+    return await session.scalar(select(ExecutionRequest).where(ExecutionRequest.id == request_id))
 
 
 async def redispatch_lapsed_acquisitions(session: AsyncSession) -> int:

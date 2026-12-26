@@ -41,7 +41,7 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import IO
+from typing import IO, cast
 
 from .subprocess_env import shell_and_hook_env
 from .workspace_snapshot import MAX_PATCH_BYTES, WorkspaceSnapshotError, validate_patch
@@ -294,7 +294,9 @@ def _stdin_path(path: str) -> str:
 
 
 def _git_hasher(object_format: str) -> hashlib._Hash:
-    return hashlib.new(object_format, usedforsecurity=False)
+    # hashlib.new(str) is typed as the optional-length protocol; git object
+    # formats are the fixed-digest algorithms HASH describes.
+    return cast("hashlib._Hash", hashlib.new(object_format, usedforsecurity=False))
 
 
 class _DirStack:
