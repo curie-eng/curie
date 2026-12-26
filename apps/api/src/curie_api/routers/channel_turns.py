@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any, cast
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -127,13 +127,10 @@ def _out(row: ChannelTurn) -> ChannelTurnOut:
 async def _by_origin(
     session: SessionDep, agent_id: uuid.UUID, event_id: str
 ) -> ChannelTurn | None:
-    return cast(
-        ChannelTurn | None,
-        await session.scalar(
-            select(ChannelTurn).where(
-                ChannelTurn.agent_id == agent_id, ChannelTurn.event_id == event_id
-            )
-        ),
+    return await session.scalar(
+        select(ChannelTurn).where(
+            ChannelTurn.agent_id == agent_id, ChannelTurn.event_id == event_id
+        )
     )
 
 
