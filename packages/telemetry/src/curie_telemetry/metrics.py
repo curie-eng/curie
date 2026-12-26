@@ -605,6 +605,7 @@ _HTTP_OPERATIONS = [
     "/v1/internal/factory-slack/voice",
     "/v1/internal/factory-slack/kickoff",
     "/v1/internal/factory-slack/publication/{work_item_id}",
+    "/v1/internal/factory-slack/issue/{work_item_id}",
     "/v1/internal/channel-read/context",
     # The thread attachment ledger (ADR 0205).
     "/v1/internal/thread-attachments/query",

@@ -44018,6 +44018,70 @@
         ]
       }
     },
+    "/v1/internal/factory-slack/issue/{work_item_id}": {
+      "get": {
+        "description": "The issue facts a public run root may show, only when verified shareable.",
+        "operationId": "get_public_issue_v1_internal_factory_slack_issue__work_item_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_item_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Item Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Get Public Issue V1 Internal Factory Slack Issue  Work Item Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Public Issue",
+        "tags": [
+          "internal-factory-slack"
+        ]
+      }
+    },
     "/v1/internal/factory-slack/kickoff": {
       "post": {
         "description": "Admit a personal factory run for the one issue a mention links, or name why not.\n\n``not_factory`` sends the mention down the ordinary path; every other\nrefusal is final for the delivery. Both answer 200. A code host that\ncannot answer now is 503, so the worker keeps the delivery pending, and so\nis a database failure, raised without its exception chain: the driver's\nerror may carry bound parameters that hold the Slack body.",
