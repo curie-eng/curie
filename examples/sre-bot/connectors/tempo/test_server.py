@@ -11,6 +11,7 @@ import importlib.util
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import httpx
@@ -322,13 +323,22 @@ def test_empty_trace_id_is_rejected_before_a_request(monkeypatch):
 #
 # So this one goes through the real MCP request path, in process.
 # --------------------------------------------------------------------------- #
+def _request_context():
+    """Stub context: mcp 2.4 reads protocol_version on the tools/call path."""
+
+    return SimpleNamespace(protocol_version=mcp_types.DEFAULT_NEGOTIATED_VERSION)
+
+
 def _call_tool(srv, name, args):
     """Call one tool through the real MCP request path and return the CallToolResult."""
 
     async def go():
         entry = srv.mcp._lowlevel_server.get_request_handler("tools/call")
         assert entry is not None
-        return await entry.handler(None, mcp_types.CallToolRequestParams(name=name, arguments=args))
+        return await entry.handler(
+            _request_context(),
+            mcp_types.CallToolRequestParams(name=name, arguments=args),
+        )
 
     return anyio.run(go)
 
