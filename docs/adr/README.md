@@ -330,6 +330,7 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0311 | [Hosted connectors store durable state in a connector-scoped platform namespace](0311-hosted-connectors-durable-state-namespace.md) | Accepted |
 | 0312 | [Code-defined signals feed team intake rules](0312-code-defined-signals-and-team-scoped-work-intents.md) | Accepted |
 | 0313 | [Console actions belong to the selected co-worker](0313-console-actions-belong-to-the-selected-co-worker.md) | Accepted |
+| 0314 | [Local Docker publication cluster for single-user development](0314-local-docker-publication-cluster.md) | Proposed |
 | 0319 | [A factory ask carries a recommendation and takes one tap](0319-a-factory-ask-carries-a-recommendation-and-takes-one-tap.md) | Draft |
 | 0320 | [An unanswered factory ask can continue with the recommended choice](0320-an-unanswered-factory-ask-can-continue-with-the-recommended-choice.md) | Draft |
 <!-- END GENERATED: adr-index -->
