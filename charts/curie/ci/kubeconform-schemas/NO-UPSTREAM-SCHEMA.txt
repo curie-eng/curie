@@ -1,0 +1,15 @@
+# Kinds the chart renders that have no schema in the upstream
+# v1.29.0-standalone-strict set, one "<apiVersion> <Kind>" per line.
+# kubeconform skips these under -ignore-missing-schemas, exactly as it did
+# when schemas were downloaded at CI time. check-coverage.py fails if a
+# rendered kind is neither vendored nor listed here, and if an entry here
+# is not actually rendered.
+#
+# SandboxTemplate and SandboxWarmPool are agents.x-k8s.io custom resources
+# owned by the agent-sandbox operator; no upstream kubeconform schema exists.
+# ValidatingAdmissionPolicy[Binding] render as admissionregistration.k8s.io/v1,
+# which upstream only published from Kubernetes 1.30 (1.29 has v1beta1 only).
+admissionregistration.k8s.io/v1 ValidatingAdmissionPolicy
+admissionregistration.k8s.io/v1 ValidatingAdmissionPolicyBinding
+extensions.agents.x-k8s.io/v1beta1 SandboxTemplate
+extensions.agents.x-k8s.io/v1beta1 SandboxWarmPool
