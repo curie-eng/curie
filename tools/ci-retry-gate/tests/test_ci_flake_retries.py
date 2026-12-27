@@ -10,6 +10,7 @@ check below is what keeps a tool or chart fetch from dropping its backoff.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -249,15 +250,70 @@ def test_kind_setup_refuses_a_corrupt_manifest_before_creating_a_cluster(tmp_pat
     executable = tmp_path / "bin/sha256sum"
     executable.unlink()
     executable.symlink_to(checksum)
+    helpers = tmp_path / "helpers"
+    helpers.mkdir()
+    shutil.copy(REPO_ROOT / ".github/scripts/prepare-kind.sh", helpers / "prepare-kind.sh")
+    shutil.copy(REPO_ROOT / ".github/scripts/pull-image.sh", helpers / "pull-image.sh")
+    (helpers / "calico.yaml").write_text("drifted manifest\n")
+    config = tmp_path / "kind.yaml"
+    config.write_text("kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n")
+    result = subprocess.run(
+        ["bash", str(helpers / "prepare-kind.sh"), "ci-fixture", str(config)],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "FAILED" in result.stdout
+    assert json.loads(state.read_text())["creates"] == 0
+
+
+def test_kind_setup_succeeds_when_the_calico_host_returns_503(tmp_path: Path) -> None:
+    """Nightly upgrade shard s11 died on six HTTP 503s from the Calico raw host.
+
+    Kind setup must not depend on that host at CI time. A curl stub that
+    returns the observed 503 and exit 22 must not stop cluster creation.
+    """
+    env, state = _setup_commands(tmp_path)
+    curl = tmp_path / "bin/curl"
+    curl.unlink()
+    curl.write_text(
+        "#!/usr/bin/env bash\n"
+        "echo 'curl: (22) The requested URL returned error: 503' >&2\n"
+        "exit 22\n"
+    )
+    curl.chmod(0o755)
     config = tmp_path / "kind.yaml"
     config.write_text("kind: Cluster\napiVersion: kind.x-k8s.io/v1alpha4\n")
     result = subprocess.run(
         ["bash", str(REPO_ROOT / ".github/scripts/prepare-kind.sh"), "ci-fixture", str(config)],
         env=env, capture_output=True, text=True, timeout=10,
     )
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "FAILED" in result.stdout
-    assert json.loads(state.read_text())["creates"] == 0
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(state.read_text())["creates"] == 1
+
+
+def test_ci_kind_setup_does_not_fetch_the_calico_manifest_remotely() -> None:
+    remote = "raw.githubusercontent.com/projectcalico/calico"
+    prepare = (REPO_ROOT / ".github/scripts/prepare-kind.sh").read_text()
+    fix_pin = (REPO_ROOT / "cli/scripts/verify-fix-pin.sh").read_text()
+    assert remote not in prepare
+    assert remote not in fix_pin
+    for filename in SCOPED:
+        for job_id, steps in _jobs(filename):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                body = _run(step)
+                assert remote not in body, f"{filename} :: {job_id}"
+
+
+def test_vendored_calico_manifest_matches_the_pinned_digest() -> None:
+    manifest = REPO_ROOT / ".github/scripts/calico.yaml"
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    assert digest == "be59408bf990e96276f631d2f9285c2a0f9802194c0ad1cecdb6d9c52623a1c8"
+    prepare = (REPO_ROOT / ".github/scripts/prepare-kind.sh").read_text()
+    fix_pin = (REPO_ROOT / "cli/scripts/verify-fix-pin.sh").read_text()
+    assert digest in prepare
+    assert digest in fix_pin
 
 
 def _load(name: str) -> dict:
@@ -332,10 +388,11 @@ def test_missing_grouped_backoff_fails_acquisition_presence(monkeypatch) -> None
 
 
 def test_tool_and_chart_downloads_retry_with_backoff() -> None:
-    """kubeconform, Calico, and published charts retry network and 5xx failures.
+    """kubeconform and published charts retry network and 5xx failures.
 
-    Localhost curls are health checks. Retrying those would hide a service that
-    is actually down, so this test ignores them.
+    Calico is vendored and sha256-checked, so kind setup no longer downloads
+    it. Localhost curls are health checks. Retrying those would hide a service
+    that is actually down, so this test ignores them.
     """
     bare: list[str] = []
     for filename in SCOPED:
@@ -355,8 +412,6 @@ def test_tool_and_chart_downloads_retry_with_backoff() -> None:
                     marker in body
                     for marker in (
                         "kubeconform",
-                        "calico.yaml",
-                        "projectcalico/calico",
                         "/releases/download/",
                     )
                 )

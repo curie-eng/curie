@@ -6,7 +6,7 @@ ci_policy_tests:
   tools/ci-retry-gate/tests/test_ci_flake_retries.py:
     [.github, tools/ci-retry-gate, conftest.py, pyproject.toml, uv.lock,
      cli/scripts/cluster-upgrade-matrix.sh, cli/scripts/ensure-kind-registry.sh,
-     cli/scripts/configure-docker-hub-mirror.sh]
+     cli/scripts/configure-docker-hub-mirror.sh, cli/scripts/verify-fix-pin.sh]
   tools/ci-retry-gate/tests/test_gitleaks_scope.py:
     [.github, tools/ci-retry-gate, conftest.py, pyproject.toml, uv.lock,
      .gitleaks.toml, apps/ui/pnpm-lock.yaml, cli/Cargo.lock]
