@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import subprocess
 from pathlib import Path
 
 import yaml
@@ -94,6 +95,18 @@ def test_vendored_schemas_match_manifest_exactly() -> None:
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest, name
         parsed = json.loads(path.read_text())
         assert isinstance(parsed, dict) and parsed, name
+    # The repo .gitignore drops *secret* paths, which silently dropped
+    # secret-v1.json from the first commit of this set. Every manifest file
+    # must actually be tracked, or CI verifies a file that is not there.
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "--", str(SCHEMA_DIR.relative_to(REPO_ROOT))],
+        cwd=REPO_ROOT,
+        text=True,
+    )
+    tracked_names = {prefix + Path(line).name for line in tracked.splitlines() if line}
+    assert tracked_names == actual, (
+        f"vendored files not tracked by git: {sorted(actual - tracked_names)}"
+    )
 
 
 def test_coverage_exemptions_name_only_unpublished_kinds() -> None:
