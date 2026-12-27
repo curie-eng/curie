@@ -127,7 +127,7 @@ jobs:
           # job is not coupled to the runner image.
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
 
-      # Schemas are vendored under charts/curie/ci/kubeconform-schemas so
+      # Schemas are vendored under $CHART/ci/kubeconform-schemas so
       # validation never downloads from a third-party host at CI time (that
       # outage reddened main on 2026-12-26). Verify their hashes, then prove
       # every rendered kind is covered or explicitly exempt.
