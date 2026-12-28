@@ -590,7 +590,7 @@ selector exists. A downgrade would drop each dynamic approval's selection and it
 ticket nonce, so the row would read back ordinary and its ticket could be used again. Roll
 the application forward instead.
 
-## Source acknowledgement for transcribed requests (ADR 0297)
+## Source acknowledgment for transcribed requests (ADR 0297)
 
 A connector whose preparation tool works from a document a model transcribed can require
 the approving human to confirm they checked that document. The connector signs a `cat2`
@@ -632,17 +632,17 @@ requester, argument digest, freshness and single-use nonce, and requires its `ap
 be empty. A missing, stripped, altered or replayed ticket refuses creation. The approval
 stores the signed provenance.
 
-Approving a flagged approval needs an acknowledgement of exactly the stored revision.
+Approving a flagged approval needs an acknowledgment of exactly the stored revision.
 Rejection never does, and an approval whose ticket says `ai_transcribed: false` needs none.
 
 1. Slack: the card shows the revision and an unchecked "Verified against the source
-   document" checkbox. Approve submits the acknowledgement only while it is checked,
+   document" checkbox. Approve submits the acknowledgment only while it is checked,
    including through the note dialog.
 2. CLI: `curie cluster approvals <agent> --list` shows the revision, and
    `--resolve <id> --source-revision <revision>` acknowledges it.
 3. Console: the approval detail shows the revision and the same checkbox.
 
-A missing or different acknowledgement is refused `403 source_ack_required` and the
+A missing or different acknowledgment is refused `403 source_ack_required` and the
 approval stays pending. The check runs only after the resolver is admitted, so a caller who
 may not answer gets its ordinary refusal. Listed operators and console sessions answer only
 on a route that also names the tool in `proof_required_tools`.
@@ -654,7 +654,7 @@ gateway refuses a card that carries a source revision, so a newer worker paired 
 cannot post the card.
 
 Migration 0202 is an expand. The database refuses an approved flagged row without the
-matching acknowledgement and turning the requester identity flag off while a signer is
+matching acknowledgment and turning the requester identity flag off while a signer is
 registered, so an older API fails closed. Downgrading below 0202 is refused while any
 flagged approval or signer registration exists; roll the application forward instead.
 
@@ -815,7 +815,7 @@ Each accepted report on a reply wire 1.6 binding queues one status-only update w
 `approval_state` `approved`, the reported `grant_state` and details, a fresh
 `delivery_id` and the approval's next `sequence`. A report identical to any earlier
 report of the approval (same `grant_state`, `request_id`, `resource`, `level` and
-`duration`) is recognised as already recorded and answers `200` with `queued` true and
+`duration`) is recognized as already recorded and answers `200` with `queued` true and
 queues nothing more, so a retry after a lost response is safe even when a later
 transition was reported in between. A connector distinguishes a genuinely new transition
 with the same state by its `request_id`. Grant updates carry the display name of the

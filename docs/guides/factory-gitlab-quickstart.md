@@ -161,7 +161,7 @@ For the Python trial above, create this issue in GitLab:
 As a human with Developer access or higher, add `curie-factory`. A label from
 someone without project write access does not authorize execution. Polling
 runs every 45 seconds by default; wait for the issue's status comment rather
-than repeatedly relabelling it.
+than repeatedly relabeling it.
 
 Follow the comment through planning, implementation, review, publication and
 CI. State labels are `curie-factory:queued`, `curie-factory:running`,

@@ -37,7 +37,7 @@ Give the account Browse Projects only on trial projects, Add Comments, Edit
 Own Comments, Edit Issues, and Link Issues. Jira Free cannot customize project
 permissions. On a shared Free site, check that no other visible issue has the
 trigger label and reserve that label for this trial. The factory sees every
-labelled issue it can browse; there is no separate project allowlist.
+labeled issue it can browse; there is no separate project allowlist.
 
 Save the token in a local file outside the repository using your editor. Keep
 it out of command arguments, commits, and chat. Quickstart stores it in the
@@ -187,7 +187,7 @@ deploys `dark-factory`. Jira authentication and identity checks occur before
 cluster mutation on this finishing pass. If it fails, fix the reported cause
 and repeat this command with the same variables.
 
-Pin the reviewer before labelling any ticket:
+Pin the reviewer before labeling any ticket:
 
 ```bash
 curie cluster overrides dark-factory --context "$CURIE_CONTEXT" \
@@ -225,7 +225,7 @@ An initial `curie-factory` label is supported and attributed to the creator,
 not the reporter; a later label addition uses its author.
 Another person's label does not grant start authority. Polling runs every
 45 seconds by default. Wait for the factory account's status comment rather
-than repeatedly relabelling. The comment is edited in place as work moves
+than repeatedly relabeling. The comment is edited in place as work moves
 through planning, implementation, review, publication and CI. Curie adds a
 remote link to the GitHub pull request, whose body identifies the Jira issue.
 It does not move your Jira workflow status.
@@ -248,12 +248,12 @@ curie cluster work-items --agent dark-factory --context "$CURIE_CONTEXT" \
 When the factory asks questions, it posts them as one numbered comment on the
 Jira ticket and stops, and the Jira label `curie-factory:questions` appears.
 As someone on the binding's start allowlist or group, answer with a plain new
-comment on the same still-labelled ticket. No mention is needed. The factory
+comment on the same still-labeled ticket. No mention is needed. The factory
 reads the thread and starts again, for at most three rounds. Comment edits and
 comments older than the question never answer it.
 
 To ask for a change when no question is open, add a new comment to the
-still-labelled Jira ticket as the authorized Jira human. Use Jira's mention
+still-labeled Jira ticket as the authorized Jira human. Use Jira's mention
 picker to mention the factory account, then state a specific change, such as
 adding a tab-only name test. Jira must store a real mention of the factory
 account's `accountId`; plain text resembling a mention is insufficient. Outside

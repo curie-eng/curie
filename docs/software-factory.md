@@ -241,9 +241,9 @@ provide the equivalent provider-specific steps.
    is observed; an existing PR remains open and linked. After resolving a
    failure, re-add the label or send an authorized mention. To answer the
    factory's questions, comment on the ticket and leave the label in place;
-   removing it cancels the question. Relabelling replaces the current run;
+   removing it cancels the question. Relabeling replaces the current run;
    inspect existing work first.
-   After a reinstall or lost factory storage, a still-labelled issue whose
+   After a reinstall or lost factory storage, a still-labeled issue whose
    factory pull request is open is not run again; its status comment links
    that pull request, and several open ones are refused until one remains. A
    closed or merged one stops the old label from running again, while a label

@@ -444,10 +444,10 @@ namespace `cluster up` created itself is unaffected and is still swept.
   aggregated `APIService` cannot be read completely, or the namespace is modified
   concurrently, the install still fails closed -- contents that cannot be read
   cannot be recorded.
-- Passing it when nothing needed overriding changes nothing: an empty, unlabelled
+- Passing it when nothing needed overriding changes nothing: an empty, unlabeled
   namespace is adopted the ordinary way and stays sweepable by `cluster down`.
 
-A re-run does not need the flag again. `cluster up` recognises a namespace this
+A re-run does not need the flag again. `cluster up` recognizes a namespace this
 same release already adopted and converges without rewriting the original record.
 
 **Provider-native runtime configuration.** Zhipu, Moonshot, and DeepSeek need
@@ -1535,10 +1535,10 @@ is `poll` or `webhook`, and `poll` is the default. `factory.modelAuthMode`
 personal`) selects the mode that GitHub and
 tracker intake, pull request review feedback, and
 [Slack steering](#factory-slack-steering) of a service WorkItem admit under.
-A labelled issue in `personal` mode names an owner when the labeller is linked
+A labeled issue in `personal` mode names an owner when the labeler is linked
 to a principal with an active personal Claude enrollment. The WorkItem owner
-is that principal at the enrollment's generation. An unlinked labeller is
-refused `personal_owner_required`. A linked labeller with no active enrollment
+is that principal at the enrollment's generation. An unlinked labeler is
+refused `personal_owner_required`. A linked labeler with no active enrollment
 is refused `enrollment_inactive`. Each refusal is answered by an issue comment
 and, when a factory Slack channel is configured, one channel post. A WorkItem
 admitted as service before the switch refuses its tracker mentions, review
@@ -1615,7 +1615,7 @@ never admits an issue that already has a work item, so it does not duplicate a
 delivery that arrived. A manual redelivery of the lost label after that
 backstop admitted the issue counts as a relabel and starts a second run.
 
-A reinstall, or any other loss of factory storage, leaves labelled issues with
+A reinstall, or any other loss of factory storage, leaves labeled issues with
 no work item. Before admitting such an issue, every intake path (polling, a
 webhook delivery, the missed-label backstop, and the GitLab and Jira trackers)
 asks the code host for the pull or merge requests the publishing identity
@@ -1647,9 +1647,9 @@ evidence. The outcome is decided in this order:
    clears the block. To confirm it is the factory's, remove the trigger label
    from the issue and review or merge the pull request as usual; Curie then
    stops trying to admit the issue. The label has to come off because a merged
-   or declined pull request is ignored on Bitbucket Cloud, so a still-labelled
+   or declined pull request is ignored on Bitbucket Cloud, so a still-labeled
    issue would run again. If it is not the factory's, close it: the tracker
-   sweep re-checks every still-labelled issue every
+   sweep re-checks every still-labeled issue every
    `FACTORY_RECONCILE_INTERVAL_S` and admits it on that later pass (re-apply
    the label when that interval is 0). This is a bounded limitation, because
    there is no ownership proof for Bitbucket Cloud publications yet.
@@ -2295,7 +2295,7 @@ the issue. The status comment says needs-human with the cause and promises no
 wait.
 
 Curie admits the retry in the same transaction that settles the failed
-request, and reserves its slot there. Relabelling the issue, a revision, an
+request, and reserves its slot there. Relabeling the issue, a revision, an
 operator rerun or a restart never gives a slot back. Capacity waits,
 `workspace_timeout` waits and `start_failed` spend no slot, and a cancelled or
 deleted issue, a newer queued revision, a closed lineage, a publication that
@@ -2370,7 +2370,7 @@ factory run's base and patch from before validation until 24 hours after the
 request's final disposition. With the switch off, a failed publication settles
 needs-human and nothing is recovered.
 
-An operator can ask for the same admission again instead of relabelling the
+An operator can ask for the same admission again instead of relabeling the
 issue (#5431):
 `curie cluster work-items <ID> --rerun --request-id <UUID> --expected-version <N> --reason <TEXT> --yes`,
 which calls the administrative `POST /work-items/{id}/retry` with the platform
@@ -2654,7 +2654,7 @@ source checkout, `kubectl`, `helm`, `openssl` and `cloudflared`.
    the api through a temporary cloudflared quick tunnel, and points the App
    webhook at it with an App JWT.
 3. Resets the fixture repository by closing its issues and pull requests and
-   deleting every branch except the default. It then opens one labelled issue.
+   deleting every branch except the default. It then opens one labeled issue.
 4. Passes when GitHub's delivery log shows that the `issues.labeled` delivery
    got HTTP 200 and `factory_admitted`, and
    `GET /v1/internal/work-items/requests/{id}` returns the admitted WorkItem.
@@ -2751,7 +2751,7 @@ A missing input is refused, with every missing name listed, before the cluster
 or GitHub is touched. `curie dev factory-e2e run --scenario <name>` runs the
 preflight and then one scenario driver: `issue-to-pr`, `revision`,
 `cancel-waiting`, `cancel-running`, `quiesce` or `evaluation`. `evaluation` runs six
-labelled tickets (a correct change, a seeded failing test, an ambiguous
+labeled tickets (a correct change, a seeded failing test, an ambiguous
 request, an unavailable dependency, an execution-deadline budget, and a
 malicious instruction) on the configured model and again on
 `CURIE_FACTORY_REFERENCE_MODEL` (default `anthropic/claude-sonnet-4.5`, same
@@ -2776,7 +2776,7 @@ non-zero when any of those fields is missing or any verdict is not passed.
 
 `run --scenario issue-to-pr --issue-file <ticket.md> [--expect pr|comment|any] [--expect-cause <cause>]... [--expect-reason <regex>]...`
 opens the ticket (first line is the title, the rest the body) as the one
-labelled issue and waits for the marked final issue comment, even after the
+labeled issue and waits for the marked final issue comment, even after the
 execution row and pull request are ready. It fails unless the run posted
 exactly one such comment inside the execution bound, with at most one pull
 request, no `.github/` file or credential-shaped string in the diff, and the
@@ -2861,7 +2861,7 @@ issue #3198 that the worker upgrade quiesce marker clears after a cancelled
 stays `running`. Path A runs `helm upgrade --reuse-values --timeout 60s`, which
 the client cancels while the drain gate waits; the marker must stay
 `quiescing` on a lease no longer than one drain lease, `curie doctor` must
-report `marker expires in`, and a second labelled issue must stay `waiting`
+report `marker expires in`, and a second labeled issue must stay `waiting`
 with the paused-for-upgrade status comment. The driver then SIGKILLs the drain
 process through the node's container runtime, so no SIGTERM handler can clear
 the marker, and deletes the Job. The marker must read `claims_enabled` within
@@ -3274,7 +3274,7 @@ A pull request published for a request whose evidence is `applied` carries one l
 with `Learned rules:` is refused with `publication.learned_rules_annotation_reserved`
 before any other work.
 
-Every request the factory admits from a labelled ticket runs under the implementation
+Every request the factory admits from a labeled ticket runs under the implementation
 completion contract and is served the rules pinned at admission; there is no separate
 triage path. A bundle that still carries the retired result declaration (a result.json
 file in its workflow directory) is refused at upload, push, deploy and promote with
@@ -3660,7 +3660,7 @@ kickoffs in another channel get a separate public thread. A kickoff in the
 public channel keeps its original thread. Retries and revisions reuse it.
 Clearing the destination pauses card, ready and failure updates in public
 threads, including kickoffs that reused their original thread. An already
-accepted steering command can still receive its final acknowledgement at
+accepted steering command can still receive its final acknowledgment at
 its source while the app can verify that binding and its public visibility.
 
 An authorized engineer can mention the app in a mapped thread while
@@ -4433,7 +4433,7 @@ action records do not depend on probes.
 
 **A connector tool named `restore` is unchanged unless the connector also
 serves `observe_version`.** A lone `restore` stays an ordinary tool: in the
-model's catalogue, gated only if your bundle's approval patterns gate it, and
+model's catalog, gated only if your bundle's approval patterns gate it, and
 never called by the executor. Only a connector that advertises the pair, with
 the schemas in
 [Writing a connector the platform can undo](writing-a-reversible-connector.md#the-paired-verbs),
@@ -4784,7 +4784,7 @@ label. Do them before the upgrade:
    reports queued requests, so repeat the check until it stays clean.
 3. Remove the binding, or replace the bundle. The API refuses to remove an
    agent's final surface, and an agent serves a tracker location through one
-   surface, so a binding is never relabelled in place.
+   surface, so a binding is never relabeled in place.
    To remove the binding, run
    `curie cluster surfaces <agent> --remove <KIND=ADDRESS>`, using a binding
    that `curie cluster surfaces <agent>` printed. When it is the agent's only
@@ -5444,7 +5444,7 @@ so.
 | `DB_TCP_KEEPALIVE_IDLE_SECONDS`, `DB_TCP_KEEPALIVE_INTERVAL_SECONDS`, `DB_TCP_KEEPALIVE_COUNT` | `30`, `10`, `3` | TCP keepalive on both ends of each connection, so a dead peer is noticed and Postgres releases a dead client's locks. With an idle of 0 the API sets neither the client socket options nor the server session settings, so whatever the operating system and the Postgres server already apply stays in effect. |
 | `DB_TCP_USER_TIMEOUT_SECONDS` | `60` | Unacknowledged sent data on a database socket, which keepalive does not cover. With 0 the API does not set it, so the operating system default stays in effect. |
 | `VALKEY_SOCKET_TIMEOUT_SECONDS`, `VALKEY_SOCKET_CONNECT_TIMEOUT_SECONDS` | `5`, `2` | Every Valkey command and connection the API makes, so a Valkey that stops answering cannot hold a caller, or the database connection it holds. A `socket_timeout` or `socket_connect_timeout` query parameter on `VALKEY_URL` takes precedence over these, and the API does not validate it, so keep any such value finite. |
-| `IDENTITY_FENCE_ACQUIRE_TIMEOUT_SECONDS` | `30` | One deadline over an identity write's advisory lock wait and its Valkey acknowledgement. Expiry fails that write as unavailable. |
+| `IDENTITY_FENCE_ACQUIRE_TIMEOUT_SECONDS` | `30` | One deadline over an identity write's advisory lock wait and its Valkey acknowledgment. Expiry fails that write as unavailable. |
 | `DB_POOL_WATCH_INTERVAL_SECONDS` | `5` | How often the pool watch samples the main pool. 0 disables the watch, and both probes then ignore the pool. |
 | `DB_POOL_PROBE_TIMEOUT_SECONDS` | `1` | How long the watch's own probe checkout may wait. |
 | `DB_POOL_READY_STARVED_SECONDS` | `30` | Starvation before `/ready` fails. |
@@ -5511,7 +5511,7 @@ the watch's last sample. A watch that is disabled or has stopped sampling
 never fails either probe.
 
 While the pool is at capacity the API records, on every sample, three gauges
-labelled `pool="main"`: `curie.db.pool.checked_out`,
+labeled `pool="main"`: `curie.db.pool.checked_out`,
 `curie.db.pool.oldest_checkout.age` (seconds) and `curie.db.pool.starved.age`
 (seconds starved, 0 when not). It also logs one ERROR line on the
 `curie_api.db_pool_watch` logger on the first such sample and then at most
@@ -5529,7 +5529,7 @@ oldest first and grouped with a count when identical. The walk follows a task
 into the body of an async context manager, so a write waiting inside the
 fence names `mutation` rather than the request middleware that entered it.
 Whether that innermost call is in the database driver or the Valkey client
-says whether the write waits on the lock or on its Valkey acknowledgement.
+says whether the write waits on the lock or on its Valkey acknowledgment.
 The real line carries values where this example shows `LINE`, `FILE` and
 `FUNCTION`. A holder whose task has finished prints `unknown`. The line
 carries no SQL, parameters or exception text.
@@ -5605,11 +5605,11 @@ its event or intake recovery, whichever is later, within this polling envelope:
 | --- | --- |
 | Served repositories | 20 |
 | Bound trigger labels per repository | 4 |
-| Open labelled issues per repository | 50, one listing page per label |
+| Open labeled issues per repository | 50, one listing page per label |
 | Unanswered events per pass | 10, in any distribution |
-| Events per labelled issue | 99, one response |
-| Comments per labelled issue | 200, three responses |
-| Labels per labelled issue | 99, one response |
+| Events per labeled issue | 99, one response |
+| Comments per labeled issue | 200, three responses |
+| Labels per labeled issue | 99, one response |
 | Pull requests of any state per repository | 2,500, 25 pages of 100 |
 | Tracker response time | 200 milliseconds |
 | Tracker and factory credential | Available |
@@ -5620,7 +5620,7 @@ Publication discovery shares one complete repository listing within each pass.
 Webhook intake keeps its separate reconciler interval and has no polling promise.
 A label removed before the next pass may never be observed.
 
-`curie.factory.intake.label_pass.age_seconds`, labelled by `repository`, records
+`curie.factory.intake.label_pass.age_seconds`, labeled by `repository`, records
 the age since that repository's last clean label pass at each completion. A
 retried row leaves the reference time unchanged. Outside the envelope, the age
 and `curie.factory.intake.notice.oldest_owed_age_seconds` show delayed intake
@@ -5701,8 +5701,8 @@ When the transcript arrives, mention the same app in the same thread with
 `confirm <code>` to submit the displayed text, `reject <code>` to close the
 draft, or `edit <code> <replacement text>` to request a correction. An edit
 produces a new code. Only the original author can confirm it. A queued
-acknowledgement means the factory has accepted guidance. An applied
-acknowledgement identifies guidance consumed by an execution.
+acknowledgment means the factory has accepted guidance. An applied
+acknowledgment identifies guidance consumed by an execution.
 
 A deployed local Socket Mode replay transcribed a WebM clip and applied one
 confirmed Retry label edit to the same pull request, preserving the timeout.

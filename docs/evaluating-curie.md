@@ -60,7 +60,7 @@ Design promises beyond these paths require separate implementation evidence.
 
 ## Extension points and their limits
 
-Release/main inventory: the 31 [catalogued seams](interfaces.md#the-seams) describe implementations, not 31 supported capabilities. Status below is the corresponding [canonical capability](capabilities.md), where one is classified; “Not classified” is absence of a canonical classification, not an added status or release promise. No additional main-only implementation is claimed. Unbuilt adapter lifecycle and commissioning installation are design gaps, even where supporting code exists.
+Release/main inventory: the 31 [cataloged seams](interfaces.md#the-seams) describe implementations, not 31 supported capabilities. Status below is the corresponding [canonical capability](capabilities.md), where one is classified; “Not classified” is absence of a canonical classification, not an added status or release promise. No additional main-only implementation is claimed. Unbuilt adapter lifecycle and commissioning installation are design gaps, even where supporting code exists.
 
 | Extension point | Implementations | Limit | Capability status |
 | --- | --- | --- | --- |

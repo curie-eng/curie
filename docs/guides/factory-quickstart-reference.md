@@ -5,7 +5,7 @@ keeps the detailed provider setup, recovery, and configuration procedures.
 
 <a id="dark-factory-quickstart"></a>
 
-Turn a labelled issue into a pull request or merge request you can review,
+Turn a labeled issue into a pull request or merge request you can review,
 using the software development AI co-worker. `dark-factory` remains its implementation name.
 See the [solution overview](../software-factory.md) for the delegation workflow,
 supported toolchains, review limits, and production differences.
@@ -29,7 +29,7 @@ advanced configuration references for those pairings.
 `curie factory quickstart` installs Curie on a local
 [kind](https://kind.sigs.k8s.io/) cluster or an explicitly selected existing
 cluster, then prints a GitHub App registration link. Your part is two
-quickstart commands, registering and installing the App, and labelling an
+quickstart commands, registering and installing the App, and labeling an
 issue. Curie polls the repository and publishes a pull request under the App's
 identity. The command never opens a browser or runs `gh`.
 
@@ -661,7 +661,7 @@ and Bitbucket instances coexist on one release:
    digits of the SHA-256 of its `apiUrl`, for example `jira-cloud-b6a8e8d4`.
 2. A new binding is named `<tracker>-<trackerScopeId>`.
 3. A new entry's token goes in the Secret `<release>-<entry>-token`, key
-   `token`, labelled `app.kubernetes.io/managed-by=curie-quickstart` and
+   `token`, labeled `app.kubernetes.io/managed-by=curie-quickstart` and
    `curie.dev/release=<release>`.
 4. A CA bundle goes in the ConfigMap `<release>-code-host-trust`, key
    `ca.crt`, unless `codeHostTrust.caBundle` already names one. Quickstart adds
@@ -816,7 +816,7 @@ a static token; replace it before that date as described in
 
 Intake is polling only. Quickstart writes `factory.enabled: true` and
 `factory.intake: poll` with the GitLab entries, so a fresh install admits
-labelled issues without a separate intake step. Every poll interval (`pollIntervalSeconds`) the factory
+labeled issues without a separate intake step. Every poll interval (`pollIntervalSeconds`) the factory
 reads one page of the issue listing, then two reads for each issue updated since
 the last poll and one read for each issue that is running.
 ## Bitbucket Cloud and Data Center
@@ -899,13 +899,13 @@ each review account once: on Cloud the `account_id` on a comment or pull
 request that person wrote, on Data Center the user's numeric `id` from
 `/rest/api/latest/users/<slug>`.
 
-After a reinstall or loss of factory storage on Bitbucket Cloud, a still-labelled
+After a reinstall or loss of factory storage on Bitbucket Cloud, a still-labeled
 issue whose open factory pull request exists is refused with an operator
 confirmation comment instead of a duplicate pull request, because Cloud cannot
 verify who opened it. Closing or confirming the existing pull request clears
 the block. Confirm it is the factory's by removing the trigger label from the
 issue and reviewing or merging the pull request as usual. Closing it instead
-lets the still-labelled issue be admitted on a later intake pass.
+lets the still-labeled issue be admitted on a later intake pass.
 See [Admitting a labelled GitHub issue](../operations.md#admitting-a-labelled-github-issue) for the full rules.
 
 To ask for a revision, a review account comments on the pull request and
@@ -1091,7 +1091,7 @@ kind delete cluster --name "${CURIE_CONTEXT#kind-}"
 If the issue is still queued after the new cluster is ready, remove
 `curie-factory` from the issue, wait for the status comment to report
 cancellation, then add the label again. Confirm the issue moves to running.
-Relabelling can start a new model run and incur another charge; inspect the
+Relabeling can start a new model run and incur another charge; inspect the
 issue and PR first. Administrators sizing agents for larger workloads can use
 the [bundle reference](../../examples/dark-factory/README.md#deploy-it-as-the-factory-agent).
 
@@ -1138,7 +1138,7 @@ as their effective labels differ. The effective label is the one you passed, or
 the tracker's configured label (`curie-factory` by default) when you passed none. The API
 refuses a surface whose tracker location and effective label match another
 surface's, and it refuses a second surface for the same agent on one location.
-The effective label is compared, so an explicit label equal to the tracker's label also collides with an unlabelled surface. Fix
+The effective label is compared, so an explicit label equal to the tracker's label also collides with an unlabeled surface. Fix
 it by giving the new agent a distinct label such as `curie-factory-fast`.
 
 Reference: the same binding is made by hand with
@@ -1167,7 +1167,7 @@ then bind the agent with
 | CI wait ends `github_forbidden_get_*` after opening a PR | A GitHub CI read returned 403; the reason names the read that was refused (`github_forbidden_list_check_runs`, `github_forbidden_get_combined_status`, `github_forbidden_get_branch_rules` or `github_forbidden_get_branch`) | Check the installed App's effective permissions and the PR checks. The reason does not claim which grant is missing, and a bare `github_forbidden` names no read; do not assume a missing grant or call the run complete, and record the refusal for [#5222](https://github.com/curie-eng/curie/issues/5222) |
 | CI wait ends `github_forbidden_get_branch_rules` and the comment quotes GitHub | The branch-rules read returned 403, and the empty-list fallback did not apply. That fallback requires a successful repository metadata read that returns `private: true`, together with GitHub's plan-upgrade message. A failed metadata read, a `private` value other than boolean true, that message on a public repository, and any other message stay on this path | Read the quoted GitHub message. The request stays `ci_unverified` and the comment quotes GitHub. |
 | `Could not resolve host: github.com` on kind | CoreDNS replica race | Rerun. The command scales CoreDNS to one replica |
-| Nothing happens after the label | The labelling user lacks write access, the label name differs, or the agent has no `github=<owner>/<name>` surface | Fix that and relabel. Polling notices the label on its interval |
+| Nothing happens after the label | The labeling user lacks write access, the label name differs, or the agent has no `github=<owner>/<name>` surface | Fix that and relabel. Polling notices the label on its interval |
 | Installation reports a pre-existing agent-sandbox controller | Another release owns it, or an unowned controller is already installed | Curie reuses a controller owned by another Helm release, or a healthy unowned controller with the matching chart image, by inferring `agentSandbox.controller.deploy=false`. An unhealthy or different unowned controller stops setup with a specific repair command. Have its owner make that repair, then rerun; release status cannot repair it. See [controller inference](../operations.md#curie-cluster-up) |
 
 Inspect this trial's release with Curie:
