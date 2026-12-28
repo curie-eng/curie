@@ -12,6 +12,9 @@ ci_policy_tests:
      .gitleaks.toml, apps/ui/pnpm-lock.yaml, cli/Cargo.lock]
   tools/ci-retry-gate/tests/test_kind_tool_cache.py:
     [.github, tools/ci-retry-gate, conftest.py, pyproject.toml, uv.lock]
+  tools/ci-retry-gate/tests/test_kubeconform_schemas.py:
+    [.github, tools/ci-retry-gate, conftest.py, pyproject.toml, uv.lock,
+     charts/curie/ci/kubeconform-schemas, .gitignore]
   tools/ci-retry-gate/tests/test_pr_body.py:
     [.github, tools/ci-retry-gate, conftest.py, pyproject.toml, uv.lock,
      scripts/check-pr-body.sh]
