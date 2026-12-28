@@ -1393,6 +1393,32 @@ def test_recording_runs_sharing_a_ledger_forward_serially_with_ample_budget(
         _close_models(model_module, models, set())
 
 
+def test_command_timeout_prints_captured_output_before_raising(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A timed-out build used to discard everything it printed, so the log
+    # named the bound but never the step that was still running.
+    secret = "factory-timeout-secret-token"
+    stalled = f"#12 [linux/amd64 8/12] RUN apt-get update\n#12 {secret}\n"
+
+    def timed_out(argv: tuple[str, ...], **_kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(argv, 5, output="", stderr=stalled.encode())
+
+    monkeypatch.setattr(sk.subprocess, "run", timed_out)
+    run = sk.ScriptedRun(_replay_args(tmp_path))
+    run.secrets.append(secret)
+
+    with pytest.raises(subprocess.TimeoutExpired):
+        run.command(run.curie, "build", timeout=5)
+
+    err = capsys.readouterr().err
+    assert "timed out curie build" in err
+    assert "#12 [linux/amd64 8/12] RUN apt-get update" in err
+    assert secret not in err
+
+
 @pytest.mark.parametrize("inherited_host", [None, ""])
 @pytest.mark.parametrize(
     "endpoint",
