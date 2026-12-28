@@ -1155,7 +1155,6 @@ async def pull_request_outcome(
     stopped = ExecutionRequest.status.in_(("failed", "expired"))
     merged = and_(
         ThreadPublicationLineage.status == "merged",
-        ThreadPublicationLineage.pr_url.is_not(None),
         _admitted_before_merge_sql(),
         func.coalesce(first_published, 0) <= ExecutionRequest.sequence,
         or_(
@@ -1179,7 +1178,8 @@ async def pull_request_outcome(
             ThreadPublicationLineage,
             ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
         )
-        .where(ExecutionRequest.id == request_id)
+        # Without a link the first line has nothing to point at.
+        .where(ExecutionRequest.id == request_id, func.trim(ThreadPublicationLineage.pr_url) != "")
     )
     return outcome
 

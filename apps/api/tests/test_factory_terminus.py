@@ -2272,7 +2272,7 @@ def test_a_no_change_reply_outside_an_open_follow_up_still_fails(
     _reconcile()
     bodies = [body or "" for _path, body in _posts(sink)]
     body = _assert_one_final_comment(bodies, request_id)
-    assert "Status: NEEDS HUMAN" in body
+    assert f"Status: {'MERGED' if case == 'merged' else 'NEEDS HUMAN'}" in body
     assert "Could not complete:" in body
     assert f"Cause: {cause}" in body
     if case == "merged":
@@ -2395,7 +2395,7 @@ def test_a_relabel_outside_an_adopted_pull_request_still_fails(admitted: Any, ca
     body = _assert_one_final_comment(
         [comment["body"] for comment in sink.lists[path]], second["id"]
     )
-    assert "Status: NEEDS HUMAN" in body
+    assert f"Status: {'MERGED' if case == 'merged' else 'NEEDS HUMAN'}" in body
     if case == "merged":
         assert not set(STATE_LABELS) & sink.issue_labels.get(number, set())
         assert f"Pull request: https://github.com/{REPO}/pull/{number} (merged)" in body

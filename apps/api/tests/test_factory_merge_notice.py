@@ -487,6 +487,31 @@ def test_a_fresh_run_after_the_merge_keeps_its_own_lead_line_and_label(
     assert "MERGED" in _card_text(client, first["id"])
 
 
+def test_a_merged_pull_request_without_a_link_keeps_the_runs_own_first_line(
+    admitted: Any,  # noqa: F811
+) -> None:
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 56905)
+    epoch = _start_running(client, request_id)
+    work_item_id = _request(56905)["work_item_id"]
+    _attach_publication(work_item_id, status="succeeded", pr=PR)
+    _finish_failed(client, request_id, epoch, "runner_escalated")
+    _observe_lineage_state(client, work_item_id, "merged")
+    assert "MERGED" in _card_text(client, request_id)
+
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET pr_url = '   ' "
+        "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)",
+        {"id": work_item_id},
+    )
+    _reconcile()
+
+    body = _marked(sink, request_id)[0]["body"]
+    assert body.startswith("Curie · stopped: Could not complete:")
+    assert "Status: NEEDS HUMAN" in body
+    assert "NEEDS HUMAN" in _card_text(client, request_id)
+
+
 def test_a_run_that_ended_before_the_pull_request_existed_keeps_its_own_first_line(
     admitted: Any,  # noqa: F811
 ) -> None:

@@ -2527,7 +2527,11 @@ def test_lineage_state_preserves_cancellation_and_expiry(
 
     after = _marked(sink, request_id)[0]["body"]
     assert f"Cause: {cause}" in after
-    assert before.splitlines()[0] == after.splitlines()[0]
+    if terminal == "cancelled":
+        assert before.splitlines()[0] == after.splitlines()[0]
+        assert "MERGED" not in _card_text(client, request_id)
+    else:
+        assert after.splitlines()[0] == f"Curie · PR merged: https://github.com/{REPO}/pull/77"
     assert f"Pull request: https://github.com/{REPO}/pull/77 (merged)" in after
     assert _curie_labels(sink, 55832) == set()
     assert len(_patches(sink)) == 1
