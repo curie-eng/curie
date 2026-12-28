@@ -710,13 +710,14 @@ fn prompt_secret(name: &str) -> Result<String> {
 }
 
 fn vault_entry() -> Result<keyring_core::Entry> {
-    ensure_credential_store()?;
+    ensure_credential_store().context("opening the Curie OS credential-store vault")?;
     keyring_core::Entry::new(SERVICE, VAULT_ACCOUNT)
         .context("opening the Curie OS credential-store vault")
 }
 
 fn legacy_entry(name: &str) -> Result<keyring_core::Entry> {
-    ensure_credential_store()?;
+    ensure_credential_store()
+        .with_context(|| format!("opening legacy OS credential-store entry for {name}"))?;
     keyring_core::Entry::new(SERVICE, &format!("curie:global:{name}"))
         .with_context(|| format!("opening legacy OS credential-store entry for {name}"))
 }
@@ -724,31 +725,49 @@ fn legacy_entry(name: &str) -> Result<keyring_core::Entry> {
 /// Select the same platform stores `keyring` 4 used by default, so credentials
 /// already saved by older Curie installs stay readable.
 fn ensure_credential_store() -> Result<()> {
-    static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    match INIT.get_or_init(init_credential_store) {
-        Ok(()) => Ok(()),
-        Err(message) => bail!("{message}"),
+    #[cfg(test)]
+    {
+        match init_credential_store() {
+            Ok(()) => Ok(()),
+            Err(message) => bail!("{message}"),
+        }
+    }
+    #[cfg(not(test))]
+    {
+        static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        match INIT.get_or_init(init_credential_store) {
+            Ok(()) => Ok(()),
+            Err(message) => bail!("{message}"),
+        }
     }
 }
 
 fn init_credential_store() -> std::result::Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let store =
-        apple_native_keyring_store::keychain::Store::new().map_err(|err| err.to_string())?;
-    #[cfg(target_os = "windows")]
-    let store = windows_native_keyring_store::Store::new().map_err(|err| err.to_string())?;
-    #[cfg(all(
-        unix,
-        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
-    ))]
-    let store = zbus_secret_service_keyring_store::Store::new().map_err(|err| err.to_string())?;
-    #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
+    #[cfg(test)]
     {
-        keyring_core::set_default_store(store);
-        Ok(())
+        tests::install_test_credential_store()
     }
-    #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
-    Err("OS credential store is unavailable on this platform".to_string())
+    #[cfg(not(test))]
+    {
+        #[cfg(target_os = "macos")]
+        let store =
+            apple_native_keyring_store::keychain::Store::new().map_err(|err| err.to_string())?;
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new().map_err(|err| err.to_string())?;
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        let store =
+            zbus_secret_service_keyring_store::Store::new().map_err(|err| err.to_string())?;
+        #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
+        {
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
+        Err("OS credential store is unavailable on this platform".to_string())
+    }
 }
 
 fn vault_cache() -> &'static Mutex<VaultCache> {
@@ -1196,5 +1215,84 @@ mod tests {
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    static CREDENTIAL_STORE_TEST_LOCK: Mutex<()> = Mutex::new(());
+    static TEST_STORE_FAILS: Mutex<bool> = Mutex::new(false);
+    static TEST_MOCK_STORE: Mutex<Option<std::sync::Arc<keyring_core::mock::Store>>> =
+        Mutex::new(None);
+
+    pub(super) fn install_test_credential_store() -> std::result::Result<(), String> {
+        if *TEST_STORE_FAILS.lock().expect("test credential store lock") {
+            return Err("injected credential store init failure".to_string());
+        }
+        let mut slot = TEST_MOCK_STORE.lock().expect("test mock store lock");
+        let store = slot
+            .get_or_insert_with(|| keyring_core::mock::Store::new().expect("mock store"))
+            .clone();
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+
+    fn reset_test_credential_store(fail: bool) {
+        *TEST_STORE_FAILS.lock().expect("test credential store lock") = fail;
+        *TEST_MOCK_STORE.lock().expect("test mock store lock") = None;
+        keyring_core::unset_default_store();
+    }
+
+    #[test]
+    fn credential_store_entries_keep_service_account_and_init_context() {
+        let _guard = CREDENTIAL_STORE_TEST_LOCK
+            .lock()
+            .expect("credential store test lock");
+        reset_test_credential_store(false);
+
+        let vault = vault_entry().expect("vault entry");
+        assert_eq!(
+            vault.get_specifiers(),
+            Some((
+                "ai.curietech.curie".to_string(),
+                "curie:global:vault".to_string()
+            ))
+        );
+        vault.set_password("vault-secret").expect("vault write");
+        assert_eq!(
+            vault_entry()
+                .expect("vault re-entry")
+                .get_password()
+                .expect("vault read"),
+            "vault-secret"
+        );
+
+        let legacy = legacy_entry("GITHUB_TOKEN").expect("legacy entry");
+        assert_eq!(
+            legacy.get_specifiers(),
+            Some((
+                "ai.curietech.curie".to_string(),
+                "curie:global:GITHUB_TOKEN".to_string()
+            ))
+        );
+        legacy.set_password("legacy-secret").expect("legacy write");
+        assert_eq!(
+            legacy_entry("GITHUB_TOKEN")
+                .expect("legacy re-entry")
+                .get_password()
+                .expect("legacy read"),
+            "legacy-secret"
+        );
+
+        reset_test_credential_store(true);
+        let vault_err = vault_entry().expect_err("vault init failure");
+        assert!(
+            format!("{vault_err:#}").contains("opening the Curie OS credential-store vault"),
+            "{vault_err:#}"
+        );
+        let legacy_err = legacy_entry("GITHUB_TOKEN").expect_err("legacy init failure");
+        assert!(
+            format!("{legacy_err:#}")
+                .contains("opening legacy OS credential-store entry for GITHUB_TOKEN"),
+            "{legacy_err:#}"
+        );
+        reset_test_credential_store(false);
     }
 }
