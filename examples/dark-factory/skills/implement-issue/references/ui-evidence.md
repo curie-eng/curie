@@ -26,7 +26,8 @@ edit tool. Run every command from the root of the checkout.
    fi
    ```
 
-   When this prints anything, take no screenshots.
+   When this prints anything, take no screenshots and skip the rest of this
+   file, including the steps after the review.
 2. Take `before-1-<page>.png`, `before-2-<page>.png` and so on.
 
 ## After: once the diff reviewer approved, before `publish_changes`
@@ -89,9 +90,9 @@ so that the copy is always removed, put it beside the original, run only that
 file and delete it:
 
 ```bash
-root=$PWD; trap 'rm -f "$root/web/e2e/curie-shot.spec.ts"' EXIT
-cp /tmp/curie-shot.spec.ts web/e2e/curie-shot.spec.ts
-cd web && SHOT="$root/.curie/ui-evidence/before-1-work-list.png" \
+root=$PWD; copy=$root/web/e2e/curie-shot.spec.ts
+test ! -e "$copy" && cp /tmp/curie-shot.spec.ts "$copy" && trap 'rm -f "$copy"' EXIT &&
+  cd web && SHOT="$root/.curie/ui-evidence/before-1-work-list.png" \
   timeout 180 pnpm exec playwright test e2e/curie-shot.spec.ts
 ```
 
@@ -100,6 +101,7 @@ repository's own command and run this from the directory whose `node_modules`
 holds Playwright:
 
 ```bash
+root=$(git rev-parse --show-toplevel); url=http://localhost:4273/
 node --input-type=module -e '
 import { chromium } from "@playwright/test";
 const [url, out] = process.argv.slice(1);

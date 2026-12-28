@@ -97,7 +97,7 @@ def test_a_pair_is_bound_and_stays_out_of_the_change(checkout: Path) -> None:
         ("after-1-work-list.png", "Work list", "after"),
         ("after-2-empty.png", "Empty", "after"),
     ]
-    assert all(bound(result).values())
+    assert list(bound(result).values()) == [True, True, True]
     candidate = build_candidate(checkout, base, deadline=time.monotonic() + 30)
     assert candidate.changed_paths == ("page.html",)
 
@@ -121,7 +121,7 @@ def test_a_local_commit_does_not_move_the_recorded_base(checkout: Path) -> None:
     capture(checkout, "after-1-page.png")
     step(checkout, "finish")
 
-    assert all(bound(index(checkout, base)).values())
+    assert bound(index(checkout, base)) == {"before-1-page.png": True, "after-1-page.png": True}
 
 
 @pytest.mark.parametrize(("names", "status"), [((), "skipped"), (("after-1-page.png",), "partial")])
