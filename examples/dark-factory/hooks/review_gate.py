@@ -10,11 +10,15 @@ phases and rounds, and to pace itself against the execution deadline. This
 hook takes all of that out of the model's hands.
 
 The policy: one advisory plan review (``PLAN_REVIEWS``), at most
-``DIFF_ROUNDS`` (5) completed diff reviews per diff loop, and the platform's
-wait_ci loop of ``CI_ROUNDS`` (3), whose marker is ``Curie wait_ci round N of
-3:``. A round counts only when a reviewer call completes with a verdict, at
-``PostToolUse``. An admission this hook refuses, a call the runner refuses
-after this hook allowed it, and a call that returns no verdict never count.
+``DIFF_ROUNDS`` (5) diff reviews that end with ``CHANGES`` per diff loop, and
+the platform's wait_ci loop of ``CI_ROUNDS`` (3), whose marker is ``Curie
+wait_ci round N of 3:``. A diff ``APPROVE`` spends no round, so the review
+after a late edit shows the same round again. At most ``DIFF_REVIEWS`` (7)
+diff reviews complete per loop, whatever their verdicts, so approve and edit
+cannot repeat forever; that count stays in the state file. A review counts
+only when a reviewer call completes with a verdict, at ``PostToolUse``. An
+admission this hook refuses, a call the runner refuses after this hook allowed
+it, and a call that returns no verdict never count.
 
 State lives in one JSON file per session under ``DARK_FACTORY_STATE_DIR``.
 Its key is the Curie session: ``CURIE_SESSION_ID`` when it is set and not
@@ -173,11 +177,12 @@ One script handles every hook event the bundle registers:
     same empty checkout stays admitted,
     and an issue run's empty diff review stays admitted, so a change request
     can still pass plan review before it edits. With
-    ``DIFF_ROUNDS`` rounds completed the run stops and writes ``curie_gate:
-    review_refused`` with cause ``round_cap``, stage ``review_diff``, the
-    completed ``round`` and the ``cap``. Each later diff review that the stop
-    refuses writes the same line again. Plan reviews on a stopped run write
-    none, and no finding text is logged.
+    ``DIFF_ROUNDS`` rounds spent or ``DIFF_REVIEWS`` reviews completed, asking
+    for another review stops the run and writes ``curie_gate: review_refused``
+    with cause ``round_cap``, stage ``review_diff``, the spent ``round`` count
+    and the ``cap``. An approval from the last review can still publish. Each
+    later diff review that the stop refuses writes the same line again. Plan
+    reviews on a stopped run write none, and no finding text is logged.
 
     Both reviewers get the same appended text: the bundle's verification
     contract, followed by the bundle's ``verification/checks.json`` when the
@@ -190,8 +195,8 @@ One script handles every hook event the bundle registers:
     review without a stop. The admission records the patch's path and sha256
     with the reviewed fingerprint. When the contract or the checks cannot be read
     the call is denied and the run stops. An admitted call writes the
-    ``plan_review`` or ``review_diff`` phase line with the round it would
-    complete. Admission never spends a round.
+    ``plan_review`` or ``review_diff`` phase line with its round, for a diff
+    review the spent rounds plus one. Admission never spends a round.
 
 ``PostToolUse`` / ``PostToolUseFailure`` on ``Agent``/``Task``
     Reads the reviewer's ``REVIEWER:`` and ``VERDICT:`` lines from its reply,
@@ -217,11 +222,12 @@ One script handles every hook event the bundle registers:
     file name do not protect against that owner, and the digest check
     catches a missing or persistently changed patch at verdict time but does
     not defeat a transient replace and restore, or forged gate state. A
-    recorded verdict counts the round and drops the patch record;
+    recorded verdict counts the review and drops the patch record;
     publication never needs the patch file. ``APPROVE`` binds the approval to that fingerprint.
-    ``CHANGES`` marks the checkout rejected, and on round ``DIFF_ROUNDS`` it
-    stops the run and writes the ``round_cap`` line (``curie_gate:
-    review_refused``, with ``stage``, ``round`` and ``cap``).
+    ``CHANGES`` spends the round and marks the checkout rejected, and on round
+    ``DIFF_ROUNDS`` or review ``DIFF_REVIEWS`` it stops the run and writes the
+    ``round_cap`` line (``curie_gate: review_refused``, with ``stage``,
+    ``round`` and ``cap``).
 
     A verdict that opens an implementation round (either plan verdict, or a
     diff ``CHANGES`` before the cap) stops the run instead at or after the
@@ -244,7 +250,7 @@ One script handles every hook event the bundle registers:
     at or after D. Otherwise allowed only after the diff reviewer approved.
     The approval is bound to the checkout fingerprint from the diff review
     that approved. A changed or unreadable checkout clears that verdict and
-    requires a fresh diff review. The round counter is kept. This hook
+    requires a fresh diff review. The round and review counts are kept. This hook
     decision is not atomic with the later publication snapshot. A write after
     the hook allows publish can still reach that snapshot.
     After those checks, the body must contain one valid ``## Decisions``
@@ -296,7 +302,7 @@ One script handles every hook event the bundle registers:
     fingerprint the same way, a missing base first, and a success clears
     that stop. A
     genuine CI marker on a run that is not stopped opens one repair round:
-    planning complete, stage ``implement``, a new diff loop at round 0, every
+    planning complete, stage ``implement``, a new diff loop with both counts at 0, every
     approval and the rejected checkout cleared, and the CI findings kept.
 
     A CI marker is detected from the user message's second line only (the
@@ -375,6 +381,8 @@ if TYPE_CHECKING:
 
 PLAN_REVIEWS = 1
 DIFF_ROUNDS = 5
+# Completed diff reviews per loop, approvals included.
+DIFF_REVIEWS = 7
 CI_ROUNDS = 3
 PLAN, DIFF = "dark-factory:plan-reviewer", "dark-factory:diff-reviewer"
 PHASE = {PLAN: "plan_review", DIFF: "review_diff"}
@@ -629,7 +637,10 @@ def _fresh(prompt: str = "") -> dict[str, Any]:
     plan = {"round": 0, "verdict": "APPROVE"} if ci_round else {"round": 0, "verdict": None}
     return {
         "plan": plan,
+        # The diff loop's round is its count of CHANGES verdicts.
         "diff": {"round": 0, "verdict": None},
+        # Every completed diff review of the loop, approvals included.
+        "diff_reviews": 0,
         "stopped": None,
         "ci_round": ci_round,
         "workflow": bool(ci_round),
@@ -1435,6 +1446,16 @@ def _stop_for_github_path(state: dict[str, Any], path: str) -> str:
     return _stop_text(state["stopped"], state)
 
 
+def _diff_reviews(state: dict[str, Any]) -> int:
+    """The loop's completed diff reviews. An older state file has no count of its
+    own; its round counted every completed review."""
+    return int(state.get("diff_reviews", state["diff"]["round"]))
+
+
+def _diff_loop_spent(state: dict[str, Any]) -> bool:
+    return state["diff"]["round"] >= DIFF_ROUNDS or _diff_reviews(state) >= DIFF_REVIEWS
+
+
 def _emit_round_cap(state: dict[str, Any]) -> None:
     """The diff round cap refusal. Only counts; the findings never reach the pod log."""
     emit_gate(
@@ -1666,12 +1687,12 @@ def pre_agent(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, An
         if digest == state.get("rejected"):
             emit_gate(state, "review_refused", cause="no_progress", stage="review_diff")
             return _deny(_with_findings(NO_PROGRESS, state))
-        if diff["round"] >= DIFF_ROUNDS:
+        if _diff_loop_spent(state):
             return _deny(_cap_stop(state))
         state["diff_review_fingerprint"] = digest
         state["diff_review_patch"] = patch_record
         round_ = diff["round"] + 1
-    # The round this call completes; only its verdict, at PostToolUse, counts it.
+    # Only a verdict, at PostToolUse, can spend the round.
     emit_phase(state, PHASE[kind], round_, f"{kind.split(':', 1)[1]} round {round_}")
     updated = dict(tool_input)
     updated["subagent_type"] = kind
@@ -1894,7 +1915,8 @@ def _patch_intact(record: Any, reviewed: str) -> bool:
 def _post_diff(
     state: dict[str, Any], event: str, round_: int, verdict: str, response: Any
 ) -> dict[str, Any]:
-    """A verdict on the checkout the review started from counts the round."""
+    """A verdict on the checkout the review started from counts the review.
+    Only ``CHANGES`` spends the round."""
     digest = fingerprint(
         state["workspace"], time.monotonic() + GIT_BUDGET_SECONDS, state.get("base")
     )
@@ -1908,7 +1930,7 @@ def _post_diff(
             event, "Fresh diff review required: the candidate patch is missing or changed."
         )
     diff = state["diff"]
-    diff["round"] = round_
+    state["diff_reviews"] = _diff_reviews(state) + 1
     record_verification(state, DIFF, round_, verdict, response)
     # The patch is not needed after review.
     state.pop("diff_review_patch", None)
@@ -1918,10 +1940,10 @@ def _post_diff(
         state["rejected"] = None
         state["findings"] = None
         return _context(event, f"review_diff round {round_}: APPROVED. Go to phase publish.")
-    diff["verdict"] = "CHANGES"
+    diff.update(round=round_, verdict="CHANGES")
     state["rejected"] = digest
     _retain(state, f"review_diff round {round_}", findings_of(DIFF, response))
-    if round_ >= DIFF_ROUNDS:
+    if _diff_loop_spent(state):
         return _context(event, _cap_stop(state))
     if (stop := _open_round(state)) is not None:
         return _context(event, stop)
@@ -2069,7 +2091,11 @@ def _continue_run(path: Path, state: dict[str, Any], prompt: str) -> dict[str, A
         if not planned(state):
             state["plan"] = {"round": 0, "verdict": "APPROVE"}
         state.update(
-            workflow=True, stage="implement", diff={"round": 0, "verdict": None}, rejected=None
+            workflow=True,
+            stage="implement",
+            diff={"round": 0, "verdict": None},
+            diff_reviews=0,
+            rejected=None,
         )
         state.pop("diff_approved_fingerprint", None)
         state.pop("diff_review_fingerprint", None)

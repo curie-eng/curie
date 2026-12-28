@@ -41,7 +41,7 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    the rendered candidate patch, the net change from the run's base commit
    exactly as it will be published (committed, staged, unstaged and untracked
    changes together), against every criterion, and approves it or sends it back
-   to `implement` (never to `plan`), for at most 5 completed rounds. The
+   to `implement` (never to `plan`), for at most 5 `CHANGES`. The
    candidate is built without running clean or process filter programs, so a
    change to a path with a `filter` attribute is refused with a reason naming
    that path. The gate records the patch file's sha256 when the review starts
@@ -146,9 +146,13 @@ Carry every finding into implementation, resolve each blocking finding before
 the diff review, and include each finding and its resolution in that review prompt.
 
 The diff loop (`implement` and
-`review_diff`) runs at most 5 completed rounds, and `wait_ci` back to
-`implement` at most 3. A round counts only when the reviewer returns a
-verdict. When the diff reviewer still asks for changes on round 5, a reviewer
+`review_diff`) stops at the fifth `CHANGES`, and `wait_ci` goes back to
+`implement` at most 3 times. The round is the number of `CHANGES` so far plus
+one. An approval spends no round, so when the checkout changes after an
+approval, the next review shows the same round again. At most 7 diff reviews
+complete in one loop, whatever their verdicts; only the hook keeps that count.
+An approval from the seventh can still be published.
+When the diff reviewer still asks for changes on round 5, a reviewer
 stays unavailable, or the review gate stops the run, the run publishes
 nothing. Its final reply starts with `Could not complete:` and stays under
 1,500 characters, with at most three numbered maintainer questions under
@@ -169,19 +173,19 @@ approved. Notes never start another review round.
 model does not follow the protocol reliably. It routes every sub-agent call to
 the right reviewer and refuses any other named `subagent_type`, strips
 `isolation` and `model`, forces `run_in_background: false`, and refuses
-reviews out of order. It counts a round only when a reviewer call completes
+reviews out of order. It counts a review only when a reviewer call completes
 with a verdict, so a refused admission, a call the runner refuses, or a reply
 without a verdict costs nothing; a reply without a verdict is reported as
 incomplete and may be retried. It refuses a second plan review, a diff review
 of a checkout the diff reviewer already approved, and a diff review of the
 exact checkout that last got `CHANGES` (no progress, so no round is spent),
-and it stops the run when the diff loop reaches its cap. A completed edit
+and it stops the run when either cap leaves no review to continue with. A completed edit
 inside the checkout after a diff approval clears that approval; an edit outside
 the checkout keeps it. It refuses `publish_changes` until
 the diff reviewer approves the current checkout. It writes the `plan_review`
 and `review_diff` phase lines, with the round, to the pod log, along with
 `curie_gate` lines such as `review_refused` (its causes include `round_cap`,
-written when the diff loop reaches its cap), `review_incomplete`,
+written when either cap stops the run), `review_incomplete`,
 `timing_recorded` and `timing_refused`. `report_progress` cannot record
 `implement` rounds 4 and 5 until #5203 is fixed, because the runner takes the
 `implement` cap from the `wait_ci` loop; the hook's own `review_diff` phase

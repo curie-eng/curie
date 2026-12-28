@@ -387,7 +387,7 @@ def test_diff_round_four_changes_then_an_approve_on_the_fifth_publishes(tmp_path
 
     assert "round 5: APPROVED" in context
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
-    assert _state(s)["diff"] == {"round": 5, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 4, "verdict": "APPROVE"}
     assert [p for p in s.phases() if p[0] == "review_diff"] == [
         ("review_diff", n) for n in range(1, 6)
     ]
@@ -471,7 +471,8 @@ def test_diff_round_a_call_the_runner_denied_does_not_count(tmp_path: Path) -> N
 
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
     assert "round 2: APPROVED" in context
-    assert _state(s)["diff"] == {"round": 2, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff_reviews"] == 2
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -491,7 +492,8 @@ def test_diff_round_after_an_approve_the_same_checkout_is_not_reviewed_again(
     assert _review_refusals(s) == [("already_approved", "review_diff")]
     assert s.phases() == phases
     state = _state(s)
-    assert state["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert state["diff"] == {"round": 0, "verdict": "APPROVE"}
+    assert state["diff_reviews"] == 1
     assert state["stopped"] is None
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -547,20 +549,18 @@ def test_round_cap_a_sixth_diff_review_is_refused_and_logs_the_cap_again(tmp_pat
     _finding_never_logged(s)
 
 
-def test_round_cap_an_edit_after_the_fifth_approve_meets_the_cap_at_the_next_review(
-    tmp_path: Path,
-) -> None:
+def test_round_cap_changes_after_a_late_approve_and_edit_log_the_cap(tmp_path: Path) -> None:
     s = _prompted(tmp_path)
     _plan_approved(s)
-    _four_changes(s, FINDING)
+    _four_changes(s, "an earlier finding")
     s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert _state(s)["diff"] == {"round": 5, "verdict": "APPROVE"}
-    # An accepted edit clears the approval; the next review would be a sixth round.
+    assert _state(s)["diff"] == {"round": 4, "verdict": "APPROVE"}
+    # An accepted edit clears the approval; round 5 is still open for the new checkout.
     _edit_source(s, "after approval")
 
-    reason = _deny(s.pre("Agent", DIFF_INPUT))
+    context = _diff_changes(s, FINDING)
 
-    assert reason.startswith("STOP.")
+    assert context.startswith("STOP.") and FINDING in context
     assert _round_cap_fields(s) == [("review_diff", 5, 5)]
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
     assert _round_cap_fields(s) == [("review_diff", 5, 5)]
@@ -1340,7 +1340,8 @@ def test_unchanged_candidate_after_a_real_change_is_reviewed_and_counts(tmp_path
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
 
     assert "round 2: APPROVED" in context
-    assert _state(s)["diff"] == {"round": 2, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff_reviews"] == 2
     assert _gates(s, "review_refused") == []
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -1859,7 +1860,7 @@ def test_approval_after_edit_clears_it_until_a_fresh_review(tmp_path: Path) -> N
     assert _state(s)["diff"]["verdict"] is None
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert "round 2: APPROVED" in context
+    assert "round 1: APPROVED" in context
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -1874,7 +1875,7 @@ def test_approval_after_edit_requested_but_never_run_keeps_it(tmp_path: Path) ->
     assert gate.allowed(s.edit_with("Write", tool_input))
 
     assert _gates(s, "diff_approval_cleared") == []
-    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 0, "verdict": "APPROVE"}
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -1894,7 +1895,7 @@ def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str
 
     assert _gates(s, "diff_approval_cleared") == []
     state = _state(s)
-    assert state["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert state["diff"] == {"round": 0, "verdict": "APPROVE"}
     assert state["diff_approved_fingerprint"] == approved
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -1907,7 +1908,7 @@ def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
 
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert "round 2: APPROVED" in context
+    assert "round 1: APPROVED" in context
     _complete_edit(s, tool, str(outside), "another body\n")
     assert len(_gates(s, "diff_approval_cleared")) == 1
     assert _state(s)["diff"]["verdict"] == "APPROVE"

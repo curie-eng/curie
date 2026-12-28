@@ -3267,7 +3267,8 @@ def test_after_plan_changes_only_a_diff_approval_opens_publication(
     _, context = session.review(DIFF, reply(DIFF, "APPROVE"))
     assert "APPROVED" in context
     assert session.pre(PUBLISH)["permissionDecision"] == "allow"
-    assert _state(session)["diff"] == {"round": diff_rounds, "verdict": "APPROVE"}
+    assert _state(session)["diff"] == {"round": diff_rounds - 1, "verdict": "APPROVE"}
+    assert _state(session)["diff_reviews"] == diff_rounds
 
 
 @pytest.mark.parametrize("verdict", PLAN_VERDICTS)
@@ -3469,10 +3470,11 @@ def test_stale_then_fresh_review_preserves_round(session: Session) -> None:
     session.review(DIFF, reply(DIFF, "APPROVE"))
     (session.cwd / SOURCE).write_text(_TRACKED_TEXT)
     assert session.pre(PUBLISH)["permissionDecision"] == "deny"
-    assert _saved_state(session)["diff"]["round"] == 1
+    assert _saved_state(session)["diff_reviews"] == 1
     assert _saved_state(session)["diff"]["verdict"] is None
     session.review(DIFF, reply(DIFF, "APPROVE"))
-    assert _saved_state(session)["diff"]["round"] == 2
+    assert _saved_state(session)["diff_reviews"] == 2
+    assert _saved_state(session)["diff"]["round"] == 0
     assert session.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -3506,28 +3508,115 @@ def test_unreadable_before_review_can_resume_without_round_reset(session: Sessio
     _prepend_git_shim(session, "import sys\nsys.exit(1)\n")
     decision = session.pre("Agent", {"subagent_type": DIFF, "description": "d", "prompt": "p"})
     assert decision["permissionDecision"] == "deny"
-    assert _saved_state(session)["diff"]["round"] == 0
+    assert _saved_state(session)["diff_reviews"] == 0
     session.env["PATH"] = original
     session.review(DIFF, reply(DIFF, "APPROVE"))
-    assert _saved_state(session)["diff"]["round"] == 1
+    assert _saved_state(session)["diff_reviews"] == 1
     assert _saved_state(session)["stopped"] is None
     assert session.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
-def test_stale_at_cap_does_not_get_more_rounds(session: Session) -> None:
+def _diff_phases(s: Session) -> list[int]:
+    """The round of every ``review_diff`` phase line, in pod log order."""
+    return [round_ for phase, round_ in s.phases() if phase == "review_diff"]
+
+
+def test_an_edit_after_a_late_approval_gets_a_new_review(session: Session) -> None:
+    # An approval spends no round (#6483), so the fifth review's approval leaves
+    # round 5 open. The progress plane caps the round at 5, so it repeats.
     session.review(PLAN, reply(PLAN, "APPROVE"))
-    for round_ in range(1, 5):
+    for n in range(1, 5):
         session.review(DIFF, reply(DIFF, "CHANGES"))
-        rework(session, round_)
-    session.review(DIFF, reply(DIFF, "APPROVE"))
-    (session.cwd / SOURCE).write_text(_TRACKED_TEXT)
+        rework(session, n)
+    _, context = session.review(DIFF, reply(DIFF, "APPROVE"))
+    assert "round 5: APPROVED" in context
+    rework(session, 5)
+    # The old approval does not cover the edited checkout.
     assert session.pre(PUBLISH)["permissionDecision"] == "deny"
-    assert _saved_state(session)["diff"]["round"] == 5
-    assert _saved_state(session)["diff"]["verdict"] is None
+    assert _saved_state(session)["diff"] == {"round": 4, "verdict": None}
+
+    _, context = session.review(DIFF, reply(DIFF, "APPROVE"))
+
+    assert "round 5: APPROVED" in context
+    assert session.pre(PUBLISH)["permissionDecision"] == "allow"
+    assert _diff_phases(session) == [1, 2, 3, 4, 5, 5]
+
+
+def test_a_fifth_changes_after_an_approval_still_stops_the_run(session: Session) -> None:
+    session.review(PLAN, reply(PLAN, "APPROVE"))
+    for n, verdict in enumerate(["CHANGES", "CHANGES", "APPROVE", "CHANGES", "CHANGES"]):
+        session.review(DIFF, reply(DIFF, verdict))
+        rework(session, n)
+    _, context = session.review(DIFF, reply(DIFF, "CHANGES"))
+    assert context.startswith("STOP.") and "5 round cap" in context
+    assert _diff_phases(session) == [1, 2, 3, 3, 4, 5]
+
+
+def test_repeated_approve_and_edit_stops_after_seven_reviews(session: Session) -> None:
+    session.review(PLAN, reply(PLAN, "APPROVE"))
+    for n in range(7):
+        rework(session, n)
+        session.review(DIFF, reply(DIFF, "APPROVE"))
+    # The seventh approval is still good for the checkout it covers.
+    assert session.pre(PUBLISH)["permissionDecision"] == "allow"
+    rework(session, 7)
+    assert session.pre(PUBLISH)["permissionDecision"] == "deny"
+
     denied = session.pre("Agent", {"subagent_type": DIFF, "description": "d", "prompt": "p"})
+
     assert denied["permissionDecision"] == "deny"
-    assert _saved_state(session)["diff"]["round"] == 5
+    assert denied["permissionDecisionReason"].startswith("STOP.")
+    assert "5 round cap" in denied["permissionDecisionReason"]
     assert _saved_state(session)["stopped"] is not None
+    assert _diff_phases(session) == [1] * 7
+
+
+def test_a_seventh_review_that_asks_for_changes_stops_the_run(session: Session) -> None:
+    session.review(PLAN, reply(PLAN, "APPROVE"))
+    for n in range(6):
+        rework(session, n)
+        session.review(DIFF, reply(DIFF, "APPROVE"))
+    rework(session, 6)
+    _, context = session.review(DIFF, reply(DIFF, "CHANGES"))
+    assert context.startswith("STOP.") and "5 round cap" in context
+
+
+def test_the_loop_after_a_ci_repair_counts_reviews_the_same_way(session: Session) -> None:
+    session.review(PLAN, reply(PLAN, "APPROVE"))
+    for n, verdict in enumerate(["CHANGES", "CHANGES", *["APPROVE"] * 4]):
+        rework(session, n)
+        session.review(DIFF, reply(DIFF, verdict))
+    # The repair opens a new loop: neither count carries over.
+    session.fire("UserPromptSubmit", prompt=_ci_prompt(2))
+    for n in range(10, 14):
+        rework(session, n)
+        session.review(DIFF, reply(DIFF, "CHANGES"))
+    for n in range(14, 17):
+        rework(session, n)
+        assert session.pre(PUBLISH)["permissionDecision"] == "deny"
+        session.review(DIFF, reply(DIFF, "APPROVE"))
+        assert session.pre(PUBLISH)["permissionDecision"] == "allow"
+    assert _diff_phases(session)[6:] == [1, 2, 3, 4, 5, 5, 5]
+    rework(session, 17)
+    denied = session.pre("Agent", {"subagent_type": DIFF, "description": "d", "prompt": "p"})
+    assert "5 round cap" in denied["permissionDecisionReason"]
+
+
+def test_a_state_file_from_before_the_review_count_never_shows_a_sixth_round(
+    session: Session,
+) -> None:
+    session.review(PLAN, reply(PLAN, "APPROVE"))
+    path = Path(session.env["DARK_FACTORY_STATE_DIR"]) / "sess-1.json"
+    state = json.loads(path.read_text())
+    # The old gate counted the approval as round 5 and kept no review count.
+    state["diff"] = {"round": 5, "verdict": None}
+    state.pop("diff_reviews", None)
+    path.write_text(json.dumps(state))
+
+    denied = session.pre("Agent", {"subagent_type": DIFF, "description": "d", "prompt": "p"})
+
+    assert "5 round cap" in denied["permissionDecisionReason"]
+    assert _diff_phases(session) == []
 
 
 def test_missing_workspace_can_restore_and_re_review(session: Session) -> None:
@@ -3539,7 +3628,7 @@ def test_missing_workspace_can_restore_and_re_review(session: Session) -> None:
     assert _saved_state(session)["diff"]["verdict"] is None
     away.rename(session.cwd)
     session.review(DIFF, reply(DIFF, "APPROVE"))
-    assert _saved_state(session)["diff"]["round"] == 2
+    assert _saved_state(session)["diff_reviews"] == 2
     assert session.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
