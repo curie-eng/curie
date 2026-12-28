@@ -1,8 +1,9 @@
 //! Private local secret storage for Curie workflows.
 //!
 //! Secret values live in a mode-0600 file under the Curie config directory,
-//! avoiding repeated platform credential-store authorization dialogs. `keyring`
-//! remains only as a read-only migration path for older Curie installations.
+//! avoiding repeated platform credential-store authorization dialogs. The OS
+//! credential store remains only as a read-only migration path for older Curie
+//! installations.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -347,7 +348,7 @@ pub fn migrate_legacy_value(name: &str) -> Result<bool> {
     }
     let value = match legacy_entry(name)?.get_password() {
         Ok(value) => value,
-        Err(keyring::Error::NoEntry) => return Ok(false),
+        Err(keyring_core::Error::NoEntry) => return Ok(false),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("authorizing saved credential {name} for migration"));
@@ -708,14 +709,46 @@ fn prompt_secret(name: &str) -> Result<String> {
     rpassword::read_password().context("reading secret from terminal")
 }
 
-fn vault_entry() -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, VAULT_ACCOUNT)
+fn vault_entry() -> Result<keyring_core::Entry> {
+    ensure_credential_store()?;
+    keyring_core::Entry::new(SERVICE, VAULT_ACCOUNT)
         .context("opening the Curie OS credential-store vault")
 }
 
-fn legacy_entry(name: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(SERVICE, &format!("curie:global:{name}"))
+fn legacy_entry(name: &str) -> Result<keyring_core::Entry> {
+    ensure_credential_store()?;
+    keyring_core::Entry::new(SERVICE, &format!("curie:global:{name}"))
         .with_context(|| format!("opening legacy OS credential-store entry for {name}"))
+}
+
+/// Select the same platform stores `keyring` 4 used by default, so credentials
+/// already saved by older Curie installs stay readable.
+fn ensure_credential_store() -> Result<()> {
+    static INIT: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    match INIT.get_or_init(init_credential_store) {
+        Ok(()) => Ok(()),
+        Err(message) => bail!("{message}"),
+    }
+}
+
+fn init_credential_store() -> std::result::Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let store =
+        apple_native_keyring_store::keychain::Store::new().map_err(|err| err.to_string())?;
+    #[cfg(target_os = "windows")]
+    let store = windows_native_keyring_store::Store::new().map_err(|err| err.to_string())?;
+    #[cfg(all(
+        unix,
+        not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+    ))]
+    let store = zbus_secret_service_keyring_store::Store::new().map_err(|err| err.to_string())?;
+    #[cfg(all(any(unix, windows), not(any(target_os = "ios", target_os = "android"))))]
+    {
+        keyring_core::set_default_store(store);
+        Ok(())
+    }
+    #[cfg(not(all(any(unix, windows), not(any(target_os = "ios", target_os = "android")))))]
+    Err("OS credential store is unavailable on this platform".to_string())
 }
 
 fn vault_cache() -> &'static Mutex<VaultCache> {
@@ -731,7 +764,7 @@ fn read_vault() -> Result<SecretVault> {
     }
     let vault = match vault_entry()?.get_password() {
         Ok(raw) => serde_json::from_str(&raw).context("parsing the Curie credential vault")?,
-        Err(keyring::Error::NoEntry) => SecretVault::default(),
+        Err(keyring_core::Error::NoEntry) => SecretVault::default(),
         Err(err) => return Err(err).context("reading the Curie OS credential-store vault"),
     };
     cache.loaded = true;
