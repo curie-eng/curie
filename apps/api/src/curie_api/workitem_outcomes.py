@@ -166,27 +166,25 @@ def _close_matches_observed_merge(
     )
 
 
-def _merged_completion(
+def _own_merged_pr(
     req: ExecutionRequest | None,
     lineage: ThreadPublicationLineage | None,
     *,
     cancelled_at: datetime | None = None,
 ) -> bool:
-    """Whether this request is the run that merged its own pull request.
+    """Whether this request's own pull request is merged within the time rules.
 
     The stamp is the lineage's ``updated_at``, written when Curie observes the
-    merge, not when GitHub merged. A request admitted after that observation,
-    or one that finished for another cause, is a later run that still points
-    at the merged pull request. A lineage with no stamp skips the admission
-    time check. A close counts when it is within ten minutes before or after
-    the observation. A close further away does not.
+    merge, not when GitHub merged. A request admitted after that observation
+    is a later run that still points at the merged pull request. A lineage
+    with no stamp skips the admission time check. A close counts when it is
+    within ten minutes before or after the observation. A close further away
+    does not.
     """
 
     if (
         req is None
         or lineage is None
-        or req.status != "completed"
-        or req.terminal_cause != "completed"
         or lineage.status != "merged"
         or lineage.pr_number is None
     ):
@@ -199,6 +197,32 @@ def _merged_completion(
     if cancelled_at is not None and not _close_matches_observed_merge(cancelled_at, observed_at):
         return False
     return True
+
+
+def _merged_completion(
+    req: ExecutionRequest | None,
+    lineage: ThreadPublicationLineage | None,
+    *,
+    cancelled_at: datetime | None = None,
+) -> bool:
+    """Whether a completed request finished by merging its own pull request."""
+
+    if req is None or req.status != "completed" or req.terminal_cause != "completed":
+        return False
+    return _own_merged_pr(req, lineage, cancelled_at=cancelled_at)
+
+
+def _merged_failure_completion(
+    req: ExecutionRequest | None,
+    lineage: ThreadPublicationLineage | None,
+    *,
+    cancelled_at: datetime | None = None,
+) -> bool:
+    """Whether a failed or expired request still owns its merged pull request."""
+
+    if req is None or req.status not in {"failed", "expired"}:
+        return False
+    return _own_merged_pr(req, lineage, cancelled_at=cancelled_at)
 
 
 def _cause(
@@ -345,7 +369,9 @@ def _cause(
         )
     if state == "published":
         assert lineage is not None
-        if _merged_completion(req, lineage, cancelled_at=cancelled_at):
+        if _merged_completion(req, lineage, cancelled_at=cancelled_at) or (
+            _merged_failure_completion(req, lineage, cancelled_at=cancelled_at)
+        ):
             closed = " and closed the issue" if cancelled_at is not None else ""
             return f"completed: pull request #{lineage.pr_number} merged{closed}"
         return f"pull request #{lineage.pr_number} opened; CI and review are the next signals"
@@ -400,6 +426,25 @@ def derive_outcome(
 
     ordered = sorted(requests, key=lambda r: r.sequence)
     req = _current_request(ordered)
+    owns_lineage = (
+        lineage is not None
+        and item.publication_lineage_id is not None
+        and item.publication_lineage_id == lineage.id
+    )
+    failed_or_expired_merged = (
+        owns_lineage
+        and _merged_failure_completion(req, lineage, cancelled_at=item.cancelled_at)
+    )
+    merge_closed_for_failed_or_expired = (
+        owns_lineage
+        and req is not None
+        and req.status in {"failed", "expired"}
+        and lineage is not None
+        and lineage.status == "merged"
+        and lineage.pr_number is not None
+        and item.cancelled_at is not None
+        and _close_matches_observed_merge(item.cancelled_at, lineage.updated_at)
+    )
     state: WorkItemOutcomeState
     if req is None:
         state = "cancelled" if item.cancelled_at is not None else "waiting"
@@ -432,8 +477,11 @@ def derive_outcome(
     elif req.status == "cancelled" or (
         item.cancelled_at is not None
         and not _merged_completion(req, lineage, cancelled_at=item.cancelled_at)
+        and not merge_closed_for_failed_or_expired
     ):
         state = "cancelled"
+    elif failed_or_expired_merged:
+        state = "published"
     elif req.status == "expired":
         state = "expired"
     elif req.status == "failed":
