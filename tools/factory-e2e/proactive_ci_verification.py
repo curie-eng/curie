@@ -33,6 +33,7 @@ if TYPE_CHECKING:
 
 _BRANCH = "curie/example"
 _TEST_COMMAND = ("npm", "test")
+_TEST_ENVIRONMENT = ("PATH", "HOME", "TMPDIR", "FORCE_COLOR", "NO_COLOR")
 _PULL = 91
 _TEST = "tests/conversion.test.js"
 _LOG_ORIGIN = "https://example.blob.core.windows.net"
@@ -65,10 +66,16 @@ def _commit(root: Path) -> str:
 
 
 def _test(root: Path) -> subprocess.CompletedProcess[str]:
+    """Run the tests as the CI job does.
+
+    Only the variables npm needs are kept. Vitest 4 shortens its default report
+    when the environment names a coding agent, which a GitHub runner never does.
+    """
+    kept = {name: os.environ[name] for name in _TEST_ENVIRONMENT if name in os.environ}
     return subprocess.run(
         _TEST_COMMAND,
         cwd=root,
-        env={**os.environ, "CI": "true", "GITHUB_ACTIONS": "true"},
+        env={**kept, "CI": "true", "GITHUB_ACTIONS": "true"},
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
