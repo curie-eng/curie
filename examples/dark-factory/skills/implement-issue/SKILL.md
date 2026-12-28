@@ -387,9 +387,9 @@ silently expand scope.
 
 ### Ask on the ticket
 
-Call `mcp__curie__ask_questions` once, with:
+Make one accepted `mcp__curie__ask_questions` call, with:
 
-1. `summary`: 1 to 4,000 characters on what the investigation found,
+1. `summary`: 1 to 600 characters on what the investigation found,
    including the reproduction result (reproduced, not reproduced, or not
    exercisable and why) and the command it rests on.
 2. `questions`: 1 to 10 strings, each one self-contained question of at most
@@ -405,8 +405,9 @@ successful ask, and the next attempt reads the answers on the ticket.
 
 When the call is refused with `question_rounds_exhausted`, stop with
 `Could not complete:` in the "Loop cap" shape and put the unanswered questions
-under `Decisions needed:`. When it fails for any other reason, stop the same
-way and name the error in the first sentence.
+under `Decisions needed:`. When the call is refused because an input is
+invalid, correct that input and call again. When it fails for any other
+reason, stop the same way and name the error in the first sentence.
 
 ## 3. Pin the acceptance criteria (phase `pin_criteria`)
 
@@ -445,6 +446,11 @@ and the verification table the verification contract defines. Keep the scope
 to the criteria. No drive-by refactors, renames,
 reformatting or dependency upgrades. There is no plan round 2 or 3: the plan
 round is always 1, so make this plan complete before the review.
+
+When a criterion changes what a person sees on a web page this repository can
+serve here, end the plan with `Screenshots:` and up to 3 pages or states that
+show the change, each with how to open it; you take each one before and after.
+Otherwise write `Screenshots: none`.
 
 ## 5. Plan review (phase `plan_review`, round 1)
 
@@ -487,6 +493,9 @@ refuses a second completed plan review.
 ## 6. Failing test first (phase `failing_test`)
 
 Call report_progress with phase `failing_test`.
+
+When the plan names screenshots, first read `references/ui-evidence.md` beside
+this skill and take the `before` screenshots, before you write the test.
 
 Where a test is feasible, write the test for the new behavior first and run
 it. Confirm it fails, and fails for the reason the issue describes, before
@@ -684,10 +693,16 @@ base advanced, from a local ref. The platform publishes against the real base.
 **Publish** only when every row of the verification table is satisfied as the
 verification contract requires, every available product check passes, and the
 diff reviewer's latest verdict is `VERDICT: APPROVE`. Never treat a failed
-check or an unmet criterion as a service gap. First
-read the repository's pull request conventions: `AGENTS.md` and `CONTRIBUTING.md`, the pull request
-template (often under `.github/`), and any CI job that checks pull request
-bodies. Follow them in the pull request's title and body, including required
+check or an unmet criterion as a service gap.
+
+When the plan names screenshots, take the `after` screenshots once the diff
+reviewer has approved, as `references/ui-evidence.md` describes. The platform
+posts them on the pull request. They help the reader and are never a
+condition for publishing: when a step fails, follow the reference and publish.
+
+First read the repository's pull request conventions: `AGENTS.md` and
+`CONTRIBUTING.md`, the pull request template (often under `.github/`), and any
+CI job that checks pull request bodies. Follow them in the pull request's title and body, including required
 trailers and selectors, while retaining the required Decisions section below.
 Call `mcp__curie__publish_changes` once, with:
 
@@ -703,6 +718,9 @@ Call `mcp__curie__publish_changes` once, with:
   each finding's resolution, then each completed diff review round's verdict
   and the resolution of its findings. Include reviewer `NOTES:` you did not
   address, and anything else you did not verify or deliberately declined.
+  Under `## Merge risk`, copy the grade and reason from the `RISK:` line of
+  the approving diff review; never change the grade. When that review has no
+  `RISK:` line, write `Not graded.`.
 
 After calling it, end your turn and say that the publication request is
 pending. Do not report `wait_ci`; the platform reports it (step 10). Do not call it twice. Never push with git; the platform publishes

@@ -60,6 +60,7 @@ REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
 - <non-blocking improvement, or "none">
+RISK: <low|medium|high> - <one sentence: what could go wrong, and for whom>
 VERIFICATION:
 - AC1: sandbox <check>
 - AC2: delegated <required check name>
@@ -91,3 +92,19 @@ and list only the blocking findings there. When only notes remain, return
 `VERDICT: APPROVE` and list the notes under `NOTES:`. When the prompt
 includes an earlier round's findings, do not re-raise one that round already
 accepted unless it is blocking.
+
+`RISK:` tells the person who merges how closely to look. It never changes the
+verdict: grade an approved change only, after you chose `APPROVE`. Use the
+highest grade that fits:
+
+- `high`: a mistake would be hard to undo or would reach many people. Stored
+  data or a migration, sign-in, permissions or secrets, a public API, protocol
+  or file format, money, deletion, or how the product is deployed.
+- `medium`: it changes behavior people or other code rely on, and reverting
+  the change undoes it. Also a change whose main evidence is a delegated check
+  that has not run yet, unless `high` fits.
+- `low`: documentation, tests, wording, or a small change in one place that is
+  covered by a test that ran.
+
+Name the concrete risk in this change, not the category. The line is public:
+quote no secret and no output.
