@@ -16,7 +16,7 @@ import pytest
 from curie_api.factory_card import HEIGHT, CardInput, render_card
 from curie_api.factory_comment_text import github_ask_line, marker_for
 from curie_api.factory_notices import FINAL_MARKER, result_section, status_body
-from curie_api.factory_progress import pill_for
+from curie_api.factory_progress import PullRequestOutcome, pill_for
 from curie_api.factory_reply_target import is_issue_follow_up, is_relabel_objective
 from curie_api.forges.github.comments import GitHubMarkedComments, static_token
 from curie_api.forges.github.marked_comments import (
@@ -75,6 +75,52 @@ def test_status_first_line_and_details(
     assert (FINAL_MARKER in after) == (result is not None)
     if result is not None:
         assert result in (before if awaiting and not final else inside)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "first"),
+    [
+        ("merged", "Curie · PR merged: https://example.com/pull/1"),
+        (
+            "checks_passed",
+            "Curie · ready for review: https://example.com/pull/1 "
+            "(checks passed after the run ended)",
+        ),
+    ],
+)
+@pytest.mark.parametrize("cause", ["ci_unverified", "history_capacity", "budget_exceeded"])
+def test_the_pull_request_outcome_replaces_the_stopped_line_and_keeps_the_cause_in_details(
+    outcome: PullRequestOutcome, first: str, cause: str
+) -> None:
+    result = result_section(cause, pr_url=None)
+    sentence = result.splitlines()[0]
+    body = status_body(
+        request_id=REQUEST,
+        card_url=None,
+        pill_label=pill_for("failed", False, pr_outcome=outcome)[0],
+        phase_view=None,
+        result=result,
+        final=True,
+        pr_url="https://example.com/pull/1",
+        awaiting_answer=False,
+        pr_outcome=outcome,
+    )
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    assert before.strip() == first
+    inside, after = details.split("</details>", 1)
+    assert sentence in inside
+    assert f"Cause: {cause}" in inside
+    assert f"Status: {'MERGED' if outcome == 'merged' else 'SUCCEEDED'}" in inside
+    assert FINAL_MARKER in after
+
+
+def test_the_pull_request_outcome_selects_the_pill_of_a_finished_run() -> None:
+    for status in ("completed", "failed", "expired"):
+        assert pill_for(status, False, pr_outcome="merged") == ("MERGED", "#8250df", False)
+    assert pill_for("completed", False, answered=True, pr_outcome="merged")[0] == "MERGED"
+    for status in ("failed", "expired"):
+        assert pill_for(status, False, pr_outcome="checks_passed") == pill_for("completed", False)
+        assert pill_for(status, False)[0] == "NEEDS HUMAN"
 
 
 def test_awaiting_answer_keeps_only_the_ask_line_above_the_fold() -> None:
