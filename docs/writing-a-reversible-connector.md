@@ -178,7 +178,7 @@ model
 only the executor calls it.
 
 **A lone `restore` is unchanged.** A connector that serves `restore` without
-`observe_version` keeps it as an ordinary tool: in the model's catalogue, gated
+`observe_version` keeps it as an ordinary tool: in the model's catalog, gated
 only if the bundle's approval patterns gate it, and never called by the
 executor. Its actions are not undoable. The one exception is a runner boot whose
 probe of that connector failed: it hides `restore` because it cannot tell a lone

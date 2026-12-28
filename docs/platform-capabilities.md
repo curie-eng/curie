@@ -1,6 +1,6 @@
 # Platform capabilities and boundaries
 
-Curie connects supported agents to shared work. A workspace message or a labelled
+Curie connects supported agents to shared work. A workspace message or a labeled
 engineering issue enters through a configured integration. The platform
 authenticates the source, records work and authority in its own services, and
 runs an agent bundle in an isolated sandbox. The result returns to the

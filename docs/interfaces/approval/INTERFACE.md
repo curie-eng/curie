@@ -658,7 +658,7 @@ ask. `actor_channel` is server-derived from the `chat` attestation, never a reso
 assertion.
 
 A fourth set, **`InvalidApprovers`** (`approvers.py`), covers a declared block the platform
-cannot read: it admits nobody and reports `undetermined`. Modelling that as a set rather
+cannot read: it admits nobody and reports `undetermined`. Modeling that as a set rather
 than a special path is what lets the authorizer have exactly one code path and never learn
 that config errors exist.
 

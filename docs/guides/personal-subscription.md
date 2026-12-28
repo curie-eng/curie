@@ -237,10 +237,10 @@ a declared test driver on a test installation, are in
 ## Other ways in
 
 1. Adding the factory label with `factory.modelAuthMode` set to `personal` admits a
-   WorkItem when the labeller is linked to a principal whose personal Claude
+   WorkItem when the labeler is linked to a principal whose personal Claude
    enrollment is active. The WorkItem owner is that principal at the
-   enrollment's generation. An unlinked labeller is refused
-   `personal_owner_required`. A linked labeller with no active enrollment is
+   enrollment's generation. An unlinked labeler is refused
+   `personal_owner_required`. A linked labeler with no active enrollment is
    refused `enrollment_inactive`. Each refusal is answered by an issue comment
    and, when a factory Slack channel is configured, one channel post. When
    the secure Console origin is configured, the comment links to the Claude

@@ -655,6 +655,7 @@ required live surface outside that run still needs a run URL or waiver. Run
   silent pass. It checks only the PR's own commits, so pre-gate history is not
   retroactively enforced.
 2. No dashes/emdashes in prose content; no emojis in code or docs.
+3. Prose uses American spelling.
 
 ## Ticket implementation
 

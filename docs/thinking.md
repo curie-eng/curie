@@ -80,7 +80,7 @@ concludes the feature does not work.
 ## Before you disable it
 
 Reasoning is what a reasoning model is *for*, and Curie's own workload — multi-
-step tool loops, judgement calls, noticing its own mistakes — is where it earns
+step tool loops, judgment calls, noticing its own mistakes — is where it earns
 its cost. The 4.8x above is an argument for having the choice, not for making
 it one way everywhere.
 

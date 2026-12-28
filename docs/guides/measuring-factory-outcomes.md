@@ -37,7 +37,7 @@ and aggregation/pricing in
 [`factory_usage.py`](../../apps/api/src/curie_api/factory_usage.py).
 `requests` sum retries and CI repair requests on the work item. Deduplicate by
 work item and request IDs; do not sum both the work item total and its request
-breakdown. Reconcile relabelled attempts by issue so one issue is counted once
+breakdown. Reconcile relabeled attempts by issue so one issue is counted once
 in your outcome denominator.
 
 ## Define the cohort before the run
