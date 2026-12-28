@@ -1746,7 +1746,10 @@ observed completion while the original request stays failed. Observation
 creates no execution request, model turn, publication or workflow rerun and
 uses no repair allowance. The status comment retains the failure and adds the
 watch deadline. Observed completion adds the head and observation time and moves
-the state label from `curie-factory:needs-human` to `curie-factory:pr-open`.
+the state label from `curie-factory:needs-human` to `curie-factory:pr-open`. The
+comment's first line then reads `Curie · ready for review: <url> (checks passed
+after the run ended)` with `Status: SUCCEEDED`; the original result and its
+`Cause:` line stay under `Details`.
 Expiry says the checks were not verified within 24 hours and keeps the human
 handoff label. Other terminal causes do not start this observation, including
 `nightly_dispatch_refused`, which needs the App permission fixed first.
@@ -2519,7 +2522,12 @@ The same pass keeps one state label on the originating issue, for revisions
 too: `curie-factory:queued` while waiting, `curie-factory:running` while running
 or stopping, `curie-factory:pr-open` after a completed run until its pull request merges, and
 `curie-factory:needs-human` after a failed or expired one. A merged pull request
-removes the label and ends the status comment with `Pull request merged: <url>`;
+removes the label and ends the status comment with `Pull request merged: <url>`.
+Once the work item's own pull request is merged, the first line of a completed,
+failed or expired run reads `Curie · PR merged: <url>` with `Status: MERGED`, and
+its result stays under `Details`. A run admitted after the merge, or one that
+ended before the work item had published to that pull request, keeps its own first
+line. The stored request does not change.
 The factory itself sends no status transition; a closing keyword in the pull request is the code host's own automation and may still close the issue. A cancelled run
 removes all four. The same pass removes a legacy `curie:queued`,
 `curie:running`, `curie:pr-open`, or `curie:needs-human` label by exact name

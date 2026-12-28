@@ -632,6 +632,10 @@ _WAITING_ON_ANSWERS = ("WAITING ON ANSWERS", "#0969da", False)
 # The same completion after the round is answered or the issue is closed.
 # It is not a published success.
 _QUESTIONS_ASKED = ("QUESTIONS ASKED", "#0969da", False)
+# What the linked pull request says about a finished run, over the run's own
+# ending. The comment and the card share one read (``pull_request_outcome``).
+PullRequestOutcome = Literal["merged", "checks_passed"]
+_MERGED = ("MERGED", "#8250df", False)
 _UNKNOWN_COLOR = "#6e7781"
 
 
@@ -643,9 +647,14 @@ def pill_for(
     answered: bool = False,
     waiting_on_answers: bool = False,
     questions_asked: bool = False,
+    pr_outcome: PullRequestOutcome | None = None,
 ) -> tuple[str, str, bool]:
     """The status pill: label, color, and whether its dot pulses."""
 
+    if pr_outcome == "merged":
+        return _MERGED
+    if pr_outcome == "checks_passed":
+        return _PILLS["completed"]
     if retrying:
         return _RETRYING
     if status == "running" and publishing:

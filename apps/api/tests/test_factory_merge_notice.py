@@ -42,6 +42,7 @@ from forge_fakes.jira import fake_client as jira_client
 from test_factory_status_comment import (
     STATE_LABELS,
     _admit,
+    _card_text,
     _curie_labels,
     _execute,
     _finish_failed,
@@ -478,5 +479,51 @@ def test_a_fresh_run_after_the_merge_keeps_its_own_lead_line_and_label(
     final = body(fresh)
     assert "Pull request merged" not in final
     assert f"{url} (merged)" not in final
+    assert not final.startswith("Curie · PR merged:")
+    assert "MERGED" not in _card_text(client, fresh)
     # The run whose pull request merged keeps its own notice.
     assert f"Pull request merged: {url}" in body(first["id"])
+    assert body(first["id"]).startswith(f"Curie · PR merged: {url}\n")
+    assert "MERGED" in _card_text(client, first["id"])
+
+
+def test_a_run_that_ended_before_the_pull_request_existed_keeps_its_own_first_line(
+    admitted: Any,  # noqa: F811
+) -> None:
+    """Both runs share the WorkItem and were admitted before the merge. Only
+    the one that published the pull request reads as merged."""
+
+    client, github, sink = admitted
+    sink.by_path = True
+    number = 56904
+    earlier = _admit(client, github, sink, number)
+    work_item_id = _request(number)["work_item_id"]
+    epoch = _start_running(client, earlier)
+    _finish_failed(client, earlier, epoch, "runner_escalated", "Nothing was published.")
+    _reconcile()
+    github.advance_label_event(number)
+    response = _post(client, "issues", _issue_event("labeled", number, label={"name": LABEL}))
+    assert response.json()["status"] == "factory_admitted", response.text
+    publisher = _latest_request(work_item_id)
+    assert publisher != earlier
+    _start_running(client, publisher)
+    _attach_publication(work_item_id, status="succeeded", pr=PR)
+    _reconcile()
+
+    _observe_lineage_state(client, work_item_id, "merged")
+    # Render the earlier run's comment again too, whatever refresh would do it.
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET finalized_at = NULL "
+        "WHERE execution_request_id = :id",
+        {"id": earlier},
+    )
+    _reconcile()
+
+    merged = _marked(sink, publisher)[0]["body"]
+    assert merged.startswith(f"Curie · PR merged: https://github.com/{REPO}/pull/{PR}\n")
+    assert "MERGED" in _card_text(client, publisher)
+    assert _notices(earlier)[0]["finalized_at"] is not None
+    kept = _marked(sink, earlier)[0]["body"]
+    assert kept.startswith("Curie · stopped: Could not complete:")
+    assert "Status: NEEDS HUMAN" in kept
+    assert "NEEDS HUMAN" in _card_text(client, earlier)

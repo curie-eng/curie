@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from curie_api.config import get_settings
 from curie_api.factory_card import CardInput, render_card
-from curie_api.factory_progress import record_wait_ci
+from curie_api.factory_progress import PullRequestOutcome, record_wait_ci
 from curie_api.models import ExecutionRequestPhaseReport
 from curie_internal.factory_phase_view import phase_view
 from forge_fakes.github_comments import _rows, admitted, comments  # noqa: F401  (fixtures)
@@ -401,6 +401,7 @@ def _card(
     started_at: datetime | None = NOW - timedelta(minutes=12, seconds=4),
     terminal_at: datetime | None = None,
     revision_pr: int | None = None,
+    pr_outcome: PullRequestOutcome | None = None,
 ) -> str:
     terminal_cause = None if status in LIVE else ("completed" if status == "completed" else "x")
     view = phase_view(declaration or DECLARATION, reports or [], status, terminal_cause)
@@ -419,8 +420,26 @@ def _card(
             note=note,
             phase_view=view,
             cause_text=cause_text,
+            pr_outcome=pr_outcome,
         )
     )
+
+
+@pytest.mark.parametrize(
+    ("outcome", "pill", "state"),
+    [
+        ("merged", "MERGED", "Pull request merged"),
+        ("checks_passed", "SUCCEEDED", "Pull request ready for review"),
+    ],
+)
+def test_a_failed_card_follows_its_pull_request_and_keeps_the_cause(
+    outcome: PullRequestOutcome, pill: str, state: str
+) -> None:
+    cause = "Could not complete: the checks could not be verified."
+    text = _all_text(_parse(_card(status="failed", cause_text=cause, pr_outcome=outcome)))
+    assert pill in text and state in text
+    assert "NEEDS HUMAN" not in text and "Failed" not in text
+    assert cause in text
 
 
 @pytest.mark.parametrize("status", _constraint_statuses())

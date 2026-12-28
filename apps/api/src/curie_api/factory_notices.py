@@ -56,6 +56,7 @@ from .factory_comment_text import (
 )
 from .factory_progress import (
     VERIFICATION_PREFLIGHT_PHASE,
+    PullRequestOutcome,
     pill_for,
     read_verification_observations,
 )
@@ -822,6 +823,7 @@ def status_body(
     lead_line: str | None = None,
     context_line: str | None = None,
     answer_text: str | None = None,
+    pr_outcome: PullRequestOutcome | None = None,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -831,13 +833,19 @@ def status_body(
     and waiting placeholder are left out; without one the checklist is the
     fallback (#3125). A ``progress_line`` replaces both the card and the checklist.
     A ``lead_line`` opens a non-final body, before the card, checklist or
-    waiting placeholder; a final body carries none.
+    waiting placeholder; a final body carries none. A ``pr_outcome`` puts the
+    state of ``pr_url`` on the first line; the run's own result stays in the
+    details.
     """
 
     displayed_result = result
     visible: list[str] = []
-    if final and pr_url:
+    if final and pr_url and pr_outcome == "merged":
+        first_line = f"Curie · PR merged: {pr_url}"
+    elif final and pr_url:
         first_line = f"Curie · ready for review: {pr_url}"
+        if pr_outcome == "checks_passed":
+            first_line += " (checks passed after the run ended)"
     elif final:
         before, separator, recorded = (result or "").partition("\n### Recorded result\n")
         text = recorded if separator else before
@@ -1119,6 +1127,61 @@ def _admitted_before_merge_sql() -> Any:
     """
 
     return ExecutionRequest.created_at <= ThreadPublicationLineage.updated_at
+
+
+async def pull_request_outcome(
+    session: AsyncSession, request_id: uuid.UUID
+) -> PullRequestOutcome | None:
+    """What the WorkItem's own pull request says about a finished run.
+
+    ``merged`` and ``checks_passed`` take over the first line and the pill;
+    None keeps the run's own ending. A merge never speaks for a run admitted
+    after it, nor for one that ended before this WorkItem had published to the
+    pull request. A person closing the ticket later does not undo a merge here.
+    """
+
+    publisher = aliased(ExecutionRequest)
+    first_published = (
+        select(func.min(publisher.sequence))
+        .join(Publication, Publication.execution_request_id == publisher.id)
+        .where(
+            publisher.work_item_id == WorkItem.id,
+            Publication.lineage_id == WorkItem.publication_lineage_id,
+            Publication.status == "succeeded",
+        )
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
+    stopped = ExecutionRequest.status.in_(("failed", "expired"))
+    merged = and_(
+        ThreadPublicationLineage.status == "merged",
+        ThreadPublicationLineage.pr_url.is_not(None),
+        _admitted_before_merge_sql(),
+        func.coalesce(first_published, 0) <= ExecutionRequest.sequence,
+        or_(
+            stopped,
+            and_(
+                ExecutionRequest.status == "completed",
+                ExecutionRequest.terminal_cause == "completed",
+            ),
+        ),
+    )
+    outcome: PullRequestOutcome | None = await session.scalar(
+        select(
+            case(
+                (merged, literal("merged")),
+                (and_(stopped, completed_proof()), literal("checks_passed")),
+            )
+        )
+        .select_from(ExecutionRequest)
+        .join(WorkItem, WorkItem.id == ExecutionRequest.work_item_id)
+        .join(
+            ThreadPublicationLineage,
+            ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
+        )
+        .where(ExecutionRequest.id == request_id)
+    )
+    return outcome
 
 
 def _desired_label_sql() -> Any:
@@ -1870,6 +1933,7 @@ async def _render(
     """The status comment body."""
 
     cause = row.terminal_cause or request.terminal_cause
+    linked_pr_url = pr_url
     result: str | None = None
     retrying = False
     unchanged = False
@@ -2064,6 +2128,7 @@ async def _render(
         work_item.cancelled_at,
         round_outstanding=round_outstanding,
     )
+    pr_outcome = await pull_request_outcome(session, request.id) if result is not None else None
     pill_label, _color, _live = pill_for(
         request.status,
         publishing,
@@ -2071,6 +2136,7 @@ async def _render(
         answered=answered,
         waiting_on_answers=waiting_on_answers,
         questions_asked=questions_asked_completion(request.status, cause),
+        pr_outcome=pr_outcome,
     )
     pending_count = await session.scalar(
         select(func.count(ExecutionRequest.id)).where(
@@ -2269,6 +2335,11 @@ async def _render(
                 pr_url=None,
                 question_round=await asked_round(session, work_item.id, request.id),
             )
+    first_line_pr_url = None
+    if pr_outcome is not None:
+        first_line_pr_url = linked_pr_url
+    elif cause == "completed" and request.status == "completed" and not unchanged:
+        first_line_pr_url = pr_url
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
@@ -2277,10 +2348,7 @@ async def _render(
         result=result,
         final=result is not None
         and (cause != QUESTIONS_ASKED or work_item.cancelled_at is not None),
-        pr_url=(
-            pr_url if cause == "completed" and request.status == "completed" and not unchanged
-            else None
-        ),
+        pr_url=first_line_pr_url,
         awaiting_answer=awaiting_answer,
         paused_for_upgrade=paused_for_upgrade,
         waiting_line=waiting_line,
@@ -2290,6 +2358,7 @@ async def _render(
         lead_line=lead_line,
         context_line="\n\n".join(context_lines) or None,
         answer_text=answer_text,
+        pr_outcome=pr_outcome,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
