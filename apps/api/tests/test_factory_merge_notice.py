@@ -500,9 +500,9 @@ def test_a_merged_pull_request_without_a_link_keeps_the_runs_own_first_line(
     assert "MERGED" in _card_text(client, request_id)
 
     _execute(
-        "UPDATE curie.thread_publication_lineages SET pr_url = '   ' "
+        "UPDATE curie.thread_publication_lineages SET pr_url = :url "
         "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)",
-        {"id": work_item_id},
+        {"id": work_item_id, "url": " \t"},
     )
     _reconcile()
 
@@ -512,11 +512,14 @@ def test_a_merged_pull_request_without_a_link_keeps_the_runs_own_first_line(
     assert "NEEDS HUMAN" in _card_text(client, request_id)
 
 
+@pytest.mark.parametrize("publication", ["succeeded", "failed"])
 def test_a_run_that_ended_before_the_pull_request_existed_keeps_its_own_first_line(
     admitted: Any,  # noqa: F811
+    publication: str,
 ) -> None:
     """Both runs share the WorkItem and were admitted before the merge. Only
-    the one that published the pull request reads as merged."""
+    the one that opened the pull request reads as merged, also when no
+    succeeded publication is on record for it."""
 
     client, github, sink = admitted
     sink.by_path = True
@@ -534,6 +537,10 @@ def test_a_run_that_ended_before_the_pull_request_existed_keeps_its_own_first_li
     _start_running(client, publisher)
     _attach_publication(work_item_id, status="succeeded", pr=PR)
     _reconcile()
+    _execute(
+        "UPDATE curie.publications SET status = :status WHERE execution_request_id = :id",
+        {"status": publication, "id": publisher},
+    )
 
     _observe_lineage_state(client, work_item_id, "merged")
     # Render the earlier run's comment again too, whatever refresh would do it.

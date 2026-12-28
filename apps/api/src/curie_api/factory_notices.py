@@ -1140,6 +1140,14 @@ async def pull_request_outcome(
     pull request. A person closing the ticket later does not undo a merge here.
     """
 
+    # With no succeeded publication on record, only the newest run is linked.
+    sibling = aliased(ExecutionRequest)
+    newest = (
+        select(func.max(sibling.sequence))
+        .where(sibling.work_item_id == WorkItem.id)
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
     publisher = aliased(ExecutionRequest)
     first_published = (
         select(func.min(publisher.sequence))
@@ -1156,7 +1164,7 @@ async def pull_request_outcome(
     merged = and_(
         ThreadPublicationLineage.status == "merged",
         _admitted_before_merge_sql(),
-        func.coalesce(first_published, 0) <= ExecutionRequest.sequence,
+        func.coalesce(first_published, newest) <= ExecutionRequest.sequence,
         or_(
             stopped,
             and_(
@@ -1179,7 +1187,10 @@ async def pull_request_outcome(
             ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
         )
         # Without a link the first line has nothing to point at.
-        .where(ExecutionRequest.id == request_id, func.trim(ThreadPublicationLineage.pr_url) != "")
+        .where(
+            ExecutionRequest.id == request_id,
+            ThreadPublicationLineage.pr_url.regexp_match(r"\S"),
+        )
     )
     return outcome
 
