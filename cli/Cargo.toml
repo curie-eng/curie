@@ -108,7 +108,10 @@ tokio = { version = "1", features = [
     "net",
     "sync",
 ] }
-keyring = "4.1.5"
+# OS credential-store access for migrating older Curie installs. `keyring` 4.x
+# still pulls zbus 5 through zbus-secret-service-keyring-store 1. Depend on
+# keyring-core and the platform stores directly so Linux uses store 2 / zbus 6.
+keyring-core = "1.1"
 rpassword = "7.5.4"
 # JSON Schema validation. Originally a test-only dependency for the agent-facing
 # `--json` contract gate (ADR-0021); promoted to a real dependency by #701 so
@@ -142,6 +145,15 @@ ed25519-dalek = { version = "3.0", default-features = false, features = ["fast",
 # Amazon Linux 2023 -- i.e. the `CLI runs on old glibc` job, not `cargo audit`,
 # is the check that governs this line. Revisit only if that job regresses.
 jsonwebtoken = { version = "12.0.0", default-features = false, features = ["use_pem", "aws_lc_rs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "2", features = ["crypto-rust"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }
