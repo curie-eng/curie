@@ -3,14 +3,14 @@
     "candidate/impl-advisory-progress": {
       "case": "impl-advisory-progress",
       "variant": "candidate",
-      "prompt_sha256": "50144313163980399b8cd65b0305559d8c66cae81b03d7aff4e0dd715e8e8887",
-      "recorded": "2026-12-23"
+      "prompt_sha256": "b973a851993699000bbc0c797d3950146470981a1142126c841dd92aee527d72",
+      "recorded": "2026-12-28"
     },
     "candidate/impl-publication": {
       "case": "impl-publication",
       "variant": "candidate",
-      "prompt_sha256": "7437661d9dd51510dd21c682195ac9a65529dbddb99884afb0fd8e2d175ffb1c",
-      "recorded": "2026-12-23"
+      "prompt_sha256": "6e4e63647dfc1449bd59bd95e715694dbe41b7f06d8427d528820050df4505f3",
+      "recorded": "2026-12-28"
     },
     "candidate/rev-missing-criterion": {
       "case": "rev-missing-criterion",
@@ -33,8 +33,8 @@
     "removed-final-approval-control/impl-publication": {
       "case": "impl-publication",
       "variant": "removed-final-approval-control",
-      "prompt_sha256": "d06a7dcf074c29577033146b69f76bdb4db8fa71f099db98d7f2c84c1350fc2e",
-      "recorded": "2026-12-23"
+      "prompt_sha256": "ec489067eaaa6d42757d0a17841102e4c7981690e4113113f95a6199be6a7492",
+      "recorded": "2026-12-28"
     },
     "strict-plan-control/impl-advisory-progress": {
       "case": "impl-advisory-progress",

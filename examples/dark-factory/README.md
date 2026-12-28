@@ -52,7 +52,14 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    catches a missing or persistently changed patch at verdict time but does
    not defeat a transient replace and restore, or forged gate state.
 9. `publish`: publish one pull request, or end with `Could not complete:` and
-   the reason.
+   the reason. The body carries the diff reviewer's grade under
+   `## Merge risk`: `low`, `medium` or `high`, with the reason. It is advice
+   for the person who merges and gates nothing. When the change is visible on a
+   web page the repository can serve in the sandbox, the run also leaves
+   screenshots from before and after it, and the platform posts them in one
+   comment on the pull request (GitHub only). See
+   [`references/ui-evidence.md`](skills/implement-issue/references/ui-evidence.md).
+   A missing screenshot never holds up the pull request.
 10. `wait_ci`: the pull request's checks run and the platform waits on them
    and reports this phase.
    A failure sends a new message in the same run with the failing checks, and

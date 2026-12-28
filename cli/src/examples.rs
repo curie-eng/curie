@@ -977,6 +977,10 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../examples/dark-factory/skills/implement-issue/SKILL.md"),
     ),
     (
+        "skills/implement-issue/references/ui-evidence.md",
+        include_bytes!("../../examples/dark-factory/skills/implement-issue/references/ui-evidence.md"),
+    ),
+    (
         "preparation/evals/README.md",
         include_bytes!("../../examples/dark-factory/preparation/evals/README.md"),
     ),
