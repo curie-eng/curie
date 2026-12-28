@@ -42,9 +42,13 @@ containerdConfigPatches:
       endpoint = ["https://mirror.gcr.io", "https://registry-1.docker.io"]
 EOF
 bash "$(dirname "${BASH_SOURCE[0]}")/pull-image.sh" "$image"
-manifest="$directory/calico.yaml"
-curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$manifest" \
-  https://raw.githubusercontent.com/projectcalico/calico/v3.28.2/manifests/calico.yaml
+# The v3.28.2 manifest is vendored and sha256-pinned so kind setup does not
+# depend on a third-party raw-content host at CI time.
+manifest="$(dirname "${BASH_SOURCE[0]}")/calico.yaml"
+[[ -f "$manifest" ]] || {
+  echo 'vendored Calico manifest is missing' >&2
+  exit 1
+}
 echo "be59408bf990e96276f631d2f9285c2a0f9802194c0ad1cecdb6d9c52623a1c8  $manifest" \
   | sha256sum --check --strict
 ready() {
