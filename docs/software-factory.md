@@ -312,7 +312,11 @@ cancelled. Proof is every configured job passing in one native run on the
 head, never a check that passed while its tests were skipped or deferred.
 A job failure returns the run to implementation. If the jobs never run, the
 run stops unverified and the notice says to add the label or push with it
-present.
+present. If the delegated names do not match the binding's configured jobs,
+the label cannot help: the run stops unverified and the notice lists the
+names that were not accepted and the accepted ones. The branch may predate a
+change to that setting, so update it from its base branch and ask the factory
+to run again.
 
 GitLab uses pipeline status on the merge-request head; GitHub Actions log and
 rerun behavior does not apply to it. Jira Cloud with GitHub uses GitHub CI.
