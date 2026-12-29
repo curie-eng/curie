@@ -2,13 +2,15 @@ import { useQuery } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Card, Chip } from "../../primitives";
 import { getWorkItemCostSummary, type WorkItemCostSummary } from "../../api/client";
-import { REFETCH_MS } from "./factoryParts";
 
 // Cost per merged pull request over the last 30 days (#6515). The card always
 // covers everything the signed-in person can see: no agent or team filter is
 // applied in the API or on the page (Decision 6).
 
 const DAYS = 30;
+// The card reads the whole request history, so refresh it less often than the
+// live Work list and detail queries.
+const COST_SUMMARY_REFETCH_MS = 5 * 60_000;
 
 function usd(value: string | number | null | undefined): string {
   if (value == null) return "";
@@ -35,7 +37,9 @@ function summaryText(summary: WorkItemCostSummary): string {
   const average = usd(summary.average_per_merged_pull_request_usd);
   const sentences: string[] = [];
   if (merged > 0 && average !== "" && average !== "$0.00") {
-    sentences.push(`About ${average} per merged pull request.`);
+    sentences.push(
+      `${incomplete > 0 ? "At least" : "About"} ${average} per merged pull request.`,
+    );
   } else if (merged === 0) {
     sentences.push("No merged pull requests yet.");
   }
@@ -57,7 +61,7 @@ export function CostPerMergedPullRequestCard() {
   const summary = useQuery({
     queryKey: ["work", "cost-summary", DAYS],
     queryFn: () => getWorkItemCostSummary(DAYS),
-    refetchInterval: REFETCH_MS,
+    refetchInterval: COST_SUMMARY_REFETCH_MS,
   });
   const summaryValue = summary.error
     ? "Cost is not available right now"
@@ -81,6 +85,9 @@ export function CostPerMergedPullRequestCard() {
             Cost per merged pull request
           </div>
           <Chip>Estimated</Chip>
+          <span style={{ color: C.muted, fontSize: 11 }}>
+            Last {DAYS} days, all teams
+          </span>
         </div>
         <div
           data-testid="work-cost-summary"

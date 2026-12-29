@@ -27,7 +27,7 @@ from typing import Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, or_, select, union_all
+from sqlalchemy import and_, case, func, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -475,7 +475,9 @@ async def cost_summary(
     )
     if tenant_id is not None:
         period_query = period_query.where(WorkItem.tenant_id == tenant_id)
-    period = period_query.subquery()
+    # One shared CTE so the first-run window and tenant scope are computed once
+    # and reused by every downstream aggregate.
+    period = period_query.cte("period")
 
     linked_lineages = (
         select(
@@ -623,7 +625,8 @@ async def cost_summary(
                 totals.c.total,
                 totals.c.incomplete,
             )
-            .select_from(counts, totals)
+            .select_from(counts)
+            .join(totals, true())
         )
     ).one()
     tickets = int(row[0] or 0)

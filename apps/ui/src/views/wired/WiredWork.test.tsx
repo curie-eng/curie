@@ -435,6 +435,54 @@ describe("WiredWork", () => {
       expect(getWorkItemCostSummary).toHaveBeenCalledWith(30);
     });
 
+    it("shows the last 30 days, all teams period beside the Estimated label", async () => {
+      serve([outcome("wi-1", "queued")]);
+      render(<WiredWork />, { wrapper: wrapper() });
+      const card = await screen.findByTestId("work-cost-card");
+      expect(within(card).getByText("Last 30 days, all teams")).toBeInTheDocument();
+      expect(within(card).getByText("Estimated")).toBeInTheDocument();
+    });
+
+    it("uses At least for the average when cost is incomplete", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({ incomplete_cost_tickets: 2 }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "At least $9.20 per merged pull request. At least $92.00 for 30 tickets. 16 pull requests, 10 merged. 2 tickets have incomplete cost.",
+        ),
+      );
+      expect(screen.getByTestId("work-cost-summary").textContent).not.toContain("About");
+    });
+
+    it("refetches the cost summary every 5 minutes, not every 15 seconds", async () => {
+      vi.useFakeTimers();
+      try {
+        serve([outcome("wi-1", "queued")]);
+        render(<WiredWork />, { wrapper: wrapper() });
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(getWorkItemCostSummary).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(15_000);
+        });
+        expect(getWorkItemCostSummary).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(284_999);
+        });
+        expect(getWorkItemCostSummary).toHaveBeenCalledTimes(1);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(1);
+        });
+        expect(getWorkItemCostSummary).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("shows the total and says no merged pull requests yet without a per-PR figure", async () => {
       serve([outcome("wi-1", "queued")]);
       vi.mocked(getWorkItemCostSummary).mockResolvedValue(

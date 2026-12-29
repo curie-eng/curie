@@ -8,14 +8,20 @@ reads the operator route.
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
+import warnings
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import personal_execution_support as pe
 import pytest
+from curie_api import factory_usage
+from curie_api.config import get_settings
+from curie_api.db import create_sessionmaker
 from curie_api.models import (
     ExecutionRequest,
     ExecutionRequestModelUsage,
@@ -26,7 +32,9 @@ from curie_api.models import (
 from fastapi.testclient import TestClient
 from forge_fakes.github import INSTALLATION_ID, REPO, REPO_ID
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.dialects import postgresql
+from sqlalchemy.exc import SAWarning
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from test_tenant_scoped_reads import _seed_agent, _two_tenant_stack
 
 pytestmark = pytest.mark.usefixtures("clean_db")
@@ -269,10 +277,77 @@ def _seed_ticket(
 
 
 def _summary(client: TestClient, headers: dict[str, str], **params: Any) -> dict[str, Any]:
-    response = client.get("/work-items/cost-summary", headers=headers, params=params)
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "error",
+            message=".*cartesian product.*",
+            category=SAWarning,
+        )
+        response = client.get("/work-items/cost-summary", headers=headers, params=params)
     assert response.status_code == 200, response.text
     assert response.headers.get("cache-control") == "no-store"
     return response.json()
+
+
+class _RecordingSession:
+    def __init__(self, session: AsyncSession) -> None:
+        self.session = session
+        self.statements: list[Any] = []
+
+    async def execute(self, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        self.statements.append(statement)
+        return await self.session.execute(statement, *args, **kwargs)
+
+
+def _walk_plan(node: Any) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    if isinstance(node, dict):
+        found.append(node)
+        for value in node.values():
+            found.extend(_walk_plan(value))
+    elif isinstance(node, list):
+        for value in node:
+            found.extend(_walk_plan(value))
+    return found
+
+
+def _has_tenant_predicate(node: Any) -> bool:
+    if isinstance(node, dict):
+        for field in ("Filter", "Index Cond", "Recheck Cond"):
+            value = node.get(field)
+            if isinstance(value, str) and "tenant_id" in value.lower():
+                return True
+        return any(_has_tenant_predicate(value) for value in node.values())
+    if isinstance(node, list):
+        return any(_has_tenant_predicate(value) for value in node)
+    return False
+
+
+def _cost_summary_plan(tenant_id: uuid.UUID) -> list[Any]:
+    async def go() -> list[Any]:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with create_sessionmaker(engine)() as session:
+                recorder = _RecordingSession(session)
+                await factory_usage.cost_summary(
+                    cast(AsyncSession, recorder),
+                    days=30,
+                    tenant_id=tenant_id,
+                )
+                statement = recorder.statements[-1]
+                compiled = statement.compile(
+                    dialect=postgresql.dialect(),
+                    compile_kwargs={"literal_binds": True},
+                )
+                result = await session.execute(
+                    text("EXPLAIN (FORMAT JSON) " + str(compiled))
+                )
+                raw = result.scalar_one()
+                return json.loads(raw) if isinstance(raw, str) else raw
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(go())
 
 
 def _money(value: object) -> Decimal:
@@ -529,6 +604,7 @@ def test_cost_summary_is_scoped_to_the_callers_tenant(
         assert _money(b["total_estimated_cost_usd"]) == Decimal("50.00")
         assert _money(b["average_per_merged_pull_request_usd"]) == Decimal("50.00")
 
+        # Platform key and login-code admin keep installation-wide visibility.
         for admin_headers in (platform, login_code):
             admin = _summary(client, admin_headers, days=30)
             assert (
@@ -575,3 +651,66 @@ def test_cost_summary_route_validation_no_shadowing_and_started_without_usage(
                 == 422
             )
         assert client.get("/work-items/cost-summary", params={"days": 30}).status_code == 401
+
+
+def test_cost_summary_query_uses_shared_tenant_scoped_period_cte_without_cartesian_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        owner_b,
+        _platform,
+        _login,
+        _github,
+    ):
+        agent_a = _seed_agent(owner_a.tenant_id, "acme-cost-cte-a")
+        agent_b = _seed_agent(owner_b.tenant_id, "acme-cost-cte-b")
+        # First admitted 40 days ago: the later run must not move it into the period.
+        _seed_ticket(
+            agent_a,
+            tenant_id=owner_a.tenant_id,
+            issue_number=601,
+            runs=[
+                {"created_at": _days_ago(40), "cost": Decimal("100.00")},
+                {"created_at": _days_ago(1), "cost": Decimal("100.00")},
+            ],
+        )
+        # First admitted inside the period: every later run counts with it.
+        _seed_ticket(
+            agent_a,
+            tenant_id=owner_a.tenant_id,
+            issue_number=602,
+            runs=[
+                {"created_at": _days_ago(20), "cost": Decimal("3.00")},
+                {"created_at": _days_ago(1), "cost": Decimal("1.00")},
+            ],
+        )
+        _seed_ticket(
+            agent_b,
+            tenant_id=owner_b.tenant_id,
+            issue_number=603,
+            runs=[{"created_at": _days_ago(2), "cost": Decimal("50.00")}],
+        )
+
+        body = _summary(client, owner_a.headers(), days=30)
+        assert body["tickets"] == 1
+        assert _money(body["total_estimated_cost_usd"]) == Decimal("4.00")
+
+        plan = _cost_summary_plan(owner_a.tenant_id)
+        assert len(plan) == 1
+        plan_nodes = _walk_plan(plan[0]["Plan"])
+        producers = [
+            node
+            for node in plan_nodes
+            if node.get("Subplan Name") == "CTE period"
+        ]
+        assert len(producers) == 1
+        assert _has_tenant_predicate(producers[0])
+        period_scans = [
+            node
+            for node in plan_nodes
+            if node.get("CTE Name") == "period"
+        ]
+        # Every downstream aggregate reuses the one materialized period CTE.
+        assert len(period_scans) >= 2
