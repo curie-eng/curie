@@ -18,15 +18,17 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN npm install -g --ignore-scripts pnpm@9.15.9
 # pnpm 9.15.9 is the last 9.x release. Its dist/node_modules directory is the
-# dependency tree of the node-gyp it runs, and carries tar 6.2.1 and
-# cross-spawn 7.0.6, both flagged Critical with fixes only in later releases.
-# Keep pnpm on the major the repositories pin and swap those two on-disk
-# packages for patched releases, installed with `npm ci` from the committed
-# lockfiles under pnpm-overlay/ so every transitive version and its integrity
-# hash is fixed (tar 7 keeps the CommonJS extract/create API node-gyp calls).
-# Each patched package carries its own dependencies in a nested node_modules.
-# The build fails if any tar or cross-spawn under pnpm is not the patched
-# release, or the replacements stop loading and running.
+# dependency tree of the node-gyp 10.3.1 it runs, and carries tar 6.2.1 and
+# cross-spawn 7.0.6, both flagged with fixes only in later releases. tar is
+# fixed only in 8.x, which no longer returns the Node stream that node-gyp 10
+# pipes its header download into, so tar cannot be swapped alone. Keep pnpm on
+# the major the repositories pin, and swap node-gyp for a release written for
+# tar 8 and cross-spawn for its patched release. Both are installed with
+# `npm ci` from the committed lockfiles under pnpm-overlay/ so every transitive
+# version and its integrity hash is fixed, and each carries its dependencies in
+# a nested node_modules. Only node-gyp 10 used the top-level tar, so that copy
+# is removed. The build fails if any node-gyp, tar or cross-spawn under pnpm is
+# not the pinned release, or the replacements stop loading and running.
 #
 # Known residue: pnpm's own dist/pnpm.cjs bundle inlines tar 6.2.1 (through
 # its yarn archive helper) and cross-spawn 7.0.6 as source, so no package
@@ -36,7 +38,7 @@ RUN npm install -g --ignore-scripts pnpm@9.15.9
 COPY pnpm-overlay /tmp/pnpm-overlay
 RUN set -eu; \
     deps=/usr/local/lib/node_modules/pnpm/dist/node_modules; \
-    for pkg in tar cross-spawn; do \
+    for pkg in node-gyp cross-spawn; do \
         npm ci --prefix "/tmp/pnpm-overlay/${pkg}" --ignore-scripts --omit=dev --no-audit --no-fund; \
         modules="/tmp/pnpm-overlay/${pkg}/node_modules"; \
         rm -rf "${deps}/${pkg}"; \
@@ -46,10 +48,26 @@ RUN set -eu; \
             mv "${dep}" "${deps}/${pkg}/node_modules/"; \
         done; \
     done; \
-    rm -rf /tmp/pnpm-overlay; \
-    node -e 'const fs=require("fs"),cp=require("path"),root=process.argv[1],want={tar:"7.5.24","cross-spawn":"7.1.1"};let seen={};const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=cp.join(d,e.name);if(e.isDirectory()&&!e.isSymbolicLink())walk(f);else if(e.name==="package.json"){const own=Object.hasOwn(want,cp.basename(d));let j;try{j=JSON.parse(fs.readFileSync(f))}catch(x){if(own){console.error("unreadable",f);process.exit(1)}continue}if(Object.hasOwn(want,j.name)){seen[j.name]=(seen[j.name]||0)+1;if(j.version!==want[j.name]){console.error("unpatched",j.name,j.version,f);process.exit(1)}}}}};walk(root);if(!seen.tar||!seen["cross-spawn"]){console.error("overlay missing",seen);process.exit(1)}const d=root+"/dist/node_modules";const t=require(d+"/tar"),c=require(d+"/cross-spawn");if(typeof t.extract!=="function"||typeof t.create!=="function")process.exit(1);const r=c.sync(process.execPath,["-p","40+2"],{encoding:"utf8"});if(r.status!==0||r.stdout.trim()!=="42")process.exit(1)' /usr/local/lib/node_modules/pnpm; \
+    rm -rf "${deps}/tar" /tmp/pnpm-overlay; \
+    node -e 'const fs=require("fs"),cp=require("path"),root=process.argv[1],want={"node-gyp":"13.2.0",tar:"8.2.3","cross-spawn":"7.1.1"};let seen={};const walk=d=>{for(const e of fs.readdirSync(d,{withFileTypes:true})){const f=cp.join(d,e.name);if(e.isDirectory()&&!e.isSymbolicLink())walk(f);else if(e.name==="package.json"){const own=Object.hasOwn(want,cp.basename(d));let j;try{j=JSON.parse(fs.readFileSync(f))}catch(x){if(own){console.error("unreadable",f);process.exit(1)}continue}if(Object.hasOwn(want,j.name)){seen[j.name]=(seen[j.name]||0)+1;if(j.version!==want[j.name]){console.error("unpatched",j.name,j.version,f);process.exit(1)}}}}};walk(root);if(!Object.keys(want).every(n=>seen[n])){console.error("overlay missing",seen);process.exit(1)}const d=root+"/dist/node_modules";const c=require(d+"/cross-spawn");const r=c.sync(process.execPath,["-p","40+2"],{encoding:"utf8"});if(r.status!==0||r.stdout.trim()!=="42")process.exit(1)' /usr/local/lib/node_modules/pnpm; \
     node "${deps}/node-gyp/bin/node-gyp.js" --version; \
     pnpm --version
+# Prove the overlay by using it: pnpm compiles a tiny Node-API addon with the
+# node-gyp it ships. node-gyp downloads and unpacks the headers of this image's
+# exact Node release, so a tar it cannot drive fails the build here. HOME points
+# at the scratch directory and Python writes no bytecode, so the step leaves no
+# header cache, pnpm store or __pycache__ in the layer.
+RUN set -eu; \
+    smoke="$(mktemp -d)"; \
+    cd "${smoke}"; \
+    printf '%s\n' '{"name":"node-gyp-smoke","version":"0.0.0","private":true}' > package.json; \
+    printf '%s\n' '{"targets":[{"target_name":"smoke","sources":["smoke.c"]}]}' > binding.gyp; \
+    printf '%s\n' '#include <node_api.h>' \
+        'NAPI_MODULE_INIT() { napi_value v; napi_create_int32(env, 42, &v); return v; }' > smoke.c; \
+    HOME="${smoke}" PYTHONDONTWRITEBYTECODE=1 pnpm install; \
+    test "$(node -p 'require("./build/Release/smoke.node")')" = 42; \
+    cd /; \
+    rm -rf "${smoke}"
 ENV RUSTUP_HOME=/usr/local/rustup
 ENV CARGO_HOME=${HOME}/.cargo
 ENV UV_CACHE_DIR=${HOME}/.cache/uv
