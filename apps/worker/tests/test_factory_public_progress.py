@@ -284,7 +284,8 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     # Nobody is linked, so the question goes to the ticket and no message follows here.
     assert "Please answer it there, and the work will continue." in edits[-1].haystack
     assert "see the message below" not in edits[-1].haystack
-    assert _rows("SELECT id FROM curie.factory_slack_public_posts WHERE kind = 'needs_answer'") == []
+    notices = "SELECT id FROM curie.factory_slack_public_posts WHERE kind = 'needs_answer'"
+    assert _rows(notices) == []
 
     (row,) = _rows("SELECT version FROM curie.work_items WHERE id = :id", {"id": item})
     cancelled = stack.client.post(
