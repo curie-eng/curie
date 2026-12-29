@@ -4,6 +4,7 @@ import { C, R } from "../../tokens";
 import { Card, Chip, Dot, EmptyState, Notice, TeamEyebrow } from "../../primitives";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
+import { CostPerMergedPullRequestCard } from "./WorkCostCard";
 import { WaitingLink } from "./WiredFactoryOnItsOwn";
 import { ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
 import { useFactoryAgent } from "./useFactoryAgent";
@@ -119,6 +120,7 @@ export function WiredWork() {
           </select>
         ) : null}
       </div>
+      <CostPerMergedPullRequestCard />
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <strong style={{ color: C.text, fontSize: 13 }}>All work</strong>

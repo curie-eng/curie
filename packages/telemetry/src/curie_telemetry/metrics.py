@@ -638,6 +638,7 @@ _HTTP_OPERATIONS = [
     "/schedules/{agent}/{name}/resume",
     "/work-items",
     "/work-items/completion-contract",
+    "/work-items/cost-summary",
     "/work-items/issue-read",
     "/work-items/questions",
     "/work-items/rule-proposal",

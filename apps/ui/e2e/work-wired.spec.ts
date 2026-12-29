@@ -77,6 +77,16 @@ const ITEMS = [
   item(207, "cancelled", { requests: [request("cancelled", "issue_cancelled")] }),
 ];
 
+const COST_SUMMARY = {
+  days: 30,
+  tickets: 30,
+  pull_requests: 16,
+  merged_pull_requests: 10,
+  total_estimated_cost_usd: "92.00",
+  average_per_merged_pull_request_usd: "9.20",
+  incomplete_cost_tickets: 0,
+};
+
 async function stubWork(
   page: Page,
   items: Array<Record<string, unknown>> = ITEMS,
@@ -84,17 +94,23 @@ async function stubWork(
 ) {
   await page.route(/\/api\/agents(\?.*)?$/, (route) => route.fulfill(json(200, [AGENT])));
   await page.route(/\/api\/work-items(\?.*)?$/, (route) => route.fulfill(json(200, { items, limit: 200, truncated: false })));
+  await page.route(/\/api\/work-items\/cost-summary(\?.*)?$/, (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if ([...params.keys()].join(",") !== "days" || params.get("days") !== "30") {
+      return route.fulfill(json(400, { detail: "unexpected cost summary query" }));
+    }
+    return route.fulfill(json(200, COST_SUMMARY));
+  });
   await page.route(/\/api\/work-items\/[^/?]+\/usage(\?.*)?$/, (route) =>
     route.fulfill(json(200, { work_item_id: "wi-205", estimated_cost_usd: "2.50", cost_complete: true, models: [] })),
   );
-  await page.route(/\/api\/work-items\/[^/?]+(\?.*)?$/, async (route) => {
+  await page.route(/\/api\/work-items\/(?!cost-summary(?:\?|$))[^/?]+(\?.*)?$/, async (route) => {
     if (options.detailDelay) await new Promise((resolve) => setTimeout(resolve, options.detailDelay));
     if (options.detailStatus) return route.fulfill(json(options.detailStatus, { detail: "failed" }));
     const id = new URL(route.request().url()).pathname.split("/").pop();
     return route.fulfill(json(200, items.find((i) => i.id === id) ?? items[0]));
   });
 }
-
 const MANY_ITEMS = Array.from({ length: 28 }, (_, i) => item(300 + i, "queued", { requests: [request("queued", null)] }));
 const LAST_ITEM_TITLE = "Item 300 (queued)";
 
@@ -278,4 +294,17 @@ test("a missing detail notice is brought into view at 390px", async ({ page }) =
 
   await expect(page.getByText("This work item no longer exists.")).toBeInViewport();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("the Work page shows the cost per merged pull request card", async ({ page }) => {
+  await stubWork(page);
+  await openWork(page);
+
+  const card = page.getByTestId("work-cost-card");
+  await expect(card).toBeVisible();
+  await expect(card.getByText("Cost per merged pull request")).toBeVisible();
+  await expect(card.getByText("Estimated")).toBeVisible();
+  await expect(card.getByTestId("work-cost-summary")).toHaveText(
+    "About $9.20 per merged pull request. $92.00 for 30 tickets. 16 pull requests, 10 merged.",
+  );
 });

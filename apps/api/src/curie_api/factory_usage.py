@@ -21,17 +21,18 @@ import time
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, case, func, or_, select, union_all
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from curie_api.schemas.workitems import (
+    WorkItemCostSummaryOut,
     WorkItemUsageModel,
     WorkItemUsageOut,
     WorkItemUsagePriceSource,
@@ -40,7 +41,12 @@ from curie_api.schemas.workitems import (
 )
 
 from .config import get_settings
-from .models import ExecutionRequest, ExecutionRequestModelUsage
+from .models import (
+    ExecutionRequest,
+    ExecutionRequestModelUsage,
+    ThreadPublicationLineage,
+    WorkItem,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -418,6 +424,226 @@ def _rollup_usage(
             WorkItemUsagePriceSource(source=source, as_of=as_of)
             for source, as_of in sorted(sources.items())
         ],
+    )
+
+
+async def cost_summary(
+    session: AsyncSession,
+    *,
+    days: int,
+    tenant_id: uuid.UUID | None = None,
+) -> WorkItemCostSummaryOut:
+    """Cost per merged pull request over the last ``days`` days (#6515).
+
+    A ticket belongs to the period in which its first run was admitted; every
+    later run of that ticket counts with it. The figures are aggregated in SQL
+    for the whole period, never from a page's loaded list. Pull requests are
+    resolved the same way ``workitem_outcomes._pick_lineage`` resolves them, so
+    an older ticket without a linked lineage still counts its conversation's
+    pull request. Each pull request counts once. A ticket with no usage rows is
+    retained at zero cost; a started request with no usage rows or an unpriced
+    nonzero usage row makes its ticket incomplete.
+    """
+
+    now = cast(
+        datetime,
+        (await session.execute(select(func.clock_timestamp()))).scalar_one(),
+    )
+    cutoff = now - timedelta(days=days)
+
+    first_runs = (
+        select(
+            ExecutionRequest.work_item_id.label("work_item_id"),
+            func.min(ExecutionRequest.created_at).label("first_admitted_at"),
+        )
+        .group_by(ExecutionRequest.work_item_id)
+        .subquery()
+    )
+    period_query = (
+        select(
+            WorkItem.id.label("work_item_id"),
+            WorkItem.agent_id.label("agent_id"),
+            WorkItem.conversation_id.label("conversation_id"),
+            WorkItem.repository_path.label("repository_path"),
+            WorkItem.publication_lineage_id.label("lineage_id"),
+        )
+        .join(first_runs, first_runs.c.work_item_id == WorkItem.id)
+        .where(
+            first_runs.c.first_admitted_at >= cutoff,
+            first_runs.c.first_admitted_at <= now,
+        )
+    )
+    if tenant_id is not None:
+        period_query = period_query.where(WorkItem.tenant_id == tenant_id)
+    period = period_query.subquery()
+
+    linked_lineages = (
+        select(
+            period.c.work_item_id.label("work_item_id"),
+            ThreadPublicationLineage.id.label("lineage_id"),
+        )
+        .join(ThreadPublicationLineage, ThreadPublicationLineage.id == period.c.lineage_id)
+        .where(period.c.lineage_id.is_not(None))
+        .subquery()
+    )
+    unlinked_ranked = (
+        select(
+            period.c.work_item_id.label("work_item_id"),
+            ThreadPublicationLineage.id.label("lineage_id"),
+            func.row_number()
+            .over(
+                partition_by=period.c.work_item_id,
+                order_by=(
+                    case((ThreadPublicationLineage.status == "open", 1), else_=0).desc(),
+                    ThreadPublicationLineage.created_at.desc(),
+                    ThreadPublicationLineage.id.desc(),
+                ),
+            )
+            .label("rank"),
+        )
+        .join(
+            ThreadPublicationLineage,
+            and_(
+                ThreadPublicationLineage.agent_id == period.c.agent_id,
+                ThreadPublicationLineage.conversation_id == period.c.conversation_id,
+                func.lower(ThreadPublicationLineage.repo_full_name)
+                == func.lower(period.c.repository_path),
+            ),
+        )
+        .where(period.c.lineage_id.is_(None))
+        .subquery()
+    )
+    unlinked_lineages = (
+        select(
+            unlinked_ranked.c.work_item_id.label("work_item_id"),
+            unlinked_ranked.c.lineage_id.label("lineage_id"),
+        )
+        .where(unlinked_ranked.c.rank == 1)
+        .subquery()
+    )
+    resolved = union_all(
+        select(linked_lineages.c.work_item_id, linked_lineages.c.lineage_id),
+        select(unlinked_lineages.c.work_item_id, unlinked_lineages.c.lineage_id),
+    ).subquery()
+
+    counts = (
+        select(
+            func.count(period.c.work_item_id).label("tickets"),
+            func.count(func.distinct(resolved.c.lineage_id))
+            .filter(ThreadPublicationLineage.pr_number.is_not(None))
+            .label("pull_requests"),
+            func.count(func.distinct(resolved.c.lineage_id))
+            .filter(
+                and_(
+                    ThreadPublicationLineage.pr_number.is_not(None),
+                    ThreadPublicationLineage.status == "merged",
+                )
+            )
+            .label("merged"),
+        )
+        .select_from(period)
+        .outerjoin(resolved, resolved.c.work_item_id == period.c.work_item_id)
+        .outerjoin(
+            ThreadPublicationLineage,
+            ThreadPublicationLineage.id == resolved.c.lineage_id,
+        )
+        .subquery()
+    )
+
+    tokens = (
+        ExecutionRequestModelUsage.input_tokens
+        + ExecutionRequestModelUsage.cached_input_tokens
+        + ExecutionRequestModelUsage.cache_write_tokens
+        + ExecutionRequestModelUsage.output_tokens
+    )
+    per_request = (
+        select(
+            ExecutionRequest.id.label("request_id"),
+            ExecutionRequest.work_item_id.label("work_item_id"),
+            ExecutionRequest.started_at.label("started_at"),
+            ExecutionRequest.execution_kind.label("execution_kind"),
+            func.coalesce(func.sum(ExecutionRequestModelUsage.estimated_cost_usd), 0).label("cost"),
+            func.count(ExecutionRequestModelUsage.id).label("usage_rows"),
+            func.coalesce(
+                func.bool_or(
+                    and_(
+                        ExecutionRequestModelUsage.estimated_cost_usd.is_(None),
+                        tokens > 0,
+                    )
+                ),
+                False,
+            ).label("unpriced"),
+        )
+        .join(period, period.c.work_item_id == ExecutionRequest.work_item_id)
+        .outerjoin(
+            ExecutionRequestModelUsage,
+            ExecutionRequestModelUsage.execution_request_id == ExecutionRequest.id,
+        )
+        .group_by(
+            ExecutionRequest.id,
+            ExecutionRequest.work_item_id,
+            ExecutionRequest.started_at,
+            ExecutionRequest.execution_kind,
+        )
+        .subquery()
+    )
+    per_item = (
+        select(
+            per_request.c.work_item_id.label("work_item_id"),
+            func.sum(per_request.c.cost).label("cost"),
+            func.bool_or(
+                or_(
+                    per_request.c.unpriced,
+                    and_(
+                        per_request.c.started_at.is_not(None),
+                        per_request.c.usage_rows == 0,
+                        # A publication-recovery run never opens a model turn.
+                        per_request.c.execution_kind != "publication_recovery",
+                    ),
+                )
+            ).label("incomplete"),
+        )
+        .group_by(per_request.c.work_item_id)
+        .subquery()
+    )
+    totals = (
+        select(
+            func.coalesce(func.sum(per_item.c.cost), 0).label("total"),
+            func.count(per_item.c.work_item_id)
+            .filter(per_item.c.incomplete.is_(True))
+            .label("incomplete"),
+        ).subquery()
+    )
+    row = (
+        await session.execute(
+            select(
+                counts.c.tickets,
+                counts.c.pull_requests,
+                counts.c.merged,
+                totals.c.total,
+                totals.c.incomplete,
+            )
+            .select_from(counts, totals)
+        )
+    ).one()
+    tickets = int(row[0] or 0)
+    pull_requests = int(row[1] or 0)
+    merged = int(row[2] or 0)
+    total = Decimal(row[3] or 0)
+    incomplete = int(row[4] or 0)
+    average: Decimal | None = None
+    if merged > 0:
+        average = (total / Decimal(merged)).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    return WorkItemCostSummaryOut(
+        days=days,
+        tickets=tickets,
+        pull_requests=pull_requests,
+        merged_pull_requests=merged,
+        total_estimated_cost_usd=total,
+        average_per_merged_pull_request_usd=average,
+        incomplete_cost_tickets=incomplete,
     )
 
 

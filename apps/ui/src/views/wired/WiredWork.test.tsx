@@ -1,12 +1,24 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
 import { StoreProvider } from "../../state/store";
 import { WiredProvider } from "../../state/wired";
+import { TeamProvider } from "../../state/team";
 import { WiredWork } from "./WiredWork";
-import { getAgents, getWorkItem, getWorkItemUsage, listWorkItems, type AgentOut, type WorkItemOutcome } from "../../api/client";
+import {
+  getAgents,
+  getWorkItem,
+  getWorkItemCostSummary,
+  getWorkItemUsage,
+  listCoworkerTeams,
+  listWorkItems,
+  type AgentOut,
+  type CoworkerTeam,
+  type WorkItemCostSummary,
+  type WorkItemOutcome,
+} from "../../api/client";
 
 vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
@@ -17,6 +29,8 @@ vi.mock("../../api/client", async (importOriginal) => {
     listWorkItems: vi.fn(),
     getWorkItem: vi.fn(),
     getWorkItemUsage: vi.fn(),
+    getWorkItemCostSummary: vi.fn(),
+    listCoworkerTeams: vi.fn(),
   };
 });
 vi.mock("./WorkItemDecisionCard", () => ({
@@ -36,6 +50,43 @@ const typedExtra = (work_type: WorkType, level: number | null = 2) => ({
 });
 
 const AGENTS = [{ id: "ag-1", name: "factory", channels: [], model: null, created_at: "2026-09-01T00:00:00Z" }] as unknown as AgentOut[];
+
+const TEAM = {
+  id: "team-1",
+  tenant_id: "tenant-1",
+  slug: "alpha-1234",
+  name: "Alpha",
+  description: "",
+  owners: [],
+  scopes: [],
+  members: [{ agent_id: "ag-1", agent_name: "factory", assigned_at: "2026-12-01T00:00:00Z" }],
+  memory_scope_key: "team:team-1",
+  default_autonomy_level: 2,
+  default_question_policy: "",
+  work_types: [],
+  levels: [],
+  always_ask: "",
+  answer_surfaces: ["console"],
+  version: 1,
+  policy_version: 1,
+  created_at: "2026-12-01T00:00:00Z",
+  updated_by: null,
+  updated_at: null,
+} as unknown as CoworkerTeam;
+
+const SUMMARY: WorkItemCostSummary = {
+  days: 30,
+  tickets: 30,
+  pull_requests: 16,
+  merged_pull_requests: 10,
+  total_estimated_cost_usd: "92.00",
+  average_per_merged_pull_request_usd: "9.20",
+  incomplete_cost_tickets: 0,
+};
+
+function summary(over: Partial<WorkItemCostSummary> = {}): WorkItemCostSummary {
+  return { ...SUMMARY, ...over };
+}
 
 function outcome(id: string, state: State, extra: Record<string, unknown> = {}): WorkItemOutcome {
   return {
@@ -91,6 +142,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(getAgents).mockResolvedValue(AGENTS);
   vi.mocked(getWorkItemUsage).mockResolvedValue({ models: [], estimated_cost_usd: "0", cost_complete: true } as never);
+  vi.mocked(getWorkItemCostSummary).mockResolvedValue(SUMMARY);
+  vi.mocked(listCoworkerTeams).mockResolvedValue([]);
 });
 
 const lane = (id: string) => screen.getByTestId(`work-lane-${id}`);
@@ -353,6 +406,159 @@ describe("WiredWork", () => {
       expect(screen.getByTestId("work-intake-type")).toHaveTextContent("Selected issue");
       expect(screen.getByTestId("work-intake-level")).toHaveTextContent("Level 0");
       expect(within(detail).getByRole("link", { name: /acme\/app/ })).toHaveAttribute("href", "https://example.test/wi-7");
+    });
+  });
+
+  describe("cost per merged pull request", () => {
+    function wrapperWithTeam() {
+      const Base = wrapper();
+      return function Wrapper({ children }: PropsWithChildren) {
+        return (
+          <Base>
+            <TeamProvider>{children}</TeamProvider>
+          </Base>
+        );
+      };
+    }
+
+    it("shows the average, total and counts with the Estimated label", async () => {
+      serve([outcome("wi-1", "queued")]);
+      render(<WiredWork />, { wrapper: wrapper() });
+      const card = await screen.findByTestId("work-cost-card");
+      expect(within(card).getByText("Cost per merged pull request")).toBeInTheDocument();
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "About $9.20 per merged pull request. $92.00 for 30 tickets. 16 pull requests, 10 merged.",
+        ),
+      );
+      expect(within(card).getByText("Estimated")).toBeInTheDocument();
+      expect(getWorkItemCostSummary).toHaveBeenCalledWith(30);
+    });
+
+    it("shows the total and says no merged pull requests yet without a per-PR figure", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({ merged_pull_requests: 0, average_per_merged_pull_request_usd: null }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "No merged pull requests yet. $92.00 for 30 tickets. 16 pull requests, 0 merged.",
+        ),
+      );
+      const text = screen.getByTestId("work-cost-summary");
+      expect(text.textContent).not.toMatch(/About .* per merged pull request/);
+      expect(text.textContent).not.toMatch(/\$0\.00 per merged pull request/);
+    });
+
+    it("keeps At least and the incomplete count beside no merged pull requests yet", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({
+          merged_pull_requests: 0,
+          average_per_merged_pull_request_usd: null,
+          incomplete_cost_tickets: 2,
+        }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "No merged pull requests yet. At least $92.00 for 30 tickets. 16 pull requests, 0 merged. 2 tickets have incomplete cost.",
+        ),
+      );
+    });
+
+    it("suppresses a zero-looking per-PR average even when pull requests merged", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({
+          tickets: 2,
+          pull_requests: 2,
+          merged_pull_requests: 2,
+          total_estimated_cost_usd: "0.00",
+          average_per_merged_pull_request_usd: "0.00",
+          incomplete_cost_tickets: 2,
+        }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "At least $0.00 for 2 tickets. 2 pull requests, 2 merged. 2 tickets have incomplete cost.",
+        ),
+      );
+      expect(screen.getByTestId("work-cost-summary").textContent).not.toContain(
+        "per merged pull request",
+      );
+    });
+
+    it("rounds the total with decimal half-up like the API average", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({
+          tickets: 1,
+          pull_requests: 1,
+          merged_pull_requests: 1,
+          total_estimated_cost_usd: "1.005000",
+          average_per_merged_pull_request_usd: "1.01",
+          incomplete_cost_tickets: 0,
+        }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "About $1.01 per merged pull request. $1.01 for 1 ticket. 1 pull request, 1 merged.",
+        ),
+      );
+    });
+
+    it("says cost is not available right now when the summary fails, never $0", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockRejectedValue(new Error("summary unavailable"));
+      render(<WiredWork />, { wrapper: wrapper() });
+      expect(await screen.findByText("Cost is not available right now")).toBeInTheDocument();
+      expect(
+        within(screen.getByTestId("work-cost-card")).getByText("Estimated"),
+      ).toBeInTheDocument();
+      expect(screen.getByTestId("work-cost-card").textContent).not.toMatch(/\$0/);
+    });
+
+    it("says cost is not available right now when the fetch is paused offline with no cache", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockReturnValue(new Promise(() => {}));
+      onlineManager.setOnline(false);
+      const view = render(<WiredWork />, { wrapper: wrapper() });
+      try {
+        expect(await screen.findByText("Cost is not available right now")).toBeInTheDocument();
+        expect(
+          within(screen.getByTestId("work-cost-card")).getByText("Estimated"),
+        ).toBeInTheDocument();
+      } finally {
+        view.unmount();
+        onlineManager.setOnline(true);
+      }
+    });
+
+    it("still shows the global summary with an active team and when the team lookup fails", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(listCoworkerTeams).mockResolvedValue([TEAM]);
+      const first = render(<WiredWork />, { wrapper: wrapperWithTeam() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "About $9.20 per merged pull request. $92.00 for 30 tickets. 16 pull requests, 10 merged.",
+        ),
+      );
+      expect(getWorkItemCostSummary).toHaveBeenLastCalledWith(30);
+      first.unmount();
+
+      vi.mocked(listCoworkerTeams).mockRejectedValue(new Error("team lookup failed"));
+      render(<WiredWork />, { wrapper: wrapperWithTeam() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "About $9.20 per merged pull request. $92.00 for 30 tickets. 16 pull requests, 10 merged.",
+        ),
+      );
+      expect(screen.queryByText("Cost is not available right now")).toBeNull();
+      expect(getWorkItemCostSummary).toHaveBeenLastCalledWith(30);
     });
   });
 });
