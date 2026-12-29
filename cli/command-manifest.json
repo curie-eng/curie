@@ -3375,7 +3375,7 @@
           "name": "observability",
           "subcommands": [
             {
-              "about": "List recent runs, newest first",
+              "about": "List runs from the last 7 days, newest first.",
               "args": [
                 {
                   "default_values": [
@@ -6201,7 +6201,7 @@
           "name": "observability",
           "subcommands": [
             {
-              "about": "List recent runs, newest first",
+              "about": "List runs from the last 7 days, newest first.",
               "args": [
                 {
                   "default_values": [
