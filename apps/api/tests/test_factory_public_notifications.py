@@ -118,11 +118,16 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     ready = [
         c
         for c in stack.slack.thread_posts(stack.factory_token, root)
-        if "ready for review" in c.text
+        if "ready for you to review" in c.text
     ]
     assert len(ready) == 1
     assert f"<@{requester.slack_user}>" in ready[0].text and url in ready[0].text
-    assert HEAD[:12] in ready[0].text and "pending" in ready[0].text
+    # The checks belong to the card, which later updates keep current.
+    card = stack.slack.thread_posts(stack.factory_token, root)[0].response["ts"]
+    assert any(
+        HEAD[:12] in edit.haystack and "pending" in edit.haystack
+        for edit in stack.slack.edits_of(card)
+    )
 
     stack.github.check_conclusion = "success"
     _rows(
@@ -142,7 +147,7 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     roots = stack.slack.roots(stack.factory_token)
     assert len(roots) == 2 and roots[1].response["ts"] != root
     failure_replies = stack.slack.thread_posts(stack.factory_token, roots[1].response["ts"])
-    failures = [c.text for c in failure_replies if "needs a person" in c.text.lower()]
+    failures = [c.text for c in failure_replies if "needs your help" in c.text.lower()]
     assert len(failures) == 1 and "<@" not in failures[0]
     assert _rows(
         "SELECT id FROM curie.execution_requests WHERE work_item_id=:item", {"item": failed_item}
@@ -168,7 +173,12 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     messages = [c for c in stack.slack.calls if c.method in {"chat.postMessage", "chat.update"}]
     assert all(c.params.get("channel") == CHANNEL and marker not in c.haystack for c in messages)
     assert (
-        sum("ready for review" in c.text for c in messages if c.method == "chat.postMessage") == 1
+        sum(
+            "ready for you to review" in c.text
+            for c in messages
+            if c.method == "chat.postMessage"
+        )
+        == 1
     )
     assert not any(c.method == "conversations.open" for c in stack.slack.calls)
     assert [c for c in messages if "<@" in c.haystack] == ready
@@ -205,8 +215,11 @@ def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
         if "It stopped" in c.text
     ]
     assert stop == (
-        "This run needs a person. It stopped while implementing: the run ended without a result.\n"
-        f"Details and next step: https://github.com/{REPO}/issues/{ticket['number']}\n"
-        f"PR #{pr} https://github.com/{REPO}/pull/{pr} (checks: failure on {HEAD[:12]})"
+        "This run needs your help to continue.\n"
+        "It stopped while writing the change. "
+        "An internal error ended the run before it had a result.\n"
+        f"The pull request is still open: https://github.com/{REPO}/pull/{pr}\n"
+        "Please see the ticket for the details and a suggested next step:\n"
+        f"https://github.com/{REPO}/issues/{ticket['number']}"
     )
     assert all(marker not in c.haystack for c in stack.slack.calls)

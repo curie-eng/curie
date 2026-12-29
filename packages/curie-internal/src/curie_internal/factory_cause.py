@@ -191,7 +191,61 @@ def cause_text(cause: str) -> str:
     return _CAUSE_TEXT.get(cause, "the run stopped for a reason Curie did not recognize.")
 
 
-def cause_text_off_ticket(cause: str) -> str:
-    """``cause_text`` for a message outside the ticket, whose "below" lines are on the ticket."""
+# The same causes for a Slack notice, which says what happened, then what to do,
+# then gives the link. Only the causes with something clearer to say are here.
+_NOTICE_TEXT = {
+    "no_pull_request": "There's no pull request yet.",
+    "model_credit_exhausted": (
+        "This may clear up by itself once other runs finish. If it happens again, please add "
+        "credits or raise the key's limit."
+    ),
+    "model_rate_limited": "This may clear up by itself after a while.",
+    "runner_failed": "An internal error ended the run before it had a result.",
+    "runner_timeout": "It reached the time limit before it finished.",
+    "execution_deadline": "It reached the time limit before it finished.",
+    "budget_exceeded": "It reached its budget before it finished.",
+    "ci_failed": "The pull request is open, but some checks still fail after 3 rounds of fixes.",
+    "ci_timeout": "The pull request is open, but its checks did not finish in time.",
+    "ci_unverified": "The pull request is open, but its checks could not be confirmed.",
+    "ci_fix_unpublished": (
+        "The pull request is open, but a failing check could not be fixed automatically."
+    ),
+    "merge_conflict": "The pull request is open, but it conflicts with its base branch.",
+    "question_rounds_exhausted": (
+        "All three rounds of questions are used, and the ticket still needs more detail."
+    ),
+}
+# The first line of a notice, when it is not the general one.
+NOTICE_HEADLINES = {
+    "model_credit_exhausted": "This run is paused because the model account is low on credit.",
+    "model_rate_limited": "This run is paused because the model provider is limiting requests.",
+}
+_RESTART = (
+    "To restart, please remove the factory label from the ticket and add it back. The run will "
+    "start from the beginning"
+)
+# What to do on the ticket, and what to do on the pull request, without the final
+# punctuation: a link follows when the message may show one.
+NOTICE_TICKET_ASKS = {
+    "model_credit_exhausted": _RESTART,
+    "model_rate_limited": _RESTART,
+    "question_rounds_exhausted": (
+        "Please add the missing details to the ticket, then add the factory label again"
+    ),
+}
+NOTICE_PULL_REQUEST_ASKS = {
+    "ci_failed": "Please take a look at the pull request",
+    "ci_timeout": "Please take a look at the pull request",
+    "ci_unverified": "Please check them before you merge the pull request",
+    "ci_fix_unpublished": "Please take a look at the pull request",
+    "merge_conflict": "Please resolve the conflict on the pull request",
+}
 
-    return cause_text(cause).replace(" below", " on the ticket")
+
+def notice_cause_text(cause: str) -> str:
+    """What happened, for a Slack notice; the ticket's sentence when there is no clearer one."""
+
+    if cause in _NOTICE_TEXT:
+        return _NOTICE_TEXT[cause]
+    # Outside the ticket, "below" means the ticket.
+    return f"Reason: {cause_text(cause).replace(' below', ' on the ticket')}"

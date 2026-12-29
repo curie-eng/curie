@@ -8,7 +8,6 @@ from functools import partial
 
 import pytest
 from curie_api.config import get_settings
-from curie_internal.factory_cause import cause_text
 from curie_worker.factory_slack_progress import delivery_id_for
 
 from apps.api.tests.conftest import _disposable_db as _disposable_db
@@ -79,12 +78,14 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
     messages = stack.slack.thread_posts(stack.factory_token, root_ts)
     assert len(messages) == 2
-    assert any("needs a person" in m.text for m in messages)
+    assert any("needs your help" in m.text for m in messages)
     assert any(
-        "Implementing" in call.haystack
+        "In progress: writing the change." in call.haystack
         for call in stack.slack.calls
         if call.method == "chat.update"
     )
+    # A person can do nothing with the internal id, so no message shows it.
+    assert all(str(item) not in str(call.params.get("text")) for call in stack.slack.calls)
     assert all(marker not in call.haystack for call in stack.slack.calls)
     assert _rows("SELECT work_item_id FROM curie.factory_slack_threads") == []
     lineage, _ = stack.own_pull_request(item, 8012)
@@ -280,7 +281,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert finished.json()["terminal_cause"] == "questions_asked"
     assert stack.client.portal.call(run)
     edits = [call for call in stack.slack.calls if call.method == "chat.update"]
-    assert f"Factory run {item} is waiting on answers." in edits[-1].haystack
+    assert "There's a question for you." in edits[-1].haystack
 
     (row,) = _rows("SELECT version FROM curie.work_items WHERE id = :id", {"id": item})
     cancelled = stack.client.post(
@@ -292,7 +293,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert stack.client.portal.call(run)
     updates = [call for call in stack.slack.calls if call.method == "chat.update"]
     assert updates[-1].params["ts"] == edits[-1].params["ts"]
-    assert f"Factory run {item} is stopped." in updates[-1].haystack
+    assert "This run was cancelled" in updates[-1].haystack
 
 
 def _stopped_message(
@@ -323,7 +324,7 @@ def _stopped_message(
     stops = [
         message.text
         for message in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
-        if message.text.startswith("This run needs a person.")
+        if message.text.startswith("This run ")
     ]
     assert len(stops) == 1
     assert all(notes not in call.haystack for call in stack.slack.calls)
@@ -338,15 +339,18 @@ def test_public_stop_after_review_names_the_step_and_links_the_ticket(stack: Sta
         stack, 8021, "no_pull_request", "implement", "review_diff", "implement", "review_diff"
     )
     assert message == (
-        "This run needs a person. It stopped while reviewing changes: "
-        "the run ended without publishing a pull request.\n"
-        f"Details and next step: https://github.com/{REPO}/issues/8021"
+        "This run needs your help to continue.\n"
+        "It stopped during review, so there's no pull request yet.\n"
+        "Please see the ticket for the details and a suggested next step:\n"
+        f"https://github.com/{REPO}/issues/8021"
     )
 
 
 def test_public_stop_on_a_missing_tool_names_the_step(stack: Stack) -> None:
     message = _stopped_message(stack, 8022, "no_pull_request", "plan", "implement")
-    assert message.startswith("This run needs a person. It stopped while implementing: ")
+    assert message.startswith(
+        "This run needs your help to continue.\nIt stopped while writing the change, "
+    )
 
 
 def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
@@ -354,12 +358,13 @@ def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
 ) -> None:
     message = _stopped_message(stack, 8023, "model_credit_exhausted")
     assert message == (
-        f"This run needs a person. It stopped: {cause_text('model_credit_exhausted')}\n"
-        f"Details and next step: https://github.com/{REPO}/issues/8023"
+        "This run is paused because the model account is low on credit.\n"
+        "This may clear up by itself once other runs finish. If it happens again, please add "
+        "credits or raise the key's limit.\n"
+        "To restart, please remove the factory label from the ticket and add it back. "
+        "The run will start from the beginning:\n"
+        f"https://github.com/{REPO}/issues/8023"
     )
-    assert "may be temporary" in message
-    assert "remove the factory label and add it again" in message
-    assert "starts from the beginning" in message
 
 
 @pytest.mark.parametrize("break_read", [False, True], ids=["private", "unverifiable"])
@@ -373,9 +378,9 @@ def test_public_stop_for_a_restricted_repository_has_no_name_or_link(
         stack.github.visibility = "private"
     message = _stopped_message(stack, 8024, "no_pull_request", "implement")
     assert message == (
-        "This run needs a person. It stopped while implementing: "
-        "the run ended without publishing a pull request.\n"
-        "Details and next step are on the ticket."
+        "This run needs your help to continue.\n"
+        "It stopped while writing the change, so there's no pull request yet.\n"
+        "Please see the ticket for the details and a suggested next step."
     )
     assert REPO not in message and "http" not in message
 

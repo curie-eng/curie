@@ -25,9 +25,12 @@ from typing import Final, Literal
 
 from channel_protocol import MESSAGE_VERSION, MessageLink, OutboundMessage
 from curie_internal.factory_cause import (
+    NOTICE_HEADLINES,
+    NOTICE_PULL_REQUEST_ASKS,
+    NOTICE_TICKET_ASKS,
     PERSONAL_RESUME_STEPS,
     cause_text,
-    cause_text_off_ticket,
+    notice_cause_text,
 )
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
@@ -48,6 +51,8 @@ _MARKS: Final[dict[str, str]] = {
 }
 # A Slack user id as the dispatcher verified it; anything else is not mentioned.
 _SLACK_USER: Final = re.compile(r"^[UW][A-Z0-9]{2,}$")
+_NEEDS_HELP: Final = "This run needs your help to continue."
+_SEE_TICKET: Final = "Please see the ticket for the details and a suggested next step"
 _NEEDS_A_PERSON: Final = frozenset({"failed", "expired"})
 
 
@@ -322,49 +327,77 @@ def starting_text(subject: CardSubject) -> str:
     return f"Factory run starting: {escaped(subject.issue_label)} {title}".strip()
 
 
+def _ask(line: str, url: str) -> str:
+    """A request, with its link on the next line when the message may show one."""
+
+    return f"{line}:\n{escaped(url)}" if url else f"{line}."
+
+
+def _stop_notice(cause: str, *, where: str = "", issue_url: str = "", pull_url: str = "") -> str:
+    """What happened to a stopped run, what to do, and the link to do it."""
+
+    happened = notice_cause_text(cause)
+    general = cause not in NOTICE_HEADLINES and cause not in NOTICE_PULL_REQUEST_ASKS
+    if general and where:
+        if cause == "no_pull_request" and not pull_url:
+            happened = f"It stopped {where}, so there's no pull request yet."
+        elif cause == "no_pull_request":
+            happened = f"It stopped {where}."
+        else:
+            happened = f"It stopped {where}. {happened}"
+    lines = [NOTICE_HEADLINES.get(cause, _NEEDS_HELP), escaped(happened)]
+    if pull_url and cause in NOTICE_PULL_REQUEST_ASKS:
+        lines.append(_ask(NOTICE_PULL_REQUEST_ASKS[cause], pull_url))
+        return "\n".join(lines)
+    if pull_url:
+        lines.append(f"The pull request is still open: {escaped(pull_url)}")
+    lines.append(_ask(NOTICE_TICKET_ASKS.get(cause, _SEE_TICKET), issue_url))
+    return "\n".join(lines)
+
+
 def needs_person_text(user: str | None, cause: str | None) -> str:
     """The one notify reply for a request that needs a person."""
 
-    sentence = escaped(cause_text(str(cause or "")))
     who = mention(user)
-    if who is None:
-        return f"This run needs you: {sentence}"
-    return f"{who} this run needs you: {sentence}"
+    notice = _stop_notice(str(cause or ""))
+    return f"{who} {notice}" if who else notice
 
 
 def public_stop_text(
-    phase: str | None, loop_round: int | None, cause: str | None, *, issue_url: str, pull: str
+    phase: str | None,
+    loop_round: int | None,
+    cause: str | None,
+    *,
+    issue_url: str,
+    pull_url: str,
 ) -> str:
     """Why a public run stopped, from its last reported step and its recorded cause only.
 
-    ``issue_url`` and ``pull`` are set only for a repository the API verified as
-    shareable. Without them the message names no repository and carries no URL.
+    ``issue_url`` and ``pull_url`` are set only for a repository the API verified
+    as shareable. Without them the message names no repository and carries no URL.
     """
 
-    stage = _PUBLIC_STAGES.get(phase or "")
-    where = f" while {stage[0].lower()}{stage[1:]}" if stage else ""
-    if stage and loop_round is not None:
+    _, where = _PUBLIC_STAGES.get(phase or "", ("", ""))
+    if where and loop_round is not None:
         where += f" (round {loop_round})"
-    sentence = escaped(cause_text_off_ticket(str(cause or "")))
-    ticket = (
-        f"Details and next step: {escaped(issue_url)}"
-        if issue_url
-        else "Details and next step are on the ticket."
-    )
-    lines = [f"This run needs a person. It stopped{where}: {sentence}", ticket]
-    if pull:
-        lines.append(pull)
-    return "\n".join(lines)
+    return _stop_notice(str(cause or ""), where=where, issue_url=issue_url, pull_url=pull_url)
+
+
+def question_text(user: str | None, issue_url: str = "") -> str:
+    """The one notify reply for a request that asked questions on its ticket."""
+
+    who = mention(user)
+    ask = _ask("Please answer it there, and the work will continue", issue_url)
+    notice = f"There's a question for you on this ticket.\n{ask}"
+    return f"{who} {notice}" if who else notice
 
 
 def ready_text(user: str | None, url: str) -> str:
     """The one notify reply for a request whose pull request is open."""
 
     who = mention(user)
-    shown = escaped(url)
-    if who is None:
-        return f"Your pull request is ready for review: {shown}"
-    return f"{who} your pull request is ready for review: {shown}"
+    notice = _ask("The pull request is ready for you to review", url)
+    return f"{who} {notice}" if who else notice
 
 
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
@@ -386,18 +419,31 @@ def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
     return tuple(reports)
 
 
+# Each phase twice: to follow "In progress:", and to follow "It stopped".
 _PUBLIC_STAGES = {
-    "read_issue": "Reading the issue",
-    "investigate": "Investigating",
-    "pin_criteria": "Planning",
-    "plan_review": "Reviewing the plan",
-    "failing_test": "Testing",
-    "plan": "Planning",
-    "implement": "Implementing",
-    "review_diff": "Reviewing changes",
-    "test": "Testing",
-    "publish": "Publishing",
-    "wait_ci": "Waiting for checks",
+    "read_issue": ("reading the ticket", "while reading the ticket"),
+    "investigate": ("investigating the problem", "while investigating the problem"),
+    "pin_criteria": ("planning", "during planning"),
+    "plan_review": ("reviewing the plan", "during the plan review"),
+    "failing_test": ("writing a test", "while writing a test"),
+    "plan": ("planning", "during planning"),
+    "implement": ("writing the change", "while writing the change"),
+    "review_diff": ("reviewing the change", "during review"),
+    "test": ("testing", "during testing"),
+    "publish": ("opening the pull request", "while opening the pull request"),
+    "wait_ci": ("waiting for the checks", "while waiting for the checks"),
+}
+PUBLIC_STARTING_TEXT: Final = (
+    "Work on this ticket has started. You'll get a message here when the pull request is ready, "
+    "or if your help is needed."
+)
+_PUBLIC_LINES: dict[str, str] = {
+    "starting": PUBLIC_STARTING_TEXT,
+    "working": "In progress.",
+    "needs a person": "Paused. Please see the message below.",
+    "finished": "Finished.",
+    "stopped": "This run was cancelled. There's nothing you need to do.",
+    "waiting on answers": "There's a question for you. Please see the message below.",
 }
 _PUBLIC_STATES: dict[str, CardState] = {
     "queued": "starting",
@@ -411,7 +457,6 @@ _PUBLIC_STATES: dict[str, CardState] = {
 
 
 def render_public_card(
-    run: str,
     status: str,
     phase: str | None,
     publication: str,
@@ -424,12 +469,11 @@ def render_public_card(
         if status == "completed"
         else _PUBLIC_STATES.get(status, "working")
     )
-    outcome = state if state == "needs a person" else f"is {state}"
-    lines = [f"Factory run {run} {outcome}."]
+    doing, _ = _PUBLIC_STAGES.get(phase or "", ("", ""))
+    working = state == "working" and doing
+    lines = [f"In progress: {doing}." if working else _PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
-    if phase is not None and phase in _PUBLIC_STAGES:
-        lines.append(_PUBLIC_STAGES[phase])
     if publication:
         lines.append(publication)
     message = OutboundMessage(version=MESSAGE_VERSION, text="\n".join(lines))
@@ -437,6 +481,7 @@ def render_public_card(
 
 
 __all__ = [
+    "PUBLIC_STARTING_TEXT",
     "CardRender",
     "CardReport",
     "CardRequest",
@@ -448,6 +493,7 @@ __all__ = [
     "mention",
     "needs_person_text",
     "public_stop_text",
+    "question_text",
     "ready_text",
     "render_card",
     "render_public_card",
