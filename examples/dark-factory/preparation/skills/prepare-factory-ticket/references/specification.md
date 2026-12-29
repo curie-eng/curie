@@ -1,20 +1,25 @@
 # Factory specification preparation reference
 
 This packaged reference supports readiness review and offline drafting. Review
-existing material for substance, not template conformance. The seven-section
-format is the default for new drafts without an established source format.
-Neither format review nor a prior authoring skill establishes deployment readiness.
-This reference supplies no parser or connected deployment validator.
+existing material for substance, not template conformance. New or materially
+revised tickets follow [ticket-text.md](ticket-text.md) and the seven-section
+contract below, with every required section visible. Only a sufficient, unchanged
+existing ticket keeps a noncanonical body as-is. Neither format review nor a prior
+authoring skill establishes deployment readiness. This reference supplies no
+parser or connected deployment validator.
 
 ## Existing material
 
 Preserve the source structure, wording and criterion identifiers when requirements,
 scope, decisions, base, prerequisites and verification are sufficiently clear,
 except for a developer-requested, fully reviewed priority-order revision.
-These facts may be conveyed by existing sections, links to accessible repository
-material and repository evidence recorded in the local report. Literal canonical
-headings, consecutive numbering and `Verified by:` or `Runs in:` fields are not
-required in an existing issue. A missing heading is not a missing requirement.
+A sufficient, unchanged existing ticket keeps its source structure and exact
+title and body as-is; literal canonical headings, consecutive numbering and
+`Verified by:` or `Runs in:` fields are not required for it, and a missing
+heading is not a missing requirement. For a new or materially revised ticket,
+follow [ticket-text.md](ticket-text.md) and carry the source wording, decisions
+and criterion identifiers into the seven required visible sections instead of
+dropping them to fit the template.
 
 Assess every criterion with the feasibility procedure below. Use existing
 criterion identifiers or stable local report IDs until a reviewed revision
@@ -39,27 +44,31 @@ defined in the skill before assigning numbers. For an existing issue, prepare a
 separate proposed canonical revision: move whole numbered items, keeping each
 item's full description, `Verified by:` and `Runs in:` fields together. Renumber
 consecutively; update every internal mention of a moved Decision or criterion,
-including the At a glance acceptance map and any prose referring to an item ID.
+including any prose referring to an item ID.
 Keep a complete old-to-new ID table in the local report. Verify the mapping and
 show the full revised body for developer review before any tracker write. A
 renumbering that cannot be checked against all references remains a local draft.
 
 For local plans or discussions, preserve their established organization where
-usable, but distinguish them from a published tracker issue. Draft a new issue or
-update a confirmed existing identity only with approval. If there is no usable
-source format, use the new-draft template below. For proposed splits, explain and
-review new child boundaries before producing child drafts.
+usable, but distinguish them from a published tracker issue. Every new or
+materially revised ticket follows [ticket-text.md](ticket-text.md) and the
+seven-section contract below. Draft a new issue or update a confirmed existing
+identity only with approval. Only a sufficient, unchanged existing ticket keeps
+its exact title and body. For proposed splits, explain and review new child
+boundaries before producing child drafts.
 
 ## New-draft template
 
-Use these seven headings exactly once, at Markdown level 2 or 3:
+New or materially revised tickets start with the title, `## In short` and
+`## What to build` from [ticket-text.md](ticket-text.md), then these seven
+required visible headings exactly once, at Markdown level 2 or 3:
 
 | Heading | Substantive content |
 |---|---|
 | Problem | Observed current behavior, desired outcome, affected users or callers and scope. |
 | Base | Intended base branch or ref and the inspected immutable commit SHA; distinguish checkout changes from that base. |
 | Blocked by | Actual prerequisite changes and their observed merge/base status. Use `None` only after checking. Proposed children use local identities, never fictional issue numbers. |
-| Decisions | Resolved behavioral and architectural choices, including relevant failure behavior and edge cases. Keep unresolved questions in the report and identify the affected draft text. |
+| Decisions | Resolved behavioral and architectural choices, including relevant failure behavior and edge cases, and each decision still open with a proposed default. Ask the developer before guessing; write "We don't know" only when they cannot answer. |
 | Preconditions | Required tools, services, permissions, packages, data and execution capabilities, with evidence or explicit unknown status. Use `None` only with a concrete basis. |
 | Acceptance criteria | Consecutively numbered observable outcomes, each with a concrete verification route and location. |
 | Out of scope | Explicit boundaries that preserve the agreed intent; exclusions require developer review. |

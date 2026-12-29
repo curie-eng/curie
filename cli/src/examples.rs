@@ -827,6 +827,14 @@ pub async fn install_sre_bot(opts: SreBotInstallOpts) -> Result<SreBotInstallRes
     Ok(SreBotInstallResult::Installed(Box::new(deployed)))
 }
 
+/// Digests of released `prepare-factory-ticket` trees that may upgrade.
+const PREPARE_FACTORY_TICKET_PREVIOUS_VERSIONS: &[&str] = &[
+    "b4c5b268d73dad0a010ccc51c04e9049fdb1b0516af1634f60d0834c962b3d85",
+    "123752a5668200fae36335d9488412fe96a29824121e539ae44935a40a86f800",
+    "86506ca4202f79be09f06d5c5df1d441b6c66a4784b3a8c5c91e20d51a1b058e",
+    "28b85d7b77958da7e454f4b5e90167ab6ade37209f29fa0d8de755810523d528",
+];
+
 /// Install all human-facing Curie workflows without factory execution assets.
 /// Bundle-owned paths select the payloads; the generic installer owns file safety.
 pub fn install_curie_skills(
@@ -838,10 +846,7 @@ pub fn install_curie_skills(
         (
             "preparation",
             "prepare-factory-ticket",
-            &[
-                "b4c5b268d73dad0a010ccc51c04e9049fdb1b0516af1634f60d0834c962b3d85",
-                "123752a5668200fae36335d9488412fe96a29824121e539ae44935a40a86f800",
-            ][..],
+            PREPARE_FACTORY_TICKET_PREVIOUS_VERSIONS,
         ),
         (
             "review",
@@ -999,6 +1004,10 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
     (
         "preparation/skills/prepare-factory-ticket/references/specification.md",
         include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/specification.md"),
+    ),
+    (
+        "preparation/skills/prepare-factory-ticket/references/ticket-text.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md"),
     ),
     (
         "environment/skills/factory-environment-setup/SKILL.md",
@@ -3944,6 +3953,19 @@ fn checked_add(left: u128, right: u128) -> Result<u128> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_factory_ticket_lists_both_released_upgrade_digests() {
+        for digest in [
+            "86506ca4202f79be09f06d5c5df1d441b6c66a4784b3a8c5c91e20d51a1b058e",
+            "28b85d7b77958da7e454f4b5e90167ab6ade37209f29fa0d8de755810523d528",
+        ] {
+            assert!(
+                PREPARE_FACTORY_TICKET_PREVIOUS_VERSIONS.contains(&digest),
+                "{digest} must upgrade an untouched released skill"
+            );
+        }
+    }
 
     #[test]
     fn external_provisioner_name_reads_both_quote_styles() {
