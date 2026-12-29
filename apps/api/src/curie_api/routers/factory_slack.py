@@ -16,8 +16,13 @@ from ..config import get_settings
 from ..deps import SessionDep
 from ..factory_slack import CodeHostUnavailable, steer
 from ..factory_slack_kickoff import kickoff
-from ..factory_slack_public import public_issue_reference, public_publication
+from ..factory_slack_public import (
+    public_issue_reference,
+    public_issue_title,
+    public_publication,
+)
 from ..factory_slack_voice import SlackVoice, VoiceUnavailable
+from ..forges.errors import ForgeError
 from ..schemas.workitems import (
     FactorySlackKickoffIn,
     FactorySlackKickoffOut,
@@ -159,3 +164,24 @@ async def get_public_issue(
 
     response.headers["Cache-Control"] = "no-store"
     return await public_issue_reference(session, work_item_id, settings=get_settings())
+
+
+@internal_router.get("/issue/{work_item_id}/title")
+async def get_public_issue_title(
+    work_item_id: uuid.UUID, request: Request, response: Response, session: SessionDep
+) -> dict[str, str]:
+    """The same issue facts with the issue's title, for a repository verified public now.
+
+    Empty when the title may not be shown. A code host that did not answer is
+    503, so the worker may ask again.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await public_issue_title(
+            session, work_item_id, settings=get_settings(), client=request.app.state.http_client
+        )
+    except ForgeError:
+        raise HTTPException(
+            503, {"code": "code_host_unavailable"}, headers={"Cache-Control": "no-store"}
+        ) from None

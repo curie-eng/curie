@@ -3,11 +3,13 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
     CardSubject,
     card_state,
+    inert_title,
     public_stop_text,
     question_text,
     render_card,
@@ -177,3 +179,25 @@ def test_a_question_names_the_place_to_answer() -> None:
         "<@U0EXAMPLE1> There's a question for you on this ticket.\n"
         f"Please answer it there, and the work will continue:\n{_ISSUE}"
     )
+
+
+@pytest.mark.parametrize(
+    ("title", "shown"),
+    [
+        ("Fix the greeting", "Fix the greeting"),
+        ("Prepare v0.18.7 (#42) for A & B", "Prepare v0.18.7 (#\u200b42) for A &amp; B"),
+        ("Match **/*.py", "Match *\u200b*/*.py"),
+        ("Rename main.py", "Rename main.\u200bpy"),
+        ("Two\r\nlines\tand\u2028more", "Two lines and more"),
+        ("<!channel> @here", "&lt;!channel&gt; @\u200bhere"),
+        ("[a](https://b.example)", "[a] (https:\u200b//b.\u200bexample)"),
+        # The hidden character must not shield the Markdown link from the escape.
+        ("[a]\u200b(b)", "[a] (b)"),
+        ("\u202egnp.exe", "gnp.\u200bexe"),
+        (" \u200b\u202e ", ""),
+        ("x" * 256, "x" * 197 + "..."),
+        ("](" * 100, "] (" * 65 + "] ..."),
+    ],
+)
+def test_an_untrusted_title_is_one_line_with_nothing_live(title: str, shown: str) -> None:
+    assert inert_title(title) == shown

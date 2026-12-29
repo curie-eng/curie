@@ -327,4 +327,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
 | 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
 | 0315 | [A public factory run root names the issue of a private repository](0315-public-factory-run-root-names-a-private-issue.md) | Accepted |
+| 0316 | [A public factory run root shows the title of a public issue](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md) | Draft |
 <!-- END GENERATED: adr-index -->

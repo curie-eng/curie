@@ -3659,11 +3659,24 @@ private GitHub repositories, using the configured factory code host's web
 origin and no GitHub visibility lookup. A generic `Factory run` root replaces
 that only when the stored tracker identity is missing, invalid or mismatched;
 this root-only exception is recorded in
-[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md). The
-card, ready notice, pull request and CI links keep their shareability checks:
-a publicly accessible repository can show its pull request and checks for the
-observed head, while the app omits issue titles, private links, source
-messages and steering text. When a run stops and needs a person, one reply
+[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md).
+
+For a publicly accessible repository, the root then gets the issue title:
+`Factory run: <repository> #<number> <issue title>`, with the same link. The
+root is posted first, and the title is edited in after the API has verified
+the repository's visibility, usually within seconds. A private repository
+keeps the root without a title. So does a repository whose visibility could
+not be verified in three tries, 30 seconds apart, and a root whose worker
+restarted before the edit. In a long GitHub outage a worker keeps at most 100
+roots waiting for a title and leaves the others as they are. The title is one line of at most 200 characters,
+and it cannot mention anyone or add a link. It is set once: a later title
+change on the issue does not change the message. The decision is recorded in
+[ADR 0316](adr/0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md).
+
+The card, ready notice, pull request and CI links keep their shareability
+checks: a publicly accessible repository can show its pull request and checks
+for the observed head. Outside that root, the app omits issue titles, and it
+always omits private links, source messages and steering text. When a run stops and needs a person, one reply
 names the last reported step, the recorded cause in a sentence, and where the
 next step is. It links the ticket, and the pull request when one is open, only
 when the repository is publicly accessible. Tracker runs and
