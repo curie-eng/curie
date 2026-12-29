@@ -186,15 +186,18 @@ One script handles every hook event the bundle registers:
 
     Both reviewers get the same appended text: the bundle's verification
     contract, followed by the bundle's ``verification/checks.json`` when the
-    bundle declares one, fenced as declared data. The diff reviewer's prompt
-    then gets a ``CANDIDATE:`` block last, naming the run's base commit, C's
-    tree id and C's rendered patch, written with mode 0600 to
-    ``candidate-<tree>.patch`` in the state directory, and asking for a
-    review of that whole patch, not of git diff of the working tree; the
-    plan reviewer's gets none. A patch that cannot be written refuses the
-    review without a stop. The admission records the patch's path and sha256
-    with the reviewed fingerprint. When the contract or the checks cannot be read
-    the call is denied and the run stops. An admitted call writes the
+    bundle declares one, fenced as declared data. From round ``LATE_ROUND``
+    (3) on, the diff reviewer also gets ``LATE_ROUND_RULES``: a rare edge case
+    is then a note, so it can't use up the last rounds, while real defects
+    still block. The diff reviewer's prompt then gets a ``CANDIDATE:`` block
+    last, naming the run's base commit, C's tree id and C's rendered patch,
+    written with mode 0600 to ``candidate-<tree>.patch`` in the state
+    directory, and asking for a review of that whole patch, not of git diff
+    of the working tree; the plan reviewer's gets neither. A patch that
+    cannot be written refuses the review without a stop. The admission
+    records the patch's path and sha256 with the reviewed fingerprint. When
+    the contract or the checks cannot be read the call is denied and the run
+    stops. An admitted call writes the
     ``plan_review`` or ``review_diff`` phase line with its round, for a diff
     review the spent rounds plus one. Admission never spends a round.
 
@@ -381,6 +384,8 @@ if TYPE_CHECKING:
 
 PLAN_REVIEWS = 1
 DIFF_ROUNDS = 5
+# From this diff round on, a rare edge case is a note and no longer blocks.
+LATE_ROUND = 3
 # Completed diff reviews per loop, approvals included.
 DIFF_REVIEWS = 7
 CI_ROUNDS = 3
@@ -446,6 +451,50 @@ CHECKS_UNREADABLE = (
     "The bundle's declared verification checks (verification/checks.json) are "
     "unreadable or larger than 64 KiB, so no plan or diff can be reviewed against them."
 )
+# Appended for the diff reviewer from round LATE_ROUND on, and only then, so the
+# prompts of the earlier rounds stay as they are.
+LATE_ROUND_RULES = """\
+LATE ROUND RULES (review round {round} of {rounds}):
+This is trusted bundle text. The change has been sent back {changes} times, and
+a person still reads it before it merges. From round 3 on, a rare edge case is
+a note, not a blocking finding.
+
+A finding is a rare edge case when both are true:
+1. You can't point to the input that triggers it. You can point to an input
+   when the issue or a criterion names that exact input, when a file, test,
+   stored data or caller in the repository contains it, or when it is part of
+   how people use the changed feature: an empty, missing or repeated value, a
+   dependency that fails, two requests at once. Search the repository before
+   you decide.
+2. The harm is small and easy to undo.
+
+Test each finding before you block on it: finish the sentence "This input
+appears in ..." with a quote, a path or a step of ordinary use. These endings
+fail the test, and the finding is a note: a general word of the issue ("AC1
+says a date, and this is also a date"), "a user could type it", and "I made it
+up in a probe".
+
+So a criterion that says "a", "every", "all" or "anything else" is met when it
+holds for every input you can point to. An input you made up does not turn it
+into an unmet criterion or a refused row. More test cases for behavior that
+already has a test that fails without the change are a note too.
+
+Write each rare edge case under NOTES: as "- Known limit: <the input>, <what
+happens>". The implementer copies it into the pull request. When only notes
+remain, the verdict is APPROVE.
+
+These still block, as in every round:
+- a wrong result, a crash or a hang on an input you can point to;
+- a criterion that is not met, or a case the issue itself names, even one it
+  calls rare;
+- a failing check, or a test that would also pass without the change;
+- lost, corrupted or duplicated data, including after a run that stops halfway;
+- a security, permission, privacy or secrets problem, however unusual the
+  request;
+- anything under .github/, and existing behavior or tests that break.
+
+Each blocking finding names where its input comes from: the sentence of the
+issue, the file, or the step of ordinary use."""
 REFUSAL_REASONS = frozenset(
     {"missing_coverage", "invalid_test", "failing_check", "missing_ci_route", "package_dependency"}
 )
@@ -1149,6 +1198,13 @@ def contract_block(text: str) -> str:
     return f"{CONTRACT_HEADER}\n\n{text}"
 
 
+def late_round_block(round_: int) -> str:
+    """The rules that let late rounds end: empty before round ``LATE_ROUND``."""
+    if round_ < LATE_ROUND:
+        return ""
+    return "\n\n" + LATE_ROUND_RULES.format(round=round_, rounds=DIFF_ROUNDS, changes=round_ - 1)
+
+
 def candidate_block(base: str, tree: str, patch_path: Path | str) -> str:
     """What the diff reviewer reviews, appended after everything else in its prompt.
 
@@ -1697,6 +1753,8 @@ def pre_agent(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, An
     updated = dict(tool_input)
     updated["subagent_type"] = kind
     appended = contract_block(contract) + (f"\n\n{checks}" if checks else "")
+    if kind == DIFF:
+        appended += late_round_block(round_)
     # Only the diff reviewer gets the CANDIDATE block, last.
     updated["prompt"] = f"{tool_input.get('prompt') or ''}\n\n{appended}{candidate}"
     updated.pop("isolation", None)

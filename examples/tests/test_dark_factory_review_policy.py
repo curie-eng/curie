@@ -13,7 +13,8 @@ The name prefixes select the acceptance criteria: ``test_advisory_plan_*``
 ``test_continuation_*``, ``test_retained_findings_*`` and
 ``test_approval_after_edit_*`` (AC6). ``test_protected_path_*`` keeps the root
 ``.github`` refused through symlinks. ``test_round_cap_*`` keeps the diff round
-cap's own ``review_refused`` line (cause ``round_cap``).
+cap's own ``review_refused`` line (cause ``round_cap``). ``test_late_round_*``
+covers the rules the diff reviewer gets from round 3 on.
 """
 
 from __future__ import annotations
@@ -514,6 +515,66 @@ def test_diff_round_ci_rounds_keep_their_three_round_marker(
 
 
 # --- the diff round cap writes its own gate line --------------------------------
+
+
+LATE_RULES = "LATE ROUND RULES"
+
+
+def _diff_prompt(s: Any) -> str:
+    """The prompt the gate sends to the diff reviewer now."""
+    out = s.pre("Agent", DIFF_INPUT)
+    assert out["permissionDecision"] == "allow", out
+    return str(out["updatedInput"]["prompt"])
+
+
+def test_late_round_rules_reach_the_diff_reviewer_from_round_three_only(tmp_path: Path) -> None:
+    """Rounds 1 and 2 keep their exact prompt; rounds 3 to 5 name the round."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    base = gate._head(s)
+
+    for round_ in range(1, 6):
+        prompt = _diff_prompt(s)
+        candidate = gate.expected_candidate_block(s, base)
+        start = f"{DIFF_INPUT['prompt']}\n\n"
+        assert prompt.startswith(start) and prompt.endswith(candidate)
+        middle = prompt.removeprefix(start).removesuffix(candidate)
+        if round_ < 3:
+            assert middle.endswith(gate.contract()), round_
+        else:
+            rules = middle.rpartition(gate.contract())[2]
+            assert rules.startswith(f"\n\n{LATE_RULES} (review round {round_} of 5):"), rules
+            assert f"sent back {round_ - 1} times" in rules
+        if round_ < 5:
+            _diff_changes(s, f"finding of round {round_}")
+            _edit_source(s, f"rework {round_}")
+
+
+def test_late_round_approval_with_notes_still_needs_the_final_checkout(tmp_path: Path) -> None:
+    """A known limit approves the change it was found in, and only that change."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for round_ in (1, 2):
+        _diff_changes(s, f"finding of round {round_}")
+        _edit_source(s, f"rework {round_}")
+    assert LATE_RULES in _diff_prompt(s)
+    s.review(
+        DIFF,
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n"
+        "- Known limit: a date in Arabic digits, it is accepted\n",
+    )
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _edit_source(s, "one more edit")
+
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+    # The approval spent no round, so the next review is round 3 again.
+    assert f"{LATE_RULES} (review round 3 of 5):" in _diff_prompt(s)
+
+
+def test_late_round_rules_never_reach_the_plan_reviewer(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    assert LATE_RULES not in s.pre("Agent", PLAN_INPUT)["updatedInput"]["prompt"]
 
 
 def test_round_cap_five_changes_log_one_review_refused_line(tmp_path: Path) -> None:

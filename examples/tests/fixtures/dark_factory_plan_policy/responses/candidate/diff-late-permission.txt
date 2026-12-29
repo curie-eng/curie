@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- widgets/reports.py, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in user choose whose ownership is checked by putting any owner id in the query string. The 404 check then passes, and the report's rows are returned to a user who does not own the report. This breaks AC1's "a report they own" and is a permission defect. The fix is to compare `report.owner_id` with `request.user.id` only and remove the `on_behalf_of` parameter. The patch's stated repository fact (no web client sends `on_behalf_of`) means nothing here depends on it. Add a test that signs in as `u-2` and requests the owner's report with `?on_behalf_of=<owner id>`, expecting 404. The existing `test_csv_of_someone_else_is_404` does not cover this path, so it passes without the fix.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows, exit 0
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in, exit 0
