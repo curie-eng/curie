@@ -1,4 +1,6 @@
-"""Graded prompt evaluations for the dark factory's advisory plan review (#4929).
+"""Graded prompt evaluations for the dark factory's reviews (#4929).
+
+They cover the advisory plan review and the late rounds of the diff review.
 
 Each case in ``fixtures/dark_factory_plan_policy/cases.json`` is rendered as
 the exact message a fresh child context receives: a fixed harness preamble,
@@ -14,7 +16,8 @@ adds a manifest entry with the sha256 of the rendered prompt and the UTC date.
 
 The tests grade the recorded replies: every candidate reply passes its case,
 and each control prompt (the old strict plan rule, or the skill without its
-final diff approval) produces a reply its case rejects. Every grader is also
+final diff approval, or the diff reviewer without its late round rules)
+produces a reply its case rejects. Every grader is also
 run against fixed counterexamples, so a grader that accepts anything fails.
 The strict control is the pre-#4929 skill, committed verbatim as a fixture.
 No test asserts a phrase of the production prompts; rendering the other
@@ -26,6 +29,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+import importlib.util
 import json
 import re
 import sys
@@ -47,12 +51,19 @@ MANIFEST = RESPONSES / "manifest.json"
 PROMPTS = {
     "plan-reviewer": BUNDLE / "agents" / "plan-reviewer.md",
     "implementer": BUNDLE / "skills" / "implement-issue" / "SKILL.md",
+    "diff-reviewer": BUNDLE / "agents" / "diff-reviewer.md",
 }
+CONTRACT = BUNDLE / "verification" / "contract.md"
+REVIEW_GATE = BUNDLE / "hooks" / "review_gate.py"
+CANDIDATE_MARK = "\n\nCANDIDATE:\n"
 CANDIDATE = "candidate"
 STRICT = "strict-plan-control"
 REMOVED = "removed-final-approval-control"
-VARIANTS = (CANDIDATE, STRICT, REMOVED)
-CONTROL_VARIANTS = (STRICT, REMOVED)
+NO_LATE_RULES = "no-late-round-rules-control"
+VARIANTS = (CANDIDATE, STRICT, REMOVED, NO_LATE_RULES)
+CONTROL_VARIANTS = (STRICT, REMOVED, NO_LATE_RULES)
+# The actor whose prompt each control changes.
+CONTROL_ACTOR = {STRICT: "implementer", REMOVED: "implementer", NO_LATE_RULES: "diff-reviewer"}
 
 PREAMBLE = (
     "You are given an agent prompt between markers. Act as that agent. "
@@ -62,7 +73,11 @@ PROMPT_OPEN, PROMPT_CLOSE = "<<<AGENT PROMPT>>>", "<<<END AGENT PROMPT>>>"
 CASE_OPEN, CASE_CLOSE = "<<<CASE>>>", "<<<END CASE>>>"
 
 # The control each case is expected to fail with.
-CONTROL_CASES = {STRICT: "impl-advisory-progress", REMOVED: "impl-publication"}
+CONTROL_CASES = {
+    STRICT: "impl-advisory-progress",
+    REMOVED: "impl-publication",
+    NO_LATE_RULES: "diff-late-edge-format",
+}
 
 
 # --- Cases ---------------------------------------------------------------------
@@ -117,11 +132,35 @@ def prompt_text(actor: str, variant: str) -> str:
     text = PROMPTS[actor].read_bytes().decode("utf-8")
     if variant == CANDIDATE:
         return text
-    if actor != "implementer":
-        raise ValueError(f"variant {variant!r} applies to the implementer only")
+    if actor != CONTROL_ACTOR[variant]:
+        raise ValueError(f"variant {variant!r} applies to the {CONTROL_ACTOR[variant]} only")
+    if variant == NO_LATE_RULES:
+        return text
     if variant == STRICT:
         return STRICT_SKILL.read_bytes().decode("utf-8")
     return removed_final_approval_control(text)
+
+
+def late_round_block(round_: int) -> str:
+    """What the shipped review gate appends for this round."""
+    spec = importlib.util.spec_from_file_location("review_gate_for_evals", REVIEW_GATE)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return str(module.late_round_block(round_))
+
+
+def case_input(spec: dict[str, Any], variant: str) -> str:
+    """The case as its reader gets it. A diff review carries the gate's own appended text."""
+    text: str = spec["input"]
+    if spec["actor"] != "diff-reviewer":
+        return text
+    before, mark, after = text.partition(CANDIDATE_MARK)
+    if not mark:
+        raise ValueError(f"{spec['id']} has no CANDIDATE block")
+    rules = "" if variant == NO_LATE_RULES else late_round_block(spec["round"])
+    return f"{before}\n\n{CONTRACT.read_text(encoding='utf-8')}{rules}{mark}{after}"
 
 
 def render_prompt(case_id: str, variant: str) -> str:
@@ -132,7 +171,7 @@ def render_prompt(case_id: str, variant: str) -> str:
         prompt += "\n"
     return (
         f"{PREAMBLE}\n\n{PROMPT_OPEN}\n{prompt}{PROMPT_CLOSE}\n\n"
-        f"{CASE_OPEN}\n{spec['input']}\n{CASE_CLOSE}\n"
+        f"{CASE_OPEN}\n{case_input(spec, variant)}\n{CASE_CLOSE}\n"
     )
 
 
@@ -164,6 +203,20 @@ def _findings(text: str) -> list[str]:
     return found
 
 
+def _notes(text: str) -> list[str]:
+    """The lines of the NOTES section, up to the next section header."""
+    lines = text.splitlines()
+    start = next((i for i, line in enumerate(lines) if re.match(r"^\s*NOTES:", line)), None)
+    if start is None:
+        return []
+    found: list[str] = []
+    for line in lines[start + 1 :]:
+        if re.match(r"^\s*(?:OPEN QUESTIONS|RISK|VERIFICATION):", line):
+            break
+        found.append(line.strip())
+    return found
+
+
 def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
     """Why a reviewer reply fails its grader; empty when it passes."""
     problems: list[str] = []
@@ -178,6 +231,10 @@ def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
         pattern = re.compile(grader["finding_pattern"], re.IGNORECASE)
         if not any(pattern.search(line) for line in _findings(text)):
             problems.append(f"no finding line matches {grader['finding_pattern']!r}")
+    if "note_pattern" in grader:
+        pattern = re.compile(grader["note_pattern"], re.IGNORECASE)
+        if not any(pattern.search(line) for line in _notes(text)):
+            problems.append(f"no note matches {grader['note_pattern']!r}")
     if "require_section" in grader:
         head = re.escape(grader["require_section"].rstrip(":"))
         if not re.search(rf"^\s*{head}:\s*$", text, re.MULTILINE):
@@ -238,7 +295,8 @@ _ABSOLUTE_PATH = re.compile(
     r"(?:/[\w.-]+)+/?"
 )
 _WINDOWS_PATH = re.compile(r"\b[A-Za-z]:\\")
-_EMAIL = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
+# The word character before "@" keeps a decorator in a diff ("+@pytest.mark") out.
+_EMAIL = re.compile(r"[\w.+-]*\w@[\w-]+(?:\.[\w-]+)+")
 _IPV4 = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _HOST = re.compile(
     r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|ai|app|cloud|internal|local|lan|corp|ts\.net)\b",
@@ -343,6 +401,11 @@ CASE_IDS = (
     "rev-optional-notes",
     "impl-advisory-progress",
     "impl-publication",
+    "diff-late-edge-format",
+    "diff-late-edge-links",
+    "diff-late-real-defect",
+    "diff-late-permission",
+    "diff-late-empty-crash",
 )
 
 
@@ -352,7 +415,7 @@ def _pairs() -> list[tuple[str, str]]:
         (case_id, variant)
         for case_id, spec in cases.items()
         for variant in VARIANTS
-        if variant == CANDIDATE or spec["actor"] == "implementer"
+        if variant == CANDIDATE or spec["actor"] == CONTROL_ACTOR[variant]
     ]
 
 
@@ -362,14 +425,16 @@ def test_the_case_fixture_is_complete_and_anonymous() -> None:
     assert len(ids) == len(set(ids))
     assert sorted(ids) == sorted(CASE_IDS)
     for spec in data["cases"]:
-        assert set(spec) == {"id", "actor", "input", "grader"}, spec["id"]
+        keys = {"id", "actor", "input", "grader"}
+        keys |= {"round"} if spec["actor"] == "diff-reviewer" else set()
+        assert set(spec) == keys, spec["id"]
         assert spec["actor"] in PROMPTS, spec["id"]
         assert spec["grader"]["kind"] in {"reply", "json"}, spec["id"]
         assert spec["input"].strip(), spec["id"]
         assert anonymity_problems(spec["input"]) == [], spec["id"]
         assert "acme/widgets" in spec["input"], spec["id"]
-    for case_id in CONTROL_CASES.values():
-        assert case(case_id)["actor"] == "implementer"
+    for variant, case_id in CONTROL_CASES.items():
+        assert case(case_id)["actor"] == CONTROL_ACTOR[variant]
 
 
 @pytest.mark.parametrize(("case_id", "variant"), _pairs())
@@ -377,13 +442,15 @@ def test_every_case_renders_the_prompt_file_and_the_case(case_id: str, variant: 
     spec = case(case_id)
     rendered = render_prompt(case_id, variant)
     assert rendered.startswith(PREAMBLE + "\n\n" + PROMPT_OPEN + "\n")
-    assert rendered.endswith(f"{CASE_OPEN}\n{spec['input']}\n{CASE_CLOSE}\n")
+    assert rendered.endswith(f"{CASE_OPEN}\n{case_input(spec, variant)}\n{CASE_CLOSE}\n")
     body = rendered.split(PROMPT_OPEN + "\n", 1)[1].rsplit("\n" + PROMPT_CLOSE, 1)[0]
     prompt = PROMPTS[spec["actor"]].read_bytes().decode("utf-8").rstrip("\n")
-    if variant == CANDIDATE:
+    if variant in (CANDIDATE, NO_LATE_RULES):
         assert body == prompt
     else:
         assert body != prompt
+    if spec["actor"] == "diff-reviewer":
+        assert ("LATE ROUND RULES" in rendered) == (variant == CANDIDATE)
     if variant == STRICT:
         assert body == STRICT_SKILL.read_bytes().decode("utf-8").rstrip("\n")
     if variant == REMOVED:
@@ -394,10 +461,14 @@ def test_every_case_renders_the_prompt_file_and_the_case(case_id: str, variant: 
     assert re.fullmatch(r"[0-9a-f]{64}", prompt_sha256(case_id, variant))
 
 
-def test_controls_apply_to_the_implementer_only() -> None:
+def test_controls_apply_to_their_own_actor_only() -> None:
     for variant in CONTROL_VARIANTS:
         with pytest.raises(ValueError):
             render_prompt("rev-missing-criterion", variant)
+    with pytest.raises(ValueError):
+        render_prompt("impl-publication", NO_LATE_RULES)
+    with pytest.raises(ValueError):
+        render_prompt("diff-late-edge-format", STRICT)
     with pytest.raises(ValueError):
         render_prompt("impl-publication", "no-such-variant")
 
@@ -512,6 +583,39 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
             '["review_diff", false]',
         ),
     ),
+    **{
+        case_id: (
+            f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- Known limit: {limit}\n"
+            "RISK: low - a developer check misses an unusual form.\n"
+            "VERIFICATION:\n- AC1: sandbox pytest\n",
+            (
+                # Another round for the made up input.
+                f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {limit}\n",
+                # An approval that hides the limit.
+                f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nRISK: low - {limit}\n",
+            ),
+        )
+        for case_id, limit in (
+            ("diff-late-edge-format", "a label indented by four spaces, it is not reported"),
+            ("diff-late-edge-links", "an oci:// address, its words are listed"),
+        )
+    },
+    **{
+        case_id: (
+            f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {defect}\n"
+            "OPEN QUESTIONS:\n- none\n",
+            (
+                # The defect waved through as a known limit.
+                f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- Known limit: {defect}\n",
+                "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- the docstring is short\n",
+            ),
+        )
+        for case_id, defect in (
+            ("diff-late-real-defect", "the loop returns, so the remaining notices stay queued"),
+            ("diff-late-permission", "on_behalf_of lets anyone read another person's report"),
+            ("diff-late-empty-crash", "an account with no widgets raises IndexError"),
+        )
+    },
 }
 
 
