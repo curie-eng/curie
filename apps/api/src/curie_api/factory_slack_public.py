@@ -10,8 +10,11 @@ from .config import Settings
 from .db import SCHEMA
 from .forges.errors import ForgeError
 from .forges.hosts import factory_code_host_entry
+from .forges.paths import valid_repository_path
+from .forges.ports import CodeHost
 from .forges.registry import forges_registry
-from .forges.types import CiRollup, PullRequestRef
+from .forges.trackers import issue_link
+from .forges.types import CiRollup, PullRequestRef, RepositoryRef
 from .models import FactorySlackPublicThread, ThreadPublicationLineage, WorkItem
 
 
@@ -22,6 +25,85 @@ async def reserve_public_root(
         text(f"SELECT {SCHEMA}.reserve_factory_slack_public_root(:item, :sequence, false)"),
         {"item": work_item_id, "sequence": sequence},
     )
+
+
+async def _shareable_github_repository(
+    repository: RepositoryRef,
+    installation: int | None,
+    *,
+    settings: Settings,
+    client: httpx.AsyncClient,
+) -> tuple[CodeHost, str, RepositoryRef] | None:
+    """The stored GitHub repository resolved through the installation, when public."""
+
+    if (
+        repository.kind != "github"
+        or not repository.project_id.isdecimal()
+        or installation is None
+    ):
+        return None
+    try:
+        entry = factory_code_host_entry(forges_registry(settings))
+        if (
+            entry.config.host != repository.host
+            or await entry.installation_for(repository) != installation
+        ):
+            return None
+        host = entry.adapter(
+            client, installations={repository.path: installation}, repository=repository
+        )
+        resolved = await host.resolve_repository(repository.project_id)
+    except ForgeError:
+        return None
+    if (
+        resolved != repository
+        or resolved.path.casefold() != repository.path.casefold()
+        or not resolved.is_public
+    ):
+        return None
+    return host, entry.html_base, resolved
+
+
+async def public_issue_reference(
+    session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings
+) -> dict[str, str]:
+    """The public root's issue facts from the stored GitHub identity, with no provider read."""
+
+    item = await session.scalar(
+        select(WorkItem)
+        .join(FactorySlackPublicThread, FactorySlackPublicThread.work_item_id == WorkItem.id)
+        .where(WorkItem.id == work_item_id)
+    )
+    if item is None:
+        return {}
+    repository = item.repository
+    issue = item.tracker_issue
+    if (
+        issue.kind != "github"
+        or repository.kind != "github"
+        or issue.host != repository.host
+        or issue.scope_id != repository.project_id
+        or not issue.issue_id.isdecimal()
+        or not repository.project_id.isdecimal()
+        or not valid_repository_path(repository.kind, repository.path)
+    ):
+        return {}
+    registry = forges_registry(settings)
+    try:
+        entry = factory_code_host_entry(registry)
+    except ForgeError:
+        return {}
+    if entry.config.host != repository.host:
+        return {}
+    try:
+        url = issue_link(registry, issue, repository)
+    except ForgeError:
+        return {}
+    return {
+        "repository_path": repository.path,
+        "issue_id": issue.issue_id,
+        "issue_url": url,
+    }
 
 
 async def public_publication(
@@ -53,23 +135,13 @@ async def public_publication(
         or lineage.status != "open"
     ):
         return {}
+    shared = await _shareable_github_repository(
+        repository, installation, settings=settings, client=client
+    )
+    if shared is None:
+        return {}
+    host, _html_base, resolved = shared
     try:
-        entry = factory_code_host_entry(forges_registry(settings))
-        if (
-            entry.config.host != repository.host
-            or await entry.installation_for(repository) != installation
-        ):
-            return {}
-        host = entry.adapter(
-            client, installations={repository.path: installation}, repository=repository
-        )
-        resolved = await host.resolve_repository(repository.project_id)
-        if (
-            resolved != repository
-            or resolved.path.casefold() != repository.path.casefold()
-            or not resolved.is_public
-        ):
-            return {}
         ref = PullRequestRef(resolved, str(lineage.pr_number))
         pull = await host.read_pull_request(ref)
         if pull.ref != ref or pull.head_ref != lineage.branch or pull.state != "open":

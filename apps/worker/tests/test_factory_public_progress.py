@@ -6,6 +6,10 @@ import uuid
 from collections.abc import Awaitable, Callable
 from functools import partial
 
+import pytest
+from curie_api.config import get_settings
+from curie_worker.factory_slack_progress import delivery_id_for
+
 from apps.api.tests.conftest import _disposable_db as _disposable_db
 from apps.api.tests.conftest import clean_db as clean_db
 from apps.api.tests.conftest import identity_fence_backend as identity_fence_backend
@@ -13,6 +17,9 @@ from apps.api.tests.conftest import identity_fence_key as identity_fence_key
 from apps.api.tests.conftest import migrated as migrated
 from apps.api.tests.test_factory_slack_runtime import (
     CHANNEL,
+    REPO,
+    REPO_ID,
+    WORKER_TOKEN,
     Stack,
     _rows,
     _switched_progress_pass,
@@ -38,6 +45,8 @@ def _public_progress(stack: Stack) -> Callable[[], Awaitable[bool]]:
         stack.identity,
         stack.factory_token,
         enabled=True,
+        api_url=stack.api_url,
+        worker_token=WORKER_TOKEN,
     )
 
 
@@ -60,8 +69,13 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     assert stack.client.portal.call(run)
     roots = stack.slack.roots(stack.factory_token)
     assert len(roots) == 1
-    root_ts = roots[0].response["ts"]
-    assert str(item) in roots[0].text
+    root = roots[0]
+    root_ts = root.response["ts"]
+    assert root.text == (
+        f"Factory run: {REPO} #8012\nhttps://github.com/{REPO}/issues/8012"
+    )
+    assert str(item) not in root.text
+    assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
     messages = stack.slack.thread_posts(stack.factory_token, root_ts)
     assert len(messages) == 2
     assert any("needs a person" in m.text for m in messages)
@@ -98,6 +112,152 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     """,
         {"root": root_ts},
     ) == [{"work_item_id": item, "destination_role": "public"}]
+
+
+def test_public_root_issue_link_names_issue_and_url(
+    stack: Stack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run = _public_progress(stack)
+    number = 8014
+    request, item = stack.admit(number)
+    stack.start(request)
+    # The factory code host's verified origin and the installation's own GitHub
+    # origin differ; the public root link follows the configured factory code
+    # host without a repository visibility read.
+    monkeypatch.setattr(get_settings(), "github_api_url", "https://installation.example")
+    assert get_settings().github_html_base == "https://installation.example"
+    assert stack.github is not None
+    stack.github.repository_reads.clear()
+    assert stack.client.portal.call(run)
+    roots = stack.slack.roots(stack.factory_token)
+    assert len(roots) == 1
+    root = roots[0]
+    url = f"https://github.com/{REPO}/issues/{number}"
+    assert root.text == f"Factory run: {REPO} #{number}\n{url}"
+    assert "installation.example" not in root.text
+    assert str(item) not in root.text
+    assert stack.github.repository_reads == []
+    assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
+    # A later ordinary pass keeps the one visible root.
+    assert stack.client.portal.call(run)
+    assert len(stack.slack.roots(stack.factory_token)) == 1
+
+
+def test_public_root_issue_link_for_private_repository(stack: Stack) -> None:
+    assert stack.github is not None
+    stack.github.visibility = "private"
+    run = _public_progress(stack)
+    number = 8015
+    marker = "restricted-source-marker"
+    request, item = stack.admit(number, objective=marker)
+    stack.start(request)
+    stack.github.repository_reads.clear()
+    assert stack.client.portal.call(run)
+    roots = stack.slack.roots(stack.factory_token)
+    assert len(roots) == 1
+    root = roots[0]
+    url = f"https://github.com/{REPO}/issues/{number}"
+    assert root.text == f"Factory run: {REPO} #{number}\n{url}"
+    assert str(item) not in root.text
+    assert marker not in root.haystack
+    assert stack.github.repository_reads == []
+    assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
+
+
+def test_public_root_issue_link_survives_failed_github_read(stack: Stack) -> None:
+    assert stack.github is not None
+    run = _public_progress(stack)
+    number = 8017
+    request, item = stack.admit(number)
+    stack.start(request)
+    stack.github.repository_reads.clear()
+    stack.github.fail_repository_read = True
+    assert stack.client.portal.call(run)
+    roots = stack.slack.roots(stack.factory_token)
+    assert len(roots) == 1
+    root = roots[0]
+    url = f"https://github.com/{REPO}/issues/{number}"
+    assert root.text == f"Factory run: {REPO} #{number}\n{url}"
+    assert str(item) not in root.text
+    assert stack.github.repository_reads == []
+    assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("tracker_scope_id", "999999"),
+        ("tracker_host", "github.example"),
+        ("tracker_kind", "gitlab"),
+    ],
+)
+def test_public_root_issue_link_omitted_on_tracker_identity_mismatch(
+    stack: Stack, column: str, value: str
+) -> None:
+    run = _public_progress(stack)
+    number = 8016
+    tracker = {
+        "kind": "github",
+        "host": "github.com",
+        "scope_id": str(REPO_ID),
+        "issue_id": str(number),
+    }
+    tracker_key = {
+        "tracker_scope_id": "scope_id",
+        "tracker_host": "host",
+        "tracker_kind": "kind",
+    }[column]
+    tracker[tracker_key] = value
+    _, item = stack.admit(number, tracker=tracker)
+    assert stack.client.portal.call(run)
+    root = stack.slack.roots(stack.factory_token)[0]
+    assert root.text == "Factory run"
+    assert REPO not in root.haystack
+    assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
+    assert str(item) not in root.text
+
+
+@pytest.mark.parametrize(
+    ("repository_host", "repository_path"),
+    [
+        pytest.param("github.example", REPO, id="configured-host"),
+        pytest.param("github.com", f"{REPO}/extra", id="invalid-path"),
+    ],
+)
+def test_public_root_issue_link_omitted_for_invalid_repository_identity(
+    stack: Stack, repository_host: str, repository_path: str
+) -> None:
+    run = _public_progress(stack)
+    number = 8019
+    tracker = {
+        "kind": "github",
+        "host": repository_host,
+        "scope_id": str(REPO_ID),
+        "issue_id": str(number),
+    }
+    repository = {
+        "code_host_kind": "github",
+        "host": repository_host,
+        "project_id": str(REPO_ID),
+        "path": repository_path,
+    }
+    _, item = stack.admit(number, tracker=tracker, repository=repository)
+    assert stack.client.portal.call(run)
+    root = stack.slack.roots(stack.factory_token)[0]
+    assert root.text == "Factory run"
+    assert REPO not in root.haystack
+    assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
+    assert str(item) not in root.text
+
+
+def test_public_root_issue_link_requires_a_public_thread(stack: Stack) -> None:
+    _, item = stack.admit(8018)
+    response = stack.client.get(
+        f"/v1/internal/factory-slack/issue/{item}",
+        headers=stack.internal,
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {}
 
 
 def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -> None:

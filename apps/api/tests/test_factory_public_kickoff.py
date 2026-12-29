@@ -167,14 +167,25 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
         and call.method in {"chat.postMessage", "chat.update"}
         and call.params.get("channel") == public_channel
     ]
+    separate_roots = [
+        call
+        for call in public_writes
+        if call.method == "chat.postMessage" and not call.params.get("thread_ts")
+    ]
     for call in public_writes:
         assert all(
-            value not in call.haystack for value in (source_marker, report_marker, REPO, "/pull/")
+            value not in call.haystack for value in (source_marker, report_marker, "/pull/")
+        )
+        if call not in separate_roots:
+            assert REPO not in call.haystack
+    assert len(separate_roots) == (0 if shared else 1)
+    if separate_roots:
+        assert separate_roots[0].text == (
+            f"Factory run: {REPO} #{number}\nhttps://github.com/{REPO}/issues/{number}"
         )
     assert source_marker not in caplog.text and report_marker not in caplog.text
     ready = [
-        call
-        for call in public_writes
+        call for call in public_writes
         if call.method == "chat.postMessage" and "ready for review" in call.text
     ]
     assert len(ready) == 1

@@ -4,6 +4,11 @@ Date: 2026-11-23
 
 Status: Accepted
 
+**Partially superseded by [ADR 0315](0315-public-factory-run-root-names-a-private-issue.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+only decision 2's omission of a restricted repository's name and issue URL from
+the new-run public root.
+
 The maintainer accepted this decision on 2026-11-23. The API reserves the
 public thread and admits guidance. The worker publishes progress and checks
 the execution input before reporting application. [Feature issue #5946](https://github.com/curie-eng/curie/issues/5946)
