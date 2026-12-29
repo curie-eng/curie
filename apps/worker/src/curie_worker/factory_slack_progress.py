@@ -1064,7 +1064,6 @@ class PostgresFactorySlackStore:
             return None
         publication = await self._publication_text(card.work_item_id) if facts["published"] else ""
         render = render_public_card(
-            str(card.work_item_id),
             facts["status"],
             facts["phase"],
             publication,

@@ -211,7 +211,7 @@ When the pull request is open, or when the run needs you, the thread also gets
 one short reply that mentions you:
 
 ```text
-@you your pull request is ready for review: https://github.com/acme-corp/acme-fixture/pull/12
+@you all done! Your pull request is ready for review: https://github.com/acme-corp/acme-fixture/pull/12
 ```
 
 The thread does not need `factory_slack_channel`. See

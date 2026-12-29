@@ -426,5 +426,5 @@ def test_clearing_public_mode_preserves_only_the_bound_source_settlement(
     drain_public(kickoff)
     texts = [c.text for c in kickoff.slack.calls[before:] if c.method == "chat.postMessage"]
     assert texts.count(settlement.text) == 1
-    assert sum("needs a person" in value.lower() for value in texts) == 1
+    assert sum("i could use your help" in value.lower() for value in texts) == 1
     assert not any("guidance queued" in value.lower() for value in texts)

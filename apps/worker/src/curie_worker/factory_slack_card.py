@@ -27,7 +27,7 @@ from channel_protocol import MESSAGE_VERSION, MessageLink, OutboundMessage
 from curie_internal.factory_cause import (
     PERSONAL_RESUME_STEPS,
     cause_text,
-    cause_text_off_ticket,
+    chat_cause_text,
 )
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
@@ -325,11 +325,9 @@ def starting_text(subject: CardSubject) -> str:
 def needs_person_text(user: str | None, cause: str | None) -> str:
     """The one notify reply for a request that needs a person."""
 
-    sentence = escaped(cause_text(str(cause or "")))
     who = mention(user)
-    if who is None:
-        return f"This run needs you: {sentence}"
-    return f"{who} this run needs you: {sentence}"
+    greeting = f"Hi {who}!" if who else "Hi!"
+    return f"{greeting} I could use your help with this one. {escaped(chat_cause_text(str(cause or '')))}"
 
 
 def public_stop_text(
@@ -341,19 +339,20 @@ def public_stop_text(
     shareable. Without them the message names no repository and carries no URL.
     """
 
-    stage = _PUBLIC_STAGES.get(phase or "")
-    where = f" while {stage[0].lower()}{stage[1:]}" if stage else ""
-    if stage and loop_round is not None:
+    doing = _PUBLIC_STAGES.get(phase or "")
+    where = f" while I was {doing}" if doing else ""
+    if doing and loop_round is not None:
         where += f" (round {loop_round})"
-    sentence = escaped(cause_text_off_ticket(str(cause or "")))
-    ticket = (
-        f"Details and next step: {escaped(issue_url)}"
+    lines = [
+        f"Hi! I got stuck{where}, and I could use your help.",
+        escaped(chat_cause_text(str(cause or ""))),
+        f"The details and a next step are on the ticket: {escaped(issue_url)}"
         if issue_url
-        else "Details and next step are on the ticket."
-    )
-    lines = [f"This run needs a person. It stopped{where}: {sentence}", ticket]
+        else "The details and a next step are on the ticket.",
+    ]
     if pull:
         lines.append(pull)
+    lines.append("Thank you! :pray:")
     return "\n".join(lines)
 
 
@@ -363,8 +362,8 @@ def ready_text(user: str | None, url: str) -> str:
     who = mention(user)
     shown = escaped(url)
     if who is None:
-        return f"Your pull request is ready for review: {shown}"
-    return f"{who} your pull request is ready for review: {shown}"
+        return f"All done! Your pull request is ready for review: {shown}"
+    return f"{who} all done! Your pull request is ready for review: {shown}"
 
 
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
@@ -386,18 +385,29 @@ def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
     return tuple(reports)
 
 
+# What Curie is doing in each phase, to follow "I'm" or "while I was".
 _PUBLIC_STAGES = {
-    "read_issue": "Reading the issue",
-    "investigate": "Investigating",
-    "pin_criteria": "Planning",
-    "plan_review": "Reviewing the plan",
-    "failing_test": "Testing",
-    "plan": "Planning",
-    "implement": "Implementing",
-    "review_diff": "Reviewing changes",
-    "test": "Testing",
-    "publish": "Publishing",
-    "wait_ci": "Waiting for checks",
+    "read_issue": "reading the ticket",
+    "investigate": "looking into the problem",
+    "pin_criteria": "planning",
+    "plan_review": "checking my plan",
+    "failing_test": "writing a test",
+    "plan": "planning",
+    "implement": "writing the change",
+    "review_diff": "reviewing my change",
+    "test": "testing",
+    "publish": "opening the pull request",
+    "wait_ci": "waiting for the checks",
+}
+_PUBLIC_LINES: dict[str, str] = {
+    "starting": "I'm getting started.",
+    "working": "I'm working on it.",
+    "needs a person": "I need a hand with this one. Please see my message below.",
+    "finished": "All done!",
+    "stopped": "This run was stopped, so I'm not working on it anymore.",
+    "waiting on answers": (
+        "I have a question for you on the ticket. Once you answer, I'll pick it up again."
+    ),
 }
 _PUBLIC_STATES: dict[str, CardState] = {
     "queued": "starting",
@@ -411,7 +421,6 @@ _PUBLIC_STATES: dict[str, CardState] = {
 
 
 def render_public_card(
-    run: str,
     status: str,
     phase: str | None,
     publication: str,
@@ -424,12 +433,11 @@ def render_public_card(
         if status == "completed"
         else _PUBLIC_STATES.get(status, "working")
     )
-    outcome = state if state == "needs a person" else f"is {state}"
-    lines = [f"Factory run {run} {outcome}."]
+    lines = [_PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
-    if phase is not None and phase in _PUBLIC_STAGES:
-        lines.append(_PUBLIC_STAGES[phase])
+    if state == "working" and phase in _PUBLIC_STAGES:
+        lines.append(f"Right now I'm {_PUBLIC_STAGES[phase]}.")
     if publication:
         lines.append(publication)
     message = OutboundMessage(version=MESSAGE_VERSION, text="\n".join(lines))
