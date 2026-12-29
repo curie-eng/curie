@@ -3651,7 +3651,7 @@ private GitHub repositories, using the configured factory code host's web
 origin and no GitHub visibility lookup. A generic `Factory run` root replaces
 that only when the stored tracker identity is missing, invalid or mismatched;
 this root-only exception is recorded in
-[ADR 0310](adr/0310-public-factory-run-root-names-a-private-issue.md). The
+[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md). The
 card, ready notice, pull request and CI links keep their shareability checks:
 a publicly accessible repository can show its pull request and checks for the
 observed head, while the app omits issue titles, private links, source

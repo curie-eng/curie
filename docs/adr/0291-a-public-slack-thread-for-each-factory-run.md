@@ -4,7 +4,7 @@ Date: 2026-11-23
 
 Status: Accepted
 
-**Partially superseded by [ADR 0310](0310-public-factory-run-root-names-a-private-issue.md)**
+**Partially superseded by [ADR 0315](0315-public-factory-run-root-names-a-private-issue.md)**
 (back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
 only decision 2's omission of a restricted repository's name and issue URL from
 the new-run public root.

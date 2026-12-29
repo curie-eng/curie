@@ -1,4 +1,4 @@
-# 310. A public factory run root names the issue of a private repository
+# 315. A public factory run root names the issue of a private repository
 
 Date: 2026-12-29
 
@@ -6,7 +6,7 @@ Status: Accepted
 
 **Partially supersedes [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, for the new-run root only.**
 
-The maintainer jw3329's revision direction on [PR #6418](https://github.com/curie-eng/curie/pull/6418) and updated decision 2 of [#6341](https://github.com/curie-eng/curie/issues/6341) explicitly approve this root-only exception. The realizing code paths are `curie_api.factory_slack_public.public_issue_reference` and `curie_worker.factory_slack_progress.PostgresFactorySlackStore.post_text`.
+Accepted on 2026-12-29 with explicit maintainer approval from jw3329 in [PR #6418](https://github.com/curie-eng/curie/pull/6418#issuecomment-8170686481); updated decision 2 of [#6341](https://github.com/curie-eng/curie/issues/6341) records this root-only exception. The realizing code paths are `curie_api.factory_slack_public.public_issue_reference` and `curie_worker.factory_slack_progress.PostgresFactorySlackStore.post_text`.
 
 ## Context
 
