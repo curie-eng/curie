@@ -19,7 +19,8 @@ inclusive. An ETag is stored only after that apply. A 304 creates no work.
 Two kinds of ETag key carry a comment the pass must read again instead:
 ``facts-retry:<id>`` (ADR 0280) and ``answer-retry:<id>``, an answer whose
 authority or round could not be read yet (#5787); each is dropped once
-settled.
+settled. ``admission-hold:<issue>`` names a ticket whose hold comment may
+stand (`factory_admission_hold`).
 
 The pass holds ``pg_try_advisory_lock(3745, 187)`` on one connection. A
 replica that does not get the lock makes no GitHub request.
@@ -45,7 +46,7 @@ from typing import Any, Literal
 
 import httpx
 from curie_telemetry import record_metric
-from sqlalchemy import Text, cast, desc, func, select, text, update
+from sqlalchemy import desc, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -70,6 +71,7 @@ from . import (
 )
 from .code_host_trust import code_host_verify
 from .config import Settings
+from .factory_admission_hold import clear_holds, post_hold
 from .factory_facts import FACTS_DEADLINE_SECONDS
 from .factory_facts_exchange import FactsExchange
 from .factory_facts_schema import REQUEST_MARKER
@@ -529,6 +531,7 @@ async def _poll_repository(
             and clean
         )
     await _save_cursor(sessionmaker, scope, cursor, labels=True)
+    await clear_holds(sessionmaker, tracker, scope_id=scope.scope_id, scope_path=repo)
 
     async def traffic() -> None:
         try:
@@ -690,6 +693,8 @@ async def _admit_labeled(
         matches = bindings.get(label, [])
         agent_id = matches[0].agent_id if len(matches) == 1 else None
 
+    held: set[int] = set()
+
     async def admit(issue: Any) -> bool:
         if not isinstance(issue, dict) or "pull_request" in issue:
             return True
@@ -761,6 +766,10 @@ async def _admit_labeled(
                 publications=publications,
                 verified_repository=verified_repository,
             )
+        except github_factory.AdmissionHeld:
+            # Judged, not deferred: the label pass is still clean.
+            held.add(number)
+            return True
         except (Unavailable, FeedbackUnavailable, FeedbackIgnored):
             logger.info("factory labeled issue poll for %s issue %s deferred", repo, number)
             return False
@@ -769,7 +778,10 @@ async def _admit_labeled(
     async with asyncio.TaskGroup() as group:
         tasks = [group.create_task(admit(issue)) for issue in listed]
     clean = all(task.result() for task in tasks)
-    if etag and clean:
+    if held:
+        # No 304 may hide a held ticket: the next pass lists and judges it again.
+        cursor.etags.pop(key, None)
+    elif etag and clean:
         cursor.etags[key] = etag
 
     return clean
@@ -1159,17 +1171,8 @@ async def drain_answer_retries(
         return handled
     async with sessionmaker() as session:
         for key in done:
-            await session.execute(
-                update(FactoryPollCursor)
-                .where(
-                    FactoryPollCursor.tracker_kind == scope[0],
-                    FactoryPollCursor.tracker_host == scope[1],
-                    FactoryPollCursor.tracker_scope_id == scope[2],
-                )
-                .values(
-                    etags=FactoryPollCursor.etags.op("-")(cast(key, Text)),
-                    updated_at=func.now(),
-                )
+            await github_factory.drop_cursor_key(
+                session, key, kind=scope[0], host=scope[1], scope_id=scope[2]
             )
         await session.commit()
     return handled
@@ -1434,8 +1437,10 @@ async def _apply_notice(
                 await github_factory.admit_notice(
                     session, notice, settings, verified, client=client, publications=publications
                 )
-        except FeedbackUnavailable:
+        except FeedbackUnavailable as exc:
             await session.rollback()
+            if isinstance(exc, github_factory.AdmissionHeld):
+                await post_hold(session, exc)
             raise
         except FeedbackIgnored:
             await session.rollback()
@@ -1493,12 +1498,12 @@ async def _load_cursor(sessionmaker: async_sessionmaker[AsyncSession], scope: _S
         if row is None:
             return Cursor()
         raw = row.etags if isinstance(row.etags, dict) else {}
-        # ``answer-retry:`` keys are read from the row when they are retried,
-        # never carried in the pass's cursor (#5787).
+        # ``answer-retry:`` and ``admission-hold:`` keys are read from the row
+        # when they are settled, never carried in the pass's cursor (#5787).
         etags = {
             str(key): value
             for key, value in raw.items()
-            if isinstance(value, str) and not str(key).startswith(ANSWER_RETRY)
+            if isinstance(value, str) and not str(key).startswith(github_factory.CURSOR_ROW_KEYS)
         }
         return Cursor(
             comments_since=row.comments_since,
@@ -1514,10 +1519,10 @@ async def _save_cursor(
     """Write the pass's share of the scope's cursor row.
 
     The row is read FOR UPDATE, so this read-modify-write of the other keys
-    cannot interleave with another writer. ``answer-retry:`` keys belong to
-    neither half: they are kept as the row holds them now, since only the
-    atomic add (`github_factory.add_answer_retry`) and the drain's removal
-    change them (#5787).
+    cannot interleave with another writer. ``answer-retry:`` and
+    ``admission-hold:`` keys belong to neither half: they are kept as the row
+    holds them now, since only `github_factory.add_cursor_key` and
+    `github_factory.drop_cursor_key` change them (#5787).
     """
 
     async with sessionmaker() as session:
@@ -1553,7 +1558,7 @@ async def _save_cursor(
             row.reviews_since = cursor.reviews_since
 
         def owned(key: str) -> bool:
-            if key.startswith(ANSWER_RETRY):
+            if key.startswith(github_factory.CURSOR_ROW_KEYS):
                 return False
             return (key == "issues" or key.startswith("issues:")) == labels
 

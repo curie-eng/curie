@@ -52,6 +52,7 @@ from .factory_conflict_authority import (
     ConflictPublicationSettled,
     conflict_publication_authority,
 )
+from .factory_facts_store import read_observation
 from .factory_maintenance import RefusalReason
 from .factory_maintenance_progress import record_event as record_maintenance_event
 from .factory_notices import ANSWER_PULL_REQUEST_ENDED_SENTENCE, start_failed_sentence
@@ -158,7 +159,9 @@ RefusalCode = Literal[
     OwnerRefusalCode,
 ]
 
-type AdmissionRefusalCode = Literal["policy_off", "admission_denied", "trigger_unmatched"]
+type AdmissionRefusalCode = Literal[
+    "policy_off", "admission_denied", "trigger_unmatched", "env_model_credit"
+]
 
 DispatchResult = WorkItemOutcome | WorkItemConflict
 
@@ -202,6 +205,10 @@ class Admission:
     owner: OwnerContext | None = None
     requester_principal_id: uuid.UUID | None = None
     admission_signal: AdmissionSignal | None = None
+    # Refuse a new WorkItem with ``env_model_credit`` while the agent's model
+    # credit is known to be below the minimum (ADR 0204 decision 2.1, #4451).
+    # Only a caller that tells the ticket and judges it again may set this.
+    hold_on_low_credit: bool = False
 
 
 @dataclass(frozen=True)
@@ -746,6 +753,22 @@ async def _admit_new(
     return result
 
 
+async def _low_model_credit(session: AsyncSession, facts: Any) -> bool:
+    """Whether this admission must wait for model credit (#4451).
+
+    Only a current ``insufficient`` observation holds. A missing, expired or
+    unreadable one, and a provider that reports no balance, admit as before.
+    A personal run spends its owner's plan, not the observed credential.
+    """
+
+    if not getattr(facts, "hold_on_low_credit", False) or facts.model_auth_mode != "service":
+        return False
+    credit = await read_observation(
+        session, kind="model_credit", agent_id=facts.agent_id, scope="", item=""
+    )
+    return credit.state == "insufficient"
+
+
 async def _admit_new_transaction(
     session: AsyncSession, facts: Any, adapter: str | None
 ) -> WorkItemOutcome | WorkItemConflict | DispatchConflict:
@@ -799,6 +822,8 @@ async def _admit_new_transaction(
                 "trigger_unmatched" if decision.reason == "no_team" else decision.reason
             )
             return await _refuse(session, refusal_code)
+        if await _low_model_credit(session, facts):
+            return await _refuse(session, "env_model_credit")
         team_id = decision.team_id
         work_type_id = decision.work_type_id
         work_type_source = "admitted"

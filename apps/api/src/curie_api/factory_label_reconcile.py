@@ -32,6 +32,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import factory_intake_notices, github_factory
 from .config import Settings
+from .factory_admission_hold import clear_holds, post_hold
 from .forges.errors import Unavailable
 from .forges.github.binding import GITHUB_CHANNEL_KIND
 from .forges.github.comments import static_token
@@ -258,6 +259,9 @@ async def _reconcile_repository(
         admitted += await _reconcile_label(
             sessionmaker, settings, client, tracker, installation_id, now, repository
         )
+    await clear_holds(
+        sessionmaker, tracker, scope_id=str(repository_id), scope_path=repo
+    )
     return admitted
 
 
@@ -358,6 +362,8 @@ async def _admit(
                 notice.issue_number,
                 exc.code,
             )
+            if isinstance(exc, github_factory.AdmissionHeld):
+                await post_hold(session, exc)
             return False
         await session.commit()
     await factory_intake_notices.sync_intake_notices(
