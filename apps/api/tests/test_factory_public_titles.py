@@ -198,8 +198,10 @@ def test_a_hanging_visibility_check_holds_back_neither_a_post_nor_shutdown(
             assert await asyncio.to_thread(_rows, _OPEN_THREAD_READS) == []
             await asyncio.to_thread(stack.admit, second)
             async with asyncio.timeout(15):
+                stack.slack.chat_called.clear()
                 while len(stack.slack.roots(stack.factory_token)) < 2:
-                    await asyncio.sleep(0.05)
+                    await asyncio.to_thread(stack.slack.chat_called.wait, 15)
+                    stack.slack.chat_called.clear()
             shutdown.set()
             await asyncio.wait_for(running, 10)
         finally:
