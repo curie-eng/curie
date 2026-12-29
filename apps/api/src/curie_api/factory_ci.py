@@ -956,12 +956,13 @@ def decide(
         # native run on this head. A caused failure still takes the failing
         # path below; a pre-existing failure is unproven, never green, so
         # this block runs before the pre-existing green at the end.
-        if any(name not in delegated_proof.jobs for name in delegated_checks):
+        rejected = [name for name in delegated_checks if name not in delegated_proof.jobs]
+        if rejected:
             return Verdict(
                 kind="unverified",
                 reason="delegated_proof_mismatch",
                 pending=pending,
-                note=_delegated_proof_note(delegated_proof),
+                note=_delegated_proof_mismatch_note(rejected, delegated_proof),
             )
         if not failing and not _delegated_proof_complete(
             check_runs, delegated_proof, view.head_sha
@@ -1040,6 +1041,17 @@ def _delegated_proof_note(proof: DelegatedProofPolicy) -> str:
         f"jobs {', '.join(proof.jobs)} must all pass in one run. Add the "
         f"{proof.deep_label} label, or push to the pull request with that label "
         "present, so the delegated test jobs run on this head."
+    )
+
+
+def _delegated_proof_mismatch_note(rejected: Sequence[str], proof: DelegatedProofPolicy) -> str:
+    # Names differ from the server's setting; a label cannot change them, so
+    # the advice is to update the branch, not to add a label (#6504).
+    return (
+        f"The delegated test names {', '.join(repr(name) for name in rejected)} are not "
+        f"accepted as proof. The accepted names are {', '.join(repr(j) for j in proof.jobs)}. "
+        "The branch may be older than this setting: update it from its base branch, "
+        "then ask the factory to run again."
     )
 
 

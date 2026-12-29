@@ -2105,6 +2105,12 @@ def test_delegated_proof_mismatch_is_unverified() -> None:
     verdict = _delegated_proof(detail, 130, delegated=("Python (ruff + mypy + pytest)",))
     assert verdict.kind == "unverified"
     assert verdict.reason == "delegated_proof_mismatch"
+    note = verdict.note or ""
+    assert "Python (ruff + mypy + pytest)" in note
+    assert API_JOB in note
+    assert WORKER_JOB in note
+    assert "update it from its base branch" in note
+    assert "ci:deep" not in note
 
 
 def test_delegated_proof_from_another_head_is_stale() -> None:
