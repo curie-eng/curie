@@ -36,11 +36,7 @@ async def _shareable_github_repository(
 ) -> tuple[CodeHost, str, RepositoryRef] | None:
     """The stored GitHub repository resolved through the installation, when public."""
 
-    if (
-        repository.kind != "github"
-        or not repository.project_id.isdecimal()
-        or installation is None
-    ):
+    if repository.kind != "github" or not repository.project_id.isdecimal() or installation is None:
         return None
     try:
         entry = factory_code_host_entry(forges_registry(settings))
@@ -74,8 +70,12 @@ async def public_issue_reference(
         .join(FactorySlackPublicThread, FactorySlackPublicThread.work_item_id == WorkItem.id)
         .where(WorkItem.id == work_item_id)
     )
-    if item is None:
-        return {}
+    return {} if item is None else _issue_reference(item, settings=settings)
+
+
+def _issue_reference(item: WorkItem, *, settings: Settings) -> dict[str, str]:
+    """The WorkItem's GitHub issue facts, or nothing when its stored identity is not usable."""
+
     repository = item.repository
     issue = item.tracker_issue
     if (
@@ -109,11 +109,17 @@ async def public_issue_reference(
 async def public_publication(
     session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings, client: httpx.AsyncClient
 ) -> dict[str, str | int]:
+    """What a public message may show of a repository verified as shareable.
+
+    The issue URL, and the pull request with its checks while one is open. A
+    private or unverifiable repository answers nothing.
+    """
+
     row = (
         await session.execute(
             select(WorkItem, ThreadPublicationLineage)
             .join(FactorySlackPublicThread, FactorySlackPublicThread.work_item_id == WorkItem.id)
-            .join(
+            .outerjoin(
                 ThreadPublicationLineage,
                 ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
             )
@@ -125,28 +131,29 @@ async def public_publication(
     item, lineage = row
     repository = item.repository
     installation = item.code_host_installation_id
-    if (
-        repository.kind != "github"
-        or not repository.project_id.isdecimal()
-        or installation is None
-        or lineage.repository != repository
-        or lineage.code_host_installation_id != installation
-        or not lineage.pr_number
-        or lineage.status != "open"
-    ):
-        return {}
     shared = await _shareable_github_repository(
         repository, installation, settings=settings, client=client
     )
     if shared is None:
         return {}
     host, _html_base, resolved = shared
+    reference = _issue_reference(item, settings=settings)
+    issue: dict[str, str | int] = {"issue_url": reference["issue_url"]} if reference else {}
+    if (
+        lineage is None
+        or lineage.repository != repository
+        or lineage.code_host_installation_id != installation
+        or not lineage.pr_number
+        or lineage.status != "open"
+    ):
+        return issue
     try:
         ref = PullRequestRef(resolved, str(lineage.pr_number))
         pull = await host.read_pull_request(ref)
         if pull.ref != ref or pull.head_ref != lineage.branch or pull.state != "open":
-            return {}
+            return issue
         facts: dict[str, str | int] = {
+            **issue,
             "url": pull.url,
             "number": lineage.pr_number,
             "head_sha": pull.head_sha,
@@ -159,4 +166,4 @@ async def public_publication(
             facts["checks"] = CiRollup.on_head(pull.head_sha, observed.checks).state.value
         return facts
     except ForgeError:
-        return {}
+        return issue

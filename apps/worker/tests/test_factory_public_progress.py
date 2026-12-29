@@ -8,6 +8,7 @@ from functools import partial
 
 import pytest
 from curie_api.config import get_settings
+from curie_internal.factory_cause import cause_text
 from curie_worker.factory_slack_progress import delivery_id_for
 
 from apps.api.tests.conftest import _disposable_db as _disposable_db
@@ -292,3 +293,94 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     updates = [call for call in stack.slack.calls if call.method == "chat.update"]
     assert updates[-1].params["ts"] == edits[-1].params["ts"]
     assert f"Factory run {item} is stopped." in updates[-1].haystack
+
+
+def _stopped_message(
+    stack: Stack, number: int, cause: str, *phases: str, notes: str = "restricted-source-marker"
+) -> str:
+    """The one stop message of a run that ends with ``cause`` after reporting ``phases``."""
+
+    run = _public_progress(stack)
+    request, _ = stack.admit(number, objective=notes)
+    epoch = stack.start(request)
+    for phase in phases:
+        stack.report(request, phase, notes)
+    finished = stack.client.post(
+        f"/v1/internal/work-items/requests/{request}/finish",
+        headers=stack.internal,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": cause,
+            "retry_safety": "uncertain",
+        },
+    )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["terminal_cause"] == cause
+    assert stack.client.portal.call(run)
+    assert stack.client.portal.call(run)
+    (root,) = stack.slack.roots(stack.factory_token)
+    stops = [
+        message.text
+        for message in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
+        if message.text.startswith("This run needs a person.")
+    ]
+    assert len(stops) == 1
+    assert all(notes not in call.haystack for call in stack.slack.calls)
+    assert _rows(
+        "SELECT payload FROM curie.factory_slack_public_posts WHERE kind = 'needs_person'"
+    ) == [{"payload": {}}]
+    return stops[0]
+
+
+def test_public_stop_after_review_names_the_step_and_links_the_ticket(stack: Stack) -> None:
+    message = _stopped_message(
+        stack, 8021, "no_pull_request", "implement", "review_diff", "implement", "review_diff"
+    )
+    assert message == (
+        "This run needs a person. It stopped while reviewing changes: "
+        "the run ended without publishing a pull request.\n"
+        f"Details and next step: https://github.com/{REPO}/issues/8021"
+    )
+
+
+def test_public_stop_on_a_missing_tool_names_the_step(stack: Stack) -> None:
+    message = _stopped_message(stack, 8022, "no_pull_request", "plan", "implement")
+    assert message.startswith("This run needs a person. It stopped while implementing: ")
+
+
+def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
+    stack: Stack,
+) -> None:
+    message = _stopped_message(stack, 8023, "model_credit_exhausted")
+    assert message == (
+        f"This run needs a person. It stopped: {cause_text('model_credit_exhausted')}\n"
+        f"Details and next step: https://github.com/{REPO}/issues/8023"
+    )
+    assert "may be temporary" in message
+    assert "remove the factory label and add it again" in message
+    assert "starts from the beginning" in message
+
+
+@pytest.mark.parametrize("break_read", [False, True], ids=["private", "unverifiable"])
+def test_public_stop_for_a_restricted_repository_has_no_name_or_link(
+    stack: Stack, break_read: bool
+) -> None:
+    assert stack.github is not None
+    if break_read:
+        stack.github.fail_repository_read = True
+    else:
+        stack.github.visibility = "private"
+    message = _stopped_message(stack, 8024, "no_pull_request", "implement")
+    assert message == (
+        "This run needs a person. It stopped while implementing: "
+        "the run ended without publishing a pull request.\n"
+        "Details and next step are on the ticket."
+    )
+    assert REPO not in message and "http" not in message
+
+
+def test_public_stop_points_to_the_ticket_for_lines_the_ticket_shows_below(stack: Stack) -> None:
+    message = _stopped_message(stack, 8025, "sandbox_terminated")
+    assert "Kubernetes reason on the ticket" in message
+    assert " below" not in message

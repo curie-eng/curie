@@ -3663,7 +3663,10 @@ this root-only exception is recorded in
 card, ready notice, pull request and CI links keep their shareability checks:
 a publicly accessible repository can show its pull request and checks for the
 observed head, while the app omits issue titles, private links, source
-messages and steering text. Tracker runs and
+messages and steering text. When a run stops and needs a person, one reply
+names the last reported step, the recorded cause in a sentence, and where the
+next step is. It links the ticket, and the pull request when one is open, only
+when the repository is publicly accessible. Tracker runs and
 kickoffs in another channel get a separate public thread. A kickoff in the
 public channel keeps its original thread. Retries and revisions reuse it.
 Clearing the destination pauses card, ready and failure updates in public
