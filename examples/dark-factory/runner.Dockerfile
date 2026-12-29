@@ -87,14 +87,14 @@ RUN set -eu; \
 # Playwright Chromium for UI E2E checks under the read-only rootfs. Stored
 # outside ${HOME} because the sandbox mounts an emptyDir over the home
 # directory. Pinned to the Playwright versions on the active release branches
-# (next: 1.65.2, main: 1.66.1) so both target bases launch matching Chromium
+# (next: 1.66.0, main: 1.66.1) so both target bases launch matching Chromium
 # binaries.
 ENV PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright
 RUN set -eu; \
     mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}"; \
-    npx --yes playwright-core@1.65.2 install-deps chromium; \
+    npx --yes playwright-core@1.66.0 install-deps chromium; \
     npx --yes playwright-core@1.66.1 install-deps chromium; \
-    npx --yes playwright-core@1.65.2 install chromium; \
+    npx --yes playwright-core@1.66.0 install chromium; \
     npx --yes playwright-core@1.66.1 install chromium; \
     chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}"; \
     rm -rf /root/.npm /var/lib/apt/lists/*
