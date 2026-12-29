@@ -43,6 +43,9 @@ from .sdk_auth import BASE_URL_ENV
 
 logger = logging.getLogger(__name__)
 
+# The operator's off switch: a runner-local setting, not a BootEnv key. On unless
+# it says otherwise. ``RunnerConfig`` refuses the boot on a bad value.
+CREDIT_RETRY_ENV = "CURIE_CREDIT_RETRY"
 # The only provider known to send this refusal. No other endpoint is relayed.
 RELAYED_HOSTS = frozenset({OPENROUTER_HOST})
 IN_FLIGHT_RETRIES = 3
@@ -94,9 +97,27 @@ _IN_FLIGHT_SOURCE = "openrouter_in_flight_budget"
 _IN_FLIGHT_TEXT = re.compile(r"given your current in-flight requests\. Retry after", re.IGNORECASE)
 
 
+def credit_retry_enabled(env: Mapping[str, str]) -> bool:
+    """Read the off switch. Anything but true or false raises.
+
+    A misspelled or blank value would otherwise leave the relay on for an operator who
+    believes it is off.
+    """
+
+    raw = env.get(CREDIT_RETRY_ENV, "true").strip().lower()
+    if raw in ("1", "true"):
+        return True
+    if raw in ("0", "false"):
+        return False
+    raise ValueError(f"{CREDIT_RETRY_ENV} must be true or false")
+
+
 def relay_upstream(env: Mapping[str, str]) -> str | None:
     """The base URL to relay for a CLI spawned with ``env``, or None for no relay."""
 
+    if not credit_retry_enabled(env):
+        logger.info("in-flight credit retry is off: %s is false", CREDIT_RETRY_ENV)
+        return None
     base_url = env.get(BASE_URL_ENV, "").strip()
     try:
         url = URL(base_url)

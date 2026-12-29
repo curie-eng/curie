@@ -58,7 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
-from .credit_retry import CreditRetryRelay, relay_upstream
+from .credit_retry import CREDIT_RETRY_ENV, CreditRetryRelay, relay_upstream
 from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
     ConversationMessage,
@@ -866,6 +866,8 @@ class ClaudeAgentSession:
         with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
             try:
                 parent = cli_parent_env(snapshot, shell_env=shell_env)
+                # The runner's own switch; the CLI env carries no trace of it.
+                parent.pop(CREDIT_RETRY_ENV, None)
                 self._options.env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                 os.environ.clear()
                 os.environ.update(parent)

@@ -103,7 +103,7 @@ as `ANTHROPIC_BASE_URL`. The relay forwards every request and reply unchanged,
 except that it waits and sends a request again when OpenRouter refuses it only
 because other running requests hold the credit. It holds no credential. No other
 endpoint is relayed, and neither is OpenRouter when an HTTP proxy or a custom
-certificate is configured.
+certificate is configured or when `CURIE_CREDIT_RETRY` is `false`.
 
 Prompt caching survives only on this native Anthropic Messages path, and only
 for Claude-family OpenRouter models.

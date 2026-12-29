@@ -12,15 +12,17 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
-from collections.abc import AsyncIterator, Awaitable, Callable
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import aiohttp
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from claude_agent_sdk import ClaudeAgentOptions
+from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient
 from curie_runner import credit_retry
 from curie_runner.adapter import ClaudeAgentSession
 from curie_runner.credit_retry import (
@@ -141,6 +143,18 @@ def test_the_wait_is_a_minute_or_what_the_provider_asks(
         ({"ANTHROPIC_BASE_URL": "http://ollama:11434"}, None),
         ({"ANTHROPIC_BASE_URL": "https://openrouter.ai.example.com/api"}, None),
         ({"ANTHROPIC_BASE_URL": "https://user:placeholder@openrouter.ai/api"}, None),
+        (
+            {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "CURIE_CREDIT_RETRY": "true"},
+            "https://openrouter.ai/api",
+        ),
+        (
+            {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "CURIE_CREDIT_RETRY": "false"},
+            None,
+        ),
+        (
+            {"ANTHROPIC_BASE_URL": "https://openrouter.ai/api", "CURIE_CREDIT_RETRY": " 0 "},
+            None,
+        ),
         (
             {
                 "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
@@ -294,6 +308,57 @@ def test_slow_refusals_use_up_the_retry_window(monkeypatch: pytest.MonkeyPatch) 
 
     assert asyncio.run(scenario()) == 402
     assert waits == [60.0]
+
+
+def _cli_env(monkeypatch: pytest.MonkeyPatch, *, relay_code: bool = True) -> dict[str, str]:
+    """The whole environment the SDK would spawn the CLI with, off the real connect()."""
+
+    spawned: list[dict[str, str]] = []
+
+    async def record(client: ClaudeSDKClient) -> None:
+        # The SDK's own merge: the process env, then the options env.
+        spawned.append({**os.environ, **client.options.env})
+
+    async def no_relay(_self: ClaudeAgentSession, _env: Mapping[str, str]) -> None:
+        return None
+
+    async def scenario() -> None:
+        session = ClaudeAgentSession(ClaudeAgentOptions())
+        await session.connect()
+        await session._stop_credit_relay()
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ClaudeSDKClient, "connect", record)
+        if not relay_code:
+            patched.setattr(ClaudeAgentSession, "_start_credit_relay", no_relay)
+        asyncio.run(scenario())
+    [env] = spawned
+    return env
+
+
+def test_the_switch_gives_the_cli_the_environment_it_had_without_the_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    library = tmp_path / "libproc_dumpable.so"
+    library.touch()
+    monkeypatch.setenv("CURIE_PROC_DUMPABLE_PRELOAD", str(library))
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://openrouter.ai/api")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-or-placeholder")
+    for name in credit_retry._CUSTOM_NETWORK_ENV:
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+
+    monkeypatch.delenv("CURIE_CREDIT_RETRY", raising=False)
+    before = _cli_env(monkeypatch, relay_code=False)
+    on = _cli_env(monkeypatch)
+    monkeypatch.setenv("CURIE_CREDIT_RETRY", "false")
+    off = _cli_env(monkeypatch)
+
+    assert off == before
+    assert off["ANTHROPIC_BASE_URL"] == "https://openrouter.ai/api"
+    changed = {name for name in on.keys() | off.keys() if on.get(name) != off.get(name)}
+    assert changed == {"ANTHROPIC_BASE_URL"}
+    assert on["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
 
 
 def test_an_aborted_session_stops_its_relay() -> None:

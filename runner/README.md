@@ -450,7 +450,9 @@ resources and fake provider credentials, with no real model or approval action.
   the control routes; required: the runner refuses to boot without it),
   `CURIE_RUNNER_ALLOW_TOKENLESS` (local development only, `1` or `true`: serve
   without a bearer token; a set token is still enforced), `CURIE_FAKE_MODEL`
-  (offline smoke; no model call), `CURIE_DISALLOWED_TOOLS` (optional
+  (offline smoke; no model call), `CURIE_CREDIT_RETRY` (default `true`; `false`
+  stops the relay that retries OpenRouter's in-flight credit refusal, and any
+  other value refuses the boot), `CURIE_DISALLOWED_TOOLS` (optional
   comma-separated tool names removed from the session and refused even under
   bypassPermissions; unset keeps every tool available). This stops the named
   tools, not the underlying capability (#2429): denying

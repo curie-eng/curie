@@ -26,6 +26,7 @@ from curie_internal.connector_endpoints import (
     parse_endpoint_json,
 )
 
+from .credit_retry import credit_retry_enabled
 from .harness.registry import DEFAULT_HARNESS
 from .memory_facts import MAX_FACTS_PER_MEMORY
 from .thinking import parse_thinking
@@ -236,6 +237,9 @@ class RunnerConfig:
         cleanup_timeout_s = float(env.get("CURIE_RUNNER_CLEANUP_TIMEOUT_S", "30"))
         if not math.isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0:
             raise ValueError("CURIE_RUNNER_CLEANUP_TIMEOUT_S must be finite and positive")
+        # Runner-local switch, read again where the session connects. A value it
+        # cannot read must fail the boot, not leave the relay on.
+        credit_retry_enabled(env)
         endpoints = (
             ConnectorEndpointBinding.model_validate(parse_endpoint_json(env[BINDING_ENV]))
             if BINDING_ENV in env

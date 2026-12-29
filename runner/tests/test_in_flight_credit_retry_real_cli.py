@@ -287,10 +287,11 @@ def test_the_run_continues_after_in_flight_refusals(
 
 
 @pytest.mark.parametrize(
-    ("refusal", "requests"),
+    ("refusal", "switch", "requests"),
     [
-        pytest.param(_NO_CREDIT, 1, id="no-credit-is-not-retried"),
-        pytest.param(_IN_FLIGHT, 1 + credit_retry.IN_FLIGHT_RETRIES, id="retries-used-up"),
+        pytest.param(_NO_CREDIT, "true", 1, id="no-credit-is-not-retried"),
+        pytest.param(_IN_FLIGHT, "true", 1 + credit_retry.IN_FLIGHT_RETRIES, id="retries-used-up"),
+        pytest.param(_IN_FLIGHT, "false", 1, id="switched-off"),
     ],
 )
 def test_a_lasting_refusal_still_ends_out_of_credits(
@@ -298,8 +299,10 @@ def test_a_lasting_refusal_still_ends_out_of_credits(
     monkeypatch: pytest.MonkeyPatch,
     no_wait: None,
     refusal: dict[str, Any],
+    switch: str,
     requests: int,
 ) -> None:
+    monkeypatch.setenv("CURIE_CREDIT_RETRY", switch)
     provider = _Provider(main=[refusal], reviewer=[])
 
     events = _run_turn(tmp_path, monkeypatch, provider)
