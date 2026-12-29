@@ -193,7 +193,7 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
     assert any(
         call.method == "chat.update"
         and call.params["ts"] == public["card_ts"]
-        and "All done!" in call.text
+        and "Finished." in call.text
         for call in public_writes
     )
     assert sum(
@@ -320,7 +320,7 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
         for call in kickoff.slack.thread_posts(kickoff.factory_token, root)
         if "ready for review" in call.text
     ]
-    finished = [call for call in kickoff.slack.edits_of(card) if "All done!" in call.text]
+    finished = [call for call in kickoff.slack.edits_of(card) if "Finished." in call.text]
     assert len(ready) == len(finished) == 1
     assert all(
         marker not in call.haystack and REPO not in call.haystack for call in [*ready, *finished]
@@ -426,5 +426,5 @@ def test_clearing_public_mode_preserves_only_the_bound_source_settlement(
     drain_public(kickoff)
     texts = [c.text for c in kickoff.slack.calls[before:] if c.method == "chat.postMessage"]
     assert texts.count(settlement.text) == 1
-    assert sum("i could use your help" in value.lower() for value in texts) == 1
+    assert sum("your input is needed" in value.lower() for value in texts) == 1
     assert not any("guidance queued" in value.lower() for value in texts)

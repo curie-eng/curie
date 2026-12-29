@@ -191,44 +191,46 @@ def cause_text(cause: str) -> str:
     return _CAUSE_TEXT.get(cause, "the run stopped for a reason Curie did not recognize.")
 
 
-# How Curie says a cause to a person in Slack, where it speaks as a teammate.
-# Only the causes with something shorter or kinder to say are here.
-_CHAT_TEXT = {
-    "no_pull_request": "I couldn't finish it, so there's no pull request yet.",
+# The same causes for a short Slack notice: what happened, and what helps.
+# Only the causes with something clearer or shorter to say are here.
+_NOTICE_TEXT = {
+    "no_pull_request": "No pull request was opened.",
     "model_credit_exhausted": (
-        "Our model account doesn't have enough credit right now. That can clear up by itself "
-        "when other runs finish. If it keeps happening, please add credits or raise the key's "
-        "limit. To start me again, remove the factory label and add it back. I'll begin from "
-        "the start."
+        "The model account is low on credit. This can clear up by itself once other runs finish. "
+        "If it happens again, add credits or raise the key's limit. To restart, remove the "
+        "factory label and add it back. The new run starts from the beginning."
     ),
     "model_rate_limited": (
-        "The model provider kept asking me to slow down. Please start me again in a little while."
+        "The model provider is limiting requests. Restart the run in a little while."
     ),
-    "runner_failed": "Something went wrong on my side, and I ended without a result.",
-    "runner_timeout": "I ran out of time before I could finish.",
-    "execution_deadline": "I ran out of time before I could finish.",
-    "budget_exceeded": "I reached my budget before I could finish.",
-    "ci_failed": "I opened a pull request, but its checks still fail after 3 rounds of fixes.",
-    "ci_timeout": "I opened a pull request, but its checks took longer than I could wait.",
+    "runner_failed": "An internal error ended the run before it had a result.",
+    "runner_timeout": "It reached the time limit before it finished.",
+    "execution_deadline": "It reached the time limit before it finished.",
+    "budget_exceeded": "It reached its budget before it finished.",
+    "ci_failed": "The pull request is open, but its checks still fail after 3 rounds of fixes.",
+    "ci_timeout": "The pull request is open, but its checks did not finish in time.",
     "ci_unverified": (
-        "I opened a pull request, but I couldn't confirm its checks. Could you take a look?"
+        "The pull request is open, but its checks could not be confirmed. Please check them "
+        "before merging."
     ),
-    "ci_fix_unpublished": "I opened a pull request, but I couldn't fix a failing check.",
+    "ci_fix_unpublished": (
+        "The pull request is open, but a failing check could not be fixed automatically."
+    ),
     "merge_conflict": (
-        "My pull request conflicts with its base branch. Once the conflict is resolved, its "
-        "checks can run."
+        "The pull request is open, but it conflicts with its base branch. Its checks can run "
+        "once the conflict is resolved."
     ),
     "question_rounds_exhausted": (
-        "I've asked three rounds of questions, and I still can't build this. Could you add what's "
-        "missing to the ticket and put the label back?"
+        "All three rounds of questions are used, and the ticket still needs more detail. Add it "
+        "to the ticket, then add the factory label again."
     ),
 }
 
 
-def chat_cause_text(cause: str) -> str:
-    """A cause as Curie says it in Slack; the ticket's sentence when there is no other one."""
+def notice_cause_text(cause: str) -> str:
+    """A cause for a Slack notice; the ticket's sentence when there is no shorter one."""
 
-    if cause in _CHAT_TEXT:
-        return _CHAT_TEXT[cause]
+    if cause in _NOTICE_TEXT:
+        return _NOTICE_TEXT[cause]
     # Outside the ticket, "below" means the ticket.
-    return f"This is what happened: {cause_text(cause).replace(' below', ' on the ticket')}"
+    return f"Reason: {cause_text(cause).replace(' below', ' on the ticket')}"

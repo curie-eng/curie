@@ -142,7 +142,7 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     roots = stack.slack.roots(stack.factory_token)
     assert len(roots) == 2 and roots[1].response["ts"] != root
     failure_replies = stack.slack.thread_posts(stack.factory_token, roots[1].response["ts"])
-    failures = [c.text for c in failure_replies if "i could use your help" in c.text.lower()]
+    failures = [c.text for c in failure_replies if "your input is needed" in c.text.lower()]
     assert len(failures) == 1 and "<@" not in failures[0]
     assert _rows(
         "SELECT id FROM curie.execution_requests WHERE work_item_id=:item", {"item": failed_item}
@@ -202,14 +202,14 @@ def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
     (stop,) = [
         c.text
         for c in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
-        if "I got stuck" in c.text
+        if "It stopped" in c.text
     ]
     assert stop == (
-        "Hi! I got stuck while I was writing the change, and I could use your help.\n"
-        "Something went wrong on my side, and I ended without a result.\n"
-        "The details and a next step are on the ticket: "
+        "Your input is needed on this run.\n"
+        "It stopped while writing the change. "
+        "An internal error ended the run before it had a result.\n"
+        "Details and the recommended next step: "
         f"https://github.com/{REPO}/issues/{ticket['number']}\n"
-        f"PR #{pr} https://github.com/{REPO}/pull/{pr} (checks: failure on {HEAD[:12]})\n"
-        "Thank you! :pray:"
+        f"PR #{pr} https://github.com/{REPO}/pull/{pr} (checks: failure on {HEAD[:12]})"
     )
     assert all(marker not in c.haystack for c in stack.slack.calls)

@@ -3298,11 +3298,11 @@ def slack_plain(text: str) -> str:
 
 
 def ready_text(sender_user: str, pull_request_url: str) -> str:
-    return f"<@{sender_user}> all done! Your pull request is ready for review: {pull_request_url}"
+    return f"<@{sender_user}> The pull request is ready for review: {pull_request_url}"
 
 
 def needs_person_prefix(sender_user: str) -> str:
-    return f"Hi <@{sender_user}>! I could use your help with this one. "
+    return f"<@{sender_user}> Your input is needed on this run. "
 
 
 def _blocks(message: Mapping[str, Any]) -> list[Mapping[str, Any]]:

@@ -8,7 +8,7 @@ from functools import partial
 
 import pytest
 from curie_api.config import get_settings
-from curie_internal.factory_cause import chat_cause_text
+from curie_internal.factory_cause import notice_cause_text
 from curie_worker.factory_slack_progress import delivery_id_for
 
 from apps.api.tests.conftest import _disposable_db as _disposable_db
@@ -79,9 +79,9 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
     messages = stack.slack.thread_posts(stack.factory_token, root_ts)
     assert len(messages) == 2
-    assert any("I could use your help" in m.text for m in messages)
+    assert any("Your input is needed" in m.text for m in messages)
     assert any(
-        "Right now I'm writing the change." in call.haystack
+        "In progress: writing the change." in call.haystack
         for call in stack.slack.calls
         if call.method == "chat.update"
     )
@@ -282,7 +282,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert finished.json()["terminal_cause"] == "questions_asked"
     assert stack.client.portal.call(run)
     edits = [call for call in stack.slack.calls if call.method == "chat.update"]
-    assert "I have a question for you on the ticket." in edits[-1].haystack
+    assert "Waiting for an answer on the ticket." in edits[-1].haystack
 
     (row,) = _rows("SELECT version FROM curie.work_items WHERE id = :id", {"id": item})
     cancelled = stack.client.post(
@@ -294,7 +294,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert stack.client.portal.call(run)
     updates = [call for call in stack.slack.calls if call.method == "chat.update"]
     assert updates[-1].params["ts"] == edits[-1].params["ts"]
-    assert "This run was stopped" in updates[-1].haystack
+    assert "This run was cancelled" in updates[-1].haystack
 
 
 def _stopped_message(
@@ -325,7 +325,7 @@ def _stopped_message(
     stops = [
         message.text
         for message in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
-        if message.text.startswith("Hi! I got stuck")
+        if message.text.startswith("Your input is needed")
     ]
     assert len(stops) == 1
     assert all(notes not in call.haystack for call in stack.slack.calls)
@@ -340,16 +340,15 @@ def test_public_stop_after_review_names_the_step_and_links_the_ticket(stack: Sta
         stack, 8021, "no_pull_request", "implement", "review_diff", "implement", "review_diff"
     )
     assert message == (
-        "Hi! I got stuck while I was reviewing my change, and I could use your help.\n"
-        "I couldn't finish it, so there's no pull request yet.\n"
-        f"The details and a next step are on the ticket: https://github.com/{REPO}/issues/8021\n"
-        "Thank you! :pray:"
+        "Your input is needed on this run.\n"
+        "It stopped while reviewing the change. No pull request was opened.\n"
+        f"Details and the recommended next step: https://github.com/{REPO}/issues/8021"
     )
 
 
 def test_public_stop_on_a_missing_tool_names_the_step(stack: Stack) -> None:
     message = _stopped_message(stack, 8022, "no_pull_request", "plan", "implement")
-    assert message.startswith("Hi! I got stuck while I was writing the change, ")
+    assert message.startswith("Your input is needed on this run.\nIt stopped while writing the change. ")
 
 
 def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
@@ -357,14 +356,13 @@ def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
 ) -> None:
     message = _stopped_message(stack, 8023, "model_credit_exhausted")
     assert message == (
-        "Hi! I got stuck, and I could use your help.\n"
-        f"{chat_cause_text('model_credit_exhausted')}\n"
-        f"The details and a next step are on the ticket: https://github.com/{REPO}/issues/8023\n"
-        "Thank you! :pray:"
+        "Your input is needed on this run.\n"
+        f"{notice_cause_text('model_credit_exhausted')}\n"
+        f"Details and the recommended next step: https://github.com/{REPO}/issues/8023"
     )
     assert "can clear up by itself" in message
-    assert "remove the factory label and add it back" in message
-    assert "begin from the start" in message
+    assert "add it back" in message
+    assert "starts from the beginning" in message
 
 
 @pytest.mark.parametrize("break_read", [False, True], ids=["private", "unverifiable"])
@@ -378,10 +376,9 @@ def test_public_stop_for_a_restricted_repository_has_no_name_or_link(
         stack.github.visibility = "private"
     message = _stopped_message(stack, 8024, "no_pull_request", "implement")
     assert message == (
-        "Hi! I got stuck while I was writing the change, and I could use your help.\n"
-        "I couldn't finish it, so there's no pull request yet.\n"
-        "The details and a next step are on the ticket.\n"
-        "Thank you! :pray:"
+        "Your input is needed on this run.\n"
+        "It stopped while writing the change. No pull request was opened.\n"
+        "Details and the recommended next step are on the ticket."
     )
     assert REPO not in message and "http" not in message
 

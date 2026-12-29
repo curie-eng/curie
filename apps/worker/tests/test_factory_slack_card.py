@@ -124,10 +124,9 @@ def test_a_public_stop_names_the_review_round() -> None:
     message = public_stop_text("review_diff", 5, "no_pull_request", issue_url="", pull="")
 
     assert message == (
-        "Hi! I got stuck while I was reviewing my change (round 5), and I could use your help.\n"
-        "I couldn't finish it, so there's no pull request yet.\n"
-        "The details and a next step are on the ticket.\n"
-        "Thank you! :pray:"
+        "Your input is needed on this run.\n"
+        "It stopped while reviewing the change (round 5). No pull request was opened.\n"
+        "Details and the recommended next step are on the ticket."
     )
 
 
@@ -135,7 +134,7 @@ def test_a_public_stop_never_repeats_an_unknown_phase_or_cause() -> None:
     message = public_stop_text("private-phase", 2, "private-cause", issue_url="", pull="")
 
     assert message.startswith(
-        "Hi! I got stuck, and I could use your help.\n"
-        "This is what happened: the run stopped for a reason Curie did not recognize."
+        "Your input is needed on this run.\n"
+        "Reason: the run stopped for a reason Curie did not recognize."
     )
     assert "private" not in message
