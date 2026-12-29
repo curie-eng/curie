@@ -1037,8 +1037,9 @@ def _thread_texts(stack: Stack, root_ts: str) -> list[str]:
 # --- the progress card (#5715) ---------------------------------------------------------
 
 CARD_POST = "Factory run starting: "
-NEEDS_YOU = "Your input is needed on this run. "
-READY = "The pull request is ready for review: "
+NEEDS_YOU = "This run needs your help to continue.\n"
+SEE_TICKET = "\nPlease see the ticket for the details and a suggested next step."
+READY = "The pull request is ready for you to review:\n"
 _KICKOFF_ROOTS = itertools.count(1)
 
 
@@ -1346,7 +1347,7 @@ def test_destination_enabled_mid_run_delivers_owed_posts_and_skips_runs_already_
     ]
     assert texts == [
         f"{CARD_POST}#{live_number}",
-        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}",
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}",
     ], texts
     (edit,) = _card_edits(stack, live_item)
     assert "Factory run: needs a person" in edit.haystack
@@ -4527,7 +4528,7 @@ def test_key_events_needs_a_person_for_failed_and_expired(stack: Stack) -> None:
     stack.drain()
 
     def expect(item: uuid.UUID, cause: str) -> None:
-        assert _needs_lines(stack, item) == [f"{NEEDS_YOU}{notice_cause_text(cause)}"]
+        assert _needs_lines(stack, item) == [f"{NEEDS_YOU}{notice_cause_text(cause)}{SEE_TICKET}"]
         assert cause not in _needs_lines(stack, item)[0]
         card = _last_card(stack, item)
         assert "Factory run: needs a person" in card
@@ -4883,7 +4884,7 @@ def test_progress_card_needs_a_person_edits_the_card_and_replies_once(stack: Sta
 
     (failed_thread,) = stack.threads(failed_item)
     assert _replies(stack, failed_thread["root_ts"], NEEDS_YOU) == [
-        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}"
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
     ]
     card = _last_card(stack, failed_item)
     assert "Factory run: needs a person" in card
@@ -4990,7 +4991,8 @@ def test_progress_card_leftover_pre_card_rows_never_block_the_card_or_a_notify_r
 
     pr_url = f"https://github.com/{REPO}/pull/{pr}"
     prefix = READY if published else NEEDS_YOU
-    expected = f"{READY}{pr_url}" if published else f"{NEEDS_YOU}{notice_cause_text('runner_failed')}"
+    failed = f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
+    expected = f"{READY}{pr_url}" if published else failed
     assert _replies(stack, root_ts, prefix) == ([] if delivered else [expected])
     state = "finished" if published else "needs a person"
     assert f"Factory run: {state}" in _last_card(stack, work_item_id)
@@ -5182,13 +5184,15 @@ def test_progress_card_configured_thread_mentions_the_requesters_linked_slack_us
     linked_replies = [
         call.text
         for call in stack.slack.thread_posts(stack.factory_token, linked_thread["root_ts"])
-        if "Your input" in call.text
+        if "your help" in call.text
     ]
     assert linked_replies == [
-        f"<@{slack_user}> Your input is needed on this run. {sentence}"
+        f"<@{slack_user}> {NEEDS_YOU}{sentence}{SEE_TICKET}"
     ]
     (plain_thread,) = stack.threads(plain_item)
-    assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [f"{NEEDS_YOU}{sentence}"]
+    assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [
+        f"{NEEDS_YOU}{sentence}{SEE_TICKET}"
+    ]
 
 
 # --- AC1: a kickoff run's card is its placeholder, edited through to finished ----------
@@ -5254,7 +5258,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
     assert [call.response["ts"] for call in thread][0] == placeholder
     bot_replies = [call for call in thread if call.response["ts"] != placeholder]
     assert [call.text for call in bot_replies] == [
-        f"<@{person.slack_user}> The pull request is ready for review: {pull_url}"
+        f"<@{person.slack_user}> The pull request is ready for you to review:\n{pull_url}"
     ]
     assert stack.slack.roots(stack.factory_token) == []
 
@@ -5457,7 +5461,7 @@ def test_grant_notice_card_names_the_claude_plan_page(stack: Stack) -> None:
     assert "Slack thread if the run has an open pull request" in card
     assert "personal Claude grant was missing" not in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]
 
 
@@ -5488,7 +5492,7 @@ def test_grant_notice_card_keeps_a_rejection_after_the_owner_reconnects(stack: S
     card, root = ended_card(disconnected, active=False, generation=1)
     assert rejection in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]
 
     replaced, _other = _seed_principal(f"U0{stack.tag.upper()}CR")
@@ -5496,5 +5500,5 @@ def test_grant_notice_card_keeps_a_rejection_after_the_owner_reconnects(stack: S
     card, root = ended_card(replaced, active=True, generation=2)
     assert rejection in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]

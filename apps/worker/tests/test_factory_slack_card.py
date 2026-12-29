@@ -9,6 +9,7 @@ from curie_worker.factory_slack_card import (
     CardSubject,
     card_state,
     public_stop_text,
+    question_text,
     render_card,
 )
 
@@ -121,20 +122,58 @@ def test_a_refused_maintenance_card_names_the_failure() -> None:
 
 
 def test_a_public_stop_names_the_review_round() -> None:
-    message = public_stop_text("review_diff", 5, "no_pull_request", issue_url="", pull="")
+    message = public_stop_text("review_diff", 5, "no_pull_request", issue_url="", pull_url="")
 
     assert message == (
-        "Your input is needed on this run.\n"
-        "It stopped while reviewing the change (round 5). No pull request was opened.\n"
-        "Details and the recommended next step are on the ticket."
+        "This run needs your help to continue.\n"
+        "It stopped during review (round 5), so there's no pull request yet.\n"
+        "Please see the ticket for the details and a suggested next step."
     )
 
 
 def test_a_public_stop_never_repeats_an_unknown_phase_or_cause() -> None:
-    message = public_stop_text("private-phase", 2, "private-cause", issue_url="", pull="")
+    message = public_stop_text("private-phase", 2, "private-cause", issue_url="", pull_url="")
 
     assert message.startswith(
-        "Your input is needed on this run.\n"
+        "This run needs your help to continue.\n"
         "Reason: the run stopped for a reason Curie did not recognize."
     )
     assert "private" not in message
+
+
+_ISSUE = "https://github.com/acme/widgets/issues/8"
+_PULL = "https://github.com/acme/widgets/pull/12"
+
+
+def test_a_checks_stop_asks_for_a_look_at_the_pull_request() -> None:
+    message = public_stop_text("wait_ci", None, "ci_failed", issue_url=_ISSUE, pull_url=_PULL)
+
+    assert message == (
+        "This run needs your help to continue.\n"
+        "The pull request is open, but some checks still fail after 3 rounds of fixes.\n"
+        f"Please take a look at the pull request:\n{_PULL}"
+    )
+
+
+def test_a_checks_stop_without_a_shareable_link_points_to_the_ticket() -> None:
+    message = public_stop_text("wait_ci", None, "ci_failed", issue_url="", pull_url="")
+
+    assert message.endswith("Please see the ticket for the details and a suggested next step.")
+    assert "http" not in message
+
+
+def test_a_stopped_revision_never_says_there_is_no_pull_request() -> None:
+    message = public_stop_text(
+        "review_diff", 2, "no_pull_request", issue_url=_ISSUE, pull_url=_PULL
+    )
+
+    assert "no pull request yet" not in message
+    assert f"The pull request is still open: {_PULL}" in message
+    assert message.endswith(_ISSUE)
+
+
+def test_a_question_names_the_place_to_answer() -> None:
+    assert question_text("U0EXAMPLE1", _ISSUE) == (
+        "<@U0EXAMPLE1> There's a question for you on this ticket.\n"
+        f"Please answer it there, and the work will continue:\n{_ISSUE}"
+    )

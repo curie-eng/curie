@@ -141,6 +141,7 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .factory_slack_card import (
+    PUBLIC_STARTING_TEXT,
     CardRender,
     CardRequest,
     CardSubject,
@@ -148,6 +149,7 @@ from .factory_slack_card import (
     mention,
     needs_person_text,
     public_stop_text,
+    question_text,
     ready_text,
     render_card,
     render_public_card,
@@ -1007,6 +1009,13 @@ class PostgresFactorySlackStore:
     async def _publication_text(self, work_item_id: uuid.UUID) -> str:
         return await self.publication(work_item_id) if self.publication is not None else ""
 
+    async def _public_links(self, work_item_id: uuid.UUID) -> tuple[str, str]:
+        """The ticket's and the open pull request's URLs a public message may show."""
+
+        if self.stop_links is None:
+            return "", ""
+        return await self.stop_links(work_item_id)
+
     async def _public_stop_text(self, work: FactorySlackWork) -> str:
         """A public stop reply, from the stopped request's recorded cause and last step."""
 
@@ -1024,15 +1033,13 @@ class PostgresFactorySlackStore:
                 {"item": work.work_item_id, "request": uuid.UUID(work.post_key.split(":", 1)[1])},
             )
             stopped = result.mappings().one()
-        issue_url, pull = (
-            await self.stop_links(work.work_item_id) if self.stop_links is not None else ("", "")
-        )
+        issue_url, pull_url = await self._public_links(work.work_item_id)
         return public_stop_text(
             stopped["phase"],
             stopped["loop_round"],
             stopped["terminal_cause"],
             issue_url=issue_url,
-            pull=pull,
+            pull_url=pull_url,
         )
 
     async def _render_public_card(
@@ -1174,7 +1181,7 @@ class PostgresFactorySlackStore:
             )
             return _with_url(line, reference.url)
         if self.public_role and work.kind == "card":
-            return "Factory run starting."
+            return PUBLIC_STARTING_TEXT
         if self.public_role and work.kind == "maintenance":
             async with self._engine.connect() as connection:
                 result = await connection.execute(
@@ -1190,9 +1197,6 @@ class PostgresFactorySlackStore:
             if event["outcome"] == "no_ci":
                 return "No CI checks applied. Policy permits completion."
             return _maintenance_text(dict(event))
-        publication = ""
-        if self.public_role and work.kind == "ready":
-            publication = await self._publication_text(work.work_item_id)
         payload = dict(work.payload)
         if work.kind in {"ready", "needs_person", "needs_answer"}:
             async with self._engine.connect() as connection:
@@ -1206,21 +1210,15 @@ class PostgresFactorySlackStore:
                     {"id": work.work_item_id},
                 )
         if work.kind == "needs_answer":
-            who = mention(_user(payload))
-            sentence = (
-                "Curie has questions on this ticket and is waiting on your answer. "
-                "Answer in a plain comment on the ticket."
-            )
-            return f"{who} {sentence}" if who else sentence
+            issue_url = (await self._public_links(work.work_item_id))[0] if self.public_role else ""
+            return question_text(_user(payload), issue_url)
         if not self.public_role:
             return render_post(work.kind, payload)
+        if work.kind == "ready":
+            return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
         who = mention(_user(payload))
-        sentence = (
-            "The change is ready for review."
-            if work.kind == "ready"
-            else await self._public_stop_text(work)
-        )
-        return " ".join(part for part in (who, sentence, publication) if part)
+        notice = await self._public_stop_text(work)
+        return f"{who} {notice}" if who else notice
 
     async def materialize(self) -> None:
         """Record every post now owed, once; repeated passes add nothing new."""

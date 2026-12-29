@@ -1917,8 +1917,8 @@ def _build_factory_slack_progress(
 
     async def stop_links(work_item_id: uuid.UUID) -> tuple[str, str]:
         facts = await shareable_facts(work_item_id)
-        issue = facts.get("issue_url")
-        return issue if isinstance(issue, str) else "", pull_request_line(facts)
+        issue, pull = facts.get("issue_url"), facts.get("url")
+        return issue if isinstance(issue, str) else "", pull if isinstance(pull, str) else ""
 
     async def issue_reference(work_item_id: uuid.UUID) -> PublicIssueReference | None:
         if not config.internal_worker_token:

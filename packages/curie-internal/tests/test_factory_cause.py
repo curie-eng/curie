@@ -1,7 +1,15 @@
 """The shared cause sentences, as the ticket and Slack read them."""
 
 import pytest
-from curie_internal.factory_cause import _CAUSE_TEXT, _NOTICE_TEXT, cause_text, notice_cause_text
+from curie_internal.factory_cause import (
+    _CAUSE_TEXT,
+    _NOTICE_TEXT,
+    NOTICE_HEADLINES,
+    NOTICE_PULL_REQUEST_ASKS,
+    NOTICE_TICKET_ASKS,
+    cause_text,
+    notice_cause_text,
+)
 
 
 @pytest.mark.parametrize("cause", sorted(_CAUSE_TEXT))
@@ -22,4 +30,8 @@ def test_the_credit_sentence_says_it_may_be_temporary_and_how_to_restart() -> No
 
 
 def test_every_notice_sentence_belongs_to_a_known_cause() -> None:
-    assert set(_NOTICE_TEXT) <= set(_CAUSE_TEXT)
+    known = set(_CAUSE_TEXT)
+    assert set(_NOTICE_TEXT) <= known
+    # A cause with its own first line or request says what happened in the same style.
+    for special in (NOTICE_HEADLINES, NOTICE_TICKET_ASKS, NOTICE_PULL_REQUEST_ASKS):
+        assert set(special) <= set(_NOTICE_TEXT)
