@@ -4256,7 +4256,7 @@ export interface paths {
         };
         /**
          * Get Public Issue
-         * @description The issue facts a public run root may show, only when verified shareable.
+         * @description The issue facts a public run root may show from its stored GitHub identity.
          */
         get: operations["get_public_issue_v1_internal_factory_slack_issue__work_item_id__get"];
         put?: never;

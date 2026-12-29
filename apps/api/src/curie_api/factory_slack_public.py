@@ -9,10 +9,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .config import Settings
 from .db import SCHEMA
 from .forges.errors import ForgeError
-from .forges.github.code_host import GitHubCodeHost
-from .forges.github.tracker import issue_url as github_issue_url
 from .forges.hosts import factory_code_host_entry
+from .forges.paths import valid_repository_path
+from .forges.ports import CodeHost
 from .forges.registry import forges_registry
+from .forges.trackers import issue_link
 from .forges.types import CiRollup, PullRequestRef, RepositoryRef
 from .models import FactorySlackPublicThread, ThreadPublicationLineage, WorkItem
 
@@ -32,7 +33,7 @@ async def _shareable_github_repository(
     *,
     settings: Settings,
     client: httpx.AsyncClient,
-) -> tuple[GitHubCodeHost, str, RepositoryRef] | None:
+) -> tuple[CodeHost, str, RepositoryRef] | None:
     """The stored GitHub repository resolved through the installation, when public."""
 
     if (
@@ -64,9 +65,9 @@ async def _shareable_github_repository(
 
 
 async def public_issue_reference(
-    session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings, client: httpx.AsyncClient
+    session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings
 ) -> dict[str, str]:
-    """The public root's issue facts, only for a verified shareable GitHub issue."""
+    """The public root's issue facts from the stored GitHub identity, with no provider read."""
 
     item = await session.scalar(
         select(WorkItem)
@@ -76,25 +77,31 @@ async def public_issue_reference(
     if item is None:
         return {}
     repository = item.repository
+    issue = item.tracker_issue
     if (
-        item.tracker_kind != "github"
-        or item.tracker_host != repository.host
-        or item.tracker_scope_id != repository.project_id
+        issue.kind != "github"
+        or repository.kind != "github"
+        or issue.host != repository.host
+        or issue.scope_id != repository.project_id
+        or not issue.issue_id.isdecimal()
+        or not repository.project_id.isdecimal()
+        or not valid_repository_path(repository.kind, repository.path)
     ):
         return {}
-    shared = await _shareable_github_repository(
-        repository, item.code_host_installation_id, settings=settings, client=client
-    )
-    if shared is None:
-        return {}
-    _host, html_base, resolved = shared
+    registry = forges_registry(settings)
     try:
-        url = github_issue_url(html_base, resolved.path, item.tracker_issue)
+        entry = factory_code_host_entry(registry)
+    except ForgeError:
+        return {}
+    if entry.config.host != repository.host:
+        return {}
+    try:
+        url = issue_link(registry, issue, repository)
     except ForgeError:
         return {}
     return {
-        "repository_path": resolved.path,
-        "issue_id": item.tracker_issue_id,
+        "repository_path": repository.path,
+        "issue_id": issue.issue_id,
         "issue_url": url,
     }
 

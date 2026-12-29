@@ -564,7 +564,7 @@ def grant_notice_delivery_id(principal_id: uuid.UUID, generation: int) -> str:
 
 @dataclass(frozen=True)
 class PublicIssueReference:
-    """The verified shareable GitHub issue named in a public run root."""
+    """The GitHub issue facts a public run root names from stored identity."""
 
     repository_path: str
     issue_id: str

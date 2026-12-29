@@ -153,11 +153,9 @@ async def get_public_publication(
 
 @internal_router.get("/issue/{work_item_id}")
 async def get_public_issue(
-    work_item_id: uuid.UUID, request: Request, response: Response, session: SessionDep
+    work_item_id: uuid.UUID, response: Response, session: SessionDep
 ) -> dict[str, str]:
-    """The issue facts a public run root may show, only when verified shareable."""
+    """The issue facts a public run root may show from its stored GitHub identity."""
 
     response.headers["Cache-Control"] = "no-store"
-    return await public_issue_reference(
-        session, work_item_id, settings=get_settings(), client=request.app.state.http_client
-    )
+    return await public_issue_reference(session, work_item_id, settings=get_settings())

@@ -3645,9 +3645,17 @@ The posting app must have exactly one binding for the channel and be able
 to read its conversation metadata. Curie checks that the channel is public
 in that workspace when configured and again on delivery. Private, shared or
 unverifiable destinations refuse delivery. The public root and its card show
-run state and high-level steps. A publicly accessible repository can also
-show its pull request and checks for the observed head. The app omits issue
-titles, private links, source messages and steering text. Tracker runs and
+run state and high-level steps. The public root names the repository, issue
+number and clickable issue URL from stored identity for both public and
+private GitHub repositories, using the configured factory code host's web
+origin and no GitHub visibility lookup. A generic `Factory run` root replaces
+that only when the stored tracker identity is missing, invalid or mismatched;
+this root-only exception is recorded in
+[ADR 0310](adr/0310-public-factory-run-root-names-a-private-issue.md). The
+card, ready notice, pull request and CI links keep their shareability checks:
+a publicly accessible repository can show its pull request and checks for the
+observed head, while the app omits issue titles, private links, source
+messages and steering text. Tracker runs and
 kickoffs in another channel get a separate public thread. A kickoff in the
 public channel keeps its original thread. Retries and revisions reuse it.
 Clearing the destination pauses card, ready and failure updates in public
