@@ -297,7 +297,10 @@ per-subagent ceiling, so the cap applies to the factory model's requests too.
 Plan on 5 USD of OpenRouter credit per run. Both the account balance and the
 key's own limit count, and the smaller one is what a run can spend. When
 OpenRouter refuses a reviewer call for credit (HTTP 402), the run ends with the
-out-of-credits cause and the review is not retried.
+out-of-credits cause and the review is not retried. One HTTP 402 is different:
+when only other running requests hold the credit, the runner waits about a
+minute and sends the same request again, up to three times. This covers the
+factory model and both reviewers.
 
 ## What the bundle can reach
 

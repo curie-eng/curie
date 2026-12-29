@@ -2501,7 +2501,15 @@ A history capacity result tells the
 operator to inspect work already done and retry. A model provider that answers
 HTTP 402 or reports exhausted
 credits, including an OpenRouter key's HTTP 403 spend limit, ends the run as
-`model_credit_exhausted` without retrying in the same run. An SDK `rate_limit` error or a
+`model_credit_exhausted` without retrying in the same run. The exception is
+OpenRouter's HTTP 402 for credit that other running requests hold
+(`limit_source` `openrouter_in_flight_budget`). The runner waits 60 seconds, or
+longer when `Retry-After` asks for it, and sends the same request again, up to
+three times, the last one within 210 seconds of the first. Each wait is a runner warning
+that starts `model provider refused a request while other requests hold the
+credit`. If the last attempt is refused too, the run ends as
+`model_credit_exhausted`. This retry is off when the runner has an HTTP proxy or
+a custom certificate configured. An SDK `rate_limit` error or a
 subscription session, weekly or model usage limit ends the run as
 `model_usage_limited` with failure class `model-usage-limited`, without retrying in the
 same run. A flag clean run of either cause gets an automatic retry only as

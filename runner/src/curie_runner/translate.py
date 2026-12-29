@@ -123,7 +123,9 @@ def map_error_classification(raw: str | None) -> str:
 # own OpenRouter spend limit answers HTTP 403 "Key limit exceeded", which the SDK
 # reports as ``authentication_failed`` (#4104). An OpenRouter workspace daily
 # budget HTTP 403 is reported by the SDK as ``authentication_failed``
-# (#5163). Terminal and not retryable: more attempts cannot add credits.
+# (#5163). Terminal and not retryable: more attempts cannot add credits. The one
+# 402 that waiting can fix is retried below the CLI, in ``credit_retry``, and
+# only reaches this table when those retries are used up.
 CREDIT_EXHAUSTED_CLASSIFICATION = "model-credit-exhausted"
 _BILLING_SDK_CODE = "billing_error"
 _CREDIT_EXHAUSTED_TEXT = re.compile(
