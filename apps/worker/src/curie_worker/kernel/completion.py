@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from aci_protocol import (
     QueuedTurn,
+    SessionStatus,
     TurnSource,
 )
 from channel_protocol.reply import (
@@ -84,6 +85,7 @@ def _is_silent_cron_no_post(
         or qevent.source is not TurnSource.CRON
         or outcome != "delivered"
         or turn is None
+        or turn.status is not SessionStatus.DONE
         or turn.answer is None
     ):
         return False

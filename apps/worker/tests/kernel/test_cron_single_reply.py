@@ -10,6 +10,7 @@ import asyncio
 import logging
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from aci_protocol import (
     ErrorEvent,
@@ -18,6 +19,7 @@ from aci_protocol import (
     TextDelta,
     TurnSource,
 )
+from curie_worker.kernel import failures
 
 # importlib import mode does not add the test root to sys.path.
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -197,23 +199,92 @@ def test_cron_no_post_marker_posts_nothing_records_ran_and_logs(
     asyncio.run(go())
 
 
+def test_no_post_guard_only_silences_done_scheduled_runs() -> None:
+    """The guard silences only a normally finished scheduled marker run."""
+
+    from curie_worker.kernel.completion import _is_silent_cron_no_post
+
+    kernel = SimpleNamespace(_minted_refs=set(), _terminal_reply_attempted=set())
+
+    def silent(
+        *,
+        text: str | None = NO_POST_MARKER,
+        status: SessionStatus = DONE,
+        outcome: str = "delivered",
+        scheduled: bool = True,
+        hook_closed_ran: bool = True,
+        notice: str | None = None,
+        placeholder: str | None = None,
+        event_id: str = "event-1",
+        source: TurnSource = TurnSource.CRON,
+    ) -> bool:
+        qevent = SimpleNamespace(
+            source=source,
+            event_id=event_id,
+            reply_handle=SimpleNamespace(placeholder=placeholder),
+        )
+        turn = failures.TurnOutcome(
+            terminal_ok=True,
+            answer=SimpleNamespace(text=text),
+            status=status,
+        )
+        return _is_silent_cron_no_post(
+            kernel,
+            qevent,
+            outcome,
+            turn,
+            notice=notice,
+            scheduled=scheduled,
+            hook_closed_ran=hook_closed_ran,
+        )
+
+    assert silent() is True
+    assert silent(text=" \n[[no-post]]\n ") is True
+    assert silent(status=SessionStatus.IDLE_AWAITING_INPUT) is False
+    assert silent(text=f"status: {NO_POST_MARKER}") is False
+    assert silent(text=f"\t{NO_POST_MARKER}") is False
+    assert silent(text="") is False
+    assert silent(outcome="escalated") is False
+    assert silent(scheduled=False) is False
+    assert silent(hook_closed_ran=False) is False
+    assert silent(source=TurnSource.SLACK) is False
+    assert silent(placeholder="p-1") is False
+    assert silent(notice="coverage") is False
+    kernel._minted_refs.add("minted")
+    assert silent(event_id="minted") is False
+    kernel._terminal_reply_attempted.add("attempted")
+    assert silent(event_id="attempted") is False
+
+
+def test_cron_idle_awaiting_input_still_posts_marker(
+    make_harness, make_hook_run
+) -> None:
+    """An interrupted run that ends with the marker still posts it."""
+
+    async def go() -> None:
+        async with make_hook_run() as run, make_harness(hook_runs=run.recorder()) as h:
+            h.runner.default_script = [
+                Final(text=NO_POST_MARKER, status=SessionStatus.IDLE_AWAITING_INPUT)
+            ]
+
+            await h.kernel.process_event(_cron_event(run))
+
+            assert [text for _, _, text in h.sink.text_posts] == [NO_POST_MARKER]
+
+    asyncio.run(go())
+
+
 def test_cron_marker_with_extra_text_is_posted_unchanged(
     make_harness, make_hook_run
 ) -> None:
-    """Anything beside the marker posts unchanged, while the exact marker is silent."""
+    """Anything beside the marker posts unchanged."""
 
     async def go() -> None:
         async with (
-            make_hook_run() as quiet,
             make_hook_run() as run,
             make_hook_run() as tabbed,
-            make_harness(hook_runs=quiet.recorder()) as h,
+            make_harness(hook_runs=run.recorder()) as h,
         ):
-            h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
-            await h.kernel.process_event(_cron_event(quiet))
-            assert h.sink.text_posts == [], h.sink.text_posts
-            assert h.sink.updates == [], h.sink.updates
-
             h.runner.default_script = [Final(text=f"status: {NO_POST_MARKER}", status=DONE)]
             await h.kernel.process_event(_cron_event(run))
             h.runner.default_script = [Final(text=f"\t{NO_POST_MARKER}", status=DONE)]
@@ -229,19 +300,10 @@ def test_cron_marker_with_extra_text_is_posted_unchanged(
 def test_cron_empty_answer_still_posts_no_response(
     make_harness, make_hook_run
 ) -> None:
-    """An empty answer still posts (no response), while the exact marker is silent."""
+    """An empty answer still posts (no response)."""
 
     async def go() -> None:
-        async with (
-            make_hook_run() as quiet,
-            make_hook_run() as run,
-            make_harness(hook_runs=quiet.recorder()) as h,
-        ):
-            h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
-            await h.kernel.process_event(_cron_event(quiet))
-            assert h.sink.text_posts == [], h.sink.text_posts
-            assert h.sink.updates == [], h.sink.updates
-
+        async with make_hook_run() as run, make_harness(hook_runs=run.recorder()) as h:
             h.runner.default_script = [Final(text="", status=DONE)]
             await h.kernel.process_event(_cron_event(run))
             assert [text for _, _, text in h.sink.text_posts] == ["(no response)"]
@@ -255,16 +317,7 @@ def test_cron_failed_run_still_posts_marker_text(
     """A failed run posts its escalation with the marker text, not silence."""
 
     async def go() -> None:
-        async with (
-            make_hook_run() as quiet,
-            make_hook_run() as run,
-            make_harness(hook_runs=quiet.recorder()) as h,
-        ):
-            h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
-            await h.kernel.process_event(_cron_event(quiet))
-            assert h.sink.text_posts == [], h.sink.text_posts
-            assert h.sink.updates == [], h.sink.updates
-
+        async with make_hook_run() as run, make_harness(hook_runs=run.recorder()) as h:
             h.runner.default_script = [
                 ErrorEvent(message=NO_POST_MARKER, classification="runner-error"),
                 Final(text=NO_POST_MARKER, status=SessionStatus.CLASSIFIED_FAILURE),
@@ -281,16 +334,11 @@ def test_cron_failed_run_still_posts_marker_text(
     asyncio.run(go())
 
 
-def test_person_message_still_posts_marker(make_harness, make_hook_run) -> None:
-    """A person's message posts the marker unchanged, while the exact cron marker is silent."""
+def test_person_message_still_posts_marker(make_harness) -> None:
+    """A person's message posts the marker unchanged."""
 
     async def go() -> None:
-        async with make_hook_run() as quiet, make_harness(hook_runs=quiet.recorder()) as h:
-            h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
-            await h.kernel.process_event(_cron_event(quiet))
-            assert h.sink.text_posts == [], h.sink.text_posts
-            assert h.sink.updates == [], h.sink.updates
-
+        async with make_harness() as h:
             h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
             await h.kernel.process_event(_qevent("hi", thread="person-thread"))
             assert h.sink.updates[-1][2] == NO_POST_MARKER
@@ -299,19 +347,13 @@ def test_person_message_still_posts_marker(make_harness, make_hook_run) -> None:
 
 
 def test_manual_hook_fire_still_posts_marker(make_harness, make_hook_run) -> None:
-    """An operator-fired hook posts the marker, while an exact scheduled marker is silent."""
+    """An operator-fired hook posts the marker."""
 
     async def go() -> None:
         async with (
-            make_hook_run() as quiet,
             make_hook_run(source="manual") as manual,
-            make_harness(hook_runs=quiet.recorder()) as h,
+            make_harness(hook_runs=manual.recorder()) as h,
         ):
-            h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
-            await h.kernel.process_event(_cron_event(quiet))
-            assert h.sink.text_posts == [], h.sink.text_posts
-            assert h.sink.updates == [], h.sink.updates
-
             h.runner.default_script = [Final(text=NO_POST_MARKER, status=DONE)]
             await h.kernel.process_event(_cron_event(manual))
             assert [text for _, _, text in h.sink.text_posts] == [NO_POST_MARKER]
