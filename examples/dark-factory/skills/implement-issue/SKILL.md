@@ -207,8 +207,9 @@ the plan, plan review or diff review actually supports. Keep the reason and
 evidence current when revisions change a choice. Do not reconstruct an
 unrecorded rationale or invent an alternative to fill a slot.
 
-The pull request body contains exactly one heading line `## Decisions`, after
-the summary and before the acceptance checklist. The section ends at the next
+The pull request body contains exactly one heading line `## Decisions`, in the
+closed technical section that `references/pull-request-text.md` defines, after
+`## Acceptance criteria` and before `## Reviews`. The section ends at the next
 line beginning with `## `, or at the end of the body. Its nonblank lines use
 exactly one of these two forms:
 
@@ -708,14 +709,15 @@ Call `mcp__curie__publish_changes` once, with:
 
 1. `title`: a short summary that ends with the issue reference, for example
   `Add inch to centimeter conversion (#12)`.
-2. `body`: a short summary of the change, then, when the tracker is GitHub,
-  `Closes #<number>` (for GitLab and Jira Cloud the platform adds the ticket
-  reference), then the `## Decisions` section defined in "Decision record",
-  then an acceptance checklist that maps each criterion to its evidence, then the
-  checks you ran with their results, then the verification table with every
-  delegated or blocked check, its cause and the evidence the verification
-  contract requires. Under `## Reviews`, give the plan review verdict and
-  each finding's resolution, then each completed diff review round's verdict
+2. `body`: follow `references/pull-request-text.md` for the whole body: the
+  five short parts at the top, the closing reference, and the closed technical
+  section. The closed section holds `## Acceptance criteria` (an acceptance
+  checklist that maps each criterion to its evidence), `## Decisions` (the
+  section defined in "Decision record"), `## Reviews`, `## Merge risk`, and
+  `## Checks` (the checks you ran with their results, and the verification
+  table with every delegated or blocked check, its cause and the evidence the
+  verification contract requires). Under `## Reviews`, give the plan review
+  verdict and each finding's resolution, then each completed diff review round's verdict
   and the resolution of its findings. Include reviewer `NOTES:` you did not
   address, and anything else you did not verify or deliberately declined.
   Under `## Merge risk`, copy the grade and reason from the `RISK:` line of
