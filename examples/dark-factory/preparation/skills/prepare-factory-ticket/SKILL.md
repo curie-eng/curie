@@ -120,7 +120,9 @@ unreadable, classify the ticket as **blocked for factory selection**; do not
 assume that a written design proves its required review occurred. Put the
 blocking action at the top of any published issue as
 `**Factory selection: BLOCKED — do not select for the factory.**`, followed by
-the reason and evidence needed. Keep the complete contract below it. Offer
+the reason and the action needed to clear it. Keep that line and action visible
+above the plain top, and keep the complete contract below it. When a ticket is
+not blocked, add no status line. Offer
 publish-only or a local draft, never publish-and-start, until the gate is
 resolved. Once resolved, update stale blocking prose and reassess the entire
 published issue before selection.
@@ -180,17 +182,77 @@ for parallel execution or selection.
 
 ## Save and review
 
+### Prove each fact first
+
+Before writing the plain top, make a table under the heading
+`## Where each fact comes from`. Write one row per fact in the ticket with three
+columns: the fact; the source (a file and line, a test, a screenshot, or who
+said it); and how sure we are, using one of `seen`, `read in the code`,
+`reported` or `not checked`. Write the plain top only from this table. A fact
+without a row does not go in the plain top. Put the table in the closed factory
+details, after the seven required sections.
+
+Never fill a gap with a guess. When something is not known, ask the developer,
+or write "We don't know". Do not say more than the source supports.
+
+Before the developer sees the text, compare every sentence of the plain top with
+the table and the sources, and correct or delete what does not match. When the
+client can start a fresh read-only helper, let that helper do the check. When it
+cannot, do it yourself. Then present the complete body, including the closed
+part, for the developer to review.
+
 ### Tracker reading order
 
-For a new or materially revised ticket, place a short **At a glance** section
-before the full contract. Show the goal, selected base, current selection status,
-and a compact map from each acceptance-criterion number to a distinct outcome
-phrase taken from that criterion and its actual verification route. If a required
-review, approval or prerequisite remains unresolved, state the blocking action
-at the top as `**Factory selection: BLOCKED — do not select for the factory.**`.
-Use a prominent plain Markdown blockquote for the single action needed to clear
-that gate. Use a native tracker alert only when its readback preserves the same
-text. Keep status explicit; a colored bar or callout alone is insufficient.
+For a new or materially revised ticket, start with a short plain top in everyday
+words before the full contract. Each part has its own `##` heading; never write
+the part name as bold text at the start of a paragraph. Use these parts in order:
+
+1. `## Background` One or two sentences: what the product is and what this part
+   of it does.
+2. `## The problem` A small story that starts with `Example:`, so a reader knows
+   the person is made up. One person, what they try to do, what goes wrong. Then
+   one short sentence on how we know: someone saw it, or it was only read in the
+   code.
+3. `## It's done when…` One to three results a person can see.
+4. `## Not part of this` Only when the ticket has a boundary that matters to a
+   reader.
+
+Write the top for someone on their first day who has never seen the product.
+Use short sentences. Explain a product word the first time or do not use it.
+Write no file names, commands, code words or ticket numbers. Keep the top to at
+most 200 words. Only the person and their company may be made up. Everything the
+product does in the story is a fact and needs proof through the fact table. Do
+not give a number from a real case to the made-up company.
+
+The title says what a person sees going wrong, or what they will be able to do.
+When the repository has its own title rules, those win.
+
+If a required review, approval or prerequisite remains unresolved, state the
+blocking line at the top as
+`**Factory selection: BLOCKED — do not select for the factory.**` followed by
+the single action that clears it. Use a prominent plain Markdown blockquote for
+that action. Use a native tracker alert only when its readback preserves the
+same text. Keep status explicit; a colored bar or callout alone is insufficient.
+Keep the blocking line and the action that clears it visible above the plain
+top. When a ticket is not blocked, add no status line.
+
+After the plain top, put the full contract in a closed section: a line
+`<details>`, a line `<summary>Technical details for the factory</summary>`, a
+blank line, the content, a blank line, and `</details>`. It holds the seven
+required sections unchanged, with the inspected base and a compact acceptance
+map inside it. The map ties each acceptance-criterion number to a distinct
+outcome phrase taken from that criterion and its actual verification route. The
+headings of the plain top (`The problem`, for example) are extra headings
+and do not replace a required one (`Problem`). All rules below on order, bold
+one-line summaries, `Verified by:` and `Runs in:` stay the same inside the
+closed section. Put the fact table inside the closed section after the seven
+required sections.
+
+When a tracker does not show `<details>` (Jira, for example), write the heading
+`Technical details for the factory` and put the contract below it, not folded.
+
+Existing sufficient tickets keep their exact title and body. This plain top and
+closed section apply only to new tickets and materially revised ones.
 
 Order numbered Decisions and Acceptance criteria for review before assigning final
 numbers. Put an unresolved start gate first among Decisions, then the governing
@@ -207,11 +269,12 @@ full original description on the next visible line within the same numbered item
 Start each numbered Precondition with a short bold topic lead-in and colon, then
 its full wording. Summaries and lead-ins must be grounded in their own item and
 add no new requirement, verdict or instruction. Keep every original detail,
-`Verified by:` field and `Runs in:` route visible. Do not use `Focus here` bullets,
-collapsed content, images, custom styling or an external console as the only
-place to read the contract. Use portable Markdown and inspect the actual rendered
-body in the target tracker; if a line break or alert changes the meaning, revise
-the Markdown and inspect it again before publication.
+`Verified by:` field and `Runs in:` route in the contract itself. Do not use
+`Focus here` bullets, images, custom styling or an external console as the only
+place to read the contract. The contract may be collapsed in the closed section
+when its complete text is in the ticket body itself. Use portable Markdown and
+inspect the actual rendered body in the target tracker; if a line break or alert
+changes the meaning, revise the Markdown and inspect it again before publication.
 
 For Markdown trackers, keep the summary and detail in one numbered item. Two
 trailing spaces after the summary create a visible line break; indent the detail
@@ -231,21 +294,26 @@ every verification field and route, and all numbered references. Record any
 intentional change in the local report. Formatting alone must not drop a detail.
 
 Read [references/specification.md](references/specification.md) for source-format
-preservation, the new-draft template and handoff rules. Preserve an existing issue
-or specification's structure, wording, criterion identifiers and human decisions
-when it already conveys the required substance, except for the reviewed
-priority-order revision described above. Propose targeted additions for
-actual gaps; do not rewrite sufficient material merely to fit the seven-section
-template. Use that template for new drafts without an established source format,
-including newly proposed child issues. Save the exact final body and a separate
-local report using the reference. Do not add mandatory issue headings
-for provenance, traceability or preparation status. Every criterion needs a
-traceability row tying observable behavior to code, decisions, verification,
+preservation, the new-draft template and handoff rules. Review an unchanged
+sufficient existing ticket as-is and keep its exact title and body; do not add a
+plain top, fact table or seven-section headings to it. For a new or materially
+revised ticket, use the plain top and closed factory details with the seven
+required sections, carrying the source wording, decisions, criterion identifiers
+and substance into those sections instead of dropping them to fit the template.
+Propose targeted additions for actual gaps. Use the new-draft template for new
+drafts, including newly proposed child issues, whether or not the source had its
+own organization. Save the exact final body and a separate
+local report using the reference. Keep the separate preparation report local;
+do not add issue headings for traceability, preparation status or other
+provenance beyond the `## Where each fact comes from` heading required for new
+or materially revised tickets. Every criterion needs a traceability row in the
+local report tying observable behavior to code, decisions, verification,
 execution location, required capabilities, prerequisites and evidence status.
 
 Resolve the questions with the developer, revise the complete specification and
-present every complete final body for review, including title, destination
-repository and existing issue identity or proposed new issue. For a split, present
+present every complete final body for review, including the title, the plain top,
+the closed factory details and fact table, destination repository and existing
+issue identity or proposed new issue. For a split, present
 all children, coverage and ordering together. Do not substitute `report.md`, a
 summary or selected acceptance criteria for review of the entire specification;
 link the complete files and make their contents available in the chat or editor.
