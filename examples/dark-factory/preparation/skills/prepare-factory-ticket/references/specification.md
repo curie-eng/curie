@@ -2,24 +2,24 @@
 
 This packaged reference supports readiness review and offline drafting. Review
 existing material for substance, not template conformance. New or materially
-revised tickets use the plain top and the seven required sections inside the
-closed factory details, carrying source wording and decisions forward. Only a
-sufficient, unchanged existing ticket keeps a noncanonical body as-is. Neither
-format review nor a prior authoring skill establishes deployment readiness.
-This reference supplies no parser or connected deployment validator.
+revised tickets follow [ticket-text.md](ticket-text.md) and the seven-section
+contract below, with every required section visible. Only a sufficient, unchanged
+existing ticket keeps a noncanonical body as-is. Neither format review nor a prior
+authoring skill establishes deployment readiness. This reference supplies no
+parser or connected deployment validator.
 
 ## Existing material
 
-Preserve the source wording, decisions and criterion identifiers when
-requirements, scope, decisions, base, prerequisites and verification are
-sufficiently clear, except for a developer-requested, fully reviewed
-priority-order revision. A sufficient, unchanged existing ticket keeps its source
-structure and exact title and body as-is; literal canonical headings, consecutive
-numbering and `Verified by:` or `Runs in:` fields are not required for it, and a
-missing heading is not a missing requirement. For a new or materially revised
-ticket, carry that source wording, those decisions and criterion identifiers into
-the seven required sections inside the closed factory details instead of dropping
-them to fit the template.
+Preserve the source structure, wording and criterion identifiers when requirements,
+scope, decisions, base, prerequisites and verification are sufficiently clear,
+except for a developer-requested, fully reviewed priority-order revision.
+A sufficient, unchanged existing ticket keeps its source structure and exact
+title and body as-is; literal canonical headings, consecutive numbering and
+`Verified by:` or `Runs in:` fields are not required for it, and a missing
+heading is not a missing requirement. For a new or materially revised ticket,
+follow [ticket-text.md](ticket-text.md) and carry the source wording, decisions
+and criterion identifiers into the seven required visible sections instead of
+dropping them to fit the template.
 
 Assess every criterion with the feasibility procedure below. Use existing
 criterion identifiers or stable local report IDs until a reviewed revision
@@ -44,29 +44,31 @@ defined in the skill before assigning numbers. For an existing issue, prepare a
 separate proposed canonical revision: move whole numbered items, keeping each
 item's full description, `Verified by:` and `Runs in:` fields together. Renumber
 consecutively; update every internal mention of a moved Decision or criterion,
-including the acceptance map in the closed factory details and any prose referring to an item ID.
+including any prose referring to an item ID.
 Keep a complete old-to-new ID table in the local report. Verify the mapping and
 show the full revised body for developer review before any tracker write. A
 renumbering that cannot be checked against all references remains a local draft.
 
-For local plans or discussions, preserve their established organization as source
-material where usable, but distinguish them from a published tracker issue; every
-new or materially revised ticket uses the plain top and the seven-section contract
-below. Draft a new issue or update a confirmed existing identity only with
-approval. Only a sufficient, unchanged existing ticket keeps its exact title and
-body. For proposed splits, explain and review new child boundaries before
-producing child drafts.
+For local plans or discussions, preserve their established organization where
+usable, but distinguish them from a published tracker issue. Every new or
+materially revised ticket follows [ticket-text.md](ticket-text.md) and the
+seven-section contract below. Draft a new issue or update a confirmed existing
+identity only with approval. Only a sufficient, unchanged existing ticket keeps
+its exact title and body. For proposed splits, explain and review new child
+boundaries before producing child drafts.
 
 ## New-draft template
 
-Use these seven headings exactly once, at Markdown level 2 or 3:
+New or materially revised tickets start with the title, `## In short` and
+`## What to build` from [ticket-text.md](ticket-text.md), then these seven
+required visible headings exactly once, at Markdown level 2 or 3:
 
 | Heading | Substantive content |
 |---|---|
 | Problem | Observed current behavior, desired outcome, affected users or callers and scope. |
 | Base | Intended base branch or ref and the inspected immutable commit SHA; distinguish checkout changes from that base. |
 | Blocked by | Actual prerequisite changes and their observed merge/base status. Use `None` only after checking. Proposed children use local identities, never fictional issue numbers. |
-| Decisions | Resolved behavioral and architectural choices, including relevant failure behavior and edge cases. Keep unresolved questions in the report and identify the affected draft text. |
+| Decisions | Resolved behavioral and architectural choices, including relevant failure behavior and edge cases, and each decision still open with a proposed default. Ask the developer before guessing; write "We don't know" only when they cannot answer. |
 | Preconditions | Required tools, services, permissions, packages, data and execution capabilities, with evidence or explicit unknown status. Use `None` only with a concrete basis. |
 | Acceptance criteria | Consecutively numbered observable outcomes, each with a concrete verification route and location. |
 | Out of scope | Explicit boundaries that preserve the agreed intent; exclusions require developer review. |
@@ -99,142 +101,6 @@ For a draft or publish-only issue with an unsupported route, use
 in Preconditions. Do not falsely mark it `sandbox` or invent a CI check. These
 issues need a reviewed testable implementation scope before selection. A flagged
 external qualification step outside that agreed acceptance is not itself a blocker.
-
-## Plain top and closed factory details
-
-For a new or materially revised ticket, put a short plain top before the full
-contract: `## Background`, `## The problem`, `## It's done when…`, and, when a
-boundary matters to a reader, `## Not part of this`, in that order. Each part is
-its own level-2 heading, not a bold lead-in. The title says what a person sees
-going wrong or what they will be able to do; repository title rules win. Keep
-the plain top to at most 200 words, written for someone on their first day, with
-no file names, commands, code words or ticket numbers. Only the person and
-their company may be made up. Everything the product does in the story is a
-fact that needs a source.
-
-After the plain top, wrap the seven required sections in a closed section:
-`<details>`, `<summary>Technical details for the factory</summary>`, a blank
-line, the contract, a blank line, and `</details>`. The seven headings,
-verification fields and reading rules stay unchanged inside it. The inspected
-selected base and a compact acceptance map belong inside the closed section, not
-in the plain top. The map ties each acceptance-criterion number to a distinct
-outcome phrase taken from that criterion and its actual verification route. Put
-the fact table described below after the seven required
-sections inside the closed section. When a tracker does not show `<details>`,
-write the heading `Technical details for the factory` above the contract
-instead of folding it.
-
-Before writing the plain top, make a table under
-`## Where each fact comes from` with one row per fact and three columns: the
-fact; the source (a file and line, a test, a screenshot, or who said it); and
-how sure we are, one of `seen`, `read in the code`, `reported` or `not checked`.
-Write the plain top only from that table. A fact without a row does not go in
-the plain top. Never fill a gap with a guess: ask the developer or write
-"We don't know". Compare every sentence of the plain top with the table and
-sources before developer review, using a fresh read-only helper when the client
-can start one and checking directly otherwise.
-
-An already-authorized material revision uses this format. An existing
-sufficient ticket whose title and body need no revision keeps its exact title
-and body unchanged.
-
-## Full example
-
-This synthetic example shows a complete new ticket with the plain top, the
-closed factory contract, and the fact table.
-
-```markdown
-# Reminder button shows no message
-
-## Background
-
-Curie is a helper that runs tasks for a team. This part sends a short email
-about tasks that are still open.
-
-## The problem
-
-Example: Maya, who works at Northwind Books, wants to ask her team to finish a
-task. She opens the team page and presses the send reminder button, but the
-page shows no message and does not explain why. We don't know whether a reminder
-was sent. We know this because a teammate tried it and reported what they saw.
-
-## It's done when…
-
-- A person can send a reminder from the team page and sees a message that it
-  was sent.
-- A failed send shows a plain message that tells the person what to do next.
-
-## Not part of this
-
-Changing the days on which reminders are scheduled.
-
-<details>
-<summary>Technical details for the factory</summary>
-
-## Problem
-
-On the team page, pressing the reminder button shows no success or failure
-message, so a person cannot tell whether a reminder was sent. A failed request
-should show a plain message that names the next step.
-
-## Base
-
-Target `main`. Inspected at `0123456789abcdef0123456789abcdef01234567`.
-
-## Acceptance map
-
-- 1: A sent reminder shows a success message. Verified in sandbox by `uv run pytest -q tests/test_reminders.py`.
-- 2: A failed reminder shows a next step. Verified in sandbox by `uv run pytest -q tests/test_reminders.py`.
-
-## Blocked by
-
-None.
-
-## Decisions
-
-1. **A reminder send always shows an outcome.**  
-   The team page shows a success message after a reminder is accepted and a
-   failure message when the request fails.
-2. **A failure message names the next step.**  
-   The failure message tells the person to try again later and keeps the
-   reminder button available.
-
-## Preconditions
-
-None beyond the repository's normal Python setup (`uv`).
-
-## Acceptance criteria
-
-1. **A sent reminder shows a success message.**  
-   Sending a reminder from the team page shows a message that it was sent.
-   Verified by: `uv run pytest -q tests/test_reminders.py`
-   Runs in: sandbox
-2. **A failed reminder shows a next step.**  
-   When the send request fails, the team page shows a message that tells the
-   person to try again later.
-   Verified by: `uv run pytest -q tests/test_reminders.py`
-   Runs in: sandbox
-
-## Out of scope
-
-Changing reminder schedules, delivery providers, or email templates.
-
-## Where each fact comes from
-
-| Fact | Source | How sure we are |
-| --- | --- | --- |
-| Curie is a helper that runs tasks for a team. | Product notes from the product owner. | reported |
-| This part sends a short email about open tasks. | Product notes from the product owner. | reported |
-| The team page has a send reminder button. | Screenshot of the team page from a teammate. | seen |
-| Pressing the button shows no message and does not explain why. | Report from a teammate who tried it. | reported |
-| Whether a reminder was sent after the button press is unknown. | Product owner, in the ticket discussion, had not checked delivery. | not checked |
-| A failed request has no failure message in the page code. | team_page.py, line 42 | read in the code |
-| A person should be able to send a reminder and see a message that it was sent. | Product owner, requested outcome in the ticket discussion. | reported |
-| A failed send should show a plain message that tells the person what to do next. | Product owner, requested outcome in the ticket discussion. | reported |
-| Reminder scheduling does not change. | Product owner, in the ticket discussion. | reported |
-
-</details>
-```
 
 ## Verification feasibility
 
