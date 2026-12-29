@@ -325,7 +325,7 @@ def starting_text(subject: CardSubject) -> str:
 def needs_person_text(user: str | None, cause: str | None) -> str:
     """The one notify reply for a request that needs a person."""
 
-    sentence = escaped(cause_text_off_ticket(str(cause or "")))
+    sentence = escaped(cause_text(str(cause or "")))
     who = mention(user)
     if who is None:
         return f"This run needs you: {sentence}"
