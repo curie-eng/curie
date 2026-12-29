@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: `widgets/notices.py`, the `return` in the `except client.EditFailed` branch. The repository's own facts say people delete notices, and `client.edit` raises `EditFailed` for a deleted notice. One job in nine had at least one deleted notice in the last month. When a deleted notice comes before others in `job.notices`, this `return` ends the loop, so every later notice keeps saying "queued". That breaks AC1 ("every notice it posted shows the final state") on an input the repository names. Change it to log the failure and continue to the next notice, and keep the job's result unchanged.
-- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`. The test would also pass without the change. The base code edits only `job.notices[0]`, so `fail_on("b")` never fires, and `job.result` is never touched on either side. The test does not check the failure path at all. Make the test fail on base: for example, fail the edit of the first notice, then assert that the remaining notice is still edited and that `job.result` stays `"done"`.
+- AC1: `widgets/notices.py`, `close_notices`: the new `return` in the `except client.EditFailed` branch stops the loop at the first failed edit, so notices after it stay "queued". The repository facts say people delete notices and `client.edit` raises `EditFailed` for a deleted notice, and one job in nine has at least one deleted notice. A job with a deleted notice followed by another notice therefore still leaves that other notice showing "queued", which is the bug in the issue. Change `return` to `continue` so each notice is attempted.
+- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`: this test would pass on the base code. The base code edits only `job.notices[0]` (`"a"`), which does not fail, so `fail_on("b")` is never triggered and `job.result == "done"` holds without the change. The test does not exercise a failed edit. Rewrite it so a notice's edit really fails (for example, fail on `"a"` with notices `["a", "b"]`), then assert that `"b"` is still edited to `"done"` and that `job.result` is unchanged. Confirm that it fails on the base commit `1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f`.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices (exit 0, passed; the criterion is still unmet for a deleted notice, see finding 1)
+- AC1: refused invalid_test
 - AC2: refused invalid_test
