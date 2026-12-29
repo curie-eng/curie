@@ -52,7 +52,7 @@ from curie_api.factory_maintenance import MaintenanceObservation
 from curie_api.factory_maintenance_progress import record_ci_settlement, record_event
 from curie_api.models import ExecutionRequest, WorkItem
 from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
-from curie_internal.factory_cause import cause_text
+from curie_internal.factory_cause import chat_cause_text
 from curie_worker.factory_slack_progress import (
     FactorySlackProgressError,
     FactorySlackProgressLoop,
@@ -437,7 +437,7 @@ def test_a_failed_run_with_an_automatic_retry_queued_does_not_ask_for_a_person(
 
     texts = _texts(stack, root_ts)
     assert len(texts) == 1 and texts[0].startswith(CARD_POST), texts
-    assert all("needs you" not in text for text in texts), texts
+    assert all("your help" not in text for text in texts), texts
     card = _last_card(stack, work_item_id)
     assert "Factory run: working" in card
     assert "needs a person" not in card
@@ -490,7 +490,7 @@ def test_origin_delivery_when_the_configured_progress_channel_differs(stack: Sta
     assert sorted(call.method for call in sent) == ["chat.postMessage", "chat.update"], sent
     (reply,) = [call for call in sent if call.method == "chat.postMessage"]
     assert reply.params["thread_ts"] == root_ts
-    assert reply.text == f"{NEEDS_YOU}{cause_text('runner_failed')}"
+    assert reply.text == f"{NEEDS_YOU}{chat_cause_text('runner_failed')}"
     (edit,) = [call for call in sent if call.method == "chat.update"]
     assert edit.params["ts"] == _card_ts(work_item_id)
     assert "Factory run: needs a person" in edit.haystack
@@ -527,7 +527,7 @@ def test_a_kickoff_thread_needs_no_configured_destination(stack: Stack) -> None:
     assert keys == {"card", f"needs_person:{current}"}, keys
     assert _texts(stack, root_ts) == [
         f"{CARD_POST}#{number}",
-        f"{NEEDS_YOU}{cause_text('runner_failed')}",
+        f"{NEEDS_YOU}{chat_cause_text('runner_failed')}",
     ]
     card = _last_card(stack, work_item_id)
     assert "Factory run: needs a person" in card
@@ -798,7 +798,7 @@ def test_progress_card_final_render_is_sent_at_once_inside_the_spacing(stack: St
         {"id": work_item_id},
     )
     assert recorded["recent"] is True
-    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{cause_text('runner_failed')}"]
+    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{chat_cause_text('runner_failed')}"]
 
 
 def test_progress_card_restarted_worker_resends_no_notify_card_post_or_unchanged_edit(
@@ -822,7 +822,7 @@ def test_progress_card_restarted_worker_resends_no_notify_card_post_or_unchanged
 
     stack.finish(request_id, epoch)
     stack.drain()
-    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{cause_text('runner_failed')}"]
+    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{chat_cause_text('runner_failed')}"]
     assert len(_card_edits(stack, work_item_id)) == 2
 
     since = len(stack.slack.calls)
