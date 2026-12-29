@@ -5184,7 +5184,9 @@ def test_progress_card_configured_thread_mentions_the_requesters_linked_slack_us
         for call in stack.slack.thread_posts(stack.factory_token, linked_thread["root_ts"])
         if "your help" in call.text
     ]
-    assert linked_replies == [f"Hi <@{slack_user}>! I could use your help with this one. {sentence}"]
+    assert linked_replies == [
+        f"Hi <@{slack_user}>! I could use your help with this one. {sentence}"
+    ]
     (plain_thread,) = stack.threads(plain_item)
     assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [f"{NEEDS_YOU}{sentence}"]
 

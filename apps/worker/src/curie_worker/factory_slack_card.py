@@ -327,7 +327,8 @@ def needs_person_text(user: str | None, cause: str | None) -> str:
 
     who = mention(user)
     greeting = f"Hi {who}!" if who else "Hi!"
-    return f"{greeting} I could use your help with this one. {escaped(chat_cause_text(str(cause or '')))}"
+    sentence = escaped(chat_cause_text(str(cause or "")))
+    return f"{greeting} I could use your help with this one. {sentence}"
 
 
 def public_stop_text(
