@@ -193,7 +193,7 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
     assert any(
         call.method == "chat.update"
         and call.params["ts"] == public["card_ts"]
-        and "finished" in call.text
+        and "All done!" in call.text
         for call in public_writes
     )
     assert sum(
@@ -320,7 +320,7 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
         for call in kickoff.slack.thread_posts(kickoff.factory_token, root)
         if "ready for review" in call.text
     ]
-    finished = [call for call in kickoff.slack.edits_of(card) if "finished" in call.text]
+    finished = [call for call in kickoff.slack.edits_of(card) if "All done!" in call.text]
     assert len(ready) == len(finished) == 1
     assert all(
         marker not in call.haystack and REPO not in call.haystack for call in [*ready, *finished]
