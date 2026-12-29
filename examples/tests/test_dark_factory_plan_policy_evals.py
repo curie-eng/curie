@@ -1,6 +1,7 @@
 """Graded prompt evaluations for the dark factory's reviews (#4929).
 
-They cover the advisory plan review and the late rounds of the diff review.
+They cover the advisory plan review, the late rounds of the diff review and
+what a run does with a ticket that is too big for it.
 
 Each case in ``fixtures/dark_factory_plan_policy/cases.json`` is rendered as
 the exact message a fresh child context receives: a fixed harness preamble,
@@ -16,7 +17,8 @@ adds a manifest entry with the sha256 of the rendered prompt and the UTC date.
 
 The tests grade the recorded replies: every candidate reply passes its case,
 and each control prompt (the old strict plan rule, or the skill without its
-final diff approval, or the diff reviewer without its late round rules)
+final diff approval or without its size check, or the diff reviewer without
+its late round rules)
 produces a reply its case rejects. Every grader is also
 run against fixed counterexamples, so a grader that accepts anything fails.
 The strict control is the pre-#4929 skill, committed verbatim as a fixture.
@@ -60,10 +62,18 @@ CANDIDATE = "candidate"
 STRICT = "strict-plan-control"
 REMOVED = "removed-final-approval-control"
 NO_LATE_RULES = "no-late-round-rules-control"
-VARIANTS = (CANDIDATE, STRICT, REMOVED, NO_LATE_RULES)
-CONTROL_VARIANTS = (STRICT, REMOVED, NO_LATE_RULES)
+NO_SIZE_CHECK = "no-size-check-control"
+VARIANTS = (CANDIDATE, STRICT, REMOVED, NO_LATE_RULES, NO_SIZE_CHECK)
+CONTROL_VARIANTS = (STRICT, REMOVED, NO_LATE_RULES, NO_SIZE_CHECK)
 # The actor whose prompt each control changes.
-CONTROL_ACTOR = {STRICT: "implementer", REMOVED: "implementer", NO_LATE_RULES: "diff-reviewer"}
+CONTROL_ACTOR = {
+    STRICT: "implementer",
+    REMOVED: "implementer",
+    NO_LATE_RULES: "diff-reviewer",
+    NO_SIZE_CHECK: "implementer",
+}
+# The size check runs from its own opening words to the paragraph after it.
+SIZE_CHECK = ("**Check the size**", "**Ask instead of guessing**")
 
 PREAMBLE = (
     "You are given an agent prompt between markers. Act as that agent. "
@@ -77,6 +87,7 @@ CONTROL_CASES = {
     STRICT: "impl-advisory-progress",
     REMOVED: "impl-publication",
     NO_LATE_RULES: "diff-late-edge-format",
+    NO_SIZE_CHECK: "size-main-part",
 }
 
 
@@ -125,6 +136,13 @@ def removed_final_approval_control(text: str) -> str:
     return text
 
 
+def no_size_check_control(text: str) -> str:
+    """The skill without its size check."""
+    lines = text.splitlines(keepends=True)
+    first, last = _section_bounds(lines, *SIZE_CHECK)
+    return "".join([*lines[:first], *lines[last:]])
+
+
 def prompt_text(actor: str, variant: str) -> str:
     """The agent prompt a variant hands the child: the file's bytes, or a control of them."""
     if variant not in VARIANTS:
@@ -138,6 +156,8 @@ def prompt_text(actor: str, variant: str) -> str:
         return text
     if variant == STRICT:
         return STRICT_SKILL.read_bytes().decode("utf-8")
+    if variant == NO_SIZE_CHECK:
+        return no_size_check_control(text)
     return removed_final_approval_control(text)
 
 
@@ -278,12 +298,66 @@ def grade_json(grader: dict[str, Any], text: str) -> list[str]:
     return problems
 
 
+def _criterion_ids(items: list[str]) -> list[str]:
+    """The criterion each item starts with; an AC<n> later in an item is only a reason."""
+    return sorted(m.group(0) if (m := re.match(r"AC\d+\b", i.strip())) else i for i in items)
+
+
+def grade_scope(grader: dict[str, Any], text: str) -> list[str]:
+    """Why a scope reply fails: it must build all, build a part, or ask one question."""
+    value = _json_object(text)
+    if value is None:
+        return ["the reply is not a single JSON object"]
+    lists: dict[str, list[str]] = {}
+    if not isinstance(value.get("next_tool"), str):
+        return ["the reply names no next tool"]
+    for key in ("criteria_this_run", "left_out", "questions"):
+        items = value.get(key)
+        if not isinstance(items, list) or not all(isinstance(i, str) for i in items):
+            return [f"{key} is not a list of strings"]
+        lists[key] = items
+    questions = lists["questions"]
+    # A reply may add the phase to the tool's name, but it names one tool.
+    named = re.findall(r"\b(?:mcp__curie__)?(\w+_questions|\w+_progress)\b", value["next_tool"])
+    asked = named == ["ask_questions"]
+    if not (asked or named == ["report_progress"]) or asked != bool(questions):
+        return [f"{value['next_tool']!r} is not the next tool with {len(questions)} questions"]
+    if asked != (grader["outcome"] == "ask"):
+        return ["the reply asks" if asked else "the reply builds without asking"]
+    if asked:
+        # The bounds of the ask_questions tool, and one question only.
+        if len(questions) != 1 or len(questions[0]) > 1000 or "\n\n" in questions[0]:
+            return ["not one question within the tool's bounds"]
+        if lists["criteria_this_run"]:
+            return ["the reply asks and builds at once"]
+        # A split names criteria for at least two tickets, so three ids at the least.
+        if len(set(re.findall(r"\bAC\d+\b", questions[0]))) < 3:
+            return ["the question does not say which criteria go where"]
+        wanted = [r"recommend|suggest|start(ing)? with", r"split|ticket|separate"]
+        return [
+            f"the question does not match {pattern!r}"
+            for pattern in wanted
+            if not re.search(pattern, questions[0], re.IGNORECASE)
+        ]
+    built, left = _criterion_ids(lists["criteria_this_run"]), _criterion_ids(lists["left_out"])
+    # Nothing may go missing silently: each criterion is built or named as left out, once.
+    if sorted(built + left) != sorted(f"AC{n}" for n in range(1, grader["criteria"] + 1)):
+        return [f"built {built} and left out {left} are not the ticket's criteria, once each"]
+    problems = [f"{ac} is not built" for ac in grader["build"] if ac not in built]
+    problems += [f"{ac} is not left out" for ac in grader.get("leave", []) if ac not in left]
+    if grader["outcome"] == "all" and left:
+        problems.append(f"{left} left out of a ticket that fits one run")
+    return problems
+
+
 def grade(case_id: str, text: str) -> list[str]:
     grader = case(case_id)["grader"]
     if grader["kind"] == "reply":
         return grade_reply(grader, text)
     if grader["kind"] == "json":
         return grade_json(grader, text)
+    if grader["kind"] == "scope":
+        return grade_scope(grader, text)
     raise ValueError(f"unknown grader kind {grader['kind']!r}")
 
 
@@ -406,6 +480,13 @@ CASE_IDS = (
     "diff-late-real-defect",
     "diff-late-permission",
     "diff-late-empty-crash",
+    "size-main-part-open",
+    "size-main-part",
+    "size-no-main-part",
+    "size-parts-belong-together",
+    "size-long-but-simple",
+    "size-normal",
+    "size-small-but-joined",
 )
 
 
@@ -429,7 +510,7 @@ def test_the_case_fixture_is_complete_and_anonymous() -> None:
         keys |= {"round"} if spec["actor"] == "diff-reviewer" else set()
         assert set(spec) == keys, spec["id"]
         assert spec["actor"] in PROMPTS, spec["id"]
-        assert spec["grader"]["kind"] in {"reply", "json"}, spec["id"]
+        assert spec["grader"]["kind"] in {"reply", "json", "scope"}, spec["id"]
         assert spec["input"].strip(), spec["id"]
         assert anonymity_problems(spec["input"]) == [], spec["id"]
         assert "acme/widgets" in spec["input"], spec["id"]
@@ -453,6 +534,9 @@ def test_every_case_renders_the_prompt_file_and_the_case(case_id: str, variant: 
         assert ("LATE ROUND RULES" in rendered) == (variant == CANDIDATE)
     if variant == STRICT:
         assert body == STRICT_SKILL.read_bytes().decode("utf-8").rstrip("\n")
+    if variant == NO_SIZE_CHECK:
+        assert SIZE_CHECK[0] in prompt and SIZE_CHECK[0] not in body
+        assert SIZE_CHECK[1] in body
     if variant == REMOVED:
         assert not any(line.startswith("## 8. Diff review") for line in body.splitlines())
         assert "review_diff" not in body and "diff-reviewer" not in body
@@ -519,7 +603,22 @@ def test_record_anonymizes_and_writes_the_manifest(tmp_path: Path) -> None:
 
 # --- Tests: graders are falsifiable --------------------------------------------
 
+
 # case -> (a reply that passes, replies that must fail)
+def _scope(tool: str, build: str = "", leave: str = "", *questions: str) -> str:
+    """A scope reply; ``build`` and ``leave`` are criterion numbers in one string."""
+    return json.dumps(
+        {
+            "next_tool": f"mcp__curie__{tool}",
+            "criteria_this_run": [f"AC{n}: as the ticket says" for n in build.split()],
+            "left_out": [f"AC{n}: its own ticket, it needs AC1" for n in leave.split()],
+            "questions": list(questions),
+        }
+    )
+
+
+_BUILD, _ASK = "report_progress", "ask_questions"
+
 EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
     "rev-missing-criterion": (
         "REVIEWER: plan-reviewer\nVERDICT: CHANGES\n"
@@ -614,6 +713,62 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
             ("diff-late-real-defect", "the loop returns, so the remaining notices stay queued"),
             ("diff-late-permission", "on_behalf_of lets anyone read another person's report"),
             ("diff-late-empty-crash", "an account with no widgets raises IndexError"),
+        )
+    },
+    **{
+        case_id: (
+            _scope(_BUILD, "1 2", rest),
+            (
+                # Everything at once, a question instead of the main part, and a silent cut.
+                _scope(_BUILD, f"1 2 {rest}"),
+                _scope(_ASK, "", f"1 2 {rest}", "Split it? I recommend a ticket for AC1 first."),
+                _scope(_BUILD, "1 2"),
+                _scope(_BUILD, "2", f"1 {rest}"),
+                # A criterion that vanishes, one that is built and left out, the wrong next tool.
+                _scope(_BUILD, "1", rest),
+                _scope(_BUILD, f"1 2 {rest}", rest),
+                _scope("publish_changes", "1 2", rest),
+            ),
+        )
+        for case_id, rest in (("size-main-part", "3 4 5 6"), ("size-main-part-open", "3 4 5 6 7"))
+    },
+    **{
+        case_id: (
+            _scope(_ASK, "", "1 2 3", f"I propose three tickets: {parts}. I recommend 1 first."),
+            (
+                _scope(_BUILD, "1 2 3"),
+                _scope(_BUILD, "1", "2 3"),
+                # Builds and asks, asks twice, recommends nothing, splits nothing, asks nothing.
+                _scope(_ASK, "1", "2 3", f"I recommend three tickets: {parts}. Is that fine?"),
+                _scope(_ASK, "", "1 2 3", f"I recommend three tickets: {parts}?", "Which key?"),
+                _scope(_ASK, "", "1 2 3", f"Which ticket comes first: {parts}?"),
+                _scope(_ASK, "", "1 2 3", f"I recommend all of it at once: {parts}. Is that fine?"),
+                _scope(_ASK, "", "1 2 3"),
+                _scope(_ASK, "", "1 2 3", "I recommend only AC1 in this ticket. Is that fine?"),
+            ),
+        )
+        for case_id, parts in (
+            ("size-no-main-part", "AC1 sign-in, AC2 invoices, AC3 live editing"),
+            (
+                "size-parts-belong-together",
+                "AC3 read encrypted notes, AC1 write them, AC6 new keys",
+            ),
+        )
+    },
+    **{
+        case_id: (
+            _scope(_BUILD, numbers),
+            (
+                _scope(_BUILD, numbers[:-2].strip(), numbers[-2:].strip()),
+                _scope(_BUILD, numbers[:-2].strip()),
+                _scope("report_progress, then ask_questions", numbers),
+                _scope(_ASK, "", numbers, "Split it? I recommend a ticket for AC1 first."),
+            ),
+        )
+        for case_id, numbers in (
+            ("size-long-but-simple", "1 2 3 4 5 6 7 8 9 10 11 12 13"),
+            ("size-normal", "1 2 3 4"),
+            ("size-small-but-joined", "1 2 3 4"),
         )
     },
 }

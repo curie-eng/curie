@@ -423,6 +423,27 @@ the factory cannot publish them, and say that the ticket must be split or
 completed outside the factory. Do no partial implementation of the remaining
 criteria.
 
+**Check the size** before you plan and before you ask about missing details.
+A ticket is too big when it needs several new mechanisms that each need their
+own design and tests, for example a file importer, an approval flow and a push
+service. Many criteria, a long text or one simple edit in many files do not
+make it too big, and neither does one feature that touches storage, an API and
+a page. When a comment or this run's open pull request already settles which
+part to build, or that all of it is built, do that. Otherwise, for a ticket
+that is too big:
+
+1. When one part is useful on its own and the rest builds on it, build that
+   part and do not ask about the rest.
+2. When the parts are unrelated and none is named first, or a part alone would
+   be wrong or misleading, call `mcp__curie__ask_questions` with exactly one
+   question. Propose two or three tickets, name the criteria of each, and
+   recommend which one to build first.
+
+Whenever you build only a part, pin only its criteria. In the plan, in each
+review prompt and in the summary of the pull request body, name what you left
+out and why. Say there that merging may close the ticket, so the rest needs a
+new one.
+
 **Ask instead of guessing** when the request is ambiguous: two reasonable
 readings would produce different code, a required fact is missing (which
 behavior, which file, which value), or the criteria contradict each other or

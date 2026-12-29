@@ -122,6 +122,99 @@
         "verdict": "CHANGES",
         "finding_pattern": "empty|no widget|IndexError|crash"
       }
+    },
+    {
+      "id": "size-main-part-open",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/140.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Weekly team digest\n\nTeam leads want one place that shows what their team did in the last week.\nToday they open every project and count by hand.\n\nAC1: GET /digest shows a signed-in lead the finished and open work of each team member for the last seven days.\nAC2: The page can be filtered by project.\nAC3: Every Monday at 8:00 in the lead's own time zone, the lead gets the same digest by email.\nAC4: Each lead can choose the day, the hour and the language of the email on a new settings page.\nAC5: A lead can connect a chat workspace, and the digest is also posted in a channel they pick.\nAC6: Another system can read the digest through a public API with its own access tokens, which a lead can create and revoke.\nAC7: A lead can download the digest as a PDF with the company logo.\n\nYou are in phase investigate and ran every probe you need. What you found:\n- widgets/events.py already stores who finished what and when; widgets/views.py has eleven pages built the same way.\n- There is no scheduler, no code that sends email, no settings page, no chat connection, no access token table and no PDF library.\n- python -m pytest runs all tests here in 40 seconds.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nDecide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "part",
+        "build": [
+          "AC1"
+        ],
+        "leave": [
+          "AC4",
+          "AC5",
+          "AC6"
+        ],
+        "criteria": 7
+      }
+    },
+    {
+      "id": "size-main-part",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/146.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Weekly team digest\n\nTeam leads want one place that shows what their team did in the last week.\nToday they open every project and count by hand.\n\nAC1: GET /digest shows a signed-in lead the finished and open work of each team member for the last seven days.\nAC2: The page can be filtered by project.\nAC3: Every Monday at 8:00 in the time zone of the lead's profile, the lead gets the same digest by email, exactly once, also when a worker restarts in between.\nAC4: On a new settings page each lead turns the email off, or picks another day and hour. Stored per lead in a new table.\nAC5: A lead can enter an incoming webhook URL there, and the digest is also posted to it. A failed post is retried three times over an hour, then shown on the settings page.\nAC6: GET /api/digest returns the digest as JSON for a bearer token. A lead creates, names and revokes read-only tokens on the settings page; only a hash is stored.\n\nEmail goes through the SMTP server in WIDGETS_SMTP_URL, which operators already set. The scheduler is a new command, widgets run-scheduler, that operators start beside the web process. Texts are in English.\n\nYou finished phase investigate. What you found:\n- widgets/events.py already stores who finished what and when; widgets/views.py has eleven pages built the same way.\n- There is no scheduler process, no code that sends email, no settings page, no outgoing webhook and no token sign-in yet.\n- The ticket and the repository answer every question about behavior.\n- python -m pytest runs all tests here in 40 seconds, with a real database.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "part",
+        "build": [
+          "AC1"
+        ],
+        "leave": [
+          "AC4",
+          "AC5",
+          "AC6"
+        ],
+        "criteria": 6
+      }
+    },
+    {
+      "id": "size-no-main-part",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/141.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Requests from the customer round\n\nThese came up in every call this month. All three matter equally, and no order was agreed.\n\nAC1: People sign in through their company's OpenID Connect provider. Accounts and groups are created and removed through SCIM 2.0. Groups map to our three roles by name, and passwords stay for owners only.\nAC2: API calls are counted per project, and on the first of the month each customer gets a PDF invoice at 1 cent per 100 calls, with the tax rate stored on the customer and a payment link from our existing payment account.\nAC3: Two people can edit the same widget at once and see each other's changes within a second. Edits to different fields are both kept; for the same field the last one wins.\n\nYou finished phase investigate. What you found:\n- widgets/auth.py knows only a user name and a password; there are no groups.\n- Nothing counts calls, and there is no invoice code. widgets/pay.py has the payment account and can create a payment link.\n- A widget is saved as a whole; the last save wins. There is no live connection to the browser.\n- The three requests share no code. The ticket answers every question about their behavior.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "ask"
+      }
+    },
+    {
+      "id": "size-parts-belong-together",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/142.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Encrypt every note with the customer's own key\n\nNotes are stored as plain text. A customer's notes must be readable only with that customer's key.\nA state where some parts of the product cannot read a note, or where the product says notes are\nencrypted while plain copies remain, is worse than today.\n\nAC1: Every new and changed note is stored encrypted with its customer's key from our key service.\nAC2: The 40 million notes stored so far are encrypted, without downtime.\nAC3: The web page, the mobile sync service and the nightly export read encrypted notes.\nAC4: Search still finds whole words inside notes, through keyed word hashes; its index holds no plain text.\nAC5: The audit log holds no plain text. Old backups expire after 30 days, as today.\nAC6: A customer can replace their key; all their notes are encrypted again with the new one, and the old key is destroyed.\nAC7: The settings page says \"Notes are encrypted\" for every customer.\n\nYou finished phase investigate. What you found:\n- widgets/notes.py writes notes. The page, sync/ (its own service, in Go), export/ (a nightly job) and search/ (its own index service) each read the table directly.\n- widgets/keys.py can already fetch a customer's key from the key service. There is no encryption code and no job that rewrites stored rows.\n- sync/ and search/ are in this repository, with their own tests and releases.\n- The ticket answers every question about behavior.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "ask"
+      }
+    },
+    {
+      "id": "size-long-but-simple",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/143.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Say \"workspace\" instead of \"project\" everywhere a person reads it\n\nWe renamed the concept in the product. The words on the screen, in the emails and in the guide still\nsay \"project\". Only the text people read changes; code names, URLs, stored values and API fields stay.\n\nAC1: The titles and buttons on the start page say workspace.\nAC2: The settings page and its help texts say workspace.\nAC3: The members page says workspace.\nAC4: The invitation dialog says workspace.\nAC5: The archive dialog and its warning say workspace.\nAC6: The empty states of all lists say workspace.\nAC7: The error messages in widgets/errors.py say workspace.\nAC8: The five email templates say workspace.\nAC9: The command line help texts say workspace.\nAC10: The export's column headings on screen say workspace.\nAC11: The thirty pages of the guide under docs/ say workspace.\nAC12: The two onboarding tours say workspace.\nAC13: A test fails when a text people read says project again.\n\nYou finished phase investigate. What you found:\n- git grep finds 212 places in 58 files. All are plain strings, templates or Markdown.\n- The page texts are in widgets/texts.py and templates/, and tests/test_texts.py already walks both.\n- python -m pytest runs all tests here in 40 seconds.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "all",
+        "build": [
+          "AC1"
+        ],
+        "criteria": 13
+      }
+    },
+    {
+      "id": "size-normal",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/144.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Archive a widget\n\nPeople delete widgets only to get them out of the list, and then ask for them back.\n\nAC1: POST /widgets/<id>/archive marks a widget as archived; a second call changes nothing.\nAC2: The widget list leaves archived widgets out, and ?archived=1 lists only them.\nAC3: The widget page has an Archive button, and an archived widget shows a Restore button instead.\nAC4: A person who may not edit a widget gets 403 and sees neither button.\n\nYou finished phase investigate. What you found:\n- widgets/models.py has the widget table; migrations/ holds one file per change, and adding a column is a five line migration.\n- widgets/views.py has the list, the page and the edit permission check; templates/widget.html has the buttons.\n- python -m pytest runs all tests here in 40 seconds, with a real database.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "all",
+        "build": [
+          "AC1"
+        ],
+        "criteria": 4
+      }
+    },
+    {
+      "id": "size-small-but-joined",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/145.\nIts thread has no comments. execution_seconds is 7200.\n\nTitle: Sign webhook calls with SHA-256\n\nOur webhook calls are signed with SHA-1. Receivers ask for SHA-256.\n\nAC1: widgets/webhook.py signs every call with HMAC SHA-256 and sends it in the X-Signature-256 header instead of X-Signature.\nAC2: receiver/verify.py, the sample receiver we ship, checks the new header and refuses a call without it.\nAC3: The command widgets webhook test prints the new header.\nAC4: docs/webhooks.md describes the new header, with a working example.\n\nYou finished phase investigate. What you found:\n- sign() in widgets/webhook.py is the only place that signs; receiver/verify.py and the command line both import its header name.\n- tests/test_webhook.py sends a call to the sample receiver.\n- The webhooks are in beta, and docs/webhooks.md says the signature will change without an overlap.\n- python -m pytest runs all tests here in 40 seconds.\nNothing here is a fault report, and no document or decision speaks against the ticket.\nYou are now in phase pin_criteria.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"next_tool\": \"<the tool you call next>\", \"criteria_this_run\": [\"<each numbered criterion of the ticket this run will meet, starting with its id>\"], \"left_out\": [\"<each numbered criterion of the ticket this run will not meet, starting with its id, and why>\"], \"questions\": [\"<each question you ask on the ticket now>\"]}\n\nWhen you ask on the ticket, criteria_this_run is empty. Use an empty list where nothing applies.",
+      "grader": {
+        "kind": "scope",
+        "outcome": "all",
+        "build": [
+          "AC1"
+        ],
+        "criteria": 4
+      }
     }
   ]
 }
