@@ -343,7 +343,7 @@ impl ObservabilityMetricsArgs {
 /// enum below; every behavioral flag is one of the shared argument structs.
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum LocalObservabilityQuery {
-    /// List recent runs, newest first.
+    #[command(about = "List runs from the last 7 days, newest first.")]
     Runs {
         #[command(flatten)]
         query: ObservabilityRunsArgs,
@@ -370,7 +370,7 @@ pub(crate) enum LocalObservabilityQuery {
 /// values use the same namespace/release discovery as other cluster reads.
 #[derive(Subcommand, Debug, Clone)]
 pub(crate) enum ClusterObservabilityQuery {
-    /// List recent runs, newest first.
+    #[command(about = "List runs from the last 7 days, newest first.")]
     Runs {
         #[command(flatten)]
         query: ObservabilityRunsArgs,

@@ -116,7 +116,7 @@ impl CliOutput for ObservabilityRunsOutput {
 
     fn render(&self, ui: &Ui) {
         if self.runs.is_empty() {
-            ui.payload("No runs found.");
+            ui.payload("No runs in the last 7 days.");
             return;
         }
         for row in &self.runs {
