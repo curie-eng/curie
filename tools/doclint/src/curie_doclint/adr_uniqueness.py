@@ -161,7 +161,12 @@ def local_collision_findings(repo_root: Path) -> list[Finding]:
 def _run_checked(
     runner: Runner, cwd: Path, cmd: Sequence[str], what: str
 ) -> str:
-    result = runner(cmd, cwd)
+    try:
+        result = runner(cmd, cwd)
+    except OSError as exc:
+        # A program that is not installed is a failed scan like any other, so
+        # the caller decides between a warning and a failure.
+        raise AdrScanError(f"{what} failed: cannot run {cmd[0]}: {exc.strerror}") from exc
     if result.returncode != 0:
         detail = (result.stderr or result.stdout or "").strip() or f"exit {result.returncode}"
         raise AdrScanError(f"{what} failed: {detail}")
