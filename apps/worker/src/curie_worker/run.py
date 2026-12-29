@@ -1886,9 +1886,11 @@ def _build_factory_slack_progress(
     if not config.factory_slack_progress_enabled:
         return None
 
-    async def publication(work_item_id: uuid.UUID) -> str:
+    async def shareable_facts(work_item_id: uuid.UUID) -> dict[str, Any]:
+        """What the API verified a public message may show; empty when it could not."""
+
         if not config.internal_worker_token:
-            return ""
+            return {}
         try:
             response = await client.get(
                 f"{config.api_base_url.rstrip('/')}/v1/internal/factory-slack/publication/{work_item_id}",
@@ -1899,13 +1901,24 @@ def _build_factory_slack_progress(
             response.raise_for_status()
             facts = response.json()
         except (httpx.HTTPError, ValueError):
-            return ""
-        if not isinstance(facts, dict) or not facts.get("url"):
+            return {}
+        return facts if isinstance(facts, dict) else {}
+
+    def pull_request_line(facts: dict[str, Any]) -> str:
+        if not facts.get("url"):
             return ""
         line = f"PR #{facts['number']} {facts['url']}"
         if facts.get("checks") in {"pending", "success", "failure", "none"}:
             line += f" (checks: {facts['checks']} on {facts['head_sha'][:12]})"
         return line
+
+    async def publication(work_item_id: uuid.UUID) -> str:
+        return pull_request_line(await shareable_facts(work_item_id))
+
+    async def stop_links(work_item_id: uuid.UUID) -> tuple[str, str]:
+        facts = await shareable_facts(work_item_id)
+        issue = facts.get("issue_url")
+        return issue if isinstance(issue, str) else "", pull_request_line(facts)
 
     async def issue_reference(work_item_id: uuid.UUID) -> PublicIssueReference | None:
         if not config.internal_worker_token:
@@ -1952,6 +1965,7 @@ def _build_factory_slack_progress(
             public_role=True,
             publication=publication,
             issue_reference=issue_reference,
+            stop_links=stop_links,
         ),
         replies=ObservedReplySink(sink),
         interval_seconds=config.factory_slack_interval_s,

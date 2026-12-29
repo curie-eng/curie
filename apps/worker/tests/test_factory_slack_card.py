@@ -8,6 +8,7 @@ from curie_worker.factory_slack_card import (
     CardRequest,
     CardSubject,
     card_state,
+    public_stop_text,
     render_card,
 )
 
@@ -117,3 +118,22 @@ def test_a_refused_maintenance_card_names_the_failure() -> None:
 
     assert rendered.state == "needs a person"
     assert "Maintenance repair was refused before it started." in rendered.message.text
+
+
+def test_a_public_stop_names_the_review_round() -> None:
+    message = public_stop_text("review_diff", 5, "no_pull_request", issue_url="", pull="")
+
+    assert message == (
+        "This run needs a person. It stopped while reviewing changes (round 5): "
+        "the run ended without publishing a pull request.\n"
+        "Details and next step are on the ticket."
+    )
+
+
+def test_a_public_stop_never_repeats_an_unknown_phase_or_cause() -> None:
+    message = public_stop_text("private-phase", 2, "private-cause", issue_url="", pull="")
+
+    assert message.startswith(
+        "This run needs a person. It stopped: the run stopped for a reason Curie did not recognize."
+    )
+    assert "private" not in message

@@ -18,7 +18,10 @@ PERSONAL_RESUME_STEPS = (
 _CAUSE_TEXT = {
     "model_credit_exhausted": (
         "the model provider refused the request because the account has run "
-        "out of credits. Add credits or raise the key's limit, then retry."
+        "out of credits. This may be temporary while other runs hold part of the "
+        "balance; if it keeps happening, add credits or raise the key's limit. To "
+        "restart, remove the factory label and add it again; the new run starts from "
+        "the beginning."
     ),
     "model_usage_limited": (
         "the model provider's usage limit for this credential was reached; "
@@ -186,3 +189,9 @@ def cause_text(cause: str) -> str:
     """A plain sentence for a terminus cause; unknown codes get a generic one."""
 
     return _CAUSE_TEXT.get(cause, "the run stopped for a reason Curie did not recognize.")
+
+
+def cause_text_off_ticket(cause: str) -> str:
+    """``cause_text`` for a message outside the ticket, whose "below" lines are on the ticket."""
+
+    return cause_text(cause).replace(" below", " on the ticket")

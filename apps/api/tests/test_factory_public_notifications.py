@@ -174,3 +174,39 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     assert [c for c in messages if "<@" in c.haystack] == ready
     payloads = _rows("SELECT payload FROM curie.factory_slack_public_posts")
     assert marker not in json.dumps(payloads)
+
+
+def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
+    steering: SteeringStack,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = steering
+    enabled = configure_public(stack, monkeypatch, CHANNEL)
+    assert enabled.is_success, enabled.text
+    marker = "private source text for this stop"
+    request, item = label_run(stack, marker)
+    epoch = stack.start(request)
+    stack.report(request, "implement", marker)
+    pr = next(_PULLS)
+    _, branch = stack.own_pull_request(item, pr)
+    stack.github.open_pull(pr, branch)
+    stack.github.check_conclusion = "failure"
+    stack.github.public_repository = True
+    stack.finish(request, epoch)
+    drain_public(stack)
+
+    (root,) = stack.slack.roots(stack.factory_token)
+    (ticket,) = _rows(
+        "SELECT tracker_issue_id AS number FROM curie.work_items WHERE id = :item", {"item": item}
+    )
+    (stop,) = [
+        c.text
+        for c in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
+        if "It stopped" in c.text
+    ]
+    assert stop == (
+        "This run needs a person. It stopped while implementing: the run ended without a result.\n"
+        f"Details and next step: https://github.com/{REPO}/issues/{ticket['number']}\n"
+        f"PR #{pr} https://github.com/{REPO}/pull/{pr} (checks: failure on {HEAD[:12]})"
+    )
+    assert all(marker not in c.haystack for c in stack.slack.calls)

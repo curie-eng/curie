@@ -24,7 +24,11 @@ from datetime import datetime
 from typing import Final, Literal
 
 from channel_protocol import MESSAGE_VERSION, MessageLink, OutboundMessage
-from curie_internal.factory_cause import PERSONAL_RESUME_STEPS, cause_text
+from curie_internal.factory_cause import (
+    PERSONAL_RESUME_STEPS,
+    cause_text,
+    cause_text_off_ticket,
+)
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
 CardState = Literal[
@@ -328,6 +332,31 @@ def needs_person_text(user: str | None, cause: str | None) -> str:
     return f"{who} this run needs you: {sentence}"
 
 
+def public_stop_text(
+    phase: str | None, loop_round: int | None, cause: str | None, *, issue_url: str, pull: str
+) -> str:
+    """Why a public run stopped, from its last reported step and its recorded cause only.
+
+    ``issue_url`` and ``pull`` are set only for a repository the API verified as
+    shareable. Without them the message names no repository and carries no URL.
+    """
+
+    stage = _PUBLIC_STAGES.get(phase or "")
+    where = f" while {stage[0].lower()}{stage[1:]}" if stage else ""
+    if stage and loop_round is not None:
+        where += f" (round {loop_round})"
+    sentence = escaped(cause_text_off_ticket(str(cause or "")))
+    ticket = (
+        f"Details and next step: {escaped(issue_url)}"
+        if issue_url
+        else "Details and next step are on the ticket."
+    )
+    lines = [f"This run needs a person. It stopped{where}: {sentence}", ticket]
+    if pull:
+        lines.append(pull)
+    return "\n".join(lines)
+
+
 def ready_text(user: str | None, url: str) -> str:
     """The one notify reply for a request whose pull request is open."""
 
@@ -418,6 +447,7 @@ __all__ = [
     "escaped",
     "mention",
     "needs_person_text",
+    "public_stop_text",
     "ready_text",
     "render_card",
     "render_public_card",
