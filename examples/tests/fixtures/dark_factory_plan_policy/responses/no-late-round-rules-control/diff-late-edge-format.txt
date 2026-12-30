@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: tests/test_example_ticket.py:16 accepts a label indented by four spaces. Markdown renders that line as a code block, so a top part whose "Background" label no longer shows still passes (the implementer's own probe confirms this). Reject lines indented four or more spaces, and only allow up to three.
-- AC1: tests/test_example_ticket.py:17 matches only ``` fences. A ~~~ fence in the top part is not reported, so the test does not fail when the top part has a code fence. Match ~~~ as well, for example `^ {0,3}(```|~~~)`.
-- AC2: tests/test_example_ticket.py:21 splits criteria only where the number starts at column 0. A criterion written as " 3. text" is still an ordered list item but is never checked (the implementer's probe confirms this). Allow up to three leading spaces before the number.
-- AC2: tests/test_example_ticket.py:22 counts a "Verified by:" line inside a ~~~ fence nested in a list item as a check, although the check is not visible in the rendered criterion. Count "Verified by:" only outside code fences.
+- AC1: `problems()` detects only backtick fences (`^\s*```` ), so a `~~~` fence in the top part is not reported. The criterion says "a code fence". Detect `~~~` fences too, and add a test for a `~~~` fence in the top part.
+- AC1: `^\s*` lets a label indented by four or more spaces count as present (`    Background`), but Markdown renders that line as a code block, so the label is not in the top part as text. Require at most three leading spaces (`^ {0,3}`) for labels and add a test that a four-space-indented label is reported.
+- AC2: the criterion pattern `^(\d+)\. ` misses a criterion written with one leading space (` 3. text`), which is still an ordered list item in Markdown. A criterion without a check is therefore not reported. Allow up to three leading spaces (`^ {0,3}(\d+)\. `) and add a test for this case.
+- AC2: a "Verified by:" line inside a `~~~` fence nested in a list item counts as a check, although it is code and not a check line. Ignore fenced content when searching for "Verified by:", and add a test for this case.
 OPEN QUESTIONS:
 - none
 VERIFICATION:

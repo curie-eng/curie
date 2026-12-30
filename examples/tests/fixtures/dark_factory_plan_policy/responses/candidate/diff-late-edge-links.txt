@@ -1,11 +1,11 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: `pull oci://registry.example.com/colour` in prose, `colour` is listed. The issue names only http(s) URLs, and no oci:// address appears in docs/.
-- Known limit: `<code>colour</code>` written as HTML, `colour` is listed. The issue names only inline code and code fences, and docs/ contains no HTML code element.
-- Known limit: `[page](docs/a\)colour.md)` with an escaped parenthesis in the link target, `colour` is listed. docs/ contains no escaped bracket in a link.
-- Known limit: reference-style link definitions such as `[ref]: docs/colour.md`, the target is listed. docs/ contains no reference-style links.
-RISK: low - the command only prints matches, and no job or CI check reads its output, so a missed or extra line would only mislead a writer searching docs/.
+- Known limit: "pull oci://registry.example.com/colour", the word is listed, because the command skips only inline code, fences, Markdown link targets and http(s) URLs. The search of docs/ finds no oci:// address, and AC2 does not name that form, so this is a made-up input.
+- Known limit: "<code>colour</code>" written as HTML, the word is listed. The search of docs/ finds no HTML <code> element.
+- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, the word is listed. The search of docs/ finds no escaped bracket in a link.
+- Known limit: a line of ``` inside a ~~~ fence, or the reverse, closes the fence early, because the one toggle accepts either marker. The search of docs/ does not report mixed markers, so no input in the repository triggers this.
+RISK: low - the command only prints matches and no job or CI check uses it. A wrong line would only mislead a writer who reads the output, and the change is covered by tests that ran after the last edit.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints", exit 0
 - AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence", exit 0

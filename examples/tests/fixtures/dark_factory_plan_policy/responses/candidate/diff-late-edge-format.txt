@@ -1,10 +1,11 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: a "Background" line indented by four spaces, which renders as a code block, does not match "Background" in the top part, so problems() reports nothing and the label check passes. The repository has no such line in docs/example-ticket.md or any Markdown file.
-- Known limit: a criterion written as " 3. text" with one space before the number is not seen by the criterion loop, so a missing "Verified by:" on it is not reported. The repository has no such line.
-- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item is accepted, so a criterion whose only check sits in that fence passes. The repository has no ~~~ fence.
-RISK: low - This is a test-only change in one new file that passes on the current example, so a mistake would only let a later format edit slip past the test, and no published docs or behavior change.
+- Known limit: a label indented by four spaces, which renders as a code block in the top part, problems() counts as present, so no report. This input does not appear in the repository's Markdown files.
+- Known limit: a `~~~` code fence in the top part is not reported. This input does not appear in the repository's Markdown files.
+- Known limit: a criterion written as " 3. text" with one leading space is not parsed as a criterion, so its missing "Verified by:" line is not reported. This input does not appear in the repository's Markdown files.
+- Known limit: a "Verified by:" line inside a `~~~` fence in a list item is accepted as a check. This input does not appear in the repository's Markdown files.
+RISK: low - This is a test-only change in one file, and a later edit that uses one of the known-limit forms could let a copied ticket break the format without a failing test.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_example_ticket.py -k "label or fence", exit 0
 - AC2: sandbox python -m pytest tests/test_example_ticket.py -k criterion, exit 0
