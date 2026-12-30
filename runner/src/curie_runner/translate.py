@@ -64,7 +64,7 @@ from .side_effects import ARGUMENTS_WITHHELD_TOOLS, SideEffectClassifier
 
 # Longest raw tool reply this will parse into a recordable ``result``. The reply
 # travels the wire and lands in a durable record, so an unbounded connector
-# response would be an unbounded row; the existing analogue is the approval
+# response would be an unbounded row; the existing analog is the approval
 # summary's 300-char input rendering, which is far tighter because a human reads
 # it. A prior-state snapshot of a Kubernetes object is tens of kilobytes, so this
 # is set to clear a realistic snapshot and refuse a blob.

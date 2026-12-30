@@ -1182,7 +1182,7 @@ def is_platform_owned_tool(
     too, because the live name is the entire thing this gate sees. #2899 closes
     it one layer down: the runner now sets ``strict_mcp_config``, so no server
     outside the ``--mcp-config`` dict the runner builds can load, and this exact
-    match stays as defence in depth. The
+    match stays as defense in depth. The
     class this closes is the one the prefix match invented: every name on a
     platform-shaped prefix that the platform does not itself publish.
 
@@ -1986,7 +1986,7 @@ def assert_gates_not_shadowed(
 
     This runs at session boot rather than at deploy time on purpose. Deploy-time
     validation can only see gates the BUNDLE declares; an operator who arms a gate
-    afterwards with ``curie cluster approvals --gate`` never re-runs it. Boot sees
+    afterward with ``curie cluster approvals --gate`` never re-runs it. Boot sees
     both halves of the union, so it is the only place the whole conflict is
     visible, which is also what the issue's acceptance criteria require.
 

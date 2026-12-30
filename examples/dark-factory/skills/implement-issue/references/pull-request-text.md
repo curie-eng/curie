@@ -10,26 +10,27 @@ Adapted from Sentry's `pr-writer` skill (https://github.com/getsentry/skills, Ap
    - `Example:` and one made-up person: what they try to do and what went wrong. The person is made up. What the product does is not.
    - What is different now, and the one thing the approver must know.
    Use everyday words. No code words, file names or ticket numbers. Explain a product word the first time.
-3. `## What changed`. The changed behavior and its effect first, then the reason. Say what stays the same when a reader could expect it to change.
-4. `## How it was built`, for an engineer who wants to understand the change without opening the code. Use real part names (route, function, table, file) and explain each one in a few words. Start with the kind of change in bold, for example **Bug fix.**, **New feature.**, **Part of a feature.**, **Security fix.**, **Speed.**, **Cleanup.**, **Tests only.** or **Documentation.** Then say in one or two sentences what was added, changed and not touched.
+3. `## Decided without asking`, only when the ticket left a choice open that you settled yourself ("Decide or ask" in `SKILL.md`). One line for each choice whose result a person can notice, the most important first: the choice in bold, then the reason in everyday words. Under the lines, one sentence says that a comment on the pull request changes any of them. A purely technical choice stays in the Decisions section alone.
+4. `## What changed`. The changed behavior and its effect first, then the reason. Say what stays the same when a reader could expect it to change.
+5. `## How it was built`, for an engineer who wants to understand the change without opening the code. Use real part names (route, function, table, file) and explain each one in a few words. Start with the kind of change in bold, for example **Bug fix.**, **New feature.**, **Part of a feature.**, **Security fix.**, **Speed.**, **Cleanup.**, **Tests only.** or **Documentation.** Then say in one or two sentences what was added, changed and not touched.
    - Small change (one or two parts): two or three sentences on what caused the problem and how the code solves it now.
    - Bigger change (three or more parts; tests are not a part): the pictures, then a table `Part | Role | Change` with at most 6 rows. Then, when the record supports it, one line each: why this design, its cost, and what to check in review.
    - When a stored table, an API or a setting changed: a table `Name | Before | After | Who is affected`.
-5. `## What was tested`. A table `What we tried | What should happen | Result` with at most 8 rows, the most important first. One row for each behavior, not for each command. No code words, commands or test names.
+6. `## What was tested`. A table `What we tried | What should happen | Result` with at most 8 rows, the most important first. One row for each behavior, not for each command. No code words, commands or test names.
    - The result is `Passed`, `Failed` or `Not run`. Use `Passed` only when a check of exactly this ran on this code and passed. A check left to CI is `Not run`, with a few words of reason.
    - Under the table, one line that starts with `Real use:` and says if anyone tried it on a real, running system. Automatic tests with stand-ins are not real use.
-6. `## What it looks like now`, only when a screen or a message that people see changed. For a screen, say which before and after screenshots the platform posts in a comment on the pull request. When one is missing, say so with the reason. For a message, quote the old and the new words. Never draw an imitation of the screen as proof.
-7. `## Before you merge`:
+7. `## What it looks like now`, only when a screen or a message that people see changed. For a screen, say which before and after screenshots the platform posts in a comment on the pull request. When one is missing, say so with the reason. For a message, quote the old and the new words. Never draw an imitation of the screen as proof.
+8. `## Before you merge`:
    - `Risk: low.`, `Risk: medium.` or `Risk: high.` with the reason. Without a grade, `Risk: not graded.`
    - What was not checked. Do not repeat the table of tests.
    - What changes for someone who relied on the old behavior.
    - When the change does not apply.
    - Follow-up work that closing the ticket would hide.
    Leave out a line only when there is nothing to say.
-8. The closing reference on its own line.
-9. The closed `Technical details` section with the full record.
+9. The closing reference on its own line.
+10. The closed `Technical details` section with the full record.
 
-Parts 2 to 7 stay visible. Together they have at most 400 words for a small change and 700 for a bigger one. Words inside a diagram do not count. An important fact is never only in the closed section.
+Parts 2 to 8 stay visible. Together they have at most 400 words for a small change and 700 for a bigger one. Words inside a diagram do not count. An important fact is never only in the closed section.
 
 ## Pictures
 
@@ -68,7 +69,7 @@ Write `In short` last. Then read every sentence, table cell, box and arrow again
 
 ## Draft for the diff reviewer
 
-Before each diff review, write the draft title and parts 2 to 7, with their
+Before each diff review, write the draft title and parts 2 to 8, with their
 `mermaid` blocks, and put them in the diff reviewer's prompt. Leave out what
 does not exist yet: the risk grade and the result of the `after` screenshots.
 
@@ -133,6 +134,12 @@ Deskline is a website where a small team answers questions from its customers. O
 Example: Mia leads the team and wants to plan the week in a spreadsheet. She had to copy each question by hand, and she missed two.
 
 Now a **Download** button on that page gives her the whole list as one file. The one thing to know: the file contains customers' email addresses, and everyone on the team can download it.
+
+## Decided without asking
+
+- **A file holds at most 10,000 questions.** The ticket names no limit, and a longer list could slow the page down for everyone.
+
+Please comment on this pull request to change it.
 
 ## What changed
 

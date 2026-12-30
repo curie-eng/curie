@@ -16,7 +16,7 @@ round record stores identities, a count, a digest and a fence, never question
 or answer text (ADR 0187, ADR 0199).
 
 It also owns answer admission (#5786): `admit_answer` is the one rule every
-tracker's intake hands a recognised, authorized ticket comment to. It decides
+tracker's intake hands a recognized, authorized ticket comment to. It decides
 whether the comment answers the current round, folds several answers into one
 attempt, queues one follow-up behind a live run, and keeps one receipt per
 comment so a redelivery returns its first outcome. It never reads the
@@ -251,6 +251,36 @@ def _inline_line(line: str) -> str:
     if _BLOCK_OPENER.match(line) or _RULE_LINE.fullmatch(line):
         return "\\" + line
     return line
+
+
+def _shown_line(line: str) -> str:
+    """One posted question line without the backslash `_inline_line` added."""
+
+    line = line.strip()
+    bare = line.removeprefix("\\")
+    if _BLOCK_OPENER.match(bare) or _RULE_LINE.fullmatch(bare):
+        return bare
+    return re.sub(r"^(\d{1,9})\\(?=[.)](?:[ \t]|$))", r"\1", line)
+
+
+def asked_questions(comment: str, *, request_id: uuid.UUID, digest: str) -> list[str]:
+    """The questions in ``request_id``'s posted comment, as the ticket shows them.
+
+    Reads what `compose_body` wrote. Empty when ``comment`` is no longer exactly
+    what the platform posted (``digest``): an edited comment can hold words that
+    neither the run nor the platform wrote.
+    """
+
+    body, _, added = comment.partition(f"\n\n<!-- {marker_for(request_id)} -->")
+    if added.strip() or body_sha256(body) != digest:
+        return []
+    # No question holds a blank line, so the list is the block before the answer line.
+    numbered = body.split("\n\n")[-2]
+    questions = []
+    for entry in re.split(r"\n(?=\d)", numbered):
+        lines = entry.partition(". ")[2].split("\n")
+        questions.append("\n".join(map(_shown_line, lines)).replace("&lt;!--", "<!--"))
+    return questions
 
 
 def body_sha256(body: str) -> str:
@@ -1035,10 +1065,10 @@ _NOT_STARTED: Final = frozenset({"queued", "waiting"})
 
 @dataclass(frozen=True)
 class AnswerFacts:
-    """A recognised answer comment, as the tracker's intake hands it over.
+    """A recognized answer comment, as the tracker's intake hands it over.
 
     The intake has already checked the author's start authority, that the
-    author is a human and not the factory, and that the ticket is labelled and
+    author is a human and not the factory, and that the ticket is labeled and
     open. ``created_at`` is the tracker's own creation time of the comment;
     ``requester`` is the author in the ``<tracker kind>:<actor id>:<login>``
     form the mention paths write. The comment's text is never carried.

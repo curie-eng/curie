@@ -4,16 +4,19 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from curie_internal.factory_cause import RESTART_CAUSES
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
     CardSubject,
     card_state,
     inert_title,
+    needs_person_text,
     public_stop_text,
     question_text,
     render_card,
     render_public_card,
+    with_questions,
 )
 
 _NOW = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -261,3 +264,71 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
         answer_here=True,
     )
     assert here not in stopped.message.text
+
+
+@pytest.mark.parametrize(
+    ("question", "shown"),
+    [
+        (
+            "One?\nT\u034fwo\u2028Thr\U000e0100ee\n \u200b \nFour",
+            "1. One?\n   Two\n   Three\n   Four",
+        ),
+        ("x" * 500, "1. " + "x" * 500),
+        ("x" * 501, "1. " + "x" * 497 + "..."),
+        # The longest lines are cut first, so every choice still shows.
+        (
+            "Which one? " + "x" * 600 + "\nA (recommended): the first. " + "y" * 300 + "\nB: other",
+            "1. Which one? "
+            + "x" * 231
+            + "...\n   A (recommended): the first. "
+            + "y" * 214
+            + "...\n   B: other",
+        ),
+        # A recommendation inside one long line gets its own.
+        (
+            "x" * 600 + "? My recommendation is B.",
+            "1. " + "x" * 473 + "...\n   My recommendation is B.",
+        ),
+        (
+            "Which do you recommend for " + "x" * 510 + "? I recommend B.",
+            "1. Which do you recommend for " + "x" * 455 + "...\n   I recommend B.",
+        ),
+        ("Recommended: " + "y" * 600, "1. Recommended: " + "y" * 484 + "..."),
+        ("\n".join("abcdefghij"), "1. a\n" + "\n".join(f"   {c}" for c in "bcdefg") + "\n   ..."),
+    ],
+)
+def test_a_shown_question_is_bounded(question: str, shown: str) -> None:
+    # Every posted sentence stays, and a missing link is added.
+    for link in ("", _ISSUE):
+        assert with_questions(question_text(None, link), _ISSUE, [question]) == (
+            f"There's a question for you on this ticket.\n\n{shown}\n\n"
+            f"Please answer it there, and the work will continue:\n{_ISSUE}"
+        )
+
+
+def test_questions_past_the_third_are_counted() -> None:
+    four = with_questions(question_text(None, _ISSUE), _ISSUE, ["A?", "B?", "C?", "D?"])
+    assert "3. C?\nThere's 1 more question on the ticket.\n\nPlease" in four
+    assert "D?" not in four
+
+
+@pytest.mark.parametrize("cause", sorted(RESTART_CAUSES))
+def test_a_stop_that_asks_for_the_label_says_how_to_restart_here(cause: str) -> None:
+    here = (
+        "You can also restart here, without changing the label. Please mention this app in a "
+        'reply with only the word "restart".'
+    )
+    assert "label" in needs_person_text(None, cause)
+    assert needs_person_text(None, cause, restart_here=True).endswith(f"\n{here}")
+    public = public_stop_text(None, None, cause, issue_url=_ISSUE, pull_url="", restart_here=True)
+    assert public.endswith(f"{_ISSUE}\n{here}")
+    stopped = replace(_request(terminal_cause=cause), status="failed")
+    card = render_card(_subject(), replace(stopped, restart_here=True), now=_NOW)
+    assert card.message.text.endswith(here)
+    # Never where a mention can't restart the run.
+    assert here not in needs_person_text(None, cause)
+    assert here not in render_card(_subject(), stopped, now=_NOW).message.text
+
+
+def test_a_stop_that_asks_for_something_else_does_not_offer_a_restart() -> None:
+    assert "restart" not in needs_person_text(None, "no_pull_request", restart_here=True)

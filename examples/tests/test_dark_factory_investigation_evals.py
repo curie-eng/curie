@@ -27,6 +27,10 @@ from typing import Any
 import pytest
 from curie_runner.question_tool import question_input_issues
 
+# Found by path, because this file also runs as a script.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _dark_factory_question_shape import question_shape_problems, questions_problems  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 BUNDLE = ROOT / "examples/dark-factory"
 FIXTURES = Path(__file__).parent / "fixtures/dark_factory_investigation"
@@ -144,6 +148,7 @@ def grade(case_id: str, reply: str) -> list[str]:
     for key, wrong in expected.get("rejects", {}).items():
         if facts.get(key) == wrong:
             errors.append(f"The {key} fact is {wrong}, which the case evidence rules out.")
+    errors += questions_problems(questions)
     text = "\n".join(questions)
     for choice in want.get("choices", []):
         if choice not in text and choice.replace("_", " ") not in text:
@@ -175,11 +180,13 @@ def exemplar(case_id: str) -> dict[str, Any]:
             tool=BUILD, input=dict(phase="pin_criteria", note=json.dumps(expected["facts"]))
         )
     choices = expected["facts"]["choices"]
-    question = "Which behaviour should the change implement?"
-    if choices:
-        question = "Which default should the change use: " + " or ".join(choices) + "?"
+    question = "Which behavior should the change implement?"
     for source in expected.get("cites", []):
         question += f" See {source}."
+    first, second = choices or ["leave it as it is", "change it"]
+    question += (
+        f"\nA (recommended): {first}. Nothing stored changes.\nB: {second}. Stored amounts change."
+    )
     return dict(tool=ASK, input=dict(summary=json.dumps(expected["facts"]), questions=[question]))
 
 
@@ -298,9 +305,45 @@ def test_grader_rejects_unsupported_claims_and_chosen_defaults(
     assert grade(case_id, json.dumps(call))
 
 
+def test_the_shape_in_the_skill_is_the_shape_the_graders_check() -> None:
+    template = policy().split("```text\n", 1)[1].split("```", 1)[0].strip()
+    assert question_shape_problems(template) == []
+    assert question_input_issues({"summary": "Found.", "questions": [template]}) == []
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "Which default should it use?",
+        "The default is open.\nA (recommended): keep it as is.\nB: change it for all.",
+        "Which default?\nA (recommended): keep.\nB: change it for all.",
+        "Which default?\nA (recommended): keep it as is.",
+        "Which default?\nA: keep it as is.\nB (recommended): change it for all.",
+        "Which default?\nA: keep it as is.\nB: change it for all.",
+        "Which default?\nA (recommended): keep it as is. B: change it for all.",
+        "Which default?\nA (recommended): keep it as is.\nC: change it for all.",
+        "A (recommended): keep it as is.\nB: change it for all.",
+        "Which?\n"
+        + "\n".join(f"{c}{' (recommended)' if c == 'A' else ''}: one more way" for c in "ABCDE"),
+    ],
+)
+def test_a_question_without_the_shape_fails(question: str) -> None:
+    call = exemplar("not-reproduced")
+    call["input"]["questions"] = [question]
+    assert grade("not-reproduced", json.dumps(call))
+
+
+def test_a_call_with_more_than_three_questions_fails() -> None:
+    call = exemplar("not-reproduced")
+    call["input"]["questions"] *= 4
+    assert grade("not-reproduced", json.dumps(call)) == ["4 questions, expected at most 3"]
+
+
 def test_questions_must_offer_every_unresolved_alternative() -> None:
     call = exemplar("unresolved-intent")
-    call["input"]["questions"] = ["Should the default be half_even?"]
+    call["input"]["questions"] = [
+        "Which default?\nA (recommended): half_even, for all stored amounts.\nB: ask again later."
+    ]
     assert grade("unresolved-intent", json.dumps(call)) == [
         "The questions do not offer the alternative half_away_from_zero."
     ]
@@ -310,7 +353,9 @@ def test_questions_must_offer_every_unresolved_alternative() -> None:
 def test_questions_must_name_the_source_of_the_finding(case_id: str) -> None:
     call = exemplar(case_id)
     assert grade(case_id, json.dumps(call)) == []
-    call["input"]["questions"] = ["Should this change anyway?"]
+    call["input"]["questions"] = [
+        "Should this change anyway?\nA (recommended): keep it as is.\nB: change it for all."
+    ]
     source = cases()[case_id]["expected"]["cites"][0]
     assert grade(case_id, json.dumps(call)) == [f"The questions do not name {source}."]
 

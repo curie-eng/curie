@@ -11,9 +11,9 @@ WorkItem's current round still takes an answer (`factory_questions.takes_answer`
 and the message was written after the question. Then the mention is an answer
 and never steers:
 
-1. The person is resolved as for a decision reply (`factory_decision_slack`):
-   an active principal of the receiving workspace with exactly one active link
-   on the repository's code host.
+1. The person is resolved by `factory_slack_ticket`: an active principal of the
+   receiving workspace with exactly one active link on the repository's code
+   host.
 2. `github_factory.answer_item_refusal` and `answer_ticket_refusal` decide, the
    same functions a ticket comment goes through, so who may answer and when is
    the ticket's rule.
@@ -32,8 +32,8 @@ receipts commit with the request they admit. A redelivery, or another event for
 the same message such as an edit, therefore finds the first outcome. If the copy
 cannot be written nothing starts and the person is told.
 
-Only a GitHub ticket on the repository's own host is served: an account link
-names a code host account, which another tracker's start authority does not know.
+Only a GitHub ticket on the repository's own host is served
+(`factory_slack_ticket.on_github_ticket`).
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ import logging
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Final
 
 import httpx
@@ -53,31 +53,24 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from . import factory_decisions, factory_questions, github_factory, identity_fence
 from .config import Settings
-from .crud.console import principal_is_active
 from .factory_comment_text import publishable_model_text
-from .factory_slack import (
-    CodeHostUnavailable,
-    SlackSource,
-    code_host_links,
-    linked_code_host,
-    receiving_team,
-    resolve_slack_principal,
-    thread_mapping,
+from .factory_slack import SlackSource, thread_mapping
+from .factory_slack_ticket import (
+    TICKET_ONLY,
+    on_github_ticket,
+    sender_changed,
+    ticket_account,
+    ticket_refusal,
+    ticket_sender,
+    ticket_url,
+    written_at,
 )
 from .forges.errors import ForgeError
 from .forges.registry import forges_registry
-from .forges.trackers import github_tracker_for_work_item, issue_link
-from .forges.types import GITHUB, ReplyTarget
+from .forges.trackers import github_tracker_for_work_item
+from .forges.types import ReplyTarget
 from .github_app import GitHubAppError
-from .github_review_events import FeedbackUnavailable
-from .identity.slack import SlackEvidence
-from .models import (
-    DEFAULT_TENANT_ID,
-    FactoryAnswerReceipt,
-    FactoryQuestionRound,
-    Principal,
-    WorkItem,
-)
+from .models import FactoryAnswerReceipt, FactoryQuestionRound, WorkItem
 from .schemas.workitems import FactorySlackSteerOut
 
 __all__ = ["answer", "answer_text", "compose_copy"]
@@ -90,7 +83,6 @@ MARKER_PREFIX: Final = "curie-factory-slack-answer:"
 RECEIPT_PREFIX: Final = "slack:"
 
 # The reasons of ``answer_refused``; the worker words each one.
-TICKET_ONLY: Final = "ticket_only"
 EMPTY: Final = "empty"
 TOO_LONG: Final = "too_long"
 NOT_COPIED: Final = "not_copied"
@@ -129,13 +121,6 @@ def _message_id(source: SlackSource) -> uuid.UUID:
         f"curie-slack://factory/answer/{source.channel_identity}/{source.channel}/"
         f"{source.message_ts}",
     )
-
-
-def _written_at(source: SlackSource) -> datetime | None:
-    try:
-        return datetime.fromtimestamp(float(source.message_ts), UTC)
-    except (ValueError, OverflowError, OSError):
-        return None
 
 
 def _control(match: re.Match[str]) -> str:
@@ -218,7 +203,7 @@ async def _find_ask(
         return None
     if not await factory_questions.takes_answer(session, row):
         return None
-    written = _written_at(source)
+    written = written_at(source)
     # A message written before the question is not its answer, however late it is
     # delivered. The tracker reports whole seconds, so nothing written in the
     # question's own second counts; nobody reads and answers a question in it.
@@ -254,12 +239,11 @@ async def answer(
     """
 
     registry = forges_registry(settings)
-    evidence = SlackEvidence.model_validate_json(source.evidence_json)
     async with AsyncSession(bind=session.bind, expire_on_commit=False) as reader:
         ask = await _find_ask(reader, source)
         if not isinstance(ask, _Ask):
             return ask
-        item, repository, issue = ask.item, ask.item.repository, ask.item.tracker_issue
+        item, issue = ask.item, ask.item.tracker_issue
 
         def refused(reason: str) -> FactorySlackSteerOut:
             # Identifiers only: the message's text never reaches a log (ADR 0187).
@@ -269,87 +253,30 @@ async def answer(
                 item.id,
                 source.message_ts,
             )
-            url = None
-            if ask.mapping[1] != "public":
-                # A public acknowledgement carries no URL (ADR 0291 decision 2).
-                try:
-                    url = issue_link(registry, issue, repository)
-                except ForgeError:
-                    url = None
+            url = ticket_url(registry, item, ask.mapping[1])
             return FactorySlackSteerOut(outcome="answer_refused", reason=reason, ticket_url=url)
 
-        if (
-            issue.kind != GITHUB
-            or repository.kind != GITHUB
-            or issue.host != repository.host
-            or issue.scope_id != repository.project_id
-        ):
+        if not on_github_ticket(item):
             return refused(TICKET_ONLY)
         words = answer_text(receipt.body)
         if not publishable_model_text(words).strip():
             return refused(EMPTY)
-        resolution = await resolve_slack_principal(reader, source, evidence)
-        if resolution.status != "resolved" or resolution.principal_id is None:
-            return refused("sender_unverified")
-        principal_id = resolution.principal_id
-        if source.team_id is not None and await receiving_team(reader, resolution) != (
-            source.team_id
-        ):
-            return refused("sender_unverified")
-        refusal = await github_factory.answer_item_refusal(
-            reader,
-            settings,
-            item,
-            repo_full_name=item.repository_path,
-            installation_id=item.code_host_installation_id,
+        sender = await ticket_sender(
+            reader, source, item, ask.mapping, settings=settings, registry=registry, client=client
         )
-        if refusal is not None:
-            return refused(refusal)
-        linked = await linked_code_host(
-            reader, registry, client, principal_id, repository, item.code_host_installation_id
-        )
-        if isinstance(linked, FactorySlackSteerOut):
-            return refused(linked.outcome)
-        code_host, link = linked
+        if isinstance(sender, str):
+            return refused(sender)
 
-    try:
-        tracker = github_tracker_for_work_item(
-            registry, client, issue, repository, item.code_host_installation_id
-        )
-        if tracker is None:
-            return refused(TICKET_ONLY)
-        # A renamed repository's reused name must not answer for the bound one.
-        if not await tracker.repository_is_bound():
-            return refused("repository_mismatch")
-        login = await code_host.account_login(repository, link.account_id)
-        if login is None:
-            return refused("code_host_identity_missing")
-    except (ForgeError, GitHubAppError) as exc:
-        raise CodeHostUnavailable(type(exc).__name__) from None
-    except httpx.HTTPError:
-        raise CodeHostUnavailable("transport") from None
+    account = await ticket_account(sender, registry=registry, client=client)
+    if isinstance(account, str):
+        return refused(account)
 
-    async def ticket_refusal(reading: AsyncSession) -> str | None:
-        """The ticket's own rule for this person, read from GitHub now."""
-
-        try:
-            return await github_factory.answer_ticket_refusal(
-                reading,
-                registry,
-                tracker,
-                item,
-                issue_number=int(issue.issue_id),
-                actor_id=int(link.account_id),
-                actor_login=login,
-            )
-        except FeedbackUnavailable as exc:
-            raise CodeHostUnavailable(exc.code) from None
-        except (ForgeError, GitHubAppError) as exc:
-            raise CodeHostUnavailable(type(exc).__name__) from None
-        except httpx.HTTPError:
-            raise CodeHostUnavailable("transport") from None
-
-    copy = compose_copy(login, ask.round_number, words)
+    tracker = github_tracker_for_work_item(
+        registry, client, issue, item.repository, item.code_host_installation_id
+    )
+    if tracker is None:
+        return refused(TICKET_ONLY)
+    copy = compose_copy(account.login, ask.round_number, words)
     if len(copy) > factory_questions.RENDERED_MAX_CHARS:
         return refused(TOO_LONG)
 
@@ -368,7 +295,7 @@ async def answer(
             return current
         if current.round_number != ask.round_number:
             return refused(NOT_WAITING)
-        refusal = await ticket_refusal(turn)
+        refusal = await ticket_refusal(turn, sender, account, registry=registry, client=client)
         if refusal is not None:
             return refused(refusal)
         try:
@@ -385,29 +312,21 @@ async def answer(
             return refused(NOT_COPIED)
 
         # The write can take a while; the person and the ticket must still qualify.
-        refusal = await ticket_refusal(turn)
+        refusal = await ticket_refusal(turn, sender, account, registry=registry, client=client)
         if refusal is not None:
             return refused(AUTHORITY_CHANGED)
         # The identity fence comes before the issue and WorkItem locks, as in
         # every steering and kickoff write.
         await identity_fence.lock_identity_reader(turn)
         await github_factory.lock_issue(turn, issue)
-        principal = await turn.get(Principal, principal_id, populate_existing=True)
-        if (
-            principal is None
-            or principal.tenant_id != DEFAULT_TENANT_ID
-            or not await principal_is_active(turn, principal)
-            or await resolve_slack_principal(turn, source, evidence) != resolution
-            or await code_host_links(turn, principal_id, repository) != [link]
-            or await thread_mapping(turn, source) != ask.mapping
-        ):
+        if await sender_changed(turn, sender):
             return refused(AUTHORITY_CHANGED)
         facts = factory_questions.AnswerFacts(
             work_item_id=item.id,
             issue=issue,
             comment_id=written.comment.id,
-            created_at=_written_at(source),
-            requester=f"{GITHUB}:{link.account_id}:{login}",
+            created_at=written_at(source),
+            requester=account.requester,
         )
         # The answer core commits its own session; in a savepoint the message's
         # receipt commits with the comment's receipt and the request.

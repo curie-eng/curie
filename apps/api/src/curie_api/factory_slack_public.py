@@ -1,6 +1,7 @@
 """Reserve the public Slack destination while its new request still holds the item lock."""
 
 import uuid
+from collections.abc import Awaitable, Callable
 
 import httpx
 from sqlalchemy import select, text
@@ -8,14 +9,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .config import Settings
 from .db import SCHEMA
+from .factory_questions import OUTSTANDING, asked_questions, marker_for
 from .forges.errors import ForgeError
 from .forges.hosts import factory_code_host_entry
 from .forges.paths import valid_repository_path
-from .forges.ports import CodeHost
+from .forges.ports import CodeHost, Tracker
 from .forges.registry import forges_registry
 from .forges.trackers import issue_link, tracker_for_work_item
-from .forges.types import CiRollup, PullRequestRef, RepositoryRef
-from .models import FactorySlackPublicThread, ThreadPublicationLineage, WorkItem
+from .forges.types import CiRollup, PullRequestRef, ReplyTarget, RepositoryRef
+from .models import (
+    FactoryQuestionRound,
+    FactorySlackPublicThread,
+    ThreadPublicationLineage,
+    WorkItem,
+)
 
 
 async def reserve_public_root(
@@ -111,23 +118,90 @@ async def public_issue_title(
     reference = {} if item is None else _issue_reference(item, settings=settings)
     if item is None or not reference:
         return {}
+    issue = item.tracker_issue
+    # The title is read from the tracker, never from a stored copy: a copy may
+    # hold words the issue's author removed before the repository was public.
+    content = await _read_public_ticket(
+        session,
+        item,
+        lambda tracker: tracker.read_source_content(issue),
+        settings=settings,
+        client=client,
+    )
+    return {} if content is None else {**reference, "title": content.title}
+
+
+async def public_questions(
+    session: AsyncSession,
+    work_item_id: uuid.UUID,
+    request_id: uuid.UUID,
+    *,
+    settings: Settings,
+    client: httpx.AsyncClient,
+) -> dict[str, str | list[str]]:
+    """The questions ``request_id`` still waits on and the issue's URL, for a
+    public repository only.
+
+    Curie stores no question text (ADR 0286 decision 4), so the questions are
+    read back from the ticket, after the repository is verified. Answers
+    nothing for any other repository, for a round that no longer waits, and for
+    a comment that changed since the run posted it. Raises ``ForgeError`` when a
+    read failed, so the caller may ask again.
+    """
+
+    item = await _public_thread_item(session, work_item_id)
+    reference = {} if item is None else _issue_reference(item, settings=settings)
+    digest = await session.scalar(
+        select(FactoryQuestionRound.body_sha256).where(
+            FactoryQuestionRound.work_item_id == work_item_id,
+            FactoryQuestionRound.asking_request_id == request_id,
+            FactoryQuestionRound.state == OUTSTANDING,
+        )
+    )
+    if item is None or not reference or digest is None:
+        return {}
+    target = ReplyTarget.on_issue(item.tracker_issue)
+    comment = await _read_public_ticket(
+        session,
+        item,
+        lambda tracker: tracker.marked_comments.find_marked(target, marker_for(request_id)),
+        settings=settings,
+        client=client,
+    )
+    if comment is None:
+        return {}
+    questions = asked_questions(comment.body, request_id=request_id, digest=digest)
+    return {"issue_url": reference["issue_url"], "questions": questions} if questions else {}
+
+
+async def _read_public_ticket[T](
+    session: AsyncSession,
+    item: WorkItem,
+    read: Callable[[Tracker], Awaitable[T]],
+    *,
+    settings: Settings,
+    client: httpx.AsyncClient,
+) -> T | None:
+    """What ``read`` answers from the WorkItem's tracker, or None unless its
+    repository is verified as public before the read and again after it."""
+
     issue, repository = item.tracker_issue, item.repository
     installation = item.code_host_installation_id
     # Give the connection back before asking the code host. A slow answer must
     # not hold one that the next run's first message needs.
     await session.rollback()
-    public = await _verified_public_repository(
-        repository, installation, settings=settings, client=client
-    )
-    if public is None:
-        return {}
-    # The title is read from the tracker, never from a stored copy: a copy may
-    # hold words the issue's author removed before the repository was public.
+    if (
+        await _verified_public_repository(
+            repository, installation, settings=settings, client=client
+        )
+        is None
+    ):
+        return None
     tracker = tracker_for_work_item(
         forges_registry(settings), client, issue, repository, installation
     )
-    content = await tracker.read_source_content(issue)
-    # The title is read by repository path. Verifying again proves the path still
+    answer = await read(tracker)
+    # The ticket is read by repository path. Verifying again proves the path still
     # named this public repository, not a private one that took a freed name.
     if (
         await _verified_public_repository(
@@ -135,8 +209,8 @@ async def public_issue_title(
         )
         is None
     ):
-        return {}
-    return {**reference, "title": content.title}
+        return None
+    return answer
 
 
 def _issue_reference(item: WorkItem, *, settings: Settings) -> dict[str, str]:

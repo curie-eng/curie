@@ -189,7 +189,7 @@ class ChannelAdapterSubject(Protocol):
     def fail_next_delivery(self, *, accepted: bool = False) -> None:
         """Make the provider (or far end) fail the next side effect, once.
 
-        ``accepted`` makes it a lost acknowledgement instead: the provider
+        ``accepted`` makes it a lost acknowledgment instead: the provider
         performs the side effect and the adapter observes a failure.
         """
         ...
@@ -1010,7 +1010,7 @@ async def foreign_target_is_refused(subject: ChannelAdapterSubject, ctx: CheckCo
 async def ambiguous_send_is_not_repeated(subject: ChannelAdapterSubject, ctx: CheckContext) -> None:
     """Guide sections 5 and 6 and floor rule 6: read a witness before repeating a send.
 
-    The provider performs the send but its acknowledgement is lost, so the
+    The provider performs the send but its acknowledgment is lost, so the
     completion may fail and is redelivered. Before sending again the adapter
     consults an independent provider-visible witness, so the answer is sent
     exactly once however many redeliveries it takes to ack.

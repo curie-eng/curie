@@ -1,0 +1,1 @@
+{"next_phase": "implement", "fix": ["F1: AC2: a guest invited to one file must not get all files in the archive.", "F2: AC2: a link created while the person was a member must stop working when they leave the team."], "left_out": []}

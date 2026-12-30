@@ -33,7 +33,7 @@ verdict is ever tried for the same campaign. Steps 2 and 5 run only on a
 session whose ``ACL WHOAMI`` is the trusted provisioner on M's epoch. Once the
 acceptance record is written the remaining steps, including the re-read and
 any reverse compare and set, run to completion however often the caller is
-cancelled; the cancellation is raised afterwards.
+cancelled; the cancellation is raised afterward.
 """
 
 from __future__ import annotations

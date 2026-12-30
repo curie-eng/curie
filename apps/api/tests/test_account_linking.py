@@ -376,6 +376,30 @@ def test_an_unlinked_person_links_and_then_answers_the_factorys_questions(
     assert created["requester"] == f"github:{account.account_id}:{account.login}"
 
 
+def test_an_unlinked_person_links_and_then_restarts_a_stopped_run(
+    stack: SteeringStack, github: GitHubSignIn
+) -> None:
+    from test_factory_slack_restart import _stop
+
+    _, _, root_ts = _stop(stack)
+    user, account = _slack_user(), _account(stack)
+    since = len(stack.slack.calls)
+    refused = stack.steer_queued(user, "restart", thread_ts=root_ts)
+    assert refused.reply is not None and refused.new_requests == []
+    assert refused.reply["reason"] == "sender_unverified"
+    assert "Please see the private message in this thread" in refused.edits[-1].text
+    (private,) = [c for c in stack.slack.calls[since:] if c.method == "chat.postEphemeral"]
+    link = _button(private)
+    assert private.params["user"] == user and link is not None
+
+    browser = Browser(stack.client)
+    assert browser.confirm(link, browser.sign_in(link, github, account)).status_code == 200
+    started = stack.steer_queued(user, "restart", thread_ts=root_ts)
+    assert started.reply is not None and started.reply["outcome"] == "restart_started"
+    (created,) = started.new_requests
+    assert created["requester"] == f"github:{account.account_id}:{account.login}"
+
+
 @pytest.mark.parametrize("why", ["off", "personal"])
 def test_an_answer_keeps_the_ticket_notice_where_no_link_is_offered(
     stack: SteeringStack, monkeypatch: pytest.MonkeyPatch, why: str

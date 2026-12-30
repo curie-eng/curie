@@ -12,7 +12,7 @@ Creation order is NetworkPolicy, Service, Pod, Secret. The Secret is owned by
 the Pod's uid (same namespace), so garbage collection removes it with exactly
 that Pod and the worker never deletes a Secret by name. Retirement deletes the
 NetworkPolicy last and only after the Pod and Service deletes succeeded, which
-leaves a listable labelled anchor for any unfinished retirement.
+leaves a listable labeled anchor for any unfinished retirement.
 """
 
 from __future__ import annotations

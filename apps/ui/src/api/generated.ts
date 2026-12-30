@@ -4311,6 +4311,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Questions
+         * @description The questions ``request_id`` waits on, for a repository verified public now.
+         *
+         *     Empty when they may not be shown or no longer wait. A code host that did
+         *     not answer is 503, so the worker may ask again.
+         */
+        get: operations["get_public_questions_v1_internal_factory_slack_issue__work_item_id__questions__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/internal/factory-slack/issue/{work_item_id}/title": {
         parameters: {
             query?: never;
@@ -11275,7 +11298,7 @@ export interface components {
              * Outcome
              * @enum {string}
              */
-            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found" | "answer_received" | "answer_refused";
+            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found" | "answer_received" | "answer_refused" | "restart_started" | "restart_refused";
             /** Pull Request Url */
             pull_request_url?: string | null;
             /** Reason */
@@ -26425,6 +26448,42 @@ export interface operations {
                 content: {
                     "application/json": {
                         [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_questions_v1_internal_factory_slack_issue__work_item_id__questions__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                work_item_id: string;
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string | string[];
                     };
                 };
             };

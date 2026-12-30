@@ -446,7 +446,7 @@ def _fact_line(fact: Fact) -> str:
 
     Without a date (missing or unparseable) it is
     ``- [<id>] <author> stated: <statement>``. With no
-    author (empty, ``NO_PERSON``, or nothing left after sanitising) it is
+    author (empty, ``NO_PERSON``, or nothing left after sanitizing) it is
     ``- [<id>] Author unknown, as of <date>: <statement>`` or
     ``- [<id>] Author unknown: <statement>``.
     """

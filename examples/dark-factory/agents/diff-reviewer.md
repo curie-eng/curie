@@ -36,6 +36,23 @@ one publication, so judge the net change, not the commit history. Check:
   verification table requires under the verification contract.
 - Every row of the verification table meets the verification contract. The
   repository's own instructions still apply.
+- A choice the issue leaves open is the implementer's to make when a wrong pick
+  is easy to undo in the pull request, for example a format, a name, a default
+  or a limit without a number. It is never a finding that the issue didn't
+  settle such a choice.
+- Some choices belong to a person. When the issue thread doesn't settle one of
+  them, a pick by the implementer is a blocking finding that says to ask on the
+  ticket. It blocks also when the draft openly calls it a choice, gives a good
+  reason or offers to change it later. They are a choice that deletes,
+  overwrites or migrates stored data, including which data and how old; changes
+  who can see or do something, or anything else about security; costs a lot of
+  money; changes something users see or rely on that the issue doesn't mention
+  at all; overturns a recorded decision; or drops one of two statements of the
+  issue that can't both be true. Users noticing the number, wording or look of
+  something the issue asks for is not a reason by itself: when it wants an
+  upload limit and names no number, the implementer picks the number. The
+  numbered criteria are the implementer's own words, so look in the issue itself
+  for what it settles.
 - Every hunk serves a criterion; no stray files, debug output, commented-out
   code, secrets, or generated caches.
 - Existing tests are intact and were not weakened.
@@ -58,6 +75,9 @@ arrow and label with the candidate patch and the code around it:
   pictures fit the kind of change.
 - A result is `Passed` only when a check that ran proves exactly that row.
 - Look for what is missing too: a fact the approver needs and can't see.
+- A pick the issue left open and a person can notice, for example the number of
+  a limit it only asks for, stands with its reason under `## Decided without asking`. When it doesn't,
+  a `TEXT:` note names the pick and says to list it there.
 
 Report each false, unproven or missing fact as a `NOTES:` line that starts with
 `TEXT:` and gives the right fact with its file. The risk grade and the `after`

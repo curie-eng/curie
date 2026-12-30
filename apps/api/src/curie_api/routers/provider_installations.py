@@ -2,7 +2,7 @@
 
 The platform key only, via ``require_platform_key``: this is the same class
 of decision as the principal and console-code mint routes -- which connection
-a tenant has authorised -- so a future widening of ``require_api_key`` must
+a tenant has authorized -- so a future widening of ``require_api_key`` must
 not reach it either. As of ADR 0193 decision 3 this table holds the
 connection alone (``authority`` and ``external_account_id``, no credential or
 reference of any kind); ``credential_ref``, ``webhook_verification_ref`` and

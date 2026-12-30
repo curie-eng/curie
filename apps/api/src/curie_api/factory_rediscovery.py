@@ -1,6 +1,6 @@
 """Fail-closed rediscovery of an issue's earlier factory publications (#4629).
 
-A reinstall, or any loss of factory storage, leaves still-labelled issues whose
+A reinstall, or any loss of factory storage, leaves still-labeled issues whose
 pull or merge requests the code host still has. Admission with no local
 WorkItem, and publication right before it opens a new pull request, ask the
 code host for the publications its own identity opened from factory

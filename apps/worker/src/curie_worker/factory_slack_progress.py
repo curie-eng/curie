@@ -12,7 +12,7 @@ whole life, across revisions. Its ``origin`` says how the root came to be:
    agent without a destination or whose destination has no single bound
    identity. The thread stays in the channel its root was posted to for as
    long as the agent has any destination: changing the destination moves only
-   WorkItems discovered afterwards, and clearing it stops every configured
+   WorkItems discovered afterward, and clearing it stops every configured
    thread.
 2. ``kickoff``: the API's Slack kickoff route inserts the thread already
    rooted at the message that started the run, so no root post is ever owed
@@ -121,6 +121,12 @@ so a slow check holds back no post. The title is not owed: it is tried a few
 times from memory, and a root without one keeps its first text. A thread
 rooted at a person's own message has no root post and gets no title.
 
+A public ``needs_answer`` reply works the same way (ADR 0323): it is
+posted with the link only, and ``show_questions`` then edits the questions into
+it, in a lane of its own. The API reads them back from the ticket, because no
+question text is stored. The reply keeps its first text for a repository that
+is not verified as public, and when the round no longer waits for an answer.
+
 Delivery of a WorkItem is ordered by (sequence, rank, ordinal): the root first,
 then the card, every other post only once the root has a ts, and never a post
 before an earlier unposted one of the same WorkItem. A rejected send stays
@@ -179,6 +185,7 @@ from .factory_slack_card import (
     render_card,
     render_public_card,
     starting_text,
+    with_questions,
 )
 from .reply_sink import ReplySink, TargetRoute
 
@@ -196,7 +203,7 @@ _STEERING_AT_SOURCE: Final = """
 
 
 class FactorySlackProgressError(RuntimeError):
-    """A post lease or acknowledgement lost its compare and set."""
+    """A post lease or acknowledgment lost its compare and set."""
 
 
 def _escaped(value: object) -> str:
@@ -286,6 +293,7 @@ _CARD_SEND_TIMEOUT: Final = 30.0
 _TITLE_ATTEMPTS: Final = 3
 _TITLE_RETRY_SECONDS: Final = 30.0
 # Roots waiting for a title, at most. More than this in an outage go without one.
+# The same limits hold for replies waiting for their questions.
 _TITLE_BACKLOG: Final = 100
 # The latest implementation request at or after the thread's first sequence,
 # the one the card shows. Alias t is the thread.
@@ -464,7 +472,11 @@ def render_post(kind: str, payload: dict[str, Any]) -> str:
     if kind == "card":
         return starting_text(_subject(payload))
     if kind == "needs_person":
-        return needs_person_text(_user(payload), _str(payload.get("cause")))
+        return needs_person_text(
+            _user(payload),
+            _str(payload.get("cause")),
+            restart_here=payload.get("restart_here") is True,
+        )
     if kind == "ready":
         return ready_text(_user(payload), str(payload.get("url") or ""))
     if kind == "maintenance":
@@ -676,12 +688,21 @@ def _public_root_text(reference: PublicIssueReference) -> str:
     return _with_url(f"{line} {title}" if title else line, reference.url)
 
 
+@dataclass(frozen=True)
+class PublicQuestions:
+    """The questions a run waits on, on a repository the API verified as public."""
+
+    issue_url: str
+    questions: tuple[str, ...]
+
+
 @dataclass
-class _UntitledRoot:
-    """A public root this worker posted, waiting for its issue's title."""
+class _LaterEdit:
+    """A public post of this worker, ``text`` at ``ts``, waiting for more from its ticket."""
 
     work: FactorySlackWork
-    root_ts: str
+    ts: str
+    text: str
     attempts: int = 0
     not_before: float = 0.0
 
@@ -775,6 +796,7 @@ def _render(row: RowMapping, reports: Sequence[RowMapping]) -> CardRender:
         personal=row["personal"] is True,
         work_item_cancelled=row["work_item_cancelled"] is True,
         answer_here=row["answer_here"] is True,
+        restart_here=row["restart_here"] is True,
     )
     return render_card(subject, request, now=row["now"])
 
@@ -799,10 +821,13 @@ class PostgresFactorySlackStore:
         | None = None,
         stop_links: Callable[[uuid.UUID], Awaitable[tuple[str, str]]] | None = None,
         titled_issue: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]] | None = None,
+        asked_questions: Callable[[uuid.UUID, uuid.UUID], Awaitable[PublicQuestions | None]]
+        | None = None,
         answers_in_thread: bool = False,
     ) -> None:
         """``answers_in_thread`` is whether this installation can hand a thread
-        reply to the API at all; `_answer_here` adds the run's own conditions."""
+        reply to the API at all; `_answer_here` and `_restart_here` add the run's
+        own conditions."""
 
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
@@ -830,6 +855,7 @@ class PostgresFactorySlackStore:
         self.stop_links = stop_links
         # Answers None when the title may not be shown, and raises when that is not known.
         self.titled_issue = titled_issue
+        self.asked_questions = asked_questions
         self._reserve_public_root = f'"{schema}".reserve_factory_slack_public_root'
         self._origin_posts = f'"{schema}".factory_slack_posts'
         self._public_threads = f'"{schema}".factory_slack_public_threads'
@@ -855,6 +881,16 @@ class PostgresFactorySlackStore:
             if answers_in_thread
             else "false"
         )
+        # Whether "restart" there can start it again once it stopped, as
+        # `curie_api.factory_slack_restart` decides it: the same, and no pull request,
+        # linked to the WorkItem or not (`publication_truth.conversation_pr_lineage_id`).
+        self._restart_here = f"""(
+            {self._answer_here} AND w.cancelled_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM {self._lineages} o
+                 WHERE o.agent_id = w.agent_id AND o.conversation_id = w.conversation_id
+                   AND lower(o.repo_full_name) = lower(w.repository_path)
+                   AND o.pr_number IS NOT NULL)
+        )"""
         self._question_surface = "slack_public" if public_role else "slack_origin"
         self._question_reply_due = f"""
             EXISTS (
@@ -1209,8 +1245,10 @@ class PostgresFactorySlackStore:
         async with self._engine.connect() as connection:
             result = await connection.execute(
                 text(f"""
-                    SELECT q.terminal_cause, r.phase, r.loop_round
+                    SELECT q.terminal_cause, r.phase, r.loop_round,
+                           {self._restart_here} AS restart_here
                       FROM {self._requests} q
+                      JOIN {self._work_items} w ON w.id = q.work_item_id
                       LEFT JOIN LATERAL (
                           SELECT p.phase, p.loop_round FROM {self._reports} p
                            WHERE p.execution_request_id = q.id ORDER BY p.id DESC LIMIT 1
@@ -1227,6 +1265,7 @@ class PostgresFactorySlackStore:
             stopped["terminal_cause"],
             issue_url=issue_url,
             pull_url=pull_url,
+            restart_here=stopped["restart_here"] is True,
         )
 
     async def _help_over_text(self, work: FactorySlackWork) -> str:
@@ -1434,12 +1473,44 @@ class PostgresFactorySlackStore:
                 )
             return question_text(_user(payload), issue_url, answer_here=answer_here is True)
         if not self.public_role:
+            if work.kind == "needs_person":
+                async with self._engine.connect() as connection:
+                    payload["restart_here"] = await connection.scalar(
+                        text(f"""
+                        SELECT {self._restart_here} FROM {self._work_items} w WHERE w.id = :id
+                    """),
+                        {"id": work.work_item_id},
+                    )
             return render_post(work.kind, payload)
         if work.kind == "ready":
             return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
         who = mention(_user(payload))
         notice = await self._public_stop_text(work)
         return f"{who} {notice}" if who else notice
+
+    async def question_editable(self, work: FactorySlackWork, ts: str) -> bool:
+        """Whether the reply at ``ts`` still asks: its round waits for an answer,
+        in a live thread whose binding the app holds.
+
+        An API from before the question rounds cancels a WorkItem and leaves its
+        round, so the cancellation is read too.
+        """
+
+        async with self._engine.connect() as connection:
+            waits = await connection.scalar(
+                text(f"""
+                SELECT EXISTS (
+                    SELECT 1 FROM {self._posts} p
+                      JOIN {self._threads} t USING (work_item_id)
+                      JOIN {self._agents} a ON a.id = t.agent_id
+                      JOIN {self._work_items} w ON w.id = t.work_item_id
+                     WHERE p.id = :post AND p.posted_ref = :ts AND {self._question_reply_due}
+                       AND w.cancelled_at IS NULL
+                       AND {self._live_thread} AND {self._bound_thread})
+            """),
+                {"post": work.post_id, "ts": ts},
+            )
+        return bool(waits)
 
     async def root_editable(self, work: FactorySlackWork, root_ts: str) -> bool:
         """Whether ``root_ts`` still roots a live thread whose binding the app holds."""
@@ -2029,7 +2100,7 @@ class PostgresFactorySlackStore:
         self,
         excluded: Sequence[uuid.UUID],
     ) -> AsyncIterator[tuple[FactorySlackCard, AsyncConnection] | None]:
-        """Claim one due card and hold its row lock through the send and acknowledgement."""
+        """Claim one due card and hold its row lock through the send and acknowledgment."""
 
         due = text(
             f"""
@@ -2157,6 +2228,7 @@ class PostgresFactorySlackStore:
                    q.id AS request_id, q.sequence, q.status, q.terminal_cause,
                    (w.cancelled_at IS NOT NULL) AS work_item_cancelled,
                    {self._answer_here} AS answer_here,
+                   {self._restart_here} AS restart_here,
                    (w.model_auth_mode = 'personal') AS personal,
                    EXISTS (
                        SELECT 1
@@ -2746,7 +2818,8 @@ class FactorySlackProgressLoop:
         self._replies = replies
         self._interval = interval_seconds
         self._batch_limit = batch_limit
-        self._untitled: deque[_UntitledRoot] = deque(maxlen=_TITLE_BACKLOG)
+        self._untitled: deque[_LaterEdit] = deque(maxlen=_TITLE_BACKLOG)
+        self._unshown: deque[_LaterEdit] = deque(maxlen=_TITLE_BACKLOG)
         self._public_loop = (
             FactorySlackProgressLoop(store=public_store, replies=replies, batch_limit=batch_limit)
             if public_store is not None
@@ -2815,8 +2888,9 @@ class FactorySlackProgressLoop:
 
     async def _deliver_work(self, work: FactorySlackWork) -> bool:
         try:
+            text_value = await self._store.post_text(work)
             ref = await self._emit(
-                text_value=await self._store.post_text(work),
+                text_value=text_value,
                 delivery_id=delivery_id_for(
                     work.work_item_id,
                     f"public/{work.post_key}" if self._store.public_role else work.post_key,
@@ -2848,7 +2922,9 @@ class FactorySlackProgressLoop:
         await self._store.mark_posted(work, ref)
         logger.info("factory Slack post %s for work item %s", work.post_key, work.work_item_id)
         if work.kind == "root" and ref and self._store.titled_issue is not None:
-            self._untitled.append(_UntitledRoot(work, ref))
+            self._untitled.append(_LaterEdit(work, ref, text_value))
+        if work.kind == "needs_answer" and ref and self._store.asked_questions is not None:
+            self._unshown.append(_LaterEdit(work, ref, text_value))
         return True
 
     async def title_roots(self) -> int:
@@ -2856,43 +2932,89 @@ class FactorySlackProgressLoop:
 
         if self._public_loop is not None:
             return await self._public_loop.title_roots()
+        return await self._later_edits(self._untitled, self._title_root, "title")
+
+    async def show_questions(self) -> int:
+        """Edit the questions into each public reply due for them; returns edits sent."""
+
+        if self._public_loop is not None:
+            return await self._public_loop.show_questions()
+        return await self._later_edits(self._unshown, self._show_question, "questions")
+
+    async def _later_edits(
+        self,
+        waiting: deque[_LaterEdit],
+        edit: Callable[[_LaterEdit], Awaitable[bool]],
+        what: str,
+    ) -> int:
+        """Try each due edit once; one that fails is tried again a few times."""
+
         edited = 0
-        for _ in range(len(self._untitled)):
-            root = self._untitled.popleft()
-            if root.not_before > time.monotonic():
-                self._untitled.append(root)
+        for _ in range(len(waiting)):
+            post = waiting.popleft()
+            if post.not_before > time.monotonic():
+                waiting.append(post)
                 continue
             try:
-                edited += await self._title_root(root)
+                edited += await edit(post)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - broad catch kept at a failure boundary
-                root.attempts += 1
-                again = root.attempts < _TITLE_ATTEMPTS
+                post.attempts += 1
+                again = post.attempts < _TITLE_ATTEMPTS
                 if again:
-                    root.not_before = time.monotonic() + _TITLE_RETRY_SECONDS
-                    self._untitled.append(root)
+                    post.not_before = time.monotonic() + _TITLE_RETRY_SECONDS
+                    waiting.append(post)
                 logger.warning(
-                    "factory Slack root title for work item %s not added (%s); %s",
-                    root.work.work_item_id,
+                    "factory Slack %s for work item %s not added (%s); %s",
+                    what,
+                    post.work.work_item_id,
                     type(exc).__name__,
-                    "retrying" if again else "the root keeps its first text",
+                    "retrying" if again else "the message keeps its first text",
                 )
         return edited
 
-    async def _title_root(self, root: _UntitledRoot) -> bool:
+    async def _title_root(self, post: _LaterEdit) -> bool:
         """Edit one root when its title may be shown; False when it stays as posted."""
 
-        work = root.work
+        work = post.work
         if self._store.titled_issue is None:
             return False
         reference = await self._store.titled_issue(work.work_item_id)
         if reference is None or not inert_title(reference.title):
             return False
-        if not await self._store.root_editable(work, root.root_ts):
+        if not await self._store.root_editable(work, post.ts):
             return False
-        message = OutboundMessage(version=MESSAGE_VERSION, text=_public_root_text(reference))
-        digest = hashlib.sha256(message.text.encode()).hexdigest()
+        await self._replace_public(
+            work, post.ts, _public_root_text(reference), root_ts=post.ts, key="root/title"
+        )
+        logger.info("factory Slack root title added for work item %s", work.work_item_id)
+        return True
+
+    async def _show_question(self, post: _LaterEdit) -> bool:
+        """Edit one reply when its questions may be shown; False when it stays as posted."""
+
+        work = post.work
+        if self._store.asked_questions is None or work.root_ts is None:
+            return False
+        request_id = uuid.UUID(work.post_key.split(":", 1)[1])
+        asked = await self._store.asked_questions(work.work_item_id, request_id)
+        if asked is None:
+            return False
+        # Read last: a question answered during the read above is not shown.
+        if not await self._store.question_editable(work, post.ts):
+            return False
+        shown = with_questions(post.text, asked.issue_url, asked.questions)
+        await self._replace_public(work, post.ts, shown, root_ts=work.root_ts, key=work.post_key)
+        logger.info("factory Slack questions added for work item %s", work.work_item_id)
+        return True
+
+    async def _replace_public(
+        self, work: FactorySlackWork, ts: str, shown: str, *, root_ts: str, key: str
+    ) -> None:
+        """Replace the text of the public message at ``ts``."""
+
+        digest = hashlib.sha256(shown.encode()).hexdigest()
         await self._replies.emit(
             ReplyUpdate(
                 version=SCOPED_REPLY_WIRE_VERSION,
@@ -2900,18 +3022,16 @@ class FactorySlackProgressLoop:
                 target=ReplyTarget(
                     kind=_SLACK_KIND,
                     address=work.channel,
-                    conversation_id=root.root_ts,
-                    reply_ref=root.root_ts,
+                    conversation_id=root_ts,
+                    reply_ref=ts,
                 ),
-                delivery_id=delivery_id_for(work.work_item_id, f"public/root/title/{digest}"),
-                message=message,
+                delivery_id=delivery_id_for(work.work_item_id, f"public/{key}/{digest}"),
+                message=OutboundMessage(version=MESSAGE_VERSION, text=shown),
                 message_mode="replace",
             ),
             route=TargetRoute(adapter=work.channel_identity, factory_public=True),
             best_effort_unreachable=False,
         )
-        logger.info("factory Slack root title added for work item %s", work.work_item_id)
-        return True
 
     async def _deliver_grant(self, work: FactoryGrantNotice) -> bool:
         if not work.channel_identity:
@@ -3113,17 +3233,22 @@ class FactorySlackProgressLoop:
         return delivered
 
     async def run_forever(self, shutdown: asyncio.Event) -> None:
-        """Run a pass each interval until ``shutdown`` is set, and title roots beside it.
+        """Run a pass each interval until ``shutdown`` is set, and the later edits beside it.
 
-        A title is not owed, so the passes ending ends a title check in flight.
+        A title or a question's text is not owed, so the passes ending ends a
+        check in flight.
         """
 
-        titles = asyncio.create_task(self._repeat(self.title_roots, "title pass", shutdown))
+        beside = [
+            asyncio.create_task(self._repeat(self.title_roots, "title pass", shutdown)),
+            asyncio.create_task(self._repeat(self.show_questions, "question pass", shutdown)),
+        ]
         try:
             await self._repeat(self.run_pass, "pass", shutdown)
         finally:
-            titles.cancel()
-            await asyncio.gather(titles, return_exceptions=True)
+            for task in beside:
+                task.cancel()
+            await asyncio.gather(*beside, return_exceptions=True)
 
     async def _repeat(
         self, step: Callable[[], Awaitable[int]], name: str, shutdown: asyncio.Event
@@ -3154,6 +3279,7 @@ __all__ = [
     "GRANT_NOTICE_NO_RECIPIENT",
     "GRANT_NOTICE_TITLE_PENDING",
     "PostgresFactorySlackStore",
+    "PublicQuestions",
     "delivery_id_for",
     "grant_notice_delivery_id",
     "reconnect_url_for",

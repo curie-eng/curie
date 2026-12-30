@@ -1,13 +1,11 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: days=030 or days=007, which are whole numbers within 1 to 365, return 422 because the regex in `parse_days` in widgets/orders.py requires a first digit from 1 to 9.
-- Style: widgets/orders.py has one blank line before `@route("/orders/summary")`; the surrounding module uses two between top-level definitions.
-- TEXT: The draft says "Both tests must fail with 404." tests/db/test_summary.py does not assert the status code. On base the route is absent, so the reply is not the expected list and the tests fail at the `reply.json` assertion. Replace the 404 claim with that fact.
-- Fix before publishing: the red-on-base procedure in the delegated-rows part of the body, at the `docker compose up -d postgres` step. Replace it with the startup that docs/local-verification.md specifies: its own ports and endpoint, cleanup registered before startup, and teardown verified.
-
-RISK: high - A mistake in the `tenant_id` filter in widgets/orders.py would expose one tenant's per-team order counts to another tenant, and the only evidence for that filter is the CI test `tests/db/test_summary.py -k tenant`, which has not run yet.
-
+- Known limit: days=030 (leading zero), the request gets 422 because the regex requires no leading zero, which is stricter than "a whole number from 1 to 365".
+- Fix before publishing: red-on-base procedure in the pull request body, it must follow docs/local-verification.md: use the repository's own ports and endpoint instead of the defaults, register cleanup before `docker compose up -d postgres`, and verify teardown afterwards. The draft currently says none of this.
+- Non-blocking style: `parse_days` and `order_summary` are separated from the previous function by one blank line; PEP 8 expects two before a top-level decorator and def.
+- TEXT: The draft does not record the picks the issue left open: a default of 30 when `days` is absent, and a 422 response for `days` outside 1 to 365 (as implemented in widgets/orders.py, `order_summary`). If the body has no `## Decided without asking` entry for them, add one with the reason.
+RISK: high - a wrong tenant filter in `order_summary` (the `tenant_id = %s` clause in widgets/orders.py) would show one tenant's order counts to another; the isolation test in tests/db/test_summary.py only runs in the delegated "Database tests" CI check, not yet in this sandbox.
 VERIFICATION:
 - AC1: delegated Database tests
 - AC2: delegated Database tests

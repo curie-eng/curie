@@ -89,7 +89,7 @@ class HttpReceiverScopeV1(_Frozen):
 
     @property
     def grid(self) -> bool:
-        """A workspace installation inside an Enterprise Grid organisation (ADR 0252).
+        """A workspace installation inside an Enterprise Grid organization (ADR 0252).
 
         @spec HTTP-INVOCATION-EXECUTION-21.
         """
@@ -246,7 +246,7 @@ def _qualified(scope: HttpReceiverScopeV1, client: WebClient) -> SlackBotIds:
     observed = client.auth_test()
     report = auth_test_report(scope.channel_identity_name, observed)
     ids = bot_ids_from_auth_test(observed)
-    # A Grid workspace install reports its organisation; an ordinary one none.
+    # A Grid workspace install reports its organization; an ordinary one none.
     organisation = scope.namespace.key if scope.grid else None
     if (
         report is None or ids is None or report["team_id"] != scope.installation_account
@@ -341,7 +341,7 @@ _INTERACTIONS = frozenset({"block_actions", "view_submission"})
 _REFUSAL_WORDING = {
     (403, "caller_not_allowed"): "You are not allowed to answer this approval.",
     (403, "unsupported_approval"): "This approval can't be answered here.",
-    # ADR 0297: a flagged approval needs the card's acknowledgement checked.
+    # ADR 0297: a flagged approval needs the card's acknowledgment checked.
     (403, "source_ack_required"): (
         "Check \u201cVerified against the source document\u201d on the card after "
         "comparing it with the source, then approve again."
@@ -744,7 +744,7 @@ class HttpReceiverRuntime:
             if note:
                 content["note"] = note
             if source_revision_sha256 is not None:
-                # ADR 0297: the checked acknowledgement, inside the proved bytes.
+                # ADR 0297: the checked acknowledgment, inside the proved bytes.
                 content["source_revision_sha256"] = source_revision_sha256
             body = json.dumps(content, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             attestation = mint_chat_principal(

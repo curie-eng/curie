@@ -116,7 +116,7 @@ def _expected_snippet(output: str) -> str:
 
     The first non-empty line, trimmed to the length cap. Empty when there is no
     output -- a ``contains`` grader on ``""`` trivially passes, which keeps the
-    case runnable while signalling the human to fill in a real assertion.
+    case runnable while signaling the human to fill in a real assertion.
     """
     for line in output.splitlines():
         stripped = line.strip()
