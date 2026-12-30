@@ -180,6 +180,12 @@ _CAUSE_TEXT = {
     "ci_fix_unpublished": (
         "a CI fix round ended without pushing a fix. The pull request stays open."
     ),
+    # Both fix turns of a CI round were dead-lettered (#6545).
+    "ci_fix_not_started": (
+        "the pull request's checks still fail, and the automatic fix could not be run in two "
+        "tries. The pull request stays open. Please ask for the fix in a comment on the pull "
+        "request, or push a fix yourself."
+    ),
     # A finished change that used up its reviews (ADR 0321).
     REVIEW_NOT_APPROVED: (
         "review did not approve the change, so it was opened as a draft pull request. "
@@ -218,6 +224,10 @@ _NOTICE_TEXT = {
     "ci_fix_unpublished": (
         "The pull request is open, but a failing check could not be fixed automatically."
     ),
+    "ci_fix_not_started": (
+        "The pull request is open, but its checks still fail, and the automatic fix could not "
+        "be run."
+    ),
     "merge_conflict": "The pull request is open, but it conflicts with its base branch.",
     REVIEW_NOT_APPROVED: (
         "A draft pull request is open, but review did not approve it. The open findings are at "
@@ -255,6 +265,7 @@ NOTICE_PULL_REQUEST_ASKS = {
     "ci_timeout": "Please take a look at the pull request",
     "ci_unverified": "Please check them before you merge the pull request",
     "ci_fix_unpublished": "Please take a look at the pull request",
+    "ci_fix_not_started": "Please ask for the fix in a comment on the pull request",
     "merge_conflict": "Please resolve the conflict on the pull request",
     REVIEW_NOT_APPROVED: (
         "Please fix them there, ask for the fix in a comment on the pull request, or close it"

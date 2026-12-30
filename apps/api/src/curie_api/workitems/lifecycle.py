@@ -2116,6 +2116,7 @@ async def terminalize_execution(
     # equal to ``factory_ci.CI_CAUSES`` (importing it here would be circular).
     ci_cause = cause.strip() in {
         "ci_failed",
+        "ci_fix_not_started",
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",

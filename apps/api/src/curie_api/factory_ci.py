@@ -26,6 +26,9 @@ pure ``decide``:
   after the rerun, or a rerun the code host refuses, continues below;
 - a failure below the round cap enqueues ONE continuation turn for the same
   request (``work-item-{id}-ci-{round}``) carrying the failure report;
+- a round whose fix turn was dead-lettered is released (``factory_ci_lost``), so
+  the checks are read again. If they still fail, the same turn is queued once
+  more. A second loss ends the request ``ci_fix_not_started`` (#6545);
 - a failure on the last round, a timed-out wait, or unreadable CI ends the
   request with a ``Could not complete:`` notice. Unreadable CI is never success;
 - when the code host supports ``required_checks``, a base-branch required
@@ -127,6 +130,10 @@ CI_GRACE_SECONDS = 120
 CI_POLL_SECONDS = 20
 CI_OBSERVATIONS_PER_PASS = 4
 CI_CLAIM_SECONDS = 60
+# A round queues its fix turn again once after the first was dead-lettered (#6545).
+CI_FIX_TURNS_PER_ROUND = 2
+# The enqueue marker of a round that lost its last fix turn, so none is queued again.
+ROUND_SPENT = "spent"
 # Causes the reconciler writes for a request whose pull request already opened;
 # they may land after the execution deadline. ``ci_fix_unpublished`` is written
 # by the worker and stays bounded by the deadline. ``workitems`` keeps an equal
@@ -134,6 +141,7 @@ CI_CLAIM_SECONDS = 60
 CI_CAUSES = frozenset(
     {
         "ci_failed",
+        "ci_fix_not_started",
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",
@@ -560,7 +568,15 @@ def _recorded_metadata_ci_policy(raw: str | bytes | None) -> MetadataCiPolicy | 
 
 
 VerdictKind = Literal[
-    "green", "no_ci", "failing", "pending", "timed_out", "unverified", "merge_conflict", "pr_closed"
+    "green",
+    "no_ci",
+    "failing",
+    "fix_not_started",
+    "pending",
+    "timed_out",
+    "unverified",
+    "merge_conflict",
+    "pr_closed",
 ]
 GateResult = Literal["settled", "waiting", "fixing", "continued"]
 
@@ -584,6 +600,7 @@ def terminal_cause(verdict: Verdict) -> str:
         return refused
     return {
         "failing": "ci_failed",
+        "fix_not_started": "ci_fix_not_started",
         "timed_out": "ci_timeout",
         "unverified": "ci_unverified",
         "merge_conflict": "merge_conflict",
@@ -1412,6 +1429,18 @@ return 0
 """
 
 
+# Sets a round to published only while its turn is still the enqueued one, so a
+# reconciler that resumes late cannot hold a round whose turn was lost (#6545).
+_PUBLISH_ROUND = """
+local entry = redis.call('GET', KEYS[2])
+if entry and entry ~= ARGV[2] then
+  redis.call('SET', KEYS[1], 'published', 'EX', ARGV[1])
+  return 1
+end
+return 0
+"""
+
+
 def round_ttl(request: ExecutionRequest, now: datetime) -> int:
     """Seconds a round's claim and marker outlive the request's execution deadline."""
     assert request.execution_deadline is not None
@@ -1419,9 +1448,21 @@ def round_ttl(request: ExecutionRequest, now: datetime) -> int:
 
 
 def enqueue_marker(request_id: uuid.UUID, round_: int) -> str:
-    """The key set atomically with a round's continuation turn."""
+    """The key set atomically with a round's continuation turn, to its stream entry id."""
 
     return f"{ci_key(request_id, round_)}:enqueued"
+
+
+def lost_turns_key(request_id: uuid.UUID, round_: int) -> str:
+    """The key that counts a round's dead-lettered fix turns (#6545)."""
+
+    return f"{ci_key(request_id, round_)}:lost"
+
+
+async def lost_fix_turns(valkey: redis.Redis, request_id: uuid.UUID, round_: int) -> int:
+    """How many fix turns of this round were dead-lettered."""
+
+    return int(await valkey.get(lost_turns_key(request_id, round_)) or 0)
 
 
 Dispatch = Callable[[ExecutionRequest, int, str], Awaitable[bool]]
@@ -1969,6 +2010,13 @@ async def gate(
         and (not positive or subject.head_sha == maintenance.head_sha or verdict.kind == "no_ci")
     ):
         verdict = Verdict(kind="unverified", reason="repair_head_unverified")
+    if (
+        verdict.kind == "failing"
+        and maintenance is None
+        and round_ < CI_MAX_ROUNDS
+        and await lost_fix_turns(valkey, request.id, round_ + 1) >= CI_FIX_TURNS_PER_ROUND
+    ):
+        verdict = replace(verdict, kind="fix_not_started")
     if verdict.kind == "failing" and maintenance is None and round_ < CI_MAX_ROUNDS:
         assert view is not None
         if fresh_after is not None:
@@ -2450,6 +2498,7 @@ async def _continue(
     """
 
     key = ci_key(request.id, round_)
+    marker = enqueue_marker(request.id, round_)
     token = f"claimed:{owner}"
     ttl = round_ttl(request, now)
     if not await valkey.set(key, token, nx=True, ex=CI_CLAIM_SECONDS):
@@ -2466,9 +2515,9 @@ async def _continue(
         if not held:
             await valkey.eval(_RELEASE_CLAIM, 1, key, token)
             return "waiting"
-        if await valkey.exists(enqueue_marker(request.id, round_)):
+        if await valkey.exists(marker):
             # Another reconciler already enqueued this round.
-            await valkey.set(key, "published", ex=ttl)
+            await valkey.eval(_PUBLISH_ROUND, 2, key, marker, ttl, ROUND_SPENT)
             return "fixing"
         record = {
             "checks": list(
@@ -2494,6 +2543,6 @@ async def _continue(
     confirmed = await valkey.eval(_CONFIRM_CLAIM, 1, key, token, "published", ttl)
     if not confirmed:
         # The claim expired mid-dispatch; the marker still holds the round.
-        await valkey.set(key, "published", ex=ttl)
+        await valkey.eval(_PUBLISH_ROUND, 2, key, marker, ttl, ROUND_SPENT)
         return "fixing"
     return "continued"
