@@ -11882,10 +11882,17 @@ export interface components {
          * IssueReadResult
          * @description The ticket as its tracker renders it in markdown (title, description and
          *     comments), its link, and the execution deadline and total allowed seconds.
+         *     ``draft_publication`` says that this API opens a change that review did not
+         *     approve as a draft pull request, and that this run may still open one (ADR 0321).
          *
          *     The platform parses and stores none of the ticket content.
          */
         IssueReadResult: {
+            /**
+             * Draft Publication
+             * @default false
+             */
+            draft_publication?: boolean;
             /**
              * Execution Deadline
              * Format: date-time

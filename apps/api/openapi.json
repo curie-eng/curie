@@ -14661,8 +14661,13 @@
         "type": "object"
       },
       "IssueReadResult": {
-        "description": "The ticket as its tracker renders it in markdown (title, description and\ncomments), its link, and the execution deadline and total allowed seconds.\n\nThe platform parses and stores none of the ticket content.",
+        "description": "The ticket as its tracker renders it in markdown (title, description and\ncomments), its link, and the execution deadline and total allowed seconds.\n``draft_publication`` says that this API opens a change that review did not\napprove as a draft pull request, and that this run may still open one (ADR 0321).\n\nThe platform parses and stores none of the ticket content.",
         "properties": {
+          "draft_publication": {
+            "default": false,
+            "title": "Draft Publication",
+            "type": "boolean"
+          },
           "execution_deadline": {
             "format": "date-time",
             "title": "Execution Deadline",

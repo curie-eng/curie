@@ -1296,6 +1296,7 @@ def test_the_metadata_ci_policy_setting_parses_and_matches_case_insensitively() 
                     "Publication description guard",
                     "status:ci/publication-description",
                 ]
+                "review_not_approved",
             },
         ),
         ("acme-corp/another-repository", {"metadata_rerun_keys": ["Release notes guard"]}),

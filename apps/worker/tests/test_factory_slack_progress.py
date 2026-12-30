@@ -53,6 +53,7 @@ from curie_api.factory_maintenance_progress import record_ci_settlement, record_
 from curie_api.models import ExecutionRequest, WorkItem
 from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
 from curie_internal.factory_cause import notice_cause_text
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from curie_worker.factory_slack_progress import (
     FactorySlackProgressError,
     FactorySlackProgressLoop,
@@ -99,6 +100,7 @@ from apps.api.tests.test_factory_slack_runtime import (
     _post_kinds,
     _replies,
     _rows,
+    _seed_succeeded_publication,
 )
 from apps.api.tests.test_factory_slack_runtime import stack as stack
 
@@ -1281,3 +1283,32 @@ def test_a_cancelled_questions_run_refreshes_the_acknowledged_waiting_card(stack
     assert "Reply on the ticket" not in stopped
     assert "The factory label was removed, so an answer starts nothing." in stopped
     assert "Factory run: stopped" in stopped
+
+
+def test_an_unapproved_draft_is_never_announced_as_ready(stack: Stack) -> None:
+    """ADR 0321: before and after its run settles, the thread asks for a person instead."""
+
+    number, request_id, work_item_id, _epoch, root_ts = _kickoff_run(stack)
+    stack.own_pull_request(work_item_id, next(_PULLS))
+    _seed_succeeded_publication(stack, request_id)
+    _rows(
+        "UPDATE curie.publications SET open_as_draft = true, body = :body "
+        "WHERE execution_request_id = :id",
+        {"id": request_id, "body": f"{UNAPPROVED_DRAFT_LINE}\n\n> - AC1\n\n---\n\nChange."},
+    )
+    stack.drain(fresh=True)
+    assert _post_kinds(work_item_id) == ["card"]
+
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'review_not_approved', "
+        "version = version + 1 WHERE id = :id",
+        {"id": request_id},
+    )
+    stack.drain(fresh=True)
+
+    assert _post_kinds(work_item_id) == ["card", "needs_person"]
+    card, notice = _texts(stack, root_ts)
+    assert card == f"{CARD_POST}#{number}"
+    assert "review did not approve it" in notice
+    assert "ready for you to review" not in notice

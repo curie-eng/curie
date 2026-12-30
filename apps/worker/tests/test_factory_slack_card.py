@@ -177,3 +177,29 @@ def test_a_question_names_the_place_to_answer() -> None:
         "<@U0EXAMPLE1> There's a question for you on this ticket.\n"
         f"Please answer it there, and the work will continue:\n{_ISSUE}"
     )
+
+
+def test_an_unapproved_draft_asks_for_a_person_and_links_the_draft() -> None:
+    message = public_stop_text(
+        "publish", None, "review_not_approved", issue_url=_ISSUE, pull_url=_PULL
+    )
+
+    assert message == (
+        "This run needs your help to continue.\n"
+        "A draft pull request is open, but review did not approve it. The open findings are at "
+        "the top of its description.\n"
+        "Please fix them there, ask for the fix in a comment on the pull request, or close it:\n"
+        f"{_PULL}"
+    )
+
+    request = replace(
+        _request(terminal_cause="review_not_approved", pr_number=12, pr_url=_PULL),
+        status="failed",
+    )
+    rendered = render_card(_subject(), request, now=_NOW)
+    assert rendered.state == "needs a person"
+    assert "Review did not approve the change" in rendered.message.text
+    assert [link.url for link in rendered.message.links] == [
+        _PULL,
+        "https://github.com/acme/widgets/issues/7",
+    ]

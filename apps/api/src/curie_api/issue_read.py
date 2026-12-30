@@ -27,7 +27,12 @@ from .forges.registry import forges_registry
 from .forges.trackers import tracker_for_work_item
 from .forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from .github_app import GitHubAppError
-from .models import MAX_EXECUTION_DEADLINE_SECONDS, ExecutionRequest, WorkItem
+from .models import (
+    MAX_EXECUTION_DEADLINE_SECONDS,
+    ExecutionRequest,
+    ThreadPublicationLineage,
+    WorkItem,
+)
 
 ISSUE_READ_TIMEOUT_SECONDS = 20.0
 _PROVIDER_TIMEOUT_SECONDS = 5.0

@@ -49,6 +49,7 @@ from curie_api.github_factory_review import _objective, admit_parsed_feedback
 from curie_api.github_review_events import parse_feedback
 from curie_api.main import create_app
 from curie_api.workitem_reconciler import WorkItemReconciler
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -1520,3 +1521,34 @@ def test_review_feedback_on_a_personal_work_item_keeps_its_owner_tuple(
         resolved.owner_principal_id,
         resolved.enrollment_generation,
     ) == (work_item_id, *personal)
+
+
+def test_a_comment_on_an_unapproved_draft_admits_a_revision_with_its_findings(
+    factory: tuple[TestClient, ReviewGitHubAPI],
+) -> None:
+    """ADR 0321: a draft that review did not approve is an ordinary factory pull request."""
+
+    client, api = factory
+    number, first = _admit_issue(client, api)
+    pr = next(_PULLS)
+    api.open_pull(pr)
+    api.pulls[pr]["draft"] = True
+    _own_pull_request(first["work_item_id"], pr)
+    body = f"{UNAPPROVED_DRAFT_LINE}\n\n> - AC2: the lookup fails on an empty team\n\n---\n\nChange."
+    _review_publication(first["work_item_id"], 1, "succeeded", body)
+    _mark_running(client, first["id"])
+    _execute(
+        "UPDATE curie.execution_requests SET status = 'failed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'review_not_approved', "
+        "version = version + 1 WHERE id = :id AND status = 'running'",
+        {"id": first["id"]},
+    )
+    payload, _fid = _feedback_event(api, "issue_comment", pr, "Please fix the open findings.")
+
+    response = _post(client, "issue_comment", payload)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == "factory_admitted", response.text
+    _, revision = _requests(number)
+    assert revision["status"] == "waiting"
+    assert json.loads(revision["objective"].rpartition("\n")[2])["pull_request_body"] == body
