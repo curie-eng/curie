@@ -7,6 +7,7 @@ import re
 import subprocess
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 # kind nodes use their own containerd registry configuration.
 DOCKER_HUB_MIRROR_PATCH = (
@@ -19,11 +20,36 @@ DOCKER_HUB_MIRROR_PATCH = (
 # whose unmirrored PyPI fetch is network the caller already paid for. The
 # image belongs to the caller, so the fixture never removes it.
 SUPPLIED_API_IMAGE_ENV = "CURIE_E2E_CANDIDATE_API_IMAGE"
+# CI builds the candidate CLI and images once per workflow run. Fixtures reuse
+# them when supplied and fall back to a local build when unset.
+CANDIDATE_CLI_ENV = "CURIE_C4_CANDIDATE_CLI"
+CANDIDATE_IMAGES_ENV = "CURIE_C4_CANDIDATE_IMAGES"
+
+
+def supplied_candidate_cli() -> Path | None:
+    """The caller's prebuilt candidate CLI binary, or None to build from source."""
+    raw = os.environ.get(CANDIDATE_CLI_ENV, "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_file() or not os.access(path, os.X_OK):
+        raise RuntimeError(f"{CANDIDATE_CLI_ENV} does not name an executable file: {raw}")
+    return path
 
 
 def supplied_api_image() -> str | None:
     """The caller's prebuilt candidate API image, or None to build from source."""
-    return os.environ.get(SUPPLIED_API_IMAGE_ENV, "").strip() or None
+    direct = os.environ.get(SUPPLIED_API_IMAGE_ENV, "").strip()
+    if direct:
+        return direct
+    template = os.environ.get(CANDIDATE_IMAGES_ENV, "").strip()
+    if not template:
+        return None
+    if "{component}" not in template:
+        raise RuntimeError(
+            f"{CANDIDATE_IMAGES_ENV} must include the '{{component}}' placeholder: {template}"
+        )
+    return template.format(component="api")
 
 
 _DIAGNOSTIC_URL = re.compile(

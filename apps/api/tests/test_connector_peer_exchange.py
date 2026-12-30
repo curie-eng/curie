@@ -618,7 +618,16 @@ _HOSTED = "    image: acme/{name}:1.0\n    workload_proof_verification: true\n"
 _REMOTE = "    url: https://{name}.example.com/mcp\n"
 # Columns that carry identity or time rather than configuration; every other column
 # of curie.hosted_connector_registrations is compared.
-_IDENTITY_COLUMNS = {"id", "tenant_id", "agent_id", "created_at", "updated_at"}
+# ``state_token_generation`` (ADR 0311) is a monotonic revocation counter bumped
+# whenever hosted admission is withdrawn, not a configuration column.
+_IDENTITY_COLUMNS = {
+    "id",
+    "tenant_id",
+    "agent_id",
+    "created_at",
+    "updated_at",
+    "state_token_generation",
+}
 
 
 def _bundle(**connectors: str) -> str:

@@ -91,7 +91,9 @@ def _refuse(code: str, message: str) -> NoReturn:
 async def _stored(
     session: SessionDep, publication_id: uuid.UUID
 ) -> tuple[Publication, ThreadPublicationLineage]:
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=None
+    )
     if publication is None or publication.lineage is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,

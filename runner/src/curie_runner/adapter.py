@@ -58,6 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
     ConversationMessage,
     HarnessReplayState,
@@ -312,6 +313,35 @@ def _checkpoint_keeps_system_prompt(
     )
 
 
+def _without_approval_pause(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Discard the approval pause reminder while retaining the transcript chain.
+
+    The bundled CLI records the stop reason as an attachment and renders it
+    after the next user message. Keep the earlier tool result in the history.
+    """
+    kept: list[dict[str, Any]] = []
+    skipped_parents: dict[str, Any] = {}
+    for entry in entries:
+        parent = entry.get("parentUuid")
+        if isinstance(parent, str) and parent in skipped_parents:
+            parent = skipped_parents[parent]
+            entry = {**entry, "parentUuid": parent}
+
+        attachment = entry.get("attachment")
+        if (
+            entry.get("type") == "attachment"
+            and isinstance(attachment, dict)
+            and attachment.get("type") == "hook_stopped_continuation"
+            and attachment.get("hookEvent") == "PreToolUse"
+            and attachment.get("message") == APPROVAL_PAUSE_STOP_REASON
+        ):
+            if isinstance(entry_id := entry.get("uuid"), str):
+                skipped_parents[entry_id] = parent
+            continue
+        kept.append(entry)
+    return kept
+
+
 def build_structured_resume(
     messages: tuple[ConversationMessage, ...],
     *,
@@ -367,14 +397,11 @@ def build_structured_resume(
         )
         checkpoint = ()
     if checkpoint:
-        native_entries = cast(
-            "list[SessionStoreEntry]",
-            json.loads(json.dumps(checkpoint)),
-        )
+        native_entries = cast("list[SessionStoreEntry]", _without_approval_pause(checkpoint))
         store = _SeededSessionStore(
             key,
             native_entries,
-            checkpoint_required=False,
+            checkpoint_required=len(native_entries) != len(checkpoint),
         )
         return StructuredResume(
             session_id=session_id,
@@ -689,11 +716,18 @@ def build_options(
         credential = sdk_env.get(
             "CLAUDE_CODE_OAUTH_TOKEN", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
         ) or sdk_env.get("ANTHROPIC_API_KEY", os.environ.get("ANTHROPIC_API_KEY", ""))
-        sdk_env[_SDK_REVIEWER_MODEL_ENV] = (
-            reviewer_model
-            if reviewer_model is not None
-            else ("claude-opus-5-5" if credential.startswith("sk-ant-") else "openai/gpt-6.1-sol")
-        )
+        # An explicit reviewer model always wins. The OpenRouter prefix keeps its
+        # documented default. Any other credential reviews on the session's own
+        # model, the one model the configured endpoint is known to serve.
+        if reviewer_model is not None:
+            default_reviewer = reviewer_model
+        elif credential.startswith("sk-ant-"):
+            default_reviewer = "claude-opus-5-5"
+        elif credential.startswith("sk-or-"):
+            default_reviewer = "openai/gpt-6.1-sol"
+        else:
+            default_reviewer = model or "claude-opus-5-5"
+        sdk_env[_SDK_REVIEWER_MODEL_ENV] = default_reviewer
     title_model = sdk_env.get(_SDK_TITLE_MODEL_ENV, os.environ.get(_SDK_TITLE_MODEL_ENV, ""))
     if not title_model.strip():
         sdk_env[_SDK_DISABLE_TERMINAL_TITLE_ENV] = "1"
@@ -818,12 +852,13 @@ class ClaudeAgentSession:
                 self._options.env.pop(key, None)
         # SDK options override inherited env at spawn. Pin authority last in
         # both maps so options cannot select an unsanitized shell/interpreter.
-        self._options.env.update(sdk_shell_env())
+        shell_env = sdk_shell_env()
+        self._options.env.update(shell_env)
         # The env restore runs inside the diagnostics window, so the finish
         # record is written only after the process env is the snapshot again.
         with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
             try:
-                parent = cli_parent_env(snapshot)
+                parent = cli_parent_env(snapshot, shell_env=shell_env)
                 self._options.env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                 os.environ.clear()
                 os.environ.update(parent)
@@ -853,13 +888,14 @@ class ClaudeAgentSession:
             {**snapshot, **options_env}
         )
         # Pin authority before the env is built, as the service path does.
-        options_env.update(sdk_shell_env())
+        shell_env = sdk_shell_env()
+        options_env.update(shell_env)
         config = PersonalConfigDirs.create()
         self._personal_config = config
         try:
             with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
                 try:
-                    parent = cli_parent_env(snapshot)
+                    parent = cli_parent_env(snapshot, shell_env=shell_env)
                     options_env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                     os.environ.clear()
                     os.environ.update(

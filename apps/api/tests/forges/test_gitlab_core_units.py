@@ -98,7 +98,7 @@ def test_gitlab_core_a_gitlab_note_is_linked_as_note_anchor_and_is_a_follow_up()
     objective = mention_objective(link, types.GITLAB, "88")
     assert objective == f"{link}#note_88"
     assert is_issue_follow_up(
-        objective, issue_link=link, comment_prefix=comment_prefix(types.GITLAB)
+        objective, issue_link=link, comment_prefix=comment_prefix(types.GITLAB), kind=types.GITLAB
     )
 
 
@@ -111,7 +111,7 @@ def test_gitlab_core_github_and_jira_keep_their_comment_prefixes(kind: str, pref
 
     assert comment_prefix(kind) == prefix
     assert is_issue_follow_up(
-        mention_objective(link, kind, "88"), issue_link=link, comment_prefix=prefix
+        mention_objective(link, kind, "88"), issue_link=link, comment_prefix=prefix, kind=kind
     )
 
 

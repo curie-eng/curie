@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.curietech.ai/cli/coworker-teams-backfill/v1.json",
+  "title": "curie <local|cluster> coworker-teams backfill --json",
+  "description": "A dry-run plan or the aggregated totals across all POST /coworker-teams/backfill batches until remaining reaches zero.",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "const": true
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "dry_run",
+        "plan"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "batches": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "teams_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work_types_created": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "legacy_policies_reconciled": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work_items_updated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "work_items_untyped": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_no_team": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_deleted_work_type": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "remaining": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "batches",
+        "teams_created",
+        "work_types_created",
+        "legacy_policies_reconciled",
+        "work_items_updated",
+        "work_items_untyped",
+        "skipped_no_team",
+        "skipped_deleted_work_type",
+        "remaining"
+      ]
+    }
+  ]
+}

@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from channel_protocol import scoped_conversation_id
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.crud import (
     errors as crud_errors,
 )
@@ -159,6 +160,7 @@ def _facts(agent_id: uuid.UUID, **overrides: Any) -> Admission:
         "objective": "Implement the admitted work item",
         "requester": "U0REQUEST1",
         "request_id": uuid.uuid4(),
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return Admission(**values)

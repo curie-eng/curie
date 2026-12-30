@@ -10,7 +10,7 @@
 #
 # Third-party dependencies install in their own layer ahead of the sources; see
 # the dependency-layer comment in the builder.
-FROM python:3.13.15-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS builder
+FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 RUN pip install --no-cache-dir uv==0.10.7
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
@@ -50,12 +50,13 @@ RUN uv sync --frozen --no-dev --no-editable --no-install-workspace --package cur
 COPY . .
 RUN uv sync --frozen --no-dev --no-editable --package curie-worker
 
-FROM python:3.13.15-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
+# Keep the package list and layer order identical to apps/api/Dockerfile so both
+# images share the user and git runtime layers.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 1000 app \
-    && useradd -u 1000 -g app -m -d /home/app app
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"

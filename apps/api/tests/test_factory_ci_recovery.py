@@ -529,6 +529,14 @@ def test_additive_migration_preserves_existing_failed_execution(migration_admitt
     published = _failed(migration_admitted, 9822)
     before = _execution_at_0163(published["id"])
     config = alembic_config()
+    _execute(
+        "UPDATE curie.work_items "
+        "SET team_id = NULL, work_type_id = NULL, work_type_source = NULL, "
+        "autonomy_level_at_intake = NULL "
+        "WHERE id = :id",
+        {"id": published["work_item_id"]},
+    )
+    _execute("DELETE FROM curie.coworker_teams", {})
     with pytest.raises(RuntimeError, match="requester_instruction_selections_present"):
         command.downgrade(config, "0162")
     _assert_execution_kept(published["id"], before)

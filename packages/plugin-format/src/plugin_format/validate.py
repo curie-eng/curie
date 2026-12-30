@@ -11,7 +11,7 @@ import re
 from collections.abc import Callable, Mapping
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import yaml
@@ -20,7 +20,8 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 from . import connector_lock
 from .approval_policy import (
     PLATFORM_PUBLISH_TOOL_NAME,
-    connector_server_names,
+    _stdio_server_names,
+    _wrap_mcp_payload,
     connector_tool_prefix,
     declared_mcp_server_names,
     declared_stdio_server_names,
@@ -49,6 +50,7 @@ from .models import (
     ApprovalPolicy,
     HookMatcherConfig,
     McpConfig,
+    McpServer,
     PluginManifest,
     SkillFrontmatter,
     ToolPolicy,
@@ -100,6 +102,56 @@ class ValidationResult(BaseModel):
     valid: bool
     errors: list[ValidationIssue] = []
     warnings: list[ValidationIssue] = []
+
+
+class _UnsetType(enum.Enum):
+    UNSET = enum.auto()
+
+
+_UNSET = _UnsetType.UNSET
+
+
+class _ConnectorsLoad(NamedTuple):
+    """Result of reading and validating ``connectors.yaml`` once per bundle check."""
+
+    present: bool
+    parsed: ConnectorsFile | None
+    errors: list[tuple[str, str]]
+
+
+def _load_connectors(root: Path) -> _ConnectorsLoad:
+    path = root / CONNECTORS_FILE
+    if not path.is_file():
+        return _ConnectorsLoad(present=False, parsed=None, errors=[])
+    try:
+        data = safe_load_unique(path.read_text(encoding="utf-8"))
+    except DuplicateKeyError as exc:
+        return _ConnectorsLoad(
+            present=True,
+            parsed=None,
+            errors=[
+                (
+                    "connectors.duplicate_connector",
+                    f"{CONNECTORS_FILE}: duplicate connector key {exc.key!r}",
+                )
+            ],
+        )
+    except (OSError, yaml.YAMLError) as exc:
+        return _ConnectorsLoad(
+            present=True,
+            parsed=None,
+            errors=[("connectors.unreadable", f"{CONNECTORS_FILE}: {exc}")],
+        )
+    parsed, errors = validate_connectors(data)
+    return _ConnectorsLoad(present=True, parsed=parsed, errors=errors)
+
+
+def _connector_server_names_from_load(load: _ConnectorsLoad) -> set[str] | None:
+    if not load.present:
+        return set()
+    if load.parsed is None or load.errors:
+        return None
+    return set(load.parsed.connectors)
 
 
 class _Collector:
@@ -187,21 +239,22 @@ def validate_bundle(
     manifest = _validate_manifest(root, c)
     if manifest is not None:
         _validate_skills(root, c, profile)
-        mcp_servers = _validate_mcp(root, manifest, c)
+        mcp_server_map = _validate_mcp(root, manifest, c)
+        mcp_servers = None if mcp_server_map is None else set(mcp_server_map)
         _validate_hooks(root, manifest, c)
         _validate_triggers(manifest, c)
-        # One derivation of the connectors.yaml server names, shared by both
-        # cross-checks below. Computing it twice would re-read and re-parse the
-        # file and let the two checks assert against DIFFERENT sets on a racing
-        # or partially-written bundle -- the drift shape #453 is about.
-        connector_servers = connector_server_names(root)
+        # Parse connectors.yaml once and thread the result through the
+        # cross-checks and sub-validators below so every check sees the same
+        # snapshot (#453) without re-reading or re-parsing the file.
+        connectors_load = _load_connectors(root)
+        connector_servers = _connector_server_names_from_load(connectors_load)
         _validate_approval_policy(manifest, mcp_servers, connector_servers, c)
         _validate_tool_policy(manifest, mcp_servers, connector_servers, enforces_tool_policy, c)
         _validate_secrets(manifest, c)
         _validate_scripts(root, c)
-        _validate_connectors(root, c)
-        _validate_connector_lock(root, c)
-        _validate_deploy_targets(root, c)
+        _validate_connectors(root, c, connectors_load=connectors_load, mcp_servers=mcp_server_map)
+        _validate_connector_lock(root, c, connectors_load=connectors_load)
+        _validate_deploy_targets(root, c, connectors_load=connectors_load)
 
     return c.result()
 
@@ -209,7 +262,12 @@ def validate_bundle(
 DEPLOY_FILE = "deploy.yaml"
 
 
-def _validate_deploy_targets(root: Path, c: _Collector) -> None:
+def _validate_deploy_targets(
+    root: Path,
+    c: _Collector,
+    *,
+    connectors_load: _ConnectorsLoad | None = None,
+) -> None:
     """Validate ``deploy.yaml`` if present (ADR-0089).
 
     Optional: a bundle that passes routing as flags simply omits it. When
@@ -243,7 +301,7 @@ def _validate_deploy_targets(root: Path, c: _Collector) -> None:
     if parsed is None and not {code for code, _ in errors} & _DEPLOY_SHAPE_ERRORS:
         parsed = DeployTargetsFile.model_validate(data)
     if parsed is not None:
-        _reject_unknown_target_connectors(root, parsed, c)
+        _reject_unknown_target_connectors(root, parsed, c, connectors_load=connectors_load)
 
 
 # The deploy.yaml codes after which no model exists to cross-check.
@@ -251,7 +309,11 @@ _DEPLOY_SHAPE_ERRORS = frozenset({"deploy.not_object", "deploy.invalid"})
 
 
 def _reject_unknown_target_connectors(
-    root: Path, targets: DeployTargetsFile, c: _Collector
+    root: Path,
+    targets: DeployTargetsFile,
+    c: _Collector,
+    *,
+    connectors_load: _ConnectorsLoad | None = None,
 ) -> None:
     """Refuse a target connector allowlist entry the bundle does not declare.
 
@@ -261,11 +323,18 @@ def _reject_unknown_target_connectors(
     every entry unknown would point the author at the wrong file.
     """
 
-    if (root / CONNECTORS_FILE).is_file():
-        declared_file = _read_connectors(root)
-        if declared_file is None:
+    if connectors_load is None:
+        if (root / CONNECTORS_FILE).is_file():
+            declared_file = _read_connectors(root)
+            if declared_file is None:
+                return
+            declared = set(declared_file.connectors)
+        else:
+            declared = set()
+    elif connectors_load.present:
+        if connectors_load.parsed is None or connectors_load.errors:
             return
-        declared = set(declared_file.connectors)
+        declared = set(connectors_load.parsed.connectors)
     else:
         declared = set()
     for name, target in targets.targets.items():
@@ -280,7 +349,13 @@ def _reject_unknown_target_connectors(
                 )
 
 
-def _validate_connectors(root: Path, c: _Collector) -> None:
+def _validate_connectors(
+    root: Path,
+    c: _Collector,
+    *,
+    connectors_load: _ConnectorsLoad | None = None,
+    mcp_servers: Mapping[str, McpServer] | None | _UnsetType = _UNSET,
+) -> None:
     """Validate ``connectors.yaml`` if present (ADR-0086).
 
     Optional: a bundle with no hosted connectors simply omits it. When present
@@ -288,27 +363,14 @@ def _validate_connectors(root: Path, c: _Collector) -> None:
     an opaque Kubernetes apply failure long after the author stopped looking.
     """
 
-    path = root / CONNECTORS_FILE
-    if not path.is_file():
+    load = _load_connectors(root) if connectors_load is None else connectors_load
+    if not load.present:
         return
-    try:
-        data = safe_load_unique(path.read_text(encoding="utf-8"))
-    except DuplicateKeyError as exc:
-        c.error(
-            "connectors.duplicate_connector",
-            f"{CONNECTORS_FILE}: duplicate connector key {exc.key!r}",
-            CONNECTORS_FILE,
-        )
-        return
-    except (OSError, yaml.YAMLError) as exc:
-        c.error("connectors.unreadable", f"{CONNECTORS_FILE}: {exc}", CONNECTORS_FILE)
-        return
-    parsed, errors = validate_connectors(data)
-    for code, message in errors:
+    for code, message in load.errors:
         c.error(code, message, CONNECTORS_FILE)
-    if parsed is not None:
-        _reject_connector_name_collisions(root, parsed, c)
-        _check_route_callers(root, parsed, c)
+    if load.parsed is not None:
+        _reject_connector_name_collisions(root, load.parsed, c, mcp_servers=mcp_servers)
+        _check_route_callers(root, load.parsed, c, mcp_servers=mcp_servers)
 
 
 def _read_connectors(root: Path) -> ConnectorsFile | None:
@@ -330,7 +392,12 @@ def _read_connectors(root: Path) -> ConnectorsFile | None:
     return None if errors else parsed
 
 
-def _validate_connector_lock(root: Path, c: _Collector) -> None:
+def _validate_connector_lock(
+    root: Path,
+    c: _Collector,
+    *,
+    connectors_load: _ConnectorsLoad | None = None,
+) -> None:
     """Validate ``connectors.lock.yaml`` and the bundle's builds against it (ADR 0113).
 
     ``validate_bundle`` is the ONE gate a bundle passes through whatever entry
@@ -362,7 +429,10 @@ def _validate_connector_lock(root: Path, c: _Collector) -> None:
         if lock is None:
             return
 
-    declared = _read_connectors(root)
+    if connectors_load is None:
+        declared = _read_connectors(root)
+    else:
+        declared = connectors_load.parsed if not connectors_load.errors else None
     if declared is None:
         return
 
@@ -504,7 +574,13 @@ def _validate_runner_lock(
     return ok
 
 
-def _reject_connector_name_collisions(root: Path, parsed: ConnectorsFile, c: _Collector) -> None:
+def _reject_connector_name_collisions(
+    root: Path,
+    parsed: ConnectorsFile,
+    c: _Collector,
+    *,
+    mcp_servers: Mapping[str, McpServer] | None | _UnsetType = _UNSET,
+) -> None:
     """Reject a server name declared in BOTH ``connectors.yaml`` and MCP config.
 
     Curie injects the connector's entry into the agent's MCP configuration
@@ -519,7 +595,10 @@ def _reject_connector_name_collisions(root: Path, parsed: ConnectorsFile, c: _Co
     where the fix is a one-line edit.
     """
 
-    declared = declared_mcp_server_names(root)
+    if mcp_servers is _UNSET:
+        declared = declared_mcp_server_names(root)
+    else:
+        declared = None if mcp_servers is None else set(mcp_servers)
     if declared is None:
         # A declaration exists but is unreadable. `_validate_mcp` already errors
         # on that; cross-checking a partial set would add a confusing second
@@ -536,7 +615,13 @@ def _reject_connector_name_collisions(root: Path, parsed: ConnectorsFile, c: _Co
         )
 
 
-def _check_route_callers(root: Path, parsed: ConnectorsFile, c: _Collector) -> None:
+def _check_route_callers(
+    root: Path,
+    parsed: ConnectorsFile,
+    c: _Collector,
+    *,
+    mcp_servers: Mapping[str, McpServer] | None | _UnsetType = _UNSET,
+) -> None:
     """Each route caller is a stdio server this bundle declares (ADR 0240 decision 1).
 
     The runner hosts a caller itself and hands it the route token, which it can
@@ -552,8 +637,12 @@ def _check_route_callers(root: Path, parsed: ConnectorsFile, c: _Collector) -> N
     ]
     if not wanted:
         return
-    declared = declared_mcp_server_names(root)
-    stdio = declared_stdio_server_names(root)
+    if mcp_servers is _UNSET:
+        declared = declared_mcp_server_names(root)
+        stdio = declared_stdio_server_names(root)
+    else:
+        declared = None if mcp_servers is None else set(mcp_servers)
+        stdio = _stdio_server_names(mcp_servers)
     if declared is None or stdio is None:
         # `_validate_mcp` already refuses an unreadable declaration.
         return
@@ -852,32 +941,36 @@ def _check_spec_allowed_tools(
         )
 
 
-def _validate_mcp(root: Path, manifest: PluginManifest, c: _Collector) -> set[str] | None:
+def _validate_mcp(
+    root: Path, manifest: PluginManifest, c: _Collector
+) -> dict[str, McpServer] | None:
     """Validate every MCP declaration: the manifest field and root .mcp.json.
 
     The manifest ``mcpServers`` must be an inline object. The path-string form
     parses but the real loader ignores it, so the servers never register; it is
     rejected outright rather than validating a file that never loads (#540).
 
-    Returns the set of declared server names across every declaration it read, so
-    the approval-policy check can compare a gate name against them. ``None`` means
-    a declaration existed but could not be read (invalid JSON, a missing declared
-    path, or a config that failed to validate); it poisons the union, because a
-    single unreadable source makes the declared-server set unknowable. An empty
-    set is a different fact: a declaration was read and named no servers.
-
-    The declaration objects are still walked here for their error layering (the
-    ``_Collector`` messages), but the RETURNED set -- which
-    ``_validate_approval_policy`` builds gate prefixes from -- comes from the
-    shared ``declared_mcp_server_names`` derivation the runtime loader also uses,
-    so the deploy validator and the runner normalize gate names identically by
-    construction (#453/#703). Deriving both from one function is the anti-drift
-    guarantee; the per-source walks below only produce actionable errors.
+    Returns the map of declared servers across every declaration it read (with
+    root ``.mcp.json`` taking precedence over inline manifest entries, matching
+    ``declared_mcp_servers``), so downstream cross-checks reuse the parsed
+    declarations without re-reading ``plugin.json`` or ``.mcp.json``. ``None``
+    means a declaration existed but could not be read (invalid JSON, a path
+    pointer, or a config that failed to validate); it poisons the union,
+    because a single unreadable source makes the declared-server set unknowable.
+    An empty dict is a different fact: a declaration was read and named no
+    servers.
     """
+
+    servers: dict[str, McpServer] = {}
+    unreadable = False
 
     declared = manifest.mcpServers
     if isinstance(declared, dict):
-        _validate_mcp_object(declared, "plugin.json (mcpServers)", c)
+        inline = _validate_mcp_object(declared, "plugin.json (mcpServers)", c)
+        if inline is None:
+            unreadable = True
+        else:
+            servers.update(inline)
     elif isinstance(declared, str):
         c.error(
             "mcp.declared_pointer",
@@ -886,15 +979,20 @@ def _validate_mcp(root: Path, manifest: PluginManifest, c: _Collector) -> set[st
             'object instead: "mcpServers": {"<name>": {"command": "..."}}.',
             "plugin.json",
         )
+        unreadable = True
 
     root_mcp = root / ".mcp.json"
     if root_mcp.is_file():
-        _validate_mcp_file(root_mcp, ".mcp.json", c)
+        file_servers = _validate_mcp_file(root_mcp, ".mcp.json", c)
+        if file_servers is None:
+            unreadable = True
+        else:
+            servers.update(file_servers)
 
-    return declared_mcp_server_names(root)
+    return None if unreadable else servers
 
 
-def _validate_mcp_file(path: Path, location: str, c: _Collector) -> set[str] | None:
+def _validate_mcp_file(path: Path, location: str, c: _Collector) -> dict[str, McpServer] | None:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -903,10 +1001,10 @@ def _validate_mcp_file(path: Path, location: str, c: _Collector) -> set[str] | N
     return _validate_mcp_object(data, location, c)
 
 
-def _validate_mcp_object(obj: object, location: str, c: _Collector) -> set[str] | None:
+def _validate_mcp_object(obj: object, location: str, c: _Collector) -> dict[str, McpServer] | None:
     # Accept both a full config object ({"mcpServers": {...}}) and a bare servers
-    # map ({name: server}), which is how the manifest carries an inline value.
-    payload = obj if isinstance(obj, dict) and "mcpServers" in obj else {"mcpServers": obj}
+    # map ({name: server}), sharing the wrapper with approval_policy._mcp_servers.
+    payload = _wrap_mcp_payload(obj)
     try:
         config = McpConfig.model_validate(payload)
     except ValidationError as exc:
@@ -931,7 +1029,7 @@ def _validate_mcp_object(obj: object, location: str, c: _Collector) -> set[str] 
                 location,
             )
 
-    return set(config.mcpServers)
+    return dict(config.mcpServers)
 
 
 def _validate_hooks(root: Path, manifest: PluginManifest, c: _Collector) -> None:

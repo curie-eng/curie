@@ -903,6 +903,23 @@ def test_an_expired_card_is_headed_expired_and_names_its_requester() -> None:
     assert all(b.get("type") != "actions" for b in blocks)  # type: ignore[union-attr]
 
 
+def test_a_withdrawn_card_is_headed_withdrawn_and_names_no_resolver() -> None:
+    """#6310: a connector withdrawal settles the card with nobody named as deciding it."""
+
+    captured = _settle(
+        OutboundMessage(version=MESSAGE_VERSION, text="Grant access"),
+        SettledOutcome(requested_by="U0EXAMPLE9", decision="withdrawn"),
+    )
+
+    blocks = captured["blocks"]
+    assert isinstance(blocks, list)
+    assert blocks[0]["text"]["text"] == "Withdrawn"  # type: ignore[index]
+    assert "Requested by <@U0EXAMPLE9>" in str(blocks)
+    assert "withdrawn by its requester" in str(blocks[-1])
+    assert "<@>" not in str(blocks)
+    assert all(b.get("type") != "actions" for b in blocks)  # type: ignore[union-attr]
+
+
 def test_best_effort_still_falls_back_to_default_when_present() -> None:
     # #530 stays byte-for-byte: with a distinct default configured, a dead per-turn
     # endpoint on a resume turn STILL falls back to the default transport. The new

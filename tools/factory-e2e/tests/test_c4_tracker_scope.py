@@ -50,6 +50,7 @@ import yaml
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from curie_api.forges.loader import load_forges_json
+from kind_install import supplied_api_image, supplied_candidate_cli
 
 REPO = Path(__file__).resolve().parents[3]
 CHART = REPO / "charts" / "curie"
@@ -377,7 +378,14 @@ def _credential_tar(forges: dict[str, Any], private_key: str) -> bytes:
 
 @pytest.fixture(scope="module")
 def prerequisites() -> None:
-    missing = [tool for tool in REQUIRED_EXECUTABLES if shutil.which(tool) is None]
+    try:
+        prebuilt_cli = supplied_candidate_cli()
+    except RuntimeError as error:
+        raise InfrastructureError(str(error)) from None
+    required = tuple(
+        tool for tool in REQUIRED_EXECUTABLES if tool != "cargo" or prebuilt_cli is None
+    )
+    missing = [tool for tool in required if shutil.which(tool) is None]
     if missing:
         pytest.fail(f"required executables are unavailable: {', '.join(missing)}")
     _run(["docker", "version", "--format", "{{.Server.Version}}"], timeout=60)
@@ -485,6 +493,13 @@ def cluster(
 def candidate_cli(prerequisites: None) -> Path:
     """The curie CLI built from this checkout (not the conftest stub CURIE_BIN)."""
 
+    try:
+        prebuilt = supplied_candidate_cli()
+    except RuntimeError as error:
+        raise InfrastructureError(str(error)) from None
+    if prebuilt is not None:
+        _run([str(prebuilt), "--version"], timeout=60)
+        return prebuilt
     target = Path(os.environ.get("CARGO_TARGET_DIR") or REPO / "cli" / "target")
     _run(
         ["cargo", "build", "--locked", "--manifest-path", str(REPO / "cli" / "Cargo.toml")],
@@ -786,7 +801,12 @@ def api_stack(prerequisites: None, request: pytest.FixtureRequest) -> Iterator[A
     on a private network, with migrations applied by the image's own migrator."""
 
     run = _run_id()
-    image = f"curie-c4-tracker-scope-api:{run}"
+    try:
+        supplied = supplied_api_image()
+    except RuntimeError as error:
+        raise InfrastructureError(str(error)) from None
+    image = supplied or f"curie-c4-tracker-scope-api:{run}"
+    owns_image = supplied is None
     network = f"{run}-net"
     labels = ["--label", LABEL, "--label", f"curie-test-run={run}"]
 
@@ -795,24 +815,27 @@ def api_stack(prerequisites: None, request: pytest.FixtureRequest) -> Iterator[A
             _run(["docker", "rm", "-f", "-v", container], timeout=120)
         for owned_network in _owned("network", run):
             _run(["docker", "network", "rm", owned_network], timeout=120)
-        _run(["docker", "image", "rm", image], timeout=120, check=False)
+        if owns_image:
+            _run(["docker", "image", "rm", image], timeout=120, check=False)
         _infra(not _owned("container", run), "owned containers survived teardown")
         _infra(not _owned("network", run), "owned network survived teardown")
-        _infra(
-            _run(["docker", "image", "inspect", image], timeout=60, check=False).returncode != 0,
-            f"image tag {image} survived teardown",
-        )
+        if owns_image:
+            inspected = _run(["docker", "image", "inspect", image], timeout=60, check=False)
+            _infra(inspected.returncode != 0, f"image tag {image} survived teardown")
 
     request.addfinalizer(remove)
-    # BuildKit reads apps/api/Dockerfile.dockerignore beside the Dockerfile.
-    _run(
-        [
-            "docker", "build", "-f", str(REPO / "apps" / "api" / "Dockerfile"),
-            "-t", image, *labels, str(REPO),
-        ],
-        timeout=3600,
-        env={**os.environ, "DOCKER_BUILDKIT": "1"},
-    )  # fmt: skip
+    if supplied is not None:
+        _run(["docker", "image", "inspect", supplied], timeout=60)
+    else:
+        # BuildKit reads apps/api/Dockerfile.dockerignore beside the Dockerfile.
+        _run(
+            [
+                "docker", "build", "-f", str(REPO / "apps" / "api" / "Dockerfile"),
+                "-t", image, *labels, str(REPO),
+            ],
+            timeout=3600,
+            env={**os.environ, "DOCKER_BUILDKIT": "1"},
+        )  # fmt: skip
     _run(["docker", "network", "create", *labels, network], timeout=120)
     postgres, valkey, rustfs = f"{run}-postgres", f"{run}-valkey", f"{run}-rustfs"
     _run(

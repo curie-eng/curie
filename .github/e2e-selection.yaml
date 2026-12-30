@@ -164,7 +164,7 @@ pytest_impact:
   reader_only:
     - docs
   min_shard_share: 24
-  max_shards: 6
+  max_shards: 12
 conditional_pytest_files:
   examples/tests/test_sre_bot_observability_runtime.py:
     - examples/sre-bot
@@ -447,6 +447,7 @@ rules:
     charts/curie/values-e2e-nogvisor.yaml: [released-upgrade]
     charts/curie/values-e2e-two-release-consumer.yaml: [released-upgrade]
     charts/curie/values-external.yaml: [released-upgrade]
+    charts/curie/values-k3s-light.yaml: [released-upgrade]
     charts/curie/values.schema.json: [released-upgrade]
     charts/curie/values.yaml: [released-upgrade]
     compose: [local-release]

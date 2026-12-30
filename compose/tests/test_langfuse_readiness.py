@@ -74,7 +74,11 @@ elif current == ["wait", "rustfs-init"]:
     if not any(call[:1] == ["up"] and "rustfs-init" in call for call in prior):
         # Nothing depends on rustfs-init, so it exists only once started by name.
         raise SystemExit(98)
-    raise SystemExit(23 if scenario == "bucket-failure" else 0)
+    if scenario == "bucket-failure":
+        raise SystemExit(23)
+    if scenario == "bucket-already-exited":
+        raise SystemExit(1)
+    raise SystemExit(0)
 elif current and current[0] == "up" and allowed is not None:
     services = []
     index = 1
@@ -113,18 +117,22 @@ elif current and current[0] == "up":
             raise SystemExit(96)
 elif current[:4] == ["ps", "--all", "--format", "json"]:
     service = current[-1]
-    if service not in {"langfuse-web", "langfuse-worker"} or len(current) != 5:
+    if service not in {"langfuse-web", "langfuse-worker", "rustfs-init"} or len(current) != 5:
         raise SystemExit(97)
-    failed = service == "langfuse-web" and (
-        scenario in {"repeated-deadlock", "migration-failure"}
-        or (scenario == "deadlock-once" and retries == 0)
-    )
-    running = service != "langfuse-worker" or any(
-        call[0] == "up" and "langfuse-worker" in call for call in prior
-    )
-    print(json.dumps([{"Service": service,
-                      "State": "exited" if failed else "running" if running else "created",
-                      "ExitCode": 1 if failed else 0}]))
+    if service == "rustfs-init":
+        exit_code = 23 if scenario == "bucket-failure" else 0
+        print(json.dumps([{"Service": service, "State": "exited", "ExitCode": exit_code}]))
+    else:
+        failed = service == "langfuse-web" and (
+            scenario in {"repeated-deadlock", "migration-failure"}
+            or (scenario == "deadlock-once" and retries == 0)
+        )
+        running = service != "langfuse-worker" or any(
+            call[0] == "up" and "langfuse-worker" in call for call in prior
+        )
+        print(json.dumps([{"Service": service,
+                          "State": "exited" if failed else "running" if running else "created",
+                          "ExitCode": 1 if failed else 0}]))
 elif current == ["logs", "--no-color", "--tail=200", "langfuse-web"]:
     if scenario == "migration-failure":
         print("Prisma migrate deploy failed: migration checksum mismatch")
@@ -446,6 +454,18 @@ def test_readiness_storage_tier_failed_bucket_initialization_fails(
         "(phase=bucket initialization, exit code=23, cause=unclassified)"
     )
     assert not any(_FULL_ONLY_SERVICES & set(command) for command in _compose_commands(calls))
+
+
+@pytest.mark.parametrize("tier", ["storage", "full"])
+def test_readiness_accepts_already_exited_bucket_init_with_zero_exit_code(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]], tier: str,
+) -> None:
+    result, calls, _ = _run(tmp_path, web[0], scenario="bucket-already-exited", tier=tier)
+
+    assert result.returncode == 0, result.stderr
+    commands = _compose_commands(calls)
+    assert ["wait", "rustfs-init"] in commands
+    assert ["ps", "--all", "--format", "json", "rustfs-init"] in commands
 
 
 def test_readiness_default_tier_is_the_full_sequence(

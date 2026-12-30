@@ -60,6 +60,7 @@ async def _seed_version_and_dev_deployment(
                 created_by="test",
                 commit_sha=commit_sha,
                 bundle_ref=bundle_ref,
+                tenant_id=None,
             )
             if bundle_sha256 is not None:
                 assert bundle_ref is not None

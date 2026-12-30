@@ -4,7 +4,8 @@ The capability names one execution and its WorkItem's tracker issue, for every
 tracker kind; the read takes no body and answers the ticket as markdown through
 `Tracker.read_ticket`, plus the execution's deadline. A GitHub WorkItem is read
 with a token minted only for its recorded installation; a Jira WorkItem through
-the Jira fake (`forge_fakes/jira.py`) over ASGI.
+the Jira fake (`forge_fakes/jira.py`) and a Linear WorkItem through the Linear
+fake (`forge_fakes/linear.py`), both over ASGI.
 
 GitHub REST shapes come from
 https://docs.github.com/en/rest/issues/issues#get-an-issue,
@@ -39,6 +40,7 @@ from curie_api.github_app import _RESOLVERS
 from curie_api.routers import work_item_issue
 from fastapi.testclient import TestClient
 from forge_fakes import jira as jira_fake
+from forge_fakes import linear as linear_fake
 from forge_fakes.github import forges_document, forges_env_json
 from forge_fakes.github_comments import admitted, comments  # noqa: E402, F401  (fixtures)
 from test_factory_publication_recovery import api  # noqa: E402, F401  (fixture)
@@ -174,6 +176,8 @@ def factory_code_host(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     jira = jira_fake.jira_document()
     document["trackers"].extend(jira["trackers"])
     document["bindings"].extend(jira["bindings"])
+    document["trackers"].append(linear_fake.linear_tracker_entry())
+    document["bindings"].append(linear_fake.linear_binding())
     monkeypatch.setenv("CURIE_FORGES", forges_env_json(document, tmp_path))
     get_settings.cache_clear()
 
@@ -203,6 +207,7 @@ def issue_case(
     issue_path = f"/repositories/{REPOSITORY_ID}/issues/{ISSUE_NUMBER}"
     installation = {"id": INSTALLATION_ID}
     jira = jira_fake.JiraFake()
+    linear = linear_fake.LinearFake()
 
     def github(request: httpx.Request) -> httpx.Response:
         calls.append(request)
@@ -248,7 +253,11 @@ def issue_case(
     )
     injected = httpx.AsyncClient(
         transport=_ByHost(
-            {jira_fake.SITE_HOST: httpx.ASGITransport(app=jira.app)}, httpx.MockTransport(github)
+            {
+                jira_fake.SITE_HOST: httpx.ASGITransport(app=jira.app),
+                "localhost": httpx.ASGITransport(app=linear.app),
+            },
+            httpx.MockTransport(github),
         )
     )
     original = client.app.state.http_client
@@ -263,6 +272,7 @@ def issue_case(
             "minted": minted,
             "installation": installation,
             "jira": jira,
+            "linear": linear,
         }
     finally:
         client.app.state.http_client = original
@@ -272,7 +282,7 @@ def issue_case(
 
 
 class _ByHost(httpx.AsyncBaseTransport):
-    """Jira's site to the Jira fake, every other host to the GitHub stand-in."""
+    """Each tracker's API host to its fake, every other host to the GitHub stand-in."""
 
     def __init__(
         self, routes: dict[str, httpx.AsyncBaseTransport], default: httpx.AsyncBaseTransport
@@ -291,6 +301,16 @@ def _insert_jira_execution(case: dict[str, Any]) -> tuple[uuid.UUID, uuid.UUID, 
     fake: jira_fake.JiraFake = case["jira"]
     issue = fake.seed_issue(JIRA_SUMMARY, JIRA_DESCRIPTION)
     fake.add_comment(issue.id, fake.reporter, "Also handle a trailing comma.")
+    return _insert_tracker_execution(
+        case, "jira_cloud", jira_fake.SITE_HOST, jira_fake.CLOUD_ID, str(issue.id), issue.key
+    )
+
+
+def _insert_tracker_execution(
+    case: dict[str, Any], kind: str, host: str, scope_id: str, issue_id: str, key: str
+) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """A running execution whose WorkItem is a tracker issue on the GitHub fixture repo."""
+
     work_item_id, request_id = uuid.uuid4(), uuid.uuid4()
     now = datetime.now(UTC)
     _execute(
@@ -298,14 +318,15 @@ def _insert_jira_execution(case: dict[str, Any]) -> tuple[uuid.UUID, uuid.UUID, 
         "(id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
         "tracker_display_key, code_host_kind, code_host_host, repository_project_id, "
         "repository_path, code_host_installation_id, agent_id, conversation_id) "
-        "VALUES (:id, 'jira_cloud', :site, :cloud, :issue, :key, 'github', 'github.com', "
+        "VALUES (:id, :kind, :site, :cloud, :issue, :key, 'github', 'github.com', "
         ":repository, :repo, :installation, :agent, :conversation)",
         {
             "id": work_item_id,
-            "site": jira_fake.SITE_HOST,
-            "cloud": jira_fake.CLOUD_ID,
-            "issue": str(issue.id),
-            "key": issue.key,
+            "kind": kind,
+            "site": host,
+            "cloud": scope_id,
+            "issue": issue_id,
+            "key": key,
             "repository": jira_fake.GITHUB_REPO_ID,
             "repo": jira_fake.GITHUB_REPO,
             "installation": INSTALLATION_ID,
@@ -329,7 +350,7 @@ def _insert_jira_execution(case: dict[str, Any]) -> tuple[uuid.UUID, uuid.UUID, 
             "lease": now + timedelta(minutes=5),
         },
     )
-    return work_item_id, request_id, issue.key
+    return work_item_id, request_id, key
 
 
 def _claims(capability: str) -> dict[str, Any]:
@@ -585,6 +606,40 @@ def test_a_jira_work_item_reads_its_ticket_through_the_jira_tracker(
     )
     assert jira.writes == 0
     assert jira_fake.TOKEN not in response.text
+
+
+def test_a_linear_work_item_reads_its_ticket_through_the_linear_tracker(
+    issue_case: dict[str, Any],
+) -> None:
+    case = issue_case
+    fake: linear_fake.LinearFake = case["linear"]
+    issue = fake.seed_issue(JIRA_SUMMARY, JIRA_DESCRIPTION)
+    fake.add_comment(issue, fake.creator, "Also handle a trailing comma.")
+    fake.move_issue(issue, linear_fake.OTHER_TEAM_KEY)
+    current = fake.issue(issue).identifier
+    work_item_id, request_id, key = _insert_tracker_execution(
+        case, "linear", linear_fake.WEB_HOST, linear_fake.ORG_ID, issue.id, current
+    )
+    context = _mint(case, request_id)
+    assert context["work_item_id"] == str(work_item_id)
+    assert context["issue"] == key == "OPS-1"
+    claims = _claims(context["capability"])
+    assert (claims["tracker_kind"], claims["tracker_host"], claims["tracker_scope_id"]) == (
+        "linear",
+        linear_fake.WEB_HOST,
+        linear_fake.ORG_ID,
+    )
+    response = _read(case, context["capability"])
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["issue"] == key
+    assert result["url"] == f"https://{linear_fake.WEB_HOST}/{linear_fake.URL_KEY}/issue/{key}"
+    assert result["ticket"].startswith(f"# {JIRA_SUMMARY}\n\n{JIRA_DESCRIPTION}")
+    assert "Also handle a trailing comma." in result["ticket"]
+    assert _github_reads(case) == [] and case["minted"] == []
+    assert fake.requests and all(r.authorization == linear_fake.TOKEN for r in fake.requests)
+    assert fake.writes == 0
+    assert linear_fake.TOKEN not in response.text
 
 
 def test_capability_of_another_execution_cannot_read_this_issue(

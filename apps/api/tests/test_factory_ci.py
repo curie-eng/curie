@@ -25,12 +25,14 @@ from channel_protocol.work_item_events import WorkItemEventId, parse_work_item_e
 from curie_api import factory_ci, factory_notices
 from curie_api.config import Settings, get_settings
 from curie_api.forges.config import ForgesConfig
+from curie_api.forges.errors import Unavailable
 from curie_api.forges.github.ci import CiDetail
 from curie_api.forges.registry import ForgeRegistry, build_registry, forges_registry
 from curie_api.forges.types import (
     CheckSource,
     CheckState,
     NormalizedCheck,
+    PullRequestState,
     check_run_key,
     status_key,
 )
@@ -38,6 +40,7 @@ from curie_api.workitems import lifecycle
 from forge_fakes.github import ci_view, forges_document, github_repository_binding
 from forge_fakes.github_comments import admitted, comments  # noqa: F401  (fixtures)
 from pydantic import ValidationError
+from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
@@ -314,9 +317,7 @@ def test_default_ci_wait_budget_keeps_1500_pending() -> None:
     assert wait == 3600
     long_deadline = PUBLISHED + timedelta(seconds=10800)
     pending_detail = _detail(_run("build", status="in_progress"))
-    pending = _decide(
-        pending_detail, 1500, execution_deadline=long_deadline, ci_wait_seconds=wait
-    )
+    pending = _decide(pending_detail, 1500, execution_deadline=long_deadline, ci_wait_seconds=wait)
     assert pending.kind == "pending"
     green = _decide(
         _detail(_run("build")), 1800, execution_deadline=long_deadline, ci_wait_seconds=wait
@@ -1852,9 +1853,7 @@ def test_tried_summary_lists_each_fix_round() -> None:
 
 
 def test_tried_summary_names_the_refused_operation_without_a_permission_claim() -> None:
-    verdict = factory_ci.Verdict(
-        kind="unverified", reason="github_forbidden_get_branch_rules"
-    )
+    verdict = factory_ci.Verdict(kind="unverified", reason="github_forbidden_get_branch_rules")
     summary = factory_ci.tried_summary([], verdict, PR_URL)
     assert "Reason: github_forbidden_get_branch_rules" in summary
     # The status names the read GitHub refused (#5222).
@@ -2000,6 +1999,330 @@ def test_every_delegated_check_must_be_present() -> None:
     verdict = _decide(detail, 1200, delegated_checks=(DELEGATED, "e2e"))
     assert verdict.kind == "unverified"
     assert verdict.reason == "delegated_ci_missing"
+
+
+# --- delegated proof: one native run of every configured job on the head (#6416) ---
+
+API_JOB = "Factory database tests (api)"
+WORKER_JOB = "Factory database tests (worker)"
+RUN_777 = "https://github.com/acme-corp/acme-bot/actions/runs/777/job/1"
+RUN_888 = "https://github.com/acme-corp/acme-bot/actions/runs/888/job/1"
+
+
+def _proof_policy() -> factory_ci.DelegatedProofPolicy:
+    return factory_ci.DelegatedProofPolicy(deep_label="ci:deep", jobs=(API_JOB, WORKER_JOB))
+
+
+def _proof_run(
+    name: str,
+    run_id: int,
+    *,
+    run_url: str = RUN_777,
+    conclusion: str = "success",
+    native: bool = True,
+) -> dict[str, Any]:
+    run = _run(name, conclusion=conclusion, run_id=run_id)
+    run["details_url"] = run_url
+    if native:
+        run["app"] = {"slug": "github-actions"}
+    return run
+
+
+def _delegated_proof(
+    detail: CiDetail, seconds: float, *, delegated: tuple[str, ...] = (API_JOB, WORKER_JOB)
+) -> Any:
+    return _decide(detail, seconds, delegated_checks=delegated, delegated_proof=_proof_policy())
+
+
+def test_delegated_proof_requires_every_job_in_one_run() -> None:
+    only_api = _detail(_run("lint"), _proof_run(API_JOB, 3))
+    waiting = _delegated_proof(only_api, 130)
+    assert waiting.kind == "pending"
+    assert waiting.reason == "delegated_ci_missing"
+    assert "ci:deep" in (waiting.note or "")
+
+    expired = _delegated_proof(only_api, 1200)
+    assert expired.kind == "unverified"
+    assert expired.reason == "delegated_ci_missing"
+
+    separate_runs = _detail(
+        _run("lint"), _proof_run(API_JOB, 3), _proof_run(WORKER_JOB, 4, run_url=RUN_888)
+    )
+    split = _delegated_proof(separate_runs, 130)
+    assert split.kind == "pending"
+    assert split.reason == "delegated_proof_missing"
+
+
+def test_delegated_proof_complete_same_run_is_green() -> None:
+    detail = _detail(_run("lint"), _proof_run(API_JOB, 3), _proof_run(WORKER_JOB, 4))
+    assert _delegated_proof(detail, 130).kind == "green"
+
+
+def test_delegated_proof_ignores_non_native_runs() -> None:
+    detail = _detail(
+        _run("lint"),
+        _proof_run(API_JOB, 3, native=False),
+        _proof_run(WORKER_JOB, 4, native=False),
+    )
+    verdict = _delegated_proof(detail, 130)
+    assert verdict.kind == "pending"
+    assert verdict.reason == "delegated_proof_missing"
+
+
+def test_delegated_proof_job_failure_takes_the_failing_path() -> None:
+    detail = _detail(
+        _run("lint"),
+        _proof_run(API_JOB, 3),
+        _proof_run(WORKER_JOB, 4, conclusion="failure"),
+    )
+    verdict = _delegated_proof(detail, 130)
+    assert verdict.kind == "failing"
+    assert WORKER_JOB in _names(verdict.failing)
+
+
+def test_delegated_proof_preexisting_job_failure_is_never_green() -> None:
+    detail = _detail(
+        _run("lint"),
+        _proof_run(API_JOB, 3),
+        _proof_run(WORKER_JOB, 4, conclusion="failure"),
+        base_runs=(_proof_run(WORKER_JOB, 90, conclusion="failure"),),
+    )
+    waiting = _delegated_proof(detail, 130, delegated=(API_JOB,))
+    assert waiting.kind == "unverified"
+    assert waiting.reason == "delegated_ci_failed_on_base"
+
+    expired = _delegated_proof(detail, 1200, delegated=(API_JOB,))
+    assert expired.kind == "unverified"
+    assert expired.reason == "delegated_ci_failed_on_base"
+
+
+def test_delegated_proof_mismatch_is_unverified() -> None:
+    detail = _detail(
+        _proof_run("Python (ruff + mypy + pytest)", 2),
+        _proof_run(API_JOB, 3),
+        _proof_run(WORKER_JOB, 4),
+    )
+    verdict = _delegated_proof(detail, 130, delegated=("Python (ruff + mypy + pytest)",))
+    assert verdict.kind == "unverified"
+    assert verdict.reason == "delegated_proof_mismatch"
+
+
+def test_delegated_proof_from_another_head_is_stale() -> None:
+    old_head = "c2" * 20
+    runs = tuple(
+        NormalizedCheck(
+            key=name,
+            state=CheckState.SUCCESS,
+            head_sha=old_head,
+            name=name,
+            url=RUN_777,
+            check_id=str(index),
+            native=True,
+        )
+        for index, name in enumerate((API_JOB, WORKER_JOB), start=1)
+    )
+    view = factory_ci.CiView(HEAD, runs, conflicted=False, merged=False, closed_unmerged=False)
+    verdict = factory_ci.decide(
+        view,
+        now=PUBLISHED + timedelta(seconds=130),
+        published_at=PUBLISHED,
+        execution_deadline=DEADLINE,
+        ci_wait_seconds=1200,
+        changed_paths=[],
+        python_ci=None,
+        metadata_ci=None,
+        delegated_checks=(API_JOB, WORKER_JOB),
+        delegated_proof=_proof_policy(),
+    )
+    assert verdict.kind == "pending"
+    assert verdict.reason == "delegated_proof_missing"
+
+
+def test_delegated_without_proof_policy_keeps_generic_behavior() -> None:
+    detail = _detail(_run("lint"), _run(API_JOB, run_id=3))
+    verdict = _decide(detail, 130, delegated_checks=(API_JOB,))
+    assert verdict.kind == "green"
+
+
+class _FakeDeepValkey:
+    def __init__(self) -> None:
+        self.values: dict[str, str] = {}
+        self.exists_calls = 0
+        self.sets = 0
+        self.nx_conflict = False
+        self.fail_final_set = False
+
+    async def exists(self, key: str) -> bool:
+        self.exists_calls += 1
+        return key in self.values
+
+    async def set(
+        self, key: str, value: str, *, ex: int | None = None, nx: bool = False
+    ) -> bool | None:
+        self.sets += 1
+        if self.fail_final_set and not nx:
+            raise RedisError("marker write failed")
+        if nx and (self.nx_conflict or key in self.values):
+            return None
+        self.values[key] = value
+        return True
+
+    async def delete(self, key: str) -> int:
+        return 1 if self.values.pop(key, None) is not None else 0
+
+
+class _FakeDeepHost:
+    def __init__(
+        self,
+        *,
+        state: PullRequestState = PullRequestState.OPEN,
+        head_sha: str = HEAD,
+        fail_label: bool = False,
+        fail_read: bool = False,
+    ) -> None:
+        self.state = state
+        self.head_sha = head_sha
+        self.fail_label = fail_label
+        self.fail_read = fail_read
+        self.calls: list[tuple[str, object]] = []
+        self.labels: list[str] = []
+
+    async def read_pull_request(self, ref: Any) -> Any:
+        self.calls.append(("read", ref.number))
+        if self.fail_read:
+            raise Unavailable("github_error")
+        return SimpleNamespace(state=self.state, head_sha=self.head_sha, labels=tuple(self.labels))
+
+    async def add_pull_request_labels(self, ref: Any, labels: Any, *, pinned: bool = False) -> None:
+        self.calls.append(("labels", (tuple(labels), pinned)))
+        if self.fail_label:
+            raise Unavailable("github_forbidden")
+        self.labels.extend(labels)
+
+
+def _deep_ref() -> Any:
+    return SimpleNamespace(number="77")
+
+
+def _apply(valkey: _FakeDeepValkey, host: Any, *, marker: str = "deep:k", head: str = HEAD) -> Any:
+    return factory_ci._apply_deep_label(
+        valkey,
+        host,
+        _deep_ref(),
+        marker_key=marker,
+        head_sha=head,
+        ttl_s=60,
+        deep_label="ci:deep",
+    )
+
+
+def test_deep_label_applies_once_per_head() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is True
+        assert host.calls == [("read", "77"), ("labels", (("ci:deep",), True))]
+
+        assert await _apply(valkey, host) is False
+        assert len(host.calls) == 2
+
+        new_head = "d3" * 20
+        moved = _FakeDeepHost(head_sha=new_head)
+        assert await _apply(valkey, moved, marker="deep:k2", head=new_head) is True
+        assert moved.calls == [("read", "77"), ("labels", (("ci:deep",), True))]
+
+    asyncio.run(run())
+
+
+def test_deep_label_transient_failure_retries_next_poll() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost(fail_read=True)
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is False
+        assert valkey.values == {}
+
+        host.fail_read = False
+        assert await _apply(valkey, host) is True
+        assert [call for call in host.calls if call[0] == "labels"] == [
+            ("labels", (("ci:deep",), True))
+        ]
+
+    asyncio.run(run())
+
+
+def test_deep_label_refusal_retries_next_poll() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost(fail_label=True)
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is False
+        assert valkey.values == {}
+
+        host.fail_label = False
+        assert await _apply(valkey, host) is True
+
+    asyncio.run(run())
+
+
+def test_deep_label_skips_a_host_without_the_trigger() -> None:
+    async def run() -> None:
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, SimpleNamespace()) is False
+        assert valkey.exists_calls == 0
+        assert valkey.sets == 0
+
+    asyncio.run(run())
+
+
+def test_deep_label_already_applied_reconciles_without_a_post() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        host.labels.append("ci:deep")
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is True
+        assert [call for call in host.calls if call[0] == "labels"] == []
+        assert valkey.values == {"deep:k": "1"}
+
+    asyncio.run(run())
+
+
+def test_deep_label_concurrent_claim_skips_the_post() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        valkey.nx_conflict = True
+        assert await _apply(valkey, host) is False
+        assert [call for call in host.calls if call[0] == "labels"] == []
+
+    asyncio.run(run())
+
+
+def test_deep_label_marker_write_failure_reconciles_next_poll_without_repost() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost()
+        valkey = _FakeDeepValkey()
+        valkey.fail_final_set = True
+        assert await _apply(valkey, host) is True
+        posts = [call for call in host.calls if call[0] == "labels"]
+        assert len(posts) == 1
+
+        valkey.values.clear()
+        valkey.fail_final_set = False
+        assert await _apply(valkey, host) is True
+        assert [call for call in host.calls if call[0] == "labels"] == posts
+        assert valkey.values == {"deep:k": "1"}
+
+    asyncio.run(run())
+
+
+def test_deep_label_never_labels_a_closed_or_moved_pull_request() -> None:
+    async def run() -> None:
+        host = _FakeDeepHost(state=PullRequestState.CLOSED)
+        valkey = _FakeDeepValkey()
+        assert await _apply(valkey, host) is False
+        assert host.calls == [("read", "77")]
+        assert valkey.values == {}
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

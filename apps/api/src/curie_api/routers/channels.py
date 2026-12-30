@@ -91,8 +91,13 @@ from .. import (
     team_authorization,
 )
 from ..admission import AdmissionDecision
-from ..approval_auth import platform_key_or_adapter
-from ..auth import require_api_key, require_platform_key, verify_platform_key
+from ..approval_auth import PlatformOrAdapter, platform_key_or_adapter
+from ..auth import (
+    require_api_key,
+    require_non_principal_administrator,
+    require_platform_key,
+    verify_platform_key,
+)
 from ..channel_token import CHANNEL_ENQUEUE_SCOPE
 from ..config import get_settings
 from ..delivery import (
@@ -109,7 +114,11 @@ from ..delivery import (
 from ..deps import SessionDep
 from ..factory_slack import mapped_slack_root
 from ..identity import connect
-from ..identity.http_invocation import binding_requires_http_identity, current_http_invocation
+from ..identity.http_invocation import (
+    binding_requires_http_identity,
+    current_http_invocation,
+    enforce_expected_identity,
+)
 from ..identity.slack import SlackEvidence
 from ..models import AgentChannel
 from ..wirebody import read_bounded_body
@@ -277,6 +286,12 @@ class TurnAccepted(BaseModel):
     # turn's receipt retains. Serialized only when set, so a caller that submits no
     # slot keeps reading the three-field receipt.
     reply_ref: str | None = None
+    # Display and correlation for the adapter that just admitted the turn.
+    # Set only from an open HTTP identity invocation, and omitted otherwise.
+    # Never authority: resolve and resume keep ignoring a caller-supplied principal.
+    tenant_id: str | None = None
+    subject: str | None = None
+    principal_id: str | None = None
 
 
 # --- shared helpers -----------------------------------------------------------
@@ -318,7 +333,9 @@ async def _resolve_binding(
     """
 
     try:
-        return await crud_channels.binding_for_route(session, kind, adapter, address)
+        return await crud_channels.binding_for_route(
+            session, kind, adapter, address, tenant_id=None
+        )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
 
@@ -374,8 +391,8 @@ def _unroutable(kind: str, address: str) -> HTTPException:
 async def mint_channel_token(
     data: ChannelTokenRequest,
     session: SessionDep,
-    adapter: Annotated[
-        adapter_principal.AdapterClaims | None,
+    caller: Annotated[
+        PlatformOrAdapter,
         Depends(platform_key_or_adapter(adapter_principal.SCOPE_CHANNELS_TOKEN)),
     ],
 ) -> ChannelTokenOut:
@@ -395,6 +412,7 @@ async def mint_channel_token(
     binding is re-pointed or merely re-asserted (another bump).
     """
 
+    adapter = caller.adapter
     if adapter is not None:
         # Decide served vs unknown on an UNLOCKED read first: an adapter must
         # never take `FOR UPDATE` on a row it does not serve, and unknown vs
@@ -409,7 +427,7 @@ async def mint_channel_token(
         # reads as unserved too.
         try:
             unlocked_row = await crud_channels.binding_for_route(
-                session, data.kind, data.adapter, data.address
+                session, data.kind, data.adapter, data.address, tenant_id=None
             )
         except crud_channels.AmbiguousRoute:
             unlocked_row = None
@@ -425,7 +443,12 @@ async def mint_channel_token(
     # for a row the adapter (or the platform key) actually serves.
     try:
         row = await crud_channels.binding_for_route(
-            session, data.kind, data.adapter, data.address, for_update=True
+            session,
+            data.kind,
+            data.adapter,
+            data.address,
+            for_update=True,
+            tenant_id=caller.tenant_id,
         )
     except crud_channels.AmbiguousRoute as exc:
         raise _ambiguous(exc) from exc
@@ -610,8 +633,64 @@ def _mint_turn(row: AgentChannel, body: TurnIn, event_id: str) -> QueuedTurn:
     )
 
 
+def _identity_echo(http_invocation: CurrentHttpInvocation | None) -> dict[str, str]:
+    """Receipt fields from an open HTTP identity invocation, or nothing.
+
+    Display and correlation only. ``subject`` is included only when the
+    directory outcome is resolved, and ``principal_id`` only when a principal
+    row was applied.
+    """
+
+    if http_invocation is None:
+        return {}
+    tenant_id, subject, principal_id = http_invocation.receipt_correlation()
+    fields = {"tenant_id": tenant_id}
+    if subject is not None:
+        fields["subject"] = subject
+    if principal_id is not None:
+        fields["principal_id"] = principal_id
+    return fields
+
+
+async def _stored_identity_echo(
+    client: Any,
+    stream: str,
+    current: str,
+    http_invocation: CurrentHttpInvocation | None,
+) -> dict[str, str]:
+    """The identity sealed on the original turn, or nothing if it cannot be read.
+
+    A pending claim has not sealed a turn yet. A readable stream entry is the
+    original capsule, never the retry's fresh lookup.
+    """
+
+    if http_invocation is None or current.startswith("pending:"):
+        return {}
+    rows = await client.xrange(stream, min=current, max=current, count=1)
+    if not rows:
+        return {}
+    fields = {text(name): value for name, value in (rows[0][1] or {}).items()}
+    capsule = fields.get("curie_identity_context_v1")
+    if capsule is None:
+        return {}
+    return http_invocation.sealed_receipt_identity(text(capsule))
+
+
+def _enforce_signed_identity(current: Any) -> None:
+    """Compare a signed expectation with the identity this lookup already resolved.
+
+    The boundary has finished lookup. This does not look the subject up again.
+    """
+    enforce_expected_identity(current.verified_facts(), current.expected_resolved_identity())
+
+
 def _duplicate(
-    event_id: str, current: str, response: Response, *, reply_ref: str = ""
+    event_id: str,
+    current: str,
+    response: Response,
+    *,
+    reply_ref: str = "",
+    identity: dict[str, str] | None = None,
 ) -> TurnAccepted:
     """Answer a delivery someone else owns, from what the claim key holds.
 
@@ -621,12 +700,11 @@ def _duplicate(
     (@spec HTTP-INVOCATION-EXECUTION-27).
     """
 
+    fields = dict(identity or {})
     stream_id = duplicate_stream_id(current, response)
     if stream_id is not None and reply_ref:
-        return TurnAccepted(
-            event_id=event_id, stream_id=stream_id, duplicate=True, reply_ref=reply_ref
-        )
-    return TurnAccepted(event_id=event_id, stream_id=stream_id, duplicate=True)
+        fields["reply_ref"] = reply_ref
+    return TurnAccepted(event_id=event_id, stream_id=stream_id, duplicate=True, **fields)
 
 
 @router.post("/turns/admission", status_code=204, response_class=Response)
@@ -651,7 +729,8 @@ async def check_receiver_admission(
         async with current_http_invocation(
             request, body=body, submitted_bytes=raw,
             channel_credential=x_api_key, receiver_proof=x_curie_receiver_proof,
-        ):
+        ) as current:
+            _enforce_signed_identity(current)
             return Response(status_code=204, headers={"Cache-Control": "private, no-store"})
     except DeliveryGuardRefusal:
         raise HTTPException(503, "identity_authority_unavailable") from None
@@ -740,6 +819,7 @@ async def ingest_turn(
                 request, body=body, submitted_bytes=raw,
                 channel_credential=x_api_key, receiver_proof=x_curie_receiver_proof,
             ) as current:
+                _enforce_signed_identity(current)
                 return await _enqueue_turn(
                     request, response, current.session, current.row, body, claims,
                     http_invocation=current,
@@ -784,6 +864,7 @@ async def _enqueue_turn(
 ) -> TurnAccepted:
     """Use the existing delivery owner inside the caller's live boundary."""
     settings = get_settings()
+    fresh_identity = _identity_echo(http_invocation)
     # One hash of the `delivery_id`, shared by the two names derived from it.
     digest = sha16(body.delivery_id)
     event_id = _event_id(row.id, digest)
@@ -857,11 +938,21 @@ async def _enqueue_turn(
                     assert turn.reply_handle is not None
                     # @spec HTTP-INVOCATION-EXECUTION-27: a nonempty slot is the
                     # placeholder the worker edits; an empty one replies fresh.
+                    # Non-Slack HTTP deliveries (e.g. email) keep their own
+                    # per-delivery reply_ref on reply_handle.placeholder while
+                    # leaving reply_slot empty in the identity seal.
+                    reply_handle = turn.reply_handle
+                    if row.kind == "slack":
+                        reply_handle = reply_handle.model_copy(
+                            update={"placeholder": reply_slot or None},
+                        )
+                    elif row.kind == "email":
+                        reply_handle = reply_handle.model_copy(
+                            update={"placeholder": body.reply_ref or None},
+                        )
                     turn = turn.model_copy(update={
                         "author_principal": http_invocation.principal_ref,
-                        "reply_handle": turn.reply_handle.model_copy(
-                            update={"placeholder": reply_slot or None}
-                        ),
+                        "reply_handle": reply_handle,
                     })
                 payload = turn.model_dump_json()
                 if http_invocation is not None:
@@ -942,7 +1033,9 @@ async def _enqueue_turn(
                         current,
                         row.kind,
                     )
-                    return TurnAccepted(event_id=event_id, stream_id=current, duplicate=False)
+                    return TurnAccepted(
+                        event_id=event_id, stream_id=current, duplicate=False, **fresh_identity
+                    )
                 # Branch (c): our lease was re-claimed while we were slow. The other
                 # claimant owns the delivery; we do not enqueue on top of it.
                 slot = ""
@@ -952,7 +1045,10 @@ async def _enqueue_turn(
                         client, key=key, receipt_key=f"{key}:identity",
                         intent_digest=http_invocation.intent_digest,
                     )
-                return _duplicate(event_id, current, response, reply_ref=slot)
+                stored = await _stored_identity_echo(
+                    client, settings.runs_stream, current, http_invocation,
+                )
+                return _duplicate(event_id, current, response, reply_ref=slot, identity=stored)
             except BaseException:
                 await settle_failed_delivery(
                     client,
@@ -974,7 +1070,11 @@ async def _enqueue_turn(
         else:
             held = await client.get(key)
         if held is not None:
-            return _duplicate(event_id, text(held), response, reply_ref=slot)
+            held_text = text(held)
+            stored = await _stored_identity_echo(
+                client, settings.runs_stream, held_text, http_invocation,
+            )
+            return _duplicate(event_id, held_text, response, reply_ref=slot, identity=stored)
 
     response.status_code = status.HTTP_202_ACCEPTED
     return TurnAccepted(event_id=event_id, stream_id=None, duplicate=True)
@@ -1006,7 +1106,7 @@ async def is_factory_slack_root(data: SlackRootIn, session: SessionDep, response
     "/admission",
     response_model=AdmissionOut,
     response_model_exclude_none=True,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_non_principal_administrator)],
 )
 async def check_admission(
     data: AdmissionIn, session: SessionDep, response: Response
@@ -1030,7 +1130,9 @@ async def check_admission(
 
     response.headers["Cache-Control"] = "private, no-store"
     await identity_fence.lock_identity_reader(session)
-    row = await crud_channels.binding_for_route(session, data.kind, data.adapter, data.address)
+    row = await crud_channels.binding_for_route(
+        session, data.kind, data.adapter, data.address, tenant_id=None
+    )
 
     def on_list_refusal(decision: AdmissionDecision) -> None:
         """@spec COMMON-ADMISSION-EXTRACTION-3"""

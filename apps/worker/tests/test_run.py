@@ -49,6 +49,15 @@ def test_substrate_config_claim_timeout_defaults_to_90s() -> None:
     assert _substrate_config({}).claim_timeout_seconds == 90.0
 
 
+def test_substrate_config_capacity_inventory_timeout_defaults_to_5s() -> None:
+    assert _substrate_config({}).capacity_inventory_timeout_seconds == 5.0
+
+
+def test_substrate_config_capacity_inventory_timeout_reads_env() -> None:
+    cfg = _substrate_config({"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "7.5"})
+    assert cfg.capacity_inventory_timeout_seconds == 7.5
+
+
 def _admission_contract() -> dict[str, Any]:
     return {
         "quota_name": "acme-sandbox-quota",
@@ -203,6 +212,8 @@ def test_substrate_config_defaults_unchanged_by_the_bounds_guard() -> None:
         ("CURIE_SUSPENDED_ROUTE_TTL_SECONDS", "-5"),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "0"),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "-1"),
+        ("CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", "0"),
+        ("CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", "-1"),
     ],
 )
 def test_substrate_config_refuses_a_non_positive_knob(var: str, raw: str) -> None:
@@ -226,6 +237,7 @@ def test_substrate_config_refuses_a_non_positive_knob(var: str, raw: str) -> Non
         "CURIE_ROUTE_TTL_SECONDS",
         "CURIE_SUSPENDED_ROUTE_TTL_SECONDS",
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
     ],
 )
 def test_substrate_config_refuses_above_the_documented_maximum(var: str) -> None:
@@ -241,6 +253,11 @@ def test_substrate_config_refuses_above_the_documented_maximum(var: str) -> None
         ("CURIE_ROUTE_TTL_SECONDS", "route_ttl_seconds", 31536000),
         ("CURIE_SUSPENDED_ROUTE_TTL_SECONDS", "suspended_route_ttl_seconds", 31536000),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "claim_timeout_seconds", 31536000.0),
+        (
+            "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
+            "capacity_inventory_timeout_seconds",
+            31536000.0,
+        ),
     ],
 )
 def test_substrate_config_accepts_exactly_the_documented_maximum(
@@ -311,8 +328,15 @@ def test_substrate_config_refuses_an_unparseable_ttl_naming_the_env_var(raw: str
     assert "CURIE_ROUTE_TTL_SECONDS" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "var",
+    [
+        "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
+    ],
+)
 @pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "1e400"])
-def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
+def test_substrate_config_refuses_a_non_finite_claim_timeout(var: str, raw: str) -> None:
     # The float-only failure mode a positivity check alone misses. float("inf")
     # (and float("1e400"), which overflows to inf) makes
     # `deadline = time.monotonic() + claim_timeout_seconds` at
@@ -321,8 +345,8 @@ def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
     # comparison against it is False, so the wait loop never runs and every
     # claim fails instantly. Neither is caught by `value > 0`.
     with pytest.raises(ValueError) as exc:
-        _substrate_config({"CURIE_CLAIM_TIMEOUT_SECONDS": raw})
-    assert "CURIE_CLAIM_TIMEOUT_SECONDS" in str(exc.value)
+        _substrate_config({var: raw})
+    assert var in str(exc.value)
     # The range check rejects all four on its own (inf fails the upper bound;
     # -inf and nan fail `0 < value`), so `pytest.raises(ValueError)` plus the
     # env-var name would pass with the non-finite branch deleted. Pinning the
@@ -338,6 +362,7 @@ def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
         "CURIE_ROUTE_TTL_SECONDS",
         "CURIE_SUSPENDED_ROUTE_TTL_SECONDS",
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
     ],
 )
 def test_substrate_config_refuses_a_huge_integer_literal(var: str) -> None:

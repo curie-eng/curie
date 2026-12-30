@@ -119,7 +119,9 @@ def tier(operation: Operation) -> CapabilityTier:
 # its write check says nothing about a repository on another forge.
 NATIVE_FORGES: frozenset[str] = frozenset({types.GITHUB, types.GITLAB, types.MEMORY})
 # A tracker-only kind pairs with any code host and authorizes from its binding.
-TRACKER_ONLY: frozenset[str] = frozenset({types.JIRA_CLOUD, types.MEMORY_TRACKER_ONLY})
+TRACKER_ONLY: frozenset[str] = frozenset(
+    {types.JIRA_CLOUD, types.LINEAR, types.MEMORY_TRACKER_ONLY}
+)
 CODE_HOST_ONLY: frozenset[str] = frozenset({types.BITBUCKET_CLOUD, types.BITBUCKET_DC})
 
 

@@ -115,6 +115,7 @@ def _slack_out(address: str) -> dict[str, str | None]:
         "address": address,
         "adapter": "default",
         "allowed_callers": None,
+        "allowed_approvers": None,
         "trigger_label": None,
     }
 
@@ -360,6 +361,7 @@ def test_patching_a_binding_moves_that_row_and_bumps_generation(
             "address": "moved-here",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         },
     ]

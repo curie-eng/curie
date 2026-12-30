@@ -88,6 +88,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Install kind and kubectl without creating a cluster
         id: install_kind
         continue-on-error: true
@@ -137,6 +139,7 @@ jobs:
           helm lint "$CHART" -f "$CHART/values-dev.yaml"
           helm lint "$CHART" -f "$CHART/values-dev.yaml" -f "$CHART/values-e2e-nogvisor.yaml"
           helm lint "$CHART" -f "$CHART/values-external.yaml"
+          helm lint "$CHART" -f "$CHART/values-k3s-light.yaml"
 
       # Render each overlay and schema-validate the output with kubeconform.
       #
@@ -179,6 +182,25 @@ jobs:
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
             | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
 
+      - name: helm template + kubeconform (observability disabled)
+        run: |
+          set -euo pipefail
+          helm template "$CHART" \
+            --set langfuse.deploy=false \
+            --set langfuse.disabled=true \
+            --set clickhouse.deploy=false \
+            --set otelCollector.deploy=false \
+            --set otelCollector.telemetryDisabled=true \
+            | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+
+      - name: helm template + kubeconform (k3s light overlay)
+        run: |
+          set -euo pipefail
+          helm template "$CHART" -f "$CHART/values-k3s-light.yaml" \
+            | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+
 
       # Prove the credential Secret generates strong per-release values on the
       # sealed path (issue #195) while the dev overlay keeps its deterministic
@@ -218,11 +240,6 @@ jobs:
       # worker-secrets admission policy carve-out render and fail closed.
       - name: helm render assertions (connector proof workload)
         run: bash charts/curie/ci/connector-proof-workload-assertions.sh
-
-      # Prove the factory.* block renders CURIE_FORGES with mounted credential
-      # files and that a removed api.* factory key is refused (#4397).
-      - name: helm render assertions (factory forges)
-        run: bash charts/curie/ci/factory-forges-assertions.sh
 
       # Prove factory.modelAuthMode renders one FACTORY_MODEL_AUTH_MODE into
       # both the api and the worker, and that extraEnv cannot set it.
@@ -429,6 +446,11 @@ jobs:
           set -euo pipefail
           bash charts/curie/ci/langfuse-byo-assertions.sh
 
+      - name: helm render assertions (observability disabled)
+        run: |
+          set -euo pipefail
+          bash charts/curie/ci/no-observability-assertions.sh
+
       # Keep the shipped Helm and Compose Langfuse images on one exact,
       # reviewed migration set. A floating major tag can move between jobs and
       # leave the two stores on incompatible migration state (#2190).
@@ -609,9 +631,10 @@ jobs:
       - name: Install uv
         id: install_uv
         continue-on-error: true
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Back off before retrying Install uv
         if: steps.install_uv.outcome == 'failure'
         run: |
@@ -619,9 +642,10 @@ jobs:
           sleep 15
       - name: Install uv (retry)
         if: steps.install_uv.outcome == 'failure'
-        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.13"
+          enable-cache: true
       - name: Sync workspace
         run: uv sync
 
@@ -1082,6 +1106,15 @@ jobs:
           set -euo pipefail
           bash charts/curie/ci/slack-identities-assertions.sh
 
+      # Prove the factory.* block renders CURIE_FORGES with mounted credential
+      # files and that a removed api.* factory key is refused (#4397), and
+      # that the rendered document, including delegatedProof (#6416), parses
+      # through load_forges_json. Needs the uv workspace above, which is why
+      # it sits here rather than beside the other factory assertions earlier
+      # in this job; the script fails closed when uv is missing.
+      - name: helm render assertions (factory forges)
+        run: bash charts/curie/ci/factory-forges-assertions.sh
+
       # Prove a BYO object store gets a runner egress allow for S3 (and STS on
       # the key-free path). Rail 1 is fail-closed and the in-chart rustfs pod
       # selector does not render when rustfs.deploy is false, so a default-shaped
@@ -1185,6 +1218,13 @@ jobs:
           # job is not coupled to the runner image.
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
 
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: rust-test
+          cache-on-failure: true
+
       # Retained values must reach Helm with their scalar TYPES intact (#2741).
       # The CLI re-serialized the values it reads back from a release, and its
       # YAML 1.2 emitter left `off`, `on`, `yes` and `no` unquoted -- words that
@@ -1254,6 +1294,8 @@ jobs:
         run: bash cli/scripts/ensure-kind-registry.sh
       - name: Restore kind and kubectl from the Actions cache
         uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 2
+        continue-on-error: true
       - name: Create the kind cluster
         id: create_the_kind_cluster
         continue-on-error: true
@@ -1333,5 +1375,11 @@ jobs:
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v3.17.3
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+          shared-key: curie-cli-release
+          cache-on-failure: true
       - name: Concurrent automatic threads stay isolated
         run: bash charts/curie/ci/automatic-thread-isolation.sh

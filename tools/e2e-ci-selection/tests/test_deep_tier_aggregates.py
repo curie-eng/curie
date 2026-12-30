@@ -34,6 +34,12 @@ from typing import Any
 import pytest
 import yaml
 
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yaml"
 WORKFLOW_PATHS_TESTS = (
@@ -82,7 +88,7 @@ def _workflow_paths() -> ModuleType:
 
 @functools.cache
 def _jobs() -> dict[str, Any]:
-    return yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    return _yaml_load(WORKFLOW.read_text())["jobs"]
 
 
 def _required_step() -> dict[str, Any]:

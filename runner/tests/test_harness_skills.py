@@ -43,10 +43,10 @@ def _bundle(root: Path, skills: dict[str, str]) -> str:
     return str(root)
 
 
-def _options(plugin_dir: str | None, **kwargs: object):
+def _options(plugin_dir: str | None, *, model: str | None = None, **kwargs: object):
     return build_options(
         plugins=load_plugins(plugin_dir),
-        model=None,
+        model=model,
         system_prompt=None,
         max_turns=20,
         max_budget_usd=1.0,
@@ -205,7 +205,9 @@ def test_a_skill_folder_the_sdk_rejects_is_skipped_with_a_warning(
     # The session still boots: the SDK builds its CLI command from these options.
     options = replace(_options(plugin_dir, skills=skills), cli_path="claude")
     command = SubprocessCLITransport(prompt="", options=options)._build_command()  # noqa: SLF001
-    assert "Skill(probe:greet),Skill(probe:hello)" in command
+    assert [arg for arg in command if arg.startswith("--allowedTools")] == [
+        "--allowedTools=Skill(probe:greet),Skill(probe:hello)"
+    ]
 
 
 # --- surviving a renamed SDK skill-name validator ------------------------------------
@@ -397,3 +399,29 @@ def test_service_options_keep_the_credential_prefix_reviewer_default(
         "openai/gpt-6.1-sol"
     )
     assert _options(None).setting_sources == _SETTING_SOURCES
+
+
+@pytest.mark.parametrize(
+    ("credential", "session_model", "default"),
+    [
+        ("sk-ant-api03-PLACEHOLDER", "claude-sonnet-5-5", "claude-opus-5-5"),
+        ("sk-or-PLACEHOLDER", "claude-sonnet-5-5", "openai/gpt-6.1-sol"),
+        # An unrecognised prefix takes the session's own model, the one model
+        # the configured endpoint is known to serve.
+        ("PLACEHOLDER-gateway", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("PLACEHOLDER-gateway", None, "claude-opus-5-5"),
+    ],
+)
+def test_reviewer_default_by_credential_prefix_and_session_model(
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str,
+    session_model: str | None,
+    default: str,
+) -> None:
+    _clear_credentials(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", credential)
+
+    assert _options(None, model=session_model).env[_REVIEWER_ENV] == default
+    # An explicit reviewer model wins in every case.
+    explicit = _options(None, model=session_model, reviewer_model="acme-reviewer-model")
+    assert explicit.env[_REVIEWER_ENV] == "acme-reviewer-model"

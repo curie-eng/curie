@@ -368,6 +368,7 @@ class ProgressPump:
         self._batch = batch
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
+        self._inbox_drained = False
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -416,6 +417,7 @@ class ProgressPump:
                     return
                 read = await self._pump_once()
             except Exception:  # noqa: BLE001 - progress never fails a turn
+                self._inbox_drained = False
                 logger.warning(
                     "progress pump for %s could not read its inbox",
                     self._progress_id,
@@ -433,6 +435,8 @@ class ProgressPump:
         entries = await self._store.read_inbox(
             self._progress_id, after=self._cursor, count=self._batch
         )
+        if entries:
+            self._inbox_drained = False
         for entry_id, fields in entries:
             try:
                 await self._apply(entry_id, fields)
@@ -447,8 +451,10 @@ class ProgressPump:
                 )
             self._cursor = entry_id
             await self._store.advance_cursor(self._progress_id, entry_id)
-        if len(entries) < self._batch:
-            await self._store.release_inbox_if_drained(self._progress_id)
+        if len(entries) < self._batch and not self._inbox_drained:
+            self._inbox_drained = bool(
+                await self._store.release_inbox_if_drained(self._progress_id)
+            )
         return len(entries)
 
     async def _apply(self, entry_id: str, fields: Mapping[str, str]) -> None:

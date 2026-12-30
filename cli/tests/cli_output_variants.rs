@@ -43,7 +43,8 @@ use curie::api::{
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
     AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, CodingInstructionsOutput, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
+    ChannelsOutput, CodingInstructionsOutput, CoworkerTeamsBackfillOutput,
+    CoworkerTeamsBackfillSummary, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
     FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
     MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
     SchedulesOutput, SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput,
@@ -282,6 +283,8 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
         serde_json::from_value(serde_json::json!({
             "id": "33333333-3333-4333-8333-333333333333",
             "agent_id": "44444444-4444-4444-8444-444444444444",
+            "origin": "ci_signal",
+            "origin_workflow_id": 7,
             "tenant_id": "55555555-5555-4555-8555-555555555555",
             "model_auth_mode": "personal",
             "owner_principal_id": "66666666-6666-4666-8666-666666666666",
@@ -590,6 +593,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                     address: "C0EXAMPLE1".to_string(),
                     adapter: Some("default".to_string()),
                     allowed_callers: Some(vec!["U0EXAMPLE1".to_string()]),
+                    allowed_approvers: None,
                     trigger_label: None,
                 },
                 changed: true,
@@ -622,6 +626,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "#legacy-alerts".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // A named, non-default identity (ADR-0168 decision 3)
@@ -632,6 +637,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "C0EXAMPLE1".to_string(),
                         adapter: Some("ops-secondary".to_string()),
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // Tracker bindings carry `trigger_label`: a named one, and
@@ -641,6 +647,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/widgets".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: Some("curie-factory-fast".to_string()),
                     },
                     ChannelBinding {
@@ -648,6 +655,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/other".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                 ],
@@ -1250,6 +1258,24 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 fail_forward: None,
                 compatibility: None,
             },
+        ],
+    );
+
+    m.insert(
+        "CoworkerTeamsBackfillOutput",
+        samples![
+            "DryRun" => CoworkerTeamsBackfillOutput::DryRun(plan()),
+            "Done" => CoworkerTeamsBackfillOutput::Done(CoworkerTeamsBackfillSummary {
+                batches: 2,
+                teams_created: 1,
+                work_types_created: 2,
+                legacy_policies_reconciled: 1,
+                work_items_updated: 10,
+                work_items_untyped: 2,
+                skipped_no_team: 1,
+                skipped_deleted_work_type: 1,
+                remaining: 0,
+            }),
         ],
     );
 

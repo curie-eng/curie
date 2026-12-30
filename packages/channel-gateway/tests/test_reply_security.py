@@ -290,7 +290,7 @@ def test_budget_expiry_is_indeterminate_and_never_posts_again(tmp_path: Path) ->
         async with gateway(
             tmp_path / "replies.sqlite3",
             provider,
-            delivery_timeout_s=1.0,
+            delivery_timeout_s=0.25,
         ) as (server, _):
             transport, route = client(server)
             try:

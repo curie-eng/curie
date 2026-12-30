@@ -64,6 +64,9 @@ class _Answer(BaseModel):
     email: str
 
 
+_ANSWER_ADAPTER: TypeAdapter[_Answer] = TypeAdapter(_Answer)
+
+
 class GatewayUserEmails:
     """``email_of(user_id, workspace)`` through the gateway's ``user_email`` read."""
 
@@ -106,7 +109,7 @@ class GatewayUserEmails:
                     self._identity,
                     "user_email",
                     {"user_id": user_id, "workspace": workspace},
-                    TypeAdapter(_Answer),
+                    _ANSWER_ADAPTER,
                 )
         except GatewayNotFoundError as error:
             # Only the gateway's own code means "unknown"; any other 404 (a

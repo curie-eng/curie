@@ -243,10 +243,22 @@ class SourceMutationCoordinator:
                 yield connection
 
     async def _initial(
-        self, held: SourceGateContext, source: SourceIdentity, operation: uuid.UUID
+        self,
+        held: SourceGateContext,
+        source: SourceIdentity,
+        operation: uuid.UUID,
+        *,
+        tenant_id: uuid.UUID | None,
     ) -> tuple[SourceSnapshot, bool]:
         """@spec PROTECTED-HOOK-SOURCE-2/3/10."""
         async with self._work() as connection:
+            if tenant_id is not None:
+                row_tenant = await connection.scalar(
+                    text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
+                    {"agent": uuid.UUID(source.agent_id)},
+                )
+                if row_tenant != tenant_id:
+                    raise SourceAgentNotFound("source_agent_not_found")
             snapshot = await read_source_snapshot(held, connection, source.hook)
             exists = await connection.scalar(
                 text(
@@ -401,8 +413,11 @@ class SourceMutationCoordinator:
         expected_generation: str,
         operation_id: str,
         target: DesiredSourceTarget | None,
+        *,
+        tenant_id: uuid.UUID | None,
     ) -> SourcePolicySnapshot:
         """@spec PROTECTED-HOOK-SOURCE-2/3/5/6/7/10."""
+        tid = tenant_id
         try:
             canonical_decimal(expected_generation)
             canonical_uuid(operation_id)
@@ -411,11 +426,21 @@ class SourceMutationCoordinator:
         operation = uuid.UUID(operation_id)
         committed: SourcePolicySnapshot | None = None
         try:
+            if tid is not None:
+                async with self._work() as pre_conn:
+                    row_tenant = await pre_conn.scalar(
+                        text("SELECT tenant_id FROM curie.agents WHERE id=:agent"),
+                        {"agent": uuid.UUID(source.agent_id)},
+                    )
+                    if row_tenant != tid:
+                        raise SourceAgentNotFound("source_agent_not_found")
             async with AsyncExitStack() as authority_scope:
                 async with self._gate.hold(
                     uuid.UUID(source.agent_id), wait_seconds=GATE_WAIT_SECONDS
                 ) as held:
-                    snapshot, seen = await self._initial(held, source, operation)
+                    snapshot, seen = await self._initial(
+                        held, source, operation, tenant_id=tid
+                    )
                     previous = snapshot.policy
                     if (
                         target is not None
@@ -540,14 +565,24 @@ class SourceMutationCoordinator:
         expected_generation: str,
         operation_id: str,
         desired_target: Mapping[str, object],
+        *,
+        tenant_id: uuid.UUID | None,
     ) -> SourcePolicySnapshot:
         """@spec PROTECTED-HOOK-SOURCE-3/10."""
         source = SourceIdentity(agent_id, hook)
         target = DesiredSourceTarget.from_mapping(desired_target)
-        return await self._execute(source, expected_generation, operation_id, target)
+        return await self._execute(
+            source, expected_generation, operation_id, target, tenant_id=tenant_id
+        )
 
     async def remove(
-        self, agent_id: str, hook: str, expected_generation: str, operation_id: str
+        self,
+        agent_id: str,
+        hook: str,
+        expected_generation: str,
+        operation_id: str,
+        *,
+        tenant_id: uuid.UUID | None,
     ) -> SourcePolicySnapshot:
         """Target the ordinary tombstone.
 
@@ -560,12 +595,23 @@ class SourceMutationCoordinator:
             expected_generation,
             operation_id,
             DesiredSourceTarget("ordinary", None, None, None, None),
+            tenant_id=tenant_id,
         )
 
     async def rotate(
-        self, agent_id: str, hook: str, expected_generation: str, operation_id: str
+        self,
+        agent_id: str,
+        hook: str,
+        expected_generation: str,
+        operation_id: str,
+        *,
+        tenant_id: uuid.UUID | None,
     ) -> SourcePolicySnapshot:
         """@spec PROTECTED-HOOK-SOURCE-3/5/6/10."""
         return await self._execute(
-            SourceIdentity(agent_id, hook), expected_generation, operation_id, None
+            SourceIdentity(agent_id, hook),
+            expected_generation,
+            operation_id,
+            None,
+            tenant_id=tenant_id,
         )

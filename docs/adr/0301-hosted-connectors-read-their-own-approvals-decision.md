@@ -50,7 +50,8 @@ Add `POST /v1/connector-proofs/approval-status` with the JSON body
 URLs and access logs. The answer is exactly
 `{"status", "terminal", "resolved_at"}`:
 
-1. `status` is `pending`, `approved`, `rejected` or `expired`.
+1. `status` is `pending`, `approved`, `rejected`, `expired` or `withdrawn`. A
+   connector settles `withdrawn` itself, through its withdrawal endpoint.
 2. `terminal` is false only for `pending`.
 3. `resolved_at` is the stored settlement time in UTC, or null.
 
@@ -119,11 +120,12 @@ migration changes. The lookup uses the existing unique index on
 ## Consequences
 
 1. A connector escalates only after a read answers `pending`, and closes its
-   ledger entry on `rejected` or `expired`. A decision can still land between the
+   ledger entry on `rejected`, `expired` or `withdrawn`. A decision can still land between the
    read and the new ticket. The original approval stays answerable after an
    escalation, so a connector that escalates must treat the first terminal
    decision across its tickets as the outcome. Curie does not cancel or supersede
-   the original approval; that would be a separate decision.
+   the original approval by itself; a connector may withdraw it with
+   `POST /v1/connector-proofs/approval-withdrawal`.
 2. The implementation reaches its proxy at `127.0.0.1` on the caller proxy port
    the render assigns (8480, or 8481 when the server itself listens on 8480).
 3. Loopback is the trust boundary. Anything sharing the pod network namespace can

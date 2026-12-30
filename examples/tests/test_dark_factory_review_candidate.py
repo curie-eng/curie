@@ -7,9 +7,9 @@ computes it for both the runner capture and the gate. The gate fingerprints its
 tree and, at diff review admission, writes its rendered patch to a file the
 CANDIDATE block names, so the reviewer reads exactly what will publish.
 
-Every case drives ``examples/dark-factory/hooks/review_gate.py`` as the real
-hook subprocess, one process per event, against a real git checkout, through
-the shared fixture in ``test_dark_factory_review_gate.py``. A local commit must
+Every case drives ``examples/dark-factory/hooks/review_gate.py`` through its
+real ``main()`` entrypoint against a real git checkout via
+``examples/tests/_dark_factory_review_support.py``. A local commit must
 not redefine the base or keep a stale approval alive, and committing the
 approved files must not by itself be refused. Neither an index flag, a git stat
 cache nor a diff driver may make the reviewed candidate differ from the published
@@ -19,13 +19,11 @@ one, and a changed path under a filter attribute is refused rather than built.
 from __future__ import annotations
 
 import asyncio
-import importlib.util
 import json
 import os
 import shlex
 import stat
 import subprocess
-import sys
 import tarfile
 from dataclasses import dataclass
 from io import BytesIO
@@ -44,25 +42,10 @@ from curie_worker.publication_validation import (
 )
 from curie_worker.runner_client import RunnerClient
 
+from examples.tests import _dark_factory_review_support as gate
+
 pytestmark = pytest.mark.xdist_independent
 
-
-def _load_gate_helpers() -> Any:
-    """The review gate test module, loaded by path: ``examples/tests`` is no package."""
-    path = Path(__file__).resolve().with_name("test_dark_factory_review_gate.py")
-    spec = importlib.util.spec_from_file_location("dark_factory_review_candidate_helpers", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    previous = sys.dont_write_bytecode
-    sys.dont_write_bytecode = True
-    try:
-        spec.loader.exec_module(module)
-    finally:
-        sys.dont_write_bytecode = previous
-    return module
-
-
-gate = _load_gate_helpers()
 Session = gate.Session
 PLAN, DIFF, PUBLISH, SOURCE, ISSUE = gate.PLAN, gate.DIFF, gate.PUBLISH, gate.SOURCE, gate.ISSUE
 TEST = gate.TEST

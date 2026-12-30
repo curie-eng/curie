@@ -38,11 +38,13 @@ export function WiredAgentFactoryProgress({
   channel,
   channels,
   onSaved,
+  showCliHints = true,
 }: {
   agentId: string;
   channel: string | null;
   channels?: readonly ChannelBinding[];
   onSaved: () => void;
+  showCliHints?: boolean;
 }) {
   const { dispatch } = useStore();
   const inputId = useId();
@@ -160,25 +162,25 @@ export function WiredAgentFactoryProgress({
           disabled={busy || channel === null}
           onClick={() => void write(null)}
         />
-        <CliHint
+        {showCliHints ? <><CliHint
           label="cluster"
           command={cliCommand("cluster.factory-progress", { agent: agentId, "slack-channel": hintChannel })}
         />
         <CliHint
           label="local"
           command={cliCommand("local.factory-progress", { agent: agentId, "slack-channel": hintChannel })}
-        />
+        /></> : null}
       </div>
-      <div data-testid="factory-progress-stack-note" style={HELPER_STYLE}>
+      {showCliHints ? <div data-testid="factory-progress-stack-note" style={HELPER_STYLE}>
         Run the one for the stack serving this Console
-      </div>
+      </div> : null}
       {error ? (
         <div
           data-testid="factory-progress-error"
           style={{ fontSize: 11, color: C.destructive, maxWidth: 360, textAlign: "right", lineHeight: 1.4 }}
         >
           {error.message}
-          {error.kind === "unbound" && error.channel && error.hint === "add" ? (
+          {showCliHints && error.kind === "unbound" && error.channel && error.hint === "add" ? (
             <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap" }}>
               <CliHint
                 label="cluster"
@@ -206,7 +208,7 @@ export function WiredAgentFactoryProgress({
               />
             </div>
           ) : null}
-          {error.kind === "unbound" && error.hint === "list" ? (
+          {showCliHints && error.kind === "unbound" && error.hint === "list" ? (
             <div style={{ display: "flex", justifyContent: "flex-end", flexWrap: "wrap" }}>
               <CliHint label="cluster" command={cliCommand("cluster.surfaces", { agent: agentId })} />
               <CliHint label="local" command={cliCommand("local.surfaces", { agent: agentId })} />

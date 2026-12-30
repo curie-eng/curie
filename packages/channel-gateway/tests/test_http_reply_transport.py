@@ -42,6 +42,8 @@ _BODIES.append(
 )
 
 
+pytestmark = pytest.mark.xdist_independent
+
 @pytest.mark.parametrize("body", _BODIES)
 def test_gateway_reply_wire_and_provider_outcomes(body: dict[str, Any], tmp_path: Path) -> None:
     async def run() -> None:

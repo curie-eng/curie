@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 
 SLACK_KIND = "slack"
 # Tracker surface kinds: the platform's tracker writer answers them (#4358 plan D9).
-TRACKER_KINDS = ("github", "gitlab", "jira")
+TRACKER_KINDS = ("github", "gitlab", "jira", "linear")
 
 # This platform-owned adapter is selected by the disconnected ``cluster
 # message`` reply handle. It is deliberately not configurable: allowing an
@@ -82,6 +82,12 @@ class TargetRoute(BaseModel):
 
     endpoint: str | None = None
     adapter: str | None = None
+    # The binding's declared reply wire. None keeps the previous bodies.
+    # "1.5" opts the binding into pending_approval_id on pause notices, and
+    # "1.6" adds approval_status (ADR 0309).
+    # Excluded from the persisted completion route: that proof is exactly
+    # endpoint and adapter, and a sweeper emits turn.completed, not a pause.
+    reply_wire_version: str | None = Field(default=None, exclude=True)
     factory_public: bool = Field(default=False, exclude_if=lambda value: not value)
 
 
@@ -133,12 +139,28 @@ class ObservedReplySink:
         check = getattr(self._sink, "edits_in_place", None)
         return bool(check(kind, route)) if check is not None else False
 
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """The wrapped sink's declaration, or false when it has none."""
+
+        check = getattr(self._sink, "accepts_pending_approval_id", None)
+        if check is None:
+            return False
+        return bool(check(kind, route))
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """The wrapped sink's reply wire 1.6 declaration, or false when it has none."""
+
+        check = getattr(self._sink, "accepts_approval_status", None)
+        if check is None:
+            return False
+        return bool(check(kind, route))
+
 
 class TrackerReplySink:
     """Acks every tracker-bound event locally and makes no network call.
 
     A factory turn bound to a tracker surface (a GitHub or GitLab repository, a
-    Jira binding) answers on its tracker only through the platform's one
+    Jira or Linear binding) answers on its tracker only through the platform's one
     tracker writer -- the api factory notice / publication path
     (#2924/#2798, #4358). Streamed model text is therefore acknowledged and not
     posted. That keeps exactly one tracker response per request and never
@@ -358,6 +380,37 @@ class ReplySinkRouter:
         sink = self._adapters.get(kind, self._default)
         check = getattr(sink, "edits_in_place", None)
         return bool(check(kind, route)) if check is not None else False
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """Whether the adapter for this kind declared the pause approval id.
+
+        The relay and any sink without the declaration stay on the previous
+        wire: the field is omitted.
+        """
+
+        if route.adapter == CLUSTER_MESSAGE_ADAPTER:
+            sink = self._cluster_message
+        else:
+            sink = self._adapters.get(kind, self._default)
+        check = getattr(sink, "accepts_pending_approval_id", None)
+        if check is None or sink is None:
+            return False
+        return bool(check(kind, route))
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """Whether the adapter for this kind declared reply wire 1.6 for this route.
+
+        The relay and any sink without the declaration never receive
+        approval_status: the pause omits it and a status-only update is dropped.
+        """
+
+        if route.adapter == CLUSTER_MESSAGE_ADAPTER:
+            return False
+        sink = self._adapters.get(kind, self._default)
+        check = getattr(sink, "accepts_approval_status", None)
+        if check is None or sink is None:
+            return False
+        return bool(check(kind, route))
 
     async def aclose(self) -> None:
         """Release every adapter that holds a connection of its own.

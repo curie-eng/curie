@@ -1039,12 +1039,12 @@ POSTs `{"nonce": "<the ticket's nonce>"}` to `http://127.0.0.1:<caller proxy por
 (8480, or 8481 when the server itself listens on 8480). The proxy answers only
 loopback peers, signs the API call with its own identity and returns exactly
 `{"status", "terminal", "resolved_at"}`, where `status` is `pending`, `approved`,
-`rejected` or `expired`. An approval the connector did not create through its own
+`rejected`, `expired` or `withdrawn`. An approval the connector did not create through its own
 ticket on its own agent is 404 `approval_not_found`. A malformed body is 422; a
 proxy without a proof identity, or an unreachable API, is 503.
 
 Escalate a request to another approver only after a read answers `pending`, and
-close the ledger entry on `rejected` or `expired`. `approved` is never permission
+close the ledger entry on `rejected`, `expired` or `withdrawn`. `approved` is never permission
 to act: execution still needs the grant and the `X-Curie-Grant-Verified`
 attestation above. The proxy side is
 `apps/worker/src/curie_connector_proxy/server.py::_approval_status`; the API side

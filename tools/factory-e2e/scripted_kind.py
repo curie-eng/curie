@@ -79,6 +79,20 @@ class ScriptedScenarioError(RuntimeError):
     """The disposable scenario failed to prove its protected facts."""
 
 
+# kind writes one status line as each create phase starts (bullet) and ends
+# (check or cross). Without a terminal they arrive as plain lines, and they
+# hold only kind's fixed phase text and the node image name.
+_KIND_STATUS_LINE = re.compile(r"^ [\u2022\u2713\u2717] \S.*$")
+
+
+def kind_progress_lines(stderr: str | bytes | None) -> list[str]:
+    """kind's status lines from create output, without any other output."""
+
+    if isinstance(stderr, bytes):
+        stderr = stderr.decode("utf-8", errors="replace")
+    return [line for line in (stderr or "").splitlines() if _KIND_STATUS_LINE.match(line)]
+
+
 def _module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
@@ -154,6 +168,7 @@ def scripted_values(
     ca_configmap: str,
     runner_image: str,
     slack_api_base_url: str | None = None,
+    image_tag: str | None = None,
 ) -> dict[str, Any]:
     """Candidate chart values using only the disposable external endpoints.
 
@@ -185,6 +200,9 @@ def scripted_values(
         consumer_controller=False,
         local_images=True,
     )
+    if image_tag is not None:
+        for component in ("api", "worker", "ui", "dispatcher"):
+            values[component]["image"]["tag"] = image_tag
     values["api"].update(githubApiUrl=github_api, githubCloneBase=clone_base)
     # The factory reads the stub through its own code host and tracker entries.
     for entry in (*values["factory"]["codeHosts"], *values["factory"]["trackers"]):
@@ -637,6 +655,13 @@ class ScriptedRun:
         )
         self.owned_build_tag: str | None = None
         self.runner_source = "curie-runner:latest"
+        if args.build_images and args.scenario != "facts":
+            prefix = "publication" if args.scenario == "publication" else "scripted"
+            self.owned_build_tag = f"{prefix}-{self.run_id}"
+            self.runner_source = f"curie-runner:{self.owned_build_tag}"
+            self.image_refs = tuple(
+                f"{image.rsplit(':', 1)[0]}:{self.owned_build_tag}" for image in self.image_refs
+            )
         self.created_images: list[str] = []
         self.facts_runner_images: dict[str, str] = {}
         self.cluster = f"curie-factory-scripted-{self.run_id}"
@@ -747,6 +772,7 @@ class ScriptedRun:
                 file=sys.stderr,
                 flush=True,
             )
+            self._print_kind_progress(operation, exc.stderr)
             if self._is_helm_install(argv):
                 raw = exc.stderr or exc.stdout or ""
                 if isinstance(raw, bytes):
@@ -760,6 +786,7 @@ class ScriptedRun:
             flush=True,
         )
         if result.returncode:
+            self._print_kind_progress(operation, result.stderr)
             raw = result.stderr or result.stdout or ""
             if self._is_helm_install(argv):
                 self.capture_install_failure_evidence(argv, raw, result.returncode)
@@ -775,6 +802,23 @@ class ScriptedRun:
                 tail, _ = fe.redact_agent_text(raw[-2000:], self.secrets)
             raise ScriptedScenarioError(f"{argv[0]} {argv[1]} failed: {tail}")
         return result.stdout
+
+    def _print_kind_progress(self, operation: str, stderr: str | bytes | None) -> None:
+        """Print the kind create phases reached before a failure or timeout.
+
+        Callers may keep command output private, and a timeout otherwise
+        discards it, so the job log could not say which phase stalled.
+        """
+
+        if operation != "kind create":
+            return
+        for line in kind_progress_lines(stderr):
+            shown, _ = fe.redact_agent_text(line, self.secrets)
+            print(
+                f"factory-e2e [{self.run_id}]: kind create progress: {shown}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _is_helm_install(self, argv: tuple[str, ...]) -> bool:
         return Path(argv[0]).name == "helm" and "install" in argv[1:]
@@ -1465,6 +1509,7 @@ class ScriptedRun:
             ca_configmap="github-stub-ca",
             runner_image=runner_image,
             slack_api_base_url=None if self.slack is None else self.slack.base_url,
+            image_tag=self.owned_build_tag,
         )
         if self.jira_stub is not None:
             token_file = self.workdir / "jira-token"
@@ -1717,6 +1762,13 @@ class ScriptedRun:
     def extend_install_values(self, values: dict[str, Any]) -> None:
         """Change the chart values in place, after the scenario's own changes."""
 
+        if self.args.scenario == "publication" and self.owned_build_tag:
+            components = ["api", "worker", "ui"]
+            if self.gateway_enabled():
+                components.append(GATEWAY_COMPONENT)
+            for component in components:
+                values[component]["image"]["tag"] = self.owned_build_tag
+
     def before_label(self, github: Any) -> None:
         """After ``deploy``, before issue 3815 gets its label."""
 
@@ -1885,8 +1937,8 @@ class ScriptedRun:
         removed = f"{registry_ref}/curie-facts-runner:absent"
         dockerfile = context / "Dockerfile"
         dockerfile.write_text(
-            "FROM python:3.13.15-slim-bookworm@sha256:"
-            "ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e\n"
+            "FROM python:3.13.18-slim-bookworm@sha256:"
+            "f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3\n"
             "RUN apt-get update && apt-get install -y --no-install-recommends jq "
             "&& rm -rf /var/lib/apt/lists/* && mkdir -p /etc/curie "
             '&& printf \'%s\\n\' \'{"schema_version":1,"tools":{"jq":true}}\' '
@@ -2108,6 +2160,7 @@ class ScriptedRun:
         assert self.install_started is not None
         advanced = False
         next_publication_probe = 0.0
+        observed_nonfinal = 0
         while time.monotonic() < self.deadline:
             if self.record_error is not None:
                 raise ScriptedScenarioError(self.record_error)
@@ -2118,6 +2171,11 @@ class ScriptedRun:
             # The status comment binds both the SQL observations and the
             # fixture clock to this issue's actual execution request.
             comments = [row for row in self.stub._rows("comment") if row["issue_number"] == 3815]
+            for row in comments:
+                if fe._NOTICE_MARKER.search(row["body"]) and fe._NOTICE_FINAL not in row["body"]:
+                    if not row["body"].startswith("Curie · "):
+                        raise ScriptedScenarioError("non-final status does not start with Curie · ")
+                    observed_nonfinal += 1
             request_ids = {
                 str(uuid.UUID(match.group(1)))
                 for row in comments
@@ -2141,6 +2199,9 @@ class ScriptedRun:
                         advanced = True
             final = [row for row in comments if fe._NOTICE_FINAL in row["body"]]
             if final:
+                if not observed_nonfinal:
+                    raise ScriptedScenarioError("no non-final status comment was observed")
+                self.evidence["observed_nonfinal_statuses"] = observed_nonfinal
                 self.evidence["elapsed_seconds"] = time.monotonic() - self.install_started
                 self.evidence["final_comment"] = final[0]
                 self.evidence["final_comment_count"] = len(final)
@@ -2320,6 +2381,10 @@ class ScriptedRun:
         self.evidence["decision_count"] = assert_pull_request_decisions(
             self.workdir / "bundle", pull
         )
+        if self.evidence["decision_count"] <= 0 or self.evidence["decision_count"] != 2:
+            raise ScriptedScenarioError("expected two parsed decisions")
+        if "<summary>2 calls I made on my own</summary>" not in pull.get("body", ""):
+            raise ScriptedScenarioError("pull request is missing the two-call summary")
         status, files = self.stub._rest(
             "GET", f"/repos/acme-corp/acme-bot/pulls/{pull['number']}/files", {}, {}
         )
@@ -2331,6 +2396,10 @@ class ScriptedRun:
         if self.evidence["final_comment_count"] != 1 or pull["html_url"] not in final["body"]:
             raise ScriptedScenarioError(
                 "expected one final issue comment naming the pull request URL"
+            )
+        if final["body"].splitlines()[0] != f"Curie · ready for review: {pull['html_url']}":
+            raise ScriptedScenarioError(
+                "final status does not start with the ready-for-review line"
             )
         if self.evidence["elapsed_seconds"] > BOUND_SECONDS:
             raise ScriptedScenarioError("factory scenario exceeded 2400 seconds")

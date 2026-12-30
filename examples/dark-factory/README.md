@@ -19,7 +19,11 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
 2. `investigate`: establish the current behaviour with bounded shell probes.
    For a reported bug it attempts a reproduction and records the result
    whether it reproduced or not; for a feature it records the behaviour the
-   change starts from. Then it continues, or calls `mcp__curie__ask_questions`
+   change starts from. It also checks whether the behaviour is intended and
+   whether the cause is inside the repository. If a document, test or recorded
+   decision shows that the behaviour was chosen and the ticket does not
+   acknowledge that, or if no change here can fix the cause, it asks before it
+   builds anything. Then it continues, or calls `mcp__curie__ask_questions`
    with a short summary of its findings (about 600 characters) and 1 to 10
    numbered questions. Once the questions are posted the platform ends the
    session: no further tool call runs, and the run is not prompted to continue.
@@ -69,7 +73,7 @@ does not enforce it, and a different bundle can choose differently.
 ## Inspect a pull request locally
 
 The companion `review-pr` skill runs in the human's existing coding agent.
-Install the local Software Factory skills with `curie factory skills install --agent codex`, or select
+Install the local software development AI co-worker skills with `curie factory skills install --agent codex`, or select
 `claude-code`, `copilot`, `gemini` or `cursor`. It explains components and calls,
 diff and behavior changes, new and regression tests, and guides local manual
 verification. It can publish approved feedback through existing host tools,
@@ -172,7 +176,8 @@ incomplete and may be retried. It refuses a second plan review, a diff review
 of a checkout the diff reviewer already approved, and a diff review of the
 exact checkout that last got `CHANGES` (no progress, so no round is spent),
 and it stops the run when the diff loop reaches its cap. A completed edit
-after a diff approval clears that approval. It refuses `publish_changes` until
+inside the checkout after a diff approval clears that approval; an edit outside
+the checkout keeps it. It refuses `publish_changes` until
 the diff reviewer approves the current checkout. It writes the `plan_review`
 and `review_diff` phase lines, with the round, to the pod log, along with
 `curie_gate` lines such as `review_refused` (its causes include `round_cap`,
@@ -251,9 +256,10 @@ under `.curie/factory-investigation`, which the hook lists in the repository's
 fingerprint.
 
 Both reviewers declare the `opus` alias. The runner resolves it to
-`claude-opus-5-5` for a direct Anthropic credential or
-`openai/gpt-6.1-sol` for an OpenRouter credential, using the same
-credential as the main loop. Pin a reviewer model with
+`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.1-sol` for
+an OpenRouter credential, or, for any other credential, the agent's own model
+when one is set and `claude-opus-5-5` otherwise, using the same credential as
+the main loop. Pin a reviewer model with
 `curie cluster overrides dark-factory --reviewer-model <provider-model-id>`;
 `--clear-reviewer-model` restores the credential default without changing the
 bundle. The local overrides command accepts the same flags.

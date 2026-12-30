@@ -49,7 +49,7 @@ function DeployedPanel({ name, channel }: { name: string; channel: string }) {
         </div>
         <div style={{ fontSize: 13.5, color: C.text2, lineHeight: 1.5 }}>
           Next: invite your Slack bot to <span style={{ fontFamily: C.mono, color: C.text }}>{channel}</span> and mention
-          it there. Its runs, traces, and cost light up in Observability as soon as it handles a message.
+          it there. Its runs show up under Recent activity as soon as it handles a message.
         </div>
       </div>
     </div>
@@ -60,18 +60,18 @@ function Onboarding() {
   const { dispatch } = useStore();
   return (
     <div>
-      <SectionTitle title="Welcome to Curie" sub="Get your first agent live in Slack." />
+      <SectionTitle title="Welcome to Curie" sub="Get your first co-worker live in Slack." />
       <div style={{ display: "flex", flexDirection: "column", gap: 16, maxWidth: 720 }}>
         <ConnectSlackPanel />
         <Card>
           <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
             <div style={{ flex: 1 }}>
-              <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 3 }}>Create your first agent</div>
+              <div style={{ fontSize: 15, fontWeight: 500, marginBottom: 3 }}>Create your first co-worker</div>
               <div style={{ fontSize: 13, color: C.muted }}>
                 Write a skill.md, pick a channel, and deploy. You will see it here the moment it exists.
               </div>
             </div>
-            <Button label="New agent" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
+            <Button label="Create co-worker" variant="primary" icon="+" onClick={() => dispatch({ type: "openModal", modal: "new-agent" })} />
           </div>
         </Card>
       </div>
@@ -87,12 +87,19 @@ function traceMsg(t: RawTrace): string {
   return String(t["id"] ?? "trace");
 }
 
-function LiveOverview({ agents }: { agents: AgentOut[] }) {
+function LiveOverview({
+  agents,
+  summary,
+  traces,
+  deps,
+}: {
+  agents: AgentOut[];
+  summary: ReturnType<typeof useMetricsSummary>;
+  traces: ReturnType<typeof useTraces>;
+  deps: ReturnType<typeof useAllDeployments>;
+}) {
   const { state, dispatch } = useStore();
-  const { justDeployed, wired } = useWired();
-  const summary = useMetricsSummary(true, { environment: state.env });
-  const traces = useTraces(true);
-  const deps = useAllDeployments(wired);
+  const { justDeployed } = useWired();
   // Agents visible in the selected environment: hide only those deployed
   // exclusively to the other env (undeployed agents stay visible). Fall back to
   // the full list until deployments load so the count does not flash to zero.
@@ -111,7 +118,7 @@ function LiveOverview({ agents }: { agents: AgentOut[] }) {
   const metric = (fmt: (d: NonNullable<typeof s>) => string): string =>
     s ? fmt(s) : summary.loading ? "…" : "—";
   const stats: [string, string][] = [
-    ["Agents", String(scoped.length)],
+    ["Co-workers", String(scoped.length)],
     ["Runs (7d)", metric((d) => String(d.runs))],
     ["Latency p95", metric((d) => formatLatency(d.latency_p95_ms))],
     ["Cost (7d)", metric((d) => "$" + d.cost_usd.toFixed(2))],
@@ -123,7 +130,7 @@ function LiveOverview({ agents }: { agents: AgentOut[] }) {
       {justDeployed ? <DeployedPanel name={justDeployed.name} channel={justDeployed.channel} /> : null}
       <SectionTitle
         title="Overview"
-        sub={`${scoped.length} ${scoped.length === 1 ? "agent" : "agents"} · ${state.env} · live data`}
+        sub={`${scoped.length} ${scoped.length === 1 ? "co-worker" : "co-workers"} · ${state.env} · live data`}
         right={<CliHint command={cliCommand(state.env === "prod" ? "cluster.status" : "local.status")} />}
       />
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 14, marginBottom: 22 }}>
@@ -133,23 +140,13 @@ function LiveOverview({ agents }: { agents: AgentOut[] }) {
         <Card>
           <div style={{ display: "flex", alignItems: "center", marginBottom: 8 }}>
             <div style={{ fontSize: 14, fontWeight: 500 }}>Recent activity</div>
-            <button
-              type="button"
-              onClick={() => {
-                dispatch({ type: "go", nav: "observability" });
-                dispatch({ type: "setObsTab", tab: "traces" });
-              }}
-              style={{ marginLeft: "auto", background: "none", border: "none", color: C.link, fontSize: 12.5, cursor: "pointer" }}
-            >
-              All traces →
-            </button>
           </div>
           {traces.loading ? (
             <Notice>Loading…</Notice>
           ) : traces.error ? (
             <Notice>Could not load traces: {traces.error}</Notice>
           ) : recent.length === 0 ? (
-            <Notice>No runs yet. Mention an agent in Slack to generate the first trace.</Notice>
+            <Notice>No runs yet. Mention a co-worker in Slack to generate the first trace.</Notice>
           ) : (
             recent.slice(0, 5).map((t, i) => (
               <div
@@ -171,7 +168,7 @@ function LiveOverview({ agents }: { agents: AgentOut[] }) {
           )}
         </Card>
         <Card>
-          <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 14 }}>Agents</div>
+          <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 14 }}>Co-workers</div>
           {scoped.map((a, i) => (
             <button
               key={a.id}
@@ -229,7 +226,17 @@ function PrincipalSessionNotice() {
 }
 
 export function WiredOverview() {
-  const { agents, loading, error } = useWired();
+  const { state } = useStore();
+  const { agents, loading, error, wired } = useWired();
+  // Start Overview telemetry and deployment queries in parallel with GET /agents
+  // once session auth has mounted the wired shell. None of these three requests
+  // depend on the /agents payload; once /agents settles to an empty workspace or
+  // error, keep them disabled during Onboarding.
+  const overviewDataEnabled = wired && (loading || agents.length > 0);
+  const summary = useMetricsSummary(overviewDataEnabled, { environment: state.env });
+  const traces = useTraces(overviewDataEnabled);
+  const deps = useAllDeployments(overviewDataEnabled);
+
   const body = loading ? (
     <Notice>Loading your workspace…</Notice>
   ) : error ? (
@@ -237,7 +244,7 @@ export function WiredOverview() {
   ) : agents.length === 0 ? (
     <Onboarding />
   ) : (
-    <LiveOverview agents={agents} />
+    <LiveOverview agents={agents} summary={summary} traces={traces} deps={deps} />
   );
   return (
     <div>

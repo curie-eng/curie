@@ -8,7 +8,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..connector_proofs import validate_proxy_public_key
 
@@ -165,7 +165,7 @@ class WorkloadExchangeRequest(BaseModel):
     caller_token: str = Field(min_length=1, max_length=4096)
     scope: str = Field(min_length=1, max_length=32)
     aud: str = Field(min_length=1, max_length=256)
-    # ADR 0297: required for scope ``upload`` and refused for scope ``mcp``.
+    # Upload and attachment_upload scopes require the proxy-computed body digest.
     body_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
 
@@ -228,7 +228,115 @@ class ApprovalStatusResponse(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    status: Literal["pending", "approved", "rejected", "expired"]
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
     terminal: bool
     # UTC; null while pending and for a row whose deadline passed unanswered.
     resolved_at: datetime | None
+
+
+class ApprovalTicketReference(BaseModel):
+    """One request a connector issued, named by its preparation ticket's identity."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    tenant_id: uuid.UUID
+    agent_id: uuid.UUID
+    connector: str = Field(min_length=1, max_length=63)
+    nonce: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+
+
+class ApprovalWithdrawalRequest(ApprovalTicketReference):
+    """The exact request a connector issued, named by its own preparation ticket.
+
+    ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+    claims and must equal the authenticated registration's; ``nonce`` is the
+    ticket's single-use nonce, which the approval stored at creation. Nothing
+    here selects by resource, message text or recency (#6310).
+    """
+
+
+class ApprovalWithdrawalResponse(BaseModel):
+    """The request's terminal state after a withdrawal.
+
+    ``withdrawn`` is the only success state, whether this call or an earlier
+    identical one settled it.
+    """
+
+    status: Literal["withdrawn"]
+    resolved_at: datetime
+
+
+GrantState = Literal["applied", "revoked", "expired", "failed"]
+
+
+class ApprovalGrantStatusRequest(ApprovalTicketReference):
+    """A grant transition of an approved request, reported by its issuing connector.
+
+    The ticket identity names the approval exactly as a withdrawal does
+    (ADR 0309 decision 5.2). ``grant_state`` and the optional details are
+    display-only: they are relayed to a reply wire 1.6 binding and carry no
+    authority, grant no access and change no approval.
+    """
+
+    grant_state: GrantState
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
+    resource: str | None = Field(default=None, min_length=1, max_length=256)
+    level: str | None = Field(default=None, min_length=1, max_length=64)
+    duration: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class ApprovalGrantStatusResponse(BaseModel):
+    """The approval's state and the reported grant transition.
+
+    ``queued`` is True when the approval's originating binding is on reply
+    wire 1.6 and an update is owed for this report, whether this call or an
+    identical earlier report wrote it.
+    """
+
+    approval_state: Literal["approved"]
+    grant_state: GrantState
+    queued: bool
+
+
+class ConnectorStateTokenRequest(BaseModel):
+    """Administrative mint request for a hosted connector state token (ADR 0311)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    ttl_s: int = Field(default=86_400, ge=60, le=2_592_000)
+
+
+class ConnectorStateTokenOut(BaseModel):
+    """A minted ``state.connector`` token scoped to one hosted connector namespace."""
+
+    token: str
+    credential_id: str
+    agent_id: uuid.UUID
+    connector: str
+    registration_id: uuid.UUID
+    namespace: str
+    generation: int
+    expires_at: datetime
+
+
+class ConnectorStateTokenRevokeRequest(BaseModel):
+    """Revoke one connector state token by ``credential_id`` or all via ``all=True``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    credential_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    all: bool = False
+
+    @model_validator(mode="after")
+    def _exactly_one_target(self) -> ConnectorStateTokenRevokeRequest:
+        if (self.credential_id is not None) == self.all:
+            raise ValueError("specify exactly one of credential_id or all=true")
+        return self
+
+
+class ConnectorStateTokenRevokeOut(BaseModel):
+    """Result of a connector state token revocation."""
+
+    revoked: Literal["credential", "all"]
+    credential_id: str | None = None
+    generation: int

@@ -11,9 +11,21 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 
 def _load_test_module(name: str) -> ModuleType:
@@ -679,12 +691,12 @@ def _run_fixture_selector(
 )
 def test_selector_rejects_invalid_scope_schema(tmp_path: Path, scopes: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     if scopes == "missing":
         registry.pop("pytest_scopes")
     else:
         registry["pytest_scopes"] = scopes
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -711,9 +723,9 @@ def test_selector_rejects_invalid_scope_schema(tmp_path: Path, scopes: object) -
 )
 def test_selector_rejects_invalid_scope_prefixes(tmp_path: Path, key: str, value: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     registry["pytest_scopes"]["cli"][key] = value
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -737,9 +749,9 @@ def test_selector_rejects_invalid_scope_prefixes(tmp_path: Path, key: str, value
 )
 def test_selector_rejects_invalid_scope_list_path(tmp_path: Path, value: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     registry["pytest_scopes"]["cli"]["test_files"] = value
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -812,7 +824,7 @@ def test_pytest_step_passes_cli_files_only_in_cli_scope(
         "--dist",
         "loadgroup",
         "--ci-shard",
-        f"{shard}/6",
+        f"{shard}/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -901,7 +913,7 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
         "--dist",
         "loadgroup",
         "--ci-shard",
-        "2/6",
+        f"2/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -989,7 +1001,12 @@ def test_pytest_aggregator_rejects_independent_scope_disagreement(
         scope=scope,
         shards=(
             PYTEST_TESTS._all_shards("true", "success", scope=other) if selected == "true"
-            else {1: ("false", "skipped", "skipped", "", other, "6", "none", "")}
+            else {
+                1: (
+                    "false", "skipped", "skipped", "", other,
+                    str(PYTEST_TESTS.SHARD_COUNT), "none", "",
+                )
+            }
         ),
         shards_result="success" if selected == "true" else "skipped",
         results_dir=results_dir,
@@ -1007,7 +1024,8 @@ def test_pytest_aggregator_rejects_shard_scope_disagreement(
 ) -> None:
     shards = PYTEST_TESTS._all_shards("true", "success", scope=scope)
     shards[shard] = (
-        "true", "success", "success", "", "full" if scope == "cli" else "cli", "6", "full", "",
+        "true", "success", "success", "", "full" if scope == "cli" else "cli",
+        str(PYTEST_TESTS.SHARD_COUNT), "full", "",
     )
     result = PYTEST_TESTS._run_pytest_aggregate(
         tmp_path,

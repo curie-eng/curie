@@ -271,11 +271,11 @@ class Rig:
         """@spec HTTP-IDENTITY-TRANSPORT-1: ephemeral private CA; hostname verification stays on."""
         from cryptography import x509
         from cryptography.hazmat.primitives import hashes, serialization
-        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.hazmat.primitives.asymmetric import ec
         from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
         now = datetime.now(UTC)
-        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_key = ec.generate_private_key(ec.SECP256R1())
         name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Synthetic transport test CA")])
         ca = (
             x509.CertificateBuilder()
@@ -303,7 +303,7 @@ class Rig:
             )
             .sign(ca_key, hashes.SHA256())
         )
-        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key = ec.generate_private_key(ec.SECP256R1())
         host = "127.0.0.2" if wrong_host else "127.0.0.1"
         cert = (
             x509.CertificateBuilder()

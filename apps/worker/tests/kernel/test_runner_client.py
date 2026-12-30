@@ -30,7 +30,14 @@ from curie_worker.runner_client import RunnerClient, RunnerError, RunnerStreamTi
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.trace import StatusCode
+from opentelemetry.trace import (
+    NonRecordingSpan,
+    SpanContext,
+    StatusCode,
+    TraceFlags,
+    TraceState,
+    use_span,
+)
 
 DONE = SessionStatus.DONE
 
@@ -148,6 +155,35 @@ async def _drain(turn: Any) -> None:
     async with turn:
         async for _frame in turn:
             pass
+
+
+def test_runner_client_carries_active_tracestate() -> None:
+    async def go() -> None:
+        runner = _HeaderRecordingRunner()
+        server = TestServer(runner.app)
+        await server.start_server()
+        client = RunnerClient(total_timeout_s=30.0)
+        span = NonRecordingSpan(
+            SpanContext(
+                trace_id=int("1" * 32, 16),
+                span_id=int("2" * 16, 16),
+                is_remote=False,
+                trace_flags=TraceFlags(1),
+                trace_state=TraceState((("vendor", "value"),)),
+            )
+        )
+        try:
+            with use_span(span):
+                turn = await client.start_turn(f"http://127.0.0.1:{server.port}", _event())
+                await _drain(turn)
+            headers = {key.lower(): value for key, value in runner.headers["event"].items()}
+            assert headers["traceparent"].split("-")[1] == "1" * 32
+            assert headers["tracestate"] == "vendor=value"
+        finally:
+            await client.close()
+            await server.close()
+
+    asyncio.run(go())
 
 
 def test_runner_client_sends_bearer_token_on_every_call() -> None:

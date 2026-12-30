@@ -134,6 +134,14 @@ def test_a_pull_request_bound_before_the_upgrade_takes_plain_feedback_after_it(
             number, first = factory.work_item()
 
         config = alembic_config()
+        sql_rows(
+            "UPDATE curie.work_items "
+            "SET team_id = NULL, work_type_id = NULL, work_type_source = NULL, "
+            "autonomy_level_at_intake = NULL "
+            "WHERE id = :id",
+            {"id": first["work_item_id"]},
+        )
+        sql_rows("DELETE FROM curie.coworker_teams")
         command.downgrade(config, BELOW)
         assert not ADDED & column_names(TABLE)
         branch = f"curie/publication-acme-{number}"

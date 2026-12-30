@@ -991,7 +991,7 @@
           ]
         },
         {
-          "about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher",
+          "about": "Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher",
           "args": [
             {
               "env": "COMPOSE_PROJECT_NAME",
@@ -1025,9 +1025,21 @@
             },
             {
               "global": false,
-              "help": "Bring up only the 7 core services (skip Langfuse/ClickHouse/OTel/UI)",
+              "help": "Omit the web console (`ui` profile). Combines with `--observability`",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Also start the optional observability stack (ClickHouse, Langfuse, and OTel Collector)",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -1101,7 +1113,7 @@
             }
           ],
           "hidden": false,
-          "long_about": "Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher.\n\nModel parity with `curie skill up`: `local up` runs the real model when a model credential is present in the shell, and the offline fake model otherwise. Providers are first-class beyond Anthropic: an Anthropic key (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) OR the provider-agnostic `CURIE_CREDENTIALS` (with `ANTHROPIC_BASE_URL` for an OpenAI-compatible endpoint such as OpenRouter). Set `CURIE_FAKE_MODEL=1` to force the fake even with a credential; set `CURIE_FAKE_MODEL=0` (or provide a credential) to go live.",
+          "long_about": "Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher.\n\nModel parity with `curie skill up`: `local up` runs the real model when a model credential is present in the shell, and the offline fake model otherwise. Providers are first-class beyond Anthropic: an Anthropic key (`ANTHROPIC_API_KEY` / `CLAUDE_CODE_OAUTH_TOKEN`) OR the provider-agnostic `CURIE_CREDENTIALS` (with `ANTHROPIC_BASE_URL` for an OpenAI-compatible endpoint such as OpenRouter). Set `CURIE_FAKE_MODEL=1` to force the fake even with a credential; set `CURIE_FAKE_MODEL=0` (or provide a credential) to go live.",
           "name": "up"
         },
         {
@@ -1146,9 +1158,21 @@
             },
             {
               "global": false,
-              "help": "Match how `local up` brought the stack up (core-only vs full)",
+              "help": "Match how `local up` brought the stack up (--minimal omits UI)",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Match how `local up` brought the stack up (--observability, if used)",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -1328,9 +1352,21 @@
             },
             {
               "global": false,
-              "help": "The stack runs only the 7 core services (skip Langfuse/ClickHouse/OTel/UI). Must match how `local up` brought it up",
+              "help": "The stack omits the web console (`ui` profile). Must match how `local up` brought it up",
               "id": "minimal",
               "long": "minimal",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "The stack runs with the optional observability stack (ClickHouse/Langfuse/OTel). Must match how `local up` brought it up",
+              "id": "observability",
+              "long": "observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -3043,6 +3079,67 @@
           ]
         },
         {
+          "about": "Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307)",
+          "hidden": false,
+          "name": "coworker-teams",
+          "subcommands": [
+            {
+              "about": "Run one-shot legacy reconciliation and Phase 2 work-item backfill (`POST /coworker-teams/backfill`), looping until `remaining == 0`",
+              "args": [
+                {
+                  "default_values": [
+                    "500"
+                  ],
+                  "global": false,
+                  "help": "Maximum work items processed per API batch (1 to 2000)",
+                  "id": "batch_size",
+                  "long": "batch-size",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "global": false,
+                  "help": "Print the backfill plan and exit without making a request",
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false,
+                  "possible_values": [
+                    "true",
+                    "false"
+                  ],
+                  "required": false
+                },
+                {
+                  "default_values": [
+                    "http://localhost:28000"
+                  ],
+                  "env": "CURIE_API_URL",
+                  "global": false,
+                  "help": "Platform API base URL",
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "default_values": [
+                    "curie-dev-key"
+                  ],
+                  "env": "CURIE_API_KEY",
+                  "global": false,
+                  "help": "Platform API key",
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false,
+                  "required": false
+                }
+              ],
+              "hidden": false,
+              "name": "backfill"
+            }
+          ]
+        },
+        {
           "about": "The human-in-the-loop plane: list and resolve pending approval records, and view or set the tools whose calls require approval. Which channel an approval posts to, and who may resolve it, come from the agent's approval route bindings; `curie guide` explains the whole plane",
           "args": [
             {
@@ -4041,7 +4138,7 @@
             },
             {
               "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
+              "help": "The label that starts factory work through the added tracker surface (github, gitlab, jira or linear), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
               "id": "label",
               "long": "label",
               "positional": false,
@@ -5502,6 +5599,18 @@
               "help": "Keep the UI and Langfuse services ClusterIP instead of NodePort",
               "id": "no_expose",
               "long": "no-expose",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Skip deploying the observability stack (Langfuse, ClickHouse, and the OpenTelemetry Collector) for a lighter cluster footprint",
+              "id": "no_observability",
+              "long": "no-observability",
               "positional": false,
               "possible_values": [
                 "true",
@@ -8063,7 +8172,7 @@
             },
             {
               "global": false,
-              "help": "The label that starts factory work through the added tracker surface (github, gitlab or jira), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
+              "help": "The label that starts factory work through the added tracker surface (github, gitlab, jira or linear), so two agents can share one location. Without it the surface serves the configured tracker label. Set only when a surface is added",
               "id": "label",
               "long": "label",
               "positional": false,
@@ -11043,6 +11152,84 @@
           ]
         },
         {
+          "about": "Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307)",
+          "hidden": false,
+          "name": "coworker-teams",
+          "subcommands": [
+            {
+              "about": "Run one-shot legacy reconciliation and Phase 2 work-item backfill (`POST /coworker-teams/backfill`), looping until `remaining == 0`",
+              "args": [
+                {
+                  "default_values": [
+                    "500"
+                  ],
+                  "global": false,
+                  "help": "Maximum work items processed per API batch (1 to 2000)",
+                  "id": "batch_size",
+                  "long": "batch-size",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "global": false,
+                  "help": "Print the backfill plan and exit without making a request",
+                  "id": "dry_run",
+                  "long": "dry-run",
+                  "positional": false,
+                  "possible_values": [
+                    "true",
+                    "false"
+                  ],
+                  "required": false
+                },
+                {
+                  "env": "CURIE_API_URL",
+                  "global": false,
+                  "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
+                  "id": "api_url",
+                  "long": "api-url",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "env": "CURIE_API_KEY",
+                  "global": false,
+                  "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
+                  "id": "api_key",
+                  "long": "api-key",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "default_values": [
+                    "curie"
+                  ],
+                  "env": "CURIE_NAMESPACE",
+                  "global": false,
+                  "help": "Kubernetes namespace of the release. Default: curie",
+                  "id": "namespace",
+                  "long": "namespace",
+                  "positional": false,
+                  "required": false
+                },
+                {
+                  "default_values": [
+                    "curie"
+                  ],
+                  "global": false,
+                  "help": "Helm release name. Default: curie",
+                  "id": "release",
+                  "long": "release",
+                  "positional": false,
+                  "required": false
+                }
+              ],
+              "hidden": false,
+              "name": "backfill"
+            }
+          ]
+        },
+        {
           "about": "The human-in-the-loop plane: list and resolve pending approval records, and view or set the tools whose calls require approval. Which channel an approval posts to, and who may resolve it, come from the agent's approval route bindings; `curie guide` explains the whole plane",
           "args": [
             {
@@ -11316,7 +11503,10 @@
       ]
     },
     {
-      "about": "Set up a Software Factory or install its local skills",
+      "about": "Set up a software development co-worker or install its local skills",
+      "aliases": [
+        "software"
+      ],
       "hidden": false,
       "name": "factory",
       "subcommands": [
@@ -11486,6 +11676,19 @@
             },
             {
               "global": false,
+              "help": "Local cluster provider to create when no kube context is targeted. Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and valid /proc/mounts), k3d if installed, and kind otherwise",
+              "id": "cluster_provider",
+              "long": "cluster-provider",
+              "positional": false,
+              "possible_values": [
+                "kind",
+                "k3s",
+                "k3d"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
               "help": "Model id installed by cluster up. Defaults to Claude Sonnet for Anthropic credentials, or GLM Flash for OpenRouter credentials",
               "id": "model",
               "long": "model",
@@ -11602,20 +11805,21 @@
                 "github"
               ],
               "global": false,
-              "help": "Tracker the factory takes issues from: github, gitlab, or jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc",
+              "help": "Tracker the factory takes issues from: github, gitlab, jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc, or linear with --code-host github",
               "id": "tracker",
               "long": "tracker",
               "positional": false,
               "possible_values": [
                 "github",
                 "gitlab",
-                "jira-cloud"
+                "jira-cloud",
+                "linear"
               ],
               "required": false
             },
             {
               "global": false,
-              "help": "Base URL of a non-GitHub forge. Refused for github",
+              "help": "Base URL of a non-GitHub forge. For linear, the GraphQL endpoint, default https://api.linear.app/graphql. Refused for github",
               "id": "forge_url",
               "long": "forge-url",
               "positional": false,
@@ -11655,7 +11859,7 @@
             },
             {
               "global": false,
-              "help": "Jira accountId allowed to start work (repeatable). Refused for github",
+              "help": "Jira accountId or Linear user id allowed to start work (repeatable). Refused for github",
               "id": "start_accounts",
               "long": "start-account",
               "positional": false,

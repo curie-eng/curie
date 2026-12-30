@@ -1,4 +1,4 @@
-# Software Factory setup reference
+# Software development AI co-worker setup reference
 
 Start with the [short laptop quickstart](dark-factory-quickstart.md). This page
 keeps the detailed provider setup, recovery, and configuration procedures.
@@ -6,7 +6,7 @@ keeps the detailed provider setup, recovery, and configuration procedures.
 <a id="dark-factory-quickstart"></a>
 
 Turn a labelled issue into a pull request or merge request you can review,
-using the Software Factory co-worker. `dark-factory` remains its implementation name.
+using the software development AI co-worker. `dark-factory` remains its implementation name.
 See the [solution overview](../software-factory.md) for the delegation workflow,
 supported toolchains, review limits, and production differences.
 
@@ -21,6 +21,8 @@ This guide uses the latest released CLI and factory runner by default. See the
 | GitLab issues and GitLab merge requests | [Complete GitLab walkthrough](factory-gitlab-quickstart.md), including local cluster, credentials and first issue |
 | Jira Cloud issues and GitHub pull requests | [Complete Jira Cloud and GitHub walkthrough](factory-jira-github-quickstart.md), including the GitHub App and start authority |
 | Jira Cloud issues and Bitbucket Cloud or Data Center pull requests | [Bitbucket quickstart](#run-quickstart-for-bitbucket), with the Jira factory account from [Jira Cloud](#jira-cloud) and the [Bitbucket configuration](#bitbucket-cloud-and-data-center) limits |
+| Linear issues and GitHub pull requests | [Linear and GitHub walkthrough](factory-linear-github-quickstart.md), unreleased; live qualification against a real Linear workspace is pending |
+| Linear issues and GitLab or Bitbucket pull requests | [Linear](#linear), a configuration reference; quickstart does not configure these pairings |
 
 The walkthrough on this page uses **GitHub issues and GitHub pull requests**.
 The [GitLab](#gitlab) and [Jira Cloud](#jira-cloud) sections farther down are
@@ -406,6 +408,8 @@ Quickstart writes the factory's forge settings for you. These flags select them:
 1. `--code-host <kind>` and `--tracker <kind>` choose where the factory publishes
    and where it takes issues. Both default to `github`. `--tracker jira-cloud`
    with `--code-host github` is installed; see [Jira Cloud](#jira-cloud).
+   `--tracker linear` with `--code-host github` is installed and refused
+   beside any other code host; see [Linear](#linear).
    `--code-host gitlab --tracker gitlab` is installed; see [GitLab](#gitlab).
    `--code-host bitbucket-cloud` or `bitbucket-dc` with `--tracker
    jira-cloud` is installed; see
@@ -417,7 +421,8 @@ Quickstart writes the factory's forge settings for you. These flags select them:
    `github`, which authenticates with the App.
 3. `--forge-username`, `--start-account` (repeatable) and `--start-group` are
    the Jira Cloud flags: the email the token belongs to, and who may start
-   work. Each is refused for `github`.
+   work. Linear takes only `--start-account`, with Linear user ids. Each is
+   refused for `github`.
 4. `--tracker-url` and `--tracker-token-file` are the Jira site URL and token
    file beside a Bitbucket code host, whose own URL and token are
    `--forge-url` and `--token-file`. Beside GitHub, Jira takes `--forge-url`
@@ -447,6 +452,19 @@ reads as a single forge configuration document:
    `api.*` settings. `factory.baseLabelSettleSeconds` controls the wait after
    the selection label is applied before the factory reads the current base
    labels at sandbox acquisition. It defaults to 60 seconds; zero is valid.
+
+The built-in GitHub set is checked in at
+`charts/curie/ci/fixtures/github-meta.json`: it holds the `git`, `web` and `api`
+ranges from `https://api.github.com/meta` and records the capture date in
+`captured_on`. To refresh it, fetch the endpoint
+(`curl --fail --silent --show-error https://api.github.com/meta`), store its
+`git`, `web` and `api` lists under `response` with the current UTC date in
+`captured_on`, and replace the built-in list in
+`charts/curie/templates/_helpers.tpl` (`curie.factory.egress`) and
+`charts/curie/ci/fixtures/factory-github-builtin-egress.yaml` with the sorted
+union of those three lists. Run `charts/curie/ci/factory-forges-assertions.sh`
+and `charts/curie/ci/remote-dev-capability-assertions.sh` with `bash`; the
+first fails if the built-in set and the checked-in snapshot differ.
 
 Base changes restart unpublished work or durably rebase and retarget its PR.
 A clean replay uses an expected-head fence, and required CI runs on a distinct
@@ -510,8 +528,8 @@ separate from expiry. See [Replace a static token](#replace-a-static-token).
 
 ## Replace a static token
 
-This applies to a GitLab, Bitbucket Cloud, Bitbucket Data Center or Jira Cloud
-static token. Curie never mints or rotates a static token. The operator
+This applies to a GitLab, Bitbucket Cloud, Bitbucket Data Center, Jira Cloud
+or Linear static token. Curie never mints or rotates a static token. The operator
 replaces it, and the running API picks the new value up without a restart.
 GitHub App keys and OAuth client secrets are not covered by this procedure.
 
@@ -716,6 +734,132 @@ In Jira, add the label `curie-factory` to an issue as a start account. The
 tracker polls every 45 seconds by default. Removing the label, or moving the
 issue to a done status, cancels the run. The factory never changes the
 issue's workflow status.
+
+## Linear
+
+The factory can take its issues from a Linear workspace while a configured
+code host keeps Git, pull requests, review, CI and merges. Linear is a tracker
+only; it is never a code host. Linear gets one status comment from the factory
+user, edited in place as the run moves, a state label, and an attachment that
+links the pull request. The pull request body carries
+`Linear: <KEY> <issue URL>`. Native Linear blocking relations are not read, so
+a binding on a Linear workspace cannot gate work on dependencies.
+
+Live qualification against a real Linear workspace is pending. The adapter is
+tested offline against a GraphQL fake built from Linear's published schema.
+
+### The factory user and its key
+
+Create a dedicated Linear user for the factory, then, signed in as that user,
+create a [personal API key](https://linear.app/docs/api-and-webhooks) in
+Settings, Security and access. Curie sends the key as the `Authorization`
+header exactly as Linear documents it for personal keys
+([GraphQL API](https://linear.app/developers/graphql)), with no `Bearer`
+prefix and no username. Write the key to a file; it goes in a Secret only the
+API mounts, as for the other static tokens.
+
+Give the key Read and Write. The factory posts its status comment and edits
+it in place, adds and removes the state labels, and attaches the pull request
+link. Linear documents its OAuth comment-creation scope as not allowing
+comment edits ([OAuth scopes](https://linear.app/developers/oauth-2-0-authentication)),
+so do not rely on Create comments alone.
+
+Limit the key to the teams the factory should serve. The factory sees every
+issue the key can read that carries the trigger label. It creates a missing
+state label on the issue's team the first time it needs one; where your
+workspace restricts label creation, create the `curie-factory:` state labels
+yourself.
+
+Linear documents that a key can be revoked and does not document an expiry,
+so `curie cluster status` reads the key's expiry as `unknown`. A revoked key
+reads `rejected` and stops intake for that tracker only. To rotate, create a
+new key and follow [Replace a static token](#replace-a-static-token), then
+revoke the old key in Linear. Give the replacement key access to every team the
+old one could read: while a running issue is on a team the key cannot see,
+intake for that binding defers rather than cancel the run.
+
+### Run quickstart
+
+`curie factory quickstart --tracker linear --code-host github` configures a
+Linear tracker beside the GitHub code host; the
+[Linear and GitHub walkthrough](factory-linear-github-quickstart.md) runs it end
+to end. It takes `--token-file`, the file holding the factory user's key, and
+one `--start-account` per person allowed to start work. `--forge-url` defaults
+to `https://api.linear.app/graphql`. On the finishing pass, before any cluster
+mutation, it authenticates with the key, reads the factory user (`mention`),
+the workspace id (`trackerScopeId`) and URL key (`workspaceUrlKey`), and
+refuses a start account that is the factory user, an app user, inactive or
+unreadable. It writes the tracker and binding below and binds the agent to
+`linear=<binding>`. A recorded Linear tracker and binding are reused as they
+are, and one that differs from what the run would write is refused rather
+than rewritten. A GitLab or Bitbucket code host is refused; write those values
+by hand.
+
+### Who may start work
+
+Start authority is an allowlist of Linear user ids. Linear has no group the
+adapter reads, so a group grant is refused. A label starts work only when the
+issue's history shows it was added by an allowlisted person; an app user,
+an integration or the factory user itself never starts work. An issue created
+with the label starts work when its creator is allowlisted. Removing the label,
+completing or canceling the issue, or archiving or deleting it cancels the run.
+
+### The chart values
+
+The identifiers below are examples. The tracker's `mention` is the factory
+user's Linear id, `workspaceUrlKey` is the workspace part of its URLs (`acme`
+in `https://linear.app/acme`), and the binding's `trackerScopeId` is the
+workspace (organization) id, a lowercase UUID. Curie checks once per key that
+the key's user is `mention` and its organization is `trackerScopeId`, and
+fails closed otherwise. Issue links are
+`https://linear.app/<workspaceUrlKey>/issue/<KEY>`. The recorded key and link
+follow the issue while it is open and labelled; once it is completed or
+canceled they keep the identifier it had then, which Linear redirects to the
+issue if it moves later.
+
+```yaml
+factory:
+  trackers:
+    - name: linear-00000000
+      kind: linear
+      host: linear.app
+      apiUrl: https://api.linear.app/graphql
+      label: curie-factory
+      mention: 00000000-0000-0000-0000-000000000001
+      workspaceUrlKey: acme
+      credential:
+        type: static_token
+        existingSecret: curie-linear-00000000-token
+        existingSecretKey: token
+      egress:
+        - cidr: 192.0.2.20/32
+          ports: [{protocol: TCP, port: 443}]
+          host: api.linear.app
+  bindings:
+    - name: linear-00000000-00000000-0000-0000-0000-000000000000
+      tracker: linear-00000000
+      trackerScopeId: 00000000-0000-0000-0000-000000000000
+      repos:
+        - alias: widgets
+          codeHost: github
+          projectId: "123456789"
+          path: acme/widgets
+      defaultRepo: widgets
+      startAuthority:
+        type: allowlist
+        accounts: ["00000000-0000-0000-0000-000000000002"]
+```
+
+Bind the agent to the binding with the `linear` surface, `linear=<binding>`.
+One binding serves one workspace. With more than one repository, an issue
+picks its repository with one `repo:<alias>` label, else `defaultRepo`;
+components are not read.
+
+When an issue moves to another team, Linear gives it a new identifier and keeps
+the old one as a previous identifier. The factory keys the work on the issue's
+stable id, so the run continues, the stored key and link follow the new
+identifier, and the pull request references cover every identifier the issue
+has held.
 
 ## GitLab
 
@@ -1006,6 +1150,46 @@ State labels Curie manages, one at a time:
 A cancelled run removes every state label. When the pull request merges, the label is removed and the status comment ends with `Pull request merged: <url>`. The factory itself sends no status transition on any tracker, so Jira and GitLab status stays with your own automation; a closing keyword in the pull request (`Closes #<id>`) is the code host's own automation and may still close the issue. Curie never changes your `curie-factory` label.
 
 ## Local kind capacity and recovery
+
+### Kind node startup recovery
+
+If the first quickstart command stops at `Creating kind cluster` with kind's
+`could not find a log line that matches "Reached target ... Multi-User System"`
+error, the node may have failed before Kubernetes started. This is separate
+from Curie installation and GitHub App setup. On an affected Apple Silicon
+Docker Desktop host, the default kind v0.33.0 `kindest/node:v1.37.0` image
+failed even when `/bin/sh` was run directly, while the digest-pinned v1.36.1
+image below started. Check the failure on your host before selecting a recovery:
+
+```bash
+docker image inspect kindest/node:v1.37.0 --format '{{index .RepoDigests 0}} {{.Os}}/{{.Architecture}}'
+docker run --rm --entrypoint /bin/sh kindest/node:v1.37.0 -c 'printf node-started'
+docker version
+kind version
+```
+
+If the shell fails with `accessing a corrupted shared library`, the image
+cannot boot a kind node on that Docker runtime. Keep the same trial kubeconfig
+and context from [target preparation](#choose-the-target-and-run-the-command).
+Create the cluster with the image that started on the affected host, then pass
+its context explicitly to quickstart. For the GitHub path above:
+
+```bash
+kind create cluster --name "${CURIE_CONTEXT#kind-}" \
+  --image 'kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5'
+kubectl --context "$CURIE_CONTEXT" get nodes
+curie factory quickstart --repo "$CURIE_REPO" --context "$CURIE_CONTEXT" \
+  --namespace "$CURIE_NAMESPACE" --release "$CURIE_RELEASE"
+```
+
+For another tracker or code host, add `--context "$CURIE_CONTEXT"` to your
+original first quickstart command and preserve its other flags. If the default
+image's shell succeeds, inspect kind's node logs instead of assuming this image
+failure. Kind normally removes a failed node; reproduce with
+`kind create cluster --name "${CURIE_CONTEXT#kind-}" --retain` in the same
+trial kubeconfig, inspect its retained node with `docker ps -a` and
+`docker logs`, then delete only that trial cluster before retrying. Record the Docker
+and kind versions, image digest, and node log when reporting another failure.
 
 If an admitted issue stays queued or says it is waiting for sandbox capacity,
 inspect the trial context before changing the issue label:

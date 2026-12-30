@@ -1,7 +1,7 @@
 # Curie Architecture (as built)
 
-Curie (codename **Relay**) turns supported agents into co-workers, with
-Software Factory as the primary developer adoption path. Its shared platform
+Curie (codename **Relay**) turns supported agents into co-workers. A
+software development AI co-worker is the primary developer adoption path. The platform
 connects a workspace conversation to a versioned, sandboxed agent and a git
 push to an agent deployment. Slack is the primary conversation path. Discord
 has a separate adapter with manual deployment and interaction limits. The email
@@ -1260,8 +1260,9 @@ OTel Collector (OTLP gRPC 4317 / HTTP 4318)
   replies, and API/background work. Trace IDs, users, sessions, sandbox names,
   arbitrary paths, and error text are prohibited metric attributes.
 - **Langfuse OTLP ingest is HTTP-only.** The collector adapts trace traffic to
-  Langfuse over HTTP; no application speaks to it directly. Logs and metrics
-  remain explicit collector pipelines, whose production destinations are
+  Langfuse over HTTP. Eval results use their own authenticated write to
+  Langfuse. Logs and metrics remain explicit collector pipelines, whose
+  production destinations are
   supplied through supported collector values rather than application code.
   Collector config is at [`otel/collector-config.yaml`](otel/collector-config.yaml).
 - The API still reconstructs the Langfuse tool-call tree via `parentObservationId`
@@ -1291,8 +1292,8 @@ The UI is always backed by the live API — there is no fixture/demo world and n
 `isWired()` branch. Every view fetches from `apps/api` same-origin under `/api`
 (proxied by Vite; the API key resolves via [`apps/ui/src/api/config.ts`](apps/ui/src/api/config.ts)).
 
-- **Backed by the real API:** Agents/Fleet, Runs/Traces, Metrics, Logs, Cost, Versions, create/deploy, Evals, Approvals, and Memory are all wired to `apps/api`. [`apps/ui/src/views/wired/WiredVersions.tsx`](apps/ui/src/views/wired/WiredVersions.tsx) is a real view with its own rollback test ([`apps/ui/src/views/wired/WiredVersions.rollback.test.tsx`](apps/ui/src/views/wired/WiredVersions.rollback.test.tsx)). Connections is a real Slack-connect panel ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). Memory reuses the `WiredAgentMemory` panel behind an agent selector (`GET`/`PUT`/`DELETE /agents/{id}/memory`).
-- **Not-yet-wired surfaces are honest stubs, never demo data:** Usage and Settings render a `ComingSoon` placeholder ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). These stubs state plainly what is not wired yet rather than showing fictional data.
+- **Backed by the real API:** Overview, Agents/Fleet, Coworker, Memory, Evals, Approvals (with Cost and the kill switch), Versions, and create/deploy are all wired to `apps/api`. The console has no Traces, Logs, Metrics, or Usage views. [`apps/ui/src/views/wired/WiredVersions.tsx`](apps/ui/src/views/wired/WiredVersions.tsx) is a real view with its own rollback test ([`apps/ui/src/views/wired/WiredVersions.rollback.test.tsx`](apps/ui/src/views/wired/WiredVersions.rollback.test.tsx)). Connections is a real Slack-connect panel ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). Memory reuses the `WiredAgentMemory` panel behind an agent selector (`GET`/`PUT`/`DELETE /agents/{id}/memory`).
+- **Not-yet-wired surfaces are honest stubs, never demo data:** The Workspace section of Settings renders a `ComingSoon` placeholder ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). This stub states plainly what is not wired yet rather than showing fictional data.
 
 The former `acme-corp` fixture dataset and the `?state=N` / `?api=1` dual-world
 gate have been removed (#542). A single build serves the live product, and

@@ -51,10 +51,7 @@ class _FakeApi:
 
 
 def _client(api: _FakeApi) -> KubernetesSandboxClient:
-    client = KubernetesSandboxClient.__new__(KubernetesSandboxClient)
-    client._api = api  # type: ignore[attr-defined]
-    client._namespace = "test-ns"  # type: ignore[attr-defined]
-    return client
+    return KubernetesSandboxClient("test-ns", api=api)
 
 
 def _new_symbol(name: str) -> Any:

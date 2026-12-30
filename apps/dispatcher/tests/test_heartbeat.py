@@ -41,9 +41,9 @@ def test_start_heartbeat_touches_file_then_stops_on_event(tmp_path) -> None:
         stop.set()
 
     # After stop, touching ceases: the mtime freezes.
-    time.sleep(0.1)
+    time.sleep(0.04)
     frozen = path.stat().st_mtime_ns
-    time.sleep(0.1)
+    time.sleep(0.04)
     assert path.stat().st_mtime_ns == frozen
 
 

@@ -47,6 +47,7 @@ from .test_http_receiver_dispatch import (
     _duplicate_of,
     _notice_texts,
     _posted_texts,
+    _short_retry_config,
 )
 
 # Marks a field the synthetic event leaves out entirely.
@@ -265,10 +266,13 @@ def test_unavailable_direct_message_keeps_its_placeholder_and_replies_the_notice
     module = api()
     rig = HttpRig(_answering(503))
     body, _event = dm_native()
-    web = _deliver_selected(config, redis_client, rig, body, bindings=dm_bindings(module))
-    assert len(rig.requests) == 1 and _slot_sent(rig) == PLACEHOLDER_TS
+    cfg = _short_retry_config(config)
+    web = _deliver_selected(
+        cfg, redis_client, rig, body, bindings=dm_bindings(module), wait_retries=True,
+    )
+    assert len(rig.requests) >= 1 and _slot_sent(rig) == PLACEHOLDER_TS
     assert web.chat_postMessage.call_args_list == [
-        call(channel=DM_CHANNEL, thread_ts="1700.0004", text=config.placeholder_text),
+        call(channel=DM_CHANNEL, thread_ts="1700.0004", text=cfg.placeholder_text),
         call(channel=DM_CHANNEL, thread_ts="1700.0004", text=UNAVAILABLE_TEXT),
     ]
     web.chat_update.assert_not_called()

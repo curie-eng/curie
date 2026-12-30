@@ -909,6 +909,22 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../examples/dark-factory/runner.Dockerfile"),
     ),
     (
+        "pnpm-overlay/tar/package.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/tar/package.json"),
+    ),
+    (
+        "pnpm-overlay/tar/package-lock.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/tar/package-lock.json"),
+    ),
+    (
+        "pnpm-overlay/cross-spawn/package.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/cross-spawn/package.json"),
+    ),
+    (
+        "pnpm-overlay/cross-spawn/package-lock.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/cross-spawn/package-lock.json"),
+    ),
+    (
         "values.yaml",
         include_bytes!("../../examples/dark-factory/values.yaml"),
     ),

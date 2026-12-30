@@ -41,7 +41,7 @@ import hashlib
 import re
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
-from typing import Annotated, Literal, Self
+from typing import TYPE_CHECKING, Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import (
@@ -52,9 +52,10 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import RowMapping
-from sqlalchemy import text as sql_text
-from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
+
+if TYPE_CHECKING:
+    from sqlalchemy import RowMapping
+    from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession
 
 MAX_RULE_BYTES = 240
 MAX_ACCEPTED_PER_SCOPE = 16
@@ -431,6 +432,8 @@ async def select_memory_rules(
 
     if scope_kind not in SCOPE_KINDS or type(scope_key) is not str:
         raise InvalidRule("invalid_text")
+    from sqlalchemy import text as sql_text
+
     rows = (
         await session.execute(
             sql_text(
@@ -484,6 +487,8 @@ async def _settle_one(
     number: int | None = None,
 ) -> bool:
     to_state = next_state("candidate", event)
+    from sqlalchemy import text as sql_text
+
     changed = (
         await connection.execute(
             sql_text(
@@ -542,6 +547,8 @@ async def settle_lineage_candidates(
         raise ValueError("terminal publication lineage state is invalid")
     if not _SAFE_SCHEMA.fullmatch(schema):
         raise ValueError("memory rule schema is invalid")
+    from sqlalchemy import text as sql_text
+
     candidates = (
         (
             await connection.execute(

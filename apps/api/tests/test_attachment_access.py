@@ -518,6 +518,65 @@ async def direct_context(access: Any, **changes: Any) -> tuple[dict[str, str], d
 
 
 @pytest.mark.anyio
+async def test_attachment_upload_requires_bound_integrity_and_live_lazy_authority(
+    access: Any,
+) -> None:
+    import hashlib
+
+    from curie_api.attachment_access import catalog
+    from curie_api.connector_attachment_uploads import require_verified_attachment
+    from curie_api.models import AttachmentReference
+    from curie_connector_auth import ProofRefused
+    from curie_internal.keyspace import sandbox_route_key, watched_turns_key
+    from sqlalchemy import select
+
+    client, valkey = access["client"], access["valkey"]
+    agent_id = uuid.UUID(access["aid"])
+    data = registration(access["aid"])
+    result = await client.post(INTERNAL + "/register", json=data, headers=worker())
+    assert result.status_code == 200
+    await direct_context(access)
+    settings = get_settings()
+    claim = "sample-attachment-claim"
+    route = sandbox_route_key(settings.attachment_sandbox_key_prefix, THREAD)
+    route_state = json.loads(await valkey.get(route))
+    await valkey.set(route, json.dumps({**route_state, "claim_name": claim}))
+    watches = watched_turns_key(settings.worker_key_prefix)
+    lease_key = f"{settings.worker_key_prefix}:test-lease"
+    await valkey.set(lease_key, "worker-owner")
+    await valkey.hset(
+        watches,
+        claim,
+        json.dumps(
+            {
+                "thread_key": THREAD,
+                "event_id": data["event_id"],
+                "owner": "worker-owner",
+                "lease_key": lease_key,
+            }
+        ),
+    )
+    accepted = hashlib.sha256(b"inbound bytes").hexdigest()
+    modified = hashlib.sha256(b"different bytes").hexdigest()
+    kwargs = {"agent_id": agent_id, "claim": claim}
+    async with access["sessions"]() as db:
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+        row = await db.scalar(
+            select(AttachmentReference).where(AttachmentReference.agent_id == agent_id)
+        )
+        assert row is not None
+        await catalog.bind_integrity(db, row, version=row.version, digest=accepted, size=13)
+        await db.commit()
+        await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=modified, **kwargs)
+        await valkey.set(route, json.dumps({**route_state, "claim_name": "moved-claim"}))
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+
+
+@pytest.mark.anyio
 async def test_scope_pagination_successor_and_live_binding_fences(access: Any) -> None:
     from sqlalchemy import update
 

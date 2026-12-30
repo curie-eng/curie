@@ -61,21 +61,29 @@ from curie_api.schemas.workitems import (
     WorkItemRequestOut,
     WorkItemStageOut,
     WorkItemTrackerOut,
+    WorkItemWorkTypeOut,
 )
 
 from . import factory_decisions, memory_rules_admission
 from .config import Settings
 from .factory_autonomy import AutonomyLevel
 from .factory_autonomy_levels import LEVELS
-from .factory_notices import start_failed_sentence
+from .factory_notices import (
+    is_waiting_on_answers,
+    outstanding_question_rounds,
+    questions_asked_completion,
+    start_failed_sentence,
+)
+from .factory_progress import VERIFICATION_PREFLIGHT_PHASE
 from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
-    Agent,
     Approval,
+    CoworkerWorkType,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
     FactoryCiObservation,
     FactoryMaintenanceEvent,
+    FactoryScheduledItem,
     FactoryStatusComment,
     Publication,
     ThreadPublicationLineage,
@@ -382,6 +390,7 @@ def derive_outcome(
     issue_url: str,
     observation: FactoryCiObservation | None = None,
     memory_rule_numbers: Sequence[int] = (),
+    question_round_outstanding: bool = False,
 ) -> WorkItemOutcomeOut:
     """Derive one operator view. Pure: no I/O. ``ci`` is left null.
 
@@ -469,9 +478,22 @@ def derive_outcome(
         if lineage is not None and lineage.pr_number is not None
         else None
     )
+    latest_req = ordered[-1] if ordered else None
+    waiting_on_people = (
+        latest_req is not None
+        and state not in {"cancelled", "failed", "expired"}
+        and is_waiting_on_answers(
+            latest_req.status,
+            latest_req.terminal_cause,
+            item.cancelled_at,
+            round_outstanding=question_round_outstanding,
+        )
+    )
     return WorkItemOutcomeOut(
         id=item.id,
         agent_id=item.agent_id,
+        origin="selected" if item.trigger_label is not None else "unknown",
+        origin_workflow_id=None,
         tracker=WorkItemTrackerOut(
             kind=item.tracker_kind,
             host=item.tracker_host,
@@ -542,6 +564,7 @@ def derive_outcome(
         memory_rules=memory_rules_admission.metadata(item, memory_rule_numbers),
         automatic_retries_used=item.automatic_retries_used,
         automatic_retry_limit=AUTOMATIC_RETRY_LIMIT,
+        waiting_on_people=waiting_on_people,
     )
 
 
@@ -644,6 +667,23 @@ async def _views(
         return []
     now = (await session.execute(select(func.now()))).scalar_one()
     ids = [item.id for item in items]
+    scheduled: dict[uuid.UUID, FactoryScheduledItem] = {}
+    for scheduled_row in (
+        await session.scalars(
+            select(FactoryScheduledItem).where(FactoryScheduledItem.work_item_id.in_(ids))
+        )
+    ).all():
+        assert scheduled_row.work_item_id is not None
+        scheduled[scheduled_row.work_item_id] = scheduled_row
+    work_type_rows: dict[uuid.UUID, CoworkerWorkType] = {}
+    work_type_ids = {item.work_type_id for item in items if item.work_type_id is not None}
+    if work_type_ids:
+        for loaded in (
+            await session.scalars(
+                select(CoworkerWorkType).where(CoworkerWorkType.id.in_(work_type_ids))
+            )
+        ).all():
+            work_type_rows[loaded.id] = loaded
     requests: dict[uuid.UUID, list[ExecutionRequest]] = defaultdict(list)
     for req in (
         await session.scalars(
@@ -784,6 +824,14 @@ async def _views(
             )
         )
     pinned_rules = await memory_rules_admission.rule_numbers(session, ids)
+    question_candidates = [
+        (item.id, latest[item.id].id)
+        for item in items
+        if item.cancelled_at is None
+        and item.id in latest
+        and questions_asked_completion(latest[item.id].status, latest[item.id].terminal_cause)
+    ]
+    outstanding_rounds = await outstanding_question_rounds(session, question_candidates)
     views = []
     for item in items:
         item_requests = requests.get(item.id, [])
@@ -814,7 +862,26 @@ async def _views(
             issue_url=tracker_issue_url(settings, item.tracker_issue, item.repository),
             observation=observations.get(current_request.id) if current_request else None,
             memory_rule_numbers=pinned_rules.get(item.id, ()),
+            question_round_outstanding=item.id in outstanding_rounds,
         )
+        origin = scheduled.get(item.id)
+        if origin is not None:
+            view.origin = "ci_signal"
+            view.origin_workflow_id = origin.wrapper_workflow_id
+        view.team_id = item.team_id
+        view.autonomy_level_at_intake = item.autonomy_level_at_intake
+        if item.work_type_id is not None and item.work_type_source in (
+            "admitted",
+            "derived_backfill",
+        ):
+            work_type = work_type_rows.get(item.work_type_id)
+            if work_type is not None and work_type.team_id == item.team_id:
+                view.work_type = WorkItemWorkTypeOut(
+                    id=work_type.id,
+                    slug=work_type.slug,
+                    name=work_type.name,
+                    source=cast(Literal["admitted", "derived_backfill"], item.work_type_source),
+                )
         view.title = _title(comments[item.id], sequences)
         view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
@@ -853,7 +920,14 @@ def _progress(
     slots = view.stages if view.staged else view.phases
     return WorkItemProgressOut(
         current=view.current,
-        note=next((report.note for report in reversed(reports) if report.note), None),
+        note=next(
+            (
+                report.note
+                for report in reversed(reports)
+                if report.phase != VERIFICATION_PREFLIGHT_PHASE and report.note
+            ),
+            None,
+        ),
         stages=[
             WorkItemStageOut(
                 id=slot.id,
@@ -872,10 +946,19 @@ async def load_outcomes(
     agent_id: uuid.UUID | None,
     limit: int,
     settings: Settings,
+    tenant_id: uuid.UUID | None = None,
 ) -> tuple[list[WorkItemOutcomeOut], bool]:
-    """Newest-updated first; fetches ``limit + 1`` to report truncation."""
+    """Newest-updated first; fetches ``limit + 1`` to report truncation.
+
+    When ``tenant_id`` is set (a principal-bound console session), rows are
+    filtered in SQL by ``WorkItem.tenant_id == tenant_id`` before any limit or
+    projection runs, excluding both other tenants' items and legacy rows whose
+    ``tenant_id`` is NULL.
+    """
 
     query = select(WorkItem).order_by(WorkItem.updated_at.desc(), WorkItem.id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
     if agent_id is not None:
         query = query.where(WorkItem.agent_id == agent_id)
     items = list((await session.scalars(query.limit(limit + 1))).all())
@@ -890,29 +973,30 @@ async def load_outcome(
     *,
     agent_id: uuid.UUID | None,
     settings: Settings,
-    principal_tenant_id: uuid.UUID | None,
+    tenant_id: uuid.UUID | None = None,
+    include_decision: bool = True,
 ) -> tuple[WorkItemOutcomeOut, WorkItem, ThreadPublicationLineage | None] | None:
-    """None when missing OR scoped to another agent, so both 404 identically.
+    """None when missing, scoped to another agent, or outside ``tenant_id``, so
+    all three 404 identically without loading or projecting any related rows.
 
-    ``principal_tenant_id`` is the tenant of the principal-bound console
-    session reading, None for the platform key or a session bound to no
-    principal. A principal sees the decision (ADR 0299) only on an agent of
-    its own tenant, the rule the decision route applies; every other field is
-    unchanged.
+    ``tenant_id`` is the tenant of a principal-bound console session, or None
+    for the platform key and login-code console sessions. Filtering in SQL on
+    ``WorkItem.tenant_id == tenant_id`` excludes both foreign-tenant rows and
+    legacy ``tenant_id IS NULL`` rows before ``_views`` or decision reads run.
     """
 
-    item = await session.get(WorkItem, work_item_id)
-    if item is None or (agent_id is not None and item.agent_id != agent_id):
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
+    if agent_id is not None:
+        query = query.where(WorkItem.agent_id == agent_id)
+    item = await session.scalar(query)
+    if item is None:
         return None
     ((view, lineage),) = await _views(session, [item], settings)
-    if principal_tenant_id is not None:
-        agent_tenant = await session.scalar(
-            select(Agent.tenant_id).where(Agent.id == item.agent_id)
-        )
-        if agent_tenant is None or agent_tenant != principal_tenant_id:
-            return view, item, lineage
-    found = await factory_decisions.decision_view(session, item.id)
-    view.decision = None if found is None else decision_out(found)
+    if include_decision:
+        found = await factory_decisions.decision_view(session, item.id)
+        view.decision = None if found is None else decision_out(found, view.tracker.url)
     return view, item, lineage
 
 
@@ -923,7 +1007,7 @@ def _level_out(level: AutonomyLevel) -> FactoryDecisionLevelOut:
     )
 
 
-def decision_out(view: factory_decisions.DecisionView) -> WorkItemDecisionOut:
+def decision_out(view: factory_decisions.DecisionView, issue_url: str) -> WorkItemDecisionOut:
     """The console's view of one decision: an allowlist that never carries the
     evidence, the approved paths or the patch digest."""
 
@@ -941,6 +1025,11 @@ def decision_out(view: factory_decisions.DecisionView) -> WorkItemDecisionOut:
         )
     return WorkItemDecisionOut(
         id=view.id,
+        url=(
+            f"{issue_url}#issuecomment-{view.github_comment_id}"
+            if view.github_comment_state == "posted" and view.github_comment_id
+            else None
+        ),
         reference=view.reference,
         question_version=view.question_version,
         state=view.state,

@@ -43,6 +43,7 @@ from curie_api.forges.errors import (
     Unsupported,
 )
 from curie_api.forges.github import ci
+from curie_api.forges.github.transport import ForbiddenClassification, classify_github_403
 from curie_api.forges.ports import MarkedComments
 from curie_api.forges.retarget import retarget_checked
 from curie_api.forges.types import (
@@ -318,11 +319,7 @@ def _latest_ci_entries(
                     return False
         return later(candidate, earlier)
 
-    return [
-        entry
-        for entry in entries
-        if not any(supersedes(other, entry) for other in entries)
-    ]
+    return [entry for entry in entries if not any(supersedes(other, entry) for other in entries)]
 
 
 def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedCheck, ...]:
@@ -479,6 +476,7 @@ def _log_refusal(
     *,
     operation: str = "",
     diagnostics: bool = True,
+    forbidden: ForbiddenClassification | None = None,
 ) -> None:
     """Keep GitHub's diagnostics for an operator (#4159) without carrying them
     across the port: the status, request id and a clipped ``message``.
@@ -486,7 +484,9 @@ def _log_refusal(
     ``diagnostics`` is false for a read whose refusal must not put a response
     body or request header into a log (#5222); only the method, the named
     operation and the status are then recorded, and neither the repository path
-    nor any response text can reach an operator-facing log.
+    nor any response text can reach an operator-facing log. For HTTP 403, fixed
+    classification flags are also logged without leaking arbitrary headers or
+    body text.
 
     https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
     """
@@ -500,6 +500,25 @@ def _log_refusal(
             raw = None
         message = redact_text(raw.strip()[:200]) if isinstance(raw, str) else ""
         request_id = response.headers.get("X-GitHub-Request-Id") or ""
+    if forbidden is not None:
+        logger.warning(
+            "GitHub code host call refused method=%s operation=%s status=%s "
+            "request_id=%s message=%s outcome=%s has_request_id=%s "
+            "has_retry_after=%s ratelimit_exhausted=%s has_json_message=%s "
+            "content_type=%s",
+            method,
+            operation,
+            response.status_code,
+            request_id,
+            message,
+            forbidden.reason,
+            forbidden.has_request_id,
+            forbidden.has_retry_after,
+            forbidden.ratelimit_exhausted,
+            forbidden.has_json_message,
+            forbidden.content_type,
+        )
+        return
     logger.warning(
         "GitHub code host call refused method=%s operation=%s status=%s request_id=%s message=%s",
         method,
@@ -673,13 +692,19 @@ class GitHubCodeHost:
             raise Unavailable("github_error") from None
         if response.status_code in ok:
             return response
-        _log_refusal(method, response, operation=operation, diagnostics=diagnostics)
-        if response.status_code == 401:
-            raise Unauthorized("github_unauthorized")
         if response.status_code == 403:
-            # A rate-limited request is a 403 with an exhausted budget.
-            if response.headers.get("x-ratelimit-remaining") == "0":
+            classification = classify_github_403(response)
+            _log_refusal(
+                method,
+                response,
+                operation=operation,
+                diagnostics=diagnostics,
+                forbidden=classification,
+            )
+            if classification.reason == "github_rate_limited":
                 raise Unavailable("github_rate_limited")
+            if classification.reason == "github_error":
+                raise Unavailable("github_error")
             # Name the read GitHub refused (#5222); a bare reason stays generic.
             # The clipped message is for the status comment. ``diagnostics``
             # still decides whether the log records it.
@@ -687,6 +712,9 @@ class GitHubCodeHost:
                 _FORBIDDEN_OPERATIONS.get(operation, "github_forbidden"),
                 provider_message=_github_message(response),
             )
+        _log_refusal(method, response, operation=operation, diagnostics=diagnostics)
+        if response.status_code == 401:
+            raise Unauthorized("github_unauthorized")
         if response.status_code == 404:
             raise NotFound("github_not_found")
         if response.status_code == 429:
@@ -1034,6 +1062,16 @@ class GitHubCodeHost:
             else PullRequestState.OPEN
         )
         title, body = payload.get("title"), payload.get("body")
+        raw_labels = payload.get("labels")
+        labels = (
+            tuple(
+                item["name"]
+                for item in raw_labels
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            )
+            if isinstance(raw_labels, list)
+            else ()
+        )
         return PullRequest(
             ref=PullRequestRef(repository, str(number)),
             head_sha=head_sha.lower(),
@@ -1046,6 +1084,7 @@ class GitHubCodeHost:
             draft=payload.get("draft") is True,
             conflicted=conflicted(payload),
             updated_at=_timestamp(payload.get("updated_at")),
+            labels=labels,
             node_id=payload["node_id"] if isinstance(payload.get("node_id"), str) else None,
         )
 
@@ -1232,14 +1271,47 @@ class GitHubCodeHost:
         )
         return self._pull_request(repository, payload, require_sides=True)
 
+    async def _pinned_installation_token(self, repository: RepositoryRef) -> str:
+        """A Bearer token minted for this repository's pinned App installation.
+
+        Unlike ``_token``, no operator token is accepted: the installation
+        stored at admission must still own the repository, revalidated by
+        discovery on every mint (#6416).
+        """
+
+        installation_id = self._installations.get(repository.path.casefold())
+        if installation_id is None:
+            raise Unauthorized("installation_refused")
+        try:
+            found_id, token = await run_in_threadpool(
+                self._credentials.fresh_installation_token,
+                repository.path,
+                installation_id,
+            )
+        except GitHubInstallationRefused:
+            raise Unauthorized("installation_refused") from None
+        except GitHubAppError:
+            raise Unavailable("installation_credential_unavailable") from None
+        if found_id != installation_id:
+            raise Unauthorized("installation_refused")
+        return f"Bearer {token}"
+
     async def add_pull_request_labels(
-        self, pull_request: PullRequestRef, labels: Sequence[str]
+        self, pull_request: PullRequestRef, labels: Sequence[str], *, pinned: bool = False
     ) -> None:
         repository = pull_request.repository
+        if pinned:
+            if repository.kind != self.kind or repository.host != self.host:
+                raise NotFound("repository")
+            if not pull_request.number.isdigit():
+                raise NotFound("pull_request_number_invalid")
+            token = await self._pinned_installation_token(repository)
+        else:
+            token = await self._token(repository.path)
         await self._send(
             "POST",
             f"{self._repo(repository.path)}/issues/{int(pull_request.number)}/labels",
-            token=await self._token(repository.path),
+            token=token,
             body={"labels": list(labels)},
         )
 

@@ -94,6 +94,7 @@ def test_a_legacy_binding_serializes_instead_of_failing(
             "address": LEGACY_ADDRESS,
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]

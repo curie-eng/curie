@@ -30,7 +30,7 @@ def _read(path: Path) -> Any:
 
 
 def mint_claim_upload_tokens(
-    signing_key: str, *, bundle: Path | None, endpoints: ConnectorEndpointBinding | None
+    signing_key: str, *, claim: str, bundle: Path | None, endpoints: ConnectorEndpointBinding | None
 ) -> dict[str, str]:
     if endpoints is None or not any(e.upload_url for e in endpoints.connectors.values()):
         return {}
@@ -48,10 +48,13 @@ def mint_claim_upload_tokens(
             raise ValueError("connector upload deploy targets are invalid")
         declared = restrict_connectors(declared, connectors_for_agent(targets, endpoints.agent))
     exp = int(time.time()) + UPLOAD_TOKEN_TTL_SECONDS
-    return {
-        name: mint_upload(signing_key, agent=endpoints.agent, connector=name, exp=exp)
-        for name, spec in declared.connectors.items()
-        if spec.is_hosted
-        and name in endpoints.connectors
-        and endpoints.connectors[name].upload_url is not None
-    }
+    tokens: dict[str, str] = {}
+    for name, spec in declared.connectors.items():
+        endpoint = endpoints.connectors.get(name)
+        if not spec.is_hosted or endpoint is None or endpoint.upload_url is None:
+            continue
+        tokens[name] = mint_upload(signing_key, agent=endpoints.agent, connector=name, exp=exp)
+        tokens[f"attachment_upload:{name}"] = mint_upload(
+            signing_key, agent=endpoints.agent, connector=name, exp=exp, claim=claim
+        )
+    return tokens

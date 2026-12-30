@@ -31,6 +31,7 @@ from curie_api.identity.http_transport import (
     HttpIdentityObservation,
     ProviderBearer,
 )
+from curie_api.identity.source_authenticator import SourceRegistrationV1
 from curie_api.main import create_app
 from curie_api.models import (
     AgentChannel,
@@ -98,12 +99,18 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
     harness = _transport_harness()
     stop, ready = threading.Event(), threading.Event()
     provider = SimpleNamespace(
-        member=True, requests=[], responses=[], errors=[], during_lookup=None,
+        member=True, subject=SUBJECT, account_status="active", requests=[], responses=[],
+        errors=[], during_lookup=None, directory={},
     )
 
     async def serve() -> None:
         """@spec HTTP-INVOCATION-EXECUTION-12: all external observations are synthetic."""
+        from concurrent.futures import ThreadPoolExecutor
+
         rig = harness.Rig(tmp_path)
+        # A private pool so a held lookup does not block this loop, and so the
+        # pool is joined before the transport rig checks for surviving threads.
+        hold_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="synthetic-lookup-hold")
         try:
             server_tls, provider.tls = rig.certificates()
             assert provider.tls.verify_mode == ssl.CERT_REQUIRED and provider.tls.check_hostname
@@ -114,7 +121,11 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                 request = json.loads(raw)
                 if provider.during_lookup is not None:
                     # Lookups run outside SQL, where another writer may commit meanwhile.
-                    joined(provider.during_lookup)
+                    # The callback must not block this event loop: a second lookup
+                    # has to enter while the first is still inside the callback.
+                    await asyncio.get_running_loop().run_in_executor(
+                        hold_pool, provider.during_lookup,
+                    )
                 assert first == b"POST /lookup HTTP/1.1"
                 assert headers["authorization"] == "Bearer " + BEARER
                 assert "cookie" not in headers
@@ -123,27 +134,42 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
                 response.update(copy.deepcopy(request))
                 stamp = (datetime.now(UTC) - timedelta(milliseconds=20)).isoformat()
                 observation = {"as_of": stamp, "max_source_lag_ms": 5}
+                subject, groups = provider.directory.get(
+                    request["scope"]["sender"]["native_id"],
+                    (provider.subject, [GROUP if provider.member else "SyntheticOtherGroup"]),
+                )
                 response.update(
                     outcome="resolved",
                     sender_kind="human",
                     identity={
                         "issuer": request["scope"]["expected_issuer"],
-                        "subject": SUBJECT,
+                        "subject": subject,
                         "kind": "human",
-                        "account_status": "active",
+                        "account_status": provider.account_status,
                     },
                     identity_observation=observation,
                     membership={
                         "complete": True,
                         "groups": [
-                            {
-                                "issuer": request["scope"]["expected_issuer"],
-                                "id": GROUP if provider.member else "SyntheticOtherGroup",
-                            },
+                            {"issuer": request["scope"]["expected_issuer"], "id": group}
+                            for group in groups
                         ],
                         "observation": observation,
                     },
                 )
+                if provider.account_status != "active":
+                    response["outcome"] = "inactive"
+                    response["membership"] = None
+                sender_kind = getattr(provider, "sender_kind", None)
+                if sender_kind is not None:
+                    response["sender_kind"] = sender_kind
+                    if response.get("identity") is not None:
+                        response["identity"]["kind"] = sender_kind
+                if getattr(provider, "outcome_override", None) == "unresolved":
+                    response["outcome"] = "unresolved"
+                    response["identity"] = None
+                    response["membership"] = None
+                    response["sender_kind"] = sender_kind or "service"
                 provider.requests.append(request)
                 provider.responses.append(copy.deepcopy(response))
                 writer.write(harness.wire(json.dumps(response).encode()))
@@ -155,6 +181,7 @@ def synthetic_provider(tmp_path: Path) -> Iterator[SimpleNamespace]:
             while not stop.is_set():
                 await asyncio.sleep(0.01)
         finally:
+            hold_pool.shutdown(wait=True, cancel_futures=True)
             await rig.cleanup()
 
     def start() -> None:
@@ -197,7 +224,7 @@ def _runtime_api() -> ModuleType:
 
 def _scope(
     endpoint: str, *, grid: bool = False, adopt_identity: bool = True,
-    allowed_callers: list[str] | None = None,
+    allowed_callers: list[str] | None = None, migrate_invocation: bool = True,
 ) -> dict[str, Any]:
     """@spec HTTP-INVOCATION-EXECUTION-4/5/15/21: real adopted scope, no legacy projections."""
     account = GRID_WORKSPACE if grid else ACCOUNT
@@ -285,7 +312,7 @@ def _scope(
                 change=change(
                     tenant,
                     agent,
-                    operation="migrate_role",
+                    operation="migrate_role" if migrate_invocation else "set_filter",
                     filter={
                         "entries": [
                             {"kind": "issuer_group", "group": {"issuer": ISSUER, "id": GROUP}}
@@ -299,7 +326,12 @@ def _scope(
     return scope
 
 
-def _runtime(module: ModuleType, scope: dict[str, Any]) -> Any:
+def _runtime(
+    module: ModuleType,
+    scope: dict[str, Any],
+    *,
+    source_authenticators: tuple[SourceRegistrationV1, ...] = (),
+) -> Any:
     """@spec HTTP-INVOCATION-EXECUTION-1/15: explicit operator registrations only."""
     providers = build_provider_credential_registry(
         ((scope["configuration"], ProviderBearer(BEARER)),)
@@ -325,6 +357,7 @@ def _runtime(module: ModuleType, scope: dict[str, Any]) -> Any:
         ((registration, scope["receiver_key"]),),
         (("synthetic-context", 1, scope["context_key"]),),
         signing_key=("synthetic-context", 1),
+        source_authenticators=source_authenticators,
     )
 
 
@@ -350,7 +383,9 @@ def _credential(client: TestClient, scope: dict[str, Any]) -> str:
     return token
 
 
-def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str]:
+def _submission(
+    scope: dict[str, Any], *, author: str = SENDER, **proof_changes: Any,
+) -> tuple[bytes, str]:
     """@spec HTTP-INVOCATION-EXECUTION-2/3: proof binds exact submitted bytes."""
     body = json.dumps(
         {
@@ -359,7 +394,7 @@ def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str
             "adapter": scope["adapter"],
             "delivery_id": "synthetic-event-" + uuid.uuid4().hex,
             "conversation_id": scope["address"] + ":synthetic-thread",
-            "author": SENDER,
+            "author": author,
             "text": "Synthetic member invocation",
             "reply_ref": "",
             "attachments": [],
@@ -381,7 +416,7 @@ def _submission(scope: dict[str, Any], **proof_changes: Any) -> tuple[bytes, str
         body_sha256=hashlib.sha256(body).hexdigest(),
         slack=codec.ReceiverSlackEvidenceV1(
             delivery="app_mention",
-            user_id=SENDER,
+            user_id=author,
             event_user_team=None,
             event_team=ACCOUNT,
             interaction_user_team_id=None,
@@ -616,6 +651,83 @@ def test_operator_adopts_and_filters_real_tls_membership(
             assert refused_approval.json() == {"detail": "unsupported_approval"}
         assert identity_client.close_status().state == "closed"
     finally:
+        keys = _keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
+
+
+def test_admitted_burst_is_enqueued_and_a_full_bound_is_not(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace,
+) -> None:
+    """Six concurrent turns enqueue. Two held lookups both enqueue; the overflow does not."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    provider = synthetic_provider
+    scope = _scope(provider.url)
+    # Shorter than one exchange, so a turn waiting behind two held lookups
+    # is refused for capacity while those lookups can still finish.
+    identity_client = HttpIdentityClient(
+        tls_context=provider.tls, admission_wait_seconds=0.3,
+    )
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=_runtime(_runtime_api(), scope),
+            http_identity_client=identity_client,
+        )) as client:
+            token = _credential(client, scope)
+
+            def post_one() -> Any:
+                return _post(client, token, *_submission(scope))
+
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                admitted = list(pool.map(lambda _index: post_one(), range(6)))
+            bodies = [(response.status_code, response.text) for response in admitted]
+            assert all(code == 200 for code, _text in bodies), bodies
+            assert all(response.json()["stream_id"] for response in admitted)
+            assert valkey.xlen(runs_stream) == 6
+            queued = valkey.xrange(runs_stream)
+
+            # Both provider callbacks must be inside the hold together. A barrier
+            # of two does that without blocking the provider event loop.
+            entered = threading.Barrier(2)
+            both_inside = threading.Event()
+            release = threading.Event()
+
+            def hold_two() -> None:
+                entered.wait(timeout=5)
+                both_inside.set()
+                release.wait(5)
+
+            def release_after_both() -> None:
+                # Both callbacks are in the provider. Stay past the 0.3s
+                # admission wait so the overflow is refused, then let both enqueue.
+                if not both_inside.wait(timeout=5):
+                    release.set()
+                    return
+                threading.Event().wait(0.5)
+                release.set()
+
+            provider.during_lookup = hold_two
+            releaser = threading.Thread(target=release_after_both)
+            releaser.start()
+            try:
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    busy = list(pool.map(lambda _index: post_one(), range(3)))
+            finally:
+                release.set()
+                releaser.join(5)
+            holders = [response for response in busy if response.status_code == 200]
+            refused = [response for response in busy if response.status_code == 503]
+            assert len(holders) == 2, [(response.status_code, response.text) for response in busy]
+            assert len(refused) == 1, [(response.status_code, response.text) for response in busy]
+            assert refused[0].json() == {"detail": "identity_admission_unavailable"}
+            assert all(response.json()["stream_id"] for response in holders)
+            assert valkey.xlen(runs_stream) == 8
+            assert valkey.xrange(runs_stream)[:6] == queued
+    finally:
+        provider.during_lookup = None
         keys = _keys(valkey, scope["binding"])
         if keys:
             valkey.delete(*keys)

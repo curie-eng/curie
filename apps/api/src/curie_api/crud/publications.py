@@ -14,6 +14,7 @@ from curie_api.schemas.channels import BUILTIN_CLUSTER_MESSAGE_ADAPTER
 from curie_api.schemas.publications import PublicationCreate
 
 from .. import factory_decisions, factory_publication_scope
+from ..approval_status_outbox import enqueue_approval_status
 from ..config import get_settings
 from ..factory_conflict_authority import (
     ConflictAuthorityMismatch,
@@ -85,7 +86,7 @@ async def _adopt_publication_replay(
         and (data.work_item_request_id is None or data.work_item_runtime_epoch is None)
     ):
         raise PublicationReplayConflict("publication replay has a different execution request")
-    deployment = await get_deployment(session, data.deployment_id)
+    deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     review_origin = await session.scalar(
@@ -176,7 +177,7 @@ async def _require_current_publication_workspace(
     """Authorize the request against current deployment and thread policy."""
 
     if deployment is None:
-        deployment = await get_deployment(session, data.deployment_id)
+        deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     thread_workspace = await get_thread_workspace(
@@ -479,7 +480,7 @@ async def create_publication(
         data,
         conversation_id=workspace_conversation_id,
     )
-    agent = await get_agent(session, deployment.agent_id)
+    agent = await get_agent(session, deployment.agent_id, tenant_id=None)
     if agent is None:
         raise LookupError("agent not found")
     auto = agent.publication_policy == POLICY_AUTO
@@ -504,6 +505,13 @@ async def create_publication(
 
     if record_scope is not None:
         await record_scope(deployment.agent_id, workspace_conversation_id)
+    conversations = fence_key_forms(workspace_conversation_id)
+    await factory_publication_scope.lock_scope_agent(
+        session,
+        agent_id=deployment.agent_id,
+        conversations=conversations,
+        request_id=data.work_item_request_id,
+    )
     owned_request = await _refuse_fenced_work_item(
         session,
         agent_id=deployment.agent_id,
@@ -520,7 +528,7 @@ async def create_publication(
         session,
         request=owned_request,
         agent_id=deployment.agent_id,
-        conversations=fence_key_forms(workspace_conversation_id),
+        conversations=conversations,
         base_sha=data.base_sha,
         patch=patch,
     )
@@ -567,6 +575,7 @@ async def create_publication(
                 data.reply_channel,
                 agent_id=deployment.agent_id,
                 for_update=True,
+                tenant_id=agent.tenant_id,
             )
         except AmbiguousRoute:
             binding = None
@@ -844,15 +853,23 @@ async def create_publication(
                 },
             )
         )
-    if owned_request is not None:
-        # Lock waits above can outlast the lease, so recheck the database
-        # clock last. The request row stays locked FOR UPDATE since the fence.
-        try:
-            await _require_new_publication_runtime(session, owned_request)
-        except PublicationAuthorityExpired:
-            await session.rollback()
-            raise
     try:
+        if auto:
+            # Created already decided: the decision is the approval's first
+            # owed status update on a reply wire 1.6 route (ADR 0309). Its
+            # flush is the first write a racing delivery can collide on, so it
+            # sits under the same replay arbitration as the commit.
+            await session.flush()
+            await enqueue_approval_status(session, approval.id, approval_state="approved")
+        if owned_request is not None:
+            # Lock waits above, the writes just made included, can outlast the
+            # lease, so recheck the database clock last, right before commit.
+            # The request row stays locked FOR UPDATE since the fence.
+            try:
+                await _require_new_publication_runtime(session, owned_request)
+            except PublicationAuthorityExpired:
+                await session.rollback()
+                raise
         await session.commit()
     except IntegrityError as exc:
         # The dedupe key and active-revision indexes arbitrate deliveries that

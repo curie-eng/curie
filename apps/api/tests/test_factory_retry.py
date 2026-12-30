@@ -237,7 +237,9 @@ def _agent(api: TestClient, auth_headers: dict[str, str]) -> uuid.UUID:
     return uuid.UUID(created.json()["id"])
 
 
-def _admit(api: TestClient, agent_id: uuid.UUID, issue: int) -> Ref:
+def _admit(
+    api: TestClient, agent_id: uuid.UUID, issue: int, *, code_host_installation_id: int = 202
+) -> Ref:
     admitted = api.post(
         "/v1/internal/work-items/admissions",
         json={
@@ -258,7 +260,7 @@ def _admit(api: TestClient, agent_id: uuid.UUID, issue: int) -> Ref:
                 "project_id": "101",
                 "path": REPO,
             },
-            "code_host_installation_id": 202,
+            "code_host_installation_id": code_host_installation_id,
             "objective": OBJECTIVE,
             "requester": REQUESTER,
             "request_id": str(uuid.uuid4()),

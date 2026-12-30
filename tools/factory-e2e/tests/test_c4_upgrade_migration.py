@@ -33,6 +33,12 @@ from urllib.request import Request, urlopen
 
 import pytest
 import yaml
+from c4_candidate_artifacts import (
+    containerd_image_references,
+    require_supplied_cli_or_cargo,
+    supplied_candidate_cli,
+    supplied_candidate_images,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 REPOSITORY = "acme-corp/acme-bot"
@@ -469,6 +475,9 @@ class _Candidate:
         self.old_chart = self.assets / "curie-0.12.5.tgz"
         self.env = dict(os.environ)
         self.images: dict[str, str] = {}
+        self.owned_images: list[str] = []
+        self.reused_images = False
+        self.copied_source = False
         self.image_ids: dict[str, str] = {}
         self.image_descriptors: dict[str, dict[str, str]] = {}
         self.old_images: dict[str, str] = {}
@@ -534,7 +543,13 @@ class _Candidate:
 
     def prepare(self) -> None:
         __tracebackhide__ = True
-        for executable in ("cargo", "docker", "kind", "helm", "kubectl", "openssl", "git"):
+        prebuilt_cli = supplied_candidate_cli()
+        prebuilt_images = supplied_candidate_images(("api", "worker", "ui", "runner"))
+        required_executables = (
+            "docker", "kind", "helm", "kubectl", "openssl", "git",
+            *require_supplied_cli_or_cargo(prebuilt_cli),
+        )
+        for executable in required_executables:
             if shutil.which(executable) is None:
                 raise RuntimeError(f"required executable unavailable: {executable}")
         hosted_ci = (
@@ -575,6 +590,8 @@ class _Candidate:
         paths = self.command(
             "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"
         ).stdout.split("\0")
+        need_source_copy = prebuilt_cli is None or prebuilt_images is None
+        self.copied_source = need_source_copy
         digest = hashlib.sha256()
         for relative in sorted(set(paths) - {""}):
             path = ROOT / relative
@@ -586,30 +603,44 @@ class _Candidate:
                 continue
             data = path.read_bytes()
             digest.update(relative.encode() + b"\0" + hashlib.sha256(data).digest())
-            destination = self.source / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
+            if need_source_copy:
+                destination = self.source / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+        if not need_source_copy:
+            self.source = ROOT
         self.source_digest = digest.hexdigest()
         chart = yaml.safe_load((self.source / "charts/curie/Chart.yaml").read_text())
         self.target = str(chart["version"])
-        build_env = dict(self.env)
-        build_env["CARGO_TARGET_DIR"] = str(ROOT / ".projects/4628/cargo-target")
-        self.command(
-            "cargo", "build", "--locked", "--manifest-path", str(self.source / "cli/Cargo.toml"),
-            "--bin", "curie", env=build_env, timeout=2400,
-        )
-        shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "debug/curie", self.binary)
-        for component in ("api", "worker", "ui", "runner"):
-            image = f"curie-c4-{component}:{self.run_id}"
-            self.images[component] = image
-            dockerfile = (
-                "runner/Dockerfile" if component == "runner" else f"apps/{component}/Dockerfile"
-            )
+        if prebuilt_cli is not None:
+            self.binary = prebuilt_cli
+            self.command(str(self.binary), "--version", timeout=30)
+        else:
+            build_env = dict(self.env)
+            build_env["CARGO_TARGET_DIR"] = str(ROOT / ".projects/4628/cargo-target")
             self.command(
-                "docker", "build", "--label", f"curie.c4.run={self.run_id}",
-                "--label", f"curie.c4.source={self.source_digest}", "-t", image,
-                "-f", str(self.source / dockerfile), str(self.source), timeout=2400,
+                "cargo", "build", "--locked", "--manifest-path",
+                str(self.source / "cli/Cargo.toml"),
+                "--bin", "curie", env=build_env, timeout=2400,
             )
+            shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "debug/curie", self.binary)
+        for component in ("api", "worker", "ui", "runner"):
+            if prebuilt_images is not None:
+                image = prebuilt_images[component]
+                self.images[component] = image
+                self.reused_images = True
+            else:
+                image = f"curie-c4-{component}:{self.run_id}"
+                self.images[component] = image
+                self.owned_images.append(image)
+                dockerfile = (
+                    "runner/Dockerfile" if component == "runner" else f"apps/{component}/Dockerfile"
+                )
+                self.command(
+                    "docker", "build", "--label", f"curie.c4.run={self.run_id}",
+                    "--label", f"curie.c4.source={self.source_digest}", "-t", image,
+                    "-f", str(self.source / dockerfile), str(self.source), timeout=2400,
+                )
             inspected = json.loads(self.command("docker", "image", "inspect", image).stdout)[0]
             self.image_ids[component] = inspected["Id"]
             descriptor = inspected.get("Descriptor")
@@ -637,7 +668,7 @@ class _Candidate:
 
     def cleanup(self) -> None:
         __tracebackhide__ = True
-        for image in self.images.values():
+        for image in self.owned_images:
             try:
                 removed = self.command("docker", "image", "rm", image, checked=False, timeout=60)
                 if removed.returncode and "No such image" not in removed.stderr:
@@ -649,21 +680,24 @@ class _Candidate:
                     self.failures.append("private candidate image alias remains")
             except (RuntimeError, OSError, subprocess.SubprocessError, sqlite3.Error):
                 self.failures.append("private candidate image cleanup did not complete")
-        try:
-            expected = ROOT / ".projects" / "4628" / f"c4-{self.run_id}" / "source"
-            if (
-                self.source != expected
-                or self.source.is_symlink()
-                or self.source.resolve() != expected
-            ):
-                self.failures.append("source snapshot cleanup refused an unexpected or linked path")
-            else:
-                if self.source.exists():
-                    shutil.rmtree(self.source)
-                if self.source.exists() or self.source.is_symlink():
-                    self.failures.append("owned source snapshot remains")
-        except (RuntimeError, OSError):
-            self.failures.append("owned source snapshot cleanup did not complete")
+        if self.copied_source:
+            try:
+                expected = ROOT / ".projects" / "4628" / f"c4-{self.run_id}" / "source"
+                if (
+                    self.source != expected
+                    or self.source.is_symlink()
+                    or self.source.resolve() != expected
+                ):
+                    self.failures.append(
+                        "source snapshot cleanup refused an unexpected or linked path"
+                    )
+                else:
+                    if self.source.exists():
+                        shutil.rmtree(self.source)
+                    if self.source.exists() or self.source.is_symlink():
+                        self.failures.append("owned source snapshot remains")
+            except (RuntimeError, OSError):
+                self.failures.append("owned source snapshot cleanup did not complete")
         if self.failures:
             raise RuntimeError("; ".join(self.failures))
 
@@ -1322,7 +1356,7 @@ class _Installation:
         observed: dict[str, dict[str, Any]] = {}
         for component, reference in self.candidate.images.items():
             try:
-                references = {reference, "docker.io/library/" + reference}
+                references = containerd_image_references(reference)
                 targets = {
                     (row[1], row[2])
                     for row in image_rows if len(row) >= 3 and row[0] in references
@@ -1399,8 +1433,13 @@ class _Installation:
                 "cri_id": runtime_id,
                 "pod_image_ids": [status.get("imageID", "") for status in statuses],
                 "provenance_matches": (
-                    labels.get("curie.c4.source") == self.candidate.source_digest
-                    and labels.get("curie.c4.run") == self.candidate.run_id
+                    (
+                        self.candidate.reused_images
+                        or (
+                            labels.get("curie.c4.source") == self.candidate.source_digest
+                            and labels.get("curie.c4.run") == self.candidate.run_id
+                        )
+                    )
                     and config.get("architecture") == node_info["architecture"]
                     and config.get("os") == node_info["operatingSystem"]
                 ),

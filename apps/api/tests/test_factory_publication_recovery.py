@@ -24,6 +24,7 @@ import httpx
 import pytest
 import redis
 from curie_api.config import get_settings
+from curie_api.factory_comment_text import marker_for
 from curie_api.factory_notices import (
     RetrySuccessor,
     cause_text,
@@ -35,6 +36,8 @@ from curie_api.main import create_app
 from curie_api.models import ExecutionRequest
 from curie_api.workitems import lifecycle
 from fastapi.testclient import TestClient
+from forge_fakes.github import INSTALLATION_ID
+from forge_fakes.github_comments import _CommentServer, comments  # noqa: F401
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -64,6 +67,7 @@ from test_factory_retry import (
     _versions,
     _wake,
 )
+from test_factory_terminus import _reconcile as _reconcile_and_sync
 from test_publication_candidates import (
     ARCHIVE_LIMIT,
     BASE,
@@ -98,6 +102,25 @@ def api(
     get_settings.cache_clear()
 
 
+@pytest.fixture
+def comment_api(
+    comments: _CommentServer,  # noqa: F811
+    runs_stream: str,
+    valkey: redis.Redis,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[TestClient]:
+    _configure(monkeypatch)
+    # Share the one per-test stream the ``valkey`` fixture cleans up.
+    monkeypatch.setenv("RUNS_STREAM", runs_stream)
+    monkeypatch.setenv("CURIE_PUBLICATION_CANDIDATES_ENABLED", "true")
+    monkeypatch.setenv("CURIE_WORKSPACE_MAX_ARCHIVE_BYTES", str(ARCHIVE_LIMIT))
+    monkeypatch.delenv("CURIE_PUBLICATION_CANDIDATE_MAX_BYTES", raising=False)
+    get_settings.cache_clear()
+    with TestClient(create_app()) as client:
+        yield client
+    get_settings.cache_clear()
+
+
 @dataclass(frozen=True)
 class Run:
     """A started request, its runtime authority and the acquire answer."""
@@ -116,10 +139,12 @@ class Run:
         }
 
 
-def _item(api: TestClient, agent_id: uuid.UUID, issue: int) -> Ref:
+def _item(
+    api: TestClient, agent_id: uuid.UUID, issue: int, *, code_host_installation_id: int = 202
+) -> Ref:
     """Admit a WorkItem and give it the recorded base its captures retain."""
 
-    ref = _admit(api, agent_id, issue)
+    ref = _admit(api, agent_id, issue, code_host_installation_id=code_host_installation_id)
     _execute(
         "UPDATE curie.work_items SET base_branch = 'main', base_source = 'default', "
         "base_commit = :base WHERE id = :id",
@@ -248,8 +273,10 @@ def _assert_no_recovery(ref: Ref, *, used: int = 0) -> None:
     assert not any(row["execution_kind"] != "implementation" for row in _requests(ref.work_item_id))
 
 
-def _captured(api: TestClient, agent_id: uuid.UUID, issue: int) -> tuple[Run, dict[str, Any]]:
-    item = _item(api, agent_id, issue)
+def _captured(
+    api: TestClient, agent_id: uuid.UUID, issue: int, *, code_host_installation_id: int = 202
+) -> tuple[Run, dict[str, Any]]:
+    item = _item(api, agent_id, issue, code_host_installation_id=code_host_installation_id)
     run = _run(api, item.request_id, item.work_item_id)
     return run, _capture(api, run)
 
@@ -290,6 +317,83 @@ def test_publication_failure_admits_one_recovery_that_holds_the_candidate(
     assert answer["candidate_id"] == reservation["candidate_id"]
     # The terminal predecessor is never rewritten by the recovery's admission or start.
     assert _settled(predecessor_id) == settled
+
+
+def test_publication_failure_recovery_posts_fixed_detail_in_recovery_comment(
+    comment_api: TestClient,
+    comments: _CommentServer,  # noqa: F811
+    auth_headers: dict[str, str],
+) -> None:
+    run, reservation = _captured(
+        comment_api,
+        _agent(comment_api, auth_headers),
+        54724,
+        code_host_installation_id=INSTALLATION_ID,
+    )
+    predecessor_id = run.ref.request_id
+    credential = "ghp_FakeCredentialForTestOnly1234567890"
+    private_url = "https://internal.example.invalid/private-project"
+
+    async def publish(session: AsyncSession) -> uuid.UUID:
+        await _attach_own_publication(
+            session, run.ref.work_item_id, predecessor_id, status="failed"
+        )
+        publication_id = await session.scalar(
+            text(
+                "SELECT id FROM curie.publications WHERE execution_request_id = :request"
+            ).bindparams(request=predecessor_id)
+        )
+        assert publication_id is not None
+        await session.execute(
+            text("UPDATE curie.publications SET error = :error WHERE id = :id").bindparams(
+                error=f"Authorization: Bearer {credential}\nremote: {private_url}",
+                id=publication_id,
+            )
+        )
+        await session.commit()
+        return publication_id
+
+    publication_id = _db(publish)
+    _reconcile_and_sync()
+    successor = _assert_recovery(predecessor_id, reservation, used=1)
+    (notice,) = _rows(
+        "SELECT detail, terminal_cause, posted_at FROM curie.factory_terminal_notices "
+        "WHERE execution_request_id = :id",
+        {"id": predecessor_id},
+    )
+    detail = f"The reason is recorded for publication {publication_id}."
+    assert notice["terminal_cause"] == "publication_failed"
+    assert notice["detail"] == detail
+    assert notice["posted_at"] is not None
+    assert credential not in notice["detail"]
+    assert private_url not in notice["detail"]
+    marked = [
+        comment["body"]
+        for comment in comments.comments
+        if marker_for(predecessor_id) in comment["body"]
+    ]
+    assert len(marked) == 1
+    body = marked[0]
+    assert "Recovering publication:" in body
+    assert f"Details: {detail}\n" in body
+    assert "Cause: publication_failed\n" in body
+    assert credential not in body
+    assert private_url not in body
+    rendered = result_section(
+        "publication_failed",
+        pr_url=None,
+        detail=notice["detail"],
+        successor=RetrySuccessor(
+            owner_loss=False,
+            slot=1,
+            dispatch_not_before=_due(successor),
+            blocked_on=None,
+            publication_recovery=True,
+            candidate_id=uuid.UUID(str(reservation["candidate_id"])),
+        ),
+    )
+    assert rendered.startswith("Recovering publication:")
+    assert f"Details: {detail}\n" in rendered
 
 
 @pytest.mark.parametrize("safety", ["no_effects", "flagged"])

@@ -168,6 +168,19 @@ def test_loopback_read_signs_the_api_call_and_returns_only_the_closed_answer(
     assert upstream_hits == 0
 
 
+def test_a_withdrawn_answer_passes_through(tmp_path: Path) -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-4: a withdrawal is a final answer, not an outage."""
+    withdrawn = {**_DECIDED, "status": "withdrawn"}
+
+    async def reply(_: web.Request) -> web.Response:
+        return web.json_response(withdrawn)
+
+    answers, _asked, _hits = asyncio.run(
+        _round_trip(tmp_path, reply, [_json({"nonce": _NONCE})])
+    )
+    assert [(status, body) for status, _h, body in answers] == [(200, withdrawn)]
+
+
 def _b64url(segment: str) -> bytes:
     return base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
 

@@ -58,6 +58,43 @@ def test_wire_13_http_transport_posts_replace_and_audience_unchanged() -> None:
     )
 
 
+def test_a_paused_update_carries_a_pending_approval_id() -> None:
+    """The HTTP reply transport keeps the id, and Slack still posts the notice."""
+    from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
+
+    event = ReplyUpdate.model_validate({
+        "version": "1.0",
+        "event": "reply.update",
+        "target": _CASES[0]["body"]["target"],
+        "text": "Awaiting approval (appr-1): Ship the patch\n",
+        "pending_approval_id": "appr-1",
+    })
+    assert "pending_approval_id" in event.model_dump_json()
+    _round_trip(event)
+    bare = ReplyUpdate(
+        version="1.0", event="reply.update", target=event.target, text="hello",
+    )
+    assert "pending_approval_id" not in bare.model_dump_json()
+
+    async def posted() -> list[dict[str, Any]]:
+        sink = SlackReplyAdapter("xoxb-test")
+        calls: list[dict[str, Any]] = []
+
+        async def record(**kwargs: Any) -> dict[str, str]:
+            calls.append(kwargs)
+            return {"ok": True, "ts": "1720000000.999999"}
+
+        client = sink._client_for(None)
+        client.chat_update = record  # type: ignore[method-assign]
+        ack = await sink.emit(event, route=ReplyDestination())
+        assert ack.ref == event.target.reply_ref
+        return calls
+
+    calls = asyncio.run(posted())
+    assert calls
+    assert "Awaiting approval (appr-1)" in str(calls[-1])
+
+
 def test_existing_http_transport_preserves_verbatim_text() -> None:
     _round_trip(
         ReplyUpdate(

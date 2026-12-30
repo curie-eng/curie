@@ -1306,3 +1306,59 @@ def test_thread_attachment_ledger_append_rejects_a_thread_label_by_execution(
                 "thread_key": "slack:C1:1700000000.000100",
             },
         )
+
+
+def test_precompiled_metric_validation_preserves_domains_and_errors(
+    metrics: tuple[MeterProvider, InMemoryMetricReader],
+) -> None:
+    del metrics
+    manifest = declared_metric_manifest()["metrics"]
+    http_operations = manifest["curie.http.server.request"]["attributes"]["operation"]
+    assert len(http_operations) > 200
+    for op in (http_operations[0], http_operations[-1]):
+        record_metric(
+            "curie.http.server.request",
+            attributes={
+                "service.name": "curie-api",
+                "operation": op,
+                "role": "server",
+                "source": "GET",
+                "outcome": "2xx",
+            },
+        )
+
+    with pytest.raises(ValueError, match="missing declared attribute"):
+        record_metric(
+            "curie.http.server.request",
+            attributes={"service.name": "curie-api", "role": "server"},
+        )
+
+    with pytest.raises(ValueError, match="outside its declared domain"):
+        record_metric(
+            "curie.http.server.request",
+            attributes={
+                "service.name": "curie-api",
+                "operation": ["unhashable"],  # type: ignore[dict-item]
+                "role": "server",
+                "source": "GET",
+                "outcome": "2xx",
+            },
+        )
+
+    with pytest.raises(ValueError, match="value must be a string"):
+        record_metric(
+            "curie.agent.turn.completed",
+            attributes={
+                "service.name": "curie-worker",
+                "source": "worker",
+                "outcome": "done",
+                "agent": 123,  # type: ignore[dict-item]
+            },
+        )
+
+    with pytest.raises(ValueError, match="metric value must be finite"):
+        record_metric(
+            "curie.attachments.ledger.append",
+            float("nan"),
+            attributes={"service.name": "curie-worker", "outcome": "success"},
+        )

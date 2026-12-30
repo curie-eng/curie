@@ -8,7 +8,7 @@ import type { components } from "./generated";
 
 type Schemas = components["schemas"];
 
-// Open (unauthenticated) app config: the configurable org/workspace name.
+// Open (unauthenticated) app config: the org name and runner default model.
 export type AppConfig = Schemas["AppConfig"];
 
 // A channel-neutral binding: an agent binds one or more channels (ADR-0118),
@@ -48,17 +48,8 @@ export interface BundleIssue {
   location: string;
 }
 
-export type ObservationNode = Schemas["ObservationNode"];
-
-export type TraceTree = Schemas["TraceTree"];
-
 // A raw Langfuse trace row (opaque; we read a few well-known fields defensively).
 export type RawTrace = Record<string, unknown>;
-
-// An eval case in the frozen eval-case format (#8/#259): an input prompt plus a
-// deterministic grader. Returned by promoteTraceToEvalCase.
-export type GraderOut = Schemas["GraderOut"];
-export type EvalCaseOut = Schemas["EvalCaseOut"];
 
 /** Thrown when the bundle validator rejects the archive (HTTP 422). */
 export class BundleValidationError extends Error {
@@ -102,13 +93,67 @@ export function onUnauthorized(listener: UnauthorizedListener): () => void {
   };
 }
 
+// Every tab shares the one session cookie, so a sign-in in another tab can swap
+// the credential under this one. Each write names the identity this tab was
+// rendered for, and the API refuses it (409) when the live cookie names
+// someone else. The session gate sets the identity on sign-in and clears it on
+// sign-out.
+export const EXPECTED_PRINCIPAL_HEADER = "X-Curie-Expected-Principal";
+const EXPECTED_PRINCIPAL_REFUSALS = new Set(["expected_principal_mismatch", "expected_principal_required"]);
+
+let expectedPrincipal: string | null = null;
+
+// The identity GET /console/session names, as the API compares it: kind and subject.
+export function principalIdentity(session: ConsoleSession): string {
+  return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
+}
+
+export function setExpectedPrincipal(identity: string | null): void {
+  expectedPrincipal = identity;
+}
+
+export function getExpectedPrincipal(): string | null {
+  return expectedPrincipal;
+}
+
+// Subjects are free-form and fetch refuses a non-Latin-1 header value, so the
+// identity travels percent-encoded; the API decodes it before comparing.
+function withExpectedPrincipal(init: RequestInit, identity = expectedPrincipal): RequestInit {
+  const method = (init.method ?? "GET").toUpperCase();
+  if (identity === null || method === "GET" || method === "HEAD") return init;
+  const headers = new Headers(init.headers);
+  headers.set(EXPECTED_PRINCIPAL_HEADER, encodeURIComponent(identity));
+  return { ...init, headers };
+}
+
+async function isExpectedPrincipalRefusal(resp: Response): Promise<boolean> {
+  if (resp.status !== 409) return false;
+  const body: unknown = await resp
+    .clone()
+    .json()
+    .catch(() => null);
+  if (!body || typeof body !== "object" || !("detail" in body)) return false;
+  const detail = (body as { detail: unknown }).detail;
+  return typeof detail === "string" && EXPECTED_PRINCIPAL_REFUSALS.has(detail);
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of [...unauthorizedListeners]) listener();
+}
+
 // The one wrapper every protected call goes through: the session cookie is the
-// only credential, and a 401 notifies the listeners above. It neither throws on
-// a status nor reads the body; callers keep their own error mapping.
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const resp = await fetch(url(path), { ...init, credentials: "same-origin" });
+// only credential, and a 401 or an expected-principal 409 notifies the listeners
+// above. It never throws on a status and reads only a clone of a 409 body;
+// callers keep their own error mapping.
+async function request(path: string, init: RequestInit = {}, identity?: string | null): Promise<Response> {
+  const resp = await fetch(url(path), { ...withExpectedPrincipal(init, identity), credentials: "same-origin" });
   if (resp.status === 401) {
-    for (const listener of [...unauthorizedListeners]) listener();
+    notifyUnauthorized();
+  } else if (await isExpectedPrincipalRefusal(resp)) {
+    // The cookie now names someone else. The write is dropped on purpose, never
+    // retried as the new identity: the gate re-probes, and the caller still gets
+    // the 409 to map to its own error.
+    notifyUnauthorized();
   }
   return resp;
 }
@@ -139,24 +184,25 @@ function describeError(body: unknown): string | null {
 }
 
 // `model` is optional (#254); omit it for the platform default.
-export async function createAgent(input: AgentCreate): Promise<AgentOut> {
+export async function createAgent(input: AgentCreate, identity?: string | null): Promise<AgentOut> {
   const resp = await request("/agents", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<AgentOut>(resp);
 }
 
 export async function createVersion(
   agentId: string,
   input: VersionCreate,
+  identity?: string | null,
 ): Promise<VersionOut> {
   const resp = await request(`/agents/${agentId}/versions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<VersionOut>(resp);
 }
 
@@ -169,13 +215,14 @@ export async function uploadBundle(
   agentId: string,
   versionId: string,
   archive: Blob,
+  identity?: string | null,
 ): Promise<BundleOut> {
   const form = new FormData();
   form.append("file", archive, "bundle.zip");
   const resp = await request(`/agents/${agentId}/versions/${versionId}/bundle`, {
     method: "PUT",
     body: form,
-  });
+  }, identity);
   if (resp.ok) return (await resp.json()) as BundleOut;
   const body = await resp.json().catch(() => null);
   const issues = extractIssues(body);
@@ -207,20 +254,6 @@ export async function listTraces(limit = 20, agentId?: string): Promise<RawTrace
   return jsonOrThrow<RawTrace[]>(resp);
 }
 
-export async function getTrace(traceId: string): Promise<TraceTree> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}`);
-  return jsonOrThrow<TraceTree>(resp);
-}
-
-// Promote a trace into an anonymized, runnable eval case (#259). The API reads
-// the trace, scrubs PII, and returns a case in the frozen eval-case format.
-export async function promoteTraceToEvalCase(traceId: string): Promise<EvalCaseOut> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}/eval-case`, {
-    method: "POST",
-  });
-  return jsonOrThrow<EvalCaseOut>(resp);
-}
-
 // ---- K1: the eval matrix — cases × versions grid + per-model rollup ----
 
 // One cell of the eval matrix: a case's outcome on a version column.
@@ -247,27 +280,9 @@ export async function getEvalMatrix(suite: string, versions = 5): Promise<EvalMa
   return jsonOrThrow<EvalMatrix>(resp);
 }
 
-// ---- observability (OB1): Langfuse-backed metrics + runner-pod log proxy ----
-
-export type MetricKey = "runs" | "latency_p95_ms" | "tokens" | "cost_usd" | "error_rate";
-export type Granularity = "hour" | "day" | "week";
+// ---- Langfuse-backed metrics summary ----
 
 export type MetricsSummary = Schemas["MetricsSummary"];
-
-export type MetricPoint = Schemas["MetricPoint"];
-
-export type MetricSeries = Schemas["MetricSeries"];
-
-export type PodLogs = Schemas["PodLogs"];
-
-export type RunnerPods = Schemas["RunnerPods"];
-
-// List the runner sandbox pods in a namespace (populates the Logs dropdown).
-// Non-2xx throws ApiError carrying the status: 503 (no cluster), 502 (other).
-export async function listRunnerPods(namespace?: string): Promise<RunnerPods> {
-  const resp = await request(`/observability/runners${query({ namespace })}`);
-  return jsonOrThrow<RunnerPods>(resp);
-}
 
 // The per-agent filter is a trace-name substring server-side, so it is passed as
 // a plain `agent` query param, not a promise of exact matching.
@@ -288,36 +303,6 @@ function query(params: Record<string, string | number | boolean | undefined>): s
 export async function getMetricsSummary(filter: MetricFilter = {}): Promise<MetricsSummary> {
   const resp = await request(`/observability/metrics/summary${query({ ...filter })}`);
   return jsonOrThrow<MetricsSummary>(resp);
-}
-
-export async function getMetricSeries(
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter = {},
-): Promise<MetricSeries> {
-  const resp = await request(
-    `/observability/metrics/series${query({ metric, granularity, ...filter })}`,
-  );
-  return jsonOrThrow<MetricSeries>(resp);
-}
-
-export interface RunnerLogsQuery {
-  container?: string;
-  tail_lines?: number;
-  previous?: boolean;
-}
-
-// Fetch runner-pod logs. Non-2xx throws ApiError carrying the status so the view
-// can render distinct states: 503 (no cluster), 404 (missing pod), 502 (other).
-export async function getRunnerLogs(
-  namespace: string,
-  pod: string,
-  opts: RunnerLogsQuery = {},
-): Promise<PodLogs> {
-  const resp = await request(
-    `/observability/runners/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs${query({ ...opts })}`,
-  );
-  return jsonOrThrow<PodLogs>(resp);
 }
 
 // ---- L1: per-agent cost, budget, and the kill switch ----
@@ -378,6 +363,14 @@ export type WorkItemStage = Schemas["WorkItemStageOut"];
 // Token usage and estimated cost summed over every request of a work item (#3223).
 export type WorkItemUsage = Schemas["WorkItemUsageOut"];
 
+// Estimated cost per merged pull request over the last `days` days (#6515).
+export type WorkItemCostSummary = Schemas["WorkItemCostSummaryOut"];
+
+export async function getWorkItemCostSummary(days = 30): Promise<WorkItemCostSummary> {
+  const resp = await request(`/work-items/cost-summary${query({ days })}`);
+  return jsonOrThrow<WorkItemCostSummary>(resp);
+}
+
 export async function listWorkItems(params: { agentId?: string } = {}): Promise<WorkItemsList> {
   const resp = await request(`/work-items${query({ agent_id: params.agentId })}`);
   return jsonOrThrow<WorkItemsList>(resp);
@@ -391,6 +384,26 @@ export async function getWorkItem(id: string): Promise<WorkItemOutcome> {
 export async function getWorkItemUsage(id: string): Promise<WorkItemUsage> {
   const resp = await request(`/work-items/${encodeURIComponent(id)}/usage`);
   return jsonOrThrow<WorkItemUsage>(resp);
+}
+
+// ---- Scheduled routines (hooks) of one agent ----
+
+export type AgentSchedules = Schemas["AgentSchedulesOut"];
+export type ScheduleHook = Schemas["ScheduleHookOut"];
+export type HookRunReason = NonNullable<ScheduleHook["last_reason"]>;
+
+export async function listSchedules(agent: string): Promise<AgentSchedules[]> {
+  const resp = await request(`/schedules${query({ agent })}`);
+  return (await jsonOrThrow<Schemas["ScheduleListOut"]>(resp)).schedules;
+}
+
+// Pause or resume one hook. A refusal (409) throws an ApiError with its detail.
+export async function setSchedulePaused(agent: string, name: string, paused: boolean): Promise<void> {
+  const resp = await request(
+    `/schedules/${encodeURIComponent(agent)}/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`,
+    { method: "POST" },
+  );
+  await jsonOrThrow<Schemas["ScheduleControlOut"]>(resp);
 }
 
 // ---- Factory work-item decisions (ADR 0299) ----
@@ -413,6 +426,7 @@ export interface WorkItemDecisionLevel {
 
 export interface WorkItemDecision {
   id: string;
+  url: string | null;
   reference: string;
   question_version: number;
   state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
@@ -743,12 +757,12 @@ export type DeploymentCreate = Schemas["DeploymentCreate"];
 // Activate a version by creating a deployment for it (status defaults to active
 // server-side). This is the third step of the redeploy sequence, after POST
 // version + PUT bundle.
-export async function createDeployment(input: DeploymentCreate): Promise<DeploymentOut> {
+export async function createDeployment(input: DeploymentCreate, identity?: string | null): Promise<DeploymentOut> {
   const resp = await request("/deployments", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<DeploymentOut>(resp);
 }
 
@@ -1098,11 +1112,17 @@ export async function getConsoleSignInMethods(): Promise<ConsoleSignInMethods> {
 
 // End the cookie session. Direct fetch, same as the probe: a 401 here is the
 // answer, not a signal to re-probe. True only when the API clears the cookie.
+// It still names the expected identity, so a tab cannot end the session another
+// person's sign-in put in the cookie; that refusal re-probes like any other.
 export async function logoutConsoleSession(): Promise<boolean> {
   const resp = await fetch(url("/console/logout"), {
-    method: "POST",
+    ...withExpectedPrincipal({ method: "POST" }),
     credentials: "same-origin",
   });
+  if (await isExpectedPrincipalRefusal(resp)) {
+    notifyUnauthorized();
+    return false;
+  }
   return resp.status === 204;
 }
 
@@ -1335,4 +1355,140 @@ export async function setFactoryAutonomyWorkflow(
     body: JSON.stringify(input),
   });
   return factoryAutonomyOrThrow(resp);
+}
+
+// ---- Co-worker teams: scopes, members and work types (ADR 0307) ----
+//
+// Every write on an existing team is a compare-and-set on the readback's `version`:
+// a stale version is refused with 409 carrying the current readback, so the console
+// can swap it in instead of silently overwriting it. Other 409 and 404 answers are
+// coded refusals. Slugs are immutable after create.
+
+export type CoworkerTeam = Schemas["CoworkerTeamOut"];
+export type CoworkerWorkType = Schemas["CoworkerWorkTypeOut"];
+export type CoworkerWorkTypeTrigger = Schemas["CoworkerWorkTypeTriggerOut"];
+export type CoworkerTeamCreateIn = Schemas["CoworkerTeamCreateIn"];
+export type CoworkerTeamPatchIn = Schemas["CoworkerTeamPatchIn"];
+export type CoworkerWorkTypeIn = Schemas["CoworkerWorkTypeIn"];
+export type CoworkerTeamConflict = Schemas["CoworkerTeamConflict"];
+export type CoworkerTeamRefusal = Schemas["CoworkerTeamRefusal"];
+export type CoworkerTeamRefusalCode = CoworkerTeamRefusal["detail"]["code"];
+export type WorkItemWorkType = Schemas["WorkItemWorkTypeOut"];
+
+/** A write refused because the team moved since it was read (409). */
+export class CoworkerTeamConflictError extends ApiError {
+  currentVersion: number;
+  current: CoworkerTeam;
+  constructor(conflict: CoworkerTeamConflict) {
+    super(409, `The team is now at version ${conflict.detail.current_version}.`);
+    this.name = "CoworkerTeamConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the team routes (unknown team, slug taken, agent already assigned, ...). */
+export class CoworkerTeamRefusalError extends ApiError {
+  code: CoworkerTeamRefusalCode;
+  constructor(status: number, refusal: CoworkerTeamRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "CoworkerTeamRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function isTeamConflictBody(body: unknown): body is CoworkerTeamConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "team_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+async function coworkerTeamFailure(resp: Response): Promise<never> {
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isTeamConflictBody(body)) throw new CoworkerTeamConflictError(body);
+  if (isRefusalBody(body)) throw new CoworkerTeamRefusalError(resp.status, body as CoworkerTeamRefusal);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+async function coworkerTeamOrThrow(resp: Response): Promise<CoworkerTeam> {
+  if (resp.ok) return (await resp.json()) as CoworkerTeam;
+  return coworkerTeamFailure(resp);
+}
+
+function coworkerTeamPath(teamId: string, suffix = ""): string {
+  return `/coworker-teams/${encodeURIComponent(teamId)}${suffix}`;
+}
+
+function jsonBody(method: string, input: unknown): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) };
+}
+
+// The teams in the caller's tenant; `agentId` narrows to the team holding that agent.
+export async function listCoworkerTeams(params: { agentId?: string } = {}): Promise<CoworkerTeam[]> {
+  const query = params.agentId ? `?agent_id=${encodeURIComponent(params.agentId)}` : "";
+  const resp = await request(`/coworker-teams${query}`);
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return ((await resp.json()) as Schemas["CoworkerTeamListOut"]).items;
+}
+
+export async function getCoworkerTeam(teamId: string): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId)));
+}
+
+// Create a team at version 1. Not a compare-and-set: there is nothing to compare.
+export async function createCoworkerTeam(input: CoworkerTeamCreateIn): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request("/coworker-teams", jsonBody("POST", input)));
+}
+
+export async function patchCoworkerTeam(
+  teamId: string,
+  input: CoworkerTeamPatchIn,
+): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId), jsonBody("PATCH", input)));
+}
+
+export async function deleteCoworkerTeam(teamId: string, expectedVersion: number): Promise<void> {
+  const resp = await request(
+    coworkerTeamPath(teamId, `?expected_version=${encodeURIComponent(String(expectedVersion))}`),
+    { method: "DELETE" },
+  );
+  if (!resp.ok) await coworkerTeamFailure(resp);
+}
+
+// Create a work type (`workTypeId` null, POST) or replace one (an id, PUT). Both
+// answer with the whole team readback.
+export async function upsertCoworkerWorkType(
+  teamId: string,
+  workTypeId: string | null,
+  input: CoworkerWorkTypeIn,
+): Promise<CoworkerTeam> {
+  const resp =
+    workTypeId === null
+      ? await request(coworkerTeamPath(teamId, "/work-types"), jsonBody("POST", input))
+      : await request(
+          coworkerTeamPath(teamId, `/work-types/${encodeURIComponent(workTypeId)}`),
+          jsonBody("PUT", input),
+        );
+  return coworkerTeamOrThrow(resp);
+}
+
+export async function deleteCoworkerWorkType(
+  teamId: string,
+  workTypeId: string,
+  expectedVersion: number,
+): Promise<CoworkerTeam> {
+  const resp = await request(
+    coworkerTeamPath(
+      teamId,
+      `/work-types/${encodeURIComponent(workTypeId)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
+    ),
+    { method: "DELETE" },
+  );
+  return coworkerTeamOrThrow(resp);
 }

@@ -55,17 +55,25 @@ from ..approval_auth import (
     APPROVAL_PRINCIPAL_HEADER,
     ApprovalPrincipalDep,
     AuthenticatedApprovalPrincipal,
+    PlatformOrAdapter,
     platform_key_or_adapter,
     require_adapter_principal,
 )
 from ..approval_selection import canonical_route
+from ..approval_status_outbox import approver_display_name
 from ..approval_teams import (
     approval_team_decision,
     authenticated_actor_evidence,
     team_restriction,
 )
 from ..approvers import ApproverSetSelector, IdpTeamApprovers, card_on_requesting_surface
-from ..auth import require_api_key, require_platform_key
+from ..auth import (
+    CallerTenantDep,
+    require_administrator,
+    require_api_key,
+    require_non_principal_administrator,
+    require_platform_key,
+)
 from ..authorizer import AuthzDecision, authorize_approval
 from ..config import get_settings
 from ..connector_decisions import requested_proof
@@ -282,11 +290,24 @@ def _expired(approval: Approval) -> bool:
     )
 
 
+def _withdrawn_conflict() -> HTTPException:
+    """A withdrawn request is settled with no resolver to name (#6310).
+
+    409, not 410: a stale card's click reads as settled and retires its buttons,
+    while 410 would render as an expiry.
+    """
+
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        "the request was withdrawn by its requester and can no longer be resolved",
+    )
+
+
 @router.post(
     "",
     response_model=ApprovalCreateOut,
     status_code=status.HTTP_201_CREATED,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_api_key), Depends(require_non_principal_administrator)],
 )
 async def create_approval(
     data: ApprovalRequestBody,
@@ -311,7 +332,7 @@ async def create_approval(
     # so a dynamic request or any carried ticket never creates here.
     try:
         agent = None if data.agent_id is None else await crud_agents.get_agent(
-            session, data.agent_id
+            session, data.agent_id, tenant_id=None
         )
         if requested_proof(agent, data) is not None:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
@@ -345,7 +366,7 @@ async def create_approval(
         # commits, so a registration landing since the first check is judged.
         locked_route = await approver_tickets.locked_tool_route(session, data)
         locked_agent = None if data.agent_id is None else await crud_agents.get_agent(
-            session, data.agent_id,
+            session, data.agent_id, tenant_id=None,
         )
         if requested_proof(locked_agent, data) is not None:
             raise HTTPException(status.HTTP_403_FORBIDDEN, "identity_policy")
@@ -444,8 +465,8 @@ async def _refuse_rejected_reraise(
 @router.get("", response_model=list[ApprovalOut])
 async def list_approvals(
     session: SessionDep,
-    adapter: Annotated[
-        adapter_principal.AdapterClaims | None,
+    caller: Annotated[
+        PlatformOrAdapter,
         Depends(platform_key_or_adapter(adapter_principal.SCOPE_APPROVALS_READ)),
     ],
     status_filter: str | None = None,
@@ -456,6 +477,8 @@ async def list_approvals(
     """List approvals, newest first. The platform key sees every row; an
     adapter principal sees only approvals routed to a binding it serves."""
 
+    # A principal console session sees only its own tenant's approvals.
+    adapter = caller.adapter
     approvals = await crud_approvals.list_approvals(
         session,
         status=status_filter,
@@ -463,6 +486,7 @@ async def list_approvals(
         conversation_id=conversation_id,
         limit=min(max(limit, 1), 200),
         served_by=adapter.bindings if adapter is not None else None,
+        tenant_id=caller.tenant_id,
     )
     if adapter is not None:
         # ADR-0154: an adapter's approval read is recorded with its subject.
@@ -477,10 +501,12 @@ async def list_approvals(
 @router.get(
     "/{approval_id}",
     response_model=ApprovalOut,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
-async def get_approval(approval_id: uuid.UUID, session: SessionDep) -> ApprovalOut:
-    approval = await crud_approvals.get_approval(session, approval_id)
+async def get_approval(
+    approval_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> ApprovalOut:
+    approval = await crud_approvals.get_approval(session, approval_id, tenant_id=tenant_id)
     if approval is None:
         raise _approval_not_found()
     return ApprovalOut.model_validate(approval)
@@ -489,13 +515,15 @@ async def get_approval(approval_id: uuid.UUID, session: SessionDep) -> ApprovalO
 @router.get(
     "/{approval_id}/audit",
     response_model=list[ApprovalAuditOut],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
-async def get_approval_audit(approval_id: uuid.UUID, session: SessionDep) -> list[ApprovalAuditOut]:
+async def get_approval_audit(
+    approval_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> list[ApprovalAuditOut]:
     """The approval's audit trail (#247), oldest first: every resolution
     attempt with the authorizer snapshot that counted or refused it."""
 
-    approval = await crud_approvals.get_approval(session, approval_id)
+    approval = await crud_approvals.get_approval(session, approval_id, tenant_id=tenant_id)
     if approval is None:
         raise _approval_not_found()
     entries = await crud_approvals.list_approval_audit(session, approval_id)
@@ -537,6 +565,7 @@ async def _admit_adapter_answer(session: AsyncSession, approval: Approval, sende
             approval.reply_adapter,
             approval.reply_channel,
             agent_id=approval.agent_id,
+            tenant_id=None,
         )
     except crud_channels.AmbiguousRoute:
         # The served check matched the asking route exactly, so this cannot
@@ -634,7 +663,9 @@ async def resolve_approval(
     The winner's response is sent only after the resume turn is enqueued.
     """
 
-    approval = await crud_approvals.get_approval(session, approval_id)
+    approval = await crud_approvals.get_approval(
+        session, approval_id, tenant_id=principal.tenant_id
+    )
     if approval is None:
         raise _approval_not_found()
     # An adapter may resolve only approvals it serves (ADR-0154), by the same
@@ -646,7 +677,7 @@ async def resolve_approval(
         raise _approval_not_found()
     stored_parent = approval_trace_context(approval)
     agent = (
-        await crud_agents.get_agent(session, approval.agent_id)
+        await crud_agents.get_agent(session, approval.agent_id, tenant_id=principal.tenant_id)
         if approval.agent_id is not None else None
     )
     metric_agent = agent_metric_label(agent.name if agent is not None else None)
@@ -713,6 +744,8 @@ async def resolve_approval(
                 raise HTTPException(
                     status.HTTP_410_GONE, "approval expired and can no longer be resolved",
                 ) from None
+            if settled.status == ApprovalStatus.withdrawn:
+                raise _withdrawn_conflict() from None
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 f"already resolved by {settled.resolved_by} ({settled.status})",
@@ -966,6 +999,9 @@ async def resolve_approval(
             await _audit("denied", authorized=False, reason=decision.reason)
             raise HTTPException(status.HTTP_403_FORBIDDEN, decision.reason)
 
+    display_name = await approver_display_name(
+        session, principal_id=principal.principal_id, tenant_id=principal.tenant_id
+    )
     with operation_span(
         "curie.approval.resolve",
         kind=SpanKind.INTERNAL,
@@ -981,9 +1017,12 @@ async def resolve_approval(
             decision=data.decision,
             resolved_by=principal.subject,
             note=data.note,
+            approver_display_name=display_name,
         )
     if claimed is None:
-        current = await crud_approvals.get_approval(session, approval_id)
+        current = await crud_approvals.get_approval(
+            session, approval_id, tenant_id=principal.tenant_id
+        )
         if current is None:
             raise _approval_not_found()
         if current.status == ApprovalStatus.expired:
@@ -991,6 +1030,11 @@ async def resolve_approval(
                 status.HTTP_410_GONE,
                 "approval expired and can no longer be resolved",
             )
+        if current.status == ApprovalStatus.withdrawn:
+            await _audit(
+                "race_lost", authorized=True, reason="withdrawn by its issuing connector",
+            )
+            raise _withdrawn_conflict()
         await _audit(
             "race_lost",
             authorized=True,

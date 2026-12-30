@@ -28,6 +28,7 @@ from fastapi.routing import APIRoute
 
 from curie_api.crud import agents as crud_agents
 from curie_api.schemas.workitems import (
+    WorkItemCostSummaryOut,
     WorkItemOutcomeList,
     WorkItemOutcomeOut,
     WorkItemRetryIn,
@@ -36,7 +37,7 @@ from curie_api.schemas.workitems import (
 )
 
 from .. import factory_ci, factory_usage, workitem_outcomes
-from ..auth import AdministrativeActor, require_administrator, require_api_key
+from ..auth import AdministrativeActor, CallerTenantDep, require_administrator
 from ..code_host_trust import code_host_verify
 from ..config import get_settings
 from ..deps import SessionDep
@@ -44,13 +45,12 @@ from ..forges.errors import Unavailable
 from ..forges.ports import CodeHost
 from ..forges.registry import ForgeRegistry
 from ..forges.trackers import code_host_for_repository, stored_repository
-from ..models import Principal
 from ..workitems import operator_retry
 
 router = APIRouter(
     prefix="/work-items",
     tags=["work-items"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
@@ -67,35 +67,36 @@ def _not_found() -> HTTPException:
 async def list_work_items(
     session: SessionDep,
     response: Response,
+    tenant_id: CallerTenantDep,
     agent_id: uuid.UUID | None = None,
     limit: int = Query(50, ge=1, le=200),
 ) -> WorkItemOutcomeList:
     response.headers["Cache-Control"] = "no-store"
-    if agent_id is not None and await crud_agents.get_agent(session, agent_id) is None:
+    if (
+        agent_id is not None
+        and await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id) is None
+    ):
         raise _not_found()
     items, truncated = await workitem_outcomes.load_outcomes(
-        session, agent_id=agent_id, limit=limit, settings=get_settings()
+        session, agent_id=agent_id, limit=limit, settings=get_settings(), tenant_id=tenant_id
     )
     return WorkItemOutcomeList(items=items, limit=limit, truncated=truncated)
 
 
-async def _principal_tenant(session: SessionDep, actor: AdministrativeActor) -> uuid.UUID | None:
-    """The tenant of a principal-bound console session, else None."""
+@router.get("/cost-summary", response_model=WorkItemCostSummaryOut)
+async def get_cost_summary(
+    session: SessionDep,
+    response: Response,
+    tenant_id: CallerTenantDep,
+    days: int = Query(30, ge=1, le=365),
+) -> WorkItemCostSummaryOut:
+    """Estimated cost per merged pull request over the last ``days`` days (#6515).
 
-    if actor.kind != "console_session" or actor.subject is None:
-        return None
-    if not actor.subject.startswith("principal:"):
-        return None
-    principal = await session.get(Principal, uuid.UUID(actor.subject.removeprefix("principal:")))
-    if principal is None:
-        # Authentication just read this principal; one deleted since is no
-        # longer authenticated, as `authenticate_administrator` answers.
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "missing or invalid API key",
-            headers={"Cache-Control": "no-store"},
-        )
-    return principal.tenant_id
+    Declared before ``/{work_item_id}`` so the literal path is never shadowed.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    return await factory_usage.cost_summary(session, days=days, tenant_id=tenant_id)
 
 
 @router.get("/{work_item_id}", response_model=WorkItemOutcomeOut)
@@ -104,7 +105,7 @@ async def get_work_item(
     request: Request,
     session: SessionDep,
     response: Response,
-    actor: Annotated[AdministrativeActor, Depends(require_administrator)],
+    tenant_id: CallerTenantDep,
     agent_id: uuid.UUID | None = None,
 ) -> WorkItemOutcomeOut:
     response.headers["Cache-Control"] = "no-store"
@@ -114,7 +115,7 @@ async def get_work_item(
         work_item_id,
         agent_id=agent_id,
         settings=settings,
-        principal_tenant_id=await _principal_tenant(session, actor),
+        tenant_id=tenant_id,
     )
     if loaded is None:
         raise _not_found()
@@ -156,14 +157,19 @@ async def get_work_item_usage(
     work_item_id: uuid.UUID,
     session: SessionDep,
     response: Response,
+    tenant_id: CallerTenantDep,
     agent_id: uuid.UUID | None = None,
 ) -> WorkItemUsageOut:
     """Token usage and estimated cost over every round of the work item (#3223)."""
 
     response.headers["Cache-Control"] = "no-store"
-    # The usage answer carries no decision, so no principal tenant applies.
     loaded = await workitem_outcomes.load_outcome(
-        session, work_item_id, agent_id=agent_id, settings=get_settings(), principal_tenant_id=None
+        session,
+        work_item_id,
+        agent_id=agent_id,
+        settings=get_settings(),
+        tenant_id=tenant_id,
+        include_decision=False,
     )
     if loaded is None:
         raise _not_found()

@@ -240,3 +240,65 @@ def test_refusal_without_manage_threads_still_removes_the_placeholder(
     assert placeholder.deleted
     assert placeholder.edits == []
     state.close()
+
+
+def test_non_mention_channel_message_skips_loading_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bindings_path = tmp_path / "bindings.json"
+    bindings_path.write_text("[]")
+    state = DiscordState(tmp_path / "state.sqlite3")
+    cfg = config(tmp_path / "state.sqlite3", bindings_path)
+    adapter = DiscordAdapter(cfg, state)
+    bot_user = FakeUser(1, bot=True)
+    adapter._connection.user = bot_user  # type: ignore[assignment]
+    message = FakeMessage(bot_user)
+    message.mentions = []
+    message.content = "ordinary channel chatter"
+
+    def fail_if_loaded(_self: DiscordConfig) -> list[DiscordBinding]:
+        raise AssertionError("load_bindings must not be called without a bot mention")
+
+    monkeypatch.setattr(DiscordConfig, "load_bindings", fail_if_loaded)
+
+    async def scenario() -> None:
+        await adapter.on_message(message)  # type: ignore[arg-type]
+        await adapter.close()
+
+    asyncio.run(scenario())
+    state.close()
+
+
+def test_edit_and_delete_message_use_partial_message_without_fetch(tmp_path: Path) -> None:
+    bindings_path = tmp_path / "bindings.json"
+    bindings_path.write_text("[]")
+    state = DiscordState(tmp_path / "state.sqlite3")
+    adapter = DiscordAdapter(config(tmp_path / "state.sqlite3", bindings_path), state)
+
+    partials: dict[int, FakePosted] = {}
+
+    class PartialOnlyChannel:
+        def get_partial_message(self, message_id: int) -> FakePosted:
+            partial = partials.setdefault(message_id, FakePosted(message_id))
+            return partial
+
+        async def fetch_message(self, message_id: int) -> FakePosted:
+            raise AssertionError(f"fetch_message must not be called for {message_id}")
+
+    channel = PartialOnlyChannel()
+
+    async def fake_channel(channel_id: str) -> PartialOnlyChannel:
+        assert channel_id == "111"
+        return channel
+
+    adapter._channel = fake_channel  # type: ignore[method-assign]
+
+    async def scenario() -> None:
+        await adapter.edit_message("111", "9001", "updated body")
+        await adapter.delete_message("111", "9001")
+        await adapter.close()
+
+    asyncio.run(scenario())
+    assert partials[9001].edits == ["updated body"]
+    assert partials[9001].deleted is True
+    state.close()

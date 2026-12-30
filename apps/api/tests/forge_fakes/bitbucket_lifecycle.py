@@ -38,6 +38,7 @@ from aci_protocol import STREAM_PAYLOAD_FIELD
 from channel_protocol.work_item_events import execute_event_id
 from curie_api import factory_notices, factory_tracker_intake, workitem_dispatch
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.factory_comment_text import marker_for
 from curie_api.factory_notices import FINAL_MARKER
 from curie_api.forges import registry as forge_registry
@@ -581,6 +582,7 @@ class BitbucketPair:
                     requester=f"{types.JIRA_CLOUD}:{marked_by.id}:{marked_by.login}",
                     request_id=notice_request_id(notice),
                     trigger_label=self.tracker.label,
+                    admission_signal=AdmissionSignal("label"),
                 ),
                 revision=False,
             )

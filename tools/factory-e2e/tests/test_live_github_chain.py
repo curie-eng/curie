@@ -1432,6 +1432,24 @@ def test_the_driver_can_judge_one_beat_to_stop_before_spending() -> None:
     assert not stopped.passed
 
 
+def test_non_metered_spend_beat_requires_a_complete_set_of_unknown_samples() -> None:
+    record = {
+        "usage": {
+            "mode": "non_metered_proxy",
+            "samples": [{"label": label, "usage": None} for label in judge.SPEND_SAMPLE_LABELS],
+        }
+    }
+    verdict = judge.judge_beat("spend", record)
+    assert verdict.passed and "delta_usd" not in verdict.measures
+
+    samples = record["usage"]["samples"]
+    samples[0]["usage"] = 0
+    assert not judge.judge_beat("spend", record).passed
+    samples[0]["usage"] = None
+    samples.pop()
+    assert not judge.judge_beat("spend", record).passed
+
+
 def test_verdict_evidence_is_plain_json() -> None:
     evidence = judge.judge_chain(broken(("attempt", 3))).evidence()
     assert json.loads(json.dumps(evidence)) == evidence

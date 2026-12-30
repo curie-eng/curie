@@ -195,6 +195,24 @@ def assert_safe(error, owned):
         assert value not in repr(error) and value not in str(error)
 
 
+def assert_no_sessions(owned):
+    """No enqueue or default session survives, @spec PROTECTED-HOOK-LANE-3.
+
+    The broker lists a closed unauthenticated connection until it processes
+    the close, so wait bounded for the ids listed now to disappear rather
+    than assert at one instant. A session left open stays listed and fails
+    the deadline.
+    """
+    listed = {session["id"] for session in owned.sessions() + owned.sessions("default")}
+    deadline = time.monotonic() + 2
+    while listed:
+        current = {session["id"] for session in owned.sessions() + owned.sessions("default")}
+        if not listed & current:
+            break
+        assert time.monotonic() < deadline, "failed authentication session still listed"
+    assert owned.sessions() == [] and owned.sessions("default") == []
+
+
 def wrong_ca():
     """@spec PROTECTED-HOOK-LANE-2/3."""
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -394,7 +412,7 @@ def test_named_authentication_never_falls_back_to_default(owned):
         assert_safe(caught.value, owned)
         entries = broker.command("ACL", "LOG")
         assert entries and all(entry[b"username"] == owned.username.encode() for entry in entries)
-        assert owned.sessions() == [] and owned.sessions("default") == []
+        assert_no_sessions(owned)
     finally:
         broker.command("ACL", "SETUSER", "default", "reset", "off")
 

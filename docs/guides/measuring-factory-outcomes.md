@@ -1,6 +1,6 @@
-# Measuring Software Factory outcomes
+# Measure software development AI co-worker outcomes
 
-Evaluate the factory by accepted work and human effort, alongside model usage.
+Evaluate the co-worker by accepted work and human effort, alongside model usage.
 A pull request or merge request being opened is an output; it is not automatically a completed
 engineering task or saved developer time. Start with a bounded trial and record
 both successes and failures. See the [factory overview](../software-factory.md)

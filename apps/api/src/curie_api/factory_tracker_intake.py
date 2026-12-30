@@ -96,6 +96,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import factory_questions, factory_rediscovery, workitem_dispatch
 from .config import Settings
+from .coworker_policy import AdmissionSignal
 from .factory_admission import LABEL_REFUSAL_MARKER, cancel_work_item, label_refusal
 from .forges.authority import may_start_with
 from .forges.config import BindingConfig, RepositoryBindingConfig, TrackerConfig
@@ -118,6 +119,7 @@ from .forges.trackers import (
 )
 from .forges.types import (
     GITHUB,
+    LINEAR,
     Disposition,
     MarkedNotice,
     ReplyTarget,
@@ -739,6 +741,16 @@ async def _admit(
         return
     surface = matches[0]
     existing = await work_item_for(session, issue)
+    if (
+        existing is not None
+        and issue.kind == LINEAR
+        and issue.display_key is not None
+        and existing.tracker_display_key != issue.display_key
+    ):
+        # A moved issue keeps its stable id but answers a new key; the stored
+        # key is what links and the issue read render.
+        existing.tracker_display_key = issue.display_key
+        await session.flush()
     ticket = await tracker.ticket_labels(issue)
     refusal = label_refusal(
         label=label,
@@ -886,6 +898,7 @@ async def _admission(
         trigger_label=label,
         # The installation's mode and never an owner: the actor is not one (#5376).
         model_auth_mode=scope.settings.factory_model_auth_mode,
+        admission_signal=AdmissionSignal("label"),
     )
 
 

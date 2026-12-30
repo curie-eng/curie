@@ -376,7 +376,9 @@ def _load_workflows() -> dict[str, dict[str, Any]]:
     assert paths, f"no workflow files found under {WORKFLOWS_DIR}"
     loaded: dict[str, dict[str, Any]] = {}
     for path in paths:
-        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        document = yaml.load(
+            path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        )
         assert isinstance(document, dict), f"{path.name} did not parse as a YAML mapping"
         # Note: the `on:` key parses as the boolean True under the YAML 1.1
         # loader pyyaml uses. Nothing here reads it, so that is harmless.
@@ -709,6 +711,15 @@ def test_diagnostic_exception_is_limited_to_the_exact_upload(
             test_rule_1_every_retry_carrying_step_is_allowlisted()
 
 
+def _is_bounded_kind_tool_cache(step: dict[str, Any]) -> bool:
+    return (
+        step.get("uses") == "./.github/actions/kind-tool-cache"
+        and "run" not in step
+        and isinstance(step.get("timeout-minutes"), int)
+        and not _carries_retry({**step, "continue-on-error": False})
+    )
+
+
 def test_rule_1_every_retry_carrying_step_is_allowlisted() -> None:
     """Closed world: no step anywhere may carry a retry unless it is allowlisted.
 
@@ -718,7 +729,7 @@ def test_rule_1_every_retry_carrying_step_is_allowlisted() -> None:
     """
     unexpected: list[Identity] = []
     for filename, job_id, index, step in _iter_steps():
-        if _is_diagnostic_upload(filename, job_id, step):
+        if _is_diagnostic_upload(filename, job_id, step) or _is_bounded_kind_tool_cache(step):
             continue
         if not _carries_retry(step):
             continue

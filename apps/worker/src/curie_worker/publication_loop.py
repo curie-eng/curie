@@ -28,13 +28,16 @@ from curie_channel_gateway.reply_errors import (
 from .approval_cards import ApprovalCardRef, ApprovalCardStore
 from .approvals import decided_field
 from .publication_k8s import (
-    HeaderForm,
     PublicationJobSettings,
+    build_publication_resources,
+)
+from .publication_spec import (
+    HeaderForm,
     PublicationPayload,
     PublicationResourceError,
     PublicationResourceNames,
+    PublicationScriptMismatch,
     PublicationTransport,
-    build_publication_resources,
     clean_origin,
     deterministic_publication_branch,
     marker_adopted_revision,
@@ -1362,7 +1365,15 @@ class PublicationReconciler:
                 settings=self._job_settings,
                 prepare_merge=prepare,
             )
-            await _cluster_call(self._cluster.validate_existing, resources)
+            try:
+                await _cluster_call(self._cluster.validate_existing, resources)
+            except PublicationScriptMismatch:
+                if not prepare:
+                    raise
+                validator = getattr(self._cluster, "validate_existing_prepare", None)
+                if validator is None:
+                    raise
+                await _cluster_call(validator, resources)
             if observation.phase in {"pending", "running"}:
                 await self._release_in_flight(work)
                 return

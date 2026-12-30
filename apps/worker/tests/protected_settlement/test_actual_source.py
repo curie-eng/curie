@@ -382,3 +382,39 @@ def test_actual_post_write_lua_response_error_cold_repairs_same_generation(
                 await adapter.aclose()
 
     asyncio.run(go())
+
+
+def test_protected_reply_sink_forwards_edits_in_place_for_slack(
+    owned_worker, tmp_path
+) -> None:
+    """Slack stays editing-in-place through ProtectedReplySink + ObservedReplySink."""
+    from curie_worker.config import WorkerConfig
+    from curie_worker.reply_sink import (
+        CLUSTER_MESSAGE_ADAPTER,
+        ObservedReplySink,
+        build_reply_sink,
+    )
+
+    async def go() -> None:
+        async with actual_pair(owned_worker, tmp_path) as (
+            _server,
+            client,
+            _external,
+            _delivery,
+            _lease,
+            _,
+        ):
+            _, _, markers, _, _, _, _ = composition(client, owned_worker)
+            router = build_reply_sink(WorkerConfig())
+            try:
+                protected = ProtectedReplySink(markers, router)
+                observed = ObservedReplySink(protected)
+                assert observed.edits_in_place("slack", TargetRoute()) is True
+                assert (
+                    observed.edits_in_place("slack", TargetRoute(adapter=CLUSTER_MESSAGE_ADAPTER))
+                    is False
+                )
+            finally:
+                await router.aclose()
+
+    asyncio.run(go())

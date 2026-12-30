@@ -14,7 +14,7 @@ from curie_api.schemas.agents import BehaviorPacksConfig, enforce_behavior_packs
 from curie_api.schemas.control import BudgetConfig, CostReport, KillState, ThreadResetState
 
 from .. import metrics as metrics_service
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator, require_non_principal_administrator
 from ..config import get_settings
 from ..deps import KillSwitchDep, LangfuseDep, SessionDep, ThreadResetRequestsDep
 from ..models import Agent
@@ -22,12 +22,14 @@ from ..models import Agent
 router = APIRouter(
     prefix="/agents/{agent_id}",
     tags=["control"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 
-async def _load_agent(session: SessionDep, agent_id: uuid.UUID) -> Agent:
-    agent = await crud_agents.get_agent(session, agent_id)
+async def _load_agent(
+    session: SessionDep, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+) -> Agent:
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
     return agent
@@ -35,36 +37,50 @@ async def _load_agent(session: SessionDep, agent_id: uuid.UUID) -> Agent:
 
 @router.post("/kill", response_model=KillState)
 async def kill_agent(
-    agent_id: uuid.UUID, session: SessionDep, kill_switch: KillSwitchDep
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    kill_switch: KillSwitchDep,
+    tenant_id: CallerTenantDep,
 ) -> KillState:
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await kill_switch.kill(agent_id)
     return KillState(killed=True)
 
 
 @router.post("/resume", response_model=KillState)
 async def resume_agent(
-    agent_id: uuid.UUID, session: SessionDep, kill_switch: KillSwitchDep
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    kill_switch: KillSwitchDep,
+    tenant_id: CallerTenantDep,
 ) -> KillState:
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await kill_switch.resume(agent_id)
     return KillState(killed=False)
 
 
 @router.get("/kill", response_model=KillState)
 async def get_kill_state(
-    agent_id: uuid.UUID, session: SessionDep, kill_switch: KillSwitchDep
+    agent_id: uuid.UUID,
+    session: SessionDep,
+    kill_switch: KillSwitchDep,
+    tenant_id: CallerTenantDep,
 ) -> KillState:
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     return KillState(killed=await kill_switch.is_killed(agent_id))
 
 
-@router.post("/threads/{thread_key}/reset", response_model=ThreadResetState)
+@router.post(
+    "/threads/{thread_key}/reset",
+    response_model=ThreadResetState,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def reset_thread(
     agent_id: uuid.UUID,
     thread_key: str,
     session: SessionDep,
     thread_reset_requests: ThreadResetRequestsDep,
+    tenant_id: CallerTenantDep,
 ) -> ThreadResetState:
     """Force the thread's sandbox to be released (#713): the worker's next
     maintenance tick deletes its claim and route, so the NEXT message on this
@@ -80,17 +96,22 @@ async def reset_thread(
     thread -- the release is purely thread-keyed, mirroring
     ``SandboxSubstrate.release``.
     """
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     await thread_reset_requests.request(thread_key)
     return ThreadResetState(requested=True)
 
 
-@router.get("/threads/{thread_key}/reset", response_model=ThreadResetState)
+@router.get(
+    "/threads/{thread_key}/reset",
+    response_model=ThreadResetState,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def get_thread_reset_state(
     agent_id: uuid.UUID,
     thread_key: str,
     session: SessionDep,
     thread_reset_requests: ThreadResetRequestsDep,
+    tenant_id: CallerTenantDep,
 ) -> ThreadResetState:
     """Poll whether a forced reset (the POST above) is still outstanding for
     this thread (#735). ``requested`` is True from the moment the POST enqueues
@@ -123,7 +144,7 @@ async def get_thread_reset_state(
     the worker recorded no outcome (expired, or a worker that predates it), so a
     caller treats None as unknown, not as success or failure.
     """
-    await _load_agent(session, agent_id)
+    await _load_agent(session, agent_id, tenant_id=tenant_id)
     if await thread_reset_requests.is_pending(thread_key):
         return ThreadResetState(requested=True)
     outcome = await thread_reset_requests.result(thread_key)
@@ -132,16 +153,21 @@ async def get_thread_reset_state(
 
 
 @router.get("/budget", response_model=BudgetConfig)
-async def get_budget(agent_id: uuid.UUID, session: SessionDep) -> BudgetConfig:
-    agent = await _load_agent(session, agent_id)
+async def get_budget(
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> BudgetConfig:
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     return BudgetConfig.model_validate(agent)
 
 
 @router.put("/budget", response_model=BudgetConfig)
 async def put_budget(
-    agent_id: uuid.UUID, config: BudgetConfig, session: SessionDep
+    agent_id: uuid.UUID,
+    config: BudgetConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> BudgetConfig:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     updated = await crud_agents.update_budget(
         session,
         agent,
@@ -153,9 +179,9 @@ async def put_budget(
 
 @router.get("/behavior-packs", response_model=BehaviorPacksConfig)
 async def get_behavior_packs(
-    agent_id: uuid.UUID, session: SessionDep
+    agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> BehaviorPacksConfig:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     # NULL (no packs configured) reads as the all-off default.
     if agent.behavior_packs is None:
         return BehaviorPacksConfig()
@@ -164,9 +190,12 @@ async def get_behavior_packs(
 
 @router.put("/behavior-packs", response_model=BehaviorPacksConfig)
 async def put_behavior_packs(
-    agent_id: uuid.UUID, config: BehaviorPacksConfig, session: SessionDep
+    agent_id: uuid.UUID,
+    config: BehaviorPacksConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> BehaviorPacksConfig:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     enforce_behavior_packs_size(config)
     updated = await crud_agents.update_behavior_packs(session, agent, config.model_dump())
     return BehaviorPacksConfig.model_validate(updated.behavior_packs)
@@ -177,10 +206,11 @@ async def get_cost(
     agent_id: uuid.UUID,
     session: SessionDep,
     lf: LangfuseDep,
+    tenant_id: CallerTenantDep,
     start: str | None = None,
     end: str | None = None,
 ) -> CostReport:
-    agent = await _load_agent(session, agent_id)
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
     window = get_settings().metrics_default_window_hours
     try:
         start_iso, end_iso = metrics_service.resolve_window(start, end, window)

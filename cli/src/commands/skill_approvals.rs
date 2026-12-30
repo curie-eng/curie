@@ -6,7 +6,7 @@ use super::*;
 pub(super) const APPROVAL_TOOLS_ENV: &str = "CURIE_APPROVAL_REQUIRED_TOOLS";
 
 /// The manifest locations the runner's `load_approval_policy` probes, in order.
-pub(super) const MANIFEST_LOCATIONS: [&str; 2] = [".claude-plugin/plugin.json", "plugin.json"];
+pub(super) const MANIFEST_LOCATIONS: [&str; 2] = crate::bundle::MANIFEST_LOCATIONS;
 
 /// One `approvalPolicy.gates[]` entry: the tool the runner intercepts plus the
 /// approval route the platform binds per deployment. A local mirror of
@@ -320,104 +320,6 @@ pub(super) fn cron_trigger_warning_from_bundle(plugin_dir: &Path) -> Result<Opti
 pub(super) fn read_bundle_gates(plugin_dir: &Path) -> Result<Vec<(String, String)>> {
     let (location, body) = read_bundle_manifest(plugin_dir)?;
     parse_manifest_gates(&body, &location)
-}
-
-/// Read the manifest from a PACKED tar.gz archive, not the source tree. These
-/// are the same bytes `pack_tar_gz` produces and `local`/`cluster deploy`
-/// upload. A source-tree read can name a manifest a
-/// root `.curieignore` (or one of the packer's built-in exclusions) keeps out
-/// of the archive entirely, or miss a manifest the archive packs from a
-/// location the source read never looked at; reading the archive itself is
-/// the only way the pre-check judges the exact manifest the platform will.
-///
-/// Mirrors the platform's `plugin_format.archive.bundle_root`: probes
-/// `MANIFEST_LOCATIONS` at the archive root first, and only when the root
-/// carries no manifest and the archive has exactly one top-level directory
-/// (root-level files do not count) does it probe that one directory for a
-/// manifest, matching `load_approval_policy`. Entry paths are normalized by
-/// stripping a leading `./` before matching, since a tar entry may carry one
-/// even though this crate's own `pack_tar_gz` does not emit it. Errors (an
-/// unreadable archive, or no manifest found by that resolution) are reported
-/// the same way `read_bundle_gates` reports a missing manifest, and the
-/// caller treats them identically: fail-open, warn, skip the pre-check.
-pub(super) fn read_packed_bundle_manifest(archive: &[u8]) -> Result<(String, String)> {
-    let mut tar_archive = tar::Archive::new(flate2::read::GzDecoder::new(archive));
-    let entries = tar_archive
-        .entries()
-        .context("reading the packed bundle archive")?;
-    let mut manifests: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut top_level_dirs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    for entry in entries {
-        let mut entry = entry.context("reading a packed bundle archive entry")?;
-        let raw_path = entry
-            .path()
-            .context("reading a packed bundle archive entry path")?
-            .to_string_lossy()
-            .into_owned();
-        let normalized = raw_path
-            .strip_prefix("./")
-            .unwrap_or(raw_path.as_str())
-            .trim_end_matches('/')
-            .to_string();
-        if normalized.is_empty() {
-            continue;
-        }
-        if let Some((top, _)) = normalized.split_once('/') {
-            top_level_dirs.insert(top.to_string());
-        } else if entry.header().entry_type().is_dir() {
-            top_level_dirs.insert(normalized.clone());
-        }
-        // Buffer any candidate manifest content, whether at the root or one
-        // level under a top-level directory: which one is actually consulted
-        // is decided below, once every entry has been walked.
-        let is_root_candidate = MANIFEST_LOCATIONS.contains(&normalized.as_str());
-        let nested_candidate = MANIFEST_LOCATIONS.iter().find_map(|loc| {
-            normalized
-                .strip_suffix(&format!("/{loc}"))
-                .filter(|prefix| !prefix.contains('/'))
-                .map(|prefix| format!("{prefix}/{loc}"))
-        });
-        if is_root_candidate || nested_candidate.is_some() {
-            let mut content = String::new();
-            std::io::Read::read_to_string(&mut entry, &mut content)
-                .with_context(|| format!("reading {normalized} from the packed bundle archive"))?;
-            manifests.insert(normalized, content);
-        }
-    }
-    // Mirror the platform's `plugin_format.archive.bundle_root`: prefer a
-    // manifest at the archive root; otherwise, when the archive has exactly
-    // one top-level directory (root-level files do not count) and that
-    // directory carries a manifest, descend into it; otherwise there is no
-    // manifest to read.
-    let root_manifest = MANIFEST_LOCATIONS.iter().find_map(|loc| {
-        manifests
-            .remove(*loc)
-            .map(|content| (loc.to_string(), content))
-    });
-    let resolved = match root_manifest {
-        Some(found) => Some(found),
-        None => match top_level_dirs.len() {
-            1 => {
-                let dir = top_level_dirs
-                    .iter()
-                    .next()
-                    .expect("top_level_dirs has exactly one entry")
-                    .clone();
-                MANIFEST_LOCATIONS.iter().find_map(|loc| {
-                    let key = format!("{dir}/{loc}");
-                    manifests.remove(&key).map(|content| (key, content))
-                })
-            }
-            _ => None,
-        },
-    };
-    resolved.ok_or_else(|| {
-        crate::exit::usage(
-            "the packed bundle archive contains no plugin manifest \
-             (.claude-plugin/plugin.json or plugin.json)"
-                .to_string(),
-        )
-    })
 }
 
 /// Parse the `approvalPolicy` gates out of a plugin-manifest JSON body, mirroring

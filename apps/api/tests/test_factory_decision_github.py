@@ -40,6 +40,7 @@ from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -275,11 +276,12 @@ def _scheduled(site: Site, number: int) -> Job:
     site.github.planted_issues[number] = PlantedIssue(labels=())
     tr._exec(
         "INSERT INTO curie.work_items "
-        "(id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
+        "(id, tenant_id, tracker_kind, tracker_host, tracker_scope_id, tracker_issue_id, "
         "code_host_kind, code_host_host, repository_project_id, repository_path, "
         "code_host_installation_id, agent_id, conversation_id, next_sequence) "
-        "VALUES (:id, 'github', :host, :scope, :issue, 'github', :code_host, "
-        ":scope, :repo, :installation, :agent, :conversation, 2)",
+        "SELECT :id, tenant_id, 'github', :host, :scope, :issue, 'github', :code_host, "
+        ":scope, :repo, :installation, id, :conversation, 2 "
+        "FROM curie.agents WHERE id = :agent",
         {
             "id": work_item_id,
             "host": host,
@@ -476,8 +478,11 @@ def _requests(job: Job) -> list[uuid.UUID]:
 
 def _override(site: Site) -> dict[str, Any]:
     (row,) = _rows(
-        "SELECT override_level, updated_by_id, updated_by_login "
-        "FROM curie.factory_autonomy_workflows WHERE agent_id = :id",
+        "SELECT wt.autonomy_override AS override_level, wt.updated_by_id, wt.updated_by_login "
+        "FROM curie.coworker_work_types wt "
+        "JOIN curie.coworker_work_type_triggers tr ON tr.work_type_id = wt.id "
+        "JOIN curie.coworker_team_members m ON m.team_id = wt.team_id "
+        "WHERE m.agent_id = :id AND tr.trigger_kind = 'ci_workflow' AND tr.enabled",
         {"id": site.agent_id},
     )
     return dict(row)
@@ -531,6 +536,34 @@ def _applies_once(site: Site, path: str, job: Job, view: fd.DecisionView) -> dic
 
 
 # Delivery: the decision comment ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("required", "question", "why"),
+    [
+        (AutonomyLevel.AUTONOMOUS, "at Autonomous",
+         "Why: this repair is shared_contract, above this workflow's level (Trusted)."),
+        ("unknown", "of unknown scope",
+         "Why: the scope of this repair could not be classified, and unknown scope always asks."),
+    ],
+)
+def test_outstanding_decision_has_terse_prompt_and_collapsed_evidence(
+    required: Any, question: str, why: str
+) -> None:
+    view = SimpleNamespace(
+        reference="D-12345678v1", category="shared_contract", required_level=required,
+        effective=SimpleNamespace(level=AutonomyLevel.TRUSTED, source="override"),
+        evidence=("Evidence from the change",), offered=("once", "always"), outstanding=True,
+        state=fd.OUTSTANDING,
+    )
+    body = fdg.render_decision(view)
+    assert body.splitlines()[0] == (
+        f"**Curie needs one call (D-12345678v1): allow this repair {question}?**"
+    )
+    assert why in body
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    assert "allow once D-12345678v1 level" in before
+    assert "Evidence from the change" in details
 
 
 def test_decision_comment_offers_both_replies_and_mentions_no_one(site: Site) -> None:

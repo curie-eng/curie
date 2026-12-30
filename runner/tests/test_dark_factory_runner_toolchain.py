@@ -360,3 +360,53 @@ def test_factory_runner_pod_resolves_repository_lockfiles(
         owned,
         "cd /workspace/apps/ui && CI=true pnpm install --frozen-lockfile",
     )
+    # Prove PLAYWRIGHT_BROWSERS_PATH comes from the image outside /home/runner
+    # and /tmp, survives the production Bash launcher without being injected,
+    # and launches the repo's apps/ui Playwright Chromium plus both active
+    # release branch revisions (1255 for 1.65.2, 1259 for 1.66.0).
+    launcher = _exec(
+        owned,
+        "python3 -c 'import curie_runner.subprocess_env as s; print(s.BASH_SHELL_LAUNCHER)'",
+    )
+    browser_check = _exec(
+        owned,
+        f"cd /workspace/apps/ui && CURIE_SHELL_PYTHON=/app/.venv/bin/python3 {launcher} -c '"
+        'set -eu; '
+        'test -n "${PLAYWRIGHT_BROWSERS_PATH:-}"; '
+        'case "$PLAYWRIGHT_BROWSERS_PATH" in '
+        '  /*) ;; *) echo "relative path: $PLAYWRIGHT_BROWSERS_PATH" >&2; exit 1 ;; '
+        'esac; '
+        'case "$PLAYWRIGHT_BROWSERS_PATH" in '
+        '  /home/runner|/home/runner/*|/tmp|/tmp/*) '
+        '    echo "path under mounted emptyDir: $PLAYWRIGHT_BROWSERS_PATH" >&2; exit 1 ;; '
+        'esac; '
+        'node -e "'
+        'const fs = require(\\"fs\\"), path = require(\\"path\\"); '
+        'const { chromium } = require(\\"@playwright/test\\"); '
+        '(async () => { '
+        '  const root = process.env.PLAYWRIGHT_BROWSERS_PATH; '
+        '  const b = await chromium.launch(); '
+        '  const p = await b.newPage(); '
+        '  await p.setContent(\\"<h1>ok-repo</h1>\\"); '
+        '  const repoText = await p.textContent(\\"h1\\"); '
+        '  await b.close(); '
+        '  if (repoText !== \\"ok-repo\\") throw new Error(\\"bad repo text: \\" + repoText); '
+        '  for (const rev of [\\"1255\\", \\"1259\\"]) { '
+        '    const base = path.join(root, \\"chromium_headless_shell-\\" + rev); '
+        '    const prefix = \\"chrome-headless-shell-linux\\"; '
+        '    const sub = fs.readdirSync(base).find((d) => d.startsWith(prefix)); '
+        '    if (!sub) throw new Error(\\"missing headless shell dir for \\" + rev); '
+        '    const exe = path.join(base, sub, \\"chrome-headless-shell\\"); '
+        '    const br = await chromium.launch({ executablePath: exe }); '
+        '    const pg = await br.newPage(); '
+        '    await pg.setContent(\\"<h1>ok-\\" + rev + \\"</h1>\\"); '
+        '    const txt = await pg.textContent(\\"h1\\"); '
+        '    await br.close(); '
+        '    if (txt !== \\"ok-\\" + rev) throw new Error(\\"bad rev text: \\" + txt); '
+        '  } '
+        '  console.log(\\"PLAYWRIGHT_OK \\" + root); '
+        '})().catch((err) => { console.error(err); process.exit(1); });'
+        '"'
+        "'",
+    )
+    assert browser_check.startswith("PLAYWRIGHT_OK /"), browser_check

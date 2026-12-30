@@ -3,7 +3,7 @@
 # Compare directly, without runtime substitutions.
 # ---
 infer repository toolchains before Helm from App-authenticated workflows and manifests; compare requirements with observed tools after selecting the runner image
-Kubernetes context: kind-curie-factory because no current context is set, so a kind cluster is created
+Kubernetes context: kind-curie-factory because no current context is set, so kind cluster curie-factory is created (--cluster-provider kind was passed)
 model credential: use CURIE_CREDENTIALS (no prompt)
 kind create cluster --name curie-factory
 kubectl --context kind-curie-factory -n kube-system scale deployment/coredns --replicas=1

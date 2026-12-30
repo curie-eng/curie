@@ -66,6 +66,7 @@ def _slack_out(address: str) -> dict[str, str | None]:
         "address": address,
         "adapter": "default",
         "allowed_callers": None,
+        "allowed_approvers": None,
         "trigger_label": None,
     }
 
@@ -359,6 +360,7 @@ def test_a_non_slack_kind_binds_and_reads_back_through_the_api(
             "address": "acme-room-7",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -373,6 +375,7 @@ def test_a_non_slack_kind_binds_and_reads_back_through_the_api(
             "address": "acme-room-7",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -396,6 +399,7 @@ def test_the_slack_address_shape_check_survives_the_rename(
             "address": "C0EXAMPLE1",
             "adapter": "default",
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -447,6 +451,7 @@ def test_the_pair_is_identity_and_the_address_alone_is_not(
             "address": "C0EXAMPLE1",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -504,6 +509,7 @@ def test_patching_a_binding_moves_it_rather_than_adding_a_second(
             "address": "moved-here",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -520,6 +526,7 @@ def test_patching_a_binding_moves_it_rather_than_adding_a_second(
             "address": "moved-here",
             "adapter": None,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]

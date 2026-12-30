@@ -298,7 +298,7 @@ async def get_thread_publication_lineage(
 ) -> ThreadPublicationLineage | None:
     """Read one authorized thread lineage without exposing credentials."""
 
-    deployment = await get_deployment(session, deployment_id)
+    deployment = await get_deployment(session, deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     selected = await get_thread_workspace(

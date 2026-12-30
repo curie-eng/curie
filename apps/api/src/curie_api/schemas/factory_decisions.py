@@ -91,6 +91,7 @@ class WorkItemDecisionOut(BaseModel):
     reference: str
     question_version: int
     state: DecisionState
+    url: str | None
     category: str
     # The level the proposed scope needs; "unknown" when it cannot be established.
     required_level: int | Literal["unknown"]

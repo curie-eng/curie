@@ -319,5 +319,19 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
 | 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
 | 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
+| 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
 | 0301 | [Hosted connectors read their own approval's decision](0301-hosted-connectors-read-their-own-approvals-decision.md) | Draft |
+| 0302 | [Hosted connectors receive a signed schedule claim on scheduled turns](0302-hosted-connectors-receive-a-signed-schedule-claim-on-scheduled-turns.md) | Draft |
+| 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
+| 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
+| 0306 | [HTTP approvers need no invocation access](0306-http-approvers-need-no-invocation-access.md) | Accepted |
+| 0307 | [Co-worker teams and work types](0307-coworker-teams-and-work-types.md) | Accepted |
+| 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
+| 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
+| 0311 | [Hosted connectors store durable state in a connector-scoped platform namespace](0311-hosted-connectors-durable-state-namespace.md) | Accepted |
+| 0312 | [Code-defined signals feed team intake rules](0312-code-defined-signals-and-team-scoped-work-intents.md) | Accepted |
+| 0313 | [Console actions belong to the selected co-worker](0313-console-actions-belong-to-the-selected-co-worker.md) | Accepted |
+| 0314 | [Local Docker publication cluster for single-user development](0314-local-docker-publication-cluster.md) | Proposed |
+| 0319 | [A factory ask carries a recommendation and takes one tap](0319-a-factory-ask-carries-a-recommendation-and-takes-one-tap.md) | Draft |
+| 0320 | [An unanswered factory ask can continue with the recommended choice](0320-an-unanswered-factory-ask-can-continue-with-the-recommended-choice.md) | Draft |
 <!-- END GENERATED: adr-index -->

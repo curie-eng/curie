@@ -2366,7 +2366,9 @@ def test_run_expiry_sweeper_loop_sweeps_and_stops(
                     )
                     await asyncio.sleep(0.1)
                     async with sessionmaker() as session:
-                        record = await crud_approvals.get_approval(session, approval_id)
+                        record = await crud_approvals.get_approval(
+                            session, approval_id, tenant_id=None
+                        )
                         assert record is not None
                         status = record.status
                 # The loop also enqueued the expiry resume turn -- but the flip

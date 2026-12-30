@@ -317,6 +317,26 @@ class WorkItemUsageOut(BaseModel):
     pr_url: str | None = None
 
 
+class WorkItemCostSummaryOut(BaseModel):
+    """Cost per merged pull request over one period (#6515).
+
+    ``total_estimated_cost_usd`` is the sum of the priced estimates of every
+    ticket whose first run was admitted in the period; it is zero when no priced
+    row exists. ``incomplete_cost_tickets`` counts tickets whose cost is not
+    complete (an unpriced model with tokens, or a started request with no usage
+    report), so the total is a lower bound while it is positive.
+    ``average_per_merged_pull_request_usd`` is null when no pull request merged.
+    """
+
+    days: int
+    tickets: int
+    pull_requests: int
+    merged_pull_requests: int
+    total_estimated_cost_usd: Decimal
+    average_per_merged_pull_request_usd: Decimal | None
+    incomplete_cost_tickets: int
+
+
 WorkItemStageState = Literal["done", "current", "redo", "blocked", "pending"]
 
 
@@ -386,9 +406,20 @@ class WorkItemMaintenanceEventOut(BaseModel):
     base_sha: str | None
 
 
+class WorkItemWorkTypeOut(BaseModel):
+    """The co-worker work type stamped on the WorkItem at admission (ADR 0307)."""
+
+    id: uuid.UUID
+    slug: str
+    name: str
+    source: Literal["admitted", "derived_backfill"]
+
+
 class WorkItemOutcomeOut(BaseModel):
     id: uuid.UUID
     agent_id: uuid.UUID
+    origin: Literal["ci_signal", "selected", "unknown"]
+    origin_workflow_id: int | None
     tracker: WorkItemTrackerOut
     repository: WorkItemRepositoryOut
     cancelled_at: datetime | None
@@ -428,6 +459,10 @@ class WorkItemOutcomeOut(BaseModel):
     # The factory decision this work item waits on, else its latest resolved
     # one (ADR 0299). Null on the list route and when it never asked one.
     decision: WorkItemDecisionOut | None = None
+    waiting_on_people: bool
+    team_id: uuid.UUID | None = None
+    work_type: WorkItemWorkTypeOut | None = None
+    autonomy_level_at_intake: int | None = None
 
 
 class WorkItemOutcomeList(BaseModel):

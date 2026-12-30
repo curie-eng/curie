@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import urlencode
 
 import approver_ticket_driver as tickets
+from curie_api.connector_proofs import connector_audience
 from curie_channel_gateway.slack.approval_actions import (
     APPROVE_ACTION_ID,
     resolve_approval_action,
@@ -242,15 +243,20 @@ emit(asyncio.run(_with_session(mint)))
 
 def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str, str]) -> None:
     params = {"a": approval_id}
-    rows, audits = harness.target.sql(
+    rows, audits, registrations = harness.target.sql(
         ("SELECT status, resumed_at IS NOT NULL AS resumed, proof_request, proof_approver, "
          "proof_destination_audience, "
          "proof_source_ack, floor(extract(epoch from resolved_at))::bigint AS decision_time "
          "FROM curie.approvals WHERE id::text = :a", params),
         ("SELECT evidence->'connector_decision' AS decision FROM curie.approval_audit_entries "
          "WHERE approval_id::text = :a AND action = 'resolved'", params),
+        ("SELECT tenant_id::text AS tenant_id, id::text AS id "
+         "FROM curie.hosted_connector_registrations "
+         "WHERE agent_id::text = :agent AND connector = :connector",
+         {"agent": harness.agent_entry(NAME)["agent_id"], "connector": tickets.CONNECTOR}),
     )
     verify(len(rows) == len(audits) == 1, "expected one decision and one winning audit entry")
+    verify(len(registrations) == 1, "expected one hosted registration for the gated connector")
     row = rows[0]
     request = row["proof_request"]
     requester = {"kind": "slack", "issuer": ISSUER,
@@ -263,8 +269,17 @@ def verify_decision(harness: DecisionHarness, approval_id: str, actor: dict[str,
            "wrong caller, destination or operation")
     verify(request["args_sha256"] == hashlib.sha256(b'{"query":"acme"}').hexdigest(),
            "wrong argument digest")
-    verify(row["proof_destination_audience"] is None and row["proof_source_ack"] is None,
-           "unexpected destination audience or source acknowledgement")
+    # ADR 0297: a decision with a proof request seals the audience of the agent's
+    # hosted registration of the connector, so its assertion redeems only there.
+    registration = registrations[0]
+    verify(request["tenant_id"] == registration["tenant_id"],
+           "the hosted registration belongs to another tenant")
+    expected_audience = connector_audience(
+        uuid.UUID(registration["tenant_id"]), uuid.UUID(registration["id"]),
+    )
+    verify(row["proof_destination_audience"] == expected_audience,
+           "the sealed destination audience is not the hosted registration's audience")
+    verify(row["proof_source_ack"] is None, "unexpected source acknowledgement")
     audit = audits[0]["decision"]
     verify(audit["requester"] == requester and audit["approver"] == actor
            and audit["approved_at"] == row["decision_time"],

@@ -324,6 +324,7 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         # Substrate wiring: how the worker provisions sandboxes, not what it puts
         # inside one. SubstrateConfig reads these from the worker's env.
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
         # How long a thread pins its sandbox, and how long a suspended one waits
         # (#1380). Same family as the claim timeout above: the worker's own
         # provisioning policy, decided before any sandbox exists, so never a
@@ -393,6 +394,10 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_CONNECTOR_APP_NAME",
         "CURIE_RUNNER_IMAGE",
         "CURIE_SANDBOX_SUBSTRATE",
+        # Local filesystem vs S3 object-store selection (#6323), read by the
+        # curie-api and curie-worker processes only. Never injected into a sandbox.
+        "CURIE_OBJECT_STORE",
+        "CURIE_OBJECT_STORE_PATH",
         # Kubernetes quota admission policy, read by run._substrate_config from
         # the worker's env for the substrate. Never a sandbox boot key.
         "CURIE_SANDBOX_ADMISSION",

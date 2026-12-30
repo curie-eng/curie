@@ -566,39 +566,50 @@ impl Fixture {
 
     fn command(&self, second: bool, extra: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_curie"));
-        cmd.args(["factory", "quickstart", "--repo", "acme/widgets", "--chart"])
-            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
-            .args(extra)
-            .env(
-                "PATH",
-                crate::support::executable::isolated_fixture_path(&self.dir.path().join("bin")),
-            )
-            .env("QUICKSTART_FIXTURE", self.dir.path())
-            .env("QUICKSTART_VERSION", env!("CARGO_PKG_VERSION"))
-            .env("KUBECONFIG", self.dir.path().join("kubeconfig"))
-            .env("HOME", self.dir.path())
-            .env_remove("XDG_CACHE_HOME")
-            .env("TMPDIR", self.dir.path())
-            .env("CURIE_CREDENTIALS", "sk-or-fixture")
-            .env_remove("CURIE_MODEL_BASE_URL")
-            .env("CURIE_GITHUB_API_URL", &self.github.base_url)
-            .env("CURIE_OPENROUTER_API_URL", &self.openrouter.base_url)
-            .env("CURIE_API_URL", &self.platform.base_url)
-            .env("CURIE_API_KEY", "fixture-key")
-            .env_remove(curie::factory_intake::WEBHOOK_SECRET_ENV)
-            .env("CURIE_TEST_ARTIFACT_CHANNEL", "release")
-            .env(
-                "CURIE_TEST_SRE_BOT_REGISTRY_ENDPOINT",
-                &self.registry.base_url,
-            )
-            .env_remove("CI")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .env("TERM", "xterm")
-            .env("LANG", "C.UTF-8");
+        cmd.args([
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "kind",
+            "--chart",
+        ])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
+        .args(extra)
+        .env(
+            "PATH",
+            crate::support::executable::isolated_fixture_path(&self.dir.path().join("bin")),
+        )
+        .env("QUICKSTART_FIXTURE", self.dir.path())
+        .env("QUICKSTART_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("KUBECONFIG", self.dir.path().join("kubeconfig"))
+        .env("HOME", self.dir.path())
+        .env_remove("XDG_CACHE_HOME")
+        .env("TMPDIR", self.dir.path())
+        .env("CURIE_CREDENTIALS", "sk-or-fixture")
+        .env_remove("CURIE_MODEL_BASE_URL")
+        .env("CURIE_GITHUB_API_URL", &self.github.base_url)
+        .env("CURIE_OPENROUTER_API_URL", &self.openrouter.base_url)
+        .env("CURIE_API_URL", &self.platform.base_url)
+        .env("CURIE_API_KEY", "fixture-key")
+        .env_remove(curie::factory_intake::WEBHOOK_SECRET_ENV)
+        .env("CURIE_TEST_ARTIFACT_CHANNEL", "release")
+        .env(
+            "CURIE_TEST_SRE_BOT_REGISTRY_ENDPOINT",
+            &self.registry.base_url,
+        )
+        .env_remove("CI")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm")
+        .env("LANG", "C.UTF-8");
         if second {
             cmd.args(["--app-id", "1234567", "--private-key-file"])
                 .arg(self.dir.path().join("app.pem"));
+            if !extra.contains(&"--context") && !extra.contains(&"--dry-run") {
+                cmd.args(["--context", "kind-curie-factory"]);
+            }
         }
         cmd
     }
@@ -652,11 +663,20 @@ impl Fixture {
         );
         let start = Instant::now();
         let mut bytes = Vec::new();
+        let mut confirmed = false;
         loop {
             let mut buf = [0u8; 4096];
             match primary.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if !confirmed && String::from_utf8_lossy(&bytes).contains("[y/N]") {
+                        use std::io::Write;
+                        primary.write_all(b"y\n").unwrap();
+                        let _ = primary.flush();
+                        confirmed = true;
+                    }
+                }
                 Err(err)
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.raw_os_error() == Some(libc::EIO) =>
@@ -1182,9 +1202,17 @@ fn assert_short_pass(code: i32, shown: &str, second: bool, surface: &str) {
         "{shown}"
     );
     // The ready pass grew by exactly one line, the reviewer model and run
-    // credit line (#3935).
+    // credit line (#3935). An interactive first pass adds 3 confirmation lines
+    // before creating a local cluster (#6323).
+    let max_lines = if second {
+        19
+    } else if surface == "terminal" {
+        17
+    } else {
+        14
+    };
     assert!(
-        shown.lines().count() <= if second { 19 } else { 14 },
+        shown.lines().count() <= max_lines,
         "line budget exceeded: {shown}"
     );
     for noise in [
@@ -2212,7 +2240,10 @@ fn a_failed_revision_still_runs_cluster_up() {
     assert_eq!(code, 0, "{shown}");
     let before = helm_upgrade_calls(&fixture).len();
     let output = fixture
-        .command(false, &["--color", "never"])
+        .command(
+            false,
+            &["--color", "never", "--context", "kind-curie-factory"],
+        )
         .env("QUICKSTART_REVISION_STATUS", "failed")
         .output()
         .unwrap();
@@ -2331,6 +2362,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     let before = add_agent_writes(&fixture);
     let output = fixture
         .command(false, &add)
+        .args(["--context", "kind-curie-factory"])
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()
@@ -2357,6 +2389,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     let before = add_agent_writes(&fixture);
     let output = fixture
         .command(false, &add)
+        .args(["--context", "kind-curie-factory"])
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()
@@ -2417,7 +2450,7 @@ fn debug_reveals_chained_detail_and_default_failure_reports_one_pathless_error()
     assert!(!shown.contains(env!("CARGO_BIN_EXE_curie")), "{shown}");
     assert!(!shown.contains("cached-chart"), "{shown}");
     let output = fixture
-        .command(false, &["--json"])
+        .command(false, &["--json", "--context", "kind-curie-factory"])
         .env("QUICKSTART_FAIL", "up")
         .output()
         .unwrap();
@@ -2439,7 +2472,16 @@ fn debug_reveals_chained_detail_and_default_failure_reports_one_pathless_error()
     );
     assert!(!body.to_string().contains("cached-chart"), "{body}");
     let output = fixture
-        .command(false, &["--debug", "--color", "never"])
+        .command(
+            false,
+            &[
+                "--debug",
+                "--color",
+                "never",
+                "--context",
+                "kind-curie-factory",
+            ],
+        )
         .env("QUICKSTART_FAIL", "up")
         .output()
         .unwrap();

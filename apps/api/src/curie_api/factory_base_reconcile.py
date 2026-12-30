@@ -974,6 +974,7 @@ async def _supersede_pending_authority(session: AsyncSession, lineage_id: uuid.U
             decision=ApprovalStatus.rejected,
             resolved_by="factory-base-change",
             note="The selected factory base changed; fresh verification and approval are required.",
+            approver_display_name=None,
         )
     for reservation_id, origin_key, version in review_ids:
         try:

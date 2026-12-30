@@ -26,6 +26,7 @@ import os
 import re
 import subprocess
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -195,18 +196,15 @@ def fetch_release_trains(
     if "main" not in available:
         raise AdrScanError("origin/main is not advertised by the remote")
 
-    fetched: list[str] = []
-    for name in _TRAIN_REFS:
-        if name not in available:
-            continue
-        _run_checked(
-            runner,
-            repo_root,
-            ["git", "fetch", "--no-tags", "origin", f"{name}:refs/remotes/origin/{name}"],
-            f"fetching origin/{name}",
-        )
-        fetched.append(name)
-    return tuple(fetched)
+    fetched = tuple(name for name in _TRAIN_REFS if name in available)
+    refspecs = [f"{name}:refs/remotes/origin/{name}" for name in fetched]
+    _run_checked(
+        runner,
+        repo_root,
+        ["git", "fetch", "--no-tags", "origin", *refspecs],
+        "fetching " + ", ".join(f"origin/{name}" for name in fetched),
+    )
+    return fetched
 
 
 def claims_at_ref(
@@ -244,6 +242,46 @@ def _repo_slug(repo_root: Path, runner: Runner) -> str:
     return f"{match.group('owner')}/{match.group('repo')}"
 
 
+_OPEN_PR_FETCH_WORKERS = 8
+
+
+def _pr_adr_claims(
+    repo_root: Path, slug: str, number: int, runner: Runner
+) -> list[AdrClaim]:
+    source = f"PR #{number}"
+    files_json = _run_checked(
+        runner,
+        repo_root,
+        [
+            "gh",
+            "api",
+            "--paginate",
+            f"repos/{slug}/pulls/{number}/files?per_page=100",
+        ],
+        f"listing files for PR #{number}",
+    )
+    try:
+        files = _parse_json_array_stream(files_json)
+    except json.JSONDecodeError as exc:
+        raise AdrScanError(f"PR #{number} file list was not JSON: {exc}") from exc
+    pr_claims: list[AdrClaim] = []
+    for entry in files:
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("status")
+        filename = entry.get("filename")
+        if not isinstance(filename, str):
+            continue
+        # Added and renamed-into paths claim a number; modified/removed do
+        # not allocate a new identity.
+        if status not in ("added", "renamed"):
+            continue
+        if _ADR_PATH_RE.match(filename) is None:
+            continue
+        pr_claims.extend(claims_from_filenames([filename], source=source))
+    return pr_claims
+
+
 def open_pr_adr_claims(
     repo_root: Path, *, runner: Runner = default_runner
 ) -> list[AdrClaim]:
@@ -270,43 +308,24 @@ def open_pr_adr_claims(
     except json.JSONDecodeError as exc:
         raise AdrScanError(f"open pull request list was not JSON: {exc}") from exc
 
+    pr_numbers = [
+        number
+        for pull in pulls
+        if isinstance(pull, dict) and isinstance((number := pull.get("number")), int)
+    ]
+    if not pr_numbers:
+        return []
+    if len(pr_numbers) == 1:
+        return _pr_adr_claims(repo_root, slug, pr_numbers[0], runner)
+
     claims: list[AdrClaim] = []
-    for pull in pulls:
-        if not isinstance(pull, dict):
-            continue
-        number = pull.get("number")
-        if not isinstance(number, int):
-            continue
-        source = f"PR #{number}"
-        files_json = _run_checked(
-            runner,
-            repo_root,
-            [
-                "gh",
-                "api",
-                "--paginate",
-                f"repos/{slug}/pulls/{number}/files?per_page=100",
-            ],
-            f"listing files for PR #{number}",
-        )
-        try:
-            files = _parse_json_array_stream(files_json)
-        except json.JSONDecodeError as exc:
-            raise AdrScanError(f"PR #{number} file list was not JSON: {exc}") from exc
-        for entry in files:
-            if not isinstance(entry, dict):
-                continue
-            status = entry.get("status")
-            filename = entry.get("filename")
-            if not isinstance(filename, str):
-                continue
-            # Added and renamed-into paths claim a number; modified/removed do
-            # not allocate a new identity.
-            if status not in ("added", "renamed"):
-                continue
-            if _ADR_PATH_RE.match(filename) is None:
-                continue
-            claims.extend(claims_from_filenames([filename], source=source))
+    workers = min(_OPEN_PR_FETCH_WORKERS, len(pr_numbers))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for pr_claims in executor.map(
+            lambda number: _pr_adr_claims(repo_root, slug, number, runner),
+            pr_numbers,
+        ):
+            claims.extend(pr_claims)
     return claims
 
 

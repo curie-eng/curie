@@ -8,6 +8,7 @@ import pytest
 from curie_internal.wire_inventory import (
     scan_key_literals,
     scan_producers,
+    scan_wire_sites,
     validate_inventory,
 )
 
@@ -21,13 +22,36 @@ def _write(root: Path, relative: str, source: str) -> None:
 
 
 def test_all_existing_wire_sites_are_declared() -> None:
-    assert validate_inventory(ROOT) == []
-    producers = scan_producers(ROOT)
-    literals = scan_key_literals(ROOT)
+    scan = scan_wire_sites(ROOT)
+    assert validate_inventory(ROOT, scan=scan) == []
+    producers = set(scan.producers)
+    literals = set(scan.key_literals)
     assert any("cli/src/queue.rs" in site for site in producers)
     assert any("capacity_wait" in site for site in producers)
     # The consumer's ownership protected literals remain declared without migration.
     assert any("curie_worker/consumer.py" in site for site in literals)
+
+
+def test_scan_wire_sites_matches_individual_scanners_and_validator(tmp_path: Path) -> None:
+    _write(
+        tmp_path,
+        "apps/api/src/curie_api/sample.py",
+        'KEY = "curie:sample:key"\n'
+        "async def publish(client, stream, payload):\n"
+        '    await client.xadd(stream, {"payload": payload})\n',
+    )
+    _write(
+        tmp_path,
+        "cli/src/sample.rs",
+        'pub const KEY: &str = "curie:sample:rust";\n'
+        'fn publish() { redis::cmd("XADD").arg("s").arg("*"); }\n',
+    )
+
+    scan = scan_wire_sites(tmp_path)
+
+    assert set(scan.producers) == scan_producers(tmp_path)
+    assert set(scan.key_literals) == scan_key_literals(tmp_path)
+    assert validate_inventory(tmp_path, scan=scan) == validate_inventory(tmp_path)
 
 
 @pytest.mark.parametrize(

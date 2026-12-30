@@ -566,16 +566,33 @@ class StaticPoolSandboxClient(ClaimInputStaging):
     def _pool_slots(self, pool: str) -> list[StaticShellSlot]:
         return [slot for slot in self._slots.values() if slot.pool == pool]
 
+    def _slot_states(self, slots: Sequence[StaticShellSlot]) -> list[str]:
+        """Read ``state`` for each slot in one pipelined Valkey round trip."""
+        if not slots:
+            return []
+        if len(slots) == 1:
+            value = self._redis.hget(self._slot_key(slots[0].slot), "state")
+            return [_text(value) if value is not None else "free"]
+        with self._redis.pipeline(transaction=False) as pipe:
+            for slot in slots:
+                pipe.hget(self._slot_key(slot.slot), "state")
+            raw_states = pipe.execute()
+        return [_text(value) if value is not None else "free" for value in raw_states]
+
     def pool_has_headroom(self, pool: str) -> bool:
         """Whether ``pool`` has a free slot right now (idle-route reclamation)."""
 
-        return any(
-            self._slot_state(slot.slot).get("state", "free") == "free"
-            for slot in self._pool_slots(pool)
-        )
+        return any(state == "free" for state in self._slot_states(self._pool_slots(pool)))
 
     def exhausted_pools(self) -> frozenset[str]:
-        return frozenset(pool for pool in self.pools if not self.pool_has_headroom(pool))
+        slots = list(self._slots.values())
+        states = self._slot_states(slots)
+        has_headroom = {
+            slot.pool
+            for slot, state in zip(slots, states, strict=True)
+            if state == "free"
+        }
+        return self.pools - has_headroom
 
     def claim_pool(self, name: str) -> str | None:
         record = self._record(name)
@@ -858,6 +875,7 @@ class StaticPoolSandboxClient(ClaimInputStaging):
             )
             upload_tokens = mint_claim_upload_tokens(
                 self._connector_upload_signing_key,
+                claim=name,
                 bundle=Path(bundle) if bundle is not None else None,
                 endpoints=endpoints,
             )
@@ -1038,9 +1056,19 @@ class StaticPoolSandboxClient(ClaimInputStaging):
         """
 
         wanted = _selector(label_selector)
+        members = sorted(_text(name) for name in self._redis.smembers(self._claims_key))
+        if not members:
+            return []
+        if len(members) == 1:
+            raw_records: Sequence[Any] = [self._redis.hgetall(self._claim_key(members[0]))]
+        else:
+            with self._redis.pipeline(transaction=False) as pipe:
+                for member in members:
+                    pipe.hgetall(self._claim_key(member))
+                raw_records = pipe.execute()
         views: list[ClaimView] = []
-        for member in sorted(_text(name) for name in self._redis.smembers(self._claims_key)):
-            record = self._record(member)
+        for member, raw in zip(members, raw_records, strict=True):
+            record = _ClaimRecord.from_hash(member, raw) if raw else None
             if record is None or any(record.labels.get(k) != v for k, v in wanted.items()):
                 continue
             views.append(

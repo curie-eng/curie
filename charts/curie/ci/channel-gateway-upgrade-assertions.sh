@@ -205,3 +205,32 @@ assert collision.returncode != 0 and "declared Slack identity" in collision.stde
 
 print("PASS: unchanged pre-gateway Slack values render on install and upgrade; TLS, token custody and retained defaults are wired")
 PYTHON
+
+# The CLI discovers the gateway Deployment by these labels; the chart's
+# metadata label and the CLI selector are two sides of the same contract.
+CLI_VERBS="$CHART/../../cli/src/ops/verbs.rs"
+if ! grep -Fq 'app.kubernetes.io/instance={release},app.kubernetes.io/component={component}' "$CLI_VERBS"; then
+  echo "FAIL: cli/src/ops/verbs.rs no longer contains the selector format string the chart's channel-gateway Deployment metadata label must match" >&2
+  exit 1
+fi
+if ! grep -Fq 'component_selector(release, "channel-gateway")' "$CLI_VERBS"; then
+  echo "FAIL: cli/src/ops/verbs.rs no longer calls component_selector(release, \"channel-gateway\"); chart channel-gateway metadata labels may have drifted from the CLI selector" >&2
+  exit 1
+fi
+helm template curie "$CHART" -f "$VALUES" > "$WORK/curie.yaml"
+python3 - "$WORK/curie.yaml" <<'PYTHON'
+import pathlib
+import sys
+import yaml
+
+objects = [item for item in yaml.safe_load_all(pathlib.Path(sys.argv[1]).read_text()) if item]
+selector = {"app.kubernetes.io/instance": "curie", "app.kubernetes.io/component": "channel-gateway"}
+matches = [
+    item for item in objects
+    if item.get("kind") == "Deployment"
+    and all(item["metadata"].get("labels", {}).get(key) == value for key, value in selector.items())
+]
+assert len(matches) == 1, f"selector {selector} matched {len(matches)} Deployments, expected 1"
+assert matches[0]["metadata"]["name"] == "curie-channel-gateway", matches[0]["metadata"]["name"]
+print("PASS: release curie gateway Deployment carries the CLI selector's component metadata label")
+PYTHON

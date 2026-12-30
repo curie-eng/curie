@@ -56,11 +56,14 @@ pub struct LocalCommsOpts {
     /// Explicit provider model id to preserve from `local up`.
     pub model: Option<String>,
     /// Whether the stack was brought up with `local up --minimal` (the `core`
-    /// profile, no otel-collector). Same parity obligation as `model_mode`: the
-    /// worker-restarting commands below apply the same
-    /// `otel_endpoint_env_override` as `up_command` so `local comms` never
-    /// re-points a collector-less stack at a collector that is not running.
+    /// profile, no UI or observability).
     pub minimal: bool,
+    /// Whether the stack was brought up with `local up --observability` (the
+    /// `full` profile, with otel-collector and Langfuse). Same parity
+    /// obligation as `model_mode`: the worker-restarting commands below apply
+    /// the same `otel_endpoint_env_override` as `up_command` so `local comms`
+    /// never re-points a collector-less stack at a collector that is not running.
+    pub observability: bool,
     /// The image env the running stack is already on (#1925), resolved by
     /// `local::resolve_stack_image_env`. Same parity obligation as `model_mode`
     /// and `minimal`: `up -d --wait curie-worker curie-dispatcher` recreates
@@ -140,7 +143,7 @@ pub fn local_connect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     if let Some(model) = &o.model {
         env.push(("CURIE_MODEL".into(), model.clone()));
     }
-    env.extend(otel_endpoint_env_override(o.minimal));
+    env.extend(otel_endpoint_env_override(!o.observability));
     env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     env.extend(o.stack_image_env.iter().cloned());
     let mut model_credentials = vec![
@@ -180,7 +183,7 @@ pub fn local_disconnect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     if let Some(model) = &o.model {
         worker_env.push(("CURIE_MODEL".into(), model.clone()));
     }
-    worker_env.extend(otel_endpoint_env_override(o.minimal));
+    worker_env.extend(otel_endpoint_env_override(!o.observability));
     worker_env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     worker_env.extend(o.stack_image_env.iter().cloned());
     vec![
@@ -934,10 +937,15 @@ mod tests {
     }
 
     fn local_comms_opts(disconnect: bool, mode: ModelMode) -> LocalCommsOpts {
-        local_comms_opts_with(disconnect, mode, false)
+        local_comms_opts_with(disconnect, mode, false, false)
     }
 
-    fn local_comms_opts_with(disconnect: bool, mode: ModelMode, minimal: bool) -> LocalCommsOpts {
+    fn local_comms_opts_with(
+        disconnect: bool,
+        mode: ModelMode,
+        minimal: bool,
+        observability: bool,
+    ) -> LocalCommsOpts {
         LocalCommsOpts {
             project: crate::local::COMPOSE_PROJECT.into(),
             files: vec!["compose.dev.yaml".into()],
@@ -958,6 +966,7 @@ mod tests {
             model_credentials: vec![],
             model: None,
             minimal,
+            observability,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         }
@@ -977,6 +986,7 @@ mod tests {
             model_credentials: vec![],
             model: None,
             minimal: false,
+            observability: true,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         });
@@ -1038,7 +1048,9 @@ mod tests {
         let second = cmds[1].display();
         assert_eq!(
             second,
-            "COMPOSE_PROJECT_NAME=curie SLACK_API_BASE_URL=http://localhost:8155/api/ \
+            "COMPOSE_PROJECT_NAME=curie CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= \
+             LANGFUSE_HOST= OTEL_EXPORTER_OTLP_ENDPOINT= \
+             SLACK_API_BASE_URL=http://localhost:8155/api/ \
              SLACK_BOT_TOKEN=xoxb-dev \
              docker compose --profile core -p curie -f compose.dev.yaml up -d --wait curie-worker curie-channel-gateway"
         );
@@ -1208,14 +1220,17 @@ mod tests {
     /// stack that never started one, and every span pays a synchronous DNS retry.
     #[test]
     fn up_and_local_connect_agree_on_otel_endpoint_override_for_every_minimal() {
-        for minimal in [false, true] {
+        for (minimal, observability) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut up_opts = crate::local::LocalOpts::for_file("compose.dev.yaml");
             up_opts.minimal = minimal;
+            up_opts.observability = observability;
             let up_env = crate::local::up_command(&up_opts).env;
             let connect_env = local_connect_commands(&local_comms_opts_with(
                 false,
                 ModelMode::DefaultFake,
                 minimal,
+                observability,
             ))[0]
                 .env
                 .clone();
@@ -1227,7 +1242,7 @@ mod tests {
                 .find(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT");
             assert_eq!(
                 up_override, connect_override,
-                "minimal={minimal}: up_command and local_connect_commands disagree on \
+                "minimal={minimal} observability={observability}: up_command and local_connect_commands disagree on \
                  OTEL_EXPORTER_OTLP_ENDPOINT; up={up_env:?} connect={connect_env:?}"
             );
         }
@@ -1235,17 +1250,20 @@ mod tests {
 
     /// Same anti-drift guard (issue #545) for the DISCONNECT leg: its
     /// worker-restarting command must agree with `local up` on
-    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, for both `minimal` values.
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, for every profile combination.
     #[test]
     fn up_and_local_disconnect_agree_on_otel_endpoint_override_for_every_minimal() {
-        for minimal in [false, true] {
+        for (minimal, observability) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut up_opts = crate::local::LocalOpts::for_file("compose.dev.yaml");
             up_opts.minimal = minimal;
+            up_opts.observability = observability;
             let up_env = crate::local::up_command(&up_opts).env;
             let disconnect_env = local_disconnect_commands(&local_comms_opts_with(
                 true,
                 ModelMode::DefaultFake,
                 minimal,
+                observability,
             ))[1]
                 .env
                 .clone();
@@ -1257,7 +1275,7 @@ mod tests {
                 .find(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT");
             assert_eq!(
                 up_override, disconnect_override,
-                "minimal={minimal}: up_command and local_disconnect_commands disagree on \
+                "minimal={minimal} observability={observability}: up_command and local_disconnect_commands disagree on \
                  OTEL_EXPORTER_OTLP_ENDPOINT; up={up_env:?} disconnect={disconnect_env:?}"
             );
         }

@@ -487,75 +487,67 @@ def test_recipient_facts_already_expired_refuse(
     _created(case)
 
 
-class _AfterRecipientLookup(dict[str, Any]):
-    """The provider's roster, flagging when the caller phase's own lookup begins.
+class _RecipientValidations:
+    """Counts validations of the recipient's facts; from ``shift_from`` on they read a later clock.
 
-    The recipient (``native``) is looked up first; the creation's original
-    requester is looked up after it. ``caller_began`` turns true on the first
-    roster read for any other account once the recipient was read.
+    The creation's own original-requester lookup runs first; the recipient is
+    looked up after it and validated once there (validation 1). In the
+    identity writer the first-principal step validates them again (2) and the
+    final DM recheck once more (3).
     @spec APPROVER-DM-1.
     """
 
-    def __init__(self, roster: dict[str, Any], native: str) -> None:
-        super().__init__(roster)
-        self.native, self.recipient_read, self.caller_began = native, False, False
-
-    def get(self, key: str, default: Any = None) -> Any:  # type: ignore[override]
-        """@spec APPROVER-DM-1."""
-        if key == self.native:
-            self.recipient_read = True
-        elif self.recipient_read:
-            self.caller_began = True
-        return super().get(key, default)
+    def __init__(self, shift_from: int) -> None:
+        self.shift_from, self.count = shift_from, 0
 
 
-def _caller_phase_clock(
-    case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, *, jump: timedelta,
-) -> _AfterRecipientLookup:
-    """Move the facts clock ``jump`` ahead for the recipient's facts once the caller phase starts.
+def _writer_clock(
+    monkeypatch: pytest.MonkeyPatch, *, jump: timedelta, shift_from: int,
+) -> _RecipientValidations:
+    """Move the facts clock ``jump`` ahead for the recipient's facts from one writer check on.
 
-    Only ``http_invocation.source_facts`` validation of the recipient's
-    account reads the shifted clock; the caller's own facts and the first
-    recipient validation see real time. No sleeping.
+    Only ``http_invocation.source_facts`` validations of the recipient's
+    account numbered ``shift_from`` or later read the shifted clock; the
+    caller's own facts and every earlier validation see real time. No sleeping.
     @spec APPROVER-DM-1.
     """
-    hook = _AfterRecipientLookup(case.provider.roster, NATIVE_A)
-    case.provider.roster = hook
+    seen = _RecipientValidations(shift_from)
     original = http_invocation.validate_lookup
 
     def shifted(response: bytes, lookup: Any, limits: Any, *, now: datetime) -> Any:
         """@spec APPROVER-DM-1."""
-        if lookup.scope.sender.native_id == NATIVE_A and hook.caller_began:
-            now = now + jump
+        if lookup.scope.sender.native_id == NATIVE_A:
+            seen.count += 1
+            if seen.count >= seen.shift_from:
+                now = now + jump
         return original(response, lookup, limits, now=now)
 
     monkeypatch.setattr(http_invocation, "validate_lookup", shifted)
-    return hook
+    return seen
 
 
-def test_recipient_facts_expiring_during_the_caller_phase_refuse(
-    dm_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("shift_from", [2, 3], ids=["writer-entry", "final-recheck"])
+def test_recipient_facts_expiring_before_the_writer_checks_refuse(
+    dm_case: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, shift_from: int,
 ) -> None:
-    """@spec APPROVER-DM-1: the writer revalidates the recipient facts against their window.
+    """@spec APPROVER-DM-1: each writer check revalidates the recipient facts' window.
 
-    The recipient's facts are valid when looked up. The creation's own
-    original-requester lookup follows; by the time the identity writer runs,
-    the recipient's delivery window has closed (the facts clock reads ten
-    seconds later for that account, against a two second age limit). The
+    The recipient's facts are valid when looked up, after the creation's own
+    original-requester lookup. From the writer's first check (``writer-entry``)
+    or only at its final DM recheck (``final-recheck``), the facts clock reads
+    ten seconds later for that account, against a two second age limit. The
     creation refuses 503 ``authority_unavailable``, stores no approval and
-    leaves the nonce unspent. With the clock unmoved the same request creates.
+    leaves the nonce unspent. The same request, sent again with the clock
+    unmoved, then creates.
     """
     case = dm_case
     configured_dm(case)
-    saved = case.provider.roster
     request, payload = dm_request(case)
     with monkeypatch.context() as patch:
-        hook = _caller_phase_clock(case, patch, jump=timedelta(seconds=10))
-        try:
-            response = create(case.client, request)
-        finally:
-            case.provider.roster = saved
-    assert hook.caller_began, "the caller phase never looked the requester up"
+        seen = _writer_clock(patch, jump=timedelta(seconds=10), shift_from=shift_from)
+        response = create(case.client, request)
+    assert seen.count == shift_from, "the shifted writer check never ran, or was not the last"
     _refused_unavailable(case, request, payload, response)
-    # Liveness: the same shape with no clock movement creates.
-    _created(case)
+    # Liveness: the same request with no clock movement creates.
+    dm_created(create(case.client, request), request, expected_delivery(case.scope["main"]))
+    assert nonce_uses(case.scope["agent"], payload["nonce"]) == 1

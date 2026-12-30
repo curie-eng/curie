@@ -593,6 +593,12 @@ pub(crate) fn parse_decisions(body: &str) -> DecisionsParse {
         if line.starts_with("## ") || line == SECTION_END {
             break;
         }
+        if line == "<details>"
+            || line == "</details>"
+            || (line.starts_with("<summary>") && line.ends_with("</summary>"))
+        {
+            continue;
+        }
         section.push(line.clone());
     }
     // The cap is the sum of the nonblank lines. Breaks between them do not count.

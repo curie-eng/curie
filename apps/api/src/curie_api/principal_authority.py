@@ -465,6 +465,7 @@ async def apply_http_principal(
         assert identity is not None
         if identity.kind == "agent":
             raise PrincipalAuthorityRefusal("unsupported_principal_kind")
+        changed = principal is None
         if principal is None:
             principal = Principal(
                 id=uuid.uuid4(),
@@ -483,10 +484,18 @@ async def apply_http_principal(
         elif principal.status != identity.account_status:
             principal.status = identity.account_status
             principal.authorization_version += 1
+            changed = True
         revoked = 0
         if identity.account_status in {"disabled", "revoked"}:
             revoked = await _revoke(session, [principal.id], now)
-        row.lifecycle_generation += 1
+            if revoked:
+                changed = True
+        # An unchanged principal must not move the tenant generation. Concurrent
+        # observations of the same person would otherwise invalidate each other
+        # and exhaust the composition attempts. A new principal, a status change,
+        # or a session revocation still invalidates in-flight captures.
+        if changed:
+            row.lifecycle_generation += 1
         identity_audit.record(
             session,
             tenant_id=tenant_id,

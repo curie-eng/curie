@@ -286,7 +286,7 @@ async def recover_approval(
     nobody could reason about.
     """
 
-    approval = await crud_approvals.get_approval(session, approval_id)
+    approval = await crud_approvals.get_approval(session, approval_id, tenant_id=None)
     if approval is None:
         raise _not_found()
     # @spec HTTP-APPROVAL-CONTINUITY-7/10: a selected row additionally needs an

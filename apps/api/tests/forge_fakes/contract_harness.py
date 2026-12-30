@@ -3,8 +3,9 @@
 The suite under ``apps/api/tests/forges/contract`` calls only port methods and
 this harness. Each adapter pair supplies one harness: today the in-memory pair
 in two declarations, the GitHub tracker and code host over the fake in
-``forge_fakes/github.py``, and the Jira Cloud tracker over the fake in
-``forge_fakes/jira.py`` paired with that GitHub code host. Each joins the registry in
+``forge_fakes/github.py``, and the Jira Cloud and Linear trackers over the
+fakes in ``forge_fakes/jira.py`` and ``forge_fakes/linear.py``, each paired
+with that GitHub code host. Each joins the registry in
 ``apps/api/tests/forges/contract/conftest.py`` without editing any vector.
 """
 
@@ -30,6 +31,7 @@ from curie_api.forges.github import code_host as github_code_host
 from curie_api.forges.github.code_host import GitHubCodeHost
 from curie_api.forges.github.comments import GitHubMarkedComments, static_token
 from curie_api.forges.github.tracker import GitHubTracker
+from curie_api.forges.linear.comments import LinearMarkedComments
 from curie_api.forges.memory import (
     InMemoryCodeHost,
     InMemoryMarkedComments,
@@ -54,6 +56,7 @@ from curie_api.forges.types import (
 )
 
 from forge_fakes import jira as jira_fake
+from forge_fakes import linear as linear_fake
 from forge_fakes.github import (
     CONTRACT_APP_ID,
     CONTRACT_BOT,
@@ -635,7 +638,134 @@ class JiraGitHubHarness:
         return self._github.evidence_raw(url)
 
 
-def _conforms(harness: InMemoryHarness | GitHubHarness | JiraGitHubHarness) -> AdapterHarness:
+class LinearGitHubHarness:
+    """The Linear tracker over `linear_fake.LinearFake`, paired with the GitHub
+    code host of `GitHubHarness` (#6111 AC 1 and 5).
+
+    The tracker is built the production way, `build_registry` then
+    ``binding_tracker(...).for_binding``, and reaches the Linear fake over HTTP
+    through ASGI. The fake caps every connection page at two. Start authority is
+    the binding's allowlist of Linear user ids, so write access on this pairing
+    is a place on that allowlist plus write permission on the GitHub fake; the
+    tracker is rebuilt from the changed binding, as a config reload would. A
+    harness actor's Linear user id is its own id, so one actor is the same
+    person on both sides. Issue targets live on Linear; every pull request
+    target is the GitHub harness's.
+    """
+
+    name = "linear-github"
+    base_branch = "main"
+    writer = WRITER
+    outsider = OUTSIDER
+    label = LABEL
+    feedback_kinds = ALL_FEEDBACK_KINDS
+    # The allowlist is never empty; this id names nobody the vectors act as.
+    _PLACEHOLDER = "00000000-0000-4000-8000-0000000000ff"
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._github = GitHubHarness(monkeypatch)
+        self.linear = linear_fake.LinearFake(page_cap=2)
+        for actor in (WRITER, OUTSIDER):
+            self.linear.user_for(actor)
+        self._client = linear_fake.fake_client(self.linear)
+        self._allowed: set[str] = set()
+        self.tracker: Tracker = self._build()
+        self.code_host: CodeHost = self._github.code_host
+        self.repository = self._github.repository
+
+    def _build(self) -> Tracker:
+        accounts = (self._PLACEHOLDER, *sorted(self._allowed))
+        tracker: Tracker = linear_fake.linear_tracker(
+            self.linear, client=self._client, label=LABEL, accounts=accounts
+        )
+        return tracker
+
+    def seed_account(self, account_id: str, login: str, *, payload_id: int | None = None) -> None:
+        self._github.seed_account(account_id, login, payload_id=payload_id)
+
+    def check_key(self, name: str) -> str:
+        return self._github.check_key(name)
+
+    def seed_issue(self, title: str, body: str) -> TrackerIssueRef:
+        return self.linear.ref(self.linear.seed_issue(title, body))
+
+    def issue_link_suffix(self, issue: TrackerIssueRef) -> str:
+        return f"/{linear_fake.URL_KEY}/issue/{issue.display_key}"
+
+    def apply_label(self, issue: TrackerIssueRef, actor: Actor) -> None:
+        self.linear.add_label(issue, LABEL, self.linear.user_for(actor))
+
+    def remove_label(self, issue: TrackerIssueRef, actor: Actor) -> None:
+        self.linear.remove_label(issue, LABEL, self.linear.user_for(actor))
+
+    def set_write_access(self, actor: Actor, allowed: bool) -> None:
+        self.linear.user_for(actor)
+        (self._allowed.add if allowed else self._allowed.discard)(actor.id)
+        self.tracker = self._build()
+        self._github.set_write_access(actor, allowed)
+
+    def feedback_allowlist(self) -> frozenset[str]:
+        return self._github.feedback_allowlist()
+
+    def push_head(self, branch: str) -> str:
+        return self._github.push_head(branch)
+
+    def report_checks(self, sha: str, checks: Mapping[str, CheckState]) -> None:
+        self._github.report_checks(sha, checks)
+
+    def add_review_feedback(
+        self, pull_request: PullRequestRef, author: Actor, body: str, kind: FeedbackKind
+    ) -> None:
+        self._github.add_review_feedback(pull_request, author, body, kind)
+
+    def review_thread(self, pull_request: PullRequestRef) -> str:
+        return self._github.review_thread(pull_request)
+
+    def close_pull_request(self, pull_request: PullRequestRef, *, merged: bool) -> None:
+        self._github.close_pull_request(pull_request, merged=merged)
+
+    def add_foreign_comment(
+        self, target: ReplyTarget, author: Actor, marker: str, body: str
+    ) -> None:
+        if target.issue is None:
+            self._github.add_foreign_comment(target, author, marker, body)
+            return
+        self.linear.add_comment(
+            target.issue, self.linear.user_for(author), LinearMarkedComments.embed(marker, body)
+        )
+
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        return self.linear.add_comment(issue, self.linear.user_for(actor), body)
+
+    def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
+        if target.issue is None:
+            return self._github.comment_bodies(target)
+        return [
+            (comment.user.actor, comment.body)
+            for comment in self.linear.issue(target.issue).comments
+            if comment.user is not None
+        ]
+
+    def fail_next_page(self, *, after: int = 0) -> None:
+        self.linear.fail_next_page(after=after)
+        self._github.fail_next_page(after=after)
+
+    def write_count(self) -> int:
+        return self.linear.writes + self._github.write_count()
+
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        return self._github.push_head_with_tree(branch, tree)
+
+    def evidence_ref(self, key: str) -> str | None:
+        return self._github.evidence_ref(key)
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        return self._github.evidence_raw(url)
+
+
+def _conforms(
+    harness: InMemoryHarness | GitHubHarness | JiraGitHubHarness | LinearGitHubHarness,
+) -> AdapterHarness:
     """Type-checked proof that each harness satisfies the protocol."""
 
     return harness

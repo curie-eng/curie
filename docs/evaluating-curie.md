@@ -2,7 +2,7 @@
 
 Checked against release v0.14.3 and main at fe6812455fcae87ce44072b3e8157e931bc3eceb
 
-This index distinguishes release-tag source evidence from checked-main changes and unrealized design. “Release/main” means the cited implementation was compared at both refs, not that a live deployment was tested. Status words follow the [capability reference](capabilities.md#reading-the-status); interface existence alone establishes no supported adoption path. Canonical documentation discrepancies belong to #3844.
+This index distinguishes release-tag source evidence from checked-main changes and unrealized design. “Release/main” means the cited implementation was compared at both refs, not that a live deployment was tested. See [supported workflows](capabilities.md) for user paths. Canonical documentation discrepancies belong to #3844.
 
 ## Components and deployment topology
 
@@ -10,7 +10,8 @@ Release/main: the [chart](../charts/curie/values.yaml) configures API, dispatche
 
 The frozen contracts are the [ACI session protocol](../packages/aci-protocol) and [plugin bundle format](../packages/plugin-format). Frozen schema identity does not promise unchanged execution configuration. Release/main validates and unwraps archives, expands MCP declarations, omits absent optional-secret references, and composes platform tools, hooks and SDK settings ([`apps/api/src/curie_api/bundles.py::extract_and_validate`](../apps/api/src/curie_api/bundles.py), [`runner/src/curie_runner/plugin.py::bundle_mcp_servers`](../runner/src/curie_runner/plugin.py), [`runner/src/curie_runner/adapter.py::build_options`](../runner/src/curie_runner/adapter.py), [`runner/src/curie_runner/__main__.py`](../runner/src/curie_runner/__main__.py)). The stored archive stays immutable; effective configuration is generated, not byte-for-byte execution of that archive. This does not grant authority to rewrite the frozen format.
 
-Main-only changes are identified below. Design limits include no general arbitrary-runtime compatibility and no native OpenAI harness; both are **Unavailable** in the [capability reference](capabilities.md#existing-agents-and-models), not merely presumed unreleased.
+Main-only changes are identified below. This technical comparison is separate
+from the [supported adoption paths](capabilities.md#existing-agents-and-models).
 
 ## One factory issue, end to end
 

@@ -1,3 +1,4 @@
+import { openDetailedWork } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -85,7 +86,8 @@ async function stubWorkItems(page: Page, items: object[]) {
 
 async function openWorkItems(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Work items", { exact: true }).click();
+  await openDetailedWork(page);
+  await page.getByRole("button", { name: "Work items", exact: true }).click();
 }
 
 test("lists work items and opens a detail with the CI unavailable reason", async ({ page }) => {
@@ -112,7 +114,7 @@ test("an empty install shows the truthful empty state", async ({ page }) => {
   await stubWorkItems(page, []);
   await openWorkItems(page);
 
-  await expect(page.getByText(/no factory work items/i)).toBeVisible();
+  await expect(page.getByText(/no coworker work items/i)).toBeVisible();
   await expect(page.getByTestId("work-item-row")).toHaveCount(0);
 });
 

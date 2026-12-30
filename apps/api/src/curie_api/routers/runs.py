@@ -1,5 +1,6 @@
 """Langfuse read proxy powering the Runs view."""
 
+import asyncio
 import re
 from typing import Any
 
@@ -9,7 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from curie_api.schemas.evals import EvalCaseOut
 from curie_api.schemas.observability import TraceTree
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_api_key, require_non_principal_administrator
 from ..deps import LangfuseDep
 from ..evalcase import trace_to_eval_case
 from ..langfuse import (
@@ -57,7 +58,7 @@ async def _trace_observations(lf: LangfuseDep, trace_id: str) -> list[dict[str, 
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "trace exceeds read limit") from exc
 
 
-@router.get("/traces")
+@router.get("/traces", dependencies=[Depends(require_non_principal_administrator)])
 async def list_traces(
     lf: LangfuseDep, limit: int = 20, agent_id: str | None = None
 ) -> list[dict[str, object]]:
@@ -70,16 +71,38 @@ async def list_traces(
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, "trace exceeds read limit") from exc
 
 
+async def _load_trace_and_observations(
+    lf: LangfuseDep, trace_id: str
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    obs_result, trace_result = await asyncio.gather(
+        _trace_observations(lf, trace_id),
+        _trace_or_not_ready(lf, trace_id),
+        return_exceptions=True,
+    )
+    if isinstance(obs_result, asyncio.CancelledError):
+        raise obs_result
+    if isinstance(trace_result, asyncio.CancelledError):
+        raise trace_result
+    if isinstance(obs_result, BaseException):
+        raise obs_result
+    if not obs_result:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
+    if isinstance(trace_result, BaseException):
+        raise trace_result
+    return trace_result, obs_result
+
+
 @router.get("/traces/{trace_id}", response_model=TraceTree)
-async def get_trace(trace_id: str, lf: LangfuseDep) -> TraceTree:
+async def get_trace(
+    trace_id: str, lf: LangfuseDep, tenant_id: CallerTenantDep
+) -> TraceTree:
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "invalid trace id"
         )
-    observations = await _trace_observations(lf, trace_id)
-    if not observations:
+    if tenant_id is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
-    trace = await _trace_or_not_ready(lf, trace_id)
+    trace, observations = await _load_trace_and_observations(lf, trace_id)
     return TraceTree(
         trace=trace,
         tree=build_tree(observations),
@@ -89,7 +112,9 @@ async def get_trace(trace_id: str, lf: LangfuseDep) -> TraceTree:
 
 
 @router.post("/traces/{trace_id}/eval-case", response_model=EvalCaseOut)
-async def promote_trace_to_eval_case(trace_id: str, lf: LangfuseDep) -> EvalCaseOut:
+async def promote_trace_to_eval_case(
+    trace_id: str, lf: LangfuseDep, tenant_id: CallerTenantDep
+) -> EvalCaseOut:
     """Promote a real trace into an anonymized, runnable eval case (#259).
 
     Reads the trace + its observations, extracts the conversation input/output,
@@ -99,8 +124,7 @@ async def promote_trace_to_eval_case(trace_id: str, lf: LangfuseDep) -> EvalCase
     """
     if not _TRACE_ID_RE.match(trace_id):
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "invalid trace id")
-    observations = await _trace_observations(lf, trace_id)
-    if not observations:
+    if tenant_id is not None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, _TRACE_NOT_READY)
-    trace = await _trace_or_not_ready(lf, trace_id)
+    trace, observations = await _load_trace_and_observations(lf, trace_id)
     return trace_to_eval_case(trace_id, trace, observations)

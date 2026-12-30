@@ -4,15 +4,16 @@
 //! Two factory agents can share one repository when their surfaces carry
 //! different trigger labels. `curie <tier> surfaces <agent> --add KIND=ADDRESS
 //! --label <label>` sends `trigger_label` on the binding write; `--label` is
-//! accepted on the tracker surface kinds (`github`, `gitlab`, `jira`) and refused
-//! on any other kind before a request is made. The listing shows the label in
-//! human output (`github:o/r [label l]`) and as `trigger_label` under `--json`.
+//! accepted on the tracker surface kinds (`github`, `gitlab`, `jira`,
+//! `linear`) and refused on any other kind before a request is made. The
+//! listing shows the label in human output (`github:o/r [label l]`) and as
+//! `trigger_label` under `--json`.
 //!
 //! Every test drives the BUILT BINARY against an in-process mock of the
 //! platform API, as `surfaces_verb.rs` does, so clap wiring is covered too.
-//! Whether a gitlab or jira surface resolves is the server's decision (it
-//! answers `surface_unconfigured` for a kind this build does not install); the
-//! client's job is only to send the label.
+//! Whether a gitlab, jira or linear surface resolves is the server's decision
+//! (it answers `surface_unconfigured` for a kind this build does not
+//! install); the client's job is only to send the label.
 
 use crate::support::{serve, MockServer, Response};
 use std::process::Command;
@@ -143,11 +144,15 @@ fn trigger_label_absent_sends_no_field() {
 }
 
 #[test]
-fn trigger_label_on_gitlab_and_jira_surfaces_is_sent() {
+fn trigger_label_on_gitlab_jira_and_linear_surfaces_is_sent() {
     // #4397 decision 10: the label may sit on any tracker surface kind. The
     // client sends it; refusing a kind this build does not install is the
     // server's job.
-    for (kind, address) in [("gitlab", "acme/platform/infra"), ("jira", "acme-jira")] {
+    for (kind, address) in [
+        ("gitlab", "acme/platform/infra"),
+        ("jira", "acme-jira"),
+        ("linear", "acme-linear"),
+    ] {
         for tier in ["cluster", "local"] {
             let server = api();
             let add = format!("{kind}={address}");

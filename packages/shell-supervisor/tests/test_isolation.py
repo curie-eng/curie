@@ -128,3 +128,27 @@ def test_ipc_present_before_any_claim_refuses_the_shell(tmp_path: Path) -> None:
 
 def test_mount_points_with_spaces_are_read_back() -> None:
     assert isolation._unescape("/a\\040b") == "/a b"
+
+
+def test_baseline_take_checks_changeable_and_privileged_in_single_walk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, mountinfo, sysvipc, _ = _system(tmp_path)
+    scandir_roots: list[str] = []
+    real_scandir = os.scandir
+
+    def counting_scandir(path: str | os.PathLike[str] = ".") -> object:
+        scandir_roots.append(os.fspath(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", counting_scandir)
+    _take(root, mountinfo, sysvipc)
+    assert scandir_roots.count(os.fspath(root)) == 1
+
+    # Setuid files are still rejected by Baseline.take() and match privileged_files().
+    suid_bin = root / "usr" / "lib" / "helper"
+    suid_bin.write_text("#!/bin/sh\n")
+    suid_bin.chmod(0o4755)
+    assert isolation.privileged_files(root=root, skip=[root / "proc"]) == [suid_bin]
+    with pytest.raises(IsolationError, match="setuid or setgid"):
+        _take(root, mountinfo, sysvipc)

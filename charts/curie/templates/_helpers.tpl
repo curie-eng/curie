@@ -347,11 +347,23 @@ true
 {{- end -}}
 {{- end -}}
 
+{{- define "curie.langfuse.validate" -}}
+{{- $lf := .Values.langfuse -}}
+{{- if and $lf.disabled $lf.deploy -}}
+{{- fail "langfuse.disabled cannot be true while langfuse.deploy is true. Deploy the chart-managed Langfuse, or set deploy to false and keep disabled true." -}}
+{{- end -}}
+{{- if and $lf.disabled (not (empty $lf.host)) -}}
+{{- fail "langfuse.disabled cannot be true while langfuse.host is set. Set an external host or acknowledge that Langfuse is disabled." -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "curie.langfuse.webHost" -}}
+{{- include "curie.langfuse.validate" . -}}
 {{- if .Values.langfuse.deploy -}}
 {{- printf "%s-langfuse-web" (include "curie.fullname" .) -}}
+{{- else if .Values.langfuse.disabled -}}
 {{- else -}}
-{{- required "langfuse.deploy is false: set langfuse.host to your external Langfuse hostname" .Values.langfuse.host -}}
+{{- required "langfuse.deploy is false: set langfuse.host to your external Langfuse hostname (or set langfuse.disabled=true to run without Langfuse)" .Values.langfuse.host -}}
 {{- end -}}
 {{- end -}}
 
@@ -370,9 +382,12 @@ http
 {{- end -}}
 {{- end -}}
 
-{{/* The one Langfuse base URL; call sites include this helper rather than re-composing scheme://host:port (#2314). */}}
+{{/* The one Langfuse base URL; call sites include this helper rather than re-composing scheme://host:port (#2314). Empty when langfuse.disabled is true. */}}
 {{- define "curie.langfuse.url" -}}
+{{- include "curie.langfuse.validate" . -}}
+{{- if not .Values.langfuse.disabled -}}
 {{- include "curie.langfuse.scheme" . }}://{{ include "curie.langfuse.webHost" . }}:{{ .Values.langfuse.web.service.port }}
+{{- end -}}
 {{- end -}}
 
 {{/* Shared ServiceAccount name for both Langfuse Deployments; empty langfuse.serviceAccount.name falls back to <release>-langfuse (#2211). */}}
@@ -779,7 +794,7 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{/* Default-credential gate (#198): with security.checkDefaultCredentials on, refuse a Langfuse bootstrap input carrying the published dev default. The first two checks compare inputs and are cleared by an override or an existingSecret this chart does not manage (#169); do not guard on existingSecret merely being non-empty. The third, on the rendered collector header (#1563), is unconditional. */}}
 {{- define "curie.checkDefaultCredentials" -}}
 {{- if .Values.security.checkDefaultCredentials -}}
-{{- if eq (include "curie.storeSecretName" (dict "root" . "store" .Values.langfuse)) (include "curie.secretName" .) -}}
+{{- if and (not .Values.langfuse.disabled) (eq (include "curie.storeSecretName" (dict "root" . "store" .Values.langfuse)) (include "curie.secretName" .)) -}}
 {{- if eq .Values.langfuse.init.projectSecretKey "sk-lf-curie-dev" -}}
 {{- fail "security.checkDefaultCredentials is on but langfuse.init.projectSecretKey is still the published dev default \"sk-lf-curie-dev\". Override it (or set langfuse.existingSecret) before installing on a shared/production cluster -- this key also feeds the OTel Collector auth header." -}}
 {{- end -}}
@@ -787,6 +802,7 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{- fail "security.checkDefaultCredentials is on but langfuse.init.userPassword is still the published dev default \"curie-dev-password\". Override it (or set langfuse.existingSecret) before installing on a shared/production cluster -- the published admin password allows Langfuse admin takeover on a reachable UI." -}}
 {{- end -}}
 {{- end -}}
+{{- if not (and .Values.langfuse.disabled .Values.otelCollector.telemetryDisabled) -}}
 {{/* Outside the existingSecret guard on purpose (#1563): the header reaches the collector on every path. Operand is the rendered curie.otlpAuthHeader. Guards accidental shipping of the published credential, not an adversary: normalise only scheme case and whitespace, do not chase deliberate encodings. Independent of otelCollector.deploy. */}}
 {{- $header := trim (include "curie.otlpAuthHeader" .) -}}
 {{- $parts := regexSplit "[[:space:]]+" $header 2 -}}
@@ -799,6 +815,8 @@ http://{{ include "curie.fullname" . }}-otel-collector:{{ .Values.otelCollector.
 {{- fail "security.checkDefaultCredentials is on but the chart would ship the published dev header \"Basic cGstbGYtY3VyaWUtZGV2OnNrLWxmLWN1cmllLWRldg==\" as the OTel Collector auth credential in its Secret (auth scheme spelling, whitespace and base64 padding aside), which the collector authenticates with when deployed. That is the dev project key pk-lf-curie-dev:sk-lf-curie-dev, which anyone reading this repository holds. That header arrives either from otelCollector.otlpAuthHeader set to it directly, or from the chart composing it out of langfuse.init.projectPublicKey and langfuse.init.projectSecretKey when the chart-managed Secret is the one the collector reads. Set otelCollector.otlpAuthHeader from your own project keys, override those two langfuse.init values, or point langfuse.existingSecret at your own Secret and supply otlpAuthHeader there." -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- include "curie.langfuse.validate" . -}}
 {{- include "curie.otel.validate" . -}}
 {{- end -}}
 
@@ -2183,7 +2201,7 @@ true
 {{- define "curie.factory.egress" -}}
 {{- $f := .root.Values.factory | default dict -}}
 {{- $gh := list -}}
-{{- range splitList " " "192.30.252.0/22 185.199.108.0/22 140.82.112.0/20 143.55.64.0/20 2a0a:a440::/29 2606:50c0::/32 20.201.28.151/32 20.201.28.148/32 20.205.243.166/32 20.205.243.168/32 20.87.245.0/32 20.87.245.6/32 4.237.22.38/32 4.237.22.34/32 4.228.31.150/32 4.228.31.149/32 20.207.73.82/32 20.207.73.85/32 20.27.177.113/32 20.27.177.116/32 20.200.245.247/32 20.200.245.245/32 20.175.192.147/32 20.175.192.149/32 20.233.83.145/32 20.233.83.146/32 20.29.134.23/32 20.29.134.17/32 20.199.39.232/32 20.199.39.228/32 20.217.135.5/32 20.217.135.0/32 4.225.11.194/32 4.225.11.201/32 4.208.26.197/32 4.208.26.200/32 20.26.156.215/32 20.26.156.210/32 172.182.252.133/32 172.182.252.137/32 4.249.131.164/32 4.249.131.166/32 48.202.248.40/32 48.202.248.39/32 48.204.201.5/32 48.204.201.2/32" }}{{ $gh = append $gh (dict "cidr" . "ports" (list (dict "protocol" "TCP" "port" 443))) }}{{ end -}}
+{{- range splitList " " "4.149.56.144/28 4.149.173.80/28 4.158.254.48/28 4.159.108.160/28 4.159.197.192/28 4.163.8.144/28 4.186.157.192/28 4.187.247.160/28 4.195.217.80/28 4.196.32.112/28 4.207.215.240/28 4.208.26.193/32 4.208.26.197/32 4.208.26.198/32 4.208.26.200/32 4.209.111.112/28 4.209.112.0/28 4.225.11.194/32 4.225.11.199/32 4.225.11.200/32 4.225.11.201/32 4.225.187.240/28 4.225.189.240/28 4.228.31.144/32 4.228.31.145/32 4.228.31.149/32 4.228.31.150/32 4.232.238.80/28 4.232.238.192/28 4.232.238.208/28 4.234.31.32/28 4.234.31.128/28 4.234.47.112/28 4.236.95.112/28 4.237.22.34/32 4.237.22.36/32 4.237.22.38/32 4.237.22.40/32 4.249.131.163/32 4.249.131.164/32 4.249.131.166/32 9.235.28.112/28 9.235.30.16/28 9.235.30.32/28 9.235.83.0/28 9.235.100.0/28 20.6.7.16/28 20.26.58.32/28 20.26.68.64/28 20.26.156.210/32 20.26.156.213/32 20.26.156.214/32 20.26.156.215/32 20.27.163.208/28 20.27.177.113/32 20.27.177.116/32 20.27.177.118/32 20.27.177.119/32 20.29.134.17/32 20.29.134.19/32 20.29.134.22/32 20.29.134.23/32 20.64.190.224/28 20.87.245.0/32 20.87.245.2/32 20.87.245.4/32 20.87.245.6/32 20.169.109.160/28 20.172.24.160/28 20.175.192.146/32 20.175.192.147/32 20.175.192.149/32 20.199.39.227/32 20.199.39.228/32 20.199.39.232/32 20.200.245.244/32 20.200.245.245/32 20.200.245.247/32 20.200.245.248/32 20.205.243.160/32 20.205.243.161/32 20.205.243.166/32 20.205.243.168/32 20.207.73.81/32 20.207.73.82/32 20.207.73.83/32 20.207.73.85/32 20.208.89.80/28 20.208.91.0/28 20.215.35.144/28 20.215.35.160/28 20.215.35.176/28 20.215.35.192/28 20.215.35.208/28 20.217.135.0/32 20.217.135.1/32 20.217.135.4/32 20.217.135.5/32 20.233.83.145/32 20.233.83.146/32 20.233.83.148/32 20.233.83.149/32 20.247.166.64/28 20.250.119.67/32 20.250.119.68/32 20.250.119.72/32 20.254.76.112/28 40.121.125.32/28 40.121.125.128/28 40.121.125.144/28 40.121.125.160/28 40.121.125.176/28 40.121.125.192/28 40.121.125.208/28 48.200.82.112/28 48.202.10.80/28 48.202.91.176/28 48.202.248.38/32 48.202.248.39/32 48.202.248.40/32 48.204.201.2/32 48.204.201.5/32 48.204.201.6/32 57.155.223.240/28 57.166.80.144/28 74.158.248.0/28 74.161.57.176/28 74.161.79.192/28 134.33.86.160/28 134.112.42.64/28 134.112.58.144/28 134.112.58.160/28 134.112.58.176/28 135.235.149.144/28 140.82.112.0/20 143.55.64.0/20 172.130.18.192/28 172.130.45.112/28 172.130.99.48/28 172.130.153.16/28 172.130.201.80/28 172.131.120.80/28 172.134.53.0/28 172.134.120.128/28 172.139.64.112/28 172.170.96.144/28 172.182.252.130/32 172.182.252.133/32 172.182.252.135/32 172.182.252.137/32 172.194.155.208/28 172.194.218.192/28 172.213.77.160/28 185.199.108.0/22 192.30.252.0/22 2606:50c0::/32 2a0a:a440::/29" }}{{ $gh = append $gh (dict "cidr" . "ports" (list (dict "protocol" "TCP" "port" 443))) }}{{ end -}}
 {{- $hosts := get $f "codeHosts" | default list -}}
 {{- $out := ternary $gh list (not $hosts) -}}
 {{- range concat $hosts (ternary (get $f "trackers" | default list) list (hasKey . "sandbox")) -}}

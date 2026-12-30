@@ -50,7 +50,8 @@ class AdmissionDecision:
     reason: AdmissionReason
 
 
-def admit(binding: AgentChannel | None, caller_ids: Iterable[str]) -> AdmissionDecision:
+def admit(binding: AgentChannel | None, caller_ids: Iterable[str], *,
+          approver: bool = False) -> AdmissionDecision:
     """Decide whether a caller may start a turn through ``binding``.
 
     Pure: no I/O, no logging, so both entry points can call it inside their own
@@ -71,7 +72,7 @@ def admit(binding: AgentChannel | None, caller_ids: Iterable[str]) -> AdmissionD
 
     if binding is None:
         return AdmissionDecision(allowed=True, restricted=False, reason=AdmissionReason.UNBOUND)
-    listed = binding.allowed_callers
+    listed = binding.allowed_approvers if approver else binding.allowed_callers
     if listed is None:
         return AdmissionDecision(allowed=True, restricted=False, reason=AdmissionReason.OPEN)
     allowed = set(listed)

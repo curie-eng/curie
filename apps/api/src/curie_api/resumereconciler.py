@@ -62,7 +62,9 @@ Three qualifications shape the design:
   recovered. Neither mechanism guarantees exactly
   once external side effects if a worker crashes after performing one but
   before writing the terminal marker. The TTL bound also matters for later
-  enqueues delayed beyond the marker lifetime. Pre-fix historical rows are
+  enqueues delayed beyond the marker lifetime, so a row resolved longer ago than
+  ``max_age_seconds`` (default one day, the worker's ``idempotency_ttl_s``) is
+  settled without a wake and logged rather than published again (#6310). Pre-fix historical rows are
   excluded from the work-list by migration backfills
   (``resumed_at = resolved_at``): 0011 for resolved rows and 0012 for expired
   rows that #418's widened work-list first made candidates.
@@ -97,12 +99,14 @@ from aci_protocol import parse_queued_turn
 from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from curie_api.crud import approvals as crud_approvals
 from curie_api.identity.http_approval import approval_is_selected
 from curie_api.identity.http_invocation import HttpInvocationRuntime
 
+from .models import Approval
 from .resumequeue import (
     ApprovalResumeRefused,
     ResumeQueue,
@@ -170,6 +174,14 @@ class _Outcome(enum.Enum):
     FAILED = "failed"
     # The row's wake is owed to its sealed publisher. @spec HTTP-APPROVAL-CONTINUITY-10.
     SELECTED = "selected"
+    # Resolved before the dedupe horizon: settled without a wake (#6310).
+    SETTLED = "settled"
+
+
+# The worker's done marker (``idempotency_ttl_s``) is the shortest record that
+# a resume turn already ran. A wake owed longer than that cannot be told apart
+# from one that ran and lost its mark, so replaying it could run the turn twice.
+DEFAULT_MAX_AGE_SECONDS = 86400
 
 
 class ResumeReconciler:
@@ -185,7 +197,12 @@ class ResumeReconciler:
         batch_limit: int,
         dead_letter_scan_limit: int = 1000,
         identity_runtime: HttpInvocationRuntime | None = None,
+        max_age_seconds: int = DEFAULT_MAX_AGE_SECONDS,
     ) -> None:
+        if max_age_seconds <= grace_seconds:
+            # Every owed row would be settled without a wake before it was due.
+            raise ValueError("resume reconciler max age must exceed its grace")
+        self._max_age_seconds = max_age_seconds
         self._sessionmaker = sessionmaker
         # The app's HTTP invocation runtime: owed wakes are classified by binding
         # with its registrations. @spec HTTP-APPROVAL-CONTINUITY-14.
@@ -295,9 +312,10 @@ class ResumeReconciler:
                     still_owed = True
                 if not still_owed:
                     self._resume_queue.forget_undelivered(approval_id)
-            elif outcome is _Outcome.SELECTED:
+            elif outcome in (_Outcome.SELECTED, _Outcome.SETTLED):
                 # A refused selected wake stays owed but is re-evaluated on its
                 # per-row backoff, not by repeating authority lookups every pass.
+                # A settled one owes nothing any more.
                 self._resume_queue.forget_undelivered(approval_id)
             # _Outcome.FAILED: enqueue re-recorded the id; it stays owed.
 
@@ -373,6 +391,7 @@ class ResumeReconciler:
         if refused is not None and time.monotonic() < refused[0]:
             return _Outcome.SELECTED
         selected = False
+        settled = False
         async with self._sessionmaker() as session:
             try:
                 async with session.begin():
@@ -382,13 +401,17 @@ class ResumeReconciler:
                         # Another replica holds it, or it is already resumed;
                         # exit the txn block cleanly, releasing any lock.
                         return _Outcome.NOT_CLAIMED
+                    if self._past_dedupe_horizon(approval):
+                        approval.resumed_at = datetime.now(UTC).replace(tzinfo=None)
+                        settled = True
                     # @spec HTTP-APPROVAL-CONTINUITY-1/11: a selected row is
                     # published by the core owner, whose lookups never run under
                     # this claim, so the claim transaction ends first.
-                    selected = await approval_is_selected(
-                        session, approval, runtime=self._identity_runtime,
-                    )
-                    if not selected:
+                    if not settled:
+                        selected = await approval_is_selected(
+                            session, approval, runtime=self._identity_runtime,
+                        )
+                    if not selected and not settled:
                         turn = resume_turn_for(approval)
                         await self._resume_queue.enqueue(
                             turn, parent=approval_trace_context(approval), delegate=False
@@ -402,6 +425,14 @@ class ResumeReconciler:
                     exc_info=True,
                 )
                 return _Outcome.FAILED
+        if settled:
+            self._refused.pop(approval_id, None)
+            logger.warning(
+                "approval %s owed a resume for longer than %ds, past the worker's record "
+                "that it already ran; settled without a wake",
+                approval_id, self._max_age_seconds,
+            )
+            return _Outcome.SETTLED
         if selected:
             return await self._publish_selected(approval_id)
         logger.info("approval %s resume turn re-enqueued", approval_id)
@@ -445,6 +476,21 @@ class ResumeReconciler:
             return _Outcome.FAILED
         logger.info("selected approval %s resume turn published", approval_id)
         return _Outcome.ENQUEUED
+
+    def _past_dedupe_horizon(self, approval: Approval) -> bool:
+        """True when the row was resolved longer ago than the worker keeps its done marker.
+
+        Such a wake may have run and lost only its ``resumed_at`` mark, and the
+        worker no longer holds anything that would refuse a replay, so it is
+        settled rather than published again (#6310).
+        """
+        resolved = approval.resolved_at or approval.expires_at
+        if resolved is None:
+            return False
+        horizon = datetime.now(UTC).replace(tzinfo=None) - timedelta(
+            seconds=self._max_age_seconds
+        )
+        return bool(resolved < horizon)
 
     def _back_off(self, approval_id: uuid.UUID, code: str) -> float:
         """Schedule the next attempt for a refused row; return the delay in seconds.
@@ -507,22 +553,45 @@ class ResumeReconciler:
             )
             return count
 
+        latest_by_approval: dict[uuid.UUID, datetime] = {}
         for _entry_id, fields in entries:
             parsed = _parse_dead_lettered_resume(fields)
             if parsed is None:
                 continue
             approval_id, dead_lettered_at = parsed
-            async with self._sessionmaker() as session:
+            previous = latest_by_approval.get(approval_id)
+            if previous is None or dead_lettered_at > previous:
+                latest_by_approval[approval_id] = dead_lettered_at
+
+        if not latest_by_approval:
+            return count
+
+        async with self._sessionmaker() as session:
+            rows = (
+                await session.execute(
+                    select(Approval.id, Approval.resumed_at).where(
+                        Approval.id.in_(list(latest_by_approval)),
+                        Approval.purpose.not_in(crud_approvals.NO_WAKE_PURPOSES),
+                        Approval.resumed_at.is_not(None),
+                    )
+                )
+            ).all()
+            eligible = [
+                (approval_id, latest_by_approval[approval_id])
+                for approval_id, resumed_at in rows
+                if resumed_at is not None and resumed_at < latest_by_approval[approval_id]
+            ]
+            for approval_id, dead_lettered_at in eligible:
                 reopened = await crud_approvals.reopen_dead_lettered_resume(
                     session, approval_id, dead_lettered_after=dead_lettered_at
                 )
-            if reopened:
-                count += 1
-                logger.info(
-                    "approval %s resume turn was dead-lettered; re-opened as an "
-                    "owed wake",
-                    approval_id,
-                )
+                if reopened:
+                    count += 1
+                    logger.info(
+                        "approval %s resume turn was dead-lettered; re-opened as an "
+                        "owed wake",
+                        approval_id,
+                    )
         return count
 
     async def run_forever(self) -> None:

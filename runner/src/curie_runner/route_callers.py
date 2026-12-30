@@ -18,7 +18,9 @@ copies in the sandbox are this process's memory and the caller's.
 
 from __future__ import annotations
 
+import asyncio
 import atexit
+import contextlib
 import json
 import logging
 import os
@@ -225,7 +227,6 @@ def proc_locked(pid: int) -> bool:
 
 _LOCK_WAIT_S = 10.0
 _LOCK_POLL_S = 0.01
-_QUEUE_POLL_S = 0.5
 _CLOSED = object()
 
 
@@ -234,15 +235,34 @@ class _Session:
 
     def __init__(self) -> None:
         self.inbox: queue.Queue[object] = queue.Queue()
+        self._lock = threading.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wakeup: asyncio.Event | None = None
+
+    def bind(self) -> asyncio.Event:
+        """Bind the running event loop for event-driven wakeups from the reader thread."""
+        loop = asyncio.get_running_loop()
+        wakeup = asyncio.Event()
+        with self._lock:
+            self._loop = loop
+            self._wakeup = wakeup
+            if not self.inbox.empty():
+                wakeup.set()
+        return wakeup
+
+    def unbind(self) -> None:
+        with self._lock:
+            self._loop = None
+            self._wakeup = None
 
     def deliver(self, message: object) -> None:
         self.inbox.put(message)
-
-    def next(self) -> object:
-        try:
-            return self.inbox.get(timeout=_QUEUE_POLL_S)
-        except queue.Empty:
-            return None
+        with self._lock:
+            loop = self._loop
+            wakeup = self._wakeup
+        if loop is not None and wakeup is not None and not loop.is_closed():
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(wakeup.set)
 
 
 class _Caller:
@@ -500,12 +520,14 @@ class CallerRelay:
         if not await anyio.to_thread.run_sync(caller.ensure_started):
             return
         session = _Session()
+        wakeup = session.bind()
         caller.attach(session)
         try:
             async with anyio.create_task_group() as tasks:
                 tasks.start_soon(self._inbound, read_stream, session, tasks)
-                tasks.start_soon(self._outbound, write_stream, session, tasks)
+                tasks.start_soon(self._outbound, write_stream, session, wakeup, tasks)
         finally:
+            session.unbind()
             caller.detach(session)
 
     async def _inbound(
@@ -545,18 +567,26 @@ class CallerRelay:
         tasks.cancel_scope.cancel()
 
     async def _outbound(
-        self, write_stream: Any, session: _Session, tasks: anyio.abc.TaskGroup
+        self,
+        write_stream: Any,
+        session: _Session,
+        wakeup: asyncio.Event,
+        tasks: anyio.abc.TaskGroup,
     ) -> None:
         while True:
-            message = await anyio.to_thread.run_sync(session.next, abandon_on_cancel=True)
-            if message is None:
-                continue
-            if message is _CLOSED:
-                break
-            parsed = _parse(json.dumps(message).encode("utf-8"))
-            if parsed is not None:
-                await write_stream.send(parsed)
-        tasks.cancel_scope.cancel()
+            wakeup.clear()
+            while True:
+                try:
+                    message = session.inbox.get_nowait()
+                except queue.Empty:
+                    break
+                if message is _CLOSED:
+                    tasks.cancel_scope.cancel()
+                    return
+                parsed = _parse(json.dumps(message).encode("utf-8"))
+                if parsed is not None:
+                    await write_stream.send(parsed)
+            await wakeup.wait()
 
 
 def mount_route_callers(

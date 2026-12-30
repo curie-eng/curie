@@ -13,6 +13,7 @@ import { defineConfig, devices } from "@playwright/test";
 const PORT = Number(process.env.PW_PORT ?? 4273);
 const baseURL = process.env.PW_BASE_URL ?? `http://localhost:${PORT}`;
 const integration = process.env.PW_INTEGRATION === "1";
+const prebuilt = process.env.CURIE_UI_PREBUILT === "1";
 
 export default defineConfig({
   testDir: "./e2e",
@@ -43,7 +44,9 @@ export default defineConfig({
   webServer: process.env.PW_BASE_URL
     ? undefined
     : {
-        command: `pnpm build && pnpm preview --port ${PORT}`,
+        command: prebuilt
+          ? `pnpm preview --port ${PORT}`
+          : `pnpm build && pnpm preview --port ${PORT}`,
         url: baseURL,
         // Integration always starts its own proxy-enabled preview (never reuse a
         // stray server); stackless may reuse for speed.

@@ -13,7 +13,6 @@ per-message business logic and passes them in.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -37,6 +36,7 @@ from redis.exceptions import (
 )
 
 from .broker import StreamBroker
+from .cancel_join import join_cancelled
 from .consumer_liveness import ConsumerLivenessStore
 from .delivery_lease import (
     DeliveryLease,
@@ -325,6 +325,8 @@ class StreamConsumer:
                 continue
             if not resp:
                 continue
+            if self._should_stop():
+                return
             streams = cast("list[tuple[str, list[StreamEntry]]]", resp)
             for _stream, entries in streams:
                 for entry_id, fields in entries:
@@ -526,11 +528,12 @@ class StreamConsumer:
     ) -> None:
         """Run one supervised consumer generation with structured teardown.
 
-        ``request_stop`` is graceful: stop/cancel new-work loops, drain existing
-        handlers while the lease refresher stays alive, then remove the alive
-        lease. A child/refresher failure is terminal: cancel and join every loop
-        and handler, reset generation-local ownership/accounting, and re-raise so
-        the process supervisor starts exactly one clean generation.
+        ``request_stop`` is graceful: let the blocking read finish, cancel the
+        other new-work loops, drain existing handlers while the lease refresher
+        stays alive, then remove the alive lease. A child/refresher failure is
+        terminal: cancel and join every loop and handler, reset
+        generation-local ownership/accounting, and re-raise so the process
+        supervisor starts exactly one clean generation.
         """
 
         self._reset_generation()
@@ -593,10 +596,13 @@ class StreamConsumer:
             if graceful:
                 # No new ownership after this point. Eval dispatch shields its
                 # inline handler; runs handlers already live in the in-flight set.
+                read_task = tasks.get("read")
                 background = {
-                    task for name, task in tasks.items() if name != "liveness"
+                    task for name, task in tasks.items() if name not in {"liveness", "read"}
                 }
                 await self._cancel_and_join(background)
+                if read_task is not None:
+                    await asyncio.gather(read_task, return_exceptions=True)
 
                 # Snapshot after producer loops are joined, so no new handler can
                 # appear while graceful drain is in progress.
@@ -848,6 +854,133 @@ class StreamConsumer:
             )
             return False
 
+    def _can_batch_lease_checks(self, *, include_state: bool = False) -> bool:
+        """True when lease/state ``EXISTS`` reads can share one read-only pipeline.
+
+        Falls back to per-entry calls when no lease store is configured, when
+        the store or consumer overrides or patches the single-entry checks, or
+        when the underlying client does not support ``pipeline()``.
+        """
+        leases = self._leases
+        if not isinstance(leases, DeliveryLeaseStore):
+            return False
+        if (
+            "_lease_is_live" in self.__dict__
+            or type(self)._lease_is_live is not StreamConsumer._lease_is_live
+            or "is_live" in leases.__dict__
+            or type(leases).is_live is not DeliveryLeaseStore.is_live
+        ):
+            return False
+        if include_state and (
+            "_has_delivery_state" in self.__dict__
+            or type(self)._has_delivery_state is not StreamConsumer._has_delivery_state
+            or "has_state" in leases.__dict__
+            or type(leases).has_state is not DeliveryLeaseStore.has_state
+        ):
+            return False
+        return callable(getattr(leases._redis, "pipeline", None))
+
+    async def _batch_lease_is_live(self, entry_ids: list[str]) -> dict[str, bool] | None:
+        """Batch read-only lease-liveness ``EXISTS`` checks for one pending page.
+
+        Returns ``None`` when batching is ineligible so callers fall back to
+        :meth:`_lease_is_live`. Fails closed as OWNED (``True``) on error.
+        """
+        if not entry_ids or not self._can_batch_lease_checks(include_state=False):
+            return None
+        leases = self._leases
+        assert isinstance(leases, DeliveryLeaseStore)
+        stream, group = self._spec.stream, self._spec.group
+        try:
+            async with leases._redis.pipeline(transaction=False) as pipe:
+                for entry_id in entry_ids:
+                    lease_key, _state_key = leases._keys(stream, group, entry_id)
+                    pipe.exists(lease_key)
+                results = await pipe.execute()
+        except Exception:
+            self._spec.logger.warning(
+                "lease liveness batch unreadable for %d entries on stream %s; "
+                "treating them as OWNED and skipping this pass",
+                len(entry_ids),
+                stream,
+                exc_info=True,
+            )
+            return dict.fromkeys(entry_ids, True)
+        if len(results) != len(entry_ids):
+            self._spec.logger.warning(
+                "unexpected lease liveness batch length (%d for %d entries) on stream %s; "
+                "treating them as OWNED and skipping this pass",
+                len(results),
+                len(entry_ids),
+                stream,
+            )
+            return dict.fromkeys(entry_ids, True)
+        return {
+            entry_id: bool(exists)
+            for entry_id, exists in zip(entry_ids, results, strict=True)
+        }
+
+    async def _batch_lease_checks(
+        self, entry_ids: list[str], *, require_delivery_state: bool
+    ) -> dict[str, tuple[bool, bool]] | None:
+        """Batch read-only lease-liveness and optional delivery-state ``EXISTS`` checks.
+
+        Returns ``{entry_id: (is_live, has_state)}`` or ``None`` when batching
+        is ineligible. Fails closed as ``(True, False)`` (OWNED / ABSENT) on error.
+        """
+        if not entry_ids or not self._can_batch_lease_checks(
+            include_state=require_delivery_state
+        ):
+            return None
+        leases = self._leases
+        assert isinstance(leases, DeliveryLeaseStore)
+        stream, group = self._spec.stream, self._spec.group
+        try:
+            async with leases._redis.pipeline(transaction=False) as pipe:
+                for entry_id in entry_ids:
+                    lease_key, state_key = leases._keys(stream, group, entry_id)
+                    pipe.exists(lease_key)
+                    if require_delivery_state:
+                        pipe.exists(state_key)
+                results = await pipe.execute()
+        except Exception:
+            self._spec.logger.warning(
+                "lease eligibility batch unreadable for %d entries on stream %s; "
+                "failing closed and skipping this pass",
+                len(entry_ids),
+                stream,
+                exc_info=True,
+            )
+            return dict.fromkeys(entry_ids, (True, False))
+        if not require_delivery_state:
+            if len(results) != len(entry_ids):
+                self._spec.logger.warning(
+                    "unexpected lease eligibility batch length (%d for %d entries) on stream %s; "
+                    "failing closed and skipping this pass",
+                    len(results),
+                    len(entry_ids),
+                    stream,
+                )
+                return dict.fromkeys(entry_ids, (True, False))
+            return {
+                entry_id: (bool(exists), False)
+                for entry_id, exists in zip(entry_ids, results, strict=True)
+            }
+        step = 2
+        if len(results) != len(entry_ids) * step:
+            self._spec.logger.warning(
+                "unexpected lease eligibility batch length (%d for %d entries) on stream %s; "
+                "failing closed and skipping this pass",
+                len(results),
+                len(entry_ids),
+                stream,
+            )
+            return dict.fromkeys(entry_ids, (True, False))
+        return {
+            entry_id: (bool(results[i * step]), bool(results[i * step + 1]))
+            for i, entry_id in enumerate(entry_ids)
+        }
+
     @asynccontextmanager
     async def _delivery_lease(
         self, entry_id: str, fields: dict[str, str]
@@ -914,8 +1047,7 @@ class StreamConsumer:
             # than consulting a lease we have already finished with.
             self._held_leases.pop(entry_id, None)
             heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
+            cancelled_while_stopping = await join_cancelled(heartbeat)
             try:
                 await self._leases.release(
                     spec.stream,
@@ -934,6 +1066,9 @@ class StreamConsumer:
                     entry_id,
                     exc_info=True,
                 )
+            finally:
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping
 
     async def _heartbeat_lease(
         self, lease: DeliveryLease, entry_id: str, fields: dict[str, str]
@@ -976,9 +1111,16 @@ class StreamConsumer:
                 try:
                     # Waiting for terminal settlement is part of the attempt
                     # bound too; a blocked lock cannot carry authority past TTL.
-                    async with asyncio.timeout(
-                        min(interval_s, deadline - attempt_send)
-                    ), lease.settlement_lock:
+                    # The bound is the local deadline, not the heartbeat
+                    # cadence: a renewal round trip slower than one interval
+                    # but faster than the remaining ownership window still
+                    # confirms authority, and capping the attempt at one
+                    # interval would fence out a healthy owner whenever the
+                    # store's latency passes the cadence.
+                    async with (
+                        asyncio.timeout(lease.local_deadline_monotonic - attempt_send),
+                        lease.settlement_lock,
+                    ):
                         if lease.acknowledged.is_set():
                             return
                         if lease.lost.is_set():
@@ -1002,6 +1144,17 @@ class StreamConsumer:
                             reason = "renewal refused by Valkey"
                         if budget is None:
                             # Drop authority before probing the vanished entry.
+                            lease.lost.set()
+                        elif (
+                            lease.lost.is_set()
+                            or time.monotonic() >= lease.local_deadline_monotonic
+                        ):
+                            # A confirmation delivered after the prior local
+                            # deadline elapsed cannot restore authority
+                            # (ADR-0207): the fence already moved, however
+                            # the response beat its own timeout callback.
+                            budget = None
+                            reason = "renewal confirmed after the local lease deadline"
                             lease.lost.set()
                         else:
                             lease.budget = budget
@@ -1402,12 +1555,31 @@ class StreamConsumer:
             )
             if not pending:
                 break
+            candidate_ids = [
+                str(row["message_id"])
+                for row in pending
+                if str(row["message_id"]) not in self._inflight_ids
+                and (
+                    self._spec.entry_eligibility is not None
+                    or int(row["times_delivered"]) >= self._spec.max_delivery
+                )
+            ]
+            live_by_id = (
+                await self._batch_lease_is_live(candidate_ids)
+                if len(candidate_ids) > 1
+                else None
+            )
             for row in pending:
                 entry_id = str(row["message_id"])
                 # An entry in flight on THIS consumer is not an orphan: it is
                 # being worked right now, and its count must not be judged. This
                 # guard stays ahead of the cap check.
                 if entry_id in self._inflight_ids:
+                    continue
+                if (
+                    self._spec.entry_eligibility is None
+                    and int(row["times_delivered"]) < self._spec.max_delivery
+                ):
                     continue
                 # ADR-0131: "a live lease is checked before cap evaluation so a
                 # healthy long turn cannot be dead-lettered." This is the
@@ -1416,7 +1588,12 @@ class StreamConsumer:
                 # ahead of the cap check for the same reason: an entry somebody
                 # is actively working has not spent its budget on failures, and
                 # its count must not be judged.
-                if await self._lease_is_live(entry_id):
+                is_live = (
+                    live_by_id[entry_id]
+                    if live_by_id is not None
+                    else await self._lease_is_live(entry_id)
+                )
+                if is_live:
                     continue
                 fields: dict[str, str] | None = None
                 if self._spec.entry_eligibility is not None:
@@ -1719,16 +1896,38 @@ class StreamConsumer:
         """
 
         selected: list[StreamEntry] = []
+        if budget is not None and budget <= 0:
+            return selected
+        candidate_ids = [
+            str(row["message_id"])
+            for row in rows
+            if str(row["message_id"]) not in self._inflight_ids
+            and str(row["message_id"]) not in over_cap
+        ]
+        batch_checks = (
+            await self._batch_lease_checks(
+                candidate_ids, require_delivery_state=require_delivery_state
+            )
+            if len(candidate_ids) > 1 or (require_delivery_state and len(candidate_ids) == 1)
+            else None
+        )
         for row in rows:
             entry_id = str(row["message_id"])
             if entry_id in self._inflight_ids or entry_id in over_cap:
                 continue
             if budget is not None and len(selected) >= budget:
                 break
-            if await self._lease_is_live(entry_id):
-                continue
-            if require_delivery_state and not await self._has_delivery_state(entry_id):
-                continue
+            if batch_checks is not None:
+                is_live, has_state = batch_checks[entry_id]
+                if is_live:
+                    continue
+                if require_delivery_state and not has_state:
+                    continue
+            else:
+                if await self._lease_is_live(entry_id):
+                    continue
+                if require_delivery_state and not await self._has_delivery_state(entry_id):
+                    continue
             fields: dict[str, str] | None = None
             if self._spec.entry_eligibility is not None:
                 observed_owner = str(row["consumer"])

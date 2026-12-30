@@ -33,6 +33,9 @@ from curie_api.workitems import lifecycle
 from forge_fakes import github
 
 from apps.api.tests.test_publication_precheck import INSTALLATION_ID, REPOSITORY_ID
+from apps.api.tests.test_publication_precheck import (
+    _github_app_private_key_pem as _github_app_private_key_pem,
+)
 from apps.api.tests.test_publication_precheck import precheck_case as precheck_case
 from apps.api.tests.test_publications import (
     BASE_SHA,

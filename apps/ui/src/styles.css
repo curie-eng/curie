@@ -38,6 +38,10 @@ textarea {
   font-family: inherit;
 }
 
+.coworker-mobile-cards {
+  display: none;
+}
+
 /* A narrow viewport (a phone) stacks the shell: the sidebar becomes a block
    above the page with its items in a wrapping row, so no part of the console
    needs a horizontal scroll. The component styles are inline, hence !important. */
@@ -66,6 +70,13 @@ textarea {
   }
   .app-main {
     padding: 20px 16px !important;
+  }
+  .coworker-desktop-table {
+    display: none;
+  }
+  .coworker-mobile-cards {
+    display: grid;
+    gap: 10px;
   }
 }
 

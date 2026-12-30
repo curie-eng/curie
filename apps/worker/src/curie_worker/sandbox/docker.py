@@ -50,7 +50,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -585,11 +585,13 @@ class DockerSandboxClient(ClaimInputStaging):
             )
             raise
 
-    def get_claim(self, name: str, *, request_timeout_seconds: float) -> ClaimView | None:
-        deadline = time.monotonic() + request_timeout_seconds
-        inspected = self._inspect(name, deadline=deadline)
-        if inspected is None:
-            return None
+    def _claim_view_from_inspected(
+        self,
+        name: str,
+        inspected: tuple[str, dict[str, str], datetime | None, str],
+        *,
+        deadline: float,
+    ) -> ClaimView | None:
         status, labels, created, identifier = inspected
         if not self._owns_resource(labels, name=name, component="claim-runner"):
             return None
@@ -614,6 +616,13 @@ class DockerSandboxClient(ClaimInputStaging):
             ready_message=None,
             bundle_ref=labels.get(BUNDLE_REF_LABEL) or None,
         )
+
+    def get_claim(self, name: str, *, request_timeout_seconds: float) -> ClaimView | None:
+        deadline = time.monotonic() + request_timeout_seconds
+        inspected = self._inspect(name, deadline=deadline)
+        if inspected is None:
+            return None
+        return self._claim_view_from_inspected(name, inspected, deadline=deadline)
 
     def delete_claim(self, name: str, *, request_timeout_seconds: float) -> None:
         self._cleanup_claim_inputs(
@@ -644,9 +653,19 @@ class DockerSandboxClient(ClaimInputStaging):
             request_timeout_seconds=_DOCKER_CONTROL_TIMEOUT_S,
         )
         names = [line.strip() for line in out.splitlines() if line.strip()]
+        inspected_by_name = self._inspect_many(
+            names, request_timeout_seconds=_LIST_INSPECTION_TIMEOUT_S
+        )
         views: list[ClaimView] = []
         for cname in names:
-            view = self.get_claim(cname, request_timeout_seconds=_LIST_INSPECTION_TIMEOUT_S)
+            inspected = inspected_by_name.get(cname)
+            if inspected is None:
+                continue
+            view = self._claim_view_from_inspected(
+                cname,
+                inspected,
+                deadline=time.monotonic() + _LIST_INSPECTION_TIMEOUT_S,
+            )
             if view is not None:
                 views.append(view)
         return views
@@ -709,20 +728,12 @@ class DockerSandboxClient(ClaimInputStaging):
                 ],
                 request_timeout_seconds=_DOCKER_CONTROL_TIMEOUT_S,
             )
-            for volume in volumes.splitlines():
-                if not volume.strip():
-                    continue
-                inspected = self._docker(
-                    [
-                        "volume",
-                        "inspect",
-                        "--format",
-                        "{{json .Labels}}\t{{.CreatedAt}}",
-                        volume.strip(),
-                    ],
-                    request_timeout_seconds=_DOCKER_CONTROL_TIMEOUT_S,
-                    check=False,
-                )
+            volume_names = [line.strip() for line in volumes.splitlines() if line.strip()]
+            inspected_by_volume = self._inspect_volumes_many(
+                volume_names, request_timeout_seconds=_DOCKER_CONTROL_TIMEOUT_S
+            )
+            for volume in volume_names:
+                inspected = inspected_by_volume.get(volume, "")
                 labels_json, _, created_raw = inspected.strip().partition("\t")
                 if not labels_json:
                     continue
@@ -1181,29 +1192,17 @@ class DockerSandboxClient(ClaimInputStaging):
         if failures:
             raise DockerError("claim input cleanup failed: " + "; ".join(failures))
 
-    def _inspect(
-        self, name: str, *, deadline: float
-    ) -> tuple[str, dict[str, str], datetime | None, str] | None:
-        """(status, labels, age origin, id), or None when the container does not
-        exist.
+    _INSPECT_FORMAT = (
+        "{{.State.Status}}\t{{json .Config.Labels}}\t{{.Created}}"
+        "\t{{.Id}}\t{{.State.StartedAt}}"
+    )
+    _VOLUME_INSPECT_FORMAT = "{{json .Labels}}\t{{.CreatedAt}}"
 
-        Starting the runner begins its bind window after input seeding. The id
-        keeps subsequent actions on the inspected container across name reuse.
-        """
-        out = self._docker(
-            [
-                "inspect",
-                "--format",
-                "{{.State.Status}}\t{{json .Config.Labels}}\t{{.Created}}"
-                "\t{{.Id}}\t{{.State.StartedAt}}",
-                name,
-            ],
-            request_timeout_seconds=self._remaining_seconds(deadline),
-            check=False,
-        )
-        if not out.strip():
-            return None
-        status, _, rest = out.strip().partition("\t")
+    @staticmethod
+    def _parse_inspect_line(
+        line: str,
+    ) -> tuple[str, dict[str, str], datetime | None, str]:
+        status, _, rest = line.strip().partition("\t")
         labels_json, _, rest = rest.partition("\t")
         created_raw, _, rest = rest.partition("\t")
         identifier, _, started_raw = rest.partition("\t")
@@ -1216,6 +1215,90 @@ class DockerSandboxClient(ClaimInputStaging):
         if started is not None and (created is None or started > created):
             created = started
         return status, labels, created, identifier
+
+    def _inspect(
+        self, name: str, *, deadline: float
+    ) -> tuple[str, dict[str, str], datetime | None, str] | None:
+        """(status, labels, age origin, id), or None when the container does not
+        exist.
+
+        Starting the runner begins its bind window after input seeding. The id
+        keeps subsequent actions on the inspected container across name reuse.
+        """
+        out = self._docker(
+            ["inspect", "--format", self._INSPECT_FORMAT, name],
+            request_timeout_seconds=self._remaining_seconds(deadline),
+            check=False,
+        )
+        if not out.strip():
+            return None
+        return self._parse_inspect_line(out)
+
+    def _inspect_many(
+        self, names: Sequence[str], *, request_timeout_seconds: float
+    ) -> dict[str, tuple[str, dict[str, str], datetime | None, str]]:
+        """Batch ``docker inspect`` across containers, falling back per name if any vanished."""
+        if not names:
+            return {}
+        if len(names) == 1:
+            inspected = self._inspect(
+                names[0], deadline=time.monotonic() + request_timeout_seconds
+            )
+            return {names[0]: inspected} if inspected is not None else {}
+        out = self._docker(
+            ["inspect", "--format", self._INSPECT_FORMAT, *names],
+            request_timeout_seconds=request_timeout_seconds,
+            check=False,
+        )
+        lines = [line for line in out.splitlines() if line.strip()]
+        if len(lines) == len(names):
+            return {
+                name: self._parse_inspect_line(line)
+                for name, line in zip(names, lines, strict=True)
+            }
+        # A container vanished mid-batch (docker inspect exits non-zero if any
+        # requested object is missing). Fall back per name so remaining
+        # containers are still observed.
+        results: dict[str, tuple[str, dict[str, str], datetime | None, str]] = {}
+        for name in names:
+            inspected = self._inspect(
+                name, deadline=time.monotonic() + request_timeout_seconds
+            )
+            if inspected is not None:
+                results[name] = inspected
+        return results
+
+    def _inspect_volumes_many(
+        self, names: Sequence[str], *, request_timeout_seconds: float
+    ) -> dict[str, str]:
+        """Batch ``docker volume inspect``, falling back per volume if any vanished."""
+        if not names:
+            return {}
+        if len(names) == 1:
+            out = self._docker(
+                ["volume", "inspect", "--format", self._VOLUME_INSPECT_FORMAT, names[0]],
+                request_timeout_seconds=request_timeout_seconds,
+                check=False,
+            ).strip()
+            return {names[0]: out} if out else {}
+        out = self._docker(
+            ["volume", "inspect", "--format", self._VOLUME_INSPECT_FORMAT, *names],
+            request_timeout_seconds=request_timeout_seconds,
+            check=False,
+        )
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if len(lines) == len(names):
+            return dict(zip(names, lines, strict=True))
+        results: dict[str, str] = {}
+        for name in names:
+            single = self._docker(
+                ["volume", "inspect", "--format", self._VOLUME_INSPECT_FORMAT, name],
+                request_timeout_seconds=request_timeout_seconds,
+                check=False,
+            ).strip()
+            if single:
+                results[name] = single
+        return results
 
     def _published_port(self, name: str, *, deadline: float) -> int | None:
         out = self._docker(

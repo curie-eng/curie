@@ -182,14 +182,19 @@ def _check_run_pair(run: str | None, work_item: str | None) -> None:
         raise ValueError("run and work_item must be lowercase hyphenated uuids")
 
 
-def mint_upload(signing_key_text: str, *, agent: str, connector: str, exp: int) -> str:
+def mint_upload(
+    signing_key_text: str, *, agent: str, connector: str, exp: int, claim: str | None = None
+) -> str:
     """Sign an upload-only capability, never accepted by the MCP or route listeners."""
 
     if not agent or not connector or type(exp) is not int:
         raise ValueError("an upload token requires agent, connector and integer expiry")
-    return _signed(
-        signing_key_text, UPLOAD_PREFIX, {"agent": agent, "connector": connector, "exp": exp}
-    )
+    body: dict[str, object] = {"agent": agent, "connector": connector, "exp": exp}
+    if claim is not None:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", claim):
+            raise ValueError("an upload claim must be a sandbox claim name")
+        body["claim"] = claim
+    return _signed(signing_key_text, UPLOAD_PREFIX, body)
 
 
 def _signed(signing_key_text: str, prefix: str, body: dict[str, object]) -> str:

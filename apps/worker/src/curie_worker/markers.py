@@ -58,6 +58,7 @@ from channel_protocol.reply import ReplyUpdate, TurnCompleted
 from curie_channel_gateway.reply_errors import (
     ProviderEgressRefusedError,
 )
+from curie_internal import keyspace
 from curie_internal.channel_read_ledger import LEDGER_TTL_S as _CHANNEL_READ_PIN_TTL_S
 from curie_internal.channel_read_ledger import refresh_owner as _refresh_channel_read_owner
 from curie_internal.channel_read_ledger import revoke_by_owner as _revoke_channel_read_by_owner
@@ -423,7 +424,7 @@ class Markers:
         self._completion_sample_offset = 0
 
     def _turn_recovery_key(self) -> str:
-        return f"{self._config.key_prefix}:turn-recovery"
+        return keyspace.watched_turns_key(self._config.key_prefix)
 
     async def watch_turn(
         self, thread_key: str, claim_name: str, lease: DeliveryLease, event_id: str

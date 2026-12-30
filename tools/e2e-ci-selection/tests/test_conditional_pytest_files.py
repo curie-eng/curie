@@ -9,9 +9,21 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 
 def _load_test_module(name: str) -> ModuleType:
@@ -172,7 +184,7 @@ def test_empty_revision_diff_keeps_conditional_files(tmp_path: Path) -> None:
 def test_documentation_only_diff_deselects_every_heavy_file(tmp_path: Path, path: str) -> None:
     # Documentation runs its impact readers on a pull request; it feeds no
     # conditional heavy file, so all of them stay deselected.
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     output = _selection(tmp_path, path)
     assert output["pytest"] == "true"
     assert output["pytest_deselect"] == ",".join(sorted(registry["conditional_pytest_files"]))
@@ -206,21 +218,21 @@ def test_classified_ignored_path_does_not_keep_an_unrelated_file(
 @pytest.mark.parametrize("path", ["examples/sre-bot-other/file.yaml", "runner-other/file.py"])
 def test_conditional_inputs_respect_directory_boundaries(tmp_path: Path, path: str) -> None:
     # Classify the sibling explicitly so fallback cannot mask a prefix-match bug.
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     registry["rules"]["exact"][path] = ["local"]
     registry_path = tmp_path / "registry.yaml"
-    registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+    registry_path.write_text(_yaml_dump(registry, sort_keys=False))
     assert _selection(tmp_path, path, registry=registry_path)["pytest_deselect"] == ALL_CONDITIONAL
 
 
 def test_conditional_deselection_is_sorted_and_matches_exact_inputs(tmp_path: Path) -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     registry["conditional_pytest_files"] = {
         "examples/tests/test_z.py": ["runner/Dockerfile"],
         "examples/tests/test_a.py": ["packages/plugin-format"],
     }
     registry_path = tmp_path / "registry.yaml"
-    registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+    registry_path.write_text(_yaml_dump(registry, sort_keys=False))
     assert _selection(tmp_path, "apps/api/main.py", registry=registry_path)["pytest_deselect"] == (
         "examples/tests/test_a.py,examples/tests/test_z.py"
     )
@@ -294,7 +306,7 @@ def _tracking_problems(entries: dict[str, list[str]], tracked: set[str]) -> list
 
 
 def test_conditional_inputs_are_tracked() -> None:
-    entries = yaml.safe_load(REGISTRY.read_text())["conditional_pytest_files"]
+    entries = _yaml_load(REGISTRY.read_text())["conditional_pytest_files"]
     assert entries == {name: list(inputs) for name, inputs in CONDITIONAL_PYTEST_FILES.items()}
     completed = subprocess.run(
         ["git", "ls-files", "-z"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
@@ -365,7 +377,7 @@ def _uncovered_repo_paths(source: str, inputs: list[str]) -> list[str]:
 
 
 def test_sre_runtime_repo_reads_are_covered() -> None:
-    inputs = yaml.safe_load(REGISTRY.read_text())["conditional_pytest_files"][SRE_RUNTIME]
+    inputs = _yaml_load(REGISTRY.read_text())["conditional_pytest_files"][SRE_RUNTIME]
     source = (REPO_ROOT / SRE_RUNTIME).read_text()
     assert _repo_paths(source), "the AST scan must discover repository paths"
     assert not _uncovered_repo_paths(source, inputs)
@@ -419,10 +431,10 @@ def test_repo_read_coverage_resolves_constants_and_rejects_missing_input() -> No
     ],
 )
 def test_registry_rejects_invalid_conditional_entries(tmp_path: Path, entries: object) -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     registry["conditional_pytest_files"] = entries
     registry_path = tmp_path / "registry.yaml"
-    registry_path.write_text(yaml.safe_dump(registry, sort_keys=False))
+    registry_path.write_text(_yaml_dump(registry, sort_keys=False))
     selector = _load_selector_module()
     with pytest.raises(selector.RegistryError, match="conditional_pytest_files"):
         selector._load_registry(registry_path)

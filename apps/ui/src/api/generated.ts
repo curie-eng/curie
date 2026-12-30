@@ -530,6 +530,30 @@ export interface paths {
         patch: operations["move_agent_channel_agents__agent_id__channels_patch"];
         trace?: never;
     };
+    "/agents/{agent_id}/channels/approvers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Agent Channel Approvers
+         * @description Report upgrade copies and effective restrictions by binding.
+         */
+        get: operations["agent_channel_approvers_agents__agent_id__channels_approvers_get"];
+        /**
+         * Set Agent Channel Approvers
+         * @description Change only the additional binding restriction for HTTP version 2 answers.
+         */
+        put: operations["set_agent_channel_approvers_agents__agent_id__channels_approvers_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/channels/callers": {
         parameters: {
             query?: never;
@@ -649,6 +673,46 @@ export interface paths {
          */
         put: operations["register_agent_connector_proxy_key_agents__agent_id__connectors__connector__proxy_key_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/state-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Mint Agent Connector State Token
+         * @description Mint one ``state.connector`` token scoped to an actively hosted connector (ADR 0311).
+         */
+        post: operations["mint_agent_connector_state_token_agents__agent_id__connectors__connector__state_token_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/connectors/{connector}/state-token/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Revoke Agent Connector State Tokens
+         * @description Revoke one connector state token or all tokens via generation bump (ADR 0311).
+         */
+        post: operations["revoke_agent_connector_state_tokens_agents__agent_id__connectors__connector__state_token_revoke_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2133,6 +2197,58 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/channel-turns": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Open Channel Turn */
+        post: operations["open_channel_turn_channel_turns_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/channel-turns/{turn_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Channel Turn */
+        get: operations["get_channel_turn_channel_turns__turn_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        /** Patch Channel Turn */
+        patch: operations["patch_channel_turn_channel_turns__turn_id__patch"];
+        trace?: never;
+    };
+    "/channel-turns/{turn_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Record Channel Turn Usage */
+        post: operations["record_channel_turn_usage_channel_turns__turn_id__usage_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/channels/admission": {
         parameters: {
             query?: never;
@@ -2536,6 +2652,95 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Coworker Teams */
+        get: operations["list_coworker_teams_coworker_teams_get"];
+        put?: never;
+        /** Create Coworker Team */
+        post: operations["create_coworker_team_coworker_teams_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/backfill": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Backfill Coworker Teams */
+        post: operations["backfill_coworker_teams_coworker_teams_backfill_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Coworker Team */
+        get: operations["get_coworker_team_coworker_teams__team_id__get"];
+        put?: never;
+        post?: never;
+        /** Delete Coworker Team */
+        delete: operations["delete_coworker_team_coworker_teams__team_id__delete"];
+        options?: never;
+        head?: never;
+        /** Patch Coworker Team */
+        patch: operations["patch_coworker_team_coworker_teams__team_id__patch"];
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/work-types": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Coworker Work Type */
+        post: operations["create_coworker_work_type_coworker_teams__team_id__work_types_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/work-types/{work_type_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Upsert Coworker Work Type */
+        put: operations["upsert_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__put"];
+        post?: never;
+        /** Delete Coworker Work Type */
+        delete: operations["delete_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -3788,6 +3993,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-grant-status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Report Approval Grant Status
+         * @description Report a grant transition of the approved request this connector's ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion; the body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. Display-only: a
+         *     reply wire 1.6 binding is queued one status update, and a report identical
+         *     to any earlier report of the approval is already recorded and queues
+         *     nothing more. A request that is not approved
+         *     is 409 with its ``status``.
+         */
+        post: operations["report_approval_grant_status_v1_connector_proofs_approval_grant_status_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/approval-redemption": {
         parameters: {
             query?: never;
@@ -3838,6 +4070,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/connector-proofs/approval-withdrawal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Withdraw Approval
+         * @description Settle the pending approval this connector's preparation ticket created.
+         *
+         *     Authenticated with the registration's proxy assertion. The body repeats the
+         *     ticket's tenant, agent and connector and names its nonce. An identical retry
+         *     after a lost response answers the same committed withdrawal again. Another
+         *     terminal outcome is 409 with its ``status``; nothing is ever overwritten.
+         */
+        post: operations["withdraw_approval_v1_connector_proofs_approval_withdrawal_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/connector-proofs/exchange": {
         parameters: {
             query?: never;
@@ -3878,6 +4135,32 @@ export interface paths {
          *     parent. A peer token is never exchanged again (no second hop).
          */
         post: operations["exchange_peer_workload_proof_v1_connector_proofs_peer_exchange_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/connector-proofs/state-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Connector State Token
+         * @description Self-refresh a 1-hour ``state.connector`` token using the connector's peer credential.
+         *
+         *     Amends ADR 0297 per ADR 0311: requires verified HTTPS and ``Authorization: Bearer``
+         *     matching ``HostedConnectorRegistration.peer_credential_sha256``, locks the registration
+         *     row with ``FOR UPDATE`` + ``populate_existing`` before re-checking the digest, effective
+         *     proof requirement, and active hosted admission (``admitted_agents is not None``), and
+         *     mints a short-lived token bound to the locked row's ``state_token_generation``.
+         */
+        post: operations["refresh_connector_state_token_v1_connector_proofs_state_token_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5541,6 +5824,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/work-items/cost-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cost Summary
+         * @description Estimated cost per merged pull request over the last ``days`` days (#6515).
+         *
+         *     Declared before ``/{work_item_id}`` so the literal path is never shadowed.
+         */
+        get: operations["get_cost_summary_work_items_cost_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/work-items/issue-read": {
         parameters: {
             query?: never;
@@ -6156,6 +6461,8 @@ export interface components {
             kind: string;
             slack?: components["schemas"]["SlackEvidence"] | null;
         };
+        /** @enum {string} */
+        AdmissionMode: "allow" | "deny";
         /**
          * AdmissionOut
          * @description The admission answer.
@@ -6458,9 +6765,11 @@ export interface components {
         };
         /**
          * AppConfig
-         * @description Open app-level config the UI reads before auth (org/workspace name).
+         * @description Open app-level config the UI reads before auth.
          */
         AppConfig: {
+            /** Default Model */
+            default_model?: string | null;
             /** Org Name */
             org_name: string;
         };
@@ -6639,7 +6948,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreateOut
@@ -6750,7 +7059,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalCreationResponseV2
@@ -6788,7 +7097,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
         };
         /**
          * ApprovalDmDeliveryV1
@@ -6902,6 +7211,66 @@ export interface components {
             approval_id: string;
             /** Grant */
             grant: string;
+        };
+        /**
+         * ApprovalGrantStatusRequest
+         * @description A grant transition of an approved request, reported by its issuing connector.
+         *
+         *     The ticket identity names the approval exactly as a withdrawal does
+         *     (ADR 0309 decision 5.2). ``grant_state`` and the optional details are
+         *     display-only: they are relayed to a reply wire 1.6 binding and carry no
+         *     authority, grant no access and change no approval.
+         */
+        ApprovalGrantStatusRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Duration */
+            duration?: string | null;
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Level */
+            level?: string | null;
+            /** Nonce */
+            nonce: string;
+            /** Request Id */
+            request_id?: string | null;
+            /** Resource */
+            resource?: string | null;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalGrantStatusResponse
+         * @description The approval's state and the reported grant transition.
+         *
+         *     ``queued`` is True when the approval's originating binding is on reply
+         *     wire 1.6 and an update is owed for this report, whether this call or an
+         *     identical earlier report wrote it.
+         */
+        ApprovalGrantStatusResponse: {
+            /**
+             * Approval State
+             * @constant
+             */
+            approval_state: "approved";
+            /**
+             * Grant State
+             * @enum {string}
+             */
+            grant_state: "applied" | "revoked" | "expired" | "failed";
+            /** Queued */
+            queued: boolean;
         };
         /**
          * ApprovalIdentityFactsOut
@@ -7372,7 +7741,7 @@ export interface components {
              * Status
              * @enum {string}
              */
-            status: "pending" | "approved" | "rejected" | "expired";
+            status: "pending" | "approved" | "rejected" | "expired" | "withdrawn";
             /** Terminal */
             terminal: boolean;
         };
@@ -7389,6 +7758,50 @@ export interface components {
             address: string;
             /** Kind */
             kind: string;
+        };
+        /**
+         * ApprovalWithdrawalRequest
+         * @description The exact request a connector issued, named by its own preparation ticket.
+         *
+         *     ``tenant_id``, ``agent_id`` and ``connector`` repeat the ticket's signed
+         *     claims and must equal the authenticated registration's; ``nonce`` is the
+         *     ticket's single-use nonce, which the approval stored at creation. Nothing
+         *     here selects by resource, message text or recency (#6310).
+         */
+        ApprovalWithdrawalRequest: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Nonce */
+            nonce: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+        };
+        /**
+         * ApprovalWithdrawalResponse
+         * @description The request's terminal state after a withdrawal.
+         *
+         *     ``withdrawn`` is the only success state, whether this call or an earlier
+         *     identical one settled it.
+         */
+        ApprovalWithdrawalResponse: {
+            /**
+             * Resolved At
+             * Format: date-time
+             */
+            resolved_at: string;
+            /**
+             * Status
+             * @constant
+             */
+            status: "withdrawn";
         };
         /**
          * ApproverTicketCeiling
@@ -7643,7 +8056,10 @@ export interface components {
         };
         /** Body_upload_bundle_agents__agent_id__versions__version_id__bundle_put */
         Body_upload_bundle_agents__agent_id__versions__version_id__bundle_put: {
-            /** File */
+            /**
+             * File
+             * Format: binary
+             */
             file: string;
         };
         /**
@@ -8217,6 +8633,14 @@ export interface components {
             kind: string;
         };
         /**
+         * ChannelApproversWrite
+         * @description Explicit null removes the binding restriction for version 2 answers.
+         */
+        ChannelApproversWrite: {
+            /** Allowed Approvers */
+            allowed_approvers: string[] | null;
+        };
+        /**
          * ChannelBindingOut
          * @description The READ side of a binding: the stored pair, serialized as it is stored.
          *
@@ -8254,10 +8678,14 @@ export interface components {
             adapter?: string | null;
             /** Address */
             address: string;
+            /** Allowed Approvers */
+            allowed_approvers?: string[] | null;
             /** Allowed Callers */
             allowed_callers?: string[] | null;
             /** Kind */
             kind: string;
+            /** Reply Wire Version */
+            reply_wire_version?: string | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };
@@ -8288,7 +8716,7 @@ export interface components {
          *
          *     The `AgentCreate.channel` value and the `POST /agents/{id}/channels` body.
          *     `trigger_label` (#4361, #4397 decision 10) is the label that starts factory
-         *     work through a tracker surface (`github`, `gitlab`, `jira`); omitted, the
+         *     work through a tracker surface (`github`, `gitlab`, `jira`, `linear`); omitted, the
          *     surface serves the configured tracker label. It is set only when a binding
          *     is added: `ChannelBindingPatch` has no such field, so a move keeps the
          *     stored label and changing it is a remove and an add.
@@ -8302,6 +8730,8 @@ export interface components {
             endpoint?: string | null;
             /** Kind */
             kind: string;
+            /** Reply Wire Version */
+            reply_wire_version?: ("1.5" | "1.6") | null;
             /** Trigger Label */
             trigger_label?: string | null;
         };
@@ -8673,6 +9103,100 @@ export interface components {
              */
             ttl_s?: number;
         };
+        /** ChannelTurnOpen */
+        ChannelTurnOpen: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Event Id */
+            event_id: string;
+            /** Id */
+            id?: string | null;
+            /** Model Id */
+            model_id?: string | null;
+            /** Surface */
+            surface: string;
+        };
+        /** ChannelTurnOut */
+        ChannelTurnOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Ended At */
+            ended_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model Id */
+            model_id: string | null;
+            /** Outcome */
+            outcome: string | null;
+            /** Output Tokens */
+            output_tokens: number;
+            /** Replied At */
+            replied_at: string | null;
+            /** Segments */
+            segments: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Surface */
+            surface: string;
+        };
+        /** ChannelTurnPatch */
+        ChannelTurnPatch: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Ended At */
+            ended_at?: string | null;
+            /** Event Id */
+            event_id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Replied At */
+            replied_at?: string | null;
+            /** Surface */
+            surface?: string | null;
+        };
+        /** ChannelTurnUsage */
+        ChannelTurnUsage: {
+            /** Agent Id */
+            agent_id?: string | null;
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Event Id */
+            event_id?: string | null;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model Id */
+            model_id?: string | null;
+            /** Models */
+            models?: components["schemas"]["UsageModel"][];
+            /** Output Tokens */
+            output_tokens: number;
+            /** Segment Id */
+            segment_id: string;
+            /** Surface */
+            surface?: string | null;
+        };
         /**
          * ClusterMessageReplyAck
          * @description Acknowledgement for one idempotently stored relay event.
@@ -8919,6 +9443,76 @@ export interface components {
             proxy_public_key: string;
         };
         /**
+         * ConnectorStateTokenOut
+         * @description A minted ``state.connector`` token scoped to one hosted connector namespace.
+         */
+        ConnectorStateTokenOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Connector */
+            connector: string;
+            /** Credential Id */
+            credential_id: string;
+            /**
+             * Expires At
+             * Format: date-time
+             */
+            expires_at: string;
+            /** Generation */
+            generation: number;
+            /** Namespace */
+            namespace: string;
+            /**
+             * Registration Id
+             * Format: uuid
+             */
+            registration_id: string;
+            /** Token */
+            token: string;
+        };
+        /**
+         * ConnectorStateTokenRequest
+         * @description Administrative mint request for a hosted connector state token (ADR 0311).
+         */
+        ConnectorStateTokenRequest: {
+            /**
+             * Ttl S
+             * @default 86400
+             */
+            ttl_s?: number;
+        };
+        /**
+         * ConnectorStateTokenRevokeOut
+         * @description Result of a connector state token revocation.
+         */
+        ConnectorStateTokenRevokeOut: {
+            /** Credential Id */
+            credential_id?: string | null;
+            /** Generation */
+            generation: number;
+            /**
+             * Revoked
+             * @enum {string}
+             */
+            revoked: "credential" | "all";
+        };
+        /**
+         * ConnectorStateTokenRevokeRequest
+         * @description Revoke one connector state token by ``credential_id`` or all via ``all=True``.
+         */
+        ConnectorStateTokenRevokeRequest: {
+            /**
+             * All
+             * @default false
+             */
+            all?: boolean;
+            /** Credential Id */
+            credential_id?: string | null;
+        };
+        /**
          * ConsoleLoginCodeMint
          * @description Administrative request for one immutable subject-bound console login.
          */
@@ -9056,6 +9650,307 @@ export interface components {
             start: string;
             /** Total Usd */
             total_usd: number;
+        };
+        /** CoworkerTeamBackfillIn */
+        CoworkerTeamBackfillIn: {
+            /**
+             * Batch Size
+             * @default 500
+             */
+            batch_size?: number;
+        };
+        /** CoworkerTeamBackfillOut */
+        CoworkerTeamBackfillOut: {
+            /** Legacy Policies Reconciled */
+            legacy_policies_reconciled: number;
+            /** Remaining */
+            remaining: number;
+            /** Skipped Deleted Work Type */
+            skipped_deleted_work_type: number;
+            /** Skipped No Team */
+            skipped_no_team: number;
+            /** Teams Created */
+            teams_created: number;
+            /** Work Items Untyped */
+            work_items_untyped: number;
+            /** Work Items Updated */
+            work_items_updated: number;
+            /** Work Types Created */
+            work_types_created: number;
+        };
+        /** CoworkerTeamConflict */
+        CoworkerTeamConflict: {
+            detail: components["schemas"]["CoworkerTeamConflictDetail"];
+        };
+        /** CoworkerTeamConflictDetail */
+        CoworkerTeamConflictDetail: {
+            /**
+             * Code
+             * @constant
+             */
+            code: "team_version_conflict";
+            current: components["schemas"]["CoworkerTeamOut"];
+            /** Current Version */
+            current_version: number;
+        };
+        /** CoworkerTeamCreateIn */
+        CoworkerTeamCreateIn: {
+            /**
+             * Default Autonomy Level
+             * @default 2
+             */
+            default_autonomy_level?: number;
+            /**
+             * Default Question Policy
+             * @default
+             */
+            default_question_policy?: string;
+            /**
+             * Description
+             * @default
+             */
+            description?: string;
+            /** Member Agent Ids */
+            member_agent_ids?: string[];
+            /** Name */
+            name: string;
+            /** Owner Principal Ids */
+            owner_principal_ids?: string[];
+            /** Scopes */
+            scopes?: components["schemas"]["CoworkerTeamScopeIn"][];
+            /** Slug */
+            slug: string;
+        };
+        /** CoworkerTeamListOut */
+        CoworkerTeamListOut: {
+            /** Items */
+            items: components["schemas"]["CoworkerTeamOut"][];
+        };
+        /** CoworkerTeamMemberOut */
+        CoworkerTeamMemberOut: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /** Agent Name */
+            agent_name: string;
+            /**
+             * Assigned At
+             * Format: date-time
+             */
+            assigned_at: string;
+        };
+        /** CoworkerTeamOut */
+        CoworkerTeamOut: {
+            /** Always Ask */
+            always_ask: string;
+            /** Answer Surfaces */
+            answer_surfaces: ("github" | "slack" | "console")[];
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /** Default Autonomy Level */
+            default_autonomy_level: number;
+            /** Default Question Policy */
+            default_question_policy: string;
+            /** Description */
+            description: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Levels */
+            levels: components["schemas"]["FactoryAutonomyLevelOut"][];
+            /** Members */
+            members: components["schemas"]["CoworkerTeamMemberOut"][];
+            /** Memory Scope Key */
+            memory_scope_key: string;
+            /** Name */
+            name: string;
+            /** Owners */
+            owners: components["schemas"]["CoworkerTeamOwnerOut"][];
+            /** Policy Version */
+            policy_version: number;
+            /** Scopes */
+            scopes: components["schemas"]["CoworkerTeamScopeOut"][];
+            /** Slug */
+            slug: string;
+            /**
+             * Tenant Id
+             * Format: uuid
+             */
+            tenant_id: string;
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+            /** Version */
+            version: number;
+            /** Work Types */
+            work_types: components["schemas"]["CoworkerWorkTypeOut"][];
+        };
+        /** CoworkerTeamOwnerOut */
+        CoworkerTeamOwnerOut: {
+            /** Display Name */
+            display_name: string | null;
+            /** Email */
+            email: string | null;
+            /**
+             * Principal Id
+             * Format: uuid
+             */
+            principal_id: string;
+        };
+        /** CoworkerTeamPatchIn */
+        CoworkerTeamPatchIn: {
+            /** Default Autonomy Level */
+            default_autonomy_level?: number | null;
+            /** Default Question Policy */
+            default_question_policy?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Expected Version */
+            expected_version: number;
+            /** Member Agent Ids */
+            member_agent_ids?: string[] | null;
+            /** Name */
+            name?: string | null;
+            /** Owner Principal Ids */
+            owner_principal_ids?: string[] | null;
+            /** Scopes */
+            scopes?: components["schemas"]["CoworkerTeamScopeIn"][] | null;
+        };
+        /** CoworkerTeamRefusal */
+        CoworkerTeamRefusal: {
+            detail: components["schemas"]["CoworkerTeamRefusalDetail"];
+        };
+        /** CoworkerTeamRefusalDetail */
+        CoworkerTeamRefusalDetail: {
+            /**
+             * Code
+             * @enum {string}
+             */
+            code: "coworker_team_not_found" | "work_type_not_found" | "agent_not_found" | "principal_not_found" | "team_slug_exists" | "work_type_slug_exists" | "agent_already_assigned" | "trigger_conflict" | "work_type_in_use" | "team_in_use" | "team_has_members" | "repository_not_bound";
+            /** Message */
+            message: string;
+        };
+        /** CoworkerTeamScopeIn */
+        CoworkerTeamScopeIn: {
+            /** Display Name */
+            display_name: string;
+            /** External Id */
+            external_id: string;
+            /**
+             * Host
+             * @default
+             */
+            host?: string;
+            /** Provider Kind */
+            provider_kind: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+        };
+        /** CoworkerTeamScopeOut */
+        CoworkerTeamScopeOut: {
+            /** Display Name */
+            display_name: string;
+            /** External Id */
+            external_id: string;
+            /** Host */
+            host: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Provider Kind */
+            provider_kind: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+        };
+        /** CoworkerWorkTypeIn */
+        CoworkerWorkTypeIn: {
+            /** Acceptable Result */
+            acceptable_result: string;
+            /** @default allow */
+            admission_mode?: components["schemas"]["AdmissionMode"];
+            /** Admission Rule */
+            admission_rule: string;
+            /**
+             * Autonomy Override
+             * @default inherit
+             */
+            autonomy_override?: "inherit" | number;
+            /** Expected Version */
+            expected_version: number;
+            /** Name */
+            name: string;
+            /** Objective */
+            objective: string;
+            /** Question Policy */
+            question_policy?: string | null;
+            /** Slug */
+            slug: string;
+            /** Triggers */
+            triggers?: components["schemas"]["CoworkerWorkTypeTriggerIn"][];
+        };
+        /** CoworkerWorkTypeOut */
+        CoworkerWorkTypeOut: {
+            /** Acceptable Result */
+            acceptable_result: string;
+            admission_mode: components["schemas"]["AdmissionMode"];
+            /** Admission Rule */
+            admission_rule: string;
+            /** Autonomy Override */
+            autonomy_override: "inherit" | number;
+            effective_autonomy: components["schemas"]["FactoryAutonomyEffectiveOut"];
+            /** Effective Question Policy */
+            effective_question_policy: string;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Objective */
+            objective: string;
+            /** Question Policy */
+            question_policy: string | null;
+            /** Slug */
+            slug: string;
+            /** Triggers */
+            triggers: components["schemas"]["CoworkerWorkTypeTriggerOut"][];
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+        };
+        /** CoworkerWorkTypeTriggerIn */
+        CoworkerWorkTypeTriggerIn: {
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled?: boolean;
+            repository?: components["schemas"]["FactoryAutonomyRepositoryIn"] | null;
+            trigger_kind: components["schemas"]["TriggerKind"];
+            /** Workflow Id */
+            workflow_id?: number | null;
+        };
+        /** CoworkerWorkTypeTriggerOut */
+        CoworkerWorkTypeTriggerOut: {
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            repository: components["schemas"]["FactoryAutonomyRepositoryOut"] | null;
+            trigger_kind: components["schemas"]["TriggerKind"];
+            /** Workflow Id */
+            workflow_id: number | null;
         };
         /** CredentialFact */
         CredentialFact: {
@@ -14166,6 +15061,8 @@ export interface components {
             /** Version */
             version: number;
         };
+        /** @enum {string} */
+        ScopeKind: "repository" | "tracker" | "connection";
         /**
          * ScopeOut
          * @description ``proceed`` (with ``reason`` and ``effective``) or ``decision_pending``
@@ -14777,6 +15674,8 @@ export interface components {
             /** Transfer Id */
             transfer_id: string;
         };
+        /** @enum {string} */
+        TriggerKind: "label" | "ci_workflow" | "slack_kickoff" | "manual_api";
         /**
          * TurnAccepted
          * @description The ingress receipt. `duplicate` says whether THIS request enqueued.
@@ -14790,10 +15689,16 @@ export interface components {
             duplicate: boolean;
             /** Event Id */
             event_id: string;
+            /** Principal Id */
+            principal_id?: string | null;
             /** Reply Ref */
             reply_ref?: string | null;
             /** Stream Id */
             stream_id: string | null;
+            /** Subject */
+            subject?: string | null;
+            /** Tenant Id */
+            tenant_id?: string | null;
         };
         /**
          * TurnAuthorityRequestV1
@@ -15000,6 +15905,19 @@ export interface components {
             /** Stored */
             stored: number[];
         };
+        /** UsageModel */
+        UsageModel: {
+            /** Cache Write Tokens */
+            cache_write_tokens: number;
+            /** Cached Input Tokens */
+            cached_input_tokens: number;
+            /** Input Tokens */
+            input_tokens: number;
+            /** Model */
+            model: string;
+            /** Output Tokens */
+            output_tokens: number;
+        };
         /** UsageReport */
         UsageReport: {
             /** Models */
@@ -15200,6 +16118,33 @@ export interface components {
             owner?: "bundle";
         };
         /**
+         * WorkItemCostSummaryOut
+         * @description Cost per merged pull request over one period (#6515).
+         *
+         *     ``total_estimated_cost_usd`` is the sum of the priced estimates of every
+         *     ticket whose first run was admitted in the period; it is zero when no priced
+         *     row exists. ``incomplete_cost_tickets`` counts tickets whose cost is not
+         *     complete (an unpriced model with tokens, or a started request with no usage
+         *     report), so the total is a lower bound while it is positive.
+         *     ``average_per_merged_pull_request_usd`` is null when no pull request merged.
+         */
+        WorkItemCostSummaryOut: {
+            /** Average Per Merged Pull Request Usd */
+            average_per_merged_pull_request_usd: string | null;
+            /** Days */
+            days: number;
+            /** Incomplete Cost Tickets */
+            incomplete_cost_tickets: number;
+            /** Merged Pull Requests */
+            merged_pull_requests: number;
+            /** Pull Requests */
+            pull_requests: number;
+            /** Tickets */
+            tickets: number;
+            /** Total Estimated Cost Usd */
+            total_estimated_cost_usd: string;
+        };
+        /**
          * WorkItemDecisionOut
          * @description A work item's outstanding decision, else its latest resolved one.
          */
@@ -15227,6 +16172,8 @@ export interface components {
              * @enum {string}
              */
             state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
+            /** Url */
+            url: string | null;
             workflow: components["schemas"]["FactoryDecisionWorkflowOut"];
         };
         /** WorkItemMaintenanceEventOut */
@@ -15283,6 +16230,8 @@ export interface components {
             automatic_retries_used: number;
             /** Automatic Retry Limit */
             automatic_retry_limit: number;
+            /** Autonomy Level At Intake */
+            autonomy_level_at_intake?: number | null;
             /** Cancelled At */
             cancelled_at: string | null;
             ci: components["schemas"]["WorkItemCiOut"] | null;
@@ -15315,6 +16264,13 @@ export interface components {
             objective: string | null;
             /** Objective Truncated */
             objective_truncated: boolean;
+            /**
+             * Origin
+             * @enum {string}
+             */
+            origin: "ci_signal" | "selected" | "unknown";
+            /** Origin Workflow Id */
+            origin_workflow_id: number | null;
             /** Owner Principal Id */
             owner_principal_id?: string | null;
             pr: components["schemas"]["WorkItemPrOut"] | null;
@@ -15332,6 +16288,8 @@ export interface components {
              * @enum {string}
              */
             state: "queued" | "waiting" | "running" | "cancellation_requested" | "cancelled" | "expired" | "failed" | "awaiting_approval" | "publishing" | "published" | "completed_unpublished";
+            /** Team Id */
+            team_id?: string | null;
             /** Tenant Id */
             tenant_id?: string | null;
             /** Title */
@@ -15342,6 +16300,9 @@ export interface components {
              * Format: date-time
              */
             updated_at: string;
+            /** Waiting On People */
+            waiting_on_people: boolean;
+            work_type?: components["schemas"]["WorkItemWorkTypeOut"] | null;
         };
         /** WorkItemPrOut */
         WorkItemPrOut: {
@@ -15697,6 +16658,26 @@ export interface components {
              * @default 0
              */
             tokens?: number;
+        };
+        /**
+         * WorkItemWorkTypeOut
+         * @description The co-worker work type stamped on the WorkItem at admission (ADR 0307).
+         */
+        WorkItemWorkTypeOut: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            /** Slug */
+            slug: string;
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "admitted" | "derived_backfill";
         };
         /** WorkloadExchangeRequest */
         WorkloadExchangeRequest: {
@@ -16792,6 +17773,82 @@ export interface operations {
             };
         };
     };
+    agent_channel_approvers_agents__agent_id__channels_approvers_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    set_agent_channel_approvers_agents__agent_id__channels_approvers_put: {
+        parameters: {
+            query: {
+                kind: string;
+                address: string;
+                adapter?: string | null;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelApproversWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     set_agent_channel_callers_agents__agent_id__channels_callers_put: {
         parameters: {
             query: {
@@ -16967,6 +18024,82 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HostedConnectorRegistrationOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    mint_agent_connector_state_token_agents__agent_id__connectors__connector__state_token_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorStateTokenRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_agent_connector_state_tokens_agents__agent_id__connectors__connector__state_token_revoke_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                connector: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectorStateTokenRevokeRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenRevokeOut"];
                 };
             };
             /** @description Validation Error */
@@ -20902,6 +22035,146 @@ export interface operations {
             };
         };
     };
+    open_channel_turn_channel_turns_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnOpen"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_channel_turn_channel_turns__turn_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTurnOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_channel_turn_channel_turns__turn_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnPatch"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTurnOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    record_channel_turn_usage_channel_turns__turn_id__usage_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                turn_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChannelTurnUsage"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     check_admission_channels_admission_post: {
         parameters: {
             query?: never;
@@ -21503,6 +22776,449 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConsoleSignInMethodsOut"];
+                };
+            };
+        };
+    };
+    list_coworker_teams_coworker_teams_get: {
+        parameters: {
+            query?: {
+                agent_id?: string | null;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamListOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_coworker_team_coworker_teams_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamCreateIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Refused; nothing was written */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    backfill_coworker_teams_coworker_teams_backfill_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamBackfillIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamBackfillOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_coworker_team_coworker_teams__team_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_coworker_team_coworker_teams__team_id__delete: {
+        parameters: {
+            query: {
+                expected_version: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_coworker_team_coworker_teams__team_id__patch: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerTeamPatchIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_coworker_work_type_coworker_teams__team_id__work_types_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerWorkTypeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    upsert_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                work_type_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerWorkTypeIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    delete_coworker_work_type_coworker_teams__team_id__work_types__work_type_id__delete: {
+        parameters: {
+            query: {
+                expected_version: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                work_type_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -24262,6 +25978,39 @@ export interface operations {
             };
         };
     };
+    report_approval_grant_status_v1_connector_proofs_approval_grant_status_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalGrantStatusRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalGrantStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     redeem_approval_proof_v1_connector_proofs_approval_redemption_post: {
         parameters: {
             query?: never;
@@ -24315,6 +26064,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalStatusResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    withdraw_approval_v1_connector_proofs_approval_withdrawal_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApprovalWithdrawalRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApprovalWithdrawalResponse"];
                 };
             };
             /** @description Validation Error */
@@ -24390,6 +26172,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_connector_state_token_v1_connector_proofs_state_token_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectorStateTokenOut"];
                 };
             };
         };
@@ -27657,6 +29459,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScopedCompletionContractOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cost_summary_work_items_cost_summary_get: {
+        parameters: {
+            query?: {
+                days?: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkItemCostSummaryOut"];
                 };
             };
             /** @description Validation Error */

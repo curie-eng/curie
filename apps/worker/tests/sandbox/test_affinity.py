@@ -872,3 +872,72 @@ def test_work_item_route_owner_round_trips() -> None:
         work_item_owner=WorkItemRouteOwner("example-request", 2, "acme-worker"),
     )
     assert RouteRecord.from_json(record.to_json()) == record
+
+
+def test_inventory_credentials_and_executor_routes_pipeline_reads(
+    redis_client: redis.Redis,
+    key_prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Target 5: route_inventory, iter_claim_credentials, and executor_routes pipeline GETs."""
+
+    affinity = AffinityStore(redis_client, pressure_client=None, key_prefix=key_prefix)
+    for idx in range(5):
+        handle = replace(
+            _handle(),
+            claim_name=f"claim-pipe-{idx}",
+            sandbox_name=f"sbx-pipe-{idx}",
+            state_credential_agent=f"agent-{idx}",
+            state_credential_id=f"cred-{idx}",
+            state_token_exp=1_900_000_000 + idx,
+        )
+        assert affinity.put_if_absent(f"T-pipe-{idx}", RouteRecord(handle=handle), ttl_seconds=60)
+        affinity.remember_claim_credential(
+            f"claim-pipe-{idx}",
+            f"agent-{idx}",
+            f"cred-{idx}",
+            ttl_s=60,
+        )
+    for idx in range(3):
+        exec_handle = replace(
+            _handle(), claim_name=f"claim-exec-{idx}", sandbox_name=f"sbx-exec-{idx}"
+        )
+        assert affinity.put_if_absent(
+            f"action-exec:pipe-{idx}", RouteRecord(handle=exec_handle), ttl_seconds=60
+        )
+
+    direct_gets: list[str] = []
+    pipeline_calls: list[bool] = []
+    real_get = redis_client.get
+    real_pipeline = redis_client.pipeline
+
+    def tracking_get(name: Any, *args: Any, **kwargs: Any) -> Any:
+        direct_gets.append(str(name))
+        return real_get(name, *args, **kwargs)
+
+    def tracking_pipeline(*args: Any, **kwargs: Any) -> Any:
+        pipeline_calls.append(bool(kwargs.get("transaction", True)))
+        return real_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(redis_client, "get", tracking_get)
+    monkeypatch.setattr(redis_client, "pipeline", tracking_pipeline)
+
+    inventory = affinity.route_inventory()
+    all_claims = set().union(*inventory.values())
+    assert len(all_claims) == 8
+    assert direct_gets == [], f"route_inventory must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)
+
+    pipeline_calls.clear()
+    creds = affinity.iter_claim_credentials()
+    assert len(creds) == 5
+    assert {c[0] for c in creds} == {f"claim-pipe-{i}" for i in range(5)}
+    assert direct_gets == [], f"iter_claim_credentials must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)
+
+    pipeline_calls.clear()
+    exec_routes = affinity.executor_routes()
+    assert len(exec_routes) == 3
+    assert set(exec_routes) == {f"action-exec:pipe-{i}" for i in range(3)}
+    assert direct_gets == [], f"executor_routes must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)

@@ -429,10 +429,19 @@ def decide_upload(
     connector: str,
     admits: frozenset[str],
     now: int,
+    require_attachment: bool = False,
 ) -> Decision:
     """Admit only the upload scope, bound to this connector and an admitted agent."""
 
-    return _decide_scoped(keys, token, UPLOAD_PREFIX, connector=connector, admits=admits, now=now)
+    return _decide_scoped(
+        keys,
+        token,
+        UPLOAD_PREFIX,
+        connector=connector,
+        admits=admits,
+        now=now,
+        require_attachment=require_attachment,
+    )
 
 
 def _decide_scoped(
@@ -443,6 +452,7 @@ def _decide_scoped(
     connector: str,
     admits: frozenset[str],
     now: int,
+    require_attachment: bool = False,
 ) -> Decision:
     if not token:
         return Decision(agent=None, refusal=MISSING)
@@ -452,9 +462,16 @@ def _decide_scoped(
     # Closed: a ``principal`` here is invalid. ADR 0270 decision 2 keeps a
     # route an agent/run credential without human authority.
     present = set(parsed)
-    if prefix == UPLOAD_PREFIX and present != _ROUTE_CLAIMS:
-        return Decision(agent=None, refusal=INVALID)
-    if present != _ROUTE_CLAIMS and present != _ROUTE_CLAIMS | _RUN_CLAIMS:
+    if prefix == UPLOAD_PREFIX:
+        expected = _ROUTE_CLAIMS | {"claim"} if require_attachment else _ROUTE_CLAIMS
+        if present != expected:
+            return Decision(agent=None, refusal=INVALID)
+        if require_attachment and (
+            not isinstance(parsed["claim"], str)
+            or re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", parsed["claim"]) is None
+        ):
+            return Decision(agent=None, refusal=INVALID)
+    elif present not in (_ROUTE_CLAIMS, _ROUTE_CLAIMS | _RUN_CLAIMS):
         return Decision(agent=None, refusal=INVALID)
     agent, named, exp = parsed["agent"], parsed["connector"], parsed["exp"]
     if not isinstance(agent, str) or not agent or type(exp) is not int:

@@ -190,7 +190,7 @@ fn candidate_image_setup_derives_every_n1_tag_from_local_n_before_exclusive_load
         .map(|(_, rest)| rest.split_once("\n}\n").map_or(rest, |(body, _)| body))
         .expect("prepare_candidate_images function");
     let load_n = prepare
-        .find("load_tag_images \"0.10.0\"")
+        .find("load_candidate_kind_images \"0.10.0\"")
         .expect("candidate setup must ensure every local 0.10.0 image");
     let derive_n1 = prepare
         .find("retag_candidate_versions \"0.10.0\" \"0.10.1\" required")
@@ -700,7 +700,7 @@ fn cluster_upgrade_matrix_every_listed_shard_id_resolves() {
     let manifest = String::from_utf8_lossy(&listed.stdout).to_string();
     for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
         let id = line.split_whitespace().next().unwrap();
-        let output = run_script(&["--shard", id, "--self-test"], &[]);
+        let output = run_script(&["--shard", id, "--resolve-shard"], &[]);
         let text = format!(
             "{}{}",
             String::from_utf8_lossy(&output.stdout),
@@ -887,9 +887,10 @@ fn apply_kill_takeover_dry_plan_accepts_prose_and_rejects_reversed_recovery_comm
 }
 
 #[test]
-fn migration_crash_bounds_the_interrupted_upgrade_wait() {
-    // #2733: the interrupted first upgrade blocked ~900s on helm's hook wait.
-    // It gets 120s to exit, then is killed with ownership and helm lock recovered.
+fn migration_crash_lets_the_interrupted_upgrade_exit_on_its_own() {
+    // Helm ends a hook wait on the deleted Job's Deleted event, so the first
+    // upgrade finishes by itself. A timed kill raced that completion and could
+    // land in Helm's commit window, leaving no deployed revision.
     let source = fs::read_to_string(script()).expect("read script");
     let start = source
         .find("run_migration_crash() {")
@@ -899,26 +900,37 @@ fn migration_crash_bounds_the_interrupted_upgrade_wait() {
         body.find(needle)
             .unwrap_or_else(|| panic!("run_migration_crash must contain `{needle}`\n{body}"))
     };
-    let interrupt = pos("interrupt_schema_migrate");
-    let bound = pos("SECONDS + 120");
-    let kill = pos("terminate_tree \"$pid\"");
-    let ownership = pos("recover_killed_upgrade_ownership");
-    let lock = pos("recover_helm_lock");
+    let interrupt = pos("migration_crash_interrupt_once \"$pid\"");
+    let bound = pos("SECONDS + MIGRATION_CRASH_EXIT_SECONDS");
+    let stop = pos("terminate_tree \"$pid\"");
+    let hung = pos("still running ${MIGRATION_CRASH_EXIT_SECONDS}s");
     let waited = pos("wait \"$pid\"");
+    let first = pos("migration-crash-first");
     let retry = pos("migration-crash-retry");
     assert!(
-        interrupt < bound && bound < kill,
-        "bounded wait must follow the interrupt"
+        interrupt < bound && bound < stop && stop < hung,
+        "a hang past the deadline must fail after the interrupt"
     );
-    assert!(kill < ownership && ownership < lock && lock < retry);
-    assert!(kill < waited && waited < retry);
-    assert!(body.contains("exited on its own") && body.contains("terminated after"));
+    assert!(hung < waited && waited < first && first < retry);
+    for forbidden in [
+        "recover_killed_upgrade_ownership",
+        "recover_helm_lock",
+        "kill -9",
+    ] {
+        assert!(
+            !body.contains(forbidden),
+            "run_migration_crash must not recover from a kill: `{forbidden}`\n{body}"
+        );
+    }
     let output = run_script(&["--self-test"], &[]);
     let text = output_text(&output);
-    assert!(
-        text.contains("migration-crash bounds the interrupted upgrade wait"),
-        "{text}"
-    );
+    for line in [
+        "migration-crash waits for the interrupted upgrade to exit on its own",
+        "migration-crash leaves a slow first upgrade to finish on its own",
+        "migration-crash fails a hung first upgrade without retrying",
+    ] {
+        assert!(text.contains(line), "missing `{line}`\n{text}");
+    }
 }
 
 /// The CRI section of `containerd config dump` from the pinned

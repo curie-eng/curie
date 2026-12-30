@@ -24,6 +24,7 @@ from .errors import Unavailable
 GITHUB = "github"
 GITLAB = "gitlab"
 JIRA_CLOUD = "jira_cloud"
+LINEAR = "linear"
 BITBUCKET_CLOUD = "bitbucket_cloud"
 BITBUCKET_DC = "bitbucket_dc"
 # The in-memory adapters in `curie_api.forges.memory`. `MEMORY` is a native
@@ -156,6 +157,9 @@ class PullRequest:
     # when the payload carried no usable time. A metadata-only revision records
     # it so CI freshness is judged after the edit.
     updated_at: datetime | None = None
+    # Label names currently on the pull request, when the code host reports
+    # them; empty when it does not or none are set (#6416 label reconcile).
+    labels: tuple[str, ...] = ()
     # GitHub binds a lineage to the node ID as well as the repository and number.
     node_id: str | None = field(default=None, compare=False)
 

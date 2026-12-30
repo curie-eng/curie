@@ -16,7 +16,6 @@ import {
   listDeployments,
   createDeployment,
   listTraces,
-  listRunnerPods,
   getConfig,
   getAgents,
   listStateNamespaces,
@@ -137,22 +136,6 @@ describe("api client", () => {
     const config = await getConfig();
     expect(fetchMock.mock.calls[0][0]).toBe("/api/config");
     expect(config.org_name).toBe("Globex Corporation");
-  });
-
-  it("lists runner pods and surfaces a 503 no-cluster as ApiError(status=503)", async () => {
-    const ok = vi.fn().mockResolvedValue(jsonResponse(200, { namespace: "curie", pods: ["runner-a", "runner-b"] }));
-    vi.stubGlobal("fetch", ok);
-    const pods = await listRunnerPods();
-    expect(ok.mock.calls[0][0]).toBe("/api/observability/runners");
-    expect(pods.pods).toEqual(["runner-a", "runner-b"]);
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn().mockResolvedValue(jsonResponse(503, { detail: "no kubernetes cluster configured for runner pods" })),
-    );
-    const err = (await listRunnerPods("preview-pr-1").catch((e: unknown) => e)) as ApiError;
-    expect(err).toBeInstanceOf(ApiError);
-    expect(err.status).toBe(503);
   });
 });
 

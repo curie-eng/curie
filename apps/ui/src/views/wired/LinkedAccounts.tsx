@@ -21,6 +21,15 @@ export function LinkedAccounts() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const running = useRef(false);
+  // False once this view unmounts, which an identity change also does.
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const url = new URL(location.href);
@@ -82,6 +91,8 @@ export function LinkedAccounts() {
         <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 14 }}>
           <Button label="Link GitHub" disabled={busy} onClick={() => void run(async () => {
             const started = await startGithubLink();
+            // A response that outlives this view belongs to a previous identity.
+            if (!mounted.current) return;
             location.assign(started.authorize_url);
           })} />
           <CliHint noCliEquivalent={PARITY_TRACKING_ISSUE} actionIds={["github-account-link"]} />

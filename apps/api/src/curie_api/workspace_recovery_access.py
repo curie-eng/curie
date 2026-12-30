@@ -96,10 +96,15 @@ async def _observe(
     registry: ForgeRegistry,
     client: httpx.AsyncClient,
     work_item_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> tuple[tuple[object, ...], tuple[str, ...] | None]:
     if not settings.workspace_recovery_enabled:
         raise ledger.RecoveryRefusal("disabled", 503)
-    item = await session.get(WorkItem, work_item_id)
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
+    item = await session.scalar(query)
     if item is None:
         raise ledger.RecoveryRefusal("work_item_missing", 404)
     repository, issue = item.repository, item.tracker_issue
@@ -154,9 +159,13 @@ async def _select(
     client: httpx.AsyncClient,
     work_item_id: uuid.UUID,
     checkpoint_id: uuid.UUID | None = None,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> _Selection:
-    identity, retained = await _observe(session, settings, registry, client, work_item_id)
-    item = await lock_work_item(session, work_item_id)
+    identity, retained = await _observe(
+        session, settings, registry, client, work_item_id, tenant_id=tenant_id
+    )
+    item = await lock_work_item(session, work_item_id, tenant_id=tenant_id)
     if item is None:
         raise ledger.RecoveryRefusal("work_item_missing", 404)
     if _item_identity(item) != identity:
@@ -261,8 +270,12 @@ async def list_metadata(
     registry: ForgeRegistry,
     client: httpx.AsyncClient,
     work_item_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> wire.RecoveryPublicList:
-    selection = await _select(session, settings, registry, client, work_item_id)
+    selection = await _select(
+        session, settings, registry, client, work_item_id, tenant_id=tenant_id
+    )
     result = wire.RecoveryPublicList(
         work_item_id=selection.item.id,
         repository=_repository(selection.group or selection.item),
@@ -281,8 +294,12 @@ async def checkpoint_metadata(
     client: httpx.AsyncClient,
     work_item_id: uuid.UUID,
     checkpoint_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> wire.RecoveryPublicCheckpoint:
-    selection = await _select(session, settings, registry, client, work_item_id, checkpoint_id)
+    selection = await _select(
+        session, settings, registry, client, work_item_id, checkpoint_id, tenant_id=tenant_id
+    )
     result = _metadata(selection, selection.checkpoints[0])
     await session.commit()
     return result
@@ -480,8 +497,12 @@ async def download(
     work_item_id: uuid.UUID,
     checkpoint_id: uuid.UUID,
     kind: ObjectKind,
+    *,
+    tenant_id: uuid.UUID | None = None,
 ) -> VerifiedRecoveryResponse:
-    selection = await _select(session, settings, registry, client, work_item_id, checkpoint_id)
+    selection = await _select(
+        session, settings, registry, client, work_item_id, checkpoint_id, tenant_id=tenant_id
+    )
     obj = next(
         (
             obj

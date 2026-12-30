@@ -10,7 +10,8 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
 from aci_protocol.turn import DEFAULT_IDENTITY, SLACK_KIND
-from channel_protocol.reply import ReplyTarget
+from channel_protocol.reply import ApprovalStatusUpdate, ReplyTarget
+from curie_internal.approval_status_outbox import record_approval_status
 from curie_internal.memory_rules import settle_lineage_candidates
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -227,10 +228,12 @@ class PostgresPublicationStore:
                 address=str(row["reply_channel"]),
                 conversation_id=str(row["conversation_id"]),
                 # The cluster-message relay addresses its session bucket by the
-                # stored ref; every other route posts a fresh card message.
+                # stored ref, and email deliveries keep their per-delivery
+                # reply handle; Slack posts a fresh card message.
                 reply_ref=(
                     row["reply_placeholder"]
                     if row["reply_adapter"] == CLUSTER_MESSAGE_ADAPTER
+                    or row["reply_kind"] == "email"
                     else None
                 ),
             )
@@ -372,7 +375,7 @@ class PostgresPublicationStore:
                 raise PublicationStoreError("publication card retry acknowledgement was lost")
             self._card_versions.pop(publication_id, None)
             if bool(row["terminal"]) and str(row["status"]) == "failed":
-                await connection.execute(
+                expired = await connection.execute(
                     text(
                         f"""
                         UPDATE {self._approvals}
@@ -384,6 +387,20 @@ class PostgresPublicationStore:
                     ),
                     {"approval_id": row["approval_id"]},
                 )
+                if expired.rowcount == 1:
+                    # The expiry's owed reply wire 1.6 update, in the same
+                    # transaction (ADR 0309).
+                    approval_id = uuid.UUID(str(row["approval_id"]))
+                    await record_approval_status(
+                        connection,
+                        approval_id,
+                        payload_for=lambda sequence: ApprovalStatusUpdate(
+                            approval_id=str(approval_id),
+                            approval_state="expired",
+                            sequence=sequence,
+                        ).model_dump(mode="json"),
+                        schema=self._schema,
+                    )
 
     async def claim_next(self, *, exclude: Collection[uuid.UUID] = ()) -> PublicationWork | None:
         statement = text(

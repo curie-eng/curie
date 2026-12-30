@@ -210,6 +210,18 @@ async def list_refs(
     return rows
 
 
+async def matches_turn_digest(
+    session: AsyncSession, *, agent_id: uuid.UUID, thread: str, event: str, digest: str
+) -> bool:
+    state, _ = await _transcript_state(session, agent_id, None, thread)
+    if state == "expired":
+        return False
+    match = _live_rows(agent_id, None, thread, state).where(
+        ThreadAttachmentRef.event_id == event, func.lower(ThreadAttachmentRef.sha256) == digest
+    )
+    return bool(await session.scalar(select(match.exists())))
+
+
 async def _settle(session: AsyncSession, agent_id: uuid.UUID, scope: str | None, key: str) -> None:
     """End a dead thread before writing to it.
 

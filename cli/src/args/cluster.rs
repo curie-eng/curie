@@ -471,6 +471,10 @@ pub(crate) enum ClusterAction {
         /// Keep the UI and Langfuse services ClusterIP instead of NodePort.
         #[arg(long)]
         no_expose: bool,
+        /// Skip deploying the observability stack (Langfuse, ClickHouse, and
+        /// the OpenTelemetry Collector) for a lighter cluster footprint.
+        #[arg(long)]
+        no_observability: bool,
         /// Adopt a pre-existing namespace that already has its own labels or
         /// objects. Without this, such a namespace is refused. The adoption is
         /// recorded on the namespace (curietech.ai/adopted-by, adopted-in, and
@@ -1447,7 +1451,7 @@ pub(crate) enum ClusterAction {
         #[arg(long)]
         adapter: Option<String>,
         /// The label that starts factory work through the added tracker
-        /// surface (github, gitlab or jira), so two agents can share one
+        /// surface (github, gitlab, jira or linear), so two agents can share one
         /// location. Without it the surface serves the configured tracker
         /// label. Set only when a surface is added.
         #[arg(long, value_name = "LABEL", requires = "add")]
@@ -1799,6 +1803,11 @@ pub(crate) enum ClusterAction {
     RemediationQualification {
         #[command(subcommand)]
         verb: RemediationQualificationCommand<ClusterConn>,
+    },
+    /// Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307).
+    CoworkerTeams {
+        #[command(subcommand)]
+        verb: CoworkerTeamsCommand<ClusterConn>,
     },
     /// The human-in-the-loop plane: list and resolve pending approval records,
     /// and view or set the tools whose calls require approval. Which channel an

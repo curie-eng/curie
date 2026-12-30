@@ -5,14 +5,24 @@
 # test and UI E2E runs against this stack; it mirrors the Helm dev profile
 # (same components, same pinned versions).
 #
-# Bring up full:  docker compose --profile full -f compose.dev.yaml up -d
-# Bring up core:  OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core -f compose.dev.yaml up -d
-# otel-collector is full-profile only; a core-only stack must blank the endpoint
-# or every span pays a synchronous DNS retry against an absent collector.
-# core = postgres, valkey, rustfs-perms, rustfs, rustfs-init, curie-migrate, curie-api, curie-worker
-# full = core + clickhouse, langfuse-web, langfuse-worker,
-#        otel-collector-perms, otel-collector, curie-ui
-# The CLI `curie local up` wraps these compose profile invocations.
+# Bring up default (core + ui):
+#   OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= docker compose --profile core --profile ui -f compose.dev.yaml up -d
+# Bring up full (with observability):
+#   docker compose --profile full -f compose.dev.yaml up -d
+# Bring up core only:
+#   OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= docker compose --profile core -f compose.dev.yaml up -d
+# otel-collector is observability/full-profile only; a stack without it must
+# blank OTEL_EXPORTER_OTLP_ENDPOINT or every span pays a synchronous DNS retry
+# against an absent collector.
+# core          = postgres, valkey, curie-migrate, curie-api, curie-worker,
+#                 curie-gateway-replay-perms, curie-channel-gateway
+# ui            = curie-ui
+# observability = rustfs-perms, rustfs, rustfs-init, clickhouse,
+#                 langfuse-web, langfuse-worker, otel-collector-perms,
+#                 otel-collector
+# full          = core + ui + observability
+# The CLI `curie local up` defaults to `core` + `ui`; `--minimal` omits `ui`,
+# and `--observability` adds `observability` (both flags compose cleanly).
 # Tear down:  docker compose -f compose.dev.yaml down        (keeps volumes; fast restart)
 # Wipe:       docker compose -f compose.dev.yaml down -v     (drops volumes; throwaway)
 #
@@ -74,11 +84,13 @@ x-langfuse-env: &langfuse-env
   LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
   LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
 
-# `core` is the minimal stack for `curie local message`; `full` is the whole
-# dev stack. Core services belong to both profiles. `curie local up` selects
-# `full`, and `curie local up --minimal` selects `core`.
+# `core` is the minimal stack for `curie local message`; `ui` adds the web
+# console without observability; `observability` adds ClickHouse, Langfuse, and
+# the OTel Collector; `full` is all three. `curie local up` defaults to `core`
+# + `ui`; `--minimal` omits `ui`, and `--observability` adds `observability`.
 x-core-profiles: &core_profiles [core, full]
-x-full-profiles: &full_profiles [full]
+x-ui-profiles: &ui_profiles [ui, full]
+x-observability-profiles: &observability_profiles [observability, full]
 
 services:
   postgres:
@@ -127,7 +139,7 @@ services:
     # on CPUs without AVX, and the 24.8 alias would drift. Deliberately the
     # SSE4.2-safe line while the chart default is 25.12.11.4. See the header.
     image: clickhouse/clickhouse-server:24.8.14.39
-    profiles: *full_profiles
+    profiles: *observability_profiles
     environment:
       CLICKHOUSE_PASSWORD: clickhouse
     ports:
@@ -152,7 +164,7 @@ services:
   # before this service starts, matching RustFS's documented Compose pattern.
   rustfs:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *core_profiles
+    profiles: *observability_profiles
     depends_on:
       rustfs-perms:
         condition: service_completed_successfully
@@ -179,9 +191,11 @@ services:
     restart: unless-stopped
 
   # Creates every first-party bucket so no service races a missing store.
+  # Reuses the RustFS image's bundled curl (--aws-sigv4) instead of pulling
+  # amazon/aws-cli (~418 MB) or coupling backing-store setup to curie-api.
   rustfs-init:
-    image: amazon/aws-cli:2.32.6
-    profiles: *core_profiles
+    image: rustfs/rustfs:1.0.0-beta.12
+    profiles: *observability_profiles
     depends_on:
       rustfs:
         condition: service_healthy
@@ -189,15 +203,30 @@ services:
       AWS_ACCESS_KEY_ID: rustfs
       AWS_SECRET_ACCESS_KEY: rustfssecret
       AWS_DEFAULT_REGION: us-east-1
-      AWS_EC2_METADATA_DISABLED: "true"
+    # rustfs/rustfs declares VOLUME /data; mount a tmpfs there so Docker does
+    # not allocate an orphaned anonymous volume on each init run.
+    tmpfs:
+      - /data
     entrypoint:
       - /bin/sh
       - -ec
       - |
-        aws configure set default.s3.addressing_style path
         for bucket in langfuse curie-bundles curie-workspaces; do
-          if ! aws --endpoint-url http://rustfs:9000 s3api head-bucket --bucket "$$bucket" >/dev/null 2>&1; then
-            aws --endpoint-url http://rustfs:9000 s3api create-bucket --bucket "$$bucket"
+          url="http://rustfs:9000/$$bucket"
+          status="$$(printf 'user = "%s:%s"\n' "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" \
+            | curl -sS -o /dev/null -w '%{http_code}' -K - \
+              --aws-sigv4 "aws:amz:$${AWS_DEFAULT_REGION}:s3" \
+              -I "$$url")"
+          if [ "$$status" != "200" ]; then
+            create_status="$$(printf 'user = "%s:%s"\n' "$$AWS_ACCESS_KEY_ID" "$$AWS_SECRET_ACCESS_KEY" \
+              | curl -sS -o /tmp/rustfs-init.out -w '%{http_code}' -K - \
+                --aws-sigv4 "aws:amz:$${AWS_DEFAULT_REGION}:s3" \
+                -X PUT -H "Content-Length: 0" "$$url")"
+            if [ "$$create_status" != "200" ] && [ "$$create_status" != "409" ]; then
+              echo "failed to create bucket $$bucket (HTTP $$create_status)" >&2
+              cat /tmp/rustfs-init.out >&2
+              exit 1
+            fi
           fi
           echo "bucket $$bucket ready"
         done
@@ -207,7 +236,7 @@ services:
   # This one shot helper makes both named volumes writable before RustFS boots.
   rustfs-perms:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *core_profiles
+    profiles: *observability_profiles
     user: "0"
     volumes:
       - rustfs_data:/data
@@ -249,7 +278,7 @@ services:
 
   langfuse-worker:
     image: langfuse/langfuse-worker:3.225.5
-    profiles: *full_profiles
+    profiles: *observability_profiles
     depends_on:
       postgres:
         condition: service_healthy
@@ -269,7 +298,7 @@ services:
 
   langfuse-web:
     image: langfuse/langfuse:3.225.5
-    profiles: *full_profiles
+    profiles: *observability_profiles
     depends_on:
       postgres:
         condition: service_healthy
@@ -309,7 +338,7 @@ services:
   # the container still exists.
   otel-collector-perms:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *full_profiles
+    profiles: *observability_profiles
     user: "0"
     volumes:
       - otel_collector_storage:/var/lib/otelcol/storage
@@ -324,7 +353,7 @@ services:
       dockerfile_inline: |
         FROM otel/opentelemetry-collector-contrib:0.119.0
         COPY collector-config.yaml /etc/otel/collector-config.yaml
-    profiles: *full_profiles
+    profiles: *observability_profiles
     user: "10001:10001"
     # Multi-homed onto curie_runner (#631): a hardened runner exports OTLP to
     # `otel-collector:4318` from the isolated runner network, while the collector
@@ -415,11 +444,13 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
-      # Adopt the one-shot bucket bootstrap in the core profile too. This also
-      # makes `up --wait` treat rustfs-init's clean exit as expected success
-      # rather than a failure when langfuse (the full-profile adopter) is absent.
+        required: false
+      # Adopt the one-shot bucket bootstrap when RustFS is active (observability
+      # or full profile). required: false keeps the default core profile running
+      # without RustFS while using the local filesystem bundle store.
       rustfs-init:
         condition: service_completed_successfully
+        required: false
       curie-migrate:
         condition: service_completed_successfully
     environment:
@@ -470,7 +501,9 @@ services:
       S3_ACCESS_KEY: rustfs
       S3_SECRET_KEY: rustfssecret
       BUNDLE_BUCKET: curie-bundles
-      LANGFUSE_HOST: http://langfuse-web:3000
+      CURIE_OBJECT_STORE: ${CURIE_OBJECT_STORE:-filesystem}
+      CURIE_OBJECT_STORE_PATH: /var/lib/curie/bundles
+      LANGFUSE_HOST: ${LANGFUSE_HOST-http://langfuse-web:3000}
       LANGFUSE_PUBLIC_KEY: pk-lf-curie-dev
       LANGFUSE_SECRET_KEY: sk-lf-curie-dev
       # GitHub review-feedback ingress stays inert unless explicitly enabled.
@@ -498,6 +531,8 @@ services:
       # stack inert when the full-profile Collector is absent.
       OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT-http://otel-collector:4318}
       OTEL_EXPORTER_OTLP_PROTOCOL: ${OTEL_EXPORTER_OTLP_PROTOCOL-http/protobuf}
+    volumes:
+      - curie_bundles:/var/lib/curie/bundles
     ports:
       - "127.0.0.1:28000:8000"
     healthcheck:
@@ -520,10 +555,11 @@ services:
     # reading it here made compose pull a `curie-ui:ci-local` that does not
     # exist and fail the whole stack with `manifest unknown`.
     image: ${CURIE_UI_IMAGE:-ghcr.io/curie-eng/curie-ui:latest}
-    profiles: *full_profiles
+    profiles: *ui_profiles
     depends_on:
       curie-api:
         condition: service_healthy
+        restart: true
     environment:
       CURIE_API_TARGET: http://curie-api:8000
     ports:
@@ -587,6 +623,7 @@ services:
         condition: service_healthy
       rustfs:
         condition: service_healthy
+        required: false
       curie-migrate:
         condition: service_completed_successfully
       # When the local-model profile is on, wait for the one-shot model pull to
@@ -600,6 +637,7 @@ services:
     user: "0"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - curie_bundles:/var/lib/curie/bundles
     environment:
       - CURIE_SANDBOX_SUBSTRATE=docker
       # The image the worker spawns per turn -- the one that decides whether the
@@ -621,6 +659,8 @@ services:
       - S3_ACCESS_KEY=rustfs
       - S3_SECRET_KEY=rustfssecret
       - BUNDLE_BUCKET=curie-bundles
+      - CURIE_OBJECT_STORE=${CURIE_OBJECT_STORE:-filesystem}
+      - CURIE_OBJECT_STORE_PATH=/var/lib/curie/bundles
       - CURIE_WORKSPACE_BUCKET=curie-workspaces
       - CURIE_API_URL=http://localhost:28000
       # The worker calls the platform API (eval reports, bindings, work items)
@@ -842,6 +882,7 @@ networks:
     name: curie_runner
 
 volumes:
+  curie_bundles:
   curie_gateway_replay:
   postgres_data:
   valkey_data:

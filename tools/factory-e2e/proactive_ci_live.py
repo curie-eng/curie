@@ -1976,7 +1976,7 @@ def _decision_turn(
         lambda: any(
             row.get("bot_id") == actors.bot_id
             and reference in row.get("text", "")
-            and "needs a decision" in row["text"]
+            and "needs one call" in row["text"]
             and unassigned(row["text"])
             for row in actors.read_slack(root)
         ),
@@ -2366,7 +2366,7 @@ def live_scheduled_repair(
                             lambda: any(
                                 row.get("bot_id") == actors.bot_id
                                 and reference in row.get("text", "")
-                                and "needs a decision" in row["text"]
+                                and "needs one call" in row["text"]
                                 for row in actors.read_slack(root)
                             ),
                             3,

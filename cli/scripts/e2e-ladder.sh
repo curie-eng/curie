@@ -4909,7 +4909,7 @@ rung_local() {
         while IFS= read -r line; do
           up_args+=("$line")
         done < <(local_compose_cli_args local up)
-        up_args+=(--build)
+        up_args+=(--build --observability)
         # The source build runs on the Docker daemon's own builder, never an
         # ambient one, and `local up --build` builds twice: `docker build` for
         # the source images, then compose for the worker overlay. In Docker
@@ -5279,6 +5279,8 @@ rung_local_release() {
         done
         if [[ "$compose_profile" == "core" ]]; then
             up_args+=(--minimal)
+        else
+            up_args+=(--observability)
         fi
         echo "=== curie ${up_args[*]} ==="
         ensure_local_api_key || return 1

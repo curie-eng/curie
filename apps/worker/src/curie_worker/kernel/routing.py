@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aci_protocol import (
     QueuedTurn,
@@ -15,13 +15,17 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    APPROVAL_STATUS_REPLY_WIRE_VERSION,
+    PENDING_APPROVAL_REPLY_WIRE_VERSION,
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     NavAffordance,
     PlainNotice,
     ReplyAck,
     ReplyTarget,
     ReplyUpdate,
+    ReplyWireVersion,
     TurnCompleted,
 )
 
@@ -290,6 +294,8 @@ async def _reply_for(
     terminal: bool = True,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -327,6 +333,8 @@ async def _reply_for(
         best_effort_unreachable=best_effort_unreachable,
         plain_text=plain_text,
         plain_notice=plain_notice,
+        pending_approval_id=pending_approval_id,
+        approval_status=approval_status,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -495,6 +503,32 @@ async def _drop_sibling_turn(
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
 
 
+def _accepts_approval_status(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared reply wire 1.6 (ADR 0309).
+
+    A sink without the declaration, or a binding on an earlier wire, never
+    receives approval_status: its closed reply model rejects the field.
+    """
+
+    check = getattr(self._sink, "accepts_approval_status", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
+def _accepts_pending_approval_id(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared support for the pause approval id.
+
+    A sink without the declaration is a previous-release adapter. Its closed
+    reply model rejects an unknown field, so the id stays off the body.
+    """
+
+    check = getattr(self._sink, "accepts_pending_approval_id", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
 async def _reply(
     self: Kernel,
     target: ReplyTarget,
@@ -504,16 +538,43 @@ async def _reply(
     best_effort_unreachable: bool = False,
     plain_text: bool = False,
     plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
+    # Adapters on wire 1.4 and earlier use closed models. Omit the id unless
+    # this route's sink declares that its adapter accepts the field.
+    if pending_approval_id is not None and not _accepts_pending_approval_id(
+        self, target.kind, route,
+    ):
+        pending_approval_id = None
+    if approval_status is not None and (
+        pending_approval_id is None or not _accepts_approval_status(self, target.kind, route)
+    ):
+        approval_status = None
+    version: ReplyWireVersion
+    if approval_status is not None:
+        version = APPROVAL_STATUS_REPLY_WIRE_VERSION
+    elif pending_approval_id is not None:
+        version = PENDING_APPROVAL_REPLY_WIRE_VERSION
+    elif plain_text:
+        version = PLAIN_REPLY_WIRE_VERSION
+    else:
+        version = REPLY_WIRE_VERSION
+    # Only a 1.6 body names approval_status at all; an older wire refuses even a null.
+    status_field: dict[str, Any] = (
+        {} if approval_status is None else {"approval_status": approval_status}
+    )
     return await self._sink.emit(
         ReplyUpdate(
-            version=PLAIN_REPLY_WIRE_VERSION if plain_text else REPLY_WIRE_VERSION,
+            version=version,
             event="reply.update",
             target=target,
             text=text,
             text_mode="plain" if plain_text else None,
             plain_notice=plain_notice,
+            pending_approval_id=pending_approval_id,
+            **status_field,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

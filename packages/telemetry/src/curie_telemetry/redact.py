@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
 from collections.abc import Collection
 from dataclasses import dataclass
 
@@ -304,6 +305,10 @@ REDACTION_BOUNDARIES: tuple[str, ...] = ("stdout", "gen_ai_span")
 
 _held_values: frozenset[str] = frozenset()
 _held_literals: tuple[str, ...] = ()
+_held_version_lock = threading.Lock()
+_held_version_literals: tuple[str, ...] = ()
+_held_version: int = 0
+_EXCEPTION_FORMATTER = logging.Formatter()
 
 
 def held_secret_literals(values: Collection[str]) -> tuple[str, ...]:
@@ -317,12 +322,28 @@ def held_secret_literals(values: Collection[str]) -> tuple[str, ...]:
     return tuple(sorted(literals, key=lambda item: (-len(item), item)))
 
 
+def held_secrets_version() -> int:
+    """Monotonic token that advances whenever ``_held_literals`` changes."""
+
+    global _held_version_literals, _held_version
+    if _held_literals is _held_version_literals:
+        return _held_version
+    with _held_version_lock:
+        current = _held_literals
+        if current is not _held_version_literals:
+            _held_version_literals = current
+            _held_version += 1
+        return _held_version
+
+
 def register_held_secrets(values: Collection[str]) -> None:
     """Keep held credentials redacted throughout this process, including exporters."""
 
     global _held_values, _held_literals
-    _held_values = _held_values | frozenset(value for value in values if value)
-    _held_literals = held_secret_literals(_held_values)
+    updated = _held_values | frozenset(value for value in values if value)
+    if updated != _held_values:
+        _held_values = updated
+        _held_literals = held_secret_literals(_held_values)
 
 
 def registered_held_secrets() -> frozenset[str]:
@@ -348,15 +369,26 @@ def redact_span_attribute(value: object) -> object:
 
 class RedactingLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        version = held_secrets_version()
         message = record.getMessage()
         redacted = redact_text(message)
         if redacted != message:
             record.msg = redacted
             record.args = ()
+        exc_text: str | None = None
         if record.exc_info:
-            record.exc_text = redact_text(logging.Formatter().formatException(record.exc_info))
+            exc_text = redact_text(_EXCEPTION_FORMATTER.formatException(record.exc_info))
+            record.exc_text = exc_text
         if record.stack_info:
             record.stack_info = redact_text(record.stack_info)
+        record._curie_redacted = (
+            version,
+            record.msg,
+            record.args,
+            redacted,
+            record.exc_info,
+            exc_text,
+        )
         return True
 
 

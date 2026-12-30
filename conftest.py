@@ -60,6 +60,8 @@ import pytest
 pytest_plugins = ["curie_test_support.duration_budget"]
 
 SHARED_LIVE_STATE_GROUP = "shared-live-state"
+SHARED_EVAL_STREAM_GROUP = "shared-eval-stream"
+SHARED_LANGFUSE_GROUP = "shared-langfuse"
 PROTECTED_RUNNER_GROUP = "protected-source-runner-port"
 PROTECTED_RUNNER_FILES = frozenset(
     {
@@ -104,8 +106,8 @@ SHARED_LIVE_STATE_FILES = frozenset(
         "apps/worker/tests/test_thread_reset_vector.py",
         "apps/api/tests/test_control_integration.py",
         "apps/api/tests/test_github_review_events.py",
-        # GitHub review fixtures share fixed delivery identities, whose Valkey
-        # idempotency keys collide across these files
+        # GitHub review fixtures share fixed delivery identities with
+        # test_github_review_events.py, whose Valkey/DB keys collide across these files
         "apps/api/tests/test_github_review_binding_scope.py",
         "apps/api/tests/test_github_review_pending_outbox.py",
         "apps/api/tests/test_github_review_sender_authority.py",
@@ -113,6 +115,11 @@ SHARED_LIVE_STATE_FILES = frozenset(
         "apps/api/tests/test_migration_0043_github_reviews.py",
         # Diffs a global relay key glob before and after each call
         "apps/api/tests/test_cluster_message_results.py",
+    }
+)
+
+SHARED_EVAL_STREAM_FILES = frozenset(
+    {
         # The default eval stream (curie:evals): exact length reads and producers
         "apps/api/tests/test_evalqueue_integration.py",
         "apps/api/tests/test_evals_trigger_integration.py",
@@ -120,6 +127,11 @@ SHARED_LIVE_STATE_FILES = frozenset(
         "apps/worker/tests/test_upgrade_drain.py",
         "apps/worker/tests/sandbox/test_e2e_resilience.py",
         "apps/worker/tests/test_config.py",
+    }
+)
+
+SHARED_LANGFUSE_FILES = frozenset(
+    {
         # Live Langfuse readers and trace writers
         "apps/api/tests/test_metrics_integration.py",
         "apps/api/tests/test_langfuse_integration.py",
@@ -132,6 +144,21 @@ SHARED_LIVE_STATE_FILES = frozenset(
         "runner/tests/test_otel_schema_drift.py",
     }
 )
+
+SHARED_FILE_GROUPS: tuple[tuple[str, frozenset[str]], ...] = (
+    (PROTECTED_RUNNER_GROUP, PROTECTED_RUNNER_FILES),
+    (SHARED_LIVE_STATE_GROUP, SHARED_LIVE_STATE_FILES),
+    (SHARED_EVAL_STREAM_GROUP, SHARED_EVAL_STREAM_FILES),
+    (SHARED_LANGFUSE_GROUP, SHARED_LANGFUSE_FILES),
+)
+
+
+def group_for_path(path: str) -> str | None:
+    """Return the fixed shared xdist group for `path`, or None if isolated."""
+    for group_name, files in SHARED_FILE_GROUPS:
+        if path in files:
+            return group_name
+    return None
 
 
 TIER_NAMES = ("core", "storage", "full")
@@ -179,11 +206,13 @@ def pytest_collection_modifyitems(
     groups: dict[str, list[pytest.Item]] = {}
     for item in items:
         path = item.path.relative_to(config.rootpath).as_posix()
-        group = SHARED_LIVE_STATE_GROUP if path in SHARED_LIVE_STATE_FILES else path
-        if path in PROTECTED_RUNNER_FILES:
-            group = PROTECTED_RUNNER_GROUP
-        elif path not in SHARED_LIVE_STATE_FILES and item.get_closest_marker("xdist_independent"):
+        shared = group_for_path(path)
+        if shared is not None:
+            group = shared
+        elif item.get_closest_marker("xdist_independent"):
             group = item.nodeid
+        else:
+            group = path
         item.add_marker(pytest.mark.xdist_group(group))
         groups.setdefault(group, []).append(item)
 

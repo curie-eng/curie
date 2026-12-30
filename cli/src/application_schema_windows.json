@@ -1,7 +1,7 @@
 {
   "candidate": {
-    "schema_head": "0208",
-    "schema_min": "0208"
+    "schema_head": "0217",
+    "schema_min": "0217"
   },
   "revisions": [
     "0001",
@@ -183,7 +183,16 @@
     "0205",
     "0206",
     "0207",
-    "0208"
+    "0208",
+    "0209",
+    "0210",
+    "0211",
+    "0212",
+    "0213",
+    "0214",
+    "0215",
+    "0216",
+    "0217"
   ],
   "windows": {
     "0.10.0": {
@@ -334,6 +343,14 @@
       "schema_head": "0188",
       "schema_min": "0188"
     },
+    "0.17.10": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.17.11": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
     "0.17.2": {
       "schema_head": "0188",
       "schema_min": "0188"
@@ -353,6 +370,46 @@
     "0.17.6": {
       "schema_head": "0202",
       "schema_min": "0202"
+    },
+    "0.17.7": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.17.8": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.17.9": {
+      "schema_head": "0202",
+      "schema_min": "0202"
+    },
+    "0.18.0": {
+      "schema_head": "0209",
+      "schema_min": "0209"
+    },
+    "0.18.1": {
+      "schema_head": "0210",
+      "schema_min": "0210"
+    },
+    "0.18.2": {
+      "schema_head": "0214",
+      "schema_min": "0214"
+    },
+    "0.18.3": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
+    "0.18.4": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
+    "0.18.5": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
+    "0.18.6": {
+      "schema_head": "0215",
+      "schema_min": "0215"
     },
     "0.8.0": {
       "schema_head": "0036",

@@ -630,3 +630,49 @@ def test_a_context_inside_the_bundle_resolves(tmp_path: Path) -> None:
     resolved = connector_lock.resolve_context(bundle, "connectors/k8s-write")
     assert resolved == (bundle / "connectors" / "k8s-write").resolve()
     assert connector_lock.resolve_context(bundle, ".") == bundle.resolve()
+
+
+def test_source_digest_of_streams_files_without_read_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """source_digest_of hashes files via streaming rather than buffering Path.read_bytes."""
+    import hashlib
+
+    from plugin_format import connector_lock
+    from plugin_format.connectors import ConnectorBuild
+
+    ctx = tmp_path / "ctx"
+    ctx.mkdir()
+    dockerfile_bytes = b"FROM scratch\nCOPY payload.bin /payload.bin\n"
+    payload_bytes = b"0123456789abcdef" * (64 * 1024)  # 1 MiB, larger than streaming chunks
+    (ctx / "Dockerfile").write_bytes(dockerfile_bytes)
+    (ctx / "Dockerfile").chmod(0o644)
+    (ctx / "payload.bin").write_bytes(payload_bytes)
+    (ctx / "payload.bin").chmod(0o755)
+
+    build = ConnectorBuild.model_validate(
+        {"context": "connectors/stream", "platforms": ["linux/amd64"]}
+    )
+
+    # Compute expected digest directly from the frozen algorithm.
+    expected_stream = (
+        b"Dockerfile\0"
+        + hashlib.sha256(dockerfile_bytes).hexdigest().encode("ascii")
+        + b"\0"
+        + b"0\n"
+        + b"payload.bin\0"
+        + hashlib.sha256(payload_bytes).hexdigest().encode("ascii")
+        + b"\0"
+        + b"1\n"
+        + b'build\0{"context":"connectors/stream","dockerfile":"Dockerfile",'
+        + b'"platforms":["linux/amd64"]}\n'
+    )
+    expected = "sha256:" + hashlib.sha256(expected_stream).hexdigest()
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError(
+            f"source_digest_of must stream rather than calling read_bytes on {self}"
+        )
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    assert connector_lock.source_digest_of(ctx, build) == expected

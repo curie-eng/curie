@@ -437,17 +437,19 @@ pub(super) async fn prepare_deploy_with_commit_sha(
     if let Some(identity) = opts.identity.as_deref() {
         validate_identity_name(identity)?;
     }
-    let archive = pack_tar_gz(&plugin_dir)?;
-    let packed_manifest = read_packed_bundle_manifest(&archive);
+    let crate::bundle::PackedArchiveWithManifest {
+        archive,
+        manifest: packed_manifest,
+    } = crate::bundle::pack_tar_gz_with_manifest(&plugin_dir)?;
     // #2448: the bundle's declared approval routes, read from the PACKED
-    // archive -- the exact bytes `pack_tar_gz` just produced and that
-    // `deploy_prepared` uploads -- rather than the source tree. A manifest
-    // excluded from the archive (a root `.curieignore`, or one of the packer's
-    // own built-in exclusions) must never drive this judgment, and a manifest
-    // the archive packs from a different location than the naive source read
-    // would find must be the one judged instead. Fail-open: an unreadable or
-    // absent packed policy only warns, and the API's own fail-closed refusal
-    // decides.
+    // archive -- captured during the same pass that produces the exact bytes
+    // `deploy_prepared` uploads -- rather than an un-filtered source read. A
+    // manifest excluded from the archive (a root `.curieignore`, or one of the
+    // packer's own built-in exclusions) must never drive this judgment, and a
+    // manifest the archive packs from a different location than the naive
+    // source read would find must be the one judged instead. Fail-open: an
+    // unreadable or absent packed policy only warns, and the API's own
+    // fail-closed refusal decides.
     let packed_gates: Result<Vec<(String, String)>> = match &packed_manifest {
         Ok((location, body)) => {
             parse_manifest_gates(body, &format!("packed bundle manifest ({location})"))

@@ -61,6 +61,18 @@ _SCOPE_MAX_BYTES = 65_536
 _CATEGORY = re.compile(r"[a-z][a-z0-9_]*")
 _REFERENCE = re.compile(r"D-[0-9a-f]{8}v[0-9]{1,9}")
 
+_SCOPE_LEVEL_GUIDANCE = (
+    "Choose the lowest level that covers the full change.\n"
+    "0 Off: no automatic repair.\n"
+    "1 Supervised: investigate and plan, with a person deciding any engineering change.\n"
+    "2 Guided (`implementation`): implementation details, including ordinary local test fixes.\n"
+    "3 Trusted (`service_structure`): structure within one service.\n"
+    "4 Autonomous (`shared_contract`): changes to known shared service contracts.\n"
+    "Architecture always requires a person. Use category `architecture` with level 4.\n"
+    "Use `unknown` only when you cannot determine the kind of change. "
+    "`unknown` always stops for a person."
+)
+
 SCOPE_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -82,7 +94,7 @@ SCOPE_SCHEMA: dict[str, Any] = {
             "items": {"type": "string", "description": "One line, at most 500 characters."},
         },
         "required_level": {
-            "description": "The autonomy level the change needs, 0 to 4, or unknown.",
+            "description": _SCOPE_LEVEL_GUIDANCE,
             "anyOf": [
                 {"type": "integer", "minimum": 0, "maximum": LEVEL_MAX},
                 # Schema pattern \s and normalize_required_level's strip() must stay in step.
@@ -98,7 +110,8 @@ SCOPE_SCHEMA: dict[str, Any] = {
 SCOPE_DESCRIPTION = (
     "Before publishing any change for this work item, call this with the full "
     "`git diff` against the base, a one-word category, the evidence and the "
-    "autonomy level the change needs. On `proceed`, continue and publish. On "
+    f"autonomy level the change needs.\n{_SCOPE_LEVEL_GUIDANCE}\n"
+    "On `proceed`, continue and publish. On "
     "`decision_pending`, stop: a person decides on the ticket, in Slack or in "
     "the console, and the work resumes in a new run. This session then ends: "
     "make no further changes and do not open a pull request."

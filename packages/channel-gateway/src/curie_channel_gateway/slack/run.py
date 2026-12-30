@@ -27,6 +27,8 @@ from curie_channel_gateway.slack.valkey import build_redis
 
 from .app import SocketModeConnection, build_app, build_web_client
 from .config import DispatcherConfig
+from .delivery_retry import DeliveryRetryWorker
+from .handlers import delivery_retry_worker
 from .http_receiver import HttpReceiverRuntime
 from .http_receiver_initializer import (
     HttpReceiverInitializationError,
@@ -149,6 +151,12 @@ def build_identity_connections(
     # the identity, so sharing it costs nothing and saves each identity's app
     # from asking the API about a route another identity already asked about.
     admission = build_admission(config, redis_client)
+    retry_worker = DeliveryRetryWorker(
+        redis_client=redis_client,
+        config=config,
+        logger=logger,
+        auto_start_on_enqueue=False,
+    )
     for preflighted in live:
         credentials = preflighted.credentials
         try:
@@ -164,6 +172,7 @@ def build_identity_connections(
                 logger=logger,
                 identity_bots=identity_bots,
                 admission=admission,
+                retry_worker=retry_worker,
                 **receiver_kwargs,
             )
             connect = _socket_mode_connector(
@@ -260,6 +269,15 @@ def _reporting_identities(group: object) -> list[tuple[str, WebClient]]:
     return [(c.name, c.web_client) for c in connections]
 
 
+def _delivery_retry_worker(group: object) -> DeliveryRetryWorker | None:
+    connections = getattr(group, "identity_connections", None) or ()
+    for connection in connections:
+        worker = delivery_retry_worker(getattr(connection, "app", None))
+        if worker is not None:
+            return worker
+    return None
+
+
 def main() -> None:
     logger = logging.getLogger("curie_dispatcher")
     telemetry = bootstrap_service_telemetry(
@@ -352,10 +370,16 @@ def main() -> None:
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
 
+        retry_worker = _delivery_retry_worker(supervisor)
+        if retry_worker is not None:
+            retry_worker.start()
+
         logger.info("dispatcher starting")
         try:
             supervisor.run()
         finally:
+            if retry_worker is not None:
+                retry_worker.stop()
             hb_stop.set()
             reports_stop.set()
             shutdown_identity_lookups()

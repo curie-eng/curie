@@ -170,7 +170,19 @@ _REFERENCE = re.compile(
 async def matches_target(session: AsyncSession, source: VoiceSource, transcript: str) -> bool:
     row = (
         await session.execute(
-            select(WorkItem, ThreadPublicationLineage.pr_number)
+            select(
+                WorkItem.tracker_kind,
+                WorkItem.tracker_host,
+                WorkItem.tracker_scope_id,
+                WorkItem.tracker_issue_id,
+                WorkItem.tracker_display_key,
+                WorkItem.code_host_kind,
+                WorkItem.code_host_host,
+                WorkItem.repository_project_id,
+                WorkItem.repository_path,
+                WorkItem.code_host_installation_id,
+                ThreadPublicationLineage.pr_number,
+            )
             .join(Agent, Agent.id == WorkItem.agent_id)
             .outerjoin(
                 ThreadPublicationLineage,
@@ -181,7 +193,8 @@ async def matches_target(session: AsyncSession, source: VoiceSource, transcript:
     ).one_or_none()
     if row is None:
         return False
-    item, pr_number = row
+    item = row
+    pr_number = row.pr_number
     audience = source.audience
     issue = item.tracker_issue_id
     pr = str(pr_number) if pr_number is not None else None

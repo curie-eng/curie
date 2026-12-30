@@ -18,19 +18,19 @@ HTTP cases run against a real local aiohttp server that records what it got.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
 import pytest
 from aci_protocol import Event, parse_ndjson
-from aiohttp import web
-from aiohttp.test_utils import TestServer
-from claude_agent_sdk import ResultMessage
-from curie_runner import RunTracer, SideEffectClassifier
-from curie_runner.fake import FakeModelSession
-from curie_runner.sender_frame import frame_user_turn
-from curie_runner.session import SessionRunner
-from curie_runner.usage_report import UsageReporter, build_usage_body
+
+if TYPE_CHECKING:
+    from aiohttp import web
+    from claude_agent_sdk import AssistantMessage, ResultMessage
+    from curie_runner.session import SessionRunner
+
+pytestmark = pytest.mark.xdist_independent
+
 
 TOKEN = "sbx.example-usage-token.signature"
 PRIMARY = "example-org/implementer-model-PLACEHOLDER"
@@ -38,6 +38,7 @@ REVIEWER = "example-org/reviewer-model-PLACEHOLDER"
 
 
 def _result(**overrides: Any) -> ResultMessage:
+    from claude_agent_sdk import ResultMessage
     fields: dict[str, Any] = {
         "subtype": "success",
         "duration_ms": 1,
@@ -75,6 +76,7 @@ def _by_model(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 def test_body_carries_every_model_from_model_usage() -> None:
+    from curie_runner.usage_report import build_usage_body
     body = build_usage_body(_result(model_usage=TWO_MODELS, uuid="turn-uuid-1"), PRIMARY)
     assert body is not None
     assert body["turn_id"] == "turn-uuid-1"
@@ -93,6 +95,7 @@ def test_body_carries_every_model_from_model_usage() -> None:
 
 
 def test_body_falls_back_to_the_usage_block_for_the_primary_model() -> None:
+    from curie_runner.usage_report import build_usage_body
     usage = {
         "input_tokens": 100,
         "cache_read_input_tokens": 20,
@@ -113,10 +116,12 @@ def test_body_falls_back_to_the_usage_block_for_the_primary_model() -> None:
 
 
 def test_no_usage_at_all_builds_nothing() -> None:
+    from curie_runner.usage_report import build_usage_body
     assert build_usage_body(_result(), PRIMARY) is None
 
 
 def test_turn_id_without_uuid_is_stable_for_the_same_message() -> None:
+    from curie_runner.usage_report import build_usage_body
     message = _result(model_usage=TWO_MODELS)
     first = build_usage_body(message, PRIMARY)
     second = build_usage_body(message, PRIMARY)
@@ -134,9 +139,11 @@ class _Recorder:
         self.received: list[tuple[dict[str, Any], str | None]] = []
 
     def app(self) -> web.Application:
+        from aiohttp import web
         app = web.Application()
 
         async def usage(request: web.Request) -> web.Response:
+            from aiohttp import web
             self.received.append((await request.json(), request.headers.get("X-API-Key")))
             status = self.statuses.pop(0) if self.statuses else 201
             return web.json_response({"recorded": status == 201}, status=status)
@@ -146,6 +153,8 @@ class _Recorder:
 
 
 def _run_with_server(recorder: _Recorder, message: ResultMessage) -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     async def go() -> None:
         server = TestServer(recorder.app())
         await server.start_server()
@@ -188,6 +197,7 @@ def test_a_failed_post_never_raises() -> None:
 
 
 def test_an_unreachable_api_never_raises() -> None:
+    from curie_runner.usage_report import UsageReporter
     async def go() -> None:
         reporter = UsageReporter("http://127.0.0.1:9/v1/work-item-progress/x/usage", TOKEN)
         await reporter.report(_result(model_usage=TWO_MODELS), PRIMARY)
@@ -199,6 +209,8 @@ def test_an_unreachable_api_never_raises() -> None:
 
 
 def test_the_report_is_awaited_before_the_final_event_is_yielded() -> None:
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.session import SessionRunner
     lines: list[str] = []
     calls: list[tuple[Any, str | None, int]] = []
     message = _result(model_usage=TWO_MODELS, uuid="turn-uuid-4")
@@ -275,7 +287,6 @@ def test_the_report_is_awaited_before_the_final_event_is_yielded() -> None:
 # - ``SessionRunner`` calls ``usage_reporter.observe(message)`` for every
 #   ``AssistantMessage`` of the turn, before the ResultMessage report.
 
-from claude_agent_sdk import AssistantMessage, TextBlock  # noqa: E402
 
 
 def _assistant(
@@ -286,6 +297,7 @@ def _assistant(
     message_id: str | None = None,
     session_id: str | None = None,
 ) -> AssistantMessage:
+    from claude_agent_sdk import AssistantMessage, TextBlock
     return AssistantMessage(
         content=[TextBlock(text="x")],
         model=model,
@@ -331,6 +343,7 @@ def _model_usage(inp: int, out: int, cached: int = 0, write: int = 0) -> dict[st
 
 
 def test_one_model_used_by_main_thread_and_subagent_splits_into_two_roles() -> None:
+    from curie_runner.usage_report import build_usage_body
     message = _result(model_usage={SHARED: _model_usage(1000, 100, cached=50)}, uuid="t-split")
     observed = {("reviewer", SHARED): _wire(300, 40, cached=10)}
     body = build_usage_body(message, SHARED, observed=observed)
@@ -342,6 +355,7 @@ def test_one_model_used_by_main_thread_and_subagent_splits_into_two_roles() -> N
 
 
 def test_reviewer_usage_is_capped_at_the_model_total_and_implementer_is_never_negative() -> None:
+    from curie_runner.usage_report import build_usage_body
     message = _result(model_usage={SHARED: _model_usage(100, 10)}, uuid="t-cap")
     observed = {("reviewer", SHARED): _wire(500, 50)}
     body = build_usage_body(message, SHARED, observed=observed)
@@ -354,6 +368,7 @@ def test_reviewer_usage_is_capped_at_the_model_total_and_implementer_is_never_ne
 
 
 def test_a_model_seen_only_on_subagent_messages_is_wholly_reviewer() -> None:
+    from curie_runner.usage_report import build_usage_body
     message = _result(model_usage=TWO_MODELS, uuid="t-rev-only")
     # Observed counts differ from model_usage: the whole model still goes reviewer.
     observed = {
@@ -369,6 +384,7 @@ def test_a_model_seen_only_on_subagent_messages_is_wholly_reviewer() -> None:
 
 
 def test_a_zero_model_usage_entry_beside_a_nonzero_one_posts_no_zero_row() -> None:
+    from curie_runner.usage_report import build_usage_body
     """A cumulative entry at zero means the model gained nothing this turn."""
     message = _result(
         model_usage={PRIMARY: _model_usage(100, 10), REVIEWER: _model_usage(0, 0)},
@@ -381,6 +397,7 @@ def test_a_zero_model_usage_entry_beside_a_nonzero_one_posts_no_zero_row() -> No
 
 
 def test_model_usage_with_only_zero_entries_builds_nothing() -> None:
+    from curie_runner.usage_report import build_usage_body
     """All-zero cumulative entries are no observation, so there is no body."""
     message = _result(
         model_usage={PRIMARY: _model_usage(0, 0), REVIEWER: _model_usage(0, 0)},
@@ -390,6 +407,7 @@ def test_model_usage_with_only_zero_entries_builds_nothing() -> None:
 
 
 def test_an_explicit_zero_per_turn_usage_posts_one_zero_implementer_row() -> None:
+    from curie_runner.usage_report import build_usage_body
     """A blocked-preflight turn ran and spent nothing; that zero is a real row (#3977)."""
     message = _result(
         usage={"input_tokens": 0, "output_tokens": 0}, model_usage={}, uuid="t-zero-usage"
@@ -401,6 +419,7 @@ def test_an_explicit_zero_per_turn_usage_posts_one_zero_implementer_row() -> Non
 
 
 def test_a_model_never_observed_is_implementer_whatever_the_primary() -> None:
+    from curie_runner.usage_report import build_usage_body
     message = _result(model_usage={REVIEWER: _model_usage(9, 9)}, uuid="t-unseen")
     body = build_usage_body(message, PRIMARY, observed={})
     assert body is not None
@@ -411,6 +430,11 @@ def test_a_model_never_observed_is_implementer_whatever_the_primary() -> None:
 def test_session_posts_observed_reviewer_missing_from_result_totals_once(
     result_shape: str,
 ) -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
+    from curie_runner.usage_report import UsageReporter
     """Text only nested messages carry usage even without terminal model totals.
 
     Provider shapes are defined by installed claude_agent_sdk/types.py,
@@ -481,6 +505,8 @@ def test_session_posts_observed_reviewer_missing_from_result_totals_once(
 
 
 def test_zero_cumulative_delta_keeps_fresh_reviewer_usage_without_recounting() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A repeated cumulative snapshot must still retain fresh observed usage.
 
     Cumulative snapshots and response ID deduplication follow the SDK guide:
@@ -539,6 +565,8 @@ def test_delayed_reviewer_totals_count_previously_observed_usage_once(
     initial_report_fails: bool,
     fresh_usage: bool,
 ) -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A later cumulative snapshot includes reviewer usage already reported.
 
     The SDK cost guide defines model_usage as cumulative within a session:
@@ -611,6 +639,8 @@ def test_delayed_reviewer_totals_count_previously_observed_usage_once(
 
 
 def test_observe_keys_role_on_parent_tool_use_id_and_report_resets() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     recorder = _Recorder()
 
     async def go() -> None:
@@ -646,6 +676,8 @@ def test_observe_keys_role_on_parent_tool_use_id_and_report_resets() -> None:
 
 
 def test_the_session_runner_observes_every_assistant_message_before_the_report() -> None:
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.session import SessionRunner
     calls: list[tuple[str, Any]] = []
     main = _assistant(SHARED, _sdk_usage(10, 1))
     sub = _assistant(SHARED, _sdk_usage(5, 1), parent="toolu_2")
@@ -702,6 +734,8 @@ def test_the_session_runner_observes_every_assistant_message_before_the_report()
 
 
 def test_observe_counts_each_message_id_once() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """Several AssistantMessages can repeat one API response.
 
     The Agent SDK cost guide says that when Claude uses multiple tools in one
@@ -782,6 +816,8 @@ def test_observe_counts_each_message_id_once() -> None:
 
 
 def test_shared_model_split_uses_deduplicated_message_counts() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """Implementer and reviewer on one model split from once-per-message counts.
 
     Three reviewer blocks that repeat one message_id must not consume the whole
@@ -823,6 +859,7 @@ def test_shared_model_split_uses_deduplicated_message_counts() -> None:
 
 
 def test_a_subagent_message_without_usage_still_marks_its_model_reviewer() -> None:
+    from curie_runner.usage_report import UsageReporter, build_usage_body
     """A reviewer message may carry no per-message usage; its role must survive."""
 
     reporter = UsageReporter("http://127.0.0.1:9/usage", TOKEN)
@@ -842,6 +879,8 @@ def test_a_subagent_message_without_usage_still_marks_its_model_reviewer() -> No
 
 
 def test_a_follow_up_turn_posts_only_its_increment_and_keeps_the_reviewer_role() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A second result repeats the call's running model_usage.
 
     The Agent SDK cost guide says that in streaming input mode each turn's
@@ -901,6 +940,8 @@ def test_a_follow_up_turn_posts_only_its_increment_and_keeps_the_reviewer_role()
 
 
 def test_a_restarted_session_posts_its_new_total_when_the_running_total_drops() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """``/clear`` and a new session id restart model_usage. The new total is the turn."""
 
     recorder = _Recorder()
@@ -936,6 +977,8 @@ def test_a_restarted_session_posts_its_new_total_when_the_running_total_drops() 
 
 
 def test_a_failed_reviewer_report_is_replayed_with_its_role_before_the_next_delta() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A lost response must not fold that turn into the next one.
 
     The replay keeps the original turn id and reviewer role. The follow-up
@@ -1008,6 +1051,7 @@ OPUS_1M = f"{OPUS}[1m]"
 def test_a_suffixed_model_usage_key_pairs_with_its_base_model_observations(
     primary: str,
 ) -> None:
+    from curie_runner.usage_report import build_usage_body
     observed = {
         ("implementer", FAST): _wire(35696, 9279, cached=750720),
         ("reviewer", OPUS): _wire(16, 64, cached=45517, write=29094),
@@ -1042,6 +1086,7 @@ def test_a_suffixed_model_usage_key_pairs_with_its_base_model_observations(
 
 
 def test_a_different_bracketed_model_does_not_take_another_models_observations() -> None:
+    from curie_runner.usage_report import build_usage_body
     other = "anthropic/claude-opus-5[1m]"
     observed = {("reviewer", OPUS): _wire(16, 64)}
     message = _result(model_usage={other: _model_usage(100, 50)}, uuid="turn-other")
@@ -1055,6 +1100,8 @@ def test_a_different_bracketed_model_does_not_take_another_models_observations()
 
 
 def test_reviewer_usage_reported_before_its_suffixed_totals_is_not_counted_again() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """The SDK cost guide defines model_usage as cumulative within a session:
     https://code.claude.com/docs/en/agent-sdk/cost-tracking
     """
@@ -1113,9 +1160,6 @@ import contextlib  # noqa: E402
 import time  # noqa: E402
 from collections.abc import AsyncIterator, Callable  # noqa: E402
 
-from claude_agent_sdk import ToolUseBlock  # noqa: E402
-from curie_runner import session as session_module  # noqa: E402
-
 USAGE_PATH_EXAMPLE = "/v1/work-item-progress/example-request/usage"
 # The session id ``_result`` stamps by default; queued turns share it.
 SDK_SESSION = "sdk-session-PLACEHOLDER"
@@ -1125,6 +1169,7 @@ TURN_EVENT = Event(type="message", text="go", user="U0EXAMPLE1", ts="1")
 def _tool_assistant(
     model: str, usage: dict[str, int], message_id: str, session_id: str | None = None
 ) -> AssistantMessage:
+    from claude_agent_sdk import AssistantMessage, ToolUseBlock
     """A mid-tool assistant message; its tool note line passes the redactor at once."""
 
     return AssistantMessage(
@@ -1145,6 +1190,8 @@ def _unfinished(recorder: _Recorder) -> list[dict[str, Any]]:
 
 
 def _usage_runner(session_factory: Callable[[], Any], reporter: Any) -> SessionRunner:
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.session import SessionRunner
     return SessionRunner(
         max_usd_per_day=None,
         held_secrets=frozenset(),
@@ -1223,6 +1270,7 @@ class _UsageQueueSession:
         self.arrived.set()
 
     async def query(self, text: str) -> None:
+        from curie_runner.sender_frame import frame_user_turn
         if text == frame_user_turn("message", "U0EXAMPLE1", "slow", None):
             self._mid_tool = True
             if self._slow_reviewer is not None:
@@ -1274,6 +1322,7 @@ class _UsageQueueSession:
             )
 
     def receive_turn(self) -> AsyncIterator[Any]:
+        from claude_agent_sdk import ResultMessage
         async def _gen() -> AsyncIterator[Any]:
             while True:
                 while not self.queue:
@@ -1303,6 +1352,8 @@ async def _abandon_at_tool_line(runner: SessionRunner, text: str) -> None:
 
 
 def test_report_unfinished_posts_observed_counts_once_per_role_and_model() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     recorder = _Recorder()
 
     async def go() -> None:
@@ -1332,6 +1383,8 @@ def test_report_unfinished_posts_observed_counts_once_per_role_and_model() -> No
 
 
 def test_a_turn_closed_mid_run_posts_its_observed_usage_before_the_close_returns() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     recorder = _Recorder()
     posted_at_close: list[dict[str, Any]] = []
 
@@ -1359,6 +1412,8 @@ def test_a_turn_closed_mid_run_posts_its_observed_usage_before_the_close_returns
 
 @pytest.mark.parametrize("ending", ["raise", "cancel"])
 def test_an_iterator_error_or_cancellation_posts_one_unfinished_body(ending: str) -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     recorder = _Recorder()
 
     async def go() -> None:
@@ -1398,6 +1453,9 @@ def test_an_iterator_error_or_cancellation_posts_one_unfinished_body(ending: str
 
 
 def test_a_turn_that_reaches_its_result_posts_no_unfinished_body() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.usage_report import UsageReporter
     recorder = _Recorder()
     messages = [
         _assistant(PRIMARY, _sdk_usage(100, 20), message_id="m1"),
@@ -1426,7 +1484,8 @@ def test_a_turn_that_reaches_its_result_posts_no_unfinished_body() -> None:
 def test_a_hung_unfinished_report_is_bounded_and_the_next_turn_starts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_UNFINISHED_USAGE_BOUND_S", 0.2)
+    from curie_runner import session as session_module
+    monkeypatch.setattr(session_module, "_UNFINISHED_USAGE_BOUND_S", 0.02)
     unfinished_calls: list[str | None] = []
 
     class _HungReporter:
@@ -1465,6 +1524,8 @@ def test_a_hung_unfinished_report_is_bounded_and_the_next_turn_starts(
 
 
 def test_a_drained_abandoned_result_moves_the_baseline_without_a_second_post() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """The abandoned turn's tokens post once, as unfinished; the next turn's
     cumulative delta starts after them.
 
@@ -1511,6 +1572,8 @@ def test_unfinished_reviewer_usage_is_not_counted_again_when_totals_catch_up(
     drained_has_reviewer: bool,
     fresh_reviewer: bool,
 ) -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """Reviewer counts posted as unfinished are consumed when their totals arrive.
 
     The totals can already be in the drained result or appear only in a later
@@ -1569,6 +1632,8 @@ def test_unfinished_reviewer_usage_is_not_counted_again_when_totals_catch_up(
 
 
 def test_unfinished_reviewer_usage_from_a_replaced_session_is_not_subtracted() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A replaced SDK session's unfinished reviewer counts never reduce a new session's.
 
     The new session's first result restarts the total, so its own reviewer usage
@@ -1626,6 +1691,8 @@ def test_unfinished_reviewer_usage_from_a_replaced_session_is_not_subtracted() -
 
 
 def test_unfinished_reviewer_usage_from_two_sessions_is_not_merged() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A replacement session's unfinished counts do not inherit the old session's.
 
     Absorbing the replacement's own result consumes exactly its own reviewer
@@ -1675,6 +1742,8 @@ def test_unfinished_reviewer_usage_from_two_sessions_is_not_merged() -> None:
 
 
 def test_unfinished_reviewer_usage_of_a_session_after_a_reported_one_catches_up_once() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A replacement session's pending reviewer counts survive its own first result.
 
     Session A already reported, so B's drained result restarts the total from
@@ -1730,6 +1799,8 @@ def test_unfinished_reviewer_usage_of_a_session_after_a_reported_one_catches_up_
 
 
 def test_unfinished_usage_on_a_shared_model_catches_up_by_model_total() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """An unfinished body's implementer and reviewer counts on one model both
     catch up against that model's later cumulative totals, so the posted sum
     equals what the session spent.
@@ -1781,6 +1852,8 @@ def test_unfinished_usage_on_a_shared_model_catches_up_by_model_total() -> None:
 
 
 def test_unfinished_usage_carries_onto_a_reset_within_its_own_session() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
     """A cumulative drop in the same session keeps the unfinished counts.
 
     The reset may have come before the unfinished turn, in which case the next

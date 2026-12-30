@@ -38,6 +38,12 @@ class ProtectedReplySink:
             raise ProtectedSettlementError("protected completion unavailable")
         self._markers, self._sink = markers, sink
 
+    def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
+        """Forward edit-in-place capability so Slack stays unchanged in the protected lane."""
+
+        check = getattr(self._sink, "edits_in_place", None)
+        return bool(check(kind, route)) if check is not None else False
+
     async def emit(
         self,
         event: ReplyEvent,

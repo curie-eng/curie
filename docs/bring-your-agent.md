@@ -6,7 +6,7 @@ workspace ingress. This is a packaging and adaptation path, not a promise that
 an arbitrary running agent can be attached unchanged.
 
 For a ready software development workflow, start with the
-[Software Factory](software-factory.md). For the platform behavior behind both
+[software development AI co-worker](software-factory.md). For the platform behavior behind both
 paths, read [Co-workers](co-workers.md) and the
 [capability and release reference](capabilities.md).
 

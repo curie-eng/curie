@@ -65,6 +65,7 @@ class _LockEntry:
 class _StreamAccumulator:
     text_parts: list[str] = field(default_factory=list)
     saw_side_effect: bool = False
+    side_effect_persisted: bool = False
     classification: str | None = None
     error_message: str | None = None
     status: SessionStatus | None = None

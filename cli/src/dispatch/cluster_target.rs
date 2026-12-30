@@ -27,6 +27,7 @@ impl ClusterTargetSources {
                 | "remediation-policy"
                 | "remediation"
                 | "remediation-qualification"
+                | "coworker-teams"
         ) {
             let Some((_, leaf_matches)) = action_matches.subcommand() else {
                 return Self::default();
@@ -68,6 +69,15 @@ impl ClusterTargetSources {
 /// The chart value `cluster up --e2e-connector-identity` sets (ADR 0176
 /// decision 4, #3243). The chart template owns the grant itself.
 pub(crate) const E2E_CONNECTOR_IDENTITY_SET: &str = "e2eConnectorIdentity.enabled=true";
+
+/// Helm value overrides applied by `curie cluster up --no-observability`.
+pub(crate) const NO_OBSERVABILITY_SETS: [&str; 5] = [
+    "langfuse.deploy=false",
+    "langfuse.disabled=true",
+    "clickhouse.deploy=false",
+    "otelCollector.deploy=false",
+    "otelCollector.telemetryDisabled=true",
+];
 
 pub(crate) fn cluster_action_target(action: &ClusterAction) -> (Option<&str>, Option<&str>) {
     match action {
@@ -178,6 +188,10 @@ pub(crate) fn cluster_action_target(action: &ClusterAction) -> (Option<&str>, Op
             (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
         }
         ClusterAction::RemediationQualification { verb } => {
+            let conn = verb.conn();
+            (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
+        }
+        ClusterAction::CoworkerTeams { verb } => {
             let conn = verb.conn();
             (Some(conn.namespace.as_str()), Some(conn.release.as_str()))
         }
@@ -352,6 +366,11 @@ pub(crate) fn retarget_cluster_action(
             replace(&mut conn.release, &release);
         }
         ClusterAction::RemediationQualification { verb } => {
+            let conn = verb.conn_mut();
+            replace(&mut conn.namespace, &namespace);
+            replace(&mut conn.release, &release);
+        }
+        ClusterAction::CoworkerTeams { verb } => {
             let conn = verb.conn_mut();
             replace(&mut conn.namespace, &namespace);
             replace(&mut conn.release, &release);

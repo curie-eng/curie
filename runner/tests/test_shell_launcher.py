@@ -269,3 +269,43 @@ def test_executable_but_unusable_shell_fails_closed_before_sdk_spawn(
     assert time.monotonic() - started < 10, "shell validation must be bounded before SDK spawn"
     assert not calls, "SDK would silently fall back to an unguarded shell"
     assert "arbitrary-child-sentinel" not in str(failure.value)
+
+
+def test_sdk_connect_validates_shell_launcher_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+    from claude_agent_sdk import ClaudeSDKClient
+    from curie_runner.adapter import ClaudeAgentSession, build_options
+
+    shell_env_calls = 0
+    real_sdk_shell_env = subprocess_env.sdk_shell_env
+
+    def counting_sdk_shell_env() -> dict[str, str]:
+        nonlocal shell_env_calls
+        shell_env_calls += 1
+        return real_sdk_shell_env()
+
+    observed_parent_env: list[dict[str, str]] = []
+    observed_options_env: list[dict[str, str]] = []
+
+    async def fake_connect(client: ClaudeSDKClient) -> None:
+        observed_parent_env.append(dict(os.environ))
+        observed_options_env.append(dict(client.options.env))
+
+    monkeypatch.setattr(subprocess_env, "sdk_shell_env", counting_sdk_shell_env)
+    monkeypatch.setattr(ClaudeSDKClient, "connect", fake_connect)
+    options = build_options(
+        plugins=[],
+        model="claude-sonnet-5",
+        system_prompt="hello",
+        max_turns=1,
+        max_budget_usd=None,
+        resume=None,
+        env={},
+    )
+    anyio.run(ClaudeAgentSession(options).connect)
+    assert shell_env_calls == 1
+    expected_shell = str(Path(subprocess_env.__file__).with_name("curie_bash.sh"))
+    assert observed_parent_env[0]["CLAUDE_CODE_SHELL"] == expected_shell
+    assert observed_parent_env[0]["CURIE_SHELL_PYTHON"] == sys.executable
+    assert observed_options_env[0]["CLAUDE_CODE_SHELL"] == expected_shell
+    assert observed_options_env[0]["CURIE_SHELL_PYTHON"] == sys.executable

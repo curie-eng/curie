@@ -62,6 +62,10 @@ async function stubConsole(
     (route) => json(route, 200, []),
   );
   await page.route(
+    (url) => url.pathname === "/api/coworker-teams",
+    (route) => json(route, 200, { items: [] }),
+  );
+  await page.route(
     (url) => url.pathname === "/api/config",
     (route) => json(route, 200, { org_name: "Globex Corporation" }),
   );

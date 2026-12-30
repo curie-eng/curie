@@ -15,7 +15,11 @@ pure ``decide``:
   to a named required check (``delegated_to``, #3873) holds the request until
   that check run or commit status has run and passed. Missing waits until the
   CI deadline and is then unverified; skipped or neutral is unverified; a
-  failure takes the failing path below. It is never green or no CI;
+  failure takes the failing path below. It is never green or no CI. When the
+  binding declares a delegated proof policy, the gate first applies its deep
+  label once per head so the repository's scoped delegated-test workflow runs
+  on that head (#6416), never closing or reopening the pull request, and proof
+  is every configured job passing in one native run on the head;
 - a failure of jobs the code host's own CI ran is rerun once at that same head
   before anyone is asked to fix it (#3741), when the code host supports it.
   The rerun does not consume a round. Only a failure that is still present
@@ -60,12 +64,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
 import redis.asyncio as redis
@@ -75,8 +80,9 @@ from channel_protocol.work_item_events import (
     ci_event_id,
     ci_round_key,
 )
-from curie_internal.keyspace import WORK_ITEM_CI_RERUN_PREFIX
+from curie_internal.keyspace import WORK_ITEM_CI_DEEP_PREFIX, WORK_ITEM_CI_RERUN_PREFIX
 from curie_telemetry.redact import redact_text
+from redis.exceptions import RedisError
 from sqlalchemy import TIMESTAMP, cast, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -135,6 +141,7 @@ CI_CAUSES = frozenset(
     }
 )
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
+logger = logging.getLogger(__name__)
 
 # Reason codes that can never become readable by waiting.
 PERMANENT_UNREADABLE = frozenset(
@@ -206,6 +213,12 @@ def ci_rerun_key(request_id: uuid.UUID, head_sha: str) -> str:
     """One flake rerun per request head. A later head gets its own key."""
 
     return f"{WORK_ITEM_CI_RERUN_PREFIX}:{request_id}:{head_sha}"
+
+
+def ci_deep_key(request_id: uuid.UUID, head_sha: str) -> str:
+    """One deep-label attempt marker per request head (#6416)."""
+
+    return f"{WORK_ITEM_CI_DEEP_PREFIX}:{request_id}:{head_sha}"
 
 
 @dataclass(frozen=True)
@@ -483,6 +496,30 @@ def metadata_ci_policy(policy: RepositoryBindingConfig | None) -> MetadataCiPoli
 
 
 @dataclass(frozen=True)
+class DelegatedProofPolicy:
+    """A repository's delegated-verification proof shape (#6416).
+
+    ``deep_label`` is the pull request label that triggers the repository's
+    scoped delegated-test workflow. ``jobs`` are its job check names; proof
+    is every one passing as a native job of a single run on the head.
+    """
+
+    deep_label: str
+    jobs: tuple[str, ...]
+
+
+def delegated_proof_policy(
+    policy: RepositoryBindingConfig | None,
+) -> DelegatedProofPolicy | None:
+    """The delegated proof policy of a repository binding entry."""
+
+    proof = ci_policy_config(policy).delegated_proof
+    if proof is None:
+        return None
+    return DelegatedProofPolicy(deep_label=proof.deep_label, jobs=proof.jobs)
+
+
+@dataclass(frozen=True)
 class CiCapabilities:
     """What the code host offers beyond names, states and links (ADR 0197 consequence 5)."""
 
@@ -666,6 +703,7 @@ def decide(
     prior_round_had_checks: bool = False,
     fresh_after: datetime | None = None,
     delegated_checks: Sequence[str] = (),
+    delegated_proof: DelegatedProofPolicy | None = None,
     host_required_checks: Collection[str] | None = None,
     require_complete_evidence: bool = False,
 ) -> Verdict:
@@ -676,7 +714,10 @@ def decide(
     ``metadata_ci`` declares which checks a metadata revision must refresh.
     ``delegated_checks`` names required checks that unavailable sandbox
     verification delegated to; each must appear as a check run ``name`` (any
-    app) or a commit status ``context`` and pass.
+    app) or a commit status ``context`` and pass. When the binding declares
+    ``delegated_proof``, that generic presence is not proof: every delegated
+    name must be one of its jobs, and every job must pass as a native job of
+    one run on this head (#6416).
     ``host_required_checks`` names checks the code host requires on the base
     branch. ``None`` means the code host does not support that read. A name
     matches a head check whose normalized key equals the name, or equals
@@ -781,7 +822,12 @@ def decide(
         None,
     )
     if delegated_unproven is not None:
-        return Verdict(kind="unverified", reason=f"delegated_ci_{delegated_unproven}")
+        unproven_names = {run.name for run in delegated_runs if run.state in _UNPROVEN}
+        if delegated_proof is None or not unproven_names <= set(delegated_proof.jobs):
+            return Verdict(kind="unverified", reason=f"delegated_ci_{delegated_unproven}")
+        # A skipped proof job may be a run from before the deep label landed;
+        # the proof block below waits for the labeled run to deadline instead
+        # of terminalizing on the stale skip.
 
     failing: list[dict[str, Any]] = []
     failing_keys: list[str] = []
@@ -828,8 +874,12 @@ def decide(
         return Verdict(
             kind="unverified", reason="required_python_ci_failed_on_base", pending=pending
         )
+    proof_names = set(delegated_proof.jobs) if delegated_proof is not None else set()
     if any(
-        item.get("name") in delegated_checks or item.get("context") in delegated_checks
+        item.get("name") in delegated_checks
+        or item.get("context") in delegated_checks
+        or item.get("name") in proof_names
+        or item.get("context") in proof_names
         for item in preexisting
     ):
         return Verdict(kind="unverified", reason="delegated_ci_failed_on_base", pending=pending)
@@ -897,7 +947,31 @@ def decide(
             kind="unverified" if expired else "pending",
             pending=pending,
             reason="delegated_ci_missing",
+            note=_delegated_proof_note(delegated_proof) if delegated_proof is not None else None,
         )
+
+    if delegated_checks and delegated_proof is not None:
+        # A configured proof shape replaces generic presence (#6416): the
+        # delegated names must be its jobs, and every job must pass in one
+        # native run on this head. A caused failure still takes the failing
+        # path below; a pre-existing failure is unproven, never green, so
+        # this block runs before the pre-existing green at the end.
+        if any(name not in delegated_proof.jobs for name in delegated_checks):
+            return Verdict(
+                kind="unverified",
+                reason="delegated_proof_mismatch",
+                pending=pending,
+                note=_delegated_proof_note(delegated_proof),
+            )
+        if not failing and not _delegated_proof_complete(
+            check_runs, delegated_proof, view.head_sha
+        ):
+            return Verdict(
+                kind="unverified" if expired else "pending",
+                pending=pending,
+                reason="delegated_proof_missing",
+                note=_delegated_proof_note(delegated_proof),
+            )
 
     if failed_verdict is not None:
         return failed_verdict
@@ -921,6 +995,52 @@ def decide(
     if preexisting:
         return Verdict(kind="green", note=_preexisting_note(preexisting))
     return Verdict(kind="green")
+
+
+def _run_recency(run: NormalizedCheck) -> tuple[str, int]:
+    return (_stamp(run.started_at) or "", _job_id(run) or 0)
+
+
+def _delegated_proof_complete(
+    check_runs: Sequence[NormalizedCheck], proof: DelegatedProofPolicy, head_sha: str | None
+) -> bool:
+    """True when one native run on ``head_sha`` passed every proof job (#6416).
+
+    Jobs from separate runs never fill each other's gaps, and a run by
+    another app or for another commit is never proof. Within one run the
+    newest attempt of each job is its result.
+    """
+
+    by_run: dict[tuple[int, str], NormalizedCheck] = {}
+    for run in check_runs:
+        if not run.native or run.name not in proof.jobs:
+            continue
+        if head_sha is not None and run.head_sha != head_sha:
+            continue
+        run_id = github_actions_run_id(run.url)
+        if run_id is None:
+            continue
+        key = (run_id, run.name)
+        current = by_run.get(key)
+        if current is None or _run_recency(run) >= _run_recency(current):
+            by_run[key] = run
+    run_ids = {run_id for run_id, _name in by_run}
+    return any(
+        all(
+            (run_id, name) in by_run and by_run[(run_id, name)].state is CheckState.SUCCESS
+            for name in proof.jobs
+        )
+        for run_id in run_ids
+    )
+
+
+def _delegated_proof_note(proof: DelegatedProofPolicy) -> str:
+    return (
+        "The delegated tests have no complete proof run on this pull request head: "
+        f"jobs {', '.join(proof.jobs)} must all pass in one run. Add the "
+        f"{proof.deep_label} label, or push to the pull request with that label "
+        "present, so the delegated test jobs run on this head."
+    )
 
 
 def _required_absent_note(names: Sequence[str]) -> str:
@@ -1293,6 +1413,92 @@ def enqueue_marker(request_id: uuid.UUID, round_: int) -> str:
 Dispatch = Callable[[ExecutionRequest, int, str], Awaitable[bool]]
 
 
+@runtime_checkable
+class _DeepLabeler(Protocol):
+    """The deep-label trigger (#6416): add the binding's label to a pull request."""
+
+    async def add_pull_request_labels(
+        self, pull_request: PullRequestRef, labels: Sequence[str], *, pinned: bool = False
+    ) -> None: ...
+
+
+# How long an in-flight label claim suppresses competing polls. A claim whose
+# owner dies before posting expires on its own and the next poll retries.
+_DEEP_CLAIM_SECONDS = 120
+
+
+async def _apply_deep_label(
+    valkey: redis.Redis,
+    code_host: CodeHost,
+    pull_request: PullRequestRef,
+    *,
+    marker_key: str,
+    head_sha: str,
+    ttl_s: int,
+    deep_label: str,
+) -> bool:
+    """Apply the binding's deep label once per head, retrying refusals (#6416).
+
+    The label triggers the repository's scoped delegated-test workflow; the
+    pull request itself is never closed or reopened, so its CI is not
+    cancelled and a refusal cannot strand it. Attempts are serialized by a
+    short-lived Valkey claim, and the pull request's own labels are read
+    first: an already-applied label reconciles the marker without a second
+    POST, so a lost marker write cannot duplicate the label. A refused POST
+    releases the claim, so genuine transient failures retry next poll.
+    """
+
+    if not isinstance(code_host, _DeepLabeler):
+        return False
+    try:
+        if await valkey.exists(marker_key):
+            return False
+        current = await code_host.read_pull_request(pull_request)
+    except RedisError:
+        logger.warning("Deep-label marker unreadable pull_request=%s", pull_request.number)
+        return False
+    except ForgeError as exc:
+        logger.warning(
+            "Deep label read refused pull_request=%s reason=%s",
+            pull_request.number,
+            type(exc).__name__,
+        )
+        return False
+    if current.state is not PullRequestState.OPEN or current.head_sha != head_sha:
+        return False
+    if deep_label in current.labels:
+        try:
+            await valkey.set(marker_key, "1", ex=ttl_s)
+        except RedisError:
+            logger.warning("Deep-label marker unwritten pull_request=%s", pull_request.number)
+        return True
+    try:
+        claimed = await valkey.set(marker_key, "1", ex=_DEEP_CLAIM_SECONDS, nx=True)
+    except RedisError:
+        logger.warning("Deep-label claim unreadable pull_request=%s", pull_request.number)
+        return False
+    if not claimed:
+        return False
+    try:
+        await code_host.add_pull_request_labels(pull_request, [deep_label], pinned=True)
+    except ForgeError as exc:
+        logger.warning(
+            "Deep label refused pull_request=%s reason=%s",
+            pull_request.number,
+            str(exc) or type(exc).__name__,
+        )
+        try:
+            await valkey.delete(marker_key)
+        except RedisError:
+            pass
+        return False
+    try:
+        await valkey.set(marker_key, "1", ex=ttl_s)
+    except RedisError:
+        logger.warning("Deep-label marker unwritten pull_request=%s", pull_request.number)
+    return True
+
+
 async def inspect_ci(
     sessionmaker: async_sessionmaker[AsyncSession],
     valkey: redis.Redis,
@@ -1304,10 +1510,17 @@ async def inspect_ci(
     *,
     may_observe: Callable[[], bool],
     require_complete_evidence: bool = False,
+    ensure_deep: bool = False,
     nightly_run_id: int | None = None,
     pending_nightly_runs: Callable[[frozenset[int]], Awaitable[frozenset[int]]] | None = None,
 ) -> tuple[Verdict | None, CiView | None, datetime | None, MetadataCiPolicy | None, datetime]:
-    """Read current CI policy and evidence without execution or publication effects."""
+    """Read current CI policy and evidence without execution or publication effects.
+
+    With ``ensure_deep`` (the gate only, #6416), first apply the binding's
+    deep label once per head when verification delegated any row and the
+    binding declares a delegated proof policy, so the scoped delegated-test
+    workflow runs on this head before any check is read.
+    """
 
     request, work_item, lineage = facts.request, facts.work_item, facts.lineage
     assert request.execution_deadline is not None
@@ -1329,6 +1542,7 @@ async def inspect_ci(
     )
     python_ci = python_ci_policy(policy)
     metadata_ci = metadata_ci_policy(policy)
+    delegated_proof = delegated_proof_policy(policy)
     unselected_path = unselected_python_path(changed_paths, python_ci)
     preflight_verdict: Verdict | None = None
     delegated_checks: tuple[str, ...] = ()
@@ -1380,6 +1594,22 @@ async def inspect_ci(
     else:
         if not may_observe():
             return None, None, None, metadata_ci, now
+        if (
+            ensure_deep
+            and subject.kind == "publication"
+            and lineage.pr_number is not None
+            and delegated_proof is not None
+            and delegated_checks
+        ):
+            await _apply_deep_label(
+                valkey,
+                code_host,
+                PullRequestRef(repository, str(lineage.pr_number)),
+                marker_key=ci_deep_key(request.id, observed_sha),
+                head_sha=observed_sha,
+                ttl_s=round_ttl(request, now),
+                deep_label=delegated_proof.deep_label,
+            )
         view = await observe(
             code_host,
             repository,
@@ -1442,9 +1672,7 @@ async def inspect_ci(
                 reason = str(failure) or type(failure).__name__.lower()
                 # A permanent required-check failure is immediate. It is not
                 # hidden behind a transient check-run read.
-                if view.reason is None or (
-                    view.reason in TRANSIENT and reason not in TRANSIENT
-                ):
+                if view.reason is None or (view.reason in TRANSIENT and reason not in TRANSIENT):
                     quote = getattr(failure, "provider_message", None)
                     view = replace(
                         view,
@@ -1470,6 +1698,7 @@ async def inspect_ci(
                 prior_round_had_checks=round_ > 1,
                 fresh_after=fresh_after,
                 delegated_checks=delegated_checks,
+                delegated_proof=delegated_proof,
                 host_required_checks=host_required,
                 require_complete_evidence=require_complete_evidence,
             )
@@ -1594,6 +1823,7 @@ async def gate(
         facts,
         now,
         may_observe=lambda: may_observe(request.id),
+        ensure_deep=True,
         nightly_run_id=nightly_dispatch if isinstance(nightly_dispatch, int) else None,
         pending_nightly_runs=(
             pending_nightly_runs

@@ -55,7 +55,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 INSTALLED_CODE_HOSTS = frozenset(
     {types.GITHUB, types.GITLAB, types.BITBUCKET_CLOUD, types.BITBUCKET_DC}
 )
-INSTALLED_TRACKERS = frozenset({types.GITHUB, types.GITLAB, types.JIRA_CLOUD})
+INSTALLED_TRACKERS = frozenset({types.GITHUB, types.GITLAB, types.JIRA_CLOUD, types.LINEAR})
 GHE_API = "https://ghe.example.com/api/v3"
 GHE_HOST = "ghe.example.com"
 REPO = "acme-corp/api"
@@ -570,6 +570,65 @@ async def test_registry_builds_a_jira_tracker_as_a_binding_scoped_connection(
     github = registry.github_tracker()
     assert github is registry.tracker("corp-issues")
     assert isinstance(github, RepositoryTrackerConnection)
+
+
+LINEAR_WORKSPACE_ID = "00000000-0000-4000-8000-00000000a001"
+
+
+def _linear_entries(private_key: str) -> dict[str, Any]:
+    document = _github_entries(private_key)
+    document["trackers"].append(
+        {
+            "name": "corp-linear",
+            "kind": "linear",
+            "host": "linear.example",
+            "api_url": "https://api.linear.example/graphql",
+            "credential": {"type": "static_token", "token": "linear-registry-fixture-key"},
+            "label": "curie",
+            "mention": "00000000-0000-4000-8000-0000000000b0",
+            "workspace_url_key": "acme",
+        }
+    )
+    document["bindings"] = [
+        {
+            "name": "acme-linear",
+            "tracker": "corp-linear",
+            "tracker_scope_id": LINEAR_WORKSPACE_ID,
+            "repos": [
+                {
+                    "alias": "api",
+                    "code_host": "corp-github",
+                    "project_id": str(REPO_ID),
+                    "path": REPO,
+                }
+            ],
+            "default_repo": "api",
+            "start_authority": {
+                "type": "allowlist",
+                "accounts": ["00000000-0000-4000-8000-000000000101"],
+            },
+        }
+    ]
+    return document
+
+
+@pytest.mark.anyio
+async def test_registry_builds_a_linear_tracker_as_a_binding_scoped_connection(
+    private_key: str,
+) -> None:
+    registry = build_registry(_config(_linear_entries(private_key)))
+
+    connection = registry.binding_tracker("corp-linear")
+
+    assert isinstance(connection, BindingTrackerConnection)
+    assert not isinstance(connection, RepositoryTrackerConnection)
+    assert connection.config.kind == types.LINEAR
+    async with httpx.AsyncClient() as client:
+        tracker = connection.for_binding(client, registry.binding("acme-linear"))
+    assert (tracker.kind, tracker.host) == (types.LINEAR, "linear.example")
+    assert "linear-registry-fixture-key" not in repr(connection)
+    (report,) = [r for r in registry.credential_reports() if r.name == "corp-linear"]
+    assert (report.section, report.credential_type) == ("tracker", "static_token")
 
 
 def test_binding_tracker_refuses_a_repository_scoped_tracker(private_key: str) -> None:

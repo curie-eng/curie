@@ -424,3 +424,10 @@ pub struct WorkItemRetryRequest {
 pub struct MemoryRuleDecision {
     pub expected_version: i64,
 }
+
+/// Request body of `POST /coworker-teams/backfill` (`CoworkerTeamBackfillIn`, ADR 0307).
+#[derive(Debug, Clone, Serialize)]
+pub struct CoworkerTeamBackfillIn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
+}

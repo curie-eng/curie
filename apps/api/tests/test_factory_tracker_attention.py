@@ -198,6 +198,7 @@ def test_platform_wait_does_not_present_an_old_agent_note_as_current_progress() 
 def test_live_tracker_text_survives_jira_image_conversion() -> None:
     request_id = uuid.UUID("00000000-0000-0000-0000-000000000577")
     body = status_body(
+        final=False, pr_url=None, awaiting_answer=False,
         request_id=request_id,
         card_url="https://example.com/card.svg",
         pill_label="RUNNING",
@@ -470,6 +471,7 @@ def test_terminal_summary_keeps_markers_and_cause_in_jira() -> None:
         }
     )
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=request_id,
         card_url="https://example.com/card.svg",
         pill_label="FAILED",

@@ -165,7 +165,7 @@ class ForgeRegistry:
         return self._trackers[name]
 
     def binding_tracker(self, name: str) -> BindingTrackerConnection:
-        """The tracker ``name`` when one binding scopes it (Jira Cloud, #4358 plan D13).
+        """The tracker ``name`` when one binding scopes it (Jira Cloud, Linear, #4358 plan D13).
 
         A repository-scoped tracker (GitHub) is refused with
         ``Unavailable("tracker_not_binding_scoped")``: its trackers come from
@@ -316,4 +316,5 @@ from curie_api.forges import (  # noqa: E402, F401  registers each kind
     github,
     gitlab,
     jira_cloud,
+    linear,
 )

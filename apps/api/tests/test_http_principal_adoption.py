@@ -488,7 +488,7 @@ def test_canonical_create_stable_uuid_status_version_generation_and_audit(
                 result.principal_id,
                 result.authorization_version,
                 result.lifecycle_generation,
-            ) == (saved_id, 1, 3)
+            ) == (saved_id, 1, 2)
         async with f() as s, s.begin():
             result = await apply(
                 s,
@@ -500,7 +500,7 @@ def test_canonical_create_stable_uuid_status_version_generation_and_audit(
                 result.principal_id,
                 result.authorization_version,
                 result.lifecycle_generation,
-            ) == (saved_id, 2, 4)
+            ) == (saved_id, 2, 3)
 
     run(body)
 
@@ -991,7 +991,9 @@ def test_matching_existing_principal_keeps_uuid_and_profile_on_success(
                 "stored@example.test",
                 NOW,
             )
-            assert result.lifecycle_generation == 2
+            # The stored principal already matches, so this observation does not
+            # move the tenant generation.
+            assert result.lifecycle_generation == 1
 
     run(body)
 

@@ -1,8 +1,8 @@
 """Another identity writer committing mid-composition restarts it, within a bound.
 
 @spec HTTP-INVOCATION-EXECUTION-4 HTTP-INVOCATION-EXECUTION-8.
-Every resolved observation advances the tenant lifecycle generation, so the
-concurrent writer here is another sender's committed observation.
+A lifecycle advance from another writer restarts the composition. An unchanged
+principal observation does not advance that generation; this writer does.
 """
 
 from __future__ import annotations

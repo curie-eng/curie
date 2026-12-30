@@ -40,7 +40,7 @@ import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Final, cast
 
 import httpx
 from sqlalchemy import and_, delete, exists, func, not_, or_, select, update
@@ -60,11 +60,18 @@ from .forges.types import MarkedComment, ReplyTarget, TrackerIssueRef
 from .github_app import GitHubAppError
 from .models import (
     FACTORY_QUESTION_ROUND_LIMIT,
+    Agent,
+    ChannelIdentity,
     ExecutionRequest,
     FactoryAnswerReceipt,
     FactoryQuestionRound,
     FactoryQuestionRoundCount,
+    FactorySlackPublicThread,
+    FactorySlackThread,
     FactoryStatusComment,
+    IdentityLink,
+    IdentityNamespace,
+    ProviderInstallation,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
@@ -77,6 +84,7 @@ QUESTIONS_ASKED: Final = "questions_asked"
 QUESTION_ROUNDS_EXHAUSTED: Final = "question_rounds_exhausted"
 QUESTIONS_LABEL: Final = "curie-factory:questions"
 MARKER_PREFIX: Final = "curie-factory-questions:"
+_GITHUB_REQUESTER = re.compile(r"github:[0-9]+:([A-Za-z0-9][A-Za-z0-9-]{0,38})")
 ANSWER_LINE: Final = (
     "Answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
@@ -299,6 +307,97 @@ async def _refuse_after_commit(session: AsyncSession, code: str) -> QuestionsRef
     return QuestionsRefused(code)
 
 
+async def slack_mention_user(
+    session: AsyncSession, thread: FactorySlackThread | FactorySlackPublicThread
+) -> str | None:
+    """Resolve the same recipient as the worker's Slack progress mention rule."""
+    if thread.origin == "kickoff":
+        if thread.requester_slack_user is not None:
+            return thread.requester_slack_user
+        requester = func.nullif(func.split_part(ExecutionRequest.requester, ":", 2), "")
+        user = await session.scalar(
+            select(requester).where(
+                ExecutionRequest.work_item_id == thread.work_item_id,
+                ExecutionRequest.sequence == thread.first_sequence,
+                ExecutionRequest.requester.like("slack:%"),
+            )
+        )
+        return cast(str | None, user)
+
+    user = await session.scalar(
+        select(func.min(IdentityLink.provider_native_id))
+        .select_from(WorkItem)
+        .join(Agent, Agent.id == thread.agent_id)
+        .join(
+            ChannelIdentity,
+            and_(
+                ChannelIdentity.tenant_id == Agent.tenant_id,
+                ChannelIdentity.provider == "slack",
+                ChannelIdentity.name == thread.channel_identity,
+                not_(ChannelIdentity.installation_mismatch),
+            ),
+        )
+        .join(
+            ProviderInstallation,
+            and_(
+                ProviderInstallation.id == ChannelIdentity.provider_installation_id,
+                ProviderInstallation.provider == "slack",
+            ),
+        )
+        .join(
+            IdentityNamespace,
+            and_(
+                IdentityNamespace.tenant_id == ChannelIdentity.tenant_id,
+                IdentityNamespace.provider == "slack",
+                IdentityNamespace.kind == "slack_workspace",
+                IdentityNamespace.authority == ProviderInstallation.authority,
+                IdentityNamespace.key == ProviderInstallation.external_account_id,
+                IdentityNamespace.status == "active",
+            ),
+        )
+        .join(
+            IdentityLink,
+            and_(
+                IdentityLink.identity_namespace_id == IdentityNamespace.id,
+                IdentityLink.tenant_id == IdentityNamespace.tenant_id,
+                IdentityLink.revoked_at.is_(None),
+                IdentityLink.principal_id
+                == func.coalesce(WorkItem.owner_principal_id, WorkItem.requester_principal_id),
+            ),
+        )
+        .where(WorkItem.id == thread.work_item_id)
+        .having(func.count() == 1)
+    )
+    return cast(str | None, user)
+
+
+async def _choose_address(
+    session: AsyncSession, work_item_id: uuid.UUID
+) -> tuple[str | None, str | None]:
+    requester = await session.scalar(
+        select(ExecutionRequest.requester).where(
+            ExecutionRequest.work_item_id == work_item_id, ExecutionRequest.sequence == 1
+        )
+    )
+    match = _GITHUB_REQUESTER.fullmatch(requester or "")
+    if match is None:
+        return None, None
+    login = match.group(1)
+    origin = await session.get(FactorySlackThread, work_item_id)
+    if origin is not None and await slack_mention_user(session, origin) is not None:
+        return login, "slack_origin"
+    public = await session.get(FactorySlackPublicThread, work_item_id)
+    if public is not None and await slack_mention_user(session, public) is not None:
+        return login, "slack_public"
+    return login, "tracker"
+
+
+def _address_body(body: str, login: str | None, surface: str | None) -> str:
+    if login is not None and surface == "tracker":
+        return f"@{login}, Curie needs your answer to continue.\n\n{body}"
+    return body
+
+
 async def begin_round(
     session: AsyncSession,
     *,
@@ -349,19 +448,22 @@ async def begin_round(
     row = await _round_row(session, work_item.id)
     if row is not None and row.state == EXHAUSTED:
         raise await _refuse_after_commit(session, QUESTION_ROUNDS_EXHAUSTED)
-    if row is not None and row.asking_request_id == request.id and row.state != POSTING:
-        # This request's round is posted: the same body is a replay, any
-        # other is a second ask.
-        if body_sha256(compose_body(row.rounds_used, summary, questions)) == row.body_sha256:
-            await session.commit()
-            return Posted(round=row.rounds_used)
-        raise await _refuse_after_commit(session, ALREADY_ASKED)
+    address: tuple[str | None, str | None]
+    if row is not None and row.asking_request_id == request.id:
+        address = (row.addressed_login, row.addressed_surface)
+        if row.state != POSTING:
+            replay_body = _address_body(compose_body(row.rounds_used, summary, questions), *address)
+            if body_sha256(replay_body) == row.body_sha256:
+                await session.commit()
+                return Posted(round=row.rounds_used)
+            raise await _refuse_after_commit(session, ALREADY_ASKED)
+    else:
+        address = (None, None)
     # Read under the question row lock: a round being recorded holds it, so
     # this sees that round's count.
     lifetime = await _lifetime_rounds(session, work_item.id)
     round_number = lifetime + 1
     body = compose_body(round_number, summary, questions)
-    digest = body_sha256(body)
     if lifetime >= ROUND_LIMIT:
         # The refused request becomes the row's asker, so its own settlement
         # finds the exhausted ending and then clears the row; the lifetime
@@ -373,7 +475,7 @@ async def begin_round(
                     rounds_used=lifetime,
                     state=EXHAUSTED,
                     asking_request_id=request.id,
-                    body_sha256=digest,
+                    body_sha256=body_sha256(body),
                 )
             )
         else:
@@ -384,11 +486,18 @@ async def begin_round(
                     state=EXHAUSTED,
                     rounds_used=lifetime,
                     asking_request_id=request.id,
+                    addressed_login=None,
+                    addressed_surface=None,
                     version=FactoryQuestionRound.version + 1,
                     updated_at=func.clock_timestamp(),
                 )
             )
         raise await _refuse_after_commit(session, QUESTION_ROUNDS_EXHAUSTED)
+
+    if row is None or row.asking_request_id != request.id:
+        address = await _choose_address(session, work_item.id)
+    body = _address_body(body, *address)
+    digest = body_sha256(body)
 
     # The count row exists before the tracker write, so recording the round
     # updates it without a foreign key check against the WorkItem (which a
@@ -406,6 +515,8 @@ async def begin_round(
                 state=POSTING,
                 asking_request_id=request.id,
                 body_sha256=digest,
+                addressed_login=address[0],
+                addressed_surface=address[1],
             )
         )
     else:
@@ -421,6 +532,8 @@ async def begin_round(
                 asking_request_id=request.id,
                 comment_id=None,
                 body_sha256=digest,
+                addressed_login=address[0],
+                addressed_surface=address[1],
                 version=FactoryQuestionRound.version + 1,
                 updated_at=func.clock_timestamp(),
             )

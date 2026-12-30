@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges import types
 from curie_api.forges.identity import issue_lock_keys
 from curie_api.forges.types import RepositoryRef, TrackerIssueRef
@@ -191,6 +192,7 @@ def _facts(install: GitLabInstall, iid: int, repository: RepositoryRef) -> Admis
         requester=f"gitlab:{DEVELOPER.id}:{DEVELOPER.login}",
         request_id=uuid.uuid4(),
         trigger_label=LABEL,
+        admission_signal=AdmissionSignal("label"),
     )
 
 

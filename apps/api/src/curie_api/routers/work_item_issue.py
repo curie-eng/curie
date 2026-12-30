@@ -51,11 +51,11 @@ from curie_api.schemas.workitems import (
 )
 
 from .. import completion_contract as runtime
+from .. import coworker_policy, requester_instruction_context
 from .. import factory_autonomy_store as policy_store
 from .. import factory_decisions as decisions_core
 from .. import factory_questions as questions_core
 from .. import memory_rule_lifecycle as rules_core
-from .. import requester_instruction_context
 from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
 from ..deps import SessionDep
@@ -726,10 +726,26 @@ async def post_scope(
         # Cancellation or the deadline may land during the provider read.
         pair = await _named_pair(session, claims)
         await _scope_precheck(session, pair)
+        work_type_id = pair.work_item.work_type_id
         await session.rollback()
-        effective = await policy_store.PostgresPolicySettings(
-            request.app.state.sessionmaker
-        ).resolve(item.factory, item.workflow)
+        if work_type_id is None:
+            effective = await policy_store.PostgresPolicySettings(
+                request.app.state.sessionmaker
+            ).resolve(item.factory, item.workflow)
+        else:
+            async with request.app.state.sessionmaker() as policy_session:
+                stamped_policy = await coworker_policy.resolve_work_type_policy_in(
+                    policy_session,
+                    agent_id=item.factory,
+                    work_type_id=work_type_id,
+                    workflow=item.workflow,
+                    lock="none",
+                )
+            if stamped_policy is None:
+                raise policy_store.WorkflowNotEnrolled(
+                    f"{item.workflow!r} is not enrolled in factory {item.factory}"
+                )
+            effective = stamped_policy.effective
     except runtime.RuntimeRefused as refused:
         raise _scope_refused(refused.code) from None
     except policy_store.WorkflowNotEnrolled:

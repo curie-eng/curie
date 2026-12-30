@@ -14,6 +14,7 @@ import pytest
 from channel_protocol import scoped_conversation_id
 from curie_api import models, workitem_dispatch
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from curie_api.main import create_app
 from curie_api.routers import work_items
@@ -135,6 +136,7 @@ def _facts(
         "objective": OBJECTIVE,
         "requester": REQUESTER,
         "request_id": uuid.uuid4(),
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return Admission(**values)
@@ -2680,6 +2682,9 @@ async def _delete_owned_tenants(session: AsyncSession) -> int:
     mark = {"mark": f"{OWNED_TENANT_MARK}%"}
     await session.execute(
         text(f"DELETE FROM curie.agent_channels WHERE tenant_id IN ({owned})"), mark
+    )
+    await session.execute(
+        text(f"DELETE FROM curie.coworker_teams WHERE tenant_id IN ({owned})"), mark
     )
     await session.execute(text("DELETE FROM curie.tenants WHERE deployment_id LIKE :mark"), mark)
     await session.commit()

@@ -296,6 +296,9 @@ def _delete_owned() -> tuple[int, int, int]:
             f"WHERE idp_subject LIKE :mark OR tenant_id IN ({tenants})",
             mark,
         )
+        await _exec(
+            connection, f"DELETE FROM curie.coworker_teams WHERE tenant_id IN ({tenants})", mark
+        )
         await _exec(connection, "DELETE FROM curie.tenants WHERE deployment_id LIKE :mark", mark)
         counts = []
         for statement in (

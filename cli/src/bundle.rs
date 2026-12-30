@@ -6,6 +6,8 @@
 //! bundle, so it is excluded here, and a bundle can declare its own exclusions
 //! in a root `.curieignore` (see [`Exclusions::load`]).
 
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,6 +16,10 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use sha2::{Digest, Sha256};
+
+/// The manifest locations the platform's `bundle_root` and runner probe, in
+/// precedence order.
+pub(crate) const MANIFEST_LOCATIONS: [&str; 2] = [".claude-plugin/plugin.json", "plugin.json"];
 
 /// Name of the optional per-bundle ignore file, read from the bundle root.
 const IGNORE_FILE: &str = ".curieignore";
@@ -134,11 +140,147 @@ pub(crate) fn git_status_is_clean_for_pack(root: &Path, repo_prefix: &Path, stat
         })
 }
 
-fn append_dir(
-    builder: &mut tar::Builder<GzEncoder<Vec<u8>>>,
+/// Streaming `Write` sink that feeds bytes straight into a SHA-256 hasher
+/// without buffering the compressed archive in memory.
+struct Sha256Writer(Sha256);
+
+impl Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `Write` sink that buffers the compressed archive into a `Vec<u8>` while
+/// hashing the exact same byte stream in one pass.
+struct HashingVecWriter {
+    bytes: Vec<u8>,
+    hasher: Sha256,
+}
+
+impl HashingVecWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(self) -> PackedBundle {
+        let digest = hex_digest(self.hasher.finalize());
+        PackedBundle {
+            bytes: self.bytes,
+            digest,
+        }
+    }
+}
+
+impl Write for HashingVecWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        self.hasher.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Tracks top-level directories and candidate manifest files observed while
+/// packing a bundle so deploy can inspect the exact packed manifest without
+/// decompressing the archive back out.
+#[derive(Default)]
+struct ManifestCollector {
+    top_level_dirs: BTreeSet<String>,
+    candidates: HashMap<String, Result<String, String>>,
+}
+
+impl ManifestCollector {
+    fn observe_file(&mut self, rel: &Path, abs_path: &Path) {
+        let raw = rel.to_string_lossy();
+        let normalized_owned;
+        let normalized = if raw.contains('\\') {
+            normalized_owned = raw.replace('\\', "/");
+            normalized_owned.as_str()
+        } else {
+            raw.as_ref()
+        };
+        let normalized = normalized
+            .strip_prefix("./")
+            .unwrap_or(normalized)
+            .trim_end_matches('/');
+        if normalized.is_empty() {
+            return;
+        }
+        if let Some((top, _)) = normalized.split_once('/') {
+            self.top_level_dirs.insert(top.to_string());
+        }
+        let is_root_candidate = MANIFEST_LOCATIONS.contains(&normalized);
+        let is_nested_candidate = !is_root_candidate
+            && MANIFEST_LOCATIONS.iter().any(|loc| {
+                normalized
+                    .strip_suffix(&format!("/{loc}"))
+                    .is_some_and(|prefix| !prefix.contains('/'))
+            });
+        if is_root_candidate || is_nested_candidate {
+            let content = std::fs::read_to_string(abs_path).map_err(|err| {
+                format!("reading {normalized} from the packed bundle archive: {err}")
+            });
+            self.candidates.insert(normalized.to_string(), content);
+        }
+    }
+
+    /// Resolve the manifest mirroring `plugin_format.archive.bundle_root`:
+    /// prefer a manifest at the archive root; otherwise, when the archive has
+    /// exactly one top-level directory and that directory carries a manifest,
+    /// descend into it; otherwise report no manifest.
+    fn resolve(mut self) -> Result<(String, String)> {
+        let root_manifest = MANIFEST_LOCATIONS.iter().find_map(|loc| {
+            self.candidates
+                .remove(*loc)
+                .map(|res| (loc.to_string(), res))
+        });
+        let resolved = match root_manifest {
+            Some(found) => Some(found),
+            None => match self.top_level_dirs.len() {
+                1 => {
+                    let dir = self
+                        .top_level_dirs
+                        .iter()
+                        .next()
+                        .expect("top_level_dirs has exactly one entry")
+                        .clone();
+                    MANIFEST_LOCATIONS.iter().find_map(|loc| {
+                        let key = format!("{dir}/{loc}");
+                        self.candidates.remove(&key).map(|res| (key, res))
+                    })
+                }
+                _ => None,
+            },
+        };
+        match resolved {
+            Some((location, Ok(content))) => Ok((location, content)),
+            Some((_, Err(msg))) => bail!("{msg}"),
+            None => Err(crate::exit::usage(
+                "the packed bundle archive contains no plugin manifest \
+                 (.claude-plugin/plugin.json or plugin.json)"
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+fn append_dir<W: Write>(
+    builder: &mut tar::Builder<GzEncoder<W>>,
     root: &Path,
     dir: &Path,
     exclusions: &Exclusions,
+    mut collector: Option<&mut ManifestCollector>,
 ) -> Result<()> {
     // Sorted for deterministic archives: same tree, same byte layout order.
     let mut entries: Vec<_> = std::fs::read_dir(dir)
@@ -169,43 +311,91 @@ fn append_dir(
             );
         }
         if file_type.is_dir() {
-            append_dir(builder, root, &path, exclusions)?;
+            append_dir(builder, root, &path, exclusions, collector.as_deref_mut())?;
         } else if file_type.is_file() {
             builder
                 .append_path_with_name(&path, rel)
                 .with_context(|| format!("archiving {}", path.display()))?;
+            if let Some(c) = collector.as_deref_mut() {
+                c.observe_file(rel, &path);
+            }
         }
     }
     Ok(())
 }
 
-/// Tar-gzip the bundle at `dir`, returning the archive bytes.
-pub fn pack_tar_gz(dir: &Path) -> Result<Vec<u8>> {
+fn pack_into<W: Write>(
+    dir: &Path,
+    writer: W,
+    collector: Option<&mut ManifestCollector>,
+) -> Result<W> {
     if !dir.is_dir() {
         bail!("bundle path is not a directory: {}", dir.display());
     }
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = GzEncoder::new(writer, Compression::default());
     let mut builder = tar::Builder::new(encoder);
     let exclusions = Exclusions::load(dir)?;
-    append_dir(&mut builder, dir, dir, &exclusions)?;
+    append_dir(&mut builder, dir, dir, &exclusions, collector)?;
     let encoder = builder.into_inner().context("finalizing tar archive")?;
     encoder.finish().context("finalizing gzip stream")
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+/// Tar-gzip the bundle at `dir`, returning the archive bytes.
+pub fn pack_tar_gz(dir: &Path) -> Result<Vec<u8>> {
+    pack_into(dir, Vec::new(), None)
+}
+
+/// Result of packing a bundle archive while simultaneously capturing its
+/// resolved manifest (if any) without a second gunzip/untar pass.
+pub struct PackedArchiveWithManifest {
+    pub archive: Vec<u8>,
+    pub manifest: Result<(String, String)>,
+}
+
+/// Tar-gzip the bundle at `dir` and resolve the packed plugin manifest in the
+/// same directory walk, avoiding a decompress-and-scan pass over the archive.
+///
+/// The archive bytes are byte-identical to [`pack_tar_gz`], and manifest
+/// resolution follows the exact same `bundle_root` rules as the platform
+/// archive reader (root `.claude-plugin/plugin.json`, root `plugin.json`, or
+/// a sole top-level wrapper directory's manifest).
+pub fn pack_tar_gz_with_manifest(dir: &Path) -> Result<PackedArchiveWithManifest> {
+    let mut collector = ManifestCollector::default();
+    let archive = pack_into(dir, Vec::new(), Some(&mut collector))?;
+    Ok(PackedArchiveWithManifest {
+        archive,
+        manifest: collector.resolve(),
+    })
+}
+
+/// A packed bundle archive paired with its lowercase hex SHA-256 digest,
+/// computed in a single pass so callers that both compare the digest and
+/// materialize a snapshot never pack the tree twice.
+pub struct PackedBundle {
+    pub bytes: Vec<u8>,
+    pub digest: String,
+}
+
+/// Tar-gzip `dir` and compute its SHA-256 digest in a single pass.
+pub fn pack_with_digest(dir: &Path) -> Result<PackedBundle> {
+    let writer = pack_into(dir, HashingVecWriter::new(), None)?;
+    Ok(writer.finish())
+}
+
+fn hex_digest(hash: impl AsRef<[u8]>) -> String {
+    hash.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// sha256 of [`pack_tar_gz`] bytes for `source`, lowercase hex.
 ///
-/// Same digest `snapshot` records and `apps/api` stores on deploy. Used by
-/// `skill up` to decide whether an already-recorded runner is still serving
-/// this source (#1905) and by `skill message` to warn when it is not (#1087).
+/// Streams compressed bytes straight into SHA-256 without buffering the
+/// archive in memory. Same digest `snapshot` records and `apps/api` stores on
+/// deploy. Used by `skill up` to decide whether an already-recorded runner is
+/// still serving this source (#1905) and by `skill message` to warn when it is
+/// not (#1087).
 pub fn digest_source(source: &Path) -> Result<String> {
-    Ok(sha256_hex(&pack_tar_gz(source)?))
+    let writer = pack_into(source, Sha256Writer(Sha256::new()), None)?;
+    Ok(hex_digest(writer.0.finalize()))
 }
 
 /// A materialized, content-addressed copy of a bundle source tree (#1087).
@@ -245,8 +435,21 @@ pub fn snapshot_root(source: &Path) -> PathBuf {
     source.join(crate::state::STATE_DIR).join(SNAPSHOT_SUBDIR)
 }
 
-/// Pack `source`, then extract the archive into a directory under
-/// [`snapshot_root`]: `dir_name` when one is given, the packed digest otherwise.
+/// Sibling sentinel file recording that a canonical `<digest>/` snapshot
+/// finished extracting cleanly. Kept outside `<digest>/` so it is never
+/// mounted into `/plugin`, and written only after `unpack` succeeds so a
+/// partial extract from a crashed run still self-heals.
+fn snapshot_complete_marker(root: &Path, dir_name: &str) -> PathBuf {
+    root.join(format!("{dir_name}.complete"))
+}
+
+fn canonical_snapshot_intact(dest: &Path, marker: &Path, digest: &str) -> bool {
+    dest.is_dir() && std::fs::read_to_string(marker).ok().as_deref() == Some(digest)
+}
+
+/// Pack `source` (or reuse `prepacked`), then extract the archive into a
+/// directory under [`snapshot_root`]: `dir_name` when one is given, the packed
+/// digest otherwise.
 ///
 /// `dir_name` is what keeps an ephemeral snapshot off the canonical
 /// `<digest>/` path; the digest is still computed and reported either way.
@@ -260,11 +463,16 @@ pub fn snapshot_root(source: &Path) -> PathBuf {
 /// could resolve outside the root entirely.
 ///
 /// Packing happens before anything is written, so a bundle the packer refuses
-/// (a symlink, an unreadable entry) leaves nothing materialized. An existing
-/// destination is removed rather than extracted over, which makes a partial
-/// extract from a crashed run self-heal and a re-snapshot of unchanged source
-/// idempotent.
-fn snapshot_into(source: &Path, dir_name: Option<&str>) -> Result<BundleSnapshot> {
+/// (a symlink, an unreadable entry) leaves nothing materialized. For a
+/// canonical `<digest>/` snapshot whose completion marker is already intact,
+/// extraction is skipped and the existing directory is reused. Otherwise any
+/// partial destination is removed rather than extracted over, which makes a
+/// partial extract from a crashed run self-heal.
+fn snapshot_into(
+    source: &Path,
+    dir_name: Option<&str>,
+    prepacked: Option<PackedBundle>,
+) -> Result<BundleSnapshot> {
     if let Some(name) = dir_name {
         let mut components = Path::new(name).components();
         let single_plain =
@@ -275,9 +483,20 @@ fn snapshot_into(source: &Path, dir_name: Option<&str>) -> Result<BundleSnapshot
             );
         }
     }
-    let bytes = pack_tar_gz(source)?;
-    let digest = sha256_hex(&bytes);
-    let dest = snapshot_root(source).join(dir_name.unwrap_or(&digest));
+    let PackedBundle { bytes, digest } = match prepacked {
+        Some(packed) => packed,
+        None => pack_with_digest(source)?,
+    };
+    let root = snapshot_root(source);
+    let target_name = dir_name.unwrap_or(&digest);
+    let dest = root.join(target_name);
+    let marker = (dir_name.is_none()).then(|| snapshot_complete_marker(&root, target_name));
+    if let Some(marker_path) = marker.as_deref() {
+        if canonical_snapshot_intact(&dest, marker_path, &digest) {
+            return Ok(BundleSnapshot { digest, dir: dest });
+        }
+        let _ = std::fs::remove_file(marker_path);
+    }
     if dest.exists() {
         std::fs::remove_dir_all(&dest)
             .with_context(|| format!("clearing the bundle snapshot at {}", dest.display()))?;
@@ -287,6 +506,14 @@ fn snapshot_into(source: &Path, dir_name: Option<&str>) -> Result<BundleSnapshot
     tar::Archive::new(GzDecoder::new(&bytes[..]))
         .unpack(&dest)
         .with_context(|| format!("extracting the bundle snapshot into {}", dest.display()))?;
+    if let Some(marker_path) = marker.as_deref() {
+        std::fs::write(marker_path, &digest).with_context(|| {
+            format!(
+                "recording bundle snapshot completion marker at {}",
+                marker_path.display()
+            )
+        })?;
+    }
     Ok(BundleSnapshot { digest, dir: dest })
 }
 
@@ -294,9 +521,16 @@ fn snapshot_into(source: &Path, dir_name: Option<&str>) -> Result<BundleSnapshot
 /// `<source>/.curie/snapshots/<digest>/`.
 ///
 /// Content-addressed, and owned by a recorded runner: it lives until that
-/// runner is torn down. Unchanged source re-snapshots onto the same directory.
+/// runner is torn down. Unchanged source reuses an intact canonical snapshot.
 pub fn snapshot(source: &Path) -> Result<BundleSnapshot> {
-    snapshot_into(source, None)
+    snapshot_into(source, None, None)
+}
+
+/// Materialize the canonical snapshot of `source` from an already-packed
+/// [`PackedBundle`], avoiding a redundant pack when the caller already packed
+/// the tree to compute its digest.
+pub fn snapshot_from_packed(source: &Path, packed: PackedBundle) -> Result<BundleSnapshot> {
+    snapshot_into(source, None, Some(packed))
 }
 
 /// Materialize a throwaway snapshot of `source` at
@@ -322,7 +556,7 @@ pub fn snapshot_ephemeral(source: &Path) -> Result<BundleSnapshot> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     );
-    snapshot_into(source, Some(&name))
+    snapshot_into(source, Some(&name), None)
 }
 
 /// Remove a snapshot directory recorded for the bundle at `source`.
@@ -369,7 +603,13 @@ pub fn remove_snapshot(recorded_dir: &Path, source: &Path) -> Result<()> {
             "removing the bundle snapshot at {}",
             canonical_recorded.display()
         )
-    })
+    })?;
+    if canonical_recorded != canonical_root {
+        if let Some(name) = canonical_recorded.file_name().and_then(|n| n.to_str()) {
+            let _ = std::fs::remove_file(snapshot_complete_marker(&canonical_root, name));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -893,7 +1133,7 @@ mod tests {
         let root = snapshot_root(dir.path());
 
         for name in ["", ".", "..", "sweep/../..", "a/b", "../outside"] {
-            let err = snapshot_into(dir.path(), Some(name)).unwrap_err();
+            let err = snapshot_into(dir.path(), Some(name), None).unwrap_err();
             assert!(
                 format!("{err:#}").contains("a single path component"),
                 "unexpected refusal for {name:?}: {err:#}"
@@ -919,7 +1159,7 @@ mod tests {
     fn snapshot_into_accepts_a_plain_single_component_name() {
         let dir = bundle("original");
 
-        let snap = snapshot_into(dir.path(), Some("sweep-1-2-3")).unwrap();
+        let snap = snapshot_into(dir.path(), Some("sweep-1-2-3"), None).unwrap();
 
         assert_eq!(snap.dir, snapshot_root(dir.path()).join("sweep-1-2-3"));
         assert_eq!(read(&snap.dir.join("docs/notes.md")), "original");
@@ -1042,5 +1282,111 @@ mod tests {
             "the refused directory must still exist and still hold its contents"
         );
         assert_eq!(read(&snap.dir.join("docs/notes.md")), "elsewhere");
+    }
+
+    #[test]
+    fn streaming_digest_source_and_pack_with_digest_match_pack_tar_gz() {
+        let dir = bundle("streamed digest check");
+        let raw_archive = pack_tar_gz(dir.path()).unwrap();
+        let expected_digest = sha256_hex(&raw_archive);
+
+        assert_eq!(digest_source(dir.path()).unwrap(), expected_digest);
+
+        let packed = pack_with_digest(dir.path()).unwrap();
+        assert_eq!(packed.bytes, raw_archive);
+        assert_eq!(packed.digest, expected_digest);
+
+        let snap = snapshot_from_packed(dir.path(), packed).unwrap();
+        assert_eq!(snap.digest, expected_digest);
+        assert_eq!(
+            read(&snap.dir.join("docs/notes.md")),
+            "streamed digest check"
+        );
+    }
+
+    #[test]
+    fn canonical_snapshot_skips_reextract_when_marker_is_intact_and_cleans_marker_on_remove() {
+        let dir = bundle("original");
+        let first = snapshot(dir.path()).unwrap();
+        let marker = snapshot_complete_marker(&snapshot_root(dir.path()), &first.digest);
+        assert!(
+            marker.is_file(),
+            "completion marker must exist after extract"
+        );
+
+        // Plant a sentinel inside the already-extracted snapshot: if the second
+        // canonical snapshot re-extracted, remove_dir_all would wipe it.
+        let sentinel = first.dir.join(".reuse-check");
+        std::fs::write(&sentinel, "kept").unwrap();
+        let second = snapshot(dir.path()).unwrap();
+        assert_eq!(second, first);
+        assert!(
+            sentinel.is_file(),
+            "intact canonical snapshot should be reused without re-extracting"
+        );
+
+        // Corrupting the marker forces a clean re-extract (crash-heal invariant).
+        std::fs::write(&marker, "wrong-digest").unwrap();
+        let healed = snapshot(dir.path()).unwrap();
+        assert_eq!(healed, first);
+        assert!(
+            !sentinel.exists(),
+            "corrupt completion marker must trigger a fresh extract"
+        );
+
+        remove_snapshot(&healed.dir, dir.path()).unwrap();
+        assert!(!healed.dir.exists());
+        assert!(
+            !marker.exists(),
+            "remove_snapshot must clean up the sibling completion marker"
+        );
+    }
+
+    #[test]
+    fn pack_tar_gz_with_manifest_matches_pack_tar_gz_and_resolves_manifest_precedence() {
+        // Default root `.claude-plugin/plugin.json` wins.
+        let dir = bundle("root manifest");
+        let plain = pack_tar_gz(dir.path()).unwrap();
+        let PackedArchiveWithManifest { archive, manifest } =
+            pack_tar_gz_with_manifest(dir.path()).unwrap();
+        assert_eq!(archive, plain);
+        let (loc, body) = manifest.unwrap();
+        assert_eq!(loc, ".claude-plugin/plugin.json");
+        assert!(body.contains("deal-desk"), "{body}");
+
+        // Excluding `.claude-plugin` falls back to root `plugin.json`.
+        std::fs::write(
+            dir.path().join("plugin.json"),
+            r#"{"name":"root-fallback"}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join(".curieignore"), ".claude-plugin\n").unwrap();
+        let PackedArchiveWithManifest { archive, manifest } =
+            pack_tar_gz_with_manifest(dir.path()).unwrap();
+        assert_eq!(archive, pack_tar_gz(dir.path()).unwrap());
+        let (loc, body) = manifest.unwrap();
+        assert_eq!(loc, "plugin.json");
+        assert!(body.contains("root-fallback"), "{body}");
+
+        // Single top-level wrapper directory unwraps like `bundle_root`.
+        let wrapped = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(wrapped.path().join("payload")).unwrap();
+        std::fs::write(
+            wrapped.path().join("payload/plugin.json"),
+            r#"{"name":"wrapped-agent"}"#,
+        )
+        .unwrap();
+        let PackedArchiveWithManifest { manifest, .. } =
+            pack_tar_gz_with_manifest(wrapped.path()).unwrap();
+        let (loc, body) = manifest.unwrap();
+        assert_eq!(loc, "payload/plugin.json");
+        assert!(body.contains("wrapped-agent"), "{body}");
+
+        // Two top-level directories do not unwrap.
+        std::fs::create_dir_all(wrapped.path().join("other")).unwrap();
+        std::fs::write(wrapped.path().join("other/readme.txt"), "hi").unwrap();
+        let PackedArchiveWithManifest { manifest, .. } =
+            pack_tar_gz_with_manifest(wrapped.path()).unwrap();
+        assert!(manifest.is_err());
     }
 }

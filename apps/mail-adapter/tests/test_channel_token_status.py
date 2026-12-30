@@ -164,13 +164,23 @@ def test_unreadable_token_fails_closed_without_exposing_input(
 def test_expiry_is_rechecked_on_probe_without_restart_or_incoming_mail(
     make_adapter: Callable[..., MailAdapter],
     serve_egress: Callable[[MailAdapter], str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    adapter = make_adapter(channel_token=token(int(time.time()) + 2))
+    import curie_channel_gateway.mail.adapter as _mail_adapter
+
+    real_time = time.time
+    clock = {"now": real_time(), "_offset": 0.0}
+
+    def _fake_time() -> float:
+        return clock["now"] + clock["_offset"]
+
+    monkeypatch.setattr(_mail_adapter.time, "time", _fake_time)
+    adapter = make_adapter(channel_token=token(int(real_time()) + 60))
     try:
         adapter.startup()
         url = serve_egress(adapter)
         assert get(url + "/readyz") == (200, {"status": "ready"})
-        time.sleep(2)
+        clock["_offset"] = 61.0
         assert get(url + "/readyz") == (503, {"status": "starting"})
         assert get(url + "/statusz")[1]["channel_token"]["state"] == "expired"
     finally:

@@ -64,6 +64,7 @@ from apps.api.tests.test_connector_workload_exchange import _make_tls_bundle, _s
 from apps.api.tests.test_http_approval_creation import RECORD_FIELDS, canonical, digest, opened
 
 STATUS_URL = "https://testserver/v1/connector-proofs/approval-status"
+WITHDRAWAL_URL = "https://testserver/v1/connector-proofs/approval-withdrawal"
 INSTALLATION_ISSUER = "urn:curie:installation:3f0c1f8e-5a8b-4d61-9d0e-0c6d2b7a9e14"
 PROXY_AUTH = "X-Curie-Connector-Proxy-Auth"
 ANSWER_FIELDS = {"status", "terminal", "resolved_at"}
@@ -289,6 +290,30 @@ def test_owner_reads_expiry_before_and_after_it_is_stored(status_case: SimpleNam
     assert approval_row(row["id"])["status"] == "expired"
     answer = _status(case, nonce)
     assert (answer["status"], answer["terminal"]) == ("expired", True)
+    assert _utc(answer["resolved_at"]) == _settled_at(approval_row(row["id"]))
+
+
+def test_owner_reads_its_own_withdrawal(status_case: SimpleNamespace) -> None:
+    """@spec CONNECTOR-APPROVAL-STATUS-1: a withdrawn request reads as final."""
+    case = status_case
+    row = dynamic(case, (APPROVER_A,))
+    nonce = row["selection_nonce"]
+    assert _status(case, nonce)["status"] == "pending"
+    response = _ask(
+        case,
+        case.owner,
+        nonce,
+        url=WITHDRAWAL_URL,
+        body={
+            "tenant_id": case.owner.tenant_id,
+            "agent_id": case.scope["agent"],
+            "connector": CONNECTOR,
+            "nonce": nonce,
+        },
+    )
+    assert response.status_code == 200, response.text
+    answer = _status(case, nonce)
+    assert (answer["status"], answer["terminal"]) == ("withdrawn", True)
     assert _utc(answer["resolved_at"]) == _settled_at(approval_row(row["id"]))
 
 

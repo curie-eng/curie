@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -123,6 +124,11 @@ class GithubStub:
         self._thread: threading.Thread | None = None
         self._real_start: float | None = None
         self._closed = False
+        self.handshake_timeout_s = 10.0
+        # Sockets whose TLS handshake is still running; close() shuts them down
+        # so a stalled peer cannot keep a worker and its socket alive past close.
+        self._handshaking: set[ssl.SSLSocket] = set()
+        self._handshaking_lock = threading.Lock()
         # When set, GET rules/branches answers the plan-gated 403 GitHub Free
         # returns for a private repository, and the repository row is private.
         # https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
@@ -144,7 +150,7 @@ class GithubStub:
     def unknown_requests(self) -> list[str]:
         if not self._database.exists():
             return []
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             return [row[0] for row in connection.execute("SELECT request FROM unsupported")]
 
     @property
@@ -153,7 +159,7 @@ class GithubStub:
 
         if not self._database.exists():
             return []
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             return [row[0] for row in connection.execute("SELECT request FROM rejected_auth")]
 
     def _run(self, *args: str, input_: bytes | None = None, **kwargs: Any) -> bytes:
@@ -226,7 +232,7 @@ class GithubStub:
         )
         for name in ("ca.key", "server.key"):
             (self.root / name).chmod(0o600)
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.executescript(
                 "CREATE TABLE clock(seconds REAL NOT NULL); INSERT INTO clock VALUES(0);"
                 "CREATE TABLE objects(kind TEXT, id INTEGER, body TEXT NOT NULL,"
@@ -323,14 +329,47 @@ class GithubStub:
             def do_DELETE(self) -> None:
                 stub._request(self)
 
-        class Server(ThreadingHTTPServer):
-            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
-
-        server = Server((self.bind, self.port), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.load_cert_chain(self.root / "server.pem", self.root / "server.key")
-        server.socket = context.wrap_socket(server.socket, server_side=True)
+
+        # Keep the listening socket plain TCP and run TLS handshakes on each
+        # connection's worker thread with a bounded timeout so a stalled TCP
+        # peer (such as a cancelled async TLS connect) never freezes accept()
+        # or blocks shutdown().
+        class Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6 if ":" in stub.bind else socket.AF_INET
+            request_queue_size = 64
+
+            def process_request_thread(self, request: Any, client_address: Any) -> None:
+                request.settimeout(stub.handshake_timeout_s)
+                active: Any = request
+                try:
+                    active = context.wrap_socket(
+                        request, server_side=True, do_handshake_on_connect=False
+                    )
+                    with stub._handshaking_lock:
+                        if stub._closed:
+                            self.shutdown_request(active)
+                            return
+                        stub._handshaking.add(active)
+                    try:
+                        active.do_handshake()
+                    finally:
+                        with stub._handshaking_lock:
+                            stub._handshaking.discard(active)
+                    # Requests keep the blocking behavior the stub had before
+                    # handshakes moved off the accept thread.
+                    active.settimeout(None)
+                except OSError:
+                    self.shutdown_request(active)
+                    return
+                if stub._closed:
+                    self.shutdown_request(active)
+                    return
+                super().process_request_thread(active, client_address)
+
+        server = Server((self.bind, self.port), Handler)
         self.port = server.server_port
         self._server = server
         self._put(
@@ -345,7 +384,16 @@ class GithubStub:
     def close(self) -> None:
         if self._closed:
             return
-        self._closed = True
+        with self._handshaking_lock:
+            self._closed = True
+            stalled = list(self._handshaking)
+        for sock in stalled:
+            try:
+                # Plain socket shutdown: the handshake thread's recv sees EOF and
+                # fails at once instead of waiting out handshake_timeout_s.
+                socket.socket.shutdown(sock, socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()
@@ -359,16 +407,16 @@ class GithubStub:
     def advance(self, seconds: float) -> None:
         if seconds < 0:
             raise ValueError("replay time cannot move backwards")
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute("UPDATE clock SET seconds=seconds+?", (seconds,))
 
     def _seconds(self) -> float:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             elapsed = float(connection.execute("SELECT seconds FROM clock").fetchone()[0])
         return elapsed + (time.monotonic() - self._real_start if self._real_start else 0)
 
     def _put(self, kind: str, identifier: int, body: dict[str, Any]) -> None:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "INSERT OR REPLACE INTO objects VALUES(?,?,?)", (kind, identifier, json.dumps(body))
             )
@@ -393,7 +441,7 @@ class GithubStub:
     def comment_history(self, identifier: int) -> list[dict[str, str]]:
         """Every body the comment held, oldest first, each with the instant it took it."""
 
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             return [
                 {"at": at, "body": body}
                 for at, body in connection.execute(
@@ -434,7 +482,7 @@ class GithubStub:
             connection.close()
 
     def _rows(self, kind: str) -> list[dict[str, Any]]:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             return [
                 json.loads(row[0])
                 for row in connection.execute(
@@ -765,7 +813,7 @@ class GithubStub:
 
         if permission not in PERMISSION_LEVELS:
             raise ValueError(f"unknown permission level: {permission}")
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             row = connection.execute(
                 "SELECT user FROM collaborators WHERE login=?", (login,)
             ).fetchone()
@@ -784,7 +832,7 @@ class GithubStub:
         self.set_permission(login, "read")
 
     def permission(self, login: str) -> str | None:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             row = connection.execute(
                 "SELECT permission FROM collaborators WHERE login=?", (login,)
             ).fetchone()
@@ -795,13 +843,13 @@ class GithubStub:
 
         if status < 500:
             raise ValueError("a permission read failure is a server error status")
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "INSERT OR REPLACE INTO permission_faults VALUES(?,?)", (login, status)
             )
 
     def clear_permission_failure(self, login: str) -> None:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute("DELETE FROM permission_faults WHERE login=?", (login,))
 
     def inject_fault(self, operation: str, mode: str, *, count: int = 1, status: int = 502) -> None:
@@ -818,14 +866,14 @@ class GithubStub:
             raise ValueError("a fault needs a positive count")
         if mode != "unreadable" and status < 500:
             raise ValueError("a refused or ambiguous write answers a server error status")
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.executemany(
                 "INSERT INTO faults(operation, mode, status) VALUES(?,?,?)",
                 [(operation, mode, status)] * count,
             )
 
     def pending_faults(self, operation: str | None = None) -> list[dict[str, Any]]:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             rows = connection.execute(
                 "SELECT operation, mode, status FROM faults ORDER BY id"
             ).fetchall()
@@ -836,7 +884,7 @@ class GithubStub:
         ]
 
     def _take_fault(self, operation: str) -> tuple[str, int] | None:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             row = connection.execute(
                 "SELECT id, mode, status FROM faults WHERE operation=? ORDER BY id LIMIT 1",
                 (operation,),
@@ -885,7 +933,7 @@ class GithubStub:
 
     @property
     def request_log(self) -> list[dict[str, str]]:
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             return [
                 {"method": method, "path": path}
                 for method, path in connection.execute(
@@ -897,7 +945,7 @@ class GithubStub:
         parsed = urlsplit(handler.path)
         path = unquote(parsed.path)
         actor = _request_actor(handler)
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute(
                 "INSERT INTO request_log VALUES(?,?,?)", (handler.command, path, actor["login"])
             )
@@ -968,7 +1016,7 @@ class GithubStub:
                 return
             if query.get("approved") == ["1"]:
                 code = secrets.token_urlsafe(32)
-                with sqlite3.connect(self._database) as connection:
+                with closing(sqlite3.connect(self._database)) as connection, connection:
                     connection.execute(
                         "INSERT INTO oauth_codes VALUES(?,?)",
                         (hashlib.sha256(code.encode()).hexdigest(), redirect),
@@ -1006,7 +1054,7 @@ class GithubStub:
                 self._json(handler, 401, {"error": "incorrect_client_credentials"})
                 return
             code = form.get("code", [""])[0]
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 row = connection.execute(
                     "DELETE FROM oauth_codes WHERE code_hash=? RETURNING redirect_uri",
                     (hashlib.sha256(code.encode()).hexdigest(),),
@@ -1025,7 +1073,7 @@ class GithubStub:
         if method == "GET" and path == "/user":
             # https://docs.github.com/en/rest/users/users#get-the-authenticated-user
             digest = hashlib.sha256(token.encode()).hexdigest()
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 found = connection.execute(
                     "SELECT 1 FROM oauth_tokens WHERE token_hash=?",
                     (digest,),
@@ -1048,7 +1096,7 @@ class GithubStub:
                 self._json(handler, 401, {"message": "Bad credentials"})
                 return
             token = json.loads(raw).get("access_token", "")
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 connection.execute(
                     "DELETE FROM oauth_tokens WHERE token_hash=?",
                     (hashlib.sha256(token.encode()).hexdigest(),),
@@ -1080,7 +1128,7 @@ class GithubStub:
 
     def _unsupported(self, handler: BaseHTTPRequestHandler) -> None:
         request = f"{handler.command} {urlsplit(handler.path).path}"
-        with sqlite3.connect(self._database) as connection:
+        with closing(sqlite3.connect(self._database)) as connection, connection:
             connection.execute("INSERT INTO unsupported VALUES(?)", (request,))
         self._json(handler, 501, {"message": f"unsupported_request: {request}"})
 
@@ -1136,7 +1184,7 @@ class GithubStub:
             if body.get("repositories") != ["acme-bot"]:
                 return 422, {"message": "token must be scoped to acme-bot"}
             token = "example-installation-token"
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 connection.execute(
                     "INSERT OR REPLACE INTO tokens VALUES(?,?)", (token, json.dumps(PERMISSIONS))
                 )
@@ -1148,7 +1196,7 @@ class GithubStub:
         account = re.fullmatch(r"/user/(\d+)", path)
         if method == "GET" and account:
             # https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 rows = [
                     json.loads(row[0])
                     for row in connection.execute("SELECT user FROM collaborators")
@@ -1174,7 +1222,7 @@ class GithubStub:
             }
         if method == "GET" and tail.startswith("collaborators/") and tail.endswith("/permission"):
             login = tail.split("/")[1]
-            with sqlite3.connect(self._database) as connection:
+            with closing(sqlite3.connect(self._database)) as connection, connection:
                 failure = connection.execute(
                     "SELECT status FROM permission_faults WHERE login=?", (login,)
                 ).fetchone()

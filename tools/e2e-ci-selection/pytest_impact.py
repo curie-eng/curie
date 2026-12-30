@@ -24,7 +24,7 @@ import sys
 import tomllib
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 
 TIER_NAMES = ("core", "storage", "full")
@@ -34,6 +34,8 @@ WORKFLOW_HEADER = "<header>"
 ROOT_CONFTEST = "conftest.py"
 EMPTY_IMPACT = "empty impact"
 SHARED_LIVE_STATE_GROUP = "shared-live-state"
+SHARED_EVAL_STREAM_GROUP = "shared-eval-stream"
+SHARED_LANGFUSE_GROUP = "shared-langfuse"
 PROTECTED_RUNNER_GROUP = "protected-source-runner-port"
 # Paths under these roots form a region from their first two segments.
 TWO_SEGMENT_ROOTS = frozenset({"apps", "packages", "tools", "examples", "adapters"})
@@ -85,8 +87,17 @@ def _under_any(path: str, prefixes: Iterable[str]) -> bool:
     return any(_under(path, prefix) for prefix in prefixes)
 
 
+_NORMALIZE_PROJECT = re.compile(r"[-_.]+")
+
+
+@cache
 def _normalize_project(name: str) -> str:
-    return re.sub(r"[-_.]+", "-", name).lower()
+    return _NORMALIZE_PROJECT.sub("-", name).lower()
+
+
+def _parent_dir(path: str) -> str:
+    parent, separator, _ = path.rpartition("/")
+    return parent if separator else "."
 
 
 def _is_test_name(path: str) -> bool:
@@ -746,7 +757,10 @@ class _Scanner:
         # Scans read from or bound for the on-disk cache, keyed by path, each
         # stamped with the file's (mtime_ns, size) when it was scanned.
         self._stored: dict[str, tuple[tuple[int, int], _FileScan]] = {}
+        self._cache_dirty = False
         self._resolved: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._direct_deps: dict[str, tuple[str, ...]] = {}
+        self._conftests_cache: dict[str, tuple[str, ...]] = {}
         self._closures: dict[str, tuple[str, ...]] = {}
 
     def exists(self, path: str) -> bool:
@@ -777,6 +791,7 @@ class _Scanner:
             else:
                 result = _scan_tree(tree, self.top, path)
             self._stored[path] = (stamp, result)
+            self._cache_dirty = True
         self._scans[path] = result
         return result
 
@@ -829,6 +844,7 @@ class _Scanner:
             partial = target.with_name(f"{target.name}.{os.getpid()}.tmp")
             partial.write_text(json.dumps(entries), encoding="utf-8")
             os.replace(partial, target)
+            self._cache_dirty = False
         except OSError:
             pass
 
@@ -849,16 +865,16 @@ class _Scanner:
             or head in self.workspace_modules
         ):
             return ()
-        directory = PurePosixPath(importer).parent.as_posix()
+        directory = _parent_dir(importer)
         key = (directory, dotted)
         cached = self._resolved.get(key)
         if cached is not None:
             return cached
         found: list[str] = []
-        current = PurePosixPath(directory)
+        current = directory
+        joined = "/".join(parts)
         while True:
-            base = "" if current.as_posix() == "." else f"{current.as_posix()}/"
-            joined = "/".join(parts)
+            base = "" if current == "." else f"{current}/"
             found = self._first_existing(
                 (
                     f"{base}{joined}.py",
@@ -869,7 +885,7 @@ class _Scanner:
             )
             if found or not base:
                 break
-            current = current.parent
+            current = _parent_dir(current)
         if not found:
             for location in self.stems.get(head, ()):
                 found.append(location)
@@ -903,14 +919,33 @@ class _Scanner:
         return self._first_existing(candidates)
 
     def conftests(self, path: str) -> list[str]:
-        found = []
-        directory = PurePosixPath(path).parent
-        while directory.as_posix() not in {".", ""}:
-            candidate = f"{directory.as_posix()}/conftest.py"
-            if candidate != path and self.exists(candidate):
-                found.append(candidate)
-            directory = directory.parent
-        return found
+        directory = _parent_dir(path)
+        cached = self._conftests_cache.get(directory)
+        if cached is None:
+            found: list[str] = []
+            current = directory
+            while current not in {".", ""}:
+                candidate = f"{current}/conftest.py"
+                if self.exists(candidate):
+                    found.append(candidate)
+                current = _parent_dir(current)
+            cached = tuple(found)
+            self._conftests_cache[directory] = cached
+        return [candidate for candidate in cached if candidate != path]
+
+    def _local_imports(self, current: str) -> tuple[str, ...]:
+        cached = self._direct_deps.get(current)
+        if cached is not None:
+            return cached
+        scan = self.scan(current)
+        deps: list[str] = []
+        for dotted in scan.imports:
+            deps.extend(self.resolve_absolute(current, dotted))
+        for level, module, names in scan.relative:
+            deps.extend(self.resolve_relative(current, level, module, names))
+        result = tuple(deps)
+        self._direct_deps[current] = result
+        return result
 
     def local_closure(self, path: str) -> tuple[str, ...]:
         """The file, its ancestor conftests (not the root one), and local helpers."""
@@ -924,11 +959,7 @@ class _Scanner:
             if current in seen:
                 continue
             seen[current] = None
-            scan = self.scan(current)
-            for dotted in scan.imports:
-                stack.extend(self.resolve_absolute(current, dotted))
-            for level, module, names in scan.relative:
-                stack.extend(self.resolve_relative(current, level, module, names))
+            stack.extend(self._local_imports(current))
         result = tuple(seen)
         self._closures[path] = result
         return result
@@ -952,8 +983,14 @@ def tiers_for(repo_root: Path, files: Iterable[str]) -> dict[str, int]:
     gives the same answer as `ImpactGraph.service_tier` for the same tree.
     """
     root = Path(repo_root).resolve()
-    scanner = _scanner(root, _git_tracked(root))
-    return {path: scanner.tier(path) for path in files}
+    tracked = _git_tracked(root)
+    scanner = _scanner(root, tracked)
+    if tracked is not None:
+        scanner.load_cache()
+    result = {path: scanner.tier(path) for path in files}
+    if tracked is not None and scanner._cache_dirty:
+        scanner.save_cache()
+    return result
 
 
 class ImpactGraph:
@@ -968,11 +1005,14 @@ class ImpactGraph:
         project_members: Mapping[str, str],
         dependencies: Mapping[str, frozenset[str]],
         member_files: Mapping[str, Sequence[str]],
+        *,
+        use_cache: bool = False,
     ) -> None:
         self.root = root
         self.tracked = frozenset(tracked)
         self.test_files = test_files
         self._scanner = scanner
+        self._use_cache = use_cache
         self._members_by_length = sorted(scanner.members, key=lambda member: (-len(member), member))
         self._project_members = dict(project_members)
         self._dependencies = dict(dependencies)
@@ -983,6 +1023,8 @@ class ImpactGraph:
         self._hop_cache: dict[str, frozenset[str]] = {}
         self._reach_cache: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
         self._packages_cache: dict[str, frozenset[str]] = {}
+        self._file_packages_cache: dict[str, frozenset[str]] = {}
+        self._region_cache: dict[str, str] = {}
         self._known_regions = sorted(
             {*scanner.members, *(self.region_of(path) for path in tracked)}
         )
@@ -1058,19 +1100,38 @@ class ImpactGraph:
         if cached:
             for path in test_files:
                 scanner.local_closure(path)
-            scanner.save_cache()
-        return cls(root, tracked, scanner, test_files, project_members, dependencies, member_files)
+            if scanner._cache_dirty:
+                scanner.save_cache()
+        return cls(
+            root,
+            tracked,
+            scanner,
+            test_files,
+            project_members,
+            dependencies,
+            member_files,
+            use_cache=cached,
+        )
 
     def region_of(self, path: str) -> str:
+        cached = self._region_cache.get(path)
+        if cached is not None:
+            return cached
+        result = ""
         for member in self._members_by_length:
             if _under(path, member):
-                return member
-        parts = path.split("/")
-        if len(parts) == 1:
-            return path
-        if parts[0] in TWO_SEGMENT_ROOTS:
-            return "/".join(parts[:2])
-        return parts[0]
+                result = member
+                break
+        if not result:
+            parts = path.split("/")
+            if len(parts) == 1:
+                result = path
+            elif parts[0] in TWO_SEGMENT_ROOTS:
+                result = "/".join(parts[:2])
+            else:
+                result = parts[0]
+        self._region_cache[path] = result
+        return result
 
     def _closure(self, member: str) -> frozenset[str]:
         cached = self._closure_cache.get(member)
@@ -1143,14 +1204,30 @@ class ImpactGraph:
     def _packages_named(self, scan: _FileScan) -> set[str]:
         members: set[str] = set()
         modules = self._scanner.workspace_modules
+        projects = self._project_members
         for dotted in scan.imports:
-            members.update(modules.get(dotted.split(".", 1)[0], ()))
+            head = dotted.partition(".")[0] if "." in dotted else dotted
+            owner_set = modules.get(head)
+            if owner_set:
+                members.update(owner_set)
         for name in scan.names:
-            members.update(modules.get(name.split(".", 1)[0], ()))
-            owner = self._project_members.get(_normalize_project(name))
-            if owner is not None:
-                members.add(owner)
+            head = name.partition(".")[0] if "." in name else name
+            owner_set = modules.get(head)
+            if owner_set:
+                members.update(owner_set)
+            if projects:
+                owner = projects.get(_normalize_project(name))
+                if owner is not None:
+                    members.add(owner)
         return members
+
+    def _file_packages(self, path: str) -> frozenset[str]:
+        cached = self._file_packages_cache.get(path)
+        if cached is not None:
+            return cached
+        result = frozenset(self._packages_named(self._scanner.scan(path)))
+        self._file_packages_cache[path] = result
+        return result
 
     def _reach(self, test_file: str) -> tuple[frozenset[str], frozenset[str]]:
         """Files a test runs or imports, and the paths they refer to.
@@ -1204,7 +1281,7 @@ class ImpactGraph:
             if region in self._dependencies
         }
         for path in files:
-            packages.update(self._packages_named(self._scanner.scan(path)))
+            packages.update(self._file_packages(path))
         expanded: set[str] = set()
         for member in packages:
             expanded.update(self._closure(member))
@@ -1282,6 +1359,10 @@ class ImpactGraph:
     def repo_wide(self, test_file: str) -> bool:
         files, _ = self._reach(test_file)
         return any(self._scanner.scan(path).repo_wide for path in files)
+
+    def flush_cache(self) -> None:
+        if self._use_cache and self._scanner._cache_dirty:
+            self._scanner.save_cache()
 
 
 @dataclass(frozen=True)
@@ -1425,6 +1506,7 @@ def select(
         ):
             selected.add(test_file)
     targets = tuple(sorted(path for path in selected if not _under_any(path, config.excluded)))
+    graph.flush_cache()
     if not targets:
         return _everything(EMPTY_IMPACT)
     return Selection(False, "impact", targets)
@@ -1493,6 +1575,8 @@ def conftest_groups(repo_root: Path) -> dict[str, str]:
     groups: dict[str, str] = {}
     for files, group in (
         ("SHARED_LIVE_STATE_FILES", name("SHARED_LIVE_STATE_GROUP", SHARED_LIVE_STATE_GROUP)),
+        ("SHARED_EVAL_STREAM_FILES", name("SHARED_EVAL_STREAM_GROUP", SHARED_EVAL_STREAM_GROUP)),
+        ("SHARED_LANGFUSE_FILES", name("SHARED_LANGFUSE_GROUP", SHARED_LANGFUSE_GROUP)),
         ("PROTECTED_RUNNER_FILES", name("PROTECTED_RUNNER_GROUP", PROTECTED_RUNNER_GROUP)),
     ):
         value = values.get(files)

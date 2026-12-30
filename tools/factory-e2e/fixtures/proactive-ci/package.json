@@ -9,7 +9,7 @@
   },
   "devDependencies": {
     "@playwright/test": "1.55.1",
-    "vite": "6.3.5",
+    "vite": "6.4.6",
     "vitest": "3.2.4"
   }
 }

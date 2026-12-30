@@ -1,9 +1,9 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
 import { Button, Card, CliHint, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
-import { useOptionalConsoleSession } from "../../state/session";
+import { identityOf, useOptionalConsoleSession } from "../../state/session";
 import { CLAUDE_PLAN_PATH } from "../../state/route";
 import { organizationSignInHref } from "../../components/LoginScreen";
 import {
@@ -28,7 +28,11 @@ import { LinkedAccounts } from "./LinkedAccounts";
 // or any browser storage, and no error message is built from it. Status is the
 // only thing the query cache holds.
 
-const STATUS_KEY = ["personal-claude-enrollment"] as const;
+// Keyed by identity: a write that settles after another tab swapped the session
+// must not fill the next identity's status from the shared query client.
+type EnrollmentStatusKey = readonly ["personal-claude-enrollment", string];
+
+const statusKey = (identity: string): EnrollmentStatusKey => ["personal-claude-enrollment", identity];
 const POLL_MS = 5000;
 
 // The form unmounts when the person leaves this Settings section, so a ref
@@ -48,21 +52,29 @@ function enrollmentFlightMap(client: QueryClient): Map<string, EnrollmentFlight>
   return map;
 }
 
-function enrollmentFlight(client: QueryClient): EnrollmentFlight | undefined {
-  return enrollmentFlightMap(client).get(JSON.stringify(STATUS_KEY));
+function enrollmentFlight(client: QueryClient, queryKey: EnrollmentStatusKey): EnrollmentFlight | undefined {
+  return enrollmentFlightMap(client).get(JSON.stringify(queryKey));
 }
 
-function claimEnrollmentFlight(client: QueryClient, flight: EnrollmentFlight): boolean {
+function claimEnrollmentFlight(
+  client: QueryClient,
+  queryKey: EnrollmentStatusKey,
+  flight: EnrollmentFlight,
+): boolean {
   const map = enrollmentFlightMap(client);
-  const key = JSON.stringify(STATUS_KEY);
+  const key = JSON.stringify(queryKey);
   if (map.has(key)) return false;
   map.set(key, flight);
   return true;
 }
 
-function releaseEnrollmentFlight(client: QueryClient, flight: EnrollmentFlight) {
+function releaseEnrollmentFlight(
+  client: QueryClient,
+  queryKey: EnrollmentStatusKey,
+  flight: EnrollmentFlight,
+) {
   const map = enrollmentFlightMap(client);
-  const key = JSON.stringify(STATUS_KEY);
+  const key = JSON.stringify(queryKey);
   if (map.get(key) === flight) map.delete(key);
 }
 
@@ -163,15 +175,21 @@ function ClaudePlanBody() {
   const { dispatch } = useStore();
   const queryClient = useQueryClient();
   const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(() => enrollmentFlight(queryClient) !== undefined);
+  const session = useOptionalConsoleSession();
+  const identity = session ? identityOf(session) : "none";
+  const key = useMemo(() => statusKey(identity), [identity]);
+  const [busy, setBusy] = useState(() => enrollmentFlight(queryClient, key) !== undefined);
   const [error, setError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
 
   // A remount while the write is still running has to stay busy until that
   // same promise settles. The instance that started it clears itself.
   useEffect(() => {
-    const flight = enrollmentFlight(queryClient);
-    if (!flight?.promise) return;
+    const flight = enrollmentFlight(queryClient, key);
+    if (!flight?.promise) {
+      setBusy(false);
+      return;
+    }
     let live = true;
     setBusy(true);
     void flight.promise.finally(() => {
@@ -180,52 +198,53 @@ function ClaudePlanBody() {
     return () => {
       live = false;
     };
-  }, [queryClient]);
+  }, [queryClient, key]);
 
   // The query holds status only. Polling runs while teardown is owed and stops
   // at zero.
   const query = useQuery({
-    queryKey: STATUS_KEY,
+    queryKey: key,
     queryFn: getPersonalEnrollment,
     refetchInterval: (q) => (hasTeardown(q.state.data) ? POLL_MS : false),
     gcTime: 0,
   });
   const current = query.data;
 
-  const reload = () => queryClient.invalidateQueries({ queryKey: STATUS_KEY });
+  const reload = () => queryClient.invalidateQueries({ queryKey: key });
 
   // Run one write. The claim happens before `send`, so a second click in the
   // same turn, or a click after this form remounts, cannot start another.
   // The token leaves this scope only inside `send`, and the paste box is
   // emptied whether the request succeeded or failed.
   function run(send: () => Promise<PersonalEnrollment>, done: string) {
+    const targetKey = key;
     const flight: EnrollmentFlight = {};
-    if (!claimEnrollmentFlight(queryClient, flight)) return;
+    if (!claimEnrollmentFlight(queryClient, targetKey, flight)) return;
     setBusy(true);
     setError(null);
     flight.promise = (async () => {
       try {
         const result = await send();
-        await queryClient.cancelQueries({ queryKey: STATUS_KEY });
-        queryClient.setQueryData(STATUS_KEY, result);
+        await queryClient.cancelQueries({ queryKey: targetKey });
+        queryClient.setQueryData(targetKey, result);
         dispatch({ type: "toast", message: done });
       } catch (e) {
         setError(describeEnrollmentError(e));
         if (e instanceof EnrollmentApiError && (e.status === 409 || e.status === 404)) {
-          await queryClient.cancelQueries({ queryKey: STATUS_KEY });
-          void reload();
+          await queryClient.cancelQueries({ queryKey: targetKey });
+          void queryClient.invalidateQueries({ queryKey: targetKey });
         }
       } finally {
         setToken("");
         setConfirming(false);
-        releaseEnrollmentFlight(queryClient, flight);
+        releaseEnrollmentFlight(queryClient, targetKey, flight);
         setBusy(false);
       }
     })();
   }
 
   function submit(intent: EnrollmentIntent, done: string) {
-    if (enrollmentFlight(queryClient)) return;
+    if (enrollmentFlight(queryClient, key)) return;
     if (!current) return;
     const checked = checkEnrollmentToken(token);
     if (!checked.ok) {
@@ -238,7 +257,7 @@ function ClaudePlanBody() {
   }
 
   function disconnect() {
-    if (enrollmentFlight(queryClient)) return;
+    if (enrollmentFlight(queryClient, key)) return;
     if (!current || current.version === null) return;
     const version = current.version;
     run(() => disconnectPersonalEnrollment(version), "Claude plan disconnected");

@@ -20,15 +20,110 @@ Targets, see the target comparison table in the
 | A reachable cluster | Every verb talks to the cluster's Kubernetes API server directly -- there's nothing to install onto or inspect without one. The chart's own preflights additionally need the `agents.x-k8s.io` Agent Sandbox CRDs (Custom Resource Definitions) installable and a NetworkPolicy-enforcing CNI (Container Network Interface) already present; see `charts/curie/README.md`. |
 | `runsc` (gVisor) on every node for full kernel isolation | Before Helm runs, plain `cluster up` reads the rendered preflight's RuntimeClass. A `NotFound` GET infers `security.gvisor.mode=off` unless the chart creates that RuntimeClass. A `Forbidden` GET retains one retry only after admission reports `RuntimeClass "gvisor" not found`. Other read errors and admission refusals stay closed. A present RuntimeClass whose nodeSelector matches no node also infers `security.gvisor.mode=off` before the first install, including fake-model auto installs with the preflight enabled; explicit `auto` is an error, while explicit `require` keeps the preflight gate for clusters that provision sandbox nodes on demand. |
 
-**For testing**, pick between **k3s**, **kind**, and **minikube** based on
-your host and how disposable the cluster needs to be. A single-node **k3s**
-cluster (8 GB+ memory) is the lasting recommendation if you're on Linux --
-its default kube-router CNI enforces NetworkPolicy out of the box, though
-k3s itself only runs on Linux. **kind** and **minikube** work anywhere
-Docker does and are fine for disposable local tests, but their Kubernetes
-API server typically binds loopback, which can make it unreachable from a
-pod; if `cluster message` can't auto-detect a pod-reachable host, pass
-`--listen-host` explicitly (see `cli/README.md`).
+**For testing**, pick between **k3s**, **k3d**, **kind**, and **minikube**
+based on your host and how disposable the cluster needs to be. A single-node
+**k3s** cluster (4 GB+ memory with `--no-observability`, 8 GB+ with
+observability) is the lasting recommendation if you're on Linux, because its
+default kube-router CNI enforces NetworkPolicy out of the box, though native
+k3s only runs on Linux (on WSL2, enable `systemd=true` in `/etc/wsl.conf`).
+**k3d** runs the same k3s stack inside Docker, so it works on macOS, Linux, and
+WSL2 with Docker Desktop while keeping kube-router NetworkPolicy enforcement
+and `local-path` PVCs. **kind** and **minikube** work anywhere Docker does and
+are fine for disposable local tests, but their Kubernetes API server typically
+binds loopback, which can make it unreachable from a pod; if `cluster message`
+can't auto-detect a pod-reachable host, pass `--listen-host` explicitly (see
+`cli/README.md`).
+
+### Lightweight single-node k3s setup
+
+Install k3s with unneeded add-ons disabled while keeping `kube-router`
+(NetworkPolicy enforcement) and `local-path` (Postgres, Valkey, and RustFS
+PVCs). On compatible Linux hosts (with `systemd`, root/`sudo`, and a valid
+6-field `/proc/mounts`), `curie factory quickstart` selects `k3s` by default
+when no kubeconfig context is set (falling back to `k3d` if installed, then
+`kind`). Pass `--cluster-provider k3s` explicitly to force it.
+
+```bash
+curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
+  --disable traefik \
+  --disable servicelb \
+  --disable metrics-server \
+  --write-kubeconfig-mode 644" sh -
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+```
+
+To install Curie without the observability stack and with lowered single-node
+requests (`agentSandbox.warmPool.replicas=0`, `runner-prewarm` disabled, and
+`security.gvisor.mode=off`):
+
+```bash
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
+```
+
+To load locally built Docker images into k3s without pushing to GHCR:
+
+```bash
+scripts/k3s-import-images.sh \
+  ghcr.io/curie-eng/curie-api:dev \
+  ghcr.io/curie-eng/curie-worker:dev \
+  ghcr.io/curie-eng/curie-runner:dev
+```
+
+`charts/curie/values-k3s-light.yaml` sets `image.pullPolicy: IfNotPresent` on
+`api`, `worker`, `dispatcher`, and `ui` (matching `agentSandbox.runner`), so
+locally imported tags work with just `--set <service>.image.tag=dev` while
+published GHCR images still pull automatically when absent:
+
+```bash
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml \
+  --set api.image.tag=dev \
+  --set worker.image.tag=dev \
+  --set agentSandbox.runner.tag=dev
+```
+
+Because k3s runs as a host `systemd` service, stop it with
+`sudo systemctl stop k3s` when you want to reclaim its idle RAM, or remove it
+<!-- doclint:ignore-line -->
+with `/usr/local/bin/k3s-uninstall.sh`.
+
+### Lightweight k3d setup
+
+`k3d` runs k3s inside Docker, keeping `kube-router` NetworkPolicy enforcement
+and `local-path` PVCs without installing a host `systemd` service. Use it
+wherever Docker is available, including macOS, Linux, and WSL2 with Docker
+Desktop. `curie factory quickstart` selects `k3d` automatically when native
+`k3s` is not applicable and `k3d` is on `PATH`, or pass `--cluster-provider k3d`
+to choose it explicitly.
+
+On WSL2 with Docker Desktop, native host k3s can fail on startup with
+`system validation failed - wrong number of fields (expected 6, got 7)` because
+Docker Desktop mounts `/Docker/host` from `C:\Program Files\Docker\...` with an
+unescaped space in `/proc/mounts`. `k3d` avoids that issue without reinstalling
+Docker Desktop.
+
+Create a cluster with the same lightweight k3s add-on flags and install Curie
+using the shared `charts/curie/values-k3s-light.yaml` overlay:
+
+```bash
+k3d cluster create curie-light \
+  --k3s-arg "--disable=traefik@server:0" \
+  --k3s-arg "--disable=servicelb@server:0" \
+  --k3s-arg "--disable=metrics-server@server:0"
+k3d kubeconfig write curie-light --output ~/.kube/curie-light.yaml
+export KUBECONFIG=~/.kube/curie-light.yaml
+curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml
+```
+
+To load locally built Docker images into k3d without pushing to GHCR (with
+`charts/curie/values-k3s-light.yaml`, `IfNotPresent` is already set so you only
+need `--set <service>.image.tag=dev`):
+
+```bash
+k3d image import <image> [<image>...] -c curie-light
+```
+
+Stop the cluster with `k3d cluster stop curie-light` to reclaim idle memory,
+or remove it with `k3d cluster delete curie-light`.
 
 **On Apple Silicon (arm64)**, two caveats:
 
@@ -353,6 +448,7 @@ that release's retained values.
 | `-f <compose>` | Override a resolved local-dev artifact path. |
 | `--image <ref>` | Override a resolved image reference. |
 | `--no-expose` | Keep the UI and Langfuse ClusterIP-only instead of exposing them on node ports. |
+| `--no-observability` | Skip deploying Langfuse, ClickHouse, and the OpenTelemetry Collector (`langfuse.deploy=false`, `langfuse.disabled=true`, `clickhouse.deploy=false`, `otelCollector.deploy=false`, `otelCollector.telemetryDisabled=true`) for a lighter cluster footprint. Trace and eval views in the UI degrade cleanly with HTTP 503 while core agents, automation, memory, and cost tracking continue to work. |
 | `--adopt` | Install into a pre-existing namespace that already has its own labels or its own objects. Without it, such a namespace is refused. See [Adopting a pre-existing namespace](#adopting-a-pre-existing-namespace). |
 | `CURIE_CREDENTIALS` (alias `CURIE_MODEL_CREDENTIALS`) | A real model credential. The interactive check accepts Anthropic `sk-ant-`, OpenRouter `sk-or-`, Zhipu `id.secret`, and bare `sk-` shapes for Moonshot or DeepSeek. The first two prefixes select one provider and infer its egress when no provider flag is present. Other shapes do not identify a provider. Present credentials install live through masked `--set` machinery, so `--dry-run` never prints them. An absent credential uses fake mode on a fresh install and preserves the recorded model configuration on a rerun. |
 | `--fake-model` | Explicitly downgrade to fake mode, even when a credential is present or a rerun has recorded live model configuration. On a local-model install the rerun stops deploying in-cluster inference, so the inference Deployment and Service are removed. The model-weights PVC is kept only if it already carries `helm.sh/resource-policy: keep`; see [`--fake-model` and the model-weights PVC](#--fake-model-and-the-model-weights-pvc) below for the upgrade prerequisite and how to restore local inference. A recorded credential stays stored in the release but is not mounted into the sandbox runner or worker while fake. |
@@ -856,6 +952,11 @@ Record; `docs/adr/0064-fail-forward-cluster-teardown.md`) for the full
 fail-forward design.
 
 ### `curie cluster rollback`
+
+Before downgrading to a release that predates [ADR 0306](adr/0306-http-approvers-need-no-invocation-access.md),
+resolve or cancel pending version 2 HTTP approvals. Older readers cannot verify
+their seals and refuse answers until those requests expire. A schema downgrade
+also drops the separate approver restrictions and their audit history.
 
 ```bash
 curie cluster rollback
@@ -1957,10 +2058,11 @@ one GitHub agent binding; with none or several, the pass logs
 `scheduled_binding_unavailable` and retries the runs on later passes. That
 binding's agent is the factory, and its autonomy policy for the wrapper
 workflow decides next: until the wrapper workflow is enrolled in that factory
-the pass logs `scheduled_workflow_not_enrolled`, and while the workflow's level
-is Off it logs `scheduled_policy_off`. Either way it lists, records and admits
-nothing, so a run is read only once the workflow is enrolled at a level above
-Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
+the pass logs `scheduled_workflow_not_enrolled`, while the workflow's level
+is Off it logs `scheduled_policy_off`, and while team policy denies admission
+for the matching work type it logs `scheduled_admission_denied`. Either way it
+lists, records and admits nothing, so a run is read only once the workflow is
+enrolled, allowed, and at a level above Off. An admitted item records the effective level and policy version. In `personal` model auth mode an admitting run is recorded `refused`
 with reason `personal_owner_required`.
 
 The chart has no key for these settings. Set them on the API through
@@ -2027,7 +2129,17 @@ The worker treats the provider as OpenRouter when the model base URL host is ope
 
 Both halves at or above the minimum record sufficient. A null key limit counts as satisfied on the key half. Either readable half below the minimum records insufficient. A 401 from /key records unknown with reason credential_rejected. A half that cannot be read (a timeout, a 429, a 5xx response, or a 401 or 403 from /credits), when no readable half is below the minimum, records unknown with reason unreadable. The facts answer reports unknown with observation_expired when the row is older than 900 seconds, and unknown with observation_missing when no row exists.
 
-This observation does not admit or refuse a factory run. Admission remains the separate hold described by issue 4451.
+### Tickets held for low model credit
+
+A GitHub ticket labeled while its agent's current fact is insufficient waits instead of starting. The API creates no work item, starts no sandbox and calls no model. The trigger label stays, and one marked comment on the ticket says:
+
+> This ticket is waiting because the model account is low on credit. Please add credits. The run will start by itself after that.
+
+In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself: redeliver the webhook after credit is added. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
+
+Only a current insufficient fact holds a ticket. A missing, expired or unknown fact does not, so a provider that reports no balance is never held, and a held ticket starts if the reading becomes unknown. The hold applies to a labeled GitHub ticket that has no work item yet. It does not stop a run that was already accepted, and it does not apply to a label added again to a ticket that already has a work item, a mention, a Slack kickoff, a scheduled CI repair, another tracker, or an installation that runs on personal model accounts.
+
+The ticket never shows an amount, the provider or the account. The API logs `factory admission held reason=env_model_credit` with the agent, repository and issue each time it holds a ticket.
 
 ### The default factory agent
 
@@ -2932,7 +3044,7 @@ identifiers and a generation only, never a credential.
 `curie <tier> work-items --json` carries the same four fields,
 and the human detail view prints one `auth` line.
 
-Each item also reports `memory_rules`, the learned rules pinned when the work item was admitted: `state`, `count`, `rule_numbers`, `sha256` and `format_version`, never the rule text. `curie <tier> work-items --json` (schema `work-items/v2.4`) prints it for the list and for one item, and the Console work item detail lists the pinned rules with their text.
+Each item also reports `memory_rules`, the learned rules pinned when the work item was admitted: `state`, `count`, `rule_numbers`, `sha256` and `format_version`, never the rule text. `curie <tier> work-items --json` (schema `work-items/v2.5`) prints it for the list and for one item, and the Console work item detail lists the pinned rules with their text.
 
 Each item also reports its automatic retry allowance:
 `automatic_retries_used` (owner loss and ordinary failures together) and
@@ -3607,7 +3719,7 @@ For the `local`-target equivalent (`curie local comms --slack`), see
 
 ### Factory Slack progress
 
-An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0EXAMPLE1` (`--no-slack-channel` clears, no flag inspects; `curie local factory-progress` on the local stack) or in the Console agent page's "Slack progress channel" field, described in the [Software Factory guide](software-factory.md#follow-a-runs-progress-in-slack). The channel must have exactly one Slack binding on that agent, whose app identity posts, if it does not, the command fails and names the fix. A missing binding is created with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1`, or, when another agent already holds the default Slack identity on that channel, under a free declared identity with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1 --adapter <identity>`. A channel bound under more than one Slack identity is fixed by listing the bindings with `curie cluster surfaces <agent>` and removing the extra with `curie cluster surfaces <agent> --remove slack=C0EXAMPLE1 --adapter <identity>`. Run each fix, and then the command again, against the same target as the failed command. As API reference, the command sends `PATCH /agents/{agent_id}` with `{"factory_slack_channel": "C0EXAMPLE1"}` (`null` clears), and the API answers 409 `factory_slack_channel_unbound` when the agent does not have exactly one such binding. Only runs live at or after the moment the channel was set are posted. Changing the channel keeps each existing WorkItem in its original thread while that channel keeps its binding. Clearing it stops every thread the progress lane rooted for that channel: no new WorkItem roots there, and existing configured threads get no further replies and no further card edits. A thread started by a [Slack kickoff](#factory-slack-kickoff) keeps its own progress either way.
+An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0EXAMPLE1` (`--no-slack-channel` clears, no flag inspects; `curie local factory-progress` on the local stack) or in the Console agent page's "Slack progress channel" field, described in the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack). The channel must have exactly one Slack binding on that agent, whose app identity posts, if it does not, the command fails and names the fix. A missing binding is created with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1`, or, when another agent already holds the default Slack identity on that channel, under a free declared identity with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1 --adapter <identity>`. A channel bound under more than one Slack identity is fixed by listing the bindings with `curie cluster surfaces <agent>` and removing the extra with `curie cluster surfaces <agent> --remove slack=C0EXAMPLE1 --adapter <identity>`. Run each fix, and then the command again, against the same target as the failed command. As API reference, the command sends `PATCH /agents/{agent_id}` with `{"factory_slack_channel": "C0EXAMPLE1"}` (`null` clears), and the API answers 409 `factory_slack_channel_unbound` when the agent does not have exactly one such binding. Only runs live at or after the moment the channel was set are posted. Changing the channel keeps each existing WorkItem in its original thread while that channel keeps its binding. Clearing it stops every thread the progress lane rooted for that channel: no new WorkItem roots there, and existing configured threads get no further replies and no further card edits. A thread started by a [Slack kickoff](#factory-slack-kickoff) keeps its own progress either way.
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
@@ -3664,7 +3776,7 @@ its waiting deadline expires.
 
 ### Factory Slack steering
 
-A person steers a run by explicitly mentioning the app in that run's Slack thread; the [Software Factory guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an operator-managed account link from the person to a code-host account, created with the platform key:
+A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an operator-managed account link from the person to a code-host account, created with the platform key:
 
 1. `POST /identity/admin/{tenant_id}/code-host-links` with `principal_id`, `code_host_kind` (`github`), `host` (for example `github.com`), the numeric `account_id`, and `created_by_principal_id`. An account already actively linked answers 409 `link_exists`.
 2. `POST /identity/admin/{tenant_id}/links/{link_id}/revoke` ends a link. A revoked link, a disabled principal or a lost write permission refuses a mention that was queued before the change.
@@ -5388,9 +5500,9 @@ With Helm, set this through `api.extraEnv`; for a local Compose override, add it
 under the API service's `environment`.
 
 The setting switches trace and observation reads to Observations API v2 and
-aggregate reads to Metrics API v2. It does not migrate trace ingestion. The
-worker evaluation recorder still uses legacy ingestion and needs a separate
-migration before running it against a v4 backend in `events_only` mode.
+aggregate reads to Metrics API v2. The worker evaluation recorder sends trace
+spans over OTLP/HTTP and submits eval scores through the Langfuse score
+ingestion path supported by v4 in `events_only` mode.
 
 In v4, run counts and latency aggregates use logical root observations rather
 than trace rows. If a trace contains several application roots, each root

@@ -619,7 +619,10 @@ def test_connector_endpoint_settings_reach_the_runner_on_a_shell(
         # The upload map is the runner's own derivation, never handed in.
         assert UPLOADS_ENV not in started
         upload_file = Path(started["CURIE_CONNECTOR_UPLOAD_TOKENS_FILE"])
-        assert set(json.loads(upload_file.read_text())) == {"reviewer"}
+        assert set(json.loads(upload_file.read_text())) == {
+            "reviewer",
+            "attachment_upload:reviewer",
+        }
         assert worker.substrate.release(thread)
         assert not upload_file.exists()
     finally:

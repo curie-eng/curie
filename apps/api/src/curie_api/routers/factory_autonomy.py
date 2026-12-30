@@ -24,6 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from ..auth import AdministrativeActor, require_administrator
+from ..coworker_team_store import RepositoryNotBound
 from ..factory_autonomy import (
     AutonomyLevel,
     BoundWorkflow,
@@ -39,7 +40,6 @@ from ..factory_autonomy_store import (
     PilotWorkflowAlreadyEnrolled,
     PolicyReadback,
     PostgresPolicySettings,
-    RepositoryNotBound,
     WorkflowNotEnrolled,
     compare_and_set_in,
     enroll_workflow_in,

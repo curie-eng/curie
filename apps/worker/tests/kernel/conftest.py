@@ -55,7 +55,7 @@ from curie_worker.approval_cards import ApprovalCardStore
 from curie_worker.config import WorkerConfig
 from curie_worker.kernel.core import Kernel
 from curie_worker.markers import Markers
-from curie_worker.reply_sink import TargetRoute
+from curie_worker.reply_sink import CLUSTER_MESSAGE_ADAPTER, TargetRoute
 from curie_worker.run import _substrate_config
 from curie_worker.runner_client import RunnerClient
 from curie_worker.sandbox import (
@@ -288,7 +288,10 @@ class FakeSink:
     ``events`` is the neutral log for tests that assert on the wire itself.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, reply_wire_version: str = "1.5") -> None:
+        # 1.5 declares that this adapter models pending_approval_id. 1.4 is the
+        # previous closed reply wire and must not receive the field.
+        self.reply_wire_version = reply_wire_version
         # The neutral log: (event, route, best_effort_unreachable) per emit, in
         # emission order. This is the source of truth; everything below is a
         # projection of it.
@@ -352,6 +355,23 @@ class FakeSink:
         self.dead_endpoints: set[str] = set()
         # Reply deliveries that were swallowed best-effort (channel, ts, text).
         self.swallowed: list[tuple[str, str, str]] = []
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """Test doubles declare 1.5 unless a case pins the previous wire."""
+
+        del kind, route
+        return self.reply_wire_version in ("1.5", "1.6")
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """Only a double pinned to reply wire 1.6 models approval_status."""
+
+        del kind, route
+        return self.reply_wire_version == "1.6"
+
+    def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
+        """Slack edits in place; HTTP and relay adapters buffer per delivery."""
+
+        return kind == "slack" and route.adapter != CLUSTER_MESSAGE_ADAPTER
 
     async def emit(
         self,
@@ -604,7 +624,8 @@ class FakeK8s:
         from curie_worker.sandbox.types import CapacityInventory, CapacityPod
 
         del known_claim_resources
-        assert 0 < request_timeout_seconds <= 1.0
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
         resources = self.claim_resources(
             pool="test-pool", runner_resources=None, agent_name=None, executor_secret_names=None
         )

@@ -1794,6 +1794,38 @@ fn local_up_parses_minimal_flag() {
 }
 
 #[test]
+fn local_up_parses_observability_flag() {
+    let cli = try_parse_from(["curie", "local", "up", "--observability"])
+        .expect("local up --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action: LocalAction::Up { observability, .. },
+        }) => assert!(observability),
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
+fn local_up_allows_minimal_with_observability() {
+    let cli = try_parse_from(["curie", "local", "up", "--minimal", "--observability"])
+        .expect("local up --minimal --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action:
+                LocalAction::Up {
+                    minimal,
+                    observability,
+                    ..
+                },
+        }) => {
+            assert!(minimal);
+            assert!(observability);
+        }
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
 fn local_up_parses_slack_flag() {
     let cli =
         try_parse_from(["curie", "local", "up", "--slack"]).expect("local up --slack should parse");
@@ -2570,7 +2602,12 @@ fn quickstart_multi_repo_clap_splits_a_comma_list() {
         repos(&["curie", "factory", "quickstart", "--repo", "a/x"]),
         vec!["a/x".to_string()]
     );
+    assert_eq!(
+        repos(&["curie", "software", "quickstart", "--repo", "a/x"]),
+        vec!["a/x".to_string()]
+    );
     assert!(try_parse_from(["curie", "factory", "quickstart"]).is_err());
+    assert!(try_parse_from(["curie", "software", "quickstart"]).is_err());
 }
 
 #[test]
@@ -2746,4 +2783,114 @@ fn cluster_factory_model_auth_mode_conflicts_with_disable_and_repository_updates
             "{argv:?}"
         );
     }
+}
+
+#[test]
+fn cluster_up_no_observability_flag_parses_and_defaults_false() {
+    let default_cli =
+        try_parse_from(["curie", "cluster", "up"]).expect("cluster up without flags should parse");
+    match default_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(!no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+
+    let lite_cli = try_parse_from(["curie", "cluster", "up", "--no-observability"])
+        .expect("cluster up --no-observability should parse");
+    match lite_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+}
+
+#[test]
+fn cluster_up_no_observability_sets_cover_full_observability_stack() {
+    assert_eq!(
+        crate::dispatch::NO_OBSERVABILITY_SETS,
+        [
+            "langfuse.deploy=false",
+            "langfuse.disabled=true",
+            "clickhouse.deploy=false",
+            "otelCollector.deploy=false",
+            "otelCollector.telemetryDisabled=true",
+        ]
+    );
+}
+
+#[test]
+fn factory_quickstart_cluster_provider_flag_parses_and_defaults_none() {
+    use curie::factory_quickstart::ClusterProvider;
+
+    let parse = |argv: &[&str]| {
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        match try_parse_from(owned).expect("should parse").command {
+            Some(Command::Factory {
+                action:
+                    FactoryAction::Quickstart {
+                        cluster_provider, ..
+                    },
+            }) => cluster_provider,
+            _ => panic!("expected FactoryAction::Quickstart"),
+        }
+    };
+
+    assert_eq!(
+        parse(&["curie", "factory", "quickstart", "--repo", "acme/widgets"]),
+        None
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "k3s",
+        ]),
+        Some(ClusterProvider::K3s)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "k3d",
+        ]),
+        Some(ClusterProvider::K3d)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "kind",
+        ]),
+        Some(ClusterProvider::Kind)
+    );
+    assert!(try_parse_from([
+        "curie",
+        "factory",
+        "quickstart",
+        "--repo",
+        "acme/widgets",
+        "--cluster-provider",
+        "minikube",
+    ])
+    .is_err());
 }

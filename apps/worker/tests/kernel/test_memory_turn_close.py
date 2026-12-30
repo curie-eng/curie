@@ -31,6 +31,7 @@ from typing import Any
 import pytest
 from aci_protocol import Final, OutboundEvent, SessionStatus, TextDelta
 from curie_worker.kernel import memory as kernel_memory
+from redis.exceptions import ResponseError
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -160,11 +161,109 @@ def test_turn_is_closed_when_the_turn_is_cancelled(make_harness) -> None:
                 await _wait_until(lambda: h.runner.turn_active, "the turn to be live")
                 assert binding.minted and not binding.closed
                 task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
             finally:
                 hold.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 10)
+
+            await _wait_until(
+                lambda: binding.closed == binding.minted, "the cancelled turn to be closed"
+            )
+
+    asyncio.run(go())
+
+
+@pytest.fixture
+def predecessor_leftovers(
+    sync_redis: Any, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, str]:
+    """What a test killed before its teardown leaves under the names this test gets.
+
+    Runs before ``names``, and fixes the token ``names`` draws so that the stream
+    and group it hands out are the ones the dead predecessor used.
+    """
+
+    token = uuid.uuid4()
+    real_uuid4 = uuid.uuid4
+
+    def draw_once() -> uuid.UUID:
+        monkeypatch.setattr(uuid, "uuid4", real_uuid4)
+        return token
+
+    monkeypatch.setattr(uuid, "uuid4", draw_once)
+    stream, group = f"test:curie:runs:{token.hex}", f"g-{token.hex}"
+    sync_redis.xadd(stream, {"left": "over"})
+    sync_redis.xgroup_create(stream, group, id="0")
+    claimed = sync_redis.xreadgroup(group, "dead-consumer", {stream: ">"}, count=1)
+    assert claimed, "the planted entry was not delivered to the dead consumer"
+    sync_redis.xadd(f"{stream}:dead", {"left": "over"})
+    leftover_key = f"test:curie:worker:{token.hex}:left-over"
+    sync_redis.set(leftover_key, "1")
+    return {"stream": stream, "group": group, "key": leftover_key}
+
+
+def test_a_test_starts_from_a_clean_stream_and_consumer_group(
+    predecessor_leftovers: dict[str, str], names: dict[str, str], make_harness
+) -> None:
+    # #6266: one hung or killed test must not turn into failures of the tests
+    # after it. ``names`` is what every kernel test builds its harness on.
+    assert names["stream"] == predecessor_leftovers["stream"], "names did not reuse the token"
+    assert names["group"] == predecessor_leftovers["group"]
+
+    async def go() -> None:
+        async with make_harness() as h:
+            assert await h.async_redis.exists(names["stream"]) == 0, "the earlier stream survived"
+            assert await h.async_redis.exists(f"{names['stream']}:dead") == 0
+            assert await h.async_redis.exists(predecessor_leftovers["key"]) == 0
+            # No group, so no pending entry and no dead consumer to inherit.
+            with pytest.raises(ResponseError, match="NOGROUP"):
+                await h.async_redis.xpending(names["stream"], names["group"])
+
+    asyncio.run(go())
+
+
+def test_turn_is_closed_when_cancelled_as_the_thread_lock_is_released(
+    make_harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # #6266: the kernel releases the thread lock right after the runner turn
+    # opens. A cancellation that lands while the lock stops its renewer must
+    # still end the turn, not be lost so the turn streams on. The renewer is
+    # parked while it is being cancelled, which fixes that order.
+    async def go() -> None:
+        binding = _ClosingBinding()
+        async with make_harness(binding=binding) as h:
+            stopping = asyncio.Event()
+            proceed = asyncio.Event()
+
+            async def parked_renewer(lease: Any) -> None:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    stopping.set()
+                    await proceed.wait()
+                    raise
+
+            monkeypatch.setattr(h.kernel._lock, "_renew_until_lost", parked_renewer)
+            hold = asyncio.Event()
+            h.runner.hold = hold
+            h.runner.default_script = [TextDelta(text="working")]
+            h.runner.tail = [Final(text="done", status=SessionStatus.DONE)]
+            task = asyncio.create_task(
+                h.kernel.process_event(_as(_qevent("long one", thread="th-tc-4b"), "U0ALICE01"))
+            )
+            try:
+                await asyncio.wait_for(stopping.wait(), 5)
+                task.cancel()
+                proceed.set()
+                await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), 5)
+                assert task.cancelled(), "the cancellation was lost and the turn went on"
+            finally:
+                proceed.set()
+                hold.set()
+                task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
 
+            assert binding.minted, "no credential was minted"
             await _wait_until(
                 lambda: binding.closed == binding.minted, "the cancelled turn to be closed"
             )

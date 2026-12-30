@@ -400,6 +400,9 @@ class Settings(BaseSettings):
     # brand the app. Overridable via ORG_NAME for a white-labeled deployment.
     org_name: str = "Curie"
 
+    # Runner template's model when an agent has no per-agent override.
+    default_model: str = Field(default="", validation_alias="CURIE_DEFAULT_MODEL")
+
     # Level for this service's own loggers (#1270). The API has no entry point
     # of its own -- uvicorn imports the app -- and uvicorn configures only its
     # own three loggers with no root entry, so without this every
@@ -432,6 +435,14 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     bundle_bucket: str = "curie-bundles"
+    object_store: Literal["s3", "filesystem"] = Field(
+        default="s3",
+        validation_alias="CURIE_OBJECT_STORE",
+    )
+    object_store_path: str = Field(
+        default="",
+        validation_alias="CURIE_OBJECT_STORE_PATH",
+    )
     # Bundle ingestion bounds (ADR-0059 decision 3). Three independent caps:
     # - bundle_upload_max_bytes gates the raw upload body, enforced before it
     #   is fully read into memory (routers/bundles.py's `_read_bounded_upload`,
@@ -792,6 +803,11 @@ class Settings(BaseSettings):
     # boot refuses it (#3725). enabled is the off-switch, not this field.
     resume_reconciler_interval_seconds: int = Field(default=30, gt=0)
     resume_reconciler_grace_seconds: int = 900
+    # An owed wake resolved longer ago than this is settled without a wake
+    # (#6310): past the worker's done-marker retention (``idempotency_ttl_s``,
+    # one day) a replay of a turn that ran and lost its mark would run again.
+    # Keep it at or below that retention and above the grace.
+    resume_reconciler_max_age_seconds: int = Field(default=86400, gt=0)
     resume_reconciler_batch_limit: int = 100
 
     # Dead-lettered resume backstop (#532): each reconciler pass first scans the
@@ -1000,6 +1016,14 @@ class Settings(BaseSettings):
     # namespace are both bounded. Sizes are the serialized-JSON byte length.
     state_max_value_bytes: int = 64 * 1024  # 64 KiB per value
     state_max_namespace_bytes: int = 1024 * 1024  # 1 MiB per (agent, namespace)
+    # Hosted connector durable state limits (ADR 0311). Each hosted connector
+    # gets one isolated namespace backed by the same JSONB table, with a larger
+    # per-namespace byte budget and a per-registration Valkey request rate cap.
+    state_connector_max_namespace_bytes: int = Field(
+        default=16 * 1024 * 1024, gt=0
+    )  # 16 MiB per (agent, connector) namespace
+    state_connector_rate_limit: int = Field(default=120, gt=0)
+    state_connector_rate_window_seconds: int = Field(default=60, gt=0)
     # Conversation transcripts (ADR-0170, #3070) live in their own table, capped
     # per thread with no agent-wide total, so many threads never share a budget.
     # The runner bounds each turn to this cap less its append reserve and
@@ -1117,6 +1141,16 @@ class Settings(BaseSettings):
     # Unset is the unconfigured install; any value must initialize completely.
     http_identity_dir: str | None = Field(
         default=None, validation_alias="CURIE_HTTP_IDENTITY_DIR"
+    )
+    # How long one identity lookup waits for a free concurrency slot before its
+    # two second exchange budget starts. The slot cap stays two. Exceeding this
+    # wait, or the caller's remaining capacity budget, refuses the turn before
+    # enqueue. Default matches http_transport.ADMISSION_WAIT_SECONDS (3 seconds).
+    http_identity_admission_wait_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS",
     )
     channel_binding_backlog_limit: int = 64
     channel_binding_backlog_window_s: int = Field(default=60, gt=0)
@@ -1881,6 +1915,15 @@ class Settings(BaseSettings):
         gt=0,
         validation_alias="CURIE_HOOK_CLAIM_LEASE_S",
     )
+
+    @model_validator(mode="after")
+    def _filesystem_object_store_requires_path(self) -> "Settings":
+        """Fail closed when filesystem bundle storage has no root directory."""
+        if self.object_store == "filesystem" and not self.object_store_path.strip():
+            raise ValueError(
+                "CURIE_OBJECT_STORE=filesystem requires a non-empty CURIE_OBJECT_STORE_PATH"
+            )
+        return self
 
     @model_validator(mode="after")
     def _hook_claim_lease_covers_the_budget(self) -> "Settings":

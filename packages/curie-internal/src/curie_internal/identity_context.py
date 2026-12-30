@@ -181,8 +181,18 @@ EmailSender = Annotated[Identifier, AfterValidator(_email_sender)]
 NativeDelivery = Annotated[Text, Field(min_length=1, max_length=1024)]
 
 
+class ProofExpectedIdentityV1(_Wire):
+    """Directory identity a signed receiver proof expects the lookup to resolve."""
+
+    issuer: Issuer
+    subject: Identifier
+
+
 class EmailReceiverProofV1(_Wire):
     """What a mail adapter signs after authenticating one message.
+
+    ``expected_identity`` is optional. Absent proofs sign the same bytes as
+    before. When present, the pair is inside this signed payload.
 
     @spec HTTP-INVOCATION-EXECUTION-29.
     """
@@ -194,6 +204,17 @@ class EmailReceiverProofV1(_Wire):
     sender: EmailSender
     delivery_id: NativeDelivery
     body_sha256: Digest
+    expected_identity: ProofExpectedIdentityV1 | None = None
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_expectation(
+        self, handler: SerializerFunctionWrapHandler,
+    ) -> dict[str, Any]:
+        """An absent expectation stays out of the signed mail proof."""
+        data = cast("dict[str, Any]", handler(self))
+        if self.expected_identity is None:
+            data.pop("expected_identity", None)
+        return data
 
 
 class ContextNamespaceV1(_Wire):

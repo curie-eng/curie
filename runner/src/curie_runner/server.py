@@ -57,7 +57,10 @@ from aci_protocol import (
 )
 from aiohttp import web
 from aiohttp.typedefs import Handler, Middleware
-from curie_telemetry import TRACEPARENT_STREAM_FIELD, extract_trace_context
+from curie_internal.turn_correlation import TURN_USAGE_FRAME
+from curie_telemetry import TRACEPARENT_STREAM_FIELD
+from opentelemetry.context import Context
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
 from pydantic import ValidationError
 
 from . import ui_evidence
@@ -427,8 +430,14 @@ async def _snapshot(request: web.Request) -> web.Response:
     if base_sha is None:
         return web.json_response({"error": _SNAPSHOT_REQUEST_REFUSAL}, status=400)
     try:
-        result = snapshotter(base_sha)
-        captured = await result if inspect.isawaitable(result) else result
+        if inspect.iscoroutinefunction(snapshotter):
+            captured = cast("WorkspaceSnapshot", await snapshotter(base_sha))
+        else:
+            # Synchronous snapshotters run git and workspace hashing off the event loop.
+            sync_result: WorkspaceSnapshot | Awaitable[WorkspaceSnapshot] = await asyncio.to_thread(
+                snapshotter, base_sha
+            )
+            captured = await sync_result if inspect.isawaitable(sync_result) else sync_result
     except WorkspaceSnapshotError as exc:
         return web.json_response({"error": str(exc)}, status=422)
     return web.json_response(captured.to_json())
@@ -592,7 +601,10 @@ async def _event(request: web.Request) -> web.StreamResponse:
     traceparent = request.headers.get(TRACEPARENT_STREAM_FIELD)
     if traceparent is not None:
         carrier[TRACEPARENT_STREAM_FIELD] = traceparent
-    parent = extract_trace_context(carrier)
+    tracestate = request.headers.get("tracestate")
+    if tracestate is not None:
+        carrier["tracestate"] = tracestate
+    parent = TraceContextTextMapPropagator().extract(carrier, context=Context())
     # The turn's deliberate progress capability (ADR 0130): two runner control
     # headers, like the admission one above, and never ACI fields.
     progress = ProgressCapability.from_headers(request.headers)
@@ -601,10 +613,15 @@ async def _event(request: web.Request) -> web.StreamResponse:
             frame, parent=parent, turn_epoch=turn_epoch,
             admission_required=admission_header == "wait",
             progress=progress,
+            turn_correlation=request.headers,
         )
     ) as stream:
         async for line in stream:
             await response.write(line.encode("utf-8"))
+        usage = runner.take_channel_usage()
+        if usage:
+            payload = {"type": TURN_USAGE_FRAME, **usage}
+            await response.write((json.dumps(payload, separators=(",", ":")) + "\n").encode())
     await response.write_eof()
     return response
 

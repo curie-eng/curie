@@ -240,12 +240,18 @@ def validate_patch(patch: bytes) -> bytes:
     return patch
 
 
+def _base_git_env() -> dict[str, str]:
+    """Scrubbed base environment shared across git calls within one snapshot run."""
+    return shell_and_hook_env(os.environ, extra=_GIT_ENV)
+
+
 def _git(
     repo: Path,
     *args: str,
     check: bool = True,
     stdin: bytes | IO[bytes] | None = None,
     env: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
     stdout: IO[bytes] | None = None,
     deadline: float | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
@@ -258,6 +264,10 @@ def _git(
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
             raise WorkspaceSnapshotError(_BUDGET)
+    if base_env is not None:
+        child_env: Mapping[str, str] = {**base_env, **env} if env else base_env
+    else:
+        child_env = shell_and_hook_env(os.environ, extra={**_GIT_ENV, **(env or {})})
     try:
         return subprocess.run(
             ["git", *_GIT_CONFIG, *args],
@@ -268,7 +278,7 @@ def _git(
             stderr=subprocess.PIPE,
             timeout=timeout,
             check=check,
-            env=shell_and_hook_env(os.environ, extra={**_GIT_ENV, **(env or {})}),
+            env=child_env,
         )
     except FileNotFoundError as exc:
         raise WorkspaceSnapshotError(
@@ -363,13 +373,19 @@ def _object_id(object_format: str, kind: bytes, data: bytes) -> str:
     return hashlib.new(object_format, header + data, usedforsecurity=False).hexdigest()
 
 
-def _verify_base(repo: Path, base_sha: str, *, deadline: float | None = None) -> str:
+def _verify_base(
+    repo: Path,
+    base_sha: str,
+    *,
+    deadline: float | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> str:
     """Return the object format once ``base_sha`` names a commit in the workspace."""
 
     if not isinstance(base_sha, str) or not _OID_RE.fullmatch(base_sha):
         raise WorkspaceSnapshotError("the prepared base commit is not a full lowercase object id")
     object_format = (
-        _git(repo, "rev-parse", "--show-object-format", deadline=deadline)
+        _git(repo, "rev-parse", "--show-object-format", base_env=base_env, deadline=deadline)
         .stdout.decode("ascii", errors="replace")
         .strip()
     )
@@ -385,6 +401,7 @@ def _verify_base(repo: Path, base_sha: str, *, deadline: float | None = None) ->
         "--end-of-options",
         f"{base_sha}^{{commit}}",
         check=False,
+        base_env=base_env,
         deadline=deadline,
     )
     if resolved.returncode != 0 or resolved.stdout.decode("ascii", errors="replace").strip() != (
@@ -394,8 +411,12 @@ def _verify_base(repo: Path, base_sha: str, *, deadline: float | None = None) ->
     return object_format
 
 
-def _head(repo: Path, length: int) -> str | None:
-    result = _git(repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False)
+def _head(
+    repo: Path, length: int, *, base_env: Mapping[str, str] | None = None
+) -> str | None:
+    result = _git(
+        repo, "rev-parse", "--verify", "--quiet", "HEAD", check=False, base_env=base_env
+    )
     head = result.stdout.decode("ascii", errors="replace").strip()
     if result.returncode != 0 or len(head) != length or not _OID_RE.fullmatch(head):
         return None
@@ -419,7 +440,14 @@ def _commit_parents(body: bytes, length: int) -> list[str]:
     return parents
 
 
-def _prove_descendant(repo: Path, head: str, base_sha: str, object_format: str) -> None:
+def _prove_descendant(
+    repo: Path,
+    head: str,
+    base_sha: str,
+    object_format: str,
+    *,
+    base_env: Mapping[str, str] | None = None,
+) -> None:
     """Refuse unless ``head`` is ``base_sha`` or a bounded local descendant of it.
 
     rev-list only proposes the commits. Their sizes, bodies and object ids are
@@ -437,6 +465,7 @@ def _prove_descendant(repo: Path, head: str, base_sha: str, object_format: str) 
         f"^{base_sha}",
         "--",
         check=False,
+        base_env=base_env,
     )
     if listed.returncode != 0:
         raise WorkspaceHistoryError(_NOT_DESCENDANT)
@@ -454,7 +483,9 @@ def _prove_descendant(repo: Path, head: str, base_sha: str, object_format: str) 
         raise WorkspaceHistoryError(_NOT_DESCENDANT)
 
     request = "".join(f"{commit}\n" for commit in commits).encode("ascii")
-    checked = _git(repo, "cat-file", "--batch-check", stdin=request).stdout.splitlines()
+    checked = _git(
+        repo, "cat-file", "--batch-check", stdin=request, base_env=base_env
+    ).stdout.splitlines()
     if len(checked) != len(commits):
         raise WorkspaceHistoryError(_UNREADABLE_HISTORY)
     sizes: list[int] = []
@@ -473,7 +504,7 @@ def _prove_descendant(repo: Path, head: str, base_sha: str, object_format: str) 
                 "the local history on top of the prepared base exceeds 1 MiB of commit objects"
             )
 
-    bodies = _git(repo, "cat-file", "--batch", stdin=request).stdout
+    bodies = _git(repo, "cat-file", "--batch", stdin=request, base_env=base_env).stdout
     known = set(commits)
     offset = 0
     for commit, size in zip(commits, sizes, strict=True):
@@ -495,12 +526,25 @@ def _prove_descendant(repo: Path, head: str, base_sha: str, object_format: str) 
 
 
 def _tree_entries(
-    repo: Path, base_sha: str, deadline: float | None = None
+    repo: Path,
+    base_sha: str,
+    deadline: float | None = None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> dict[bytes, tuple[str, str]]:
     """Every path of the prepared base's tree, as (mode, object id)."""
 
     entries: dict[bytes, tuple[str, str]] = {}
-    listed = _git(repo, "ls-tree", "-r", "-z", "--full-tree", base_sha, deadline=deadline)
+    listed = _git(
+        repo,
+        "ls-tree",
+        "-r",
+        "-z",
+        "--full-tree",
+        base_sha,
+        base_env=base_env,
+        deadline=deadline,
+    )
     for item in listed.stdout.split(b"\0"):
         if not item:
             continue
@@ -595,19 +639,53 @@ def _hash_file(parent_fd: int, name: bytes, object_format: str, deadline: float 
         os.close(fd)
 
 
-def _record(
-    root_fd: int, path: bytes, gitlink: str | None, object_format: str, deadline: float | None
+class _DirStack:
+    """Cached open-directory prefix stack with strict ``O_NOFOLLOW`` containment.
+
+    Iterating sorted candidate paths pushes and pops each directory at most once
+    while keeping open descriptors bounded to the maximum directory depth.
+    """
+
+    def __init__(self, root_fd: int) -> None:
+        self._root_fd = root_fd
+        self._stack: list[tuple[bytes, int]] = []
+
+    def open_parent(self, parts: list[bytes]) -> int | None:
+        common = 0
+        limit = min(len(self._stack), len(parts))
+        while common < limit and self._stack[common][0] == parts[common]:
+            common += 1
+        while len(self._stack) > common:
+            _, fd = self._stack.pop()
+            os.close(fd)
+        parent_fd = self._stack[-1][1] if self._stack else self._root_fd
+        for part in parts[common:]:
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return None
+                raise
+            self._stack.append((part, child))
+            parent_fd = child
+        return parent_fd
+
+    def close(self) -> None:
+        while self._stack:
+            _, fd = self._stack.pop()
+            os.close(fd)
+
+
+def _record_in_parent(
+    parent: int,
+    name: bytes,
+    path: bytes,
+    gitlink: str | None,
+    object_format: str,
+    deadline: float | None,
 ) -> _Record:
-    parts = path.split(b"/")
-    try:
-        parent = _open_parent(root_fd, parts[:-1])
-    except OSError as exc:
-        raise WorkspaceSnapshotError(
-            f"workspace path {_display(path)!r} could not be read"
-        ) from exc
-    if parent is None:
-        return ("absent",)
-    name = parts[-1]
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         if gitlink is not None and stat.S_ISDIR(info.st_mode):
@@ -629,8 +707,43 @@ def _record(
         raise WorkspaceSnapshotError(
             f"workspace path {_display(path)!r} could not be read"
         ) from exc
+
+
+def _record(
+    root_fd: int, path: bytes, gitlink: str | None, object_format: str, deadline: float | None
+) -> _Record:
+    parts = path.split(b"/")
+    try:
+        parent = _open_parent(root_fd, parts[:-1])
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"workspace path {_display(path)!r} could not be read"
+        ) from exc
+    if parent is None:
+        return ("absent",)
+    try:
+        return _record_in_parent(parent, parts[-1], path, gitlink, object_format, deadline)
     finally:
         os.close(parent)
+
+
+def _record_with_stack(
+    dir_stack: _DirStack,
+    path: bytes,
+    gitlink: str | None,
+    object_format: str,
+    deadline: float | None,
+) -> _Record:
+    parts = path.split(b"/")
+    try:
+        parent = dir_stack.open_parent(parts[:-1])
+    except OSError as exc:
+        raise WorkspaceSnapshotError(
+            f"workspace path {_display(path)!r} could not be read"
+        ) from exc
+    if parent is None:
+        return ("absent",)
+    return _record_in_parent(parent, parts[-1], path, gitlink, object_format, deadline)
 
 
 def _gitlink(
@@ -645,7 +758,12 @@ def _gitlink(
 
 
 def _observe(
-    repo: Path, base: Mapping[bytes, tuple[str, str]], object_format: str, deadline: float | None
+    repo: Path,
+    base: Mapping[bytes, tuple[str, str]],
+    object_format: str,
+    deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> _Observation:
     """Read every path of P's tree, the index with its flags and the untracked listing.
 
@@ -660,7 +778,9 @@ def _observe(
 
     index: dict[bytes, tuple[str, str]] = {}
     tags: dict[bytes, str] = {}
-    listed = _git(repo, "ls-files", "-s", "-v", "-z", deadline=deadline).stdout
+    listed = _git(
+        repo, "ls-files", "-s", "-v", "-z", base_env=base_env, deadline=deadline
+    ).stdout
     for item in listed.split(b"\0"):
         if not item:
             continue
@@ -676,7 +796,15 @@ def _observe(
         index[path] = (mode, oid)
         tags[path] = tag
     untracked: list[bytes] = []
-    others = _git(repo, "ls-files", "-z", "--others", "--exclude-standard", deadline=deadline)
+    others = _git(
+        repo,
+        "ls-files",
+        "-z",
+        "--others",
+        "--exclude-standard",
+        base_env=base_env,
+        deadline=deadline,
+    )
     for item in others.stdout.split(b"\0"):
         if not item:
             continue
@@ -693,11 +821,14 @@ def _observe(
         root_fd = os.open(repo, os.O_RDONLY | os.O_DIRECTORY)
     except OSError as exc:
         raise WorkspaceSnapshotError("managed workspace directory is missing") from exc
+    dir_stack = _DirStack(root_fd)
     try:
         records: dict[bytes, _Record] = {}
         for path in candidates:
             _check_deadline(deadline)
-            record = _record(root_fd, path, _gitlink(path, index, base), object_format, deadline)
+            record = _record_with_stack(
+                dir_stack, path, _gitlink(path, index, base), object_format, deadline
+            )
             kept = base.get(path)
             if (
                 record == _ABSENT
@@ -708,6 +839,7 @@ def _observe(
                 record = ("kept", *kept)
             records[path] = record
     finally:
+        dir_stack.close()
         os.close(root_fd)
     return _Observation(index=index, tags=tags, untracked=tuple(untracked), records=records)
 
@@ -751,7 +883,14 @@ def _regular_change(entries: tuple[tuple[str, str] | None, tuple[str, str] | Non
 
 
 def _write_symlink_blob(
-    repo: Path, path: bytes, oid: str, object_format: str, scratch: Path, deadline: float | None
+    repo: Path,
+    path: bytes,
+    oid: str,
+    object_format: str,
+    scratch: Path,
+    deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> None:
     """Write a changed symlink's target to the scratch store, so C's patch can show it."""
 
@@ -782,6 +921,7 @@ def _write_symlink_blob(
         "--stdin",
         stdin=target,
         env=_scratch_env(scratch),
+        base_env=base_env,
         deadline=deadline,
     )
     if written.stdout.decode("ascii", errors="replace").strip() != oid:
@@ -856,7 +996,12 @@ def _copy_file(fd: int, target: Path, object_format: str, deadline: float | None
 
 
 def _refuse_filters(
-    worktree: Path, paths: list[bytes], env: Mapping[str, str], deadline: float | None
+    worktree: Path,
+    paths: list[bytes],
+    env: Mapping[str, str],
+    deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> None:
     """Raise ``UnsupportedFilterError`` for a path with any ``filter`` attribute.
 
@@ -873,6 +1018,7 @@ def _refuse_filters(
         "--stdin",
         stdin=b"".join(path + b"\0" for path in paths),
         env=env,
+        base_env=base_env,
         deadline=deadline,
     ).stdout
     fields = listed.split(b"\0")
@@ -906,6 +1052,8 @@ def _clean_blobs(
     object_format: str,
     scratch: Path,
     deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """git's canonical clean form of each path's final bytes on disk, written to scratch.
 
@@ -958,7 +1106,14 @@ def _clean_blobs(
                 "its attributes the same way in a scratch work tree"
             )
     configured = _git(
-        repo, "config", "--path", "--get", "core.attributesFile", check=False, deadline=deadline
+        repo,
+        "config",
+        "--path",
+        "--get",
+        "core.attributesFile",
+        check=False,
+        base_env=base_env,
+        deadline=deadline,
     )
     if configured.returncode == 0:
         attributes_file = configured.stdout.removesuffix(b"\n")
@@ -1011,7 +1166,9 @@ def _clean_blobs(
     finally:
         os.close(root_fd)
     real_index = repo / os.fsdecode(
-        _git(repo, "rev-parse", "--git-path", "index", deadline=deadline).stdout.rstrip(b"\n")
+        _git(
+            repo, "rev-parse", "--git-path", "index", base_env=base_env, deadline=deadline
+        ).stdout.rstrip(b"\n")
     )
     clean_index = scratch / "clean-index"
     try:
@@ -1027,7 +1184,7 @@ def _clean_blobs(
         "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(real_objects),
         "GIT_LITERAL_PATHSPECS": "1",
     }
-    _refuse_filters(worktree, paths, env, deadline)
+    _refuse_filters(worktree, paths, env, deadline, base_env=base_env)
     # core.safecrlf only decides whether git refuses a conversion it would make;
     # git diff never refuses, so the candidate must not either.
     _git(
@@ -1040,10 +1197,13 @@ def _clean_blobs(
         "--pathspec-file-nul",
         stdin=b"".join(path + b"\0" for path in paths),
         env=env,
+        base_env=base_env,
         deadline=deadline,
     )
     staged: dict[bytes, str] = {}
-    listed = _git(worktree, "ls-files", "-s", "-z", env=env, deadline=deadline).stdout
+    listed = _git(
+        worktree, "ls-files", "-s", "-z", env=env, base_env=base_env, deadline=deadline
+    ).stdout
     for item in filter(None, listed.split(b"\0")):
         meta, separator, name = item.partition(b"\t")
         fields = meta.decode("ascii", errors="replace").split(" ")
@@ -1068,6 +1228,8 @@ def _write_tree(
     scratch: Path,
     real_objects: Path,
     deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> str:
     """Build tree C in the scratch index and object directory; its id.
 
@@ -1086,6 +1248,7 @@ def _write_tree(
             "--stdin-paths",
             stdin=b"".join(_stdin_path(path) + b"\n" for path in blobs),
             env=isolated,
+            base_env=base_env,
             deadline=deadline,
         ).stdout
         if printed.split() != [desired[path][1].encode("ascii") for path in blobs]:
@@ -1100,10 +1263,18 @@ def _write_tree(
             for path, (mode, oid) in sorted(desired.items())
         ),
         env=isolated,
+        base_env=base_env,
         deadline=deadline,
     )
     tree = (
-        _git(repo, "write-tree", "--missing-ok", env=isolated, deadline=deadline)
+        _git(
+            repo,
+            "write-tree",
+            "--missing-ok",
+            env=isolated,
+            base_env=base_env,
+            deadline=deadline,
+        )
         .stdout.decode("ascii", errors="replace")
         .strip()
     )
@@ -1121,6 +1292,7 @@ def _write_tree(
         tree,
         "--",
         env=with_base,
+        base_env=base_env,
         deadline=deadline,
     ).stdout
     if sorted(name for name in names.split(b"\0") if name) != changed:
@@ -1129,7 +1301,14 @@ def _write_tree(
 
 
 def _render_patch(
-    repo: Path, base_sha: str, tree: str, scratch: Path, real_objects: Path, deadline: float | None
+    repo: Path,
+    base_sha: str,
+    tree: str,
+    scratch: Path,
+    real_objects: Path,
+    deadline: float | None,
+    *,
+    base_env: Mapping[str, str] | None = None,
 ) -> bytes:
     """The binary patch from P to tree C, within ``MAX_PATCH_BYTES``."""
 
@@ -1154,6 +1333,7 @@ def _render_patch(
             tree,
             "--",
             env=with_base,
+            base_env=base_env,
             stdout=handle,
             deadline=deadline,
         )
@@ -1172,6 +1352,127 @@ class WorkspaceCandidate:
     # Changed paths whose change involves a symlink or a gitlink; C shows them,
     # and the publication capture refuses them.
     unpublishable: tuple[str, ...] = ()
+
+
+def _build_candidate(
+    workspace: str | Path,
+    base_sha: str,
+    *,
+    render_patch: bool = False,
+    deadline: float | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> WorkspaceCandidate:
+    repo = Path(workspace)
+    if not repo.is_dir():
+        raise WorkspaceSnapshotError("managed workspace directory is missing")
+    git_base_env = base_env if base_env is not None else _base_git_env()
+    object_format = _verify_base(repo, base_sha, deadline=deadline, base_env=git_base_env)
+    located = _git(
+        repo,
+        "rev-parse",
+        "--show-toplevel",
+        "--absolute-git-dir",
+        base_env=git_base_env,
+        deadline=deadline,
+    ).stdout.split(b"\n")
+    if len(located) != 3 or located[2] or not located[0] or not located[1]:
+        raise WorkspaceSnapshotError("managed workspace is not a git checkout")
+    if os.path.realpath(os.fsdecode(located[0])) != os.path.realpath(repo):
+        raise WorkspaceSnapshotError("managed workspace is not the root of its git checkout")
+    git_dir = os.fsdecode(located[1])
+    objects_path = (
+        _git(repo, "rev-parse", "--git-path", "objects", base_env=git_base_env, deadline=deadline)
+        .stdout.decode("utf-8", errors="surrogateescape")
+        .strip()
+    )
+    real_objects = (repo / objects_path).absolute()
+
+    base = _tree_entries(repo, base_sha, deadline, base_env=git_base_env)
+    first = _observe(repo, base, object_format, deadline, base_env=git_base_env)
+    scratch = Path(tempfile.mkdtemp(prefix="curie-snapshot-"))
+    try:
+        (scratch / "objects").mkdir()
+        desired = _desired_entries(first.records)
+        # A file git reads whose raw bytes are not P's entry publishes git's
+        # clean form of them; one equal to P's entry is unchanged as it is.
+        convert = [
+            path
+            for path, record in first.records.items()
+            if record[0] == "file"
+            and path in first.index
+            and first.index[path][0] != _GITLINK_MODE
+            and not _flagged(first.tags[path])
+            and base.get(path) != desired[path]
+        ]
+        if convert:
+            clean = _clean_blobs(
+                repo,
+                git_dir,
+                real_objects,
+                convert,
+                first.records,
+                object_format,
+                scratch,
+                deadline,
+                base_env=git_base_env,
+            )
+            for path, blob in zip(convert, clean, strict=True):
+                desired[path] = (desired[path][0], blob)
+        converted = set(convert)
+        changed = sorted(path for path in {*base, *desired} if base.get(path) != desired.get(path))
+        changed_paths = tuple(_candidate_path(path) for path in changed)
+        unpublishable = tuple(
+            text
+            for path, text in zip(changed, changed_paths, strict=True)
+            if not _regular_change((base.get(path), desired.get(path)))
+        )
+        for path in changed:
+            entry = desired.get(path)
+            if entry is not None and entry[0] == _SYMLINK_MODE:
+                _write_symlink_blob(
+                    repo,
+                    path,
+                    entry[1],
+                    object_format,
+                    scratch,
+                    deadline,
+                    base_env=git_base_env,
+                )
+        blobs = [
+            path for path in changed if first.records[path][0] == "file" and path not in converted
+        ]
+        tree = _write_tree(
+            repo,
+            base_sha,
+            desired,
+            blobs,
+            changed,
+            scratch,
+            real_objects,
+            deadline,
+            base_env=git_base_env,
+        )
+        patch = (
+            _render_patch(
+                repo, base_sha, tree, scratch, real_objects, deadline, base_env=git_base_env
+            )
+            if render_patch
+            else None
+        )
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    # Construction is several reads with no isolation between them. A write
+    # landing in between can change content the disclosed list omits, so
+    # observe again and refuse a moved workspace.
+    if _observe(repo, base, object_format, deadline, base_env=git_base_env) != first:
+        raise WorkspaceSnapshotError(_CHANGED)
+    return WorkspaceCandidate(
+        base_sha=base_sha,
+        tree=tree,
+        changed_paths=changed_paths,
+        patch=patch,
+        unpublishable=unpublishable,
+    )
 
 
 def build_candidate(
@@ -1203,90 +1504,7 @@ def build_candidate(
     check runs here.
     """
 
-    repo = Path(workspace)
-    if not repo.is_dir():
-        raise WorkspaceSnapshotError("managed workspace directory is missing")
-    object_format = _verify_base(repo, base_sha, deadline=deadline)
-    located = _git(
-        repo, "rev-parse", "--show-toplevel", "--absolute-git-dir", deadline=deadline
-    ).stdout.split(b"\n")
-    if len(located) != 3 or located[2] or not located[0] or not located[1]:
-        raise WorkspaceSnapshotError("managed workspace is not a git checkout")
-    if os.path.realpath(os.fsdecode(located[0])) != os.path.realpath(repo):
-        raise WorkspaceSnapshotError("managed workspace is not the root of its git checkout")
-    git_dir = os.fsdecode(located[1])
-    objects_path = (
-        _git(repo, "rev-parse", "--git-path", "objects", deadline=deadline)
-        .stdout.decode("utf-8", errors="surrogateescape")
-        .strip()
-    )
-    real_objects = (repo / objects_path).absolute()
-
-    base = _tree_entries(repo, base_sha, deadline)
-    first = _observe(repo, base, object_format, deadline)
-    scratch = Path(tempfile.mkdtemp(prefix="curie-snapshot-"))
-    try:
-        (scratch / "objects").mkdir()
-        desired = _desired_entries(first.records)
-        # A file git reads whose raw bytes are not P's entry publishes git's
-        # clean form of them; one equal to P's entry is unchanged as it is.
-        convert = [
-            path
-            for path, record in first.records.items()
-            if record[0] == "file"
-            and path in first.index
-            and first.index[path][0] != _GITLINK_MODE
-            and not _flagged(first.tags[path])
-            and base.get(path) != desired[path]
-        ]
-        if convert:
-            clean = _clean_blobs(
-                repo,
-                git_dir,
-                real_objects,
-                convert,
-                first.records,
-                object_format,
-                scratch,
-                deadline,
-            )
-            for path, blob in zip(convert, clean, strict=True):
-                desired[path] = (desired[path][0], blob)
-        converted = set(convert)
-        changed = sorted(path for path in {*base, *desired} if base.get(path) != desired.get(path))
-        changed_paths = tuple(_candidate_path(path) for path in changed)
-        unpublishable = tuple(
-            text
-            for path, text in zip(changed, changed_paths, strict=True)
-            if not _regular_change((base.get(path), desired.get(path)))
-        )
-        for path in changed:
-            entry = desired.get(path)
-            if entry is not None and entry[0] == _SYMLINK_MODE:
-                _write_symlink_blob(repo, path, entry[1], object_format, scratch, deadline)
-        blobs = [
-            path for path in changed if first.records[path][0] == "file" and path not in converted
-        ]
-        tree = _write_tree(repo, base_sha, desired, blobs, changed, scratch, real_objects, deadline)
-        patch = (
-            _render_patch(repo, base_sha, tree, scratch, real_objects, deadline)
-            if render_patch
-            else None
-        )
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    # Construction is several reads with no isolation between them. A write
-    # landing in between can change content the disclosed list omits, so
-    # observe again and refuse a moved workspace.
-    if _observe(repo, base, object_format, deadline) != first:
-        raise WorkspaceSnapshotError(_CHANGED)
-    return WorkspaceCandidate(
-        base_sha=base_sha,
-        tree=tree,
-        changed_paths=changed_paths,
-        patch=patch,
-        unpublishable=unpublishable,
-    )
+    return _build_candidate(workspace, base_sha, render_patch=render_patch, deadline=deadline)
 
 
 def capture_workspace_snapshot(
@@ -1317,11 +1535,12 @@ def capture_workspace_snapshot(
     repo = Path(workspace)
     if not repo.is_dir():
         raise WorkspaceSnapshotError("managed workspace directory is missing")
-    inside = _git(repo, "rev-parse", "--is-inside-work-tree").stdout.strip()
+    base_env = _base_git_env()
+    inside = _git(repo, "rev-parse", "--is-inside-work-tree", base_env=base_env).stdout.strip()
     if inside != b"true":
         raise WorkspaceSnapshotError("managed workspace is not a git checkout")
 
-    origin = _git(repo, "remote", "get-url", "origin").stdout.decode().strip()
+    origin = _git(repo, "remote", "get-url", "origin", base_env=base_env).stdout.decode().strip()
     actual_repo = _canonical_repo(
         origin, trusted_origin=trusted_origin, repository_path=repository_path
     )
@@ -1332,15 +1551,15 @@ def capture_workspace_snapshot(
             f"workspace repository {actual_repo!r} does not match configured repository"
         )
 
-    object_format = _verify_base(repo, base_sha)
-    head = _head(repo, len(base_sha))
+    object_format = _verify_base(repo, base_sha, base_env=base_env)
+    head = _head(repo, len(base_sha), base_env=base_env)
     if head is None:
         raise WorkspaceHistoryError(_NOT_DESCENDANT)
-    _prove_descendant(repo, head, base_sha, object_format)
+    _prove_descendant(repo, head, base_sha, object_format, base_env=base_env)
 
-    candidate = build_candidate(repo, base_sha, render_patch=True)
+    candidate = _build_candidate(repo, base_sha, render_patch=True, base_env=base_env)
     # HEAD must not have moved while C was built.
-    if _head(repo, len(base_sha)) != head:
+    if _head(repo, len(base_sha), base_env=base_env) != head:
         raise WorkspaceSnapshotError(_CHANGED)
     if candidate.unpublishable:
         raise WorkspaceSnapshotError(

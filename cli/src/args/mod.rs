@@ -519,6 +519,46 @@ impl<C: clap::Args> ActionsCommand<C> {
     }
 }
 
+/// Co-worker teams administration verbs, shared by `local` and `cluster`
+/// (ADR 0307). `C` is the tier's connection flags, carried on each leaf so
+/// they parse after the verb's own arguments.
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum CoworkerTeamsCommand<C: clap::Args> {
+    /// Run one-shot legacy reconciliation and Phase 2 work-item backfill
+    /// (`POST /coworker-teams/backfill`), looping until `remaining == 0`.
+    Backfill {
+        /// Maximum work items processed per API batch (1 to 2000).
+        #[arg(
+            long,
+            default_value_t = commands::DEFAULT_BACKFILL_BATCH_SIZE,
+            value_name = "N",
+            value_parser = clap::value_parser!(u32).range(1..=commands::MAX_BACKFILL_BATCH_SIZE as i64)
+        )]
+        batch_size: u32,
+        /// Print the backfill plan and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        conn: C,
+    },
+}
+
+impl<C: clap::Args> CoworkerTeamsCommand<C> {
+    /// The leaf's connection flags.
+    pub(crate) fn conn(&self) -> &C {
+        match self {
+            CoworkerTeamsCommand::Backfill { conn, .. } => conn,
+        }
+    }
+
+    /// The leaf's connection flags, mutably.
+    pub(crate) fn conn_mut(&mut self) -> &mut C {
+        match self {
+            CoworkerTeamsCommand::Backfill { conn, .. } => conn,
+        }
+    }
+}
+
 /// The CAS flags every remediation policy write carries.
 #[derive(Args, Debug, Clone)]
 pub(crate) struct RemediationPolicyWriteArgs {
@@ -1126,7 +1166,8 @@ pub(crate) enum Command {
         #[arg(long, global = true, value_name = "NAME")]
         context: Option<String>,
     },
-    /// Set up a Software Factory or install its local skills.
+    /// Set up a software development co-worker or install its local skills.
+    #[command(visible_alias = "software")]
     Factory {
         #[command(subcommand)]
         action: FactoryAction,
@@ -1546,6 +1587,11 @@ pub(crate) enum FactoryAction {
         /// Kind cluster name used only when no kube context is targeted.
         #[arg(long, default_value = curie::factory_quickstart::DEFAULT_KIND_NAME)]
         kind_name: String,
+        /// Local cluster provider to create when no kube context is targeted.
+        /// Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and
+        /// valid /proc/mounts), k3d if installed, and kind otherwise.
+        #[arg(long, value_enum)]
+        cluster_provider: Option<curie::factory_quickstart::ClusterProvider>,
         /// Model id installed by cluster up. Defaults to Claude Sonnet for
         /// Anthropic credentials, or GLM Flash for OpenRouter credentials.
         #[arg(long)]
@@ -1591,11 +1637,13 @@ pub(crate) enum FactoryAction {
         /// jira-cloud.
         #[arg(long, value_enum, value_name = "KIND", default_value = "github")]
         code_host: curie::factory_quickstart::CodeHostKind,
-        /// Tracker the factory takes issues from: github, gitlab, or
-        /// jira-cloud with --code-host github, bitbucket-cloud or bitbucket-dc.
+        /// Tracker the factory takes issues from: github, gitlab, jira-cloud
+        /// with --code-host github, bitbucket-cloud or bitbucket-dc, or linear
+        /// with --code-host github.
         #[arg(long, value_enum, value_name = "KIND", default_value = "github")]
         tracker: curie::factory_quickstart::TrackerKind,
-        /// Base URL of a non-GitHub forge. Refused for github.
+        /// Base URL of a non-GitHub forge. For linear, the GraphQL endpoint,
+        /// default https://api.linear.app/graphql. Refused for github.
         #[arg(long, value_name = "URL")]
         forge_url: Option<String>,
         /// File holding a non-GitHub forge's access token. The path is passed
@@ -1614,8 +1662,8 @@ pub(crate) enum FactoryAction {
         /// github.
         #[arg(long, value_name = "EMAIL")]
         forge_username: Option<String>,
-        /// Jira accountId allowed to start work (repeatable). Refused for
-        /// github.
+        /// Jira accountId or Linear user id allowed to start work
+        /// (repeatable). Refused for github.
         #[arg(long = "start-account", value_name = "ACCOUNT")]
         start_accounts: Vec<String>,
         /// Jira groupId whose members may start work. Refused for github.

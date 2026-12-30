@@ -76,6 +76,9 @@ from approver_ticket_support import ticket_case as ticket_case
 from fastapi.testclient import TestClient
 from sqlalchemy.exc import IntegrityError
 
+from apps.api.tests.test_channel_source_authenticator import external_source as external_source
+from apps.api.tests.test_source_ticket_provenance import source_routes
+
 REGISTERED = "approver_ticket.registered"
 REPLACED = "approver_ticket.replaced"
 REMOVED = "approver_ticket.removed"
@@ -142,6 +145,38 @@ def test_registration_pins_the_approver_role_and_defaults_exclusion(
     for value in (ROUTE, KEY_ID, CONNECTOR, TOOL):
         assert value in details, details
     assert public_key_text(case.key) not in json.dumps(ticket_events(scope["tenant"]))
+
+
+def test_external_invocation_receiver_cannot_register_approval_authority(
+    external_source: SimpleNamespace,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-33 REQUEST-APPROVAL-1."""
+    case = external_source
+    agent = case.scope["agent"]
+    case.key = selector_key()
+    with TestClient(case.app_for()) as invocation_only:
+        prepare(invocation_only, case.scope)
+        version = case.scope["config_version"]
+        selector = route_map(case.scope["address"], ticket=registration(
+            case.key, case.scope["role_version"],
+        ))
+        proposals = {
+            "approver_ticket": selector,
+            "source_ticket_signer": source_routes(case),
+        }
+        before = agent_state(agent)
+        for routes in proposals.values():
+            refused = write_routes(invocation_only, agent, routes, expected=version)
+            assert refused.status_code == 422
+            assert refused.json()["detail"]["code"] == "approver_ticket_requires_http_identity"
+            assert agent_state(agent) == before
+
+    with TestClient(case.app_for(include_slack=True)) as approval_capable:
+        for field, routes in proposals.items():
+            written = write_routes(approval_capable, agent, routes, expected=version)
+            assert written.status_code == 200, written.text
+            version = written.json()[CONFIG_VERSION]
+            assert written.json()["approval_routes"][ROUTE][field]["key_id"] == KEY_ID
 
 
 def test_selector_writes_need_the_current_configuration_version(

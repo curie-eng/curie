@@ -15,15 +15,21 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, cast
 
 from curie_connector_auth import ProofRefused
+from curie_connector_auth._wire import Scope
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
-from .. import connector_redemption
+from .. import (
+    connector_attachment_uploads,
+    connector_grant_status,
+    connector_redemption,
+    connector_withdrawal,
+)
 from ..__main__ import TLS_LISTENER_SCOPE_KEY
 from ..auth import require_internal_worker_token
 from ..config import Settings, get_settings
@@ -49,14 +55,20 @@ from ..models import Agent, Approval, ApprovalStatus, HostedConnectorRegistratio
 from ..schemas.connectors import (
     ApprovalGrantRegistered,
     ApprovalGrantRegistration,
+    ApprovalGrantStatusRequest,
+    ApprovalGrantStatusResponse,
     ApprovalRedemptionRequest,
     ApprovalRedemptionResponse,
     ApprovalStatusRequest,
     ApprovalStatusResponse,
+    ApprovalWithdrawalRequest,
+    ApprovalWithdrawalResponse,
+    ConnectorStateTokenOut,
     PeerExchangeRequest,
     WorkloadExchangeRequest,
     WorkloadExchangeResponse,
 )
+from . import state as state_router
 
 router = APIRouter(prefix="/v1/connector-proofs", tags=["connector proofs"])
 internal_router = APIRouter(
@@ -173,6 +185,7 @@ ProxyAuthDep = Annotated[_AuthenticatedProxy, Depends(_authenticate_connector_pr
 @router.post("/exchange", response_model=WorkloadExchangeResponse)
 async def exchange_workload_proof(
     data: WorkloadExchangeRequest,
+    request: Request,
     proxy: ProxyAuthDep,
     session: SessionDep,
     response: Response,
@@ -189,9 +202,12 @@ async def exchange_workload_proof(
             detail="wrong_audience",
             headers={"Cache-Control": "no-store"},
         )
-    # ADR 0297: an MCP token carries no body digest; an upload token always
-    # carries the digest of the exact bytes the proxy spooled.
-    if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
+    scope = data.scope
+    if (scope, data.body_sha256 is None) not in (
+        ("mcp", True),
+        ("upload", False),
+        ("attachment_upload", False),
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="binding_mismatch",
@@ -213,12 +229,13 @@ async def exchange_workload_proof(
         )
 
     try:
-        if data.scope == "upload":
+        if scope in ("upload", "attachment_upload"):
             verified_caller = verify_upload_token(
                 caller_proxy.public_keys,
                 data.caller_token,
                 connector=registration.connector,
                 now=proxy.now,
+                require_attachment=scope == "attachment_upload",
             )
         else:
             verified_caller = verify_caller_token(
@@ -237,7 +254,9 @@ async def exchange_workload_proof(
             headers={"Cache-Control": "no-store"},
         ) from None
 
-    owning_agent = await crud_agents.get_agent(session, registration.agent_id)
+    owning_agent = await crud_agents.get_agent(
+        session, registration.agent_id, tenant_id=registration.tenant_id
+    )
     if owning_agent is None or owning_agent.tenant_id != registration.tenant_id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -259,7 +278,9 @@ async def exchange_workload_proof(
     caller_agent = (
         owning_agent
         if verified_caller.agent == owning_agent.name
-        else await crud_agents.get_agent_by_name(session, verified_caller.agent)
+        else await crud_agents.get_agent_by_name(
+            session, verified_caller.agent, tenant_id=registration.tenant_id
+        )
     )
     if caller_agent is None or caller_agent.tenant_id != registration.tenant_id:
         raise HTTPException(
@@ -268,12 +289,25 @@ async def exchange_workload_proof(
             headers={"Cache-Control": "no-store"},
         )
 
+    if scope == "attachment_upload":
+        assert data.body_sha256 is not None
+        try:
+            await connector_attachment_uploads.require_verified_attachment(
+                request.app.state.valkey,
+                session,
+                agent_id=caller_agent.id,
+                claim=verified_caller.claim,
+                digest=data.body_sha256,
+            )
+        except ProofRefused as exc:
+            raise _refused(exc.code) from None
+
     try:
         signed = proxy.signer.mint_workload(
             tenant_id=registration.tenant_id,
             audience=expected_connector_aud,
             subject=agent_subject(registration.tenant_id, caller_agent.id),
-            scope="upload" if data.scope == "upload" else "mcp",
+            scope=cast(Scope, scope),
             body_sha256=data.body_sha256,
             parent_exp=verified_caller.exp,
         )
@@ -310,6 +344,18 @@ def _peer_unauthorized() -> HTTPException:
     )
 
 
+def _extract_peer_credential_digest(request: Request) -> str:
+    """Extract and digest ``Authorization: Bearer`` after verifying HTTPS."""
+    _require_https(request)
+    values = request.headers.getlist("Authorization")
+    if len(values) != 1 or not values[0].startswith(_BEARER_PREFIX):
+        raise _peer_unauthorized()
+    try:
+        return peer_credential_sha256(values[0][len(_BEARER_PREFIX) :])
+    except ValueError:
+        raise _peer_unauthorized() from None
+
+
 async def _authenticate_peer_caller(
     request: Request, session: SessionDep
 ) -> HostedConnectorRegistration:
@@ -318,14 +364,7 @@ async def _authenticate_peer_caller(
     Refuses cleartext HTTP with 403 ``https_required`` and a missing, repeated,
     malformed or unknown bearer with 401 before any body parsing.
     """
-    _require_https(request)
-    values = request.headers.getlist("Authorization")
-    if len(values) != 1 or not values[0].startswith(_BEARER_PREFIX):
-        raise _peer_unauthorized()
-    try:
-        digest = peer_credential_sha256(values[0][len(_BEARER_PREFIX) :])
-    except ValueError:
-        raise _peer_unauthorized() from None
+    digest = _extract_peer_credential_digest(request)
     caller = await crud_hosted_connectors.get_registration_by_peer_credential(session, digest)
     if caller is None:
         raise _peer_unauthorized()
@@ -333,6 +372,53 @@ async def _authenticate_peer_caller(
 
 
 PeerCallerDep = Annotated[HostedConnectorRegistration, Depends(_authenticate_peer_caller)]
+
+
+@router.post("/state-token", response_model=ConnectorStateTokenOut)
+async def refresh_connector_state_token(
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> ConnectorStateTokenOut:
+    """Self-refresh a 1-hour ``state.connector`` token using the connector's peer credential.
+
+    Amends ADR 0297 per ADR 0311: requires verified HTTPS and ``Authorization: Bearer``
+    matching ``HostedConnectorRegistration.peer_credential_sha256``, locks the registration
+    row with ``FOR UPDATE`` + ``populate_existing`` before re-checking the digest, effective
+    proof requirement, and active hosted admission (``admitted_agents is not None``), and
+    mints a short-lived token bound to the locked row's ``state_token_generation``.
+    """
+    digest = _extract_peer_credential_digest(request)
+    caller = await crud_hosted_connectors.get_registration_by_peer_credential(session, digest)
+    if caller is None:
+        raise _peer_unauthorized()
+    row = await crud_hosted_connectors.lock_registration_by_id(session, caller.id)
+    if row is None or row.peer_credential_sha256 != digest:
+        raise _peer_unauthorized()
+    settings = get_settings()
+    if not (settings.connector_proof_required or row.proof_required) or row.admitted_agents is None:
+        raise _refused("binding_mismatch")
+    token, credential_id, exp = state_router.mint_connector_state_token(
+        api_key=settings.api_key,
+        agent_id=row.agent_id,
+        connector=row.connector,
+        registration_id=row.id,
+        generation=row.state_token_generation,
+        ttl_s=state_router.CONNECTOR_STATE_SELF_REFRESH_TTL_S,
+    )
+    out = ConnectorStateTokenOut(
+        token=token,
+        credential_id=credential_id,
+        agent_id=row.agent_id,
+        connector=row.connector,
+        registration_id=row.id,
+        namespace=state_router.connector_namespace(row.connector),
+        generation=row.state_token_generation,
+        expires_at=datetime.fromtimestamp(exp, tz=UTC),
+    )
+    await session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return out
 
 
 @router.post("/peer-exchange", response_model=WorkloadExchangeResponse)
@@ -368,7 +454,7 @@ async def exchange_peer_workload_proof(
         raise _refused(exc.code) from None
     # A direct agent token only: a peer token (``act`` set) is never exchanged
     # again, and its subject is a connector, not an agent.
-    if parent.act is not None:
+    if parent.act is not None or parent.scope == "attachment_upload":
         raise _refused("binding_mismatch")
     if (data.scope, data.body_sha256 is None) not in (("mcp", True), ("upload", False)):
         raise _refused("binding_mismatch")
@@ -432,7 +518,7 @@ async def _origin_agent(session: SessionDep, subject: str, tenant_id: uuid.UUID)
         agent_id = uuid.UUID(subject.removeprefix(prefix))
     except ValueError:
         return None
-    agent = await crud_agents.get_agent(session, agent_id)
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None or agent.tenant_id != tenant_id:
         return None
     return agent
@@ -444,7 +530,7 @@ async def _admitted_at(
     """Whether the receiving connector's admission list names ``agent_name``."""
     if target.admitted_agents is not None:
         return agent_name in target.admitted_agents
-    owner = await crud_agents.get_agent(session, target.agent_id)
+    owner = await crud_agents.get_agent(session, target.agent_id, tenant_id=target.tenant_id)
     return owner is not None and owner.name == agent_name
 
 
@@ -490,7 +576,12 @@ async def redeem_approval_proof(
 
 
 _TERMINAL_STATUSES = frozenset(
-    {ApprovalStatus.approved, ApprovalStatus.rejected, ApprovalStatus.expired}
+    {
+        ApprovalStatus.approved,
+        ApprovalStatus.rejected,
+        ApprovalStatus.expired,
+        ApprovalStatus.withdrawn,
+    }
 )
 
 
@@ -552,6 +643,77 @@ async def read_approval_status(
         status=ApprovalStatus(stored).value,
         terminal=True,
         resolved_at=resolved_at.replace(tzinfo=UTC) if resolved_at is not None else None,
+    )
+
+
+@router.post("/approval-withdrawal", response_model=ApprovalWithdrawalResponse)
+async def withdraw_approval(
+    data: ApprovalWithdrawalRequest,
+    proxy: ProxyAuthDep,
+    request: Request,
+    response: Response,
+) -> ApprovalWithdrawalResponse:
+    """Settle the pending approval this connector's preparation ticket created.
+
+    Authenticated with the registration's proxy assertion. The body repeats the
+    ticket's tenant, agent and connector and names its nonce. An identical retry
+    after a lost response answers the same committed withdrawal again. Another
+    terminal outcome is 409 with its ``status``; nothing is ever overwritten.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        withdrawal = await connector_withdrawal.withdraw_connector_approval(
+            request.app.state, proxy.registration, data,
+        )
+    except connector_withdrawal.ConnectorApprovalRefused as refused:
+        raise _approval_refused(refused) from None
+    approval = withdrawal.approval
+    if withdrawal.settled:
+        await connector_withdrawal.publish_withdrawal_wake(request.app.state, approval)
+    assert approval.resolved_at is not None
+    return ApprovalWithdrawalResponse(status="withdrawn", resolved_at=approval.resolved_at)
+
+
+@router.post("/approval-grant-status", response_model=ApprovalGrantStatusResponse)
+async def report_approval_grant_status(
+    data: ApprovalGrantStatusRequest,
+    proxy: ProxyAuthDep,
+    request: Request,
+    response: Response,
+) -> ApprovalGrantStatusResponse:
+    """Report a grant transition of the approved request this connector's ticket created.
+
+    Authenticated with the registration's proxy assertion; the body repeats the
+    ticket's tenant, agent and connector and names its nonce. Display-only: a
+    reply wire 1.6 binding is queued one status update, and a report identical
+    to any earlier report of the approval is already recorded and queues
+    nothing more. A request that is not approved
+    is 409 with its ``status``.
+    """
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        report = await connector_grant_status.record_grant_status(
+            request.app.state,
+            proxy.registration,
+            data,
+        )
+    except connector_withdrawal.ConnectorApprovalRefused as refused:
+        raise _approval_refused(refused) from None
+    return ApprovalGrantStatusResponse(
+        approval_state="approved",
+        grant_state=report.grant_state,
+        queued=report.queued,
+    )
+
+
+def _approval_refused(refused: connector_withdrawal.ConnectorApprovalRefused) -> HTTPException:
+    detail: str | dict[str, str] = refused.code
+    if refused.status is not None:
+        detail = {"code": refused.code, "status": refused.status}
+    return HTTPException(
+        status_code=refused.http_status,
+        detail=detail,
+        headers={"Cache-Control": "no-store"},
     )
 
 

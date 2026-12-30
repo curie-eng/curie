@@ -143,14 +143,14 @@ describe("WiredFactoryAutonomy", () => {
     expect(screen.getByTestId("factory-autonomy-version")).toHaveTextContent("version 3");
   });
 
-  it("shows an inheriting workflow at the factory default's level, marked inherited", async () => {
+  it("shows an inheriting workflow at the coworker default's level, marked inherited", async () => {
     renderPanel();
     await loaded();
     const select = screen.getByTestId("factory-autonomy-workflow-select-4242");
     expect(select).toHaveValue("inherit");
-    expect(optionTexts(select)[0]).toBe("Inherit (factory default: Guided)");
+    expect(optionTexts(select)[0]).toBe("Inherit (coworker default: Guided)");
     expect(screen.getByTestId("factory-autonomy-workflow-effective-4242")).toHaveTextContent("Guided (inherited)");
-    expect(screen.getByText("Inherits Guided from the factory default")).toBeInTheDocument();
+    expect(screen.getByText("Inherits Guided from the coworker default")).toBeInTheDocument();
     expect(screen.getByText("acme/widgets")).toBeInTheDocument();
   });
 
@@ -160,7 +160,7 @@ describe("WiredFactoryAutonomy", () => {
     await loaded();
     expect(screen.getByTestId("factory-autonomy-workflow-select-4242")).toHaveValue("3");
     expect(screen.getByTestId("factory-autonomy-workflow-effective-4242")).toHaveTextContent("Trusted (explicit)");
-    expect(screen.queryByText(/from the factory default/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/from the coworker default/)).not.toBeInTheDocument();
   });
 
   it("saving an override sends exactly the identity, the override and the loaded version", async () => {
@@ -214,7 +214,7 @@ describe("WiredFactoryAutonomy", () => {
     expect(puts[0].body).toMatchObject({ override: "inherit", expected_version: 3 });
   });
 
-  it("saving the factory default sends the level and the loaded version", async () => {
+  it("saving the coworker default sends the level and the loaded version", async () => {
     putResponses.push(() =>
       jsonResponse(200, policy({ version: 4, default: { level: 3, updated_by: { id: "x", login: "erin" }, updated_at: DEFAULT_AT } })),
     );
@@ -227,7 +227,7 @@ describe("WiredFactoryAutonomy", () => {
     await waitFor(() => expect(puts).toHaveLength(1));
     expect(puts[0].url).toBe("/api/agents/a1/factory-autonomy/default");
     expect(puts[0].body).toEqual({ level: 3, expected_version: 3 });
-    expect(await screen.findByText("Factory default set to Trusted")).toBeInTheDocument();
+    expect(await screen.findByText("Coworker default set to Trusted")).toBeInTheDocument();
   });
 
   it("on 409 shows the conflict notice and replaces the stale selection with the current value", async () => {
@@ -273,7 +273,7 @@ describe("WiredFactoryAutonomy", () => {
 
   it("shows other refusals with their message", async () => {
     const refusal: FactoryAutonomyRefusal = {
-      detail: { code: "workflow_not_enrolled", message: "Workflow 4242 is not enrolled for this factory." },
+      detail: { code: "workflow_not_enrolled", message: "This workflow is not enrolled in the factory's autonomy policy. Enroll it first." },
     };
     putResponses.push(() => jsonResponse(404, refusal));
     renderPanel();
@@ -281,7 +281,7 @@ describe("WiredFactoryAutonomy", () => {
     await userEvent.selectOptions(screen.getByTestId("factory-autonomy-workflow-select-4242"), "3");
     await userEvent.click(screen.getByTestId("factory-autonomy-workflow-save-4242"));
     expect(await screen.findByTestId("factory-autonomy-workflow-error-4242")).toHaveTextContent(
-      "Could not save: Workflow 4242 is not enrolled for this factory.",
+      "Could not save: This workflow is not enrolled in the factory's autonomy policy. Enroll it first.",
     );
     expect(screen.queryByTestId("factory-autonomy-conflict")).not.toBeInTheDocument();
   });
@@ -380,7 +380,7 @@ describe("WiredFactoryAutonomy", () => {
     renderPanel();
     await loaded();
     const empty = screen.getByTestId("factory-autonomy-empty");
-    expect(empty).toHaveTextContent("No CI workflow is enrolled for this factory.");
+    expect(empty).toHaveTextContent("No CI workflow is enrolled for this coworker.");
     expect(
       within(empty).getByLabelText(
         "Copy command: curie cluster factory-autonomy --agent a1 --enroll --workflow-id '<workflow-id>' --repository-kind '<kind>' --repository-host '<host>' --repository-id '<project-id>' --repository-path '<owner/name>'",

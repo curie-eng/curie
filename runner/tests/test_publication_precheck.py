@@ -30,7 +30,7 @@ from claude_agent_sdk.types import (
 )
 from curie_runner import __main__ as boot
 from curie_runner.__main__ import build_runner
-from curie_runner.approval import ApprovalGate
+from curie_runner.approval import ApprovalGate, PublicationLedger
 from curie_runner.config import RunnerConfig
 from curie_runner.fake import FakeModelSession
 from curie_runner.harness.claude.approval import (
@@ -424,7 +424,7 @@ def test_snapshot_trusts_the_boot_env_code_host_and_deep_path(
 
 
 @pytest.mark.parametrize("body", [None, "", " \n\t"])
-def test_blank_body_refuses_before_snapshot_or_remote_read(
+def test_body_required_refuses_blank_body_before_snapshot_or_remote_read(
     tmp_path: Path,
     workspace: tuple[Path, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -446,6 +446,152 @@ def test_blank_body_refuses_before_snapshot_or_remote_read(
             frames = await _run(runner, model, _event(_context(head, url)))
             _assert_refusal(model, gate, frames, "body_required")
             assert calls == []
+
+    anyio.run(go)
+
+
+def test_body_schema_required_before_handler_runs() -> None:
+    """#6181: the MCP schema must require body before the handler can run."""
+
+    async def go() -> None:
+        ledger = PublicationLedger()
+        server = build_approval_server(
+            None, managed_workspace=False, publication_ledger=ledger
+        )
+        listed = server["instance"].get_request_handler("tools/list")
+        assert listed is not None
+        tools = (await listed.handler(None, mcp_types.PaginatedRequestParams())).model_dump()
+        publish = next(tool for tool in tools["tools"] if tool["name"] == "publish_changes")
+        assert publish["input_schema"]["required"] == ["title", "body"]
+        entry = server["instance"].get_request_handler("tools/call")
+        assert entry is not None
+        result = await entry.handler(
+            None,
+            mcp_types.CallToolRequestParams(
+                name="publish_changes",
+                arguments={"title": TITLE},
+            ),
+        )
+        payload = result.model_dump()
+        text = " ".join(
+            str(item.get("text") or "") for item in payload.get("content") or []
+        )
+        assert payload.get("is_error") is True
+        assert "Input validation error" in text
+        assert "'body' is a required property" in text
+        # The MCP schema rejects the omission before the handler runs.
+        assert ledger.refused is False
+
+    anyio.run(go)
+
+
+def test_body_required_omitted_rejected_at_mcp_boundary_blank_reaches_handler() -> None:
+    """#6181: presence is enforced by the schema; content stays the precheck's rule."""
+
+    async def go() -> None:
+        ledger = PublicationLedger()
+        server = build_approval_server(
+            None, managed_workspace=False, publication_ledger=ledger
+        )
+        entry = server["instance"].get_request_handler("tools/call")
+        assert entry is not None
+        omitted = await entry.handler(
+            None,
+            mcp_types.CallToolRequestParams(
+                name="publish_changes",
+                arguments={"title": TITLE},
+            ),
+        )
+        omitted_payload = omitted.model_dump()
+        omitted_text = " ".join(
+            str(item.get("text") or "")
+            for item in omitted_payload.get("content") or []
+        )
+        assert omitted_payload.get("is_error") is True
+        assert "Input validation error" in omitted_text
+        assert ledger.refused is False
+
+        # A present-but-blank body passes the schema and reaches the handler;
+        # the precheck (covered above) is what refuses the blank content.
+        blank = await entry.handler(
+            None,
+            mcp_types.CallToolRequestParams(
+                name="publish_changes",
+                arguments={"title": TITLE, "body": " \n\t"},
+            ),
+        )
+        blank_payload = blank.model_dump()
+        blank_text = " ".join(
+            str(item.get("text") or "") for item in blank_payload.get("content") or []
+        )
+        assert "Input validation error" not in blank_text
+        assert ledger.refused is True
+
+    anyio.run(go)
+
+
+def test_body_accepted_by_schema_and_precheck(
+    tmp_path: Path,
+    workspace: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#6181: a non-blank body passes both the MCP schema and the precheck."""
+
+    async def go() -> None:
+        repo, head = workspace
+        async with _api([(200, {"result": "metadata_changed"})]) as (url, calls):
+            runner = await _boot(tmp_path, repo, url, monkeypatch)
+            gate = runner._approval_gate
+            assert gate is not None
+            event = _event(_context(head, url))
+            gate.bind_publication_context(event.publication_context)
+            server = build_approval_server(gate, managed_workspace=True)
+            entry = server["instance"].get_request_handler("tools/call")
+            assert entry is not None
+
+            # Control: the same managed tool rejects an omitted body before
+            # recording anything.
+            omitted = await entry.handler(
+                None,
+                mcp_types.CallToolRequestParams(
+                    name="publish_changes",
+                    arguments={"title": TITLE},
+                ),
+            )
+            omitted_payload = omitted.model_dump()
+            omitted_text = " ".join(
+                str(item.get("text") or "")
+                for item in omitted_payload.get("content") or []
+            )
+            assert omitted_payload.get("is_error") is True
+            assert "Input validation error" in omitted_text
+            assert "'body' is a required property" in omitted_text
+            assert gate.publication_attempted is False
+            assert gate.pending_summary is None
+
+            proposal = {"title": TITLE, "body": BODY}
+            assert await gate.check_publication("bodyaccepted", proposal) is None
+            assert len(calls) == 1
+            assert calls[0]["body"]["proposed_title"] == TITLE
+            assert calls[0]["body"]["proposed_body"] == BODY
+
+            accepted = await entry.handler(
+                None,
+                mcp_types.CallToolRequestParams(
+                    name="publish_changes",
+                    arguments=proposal,
+                ),
+            )
+            accepted_payload = accepted.model_dump()
+            accepted_text = " ".join(
+                str(item.get("text") or "")
+                for item in accepted_payload.get("content") or []
+            )
+            assert accepted_payload.get("is_error") is not True
+            assert "Publication requested" in accepted_text
+            assert gate.publication_title == TITLE
+            assert gate.publication_body == BODY
+            assert gate.publication_attempted is True
 
     anyio.run(go)
 

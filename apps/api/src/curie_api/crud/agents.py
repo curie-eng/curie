@@ -1,7 +1,8 @@
 """Database access for agents."""
 
 import uuid
-from typing import Any
+from collections.abc import Iterable
+from typing import Any, Literal
 
 from sqlalchemy import (
     delete,
@@ -13,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from curie_api.schemas.agents import AgentCreate, HookPartitionConfig, SourceBindingConfig
+from curie_api.schemas.http_authority import HttpSelectionV1
 
 from .. import approver_tickets, identity_audit
 from ..approver_dm import dm_route
 from ..identity.http_invocation import (
     HttpInvocationRuntime,
     registered_binding_ids,
+    registered_external_source,
     tenant_selects_http_identity,
 )
 from ..models import (
@@ -30,10 +33,12 @@ from ..models import (
     Deployment,
     HostedConnectorRegistration,
     PublicationCandidateGroup,
+    TenantIdentityProvider,
     WorkItem,
     WorkspaceRecoveryGroup,
 )
 from ..publication_policy import PublicationPolicyConflict
+from . import channels as crud_channels
 
 # ADR 0272 decision 1 route-write refusal codes. @spec APPROVER-DM-1.
 APPROVER_DM_STATIC_ROUTE = "approver_dm_static_route"
@@ -60,10 +65,13 @@ async def refresh_with_channels(session: AsyncSession, agent: Agent) -> Agent:
     return agent
 
 
-async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
+async def create_agent(
+    session: AsyncSession, data: AgentCreate, *, tenant_id: uuid.UUID | None
+) -> Agent:
+    owner_tenant_id = tenant_id or DEFAULT_TENANT_ID
     agent = Agent(
         name=data.name,
-        tenant_id=DEFAULT_TENANT_ID,
+        tenant_id=owner_tenant_id,
         # Attached through the relationship rather than inserted separately, so
         # the agent row and its binding are one transaction: a unique-constraint
         # collision on either rolls BOTH back, and no agent is ever left behind
@@ -77,13 +85,14 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
         # singular); the rest arrive through `add_channel_binding`.
         channels=[
             AgentChannel(
-                tenant_id=DEFAULT_TENANT_ID,
+                tenant_id=owner_tenant_id,
                 kind=data.channel.kind,
                 address=data.channel.address,
                 endpoint=data.channel.endpoint,
                 adapter=data.channel.adapter,
                 # A tracker surface's label is set when it is bound (#4361).
                 trigger_label=data.channel.trigger_label,
+                reply_wire_version=data.channel.reply_wire_version,
             )
         ],
         repo_full_name=data.repo_full_name,
@@ -109,22 +118,48 @@ async def create_agent(session: AsyncSession, data: AgentCreate) -> Agent:
         publication_branch_prefix=data.publication_branch_prefix,
     )
     session.add(agent)
+    await session.flush()
+    await crud_channels.ensure_tracker_binding_team_in(
+        session, agent.id, data.channel.kind, data.channel.address
+    )
     return await refresh_with_channels(session, agent)
 
 
-async def list_agents(session: AsyncSession) -> list[Agent]:
+async def list_agents(
+    session: AsyncSession, *, tenant_id: uuid.UUID | None
+) -> list[Agent]:
     # `selectinload` explicitly, even though the relationship is already
     # lazy="selectin": the list path is the one where the per-row alternative is
     # correct AND unboundedly slow, so a hundred-agent install would pay a
     # hundred round trips to render one page.
-    result = await session.scalars(
-        select(Agent).options(selectinload(Agent.channels)).order_by(Agent.created_at)
-    )
+    tid = tenant_id
+    stmt = select(Agent).options(selectinload(Agent.channels)).order_by(Agent.created_at)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
+    result = await session.scalars(stmt)
     return list(result)
 
 
-async def get_agent(session: AsyncSession, agent_id: uuid.UUID) -> Agent | None:
-    return await session.get(Agent, agent_id)
+async def get_agent(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+) -> Agent | None:
+    tid = tenant_id
+    if tid is None:
+        return await session.get(Agent, agent_id)
+    agent: Agent | None = await session.scalar(
+        select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tid)
+    )
+    return agent
+
+
+async def get_agents_by_ids(
+    session: AsyncSession, agent_ids: Iterable[uuid.UUID]
+) -> dict[uuid.UUID, Agent]:
+    unique_ids = list(dict.fromkeys(agent_ids))
+    if not unique_ids:
+        return {}
+    result = await session.scalars(select(Agent).where(Agent.id.in_(unique_ids)))
+    return {agent.id: agent for agent in result}
 
 
 class RecoveryRetained(Exception):
@@ -135,8 +170,16 @@ class PublicationCandidatesRetained(Exception):
     pass
 
 
-async def delete_agent(session: AsyncSession, agent_id: uuid.UUID) -> None:
-    await session.scalar(select(Agent).where(Agent.id == agent_id).with_for_update())
+async def delete_agent(
+    session: AsyncSession, agent_id: uuid.UUID, *, tenant_id: uuid.UUID | None
+) -> bool:
+    tid = tenant_id
+    lock_stmt = select(Agent).where(Agent.id == agent_id)
+    if tid is not None:
+        lock_stmt = lock_stmt.where(Agent.tenant_id == tid)
+    locked = await session.scalar(lock_stmt.with_for_update())
+    if locked is None:
+        return False
     item_ids = list(await session.scalars(
         select(WorkItem.id).where(WorkItem.agent_id == agent_id)
         .order_by(WorkItem.id).with_for_update()
@@ -165,6 +208,7 @@ async def delete_agent(session: AsyncSession, agent_id: uuid.UUID) -> None:
     await session.execute(delete(AgentVersion).where(AgentVersion.agent_id == agent_id))
     await session.execute(delete(Agent).where(Agent.id == agent_id))
     await session.commit()
+    return True
 
 
 async def update_agent_model(session: AsyncSession, agent: Agent, model: str | None) -> Agent:
@@ -290,7 +334,9 @@ async def check_requester_identity_invariant(
                 "every registration first",
             )
         return
-    missing = await http_identity_shortfall(session, agent, runtime=runtime)
+    missing = await http_identity_shortfall(
+        session, agent, runtime=runtime, purpose="connector_requester",
+    )
     if missing is not None:
         raise RequesterIdentityRefused(
             REQUESTER_IDENTITY_REQUIRES_HTTP_IDENTITY,
@@ -299,7 +345,11 @@ async def check_requester_identity_invariant(
 
 
 async def http_identity_shortfall(
-    session: AsyncSession, agent: Agent, *, runtime: object
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    runtime: object,
+    purpose: Literal["connector_requester", "approval_separation", "approval_ticket"],
 ) -> str | None:
     """What the agent lacks for verified requester identity, or None.
 
@@ -308,20 +358,45 @@ async def http_identity_shortfall(
     approval route (ADR 0271 decision 6): the tenant's HTTP identity selection,
     and at least one of the agent's bindings listed in an operator receiver
     registration of the live runtime. Callers judge it inside the transaction
-    that holds the agent row lock and refuse with their own code.
+    that holds the agent row lock and refuse with their own code. The
+    connector flag can use a matching external invocation registration.
+    Approval separation requires an approval-capable receiver. For standalone
+    ticket registration, apply that receiver requirement only to agents with
+    an external source registration.
     """
 
-    if not await tenant_selects_http_identity(session, agent.tenant_id):
+    if purpose != "approval_ticket" and not await tenant_selects_http_identity(
+        session, agent.tenant_id,
+    ):
         return "the tenant's HTTP identity selection"
     registered = registered_binding_ids(runtime, agent.tenant_id)
-    bindings = await session.scalars(
-        select(AgentChannel.id).where(
+    bindings = (await session.scalars(
+        select(AgentChannel).where(
             AgentChannel.agent_id == agent.id, AgentChannel.tenant_id == agent.tenant_id
         )
-    )
-    if not any(str(binding) in registered for binding in bindings):
-        return "an operator receiver registration that lists one of this agent's bindings"
-    return None
+    )).all()
+    if any(str(binding.id) in registered for binding in bindings):
+        return None
+    if purpose == "approval_ticket" and not any(
+        registered_external_source(runtime, binding) is not None for binding in bindings
+    ):
+        return None
+    if purpose == "connector_requester":
+        selection = await session.scalar(select(TenantIdentityProvider.http_selection).where(
+            TenantIdentityProvider.tenant_id == agent.tenant_id,
+        ))
+        try:
+            authority = HttpSelectionV1.model_validate(selection)
+        except ValueError:
+            return "the tenant's active HTTP identity selection"
+        for binding in bindings:
+            source = registered_external_source(runtime, binding)
+            if (
+                source is not None and source.issuer == authority.issuer
+                and binding.endpoint is not None and binding.adapter is not None
+            ):
+                return None
+    return "an operator receiver registration that lists one of this agent's bindings"
 
 
 async def update_agent_connector_requester_identity(
@@ -513,10 +588,10 @@ async def update_agent_approval_routes(
     map carries any ``approver_ticket`` or ``separation`` key must send it,
     pins every registration's ceiling, bumps the version and writes one
     identity audit row per changed registration or exclusion, all in this one
-    commit. A written map holding static exclusion or an exemption on any
-    route, kept or newly enabled, also needs ``http_identity_shortfall`` to
-    find nothing missing against ``runtime``. The flag writer takes the same
-    row lock, so two writers that read one version cannot both commit. Writes
+    commit. Static exclusion and exemptions require an approval-capable
+    receiver. An external source registration also requires an
+    approval-capable receiver for ticket authority. The flag writer takes the
+    same row lock, so two writers that read one version cannot both commit. Writes
     with neither key keep the unversioned behavior and do not bump. Raises
     ``ApprovalRoutesRefused``.
     """
@@ -561,14 +636,27 @@ async def update_agent_approval_routes(
                 )
             except approver_tickets.ApproverTicketRefusal as exc:
                 raise ApprovalRoutesRefused(exc.status, exc.code, str(exc)) from None
-            if approver_tickets.separation_needs_http_identity(written):
-                missing = await http_identity_shortfall(session, locked, runtime=runtime)
+            ticket_authority = approver_tickets.has_ticket_authority(written)
+            separation_needs_receiver = approver_tickets.separation_needs_http_identity(written)
+            if ticket_authority or separation_needs_receiver:
+                missing = await http_identity_shortfall(
+                    session, locked, runtime=runtime,
+                    purpose=(
+                        "approval_separation" if separation_needs_receiver else "approval_ticket"
+                    ),
+                )
                 if missing is not None:
+                    if separation_needs_receiver:
+                        raise ApprovalRoutesRefused(
+                            422,
+                            approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
+                            "enabling requester exclusion or an exempt_group on an approval "
+                            f"route requires {missing}",
+                        )
                     raise ApprovalRoutesRefused(
                         422,
-                        approver_tickets.SEPARATION_REQUIRES_HTTP_IDENTITY,
-                        "enabling requester exclusion or an exempt_group on an approval "
-                        f"route requires {missing}",
+                        approver_tickets.TICKET_REQUIRES_HTTP_IDENTITY,
+                        f"registering approval ticket authority requires {missing}",
                     )
             locked.approval_routes = written or None
             locked.connector_requester_identity_version = current + 1
@@ -691,7 +779,12 @@ async def update_agent_deploy_notifications(
     return agent
 
 
-async def get_agents_by_repo(session: AsyncSession, repo_full_name: str) -> list[Agent]:
+async def get_agents_by_repo(
+    session: AsyncSession,
+    repo_full_name: str,
+    *,
+    tenant_id: uuid.UUID | None,
+) -> list[Agent]:
     """Every agent built from this repository (ADR-0091).
 
     One repository legitimately binds several agents -- a dev bot and a prod
@@ -700,9 +793,11 @@ async def get_agents_by_repo(session: AsyncSession, repo_full_name: str) -> list
     the same one every time rather than whatever the planner returned.
     """
 
-    result = await session.scalars(
-        select(Agent).where(Agent.repo_full_name == repo_full_name).order_by(Agent.name)
-    )
+    tid = tenant_id
+    stmt = select(Agent).where(Agent.repo_full_name == repo_full_name)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
+    result = await session.scalars(stmt.order_by(Agent.name))
     return list(result)
 
 
@@ -717,8 +812,14 @@ async def get_agents_by_repo_casefold(session: AsyncSession, repo_full_name: str
     return list(result)
 
 
-async def get_agent_by_name(session: AsyncSession, name: str) -> Agent | None:
-    agent: Agent | None = await session.scalar(select(Agent).where(Agent.name == name))
+async def get_agent_by_name(
+    session: AsyncSession, name: str, *, tenant_id: uuid.UUID | None
+) -> Agent | None:
+    tid = tenant_id
+    stmt = select(Agent).where(Agent.name == name)
+    if tid is not None:
+        stmt = stmt.where(Agent.tenant_id == tid)
+    agent: Agent | None = await session.scalar(stmt)
     return agent
 
 

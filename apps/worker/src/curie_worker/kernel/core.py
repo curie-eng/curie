@@ -118,9 +118,13 @@ class Kernel:
         publication_candidate_reader: CandidateReader | None = None,
         factory_steering: FactorySteeringClient | None = None,
         personal_execution: PersonalExecution | None = None,
+        record_channel_turns: bool = False,
     ) -> None:
         self._substrate = substrate
         self._runner = runner
+        # Ordinary Slack and mail turns publish a correlation id. Tests leave
+        # this off so a turn does not call the API.
+        self.record_channel_turns = record_channel_turns
         # Every outbound reply, including platform-authored drops, completion
         # events, escalations, and approval cards, crosses this one observed
         # seam. ``_ThrottledReply`` retains its decorator for direct callers;

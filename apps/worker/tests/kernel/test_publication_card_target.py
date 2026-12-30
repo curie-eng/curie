@@ -617,3 +617,90 @@ def test_publication_card_target_outbox_lends_the_slack_reply_identity(
     assert delivered.card is not None
     assert delivered.card.channel == "C0EXAMPLE2"
     assert delivered.card.adapter == "acme-named"
+
+
+def test_a_publication_card_that_cannot_be_delivered_owes_its_expired_status() -> None:
+    """ADR 0309: the worker's card exhaustion expires the approval, and on a reply
+    wire 1.6 route that expiry records its status update in the same transaction."""
+
+    endpoint = "http://adapter.example/reply"
+    stored = _StoredPublication(
+        conversation_id="conv-card-expiry",
+        workspace_conversation_id="conv-card-expiry",
+        dedupe_key=uuid.uuid4().hex,
+        author="U0EXAMPLE2",
+        summary="Publish the widget fix",
+        repo_full_name="example-org/widget",
+        base_sha="a" * 40,
+        reply_kind="email",
+        reply_channel=f"pub-{uuid.uuid4().hex[:8]}@example.test",
+        reply_placeholder="msg-pause-1",
+        reply_endpoint=endpoint,
+        reply_adapter="mail-example",
+        reply_identity=None,
+        route=None,
+        card_channel=None,
+    )
+
+    async def go() -> None:
+        engine = create_async_engine(
+            os.environ.get(
+                "TEST_DATABASE_URL", "postgresql+asyncpg://postgres:postgres@localhost:25432/postgres"
+            ),
+            poolclass=NullPool,
+        )
+        try:
+            await pg_connect_or_skip(engine)
+            seeded = await _seed(engine, stored)
+            binding_id = uuid.uuid4()
+            try:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        text(
+                            "INSERT INTO curie.agent_channels (id, agent_id, kind, address, "
+                            "endpoint, adapter, reply_wire_version) VALUES (:id, :agent, "
+                            "'email', :address, :endpoint, 'mail-example', '1.6')"
+                        ),
+                        {
+                            "id": binding_id, "agent": seeded.agent_id,
+                            "address": stored.reply_channel, "endpoint": endpoint,
+                        },
+                    )
+                store = PostgresPublicationStore(engine, schema="curie", lease_owner="card-expiry")
+                work = await store.claim_pending_card()
+                assert work is not None and work.publication_id == seeded.publication_id
+                await store.retry_card_delivery(
+                    seeded.publication_id, error="card target refused", permanent=True
+                )
+                async with engine.connect() as connection:
+                    status = (
+                        await connection.execute(
+                            text("SELECT status FROM curie.approvals WHERE id = :id"),
+                            {"id": seeded.approval_id},
+                        )
+                    ).scalar_one()
+                    rows = (
+                        await connection.execute(
+                            text(
+                                "SELECT sequence, status, payload FROM "
+                                "curie.approval_status_outbox WHERE approval_id = :id"
+                            ),
+                            {"id": seeded.approval_id},
+                        )
+                    ).all()
+                assert status == "expired"
+                [(sequence, row_status, payload)] = rows
+                assert (sequence, row_status) == (2, "pending")
+                assert payload["approval_state"] == "expired"
+                assert payload["approval_id"] == str(seeded.approval_id)
+                assert payload["approver_display_name"] is None
+            finally:
+                async with engine.begin() as connection:
+                    await connection.execute(
+                        text("DELETE FROM curie.agent_channels WHERE id = :id"), {"id": binding_id}
+                    )
+                await _unseed(engine, seeded)
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())

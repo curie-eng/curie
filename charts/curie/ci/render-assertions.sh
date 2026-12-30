@@ -802,6 +802,30 @@ check_runner_env "$CHART" "credentials + in-cluster inference" \
   --set inference.persistence.enabled=true \
   || fail "widened render carries a runner env name that is not a declared boot-env key."
 
+python3 - "$CHART" <<'PYEOF'
+import pathlib
+import subprocess
+import sys
+
+import yaml
+
+chart = pathlib.Path(sys.argv[1])
+reserved = yaml.safe_load((chart / "files/reserved-env.yaml").read_text())
+assert "CURIE_DEFAULT_MODEL" in reserved["api"], "API default model must be reserved against api.extraEnv"
+
+def api_model(*args):
+    rendered = subprocess.check_output(["helm", "template", "default-model-check", str(chart), *args], text=True)
+    deployments = [row for row in yaml.safe_load_all(rendered) if row and row.get("kind") == "Deployment" and row["metadata"]["name"].endswith("-api")]
+    assert len(deployments) == 1, deployments
+    env = deployments[0]["spec"]["template"]["spec"]["containers"][0]["env"]
+    return next((row["value"] for row in env if row["name"] == "CURIE_DEFAULT_MODEL"), None)
+
+assert api_model() is None, "fake-model default must not claim the configured real model"
+assert api_model("--set", "agentSandbox.runner.fakeModel=false", "--set", "agentSandbox.runner.model=example-real-model") == "example-real-model"
+assert api_model("--set", "inference.deploy=true", "--set", "inference.persistence.enabled=true") is not None
+print("  ok: API default model is reserved and follows the real runner selection")
+PYEOF
+
 echo "=== Assertion 7: negative control -- a misspelled runner env name FAILS ==="
 # Mandatory: an assert that has never been shown failing is not a pin. Mutate a
 # TEMP COPY of the chart (never the real template) and require the check to
@@ -3314,6 +3338,7 @@ CREDENTIAL = {
 GOOD_CI = {
     "required": {"key": "python", "paths": ["src/", "tests/"], "pendingKeyPrefix": "python/"},
     "metadataRerunKeys": ["check:pr-body", "status:lint"],
+    "delegatedProof": {"deepLabel": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }
 
 
@@ -3377,6 +3402,7 @@ def rendered_ci(ci):
 assert rendered_ci(GOOD_CI) == {
     "required": {"key": "python", "paths": ["src/", "tests/"], "pending_key_prefix": "python/"},
     "metadata_rerun_keys": ["check:pr-body", "status:lint"],
+    "delegated_proof": {"deep_label": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }, "factory repo ci must render as the snake_case CiPolicyConfig"
 
 retained = forges(yaml.safe_load_all(pathlib.Path(sys.argv[2]).read_text()))
@@ -3390,6 +3416,16 @@ def with_required(**changes):
             ci["required"].pop(key)
         else:
             ci["required"][key] = value
+    return ci
+
+
+def with_delegated(**changes):
+    ci = copy.deepcopy(GOOD_CI)
+    for key, value in changes.items():
+        if value is None:
+            ci["delegatedProof"].pop(key)
+        else:
+            ci["delegatedProof"][key] = value
     return ci
 
 
@@ -3407,6 +3443,16 @@ for bad, good, diagnostics in (
     (with_required(pendingKeyPrefix=""), GOOD_CI, ("pendingKeyPrefix",)),
     (dict(GOOD_CI, metadataRerunKeys="check:pr-body"), GOOD_CI, ("metadataRerunKeys",)),
     (dict(GOOD_CI, metadataRerunKeys=[1]), GOOD_CI, ("metadataRerunKeys",)),
+    (with_delegated(deepLabel=None), GOOD_CI, ("deepLabel",)),
+    (with_delegated(deepLabel=""), GOOD_CI, ("deepLabel",)),
+    (with_delegated(deepLabel="   "), GOOD_CI, ("deepLabel",)),
+    (with_delegated(jobs=None), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[1]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=[""]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=["   "]), GOOD_CI, ("jobs",)),
+    (with_delegated(jobs=["api tests", "api tests"]), GOOD_CI, ("jobs",)),
+    (with_delegated(extra=1), GOOD_CI, ("extra",)),
 ):
     rendered_ci(good)
     result = render(bad)

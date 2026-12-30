@@ -25,20 +25,43 @@ const numInput = {
 
 // ---- Cost panel: total + daily spend chart, honest empty state ----
 function CostPanel({ agentId }: { agentId: string }) {
-  const { data, loading, error } = useCost(agentId);
+  const [days, setDays] = useState(7);
+  const [start, setStart] = useState(() => new Date(Date.now() - 7 * 86_400_000).toISOString());
+  const { data, loading, error, refreshing, refetch } = useCost(agentId, { start });
+  const chooseDays = (next: number) => {
+    setDays(next);
+    setStart(new Date(Date.now() - next * 86_400_000).toISOString());
+  };
   return (
     <Card style={{ marginBottom: 16 }}>
-      <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 4 }}>Cost</div>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+        <div style={{ fontSize: 14, fontWeight: 500, marginRight: "auto" }}>Cost</div>
+        <label style={{ color: C.muted, fontSize: 12 }}>Period{" "}
+          <select aria-label="Cost period" value={days} onChange={(event) => chooseDays(Number(event.target.value))} style={{ background: C.input, border: "1px solid " + C.border, borderRadius: 6, color: C.text, padding: "5px 7px" }}>
+            <option value={7}>Last 7 days</option>
+            <option value={30}>Last 30 days</option>
+            <option value={90}>Last 90 days</option>
+          </select>
+        </label>
+        <Button label={refreshing ? "Refreshing…" : "Refresh cost"} size="sm" variant="ghost" disabled={loading || refreshing} onClick={refetch} />
+      </div>
       {loading ? (
         <Notice>Loading cost…</Notice>
       ) : error ? (
         <Notice>Could not load cost: {error}</Notice>
-      ) : !data ? null : data.total_usd === 0 ? (
+      ) : !data ? null : data.cost_known === false ? (
+        <div>
+          <div style={{ fontSize: 20, color: C.warn, marginBottom: 8 }} data-testid="cost-unknown">Cost unavailable</div>
+          <Notice>Usage was recorded, but the model price was unavailable for this period.</Notice>
+          <div style={{ fontSize: 11.5, color: C.muted, marginTop: 8 }} data-testid="cost-window">{data.start} → {data.end}</div>
+        </div>
+      ) : data.total_usd === 0 ? (
         <div>
           <div style={{ fontFamily: C.mono, fontSize: 28, color: C.text, marginBottom: 4 }} data-testid="cost-total">
             $0.00
           </div>
           <Notice>No spend recorded in this window yet.</Notice>
+          <div style={{ fontSize: 11.5, color: C.muted, marginTop: 8 }} data-testid="cost-window">{data.start} → {data.end}</div>
         </div>
       ) : (
         <div>
@@ -51,6 +74,7 @@ function CostPanel({ agentId }: { agentId: string }) {
           <div data-testid="cost-chart">
             <AreaChart data={data.points.map((p) => p.value)} color={C.brand} height={110} />
           </div>
+          <div style={{ fontSize: 11.5, color: C.muted, marginTop: 8 }} data-testid="cost-window">{data.start} → {data.end}</div>
         </div>
       )}
     </Card>
@@ -327,7 +351,15 @@ function KillPanel({ agentId }: { agentId: string }) {
 // because the L1 endpoints are per agent; a selector picks which agent. Keeps
 // the canon Cost aesthetic (dark cards, mono figures) rather than the fixture
 // fleet table.
-export function RealCost() {
+function CostPanels({ agentId }: { agentId: string }) {
+  return <>
+    <CostPanel key={`cost-${agentId}`} agentId={agentId} />
+    <BudgetPanel key={`budget-${agentId}`} agentId={agentId} />
+    <KillPanel key={`kill-${agentId}`} agentId={agentId} />
+  </>;
+}
+
+function SelectableCost() {
   const agents = useAgents(true);
   const [selected, setSelected] = useState<string>("");
 
@@ -363,9 +395,11 @@ export function RealCost() {
           ))}
         </select>
       </div>
-      <CostPanel key={`cost-${activeId}`} agentId={activeId} />
-      <BudgetPanel key={`budget-${activeId}`} agentId={activeId} />
-      <KillPanel key={`kill-${activeId}`} agentId={activeId} />
+      <CostPanels agentId={activeId} />
     </div>
   );
+}
+
+export function RealCost({ agentId }: { agentId?: string } = {}) {
+  return agentId ? <CostPanels agentId={agentId} /> : <SelectableCost />;
 }

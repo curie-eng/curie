@@ -199,7 +199,13 @@ async def retry_work_item(
     async def refuse(code: RetryRefusalCode, **facts: Any) -> RetryRefused:
         return await _refuse(session, code, work_item_id=work_item_id, actor=actor, **facts)
 
-    work_item = await lifecycle.lock_work_item(session, work_item_id)
+    if (
+        actor.kind == "console_session"
+        and (actor.subject or "").startswith("principal:")
+        and actor.tenant_id is None
+    ):
+        raise await refuse("not_found")
+    work_item = await lifecycle.lock_work_item(session, work_item_id, tenant_id=actor.tenant_id)
     if work_item is None:
         raise await refuse("not_found")
     digest = facts_sha256(work_item_id, body, actor)

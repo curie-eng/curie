@@ -803,8 +803,15 @@ print(json.dumps(graph))
         // Factory autonomy policy (ADR 0299) requires 0204.
         // Scheduled CI intake (ADR 0299) requires 0205.
         // Closure of decisions after binding removal requires 0208.
-        assert_eq!(candidate.schema_min, "0208");
-        assert_eq!(candidate.schema_head, "0208");
+        // Reply wire 1.5 opt-in reads require 0210.
+        // HTTP answer policy versioning requires 0211.
+        // Channel turn records require 0212.
+        // Co-worker teams and work types (ADR 0307) require 0213 and 0214.
+        // Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
+        // The Linear tracker kind requires 0216.
+        // Hosted connector state token generation (ADR 0311) requires 0217.
+        assert_eq!(candidate.schema_min, "0217");
+        assert_eq!(candidate.schema_head, "0217");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -894,7 +901,16 @@ print(json.dumps(graph))
         assert!(!live_in_window("0204", &current));
         assert!(!live_in_window("0205", &current));
         assert!(!live_in_window("0206", &current));
-        assert!(live_in_window("0208", &current));
+        assert!(!live_in_window("0208", &current));
+        assert!(!live_in_window("0209", &current));
+        assert!(!live_in_window("0210", &current));
+        assert!(!live_in_window("0211", &current));
+        assert!(!live_in_window("0212", &current));
+        assert!(!live_in_window("0213", &current));
+        assert!(!live_in_window("0214", &current));
+        assert!(!live_in_window("0215", &current));
+        assert!(!live_in_window("0216", &current));
+        assert!(live_in_window("0217", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

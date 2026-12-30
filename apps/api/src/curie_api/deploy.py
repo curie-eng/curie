@@ -10,10 +10,12 @@ import tempfile
 import uuid
 from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import plugin_format
+from plugin_format.deploy_targets import DeployTargetsFile
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
 
@@ -185,6 +187,26 @@ def _bound_clause(bound: Iterable[str]) -> str:
     return f"bound routes are {_quoted(names)}" if names else "this agent binds no approval routes"
 
 
+@dataclass(frozen=True)
+class ValidatedArchiveInspection:
+    """Result of one bounded extract + validate pass over a fresh archive."""
+
+    extension: str
+    content_type: str
+    targets: DeployTargetsFile | None
+    route_map: dict[str, str] | None
+
+
+@dataclass(frozen=True)
+class StoredBundleInspection:
+    """Result of one bounded extract pass over an already-stored archive."""
+
+    custody_reasons: tuple[str, ...]
+    retired_issues: tuple[plugin_format.ValidationIssue, ...]
+    route_map: dict[str, str] | None
+    targets: DeployTargetsFile | None = None
+
+
 def validate_archive(data: bytes, settings: Settings | None = None) -> tuple[str, str]:
     """Validate an archive's bytes. Returns (extension, content_type).
 
@@ -207,6 +229,38 @@ def validate_archive(data: bytes, settings: Settings | None = None) -> tuple[str
     if not result.valid:
         raise BundleInvalid([e.model_dump() for e in result.errors])
     return extension, content_type
+
+
+def validate_archive_for_gitflow(
+    data: bytes, settings: Settings | None = None
+) -> ValidatedArchiveInspection:
+    """Validate a freshly archived tree and read its routing metadata in one extract.
+
+    Produces the same validation outcome as ``validate_archive`` while reading
+    ``deploy.yaml`` and the effective approval route map from the same extracted
+    temp directory, avoiding two additional full extractions per git push.
+    """
+
+    settings = settings or get_settings()
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp)
+        extension, content_type, result = bundles.extract_and_validate(
+            data,
+            dest,
+            max_uncompressed_bytes=settings.bundle_max_uncompressed_bytes,
+            max_compression_ratio=settings.bundle_max_compression_ratio,
+            max_members=settings.bundle_max_members,
+        )
+        if not result.valid:
+            raise BundleInvalid([e.model_dump() for e in result.errors])
+        targets = bundles.read_deploy_targets(dest)
+        route_map = bundles.declared_approval_route_map(dest)
+    return ValidatedArchiveInspection(
+        extension=extension,
+        content_type=content_type,
+        targets=targets,
+        route_map=route_map,
+    )
 
 
 async def revalidate_stored_bundle(
@@ -294,6 +348,111 @@ async def check_stored_bundle_intake(
         raise BundleInvalid([issue.model_dump() for issue in retired])
 
 
+def _inspect_stored_bundle_sync(
+    data: bytes, settings: Settings, *, include_targets: bool
+) -> StoredBundleInspection:
+    """Extract stored bytes once under current caps and gather all deploy checks."""
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp)
+        bundles.extract_stored_bundle(
+            data,
+            dest,
+            max_uncompressed_bytes=settings.bundle_max_uncompressed_bytes,
+            max_compression_ratio=settings.bundle_max_compression_ratio,
+            max_members=settings.bundle_max_members,
+        )
+        root = plugin_format.bundle_root(dest)
+        reasons = tuple(issue.message for issue in bundles.sealing_key_custody_issues(root))
+        retired = tuple(bundles.retired_result_declaration_issues(root))
+        route_map = bundles.declared_approval_route_map(dest)
+        targets = bundles.read_deploy_targets(dest) if include_targets else None
+    return StoredBundleInspection(
+        custody_reasons=reasons,
+        retired_issues=retired,
+        route_map=route_map,
+        targets=targets,
+    )
+
+
+async def inspect_stored_bundle(
+    store: ObjectStore,
+    version: AgentVersion,
+    settings: Settings | None = None,
+    *,
+    data: bytes | None = None,
+    include_targets: bool = False,
+) -> StoredBundleInspection | None:
+    """Fetch (if not supplied) and extract a stored bundle once for all checks.
+
+    Returns ``None`` when ``version.bundle_ref`` is ``None``. Raises
+    ``BundleTooLarge`` when the current archive bounds refuse the stored bytes.
+    """
+
+    if version.bundle_ref is None:
+        return None
+    settings = settings or get_settings()
+    raw = data if data is not None else await store.get(version.bundle_ref)
+    try:
+        return await run_in_threadpool(
+            _inspect_stored_bundle_sync, raw, settings, include_targets=include_targets
+        )
+    except plugin_format.UnsupportedArchive as exc:
+        raise BundleTooLarge.for_stored_bundle(version.id, exc) from exc
+
+
+def check_stored_bundle_intake_from_inspection(
+    inspection: StoredBundleInspection | None,
+) -> None:
+    """Apply the stored-bundle intake checks to a pre-extracted inspection."""
+
+    if inspection is None:
+        return
+    if inspection.custody_reasons:
+        raise SealingKeyCustody("; ".join(inspection.custody_reasons))
+    if inspection.retired_issues:
+        raise BundleInvalid([issue.model_dump() for issue in inspection.retired_issues])
+
+
+def check_route_map(
+    route_map: dict[str, str] | None, routes: Any, version_id: uuid.UUID
+) -> None:
+    """Apply the unbound-route and approver-ticket gate checks to a route map."""
+
+    declared = None if route_map is None else set(route_map.values())
+    _raise_if_routes_unbound(declared, routes, version_id)
+    approver_tickets.check_bundle_gate(route_map, routes, version_id=version_id)
+
+
+async def check_stored_bundle_for_deploy(
+    store: ObjectStore,
+    version: AgentVersion,
+    routes: Any,
+    settings: Settings | None = None,
+    *,
+    data: bytes | None = None,
+    inspection: StoredBundleInspection | None = None,
+) -> None:
+    """Run bounds, intake, and approval-route checks for a stored bundle in one pass.
+
+    Preserves the exact refusal order of calling ``revalidate_stored_bundle``,
+    ``check_stored_bundle_intake``, and ``check_approval_route_bindings`` in
+    sequence while fetching and extracting the immutable archive at most once.
+    """
+
+    if version.bundle_ref is None:
+        approver_tickets.check_bundle_gate({}, routes, version_id=version.id)
+        return
+    resolved = (
+        inspection
+        if inspection is not None
+        else await inspect_stored_bundle(store, version, settings, data=data)
+    )
+    assert resolved is not None
+    check_stored_bundle_intake_from_inspection(resolved)
+    check_route_map(resolved.route_map, routes, version.id)
+
+
 def _declared_route_map(data: bytes, settings: Settings) -> dict[str, str] | None:
     """Blocking half of ``check_routes_from_bytes``; run in a threadpool."""
 
@@ -340,9 +499,7 @@ async def check_routes_from_bytes(
 
     settings = settings or get_settings()
     route_map = await run_in_threadpool(_declared_route_map, data, settings)
-    declared = None if route_map is None else set(route_map.values())
-    _raise_if_routes_unbound(declared, routes, version_id)
-    approver_tickets.check_bundle_gate(route_map, routes, version_id=version_id)
+    check_route_map(route_map, routes, version_id)
 
 
 # Effective route maps of stored bundles, keyed by their immutable object key
@@ -455,6 +612,10 @@ async def check_approval_route_bindings(
         raise BundleTooLarge.for_stored_bundle(version.id, exc) from exc
 
 
+def _sha256_hex(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
 async def store_bundle(
     store: ObjectStore,
     session: AsyncSession,
@@ -467,7 +628,7 @@ async def store_bundle(
     """Store validated bytes under the immutable key and record them."""
 
     key = f"bundles/{agent_id}/{version.id}{extension}"
-    digest = hashlib.sha256(data).hexdigest()
+    digest = await run_in_threadpool(_sha256_hex, data)
     await store.put(key, data, content_type)
     await crud_versions.attach_bundle(session, version, key, digest)
     return BundleOut(

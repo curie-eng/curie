@@ -350,10 +350,16 @@ def test_status_comment_names_the_round_and_carries_the_questions_label(
 ) -> None:
     _client, _github, sink = admitted
     job = _asked(admitted, monkeypatch, 921)
+    _reconcile()
+    asking = _status_body(sink, job.request_id)
+    assert asking.splitlines()[0] == "Curie · needs an answer"
+    assert "Questions asked (round 1 of 3)" in asking.split("<details>", 1)[0]
     tr._finish(job, "failed", "no_pull_request")
     _reconcile()
 
     body = _status_body(sink, job.request_id)
+    assert body.splitlines()[0] == "Curie · needs an answer"
+    assert "Questions asked (round 1 of 3)" in body.split("<details>", 1)[0]
     assert "Questions asked (round 1 of 3). Answer in a plain comment on this ticket." in body
     assert "Status: WAITING ON ANSWERS" in body
     assert "Status: NEEDS HUMAN" not in body
@@ -378,6 +384,8 @@ def test_an_answered_round_drops_the_waiting_label(
     _answer(job.work_item_id, revision)
     _reconcile()
     body = _status_body(sink, job.request_id)
+    assert body.startswith("Curie · ") and not body.startswith("Curie · needs an answer")
+    assert "Questions asked (round 1 of 3)" in body.split("<details>", 1)[1]
     assert "Status: WAITING ON ANSWERS" not in body
     assert "SUCCEEDED" not in body
     assert "Status: QUESTIONS ASKED" in body
@@ -401,7 +409,8 @@ def test_investigating_line_leads_a_running_implementation_status_comment(
     job = _running(admitted, monkeypatch, 931)
     _reconcile()
     body = _status_body(sink, job.request_id)
-    assert body.startswith(INVESTIGATING)
+    assert body.startswith("Curie · ")
+    assert INVESTIGATING in body.split("<details><summary>Details</summary>", 1)[1]
 
     tr._finish(job, "failed", "runner_escalated")
     _reconcile()
@@ -741,6 +750,7 @@ def test_a_question_comment_rendered_after_cancel_does_not_ask_for_an_answer(
     _cancel(job)
     _reconcile()
     body = _status_body(sink, job.request_id)
+    assert body.startswith("Curie · stopped: ")
     assert "Answer in a plain comment" not in body
     assert "Questions asked (round 1 of 3). The factory label was removed" in body
     assert "Status: WAITING ON ANSWERS" not in body

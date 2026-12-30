@@ -34,6 +34,7 @@ vi.mock("../../api/client", async (importOriginal) => {
     removeMemoryRule: vi.fn(),
   };
 });
+vi.mock("./WiredAgentState", () => ({ WiredAgentState: ({ agentId }: { agentId: string }) => <div data-testid="durable-state-stub">{agentId}</div> }));
 
 const VECTOR = JSON.parse(
   readFileSync(join(process.cwd(), "../../tests/vectors/memory-rules-responses.json"), "utf8"),
@@ -53,12 +54,12 @@ const list = (...rules: MemoryRule[]): MemoryRules => ({
   in_force_limit: 16,
 });
 
-function renderPage() {
+function renderPage(agentId?: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
       <StoreProvider>
-        <WiredMemoryPage />
+        <WiredMemoryPage agentId={agentId} />
       </StoreProvider>
     </QueryClientProvider>,
   );
@@ -137,6 +138,18 @@ describe("WiredMemoryPage decision rights", () => {
 });
 
 describe("WiredMemoryPage layout (#5800)", () => {
+  it("scopes the co-worker memory tab and exposes durable state", async () => {
+    vi.mocked(listMemoryRules).mockResolvedValue(list());
+    renderPage("ag-2");
+    expect(screen.queryByRole("heading", { name: "Co-worker memory" })).toBeNull();
+    expect(screen.queryByTestId("team-eyebrow")).toBeNull();
+    expect(screen.queryByTestId("memory-agent-select")).toBeNull();
+    await screen.findByRole("button", { name: "Learned rules" });
+    expect(listMemoryRules).toHaveBeenCalledWith("ag-2");
+    await userEvent.click(screen.getByRole("button", { name: "Durable state" }));
+    expect(screen.getByTestId("durable-state-stub")).toHaveTextContent("ag-2");
+  });
+
   it("opens on Learned rules with the heading, agent selector and sub-tabs", async () => {
     vi.mocked(listMemoryRules).mockResolvedValue(list(PROPOSED, ACCEPTED));
     renderPage();
@@ -169,7 +182,7 @@ describe("WiredMemoryPage layout (#5800)", () => {
 
     expect(
       await screen.findByText(
-        `What this factory has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`,
+        `What this coworker has learned on ${REPO}. A rule applies only after someone who can merge here accepts it.`,
       ),
     ).toBeInTheDocument();
     expect(screen.getByText(REPO)).toBeInTheDocument(); // the chip: one repository
@@ -186,7 +199,7 @@ describe("WiredMemoryPage layout (#5800)", () => {
     expect(source).toHaveAttribute("href", "https://github.com/acme-corp/acme-bot/pull/12");
     expect(within(proposedCard).getByText(/Why this is a rule and not a one-off: Reviewers asked for it twice\./)).toBeInTheDocument();
     expect(within(proposedCard).getByText("Scope: this repository")).toBeInTheDocument();
-    expect(within(proposedCard).getByText("Applies to: every factory run here, for everyone")).toBeInTheDocument();
+    expect(within(proposedCard).getByText("Applies to: every coworker run here, for everyone")).toBeInTheDocument();
     expect(within(proposedCard).getByRole("button", { name: "Accept" })).toBeEnabled();
     expect(within(proposedCard).getByRole("button", { name: "Dismiss" })).toBeEnabled();
 
@@ -575,7 +588,7 @@ describe("WiredMemoryPage Facts (#5800)", () => {
     expect(await screen.findByText("deploy is a git push")).toBeInTheDocument();
     expect(listMemory).toHaveBeenCalledWith("ag-1");
     // The rules description belongs to Learned rules only.
-    expect(screen.queryByText(/What this factory has learned on/)).toBeNull();
+    expect(screen.queryByText(/What this coworker has learned on/)).toBeNull();
     expect(screen.getByRole("button", { name: "Edit" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled();
   });

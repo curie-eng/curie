@@ -95,6 +95,14 @@ from test_factory_tracker_intake import (  # noqa: F401  (fixtures)
 )
 from test_github_answer_intake import world  # noqa: F401  (fixture)
 
+from apps.api.tests.test_factory_slack_runtime import (
+    Stack,
+    _kickoff_thread,
+    _last_card,
+    _post_kinds,
+)
+from apps.api.tests.test_factory_slack_runtime import stack as stack
+
 NEEDS_HUMAN = "curie-factory:needs-human"
 PR_OPEN = "curie-factory:pr-open"
 RUNNING = "curie-factory:running"
@@ -1056,6 +1064,50 @@ def test_the_request_view_beside_an_older_replica_reports_only_a_posted_round(
     assert (_view(unasked)["status"], _view(unasked)["questions_posted"]) == ("running", False)
 
 
+@pytest.mark.parametrize(
+    ("addressed_surface", "expected_posts"),
+    [(None, ["card"]), ("slack_origin", ["card", "needs_answer"])],
+    ids=["unaddressed", "slack_origin"],
+)
+def test_a_new_slack_worker_reads_rounds_with_and_without_an_address(
+    stack: Stack, addressed_surface: str | None, expected_posts: list[str]
+) -> None:
+    request, item = stack.admit(1271)
+    epoch = stack.start(request)
+    _kickoff_thread(stack, item, request, requester_slack_user="U0EXAMPLE1")
+    # A pre-addressing API records the round with no recipient or surface.
+    tr._exec(
+        "INSERT INTO curie.factory_question_rounds "
+        "(work_item_id, asking_request_id, rounds_used, state, body_sha256, answer_after) "
+        "VALUES (:item, :request, 1, 'outstanding', :digest, now())",
+        {"item": item, "request": request, "digest": "ab" * 32},
+    )
+    if addressed_surface is not None:
+        tr._exec(
+            "UPDATE curie.factory_question_rounds "
+            "SET addressed_login = :login, addressed_surface = :surface "
+            "WHERE work_item_id = :item",
+            {"item": item, "login": intake.WRITER["login"], "surface": addressed_surface},
+        )
+    finished = stack.client.post(
+        f"/v1/internal/work-items/requests/{request}/finish",
+        headers=stack.internal,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "no_pull_request",
+            "retry_safety": "no_effects",
+        },
+    )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["terminal_cause"] == "questions_asked"
+
+    stack.drain(fresh=True)
+
+    assert "Waiting on answers" in _last_card(stack, item)
+    assert _post_kinds(item) == expected_posts
+
+
 # Guard: every reader and writer of the round state is covered above --------------------
 
 _API_SRC = Path(__file__).resolve().parents[1] / "src" / "curie_api"
@@ -1169,6 +1221,9 @@ _EXPECTED_USES = {
         "rows_an_older_replica_settled",
         *OLDER_REPLICA_LACKS,
     },
+    # A worker using ADR 0304 still renders the waiting card for rows from
+    # a pre-addressing API. Only an addressed round owes a notify reply.
+    "curie_worker/factory_slack_progress.py": {"<sql>"},
 }
 
 

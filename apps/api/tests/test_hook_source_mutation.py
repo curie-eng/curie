@@ -328,7 +328,10 @@ def test_default_unavailable_leaves_all_stores_unchanged(mechanics: Any) -> None
         before = await observe(mechanics)
         async with coordinator(module, mechanics, unavailable=True) as (service, authority, _, _):
             await rejected(
-                service.mutate(mechanics["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED), 503
+                service.mutate(
+                    mechanics["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED, tenant_id=None
+                ),
+                503,
             )
             assert authority.resolve_calls == 0
         assert await observe(mechanics) == before
@@ -357,6 +360,7 @@ def test_refusal_precedes_pending_registration(mechanics: Any, kind: str) -> Non
                     "1" if kind == "stale" else "0",
                     str(uuid.uuid4()),
                     target,
+                    tenant_id=None,
                 ),
                 dict(reference=422, malformed=422, unknown=404, stale=409)[kind],
             )
@@ -389,6 +393,7 @@ def test_operation_uuid_conflicts_never_resolve_or_write(mechanics: Any, kind: s
                     "5" if kind == "historical" else "0" if kind == "pending" else "4",
                     operation,
                     PROTECTED if kind == "changed" else ORDINARY,
+                    tenant_id=None,
                 ),
                 409,
             )
@@ -408,7 +413,9 @@ def test_enable_rotate_remove_reenable_preserves_counter_and_closed_authority(
         """@spec PROTECTED-HOOK-SOURCE-3/5/6/10."""
         async with coordinator(module, mechanics) as (service, authority, _, _):
             await rejected(
-                service.mutate(mechanics["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED),
+                service.mutate(
+                    mechanics["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED, tenant_id=None
+                ),
                 503,
                 "1",
             )
@@ -417,15 +424,21 @@ def test_enable_rotate_remove_reenable_preserves_counter_and_closed_authority(
             assert state[2][0]["status"] == "committed" and state[2][0]["generation"] == 1
             assert json.loads(raw)["active"] is None and authority.publish_calls == 0
             await rejected(
-                service.rotate(mechanics["agent"], HOOK, "1", str(uuid.uuid4())), 503, "2"
+                service.rotate(mechanics["agent"], HOOK, "1", str(uuid.uuid4()), tenant_id=None),
+                503,
+                "2",
             )
-            result = await service.remove(mechanics["agent"], HOOK, "2", str(uuid.uuid4()))
+            result = await service.remove(
+                mechanics["agent"], HOOK, "2", str(uuid.uuid4()), tenant_id=None
+            )
             assert isinstance(result, SourcePolicySnapshot) and result.generation == 3
             state, raw = await observe(mechanics)
             assert state[0][0]["hook_generation"] == 4
             assert json.loads(raw)["active"]["mode"] == "ordinary"
             await rejected(
-                service.mutate(mechanics["agent"], HOOK, "3", str(uuid.uuid4()), PROTECTED),
+                service.mutate(
+                    mechanics["agent"], HOOK, "3", str(uuid.uuid4()), PROTECTED, tenant_id=None
+                ),
                 503,
                 "4",
             )
@@ -454,12 +467,14 @@ def test_current_ordinary_replay_bypasses_stale_cas_without_new_sql(
         """@spec PROTECTED-HOOK-SOURCE-3/6/10."""
         async with coordinator(module, mechanics) as (service, authority, _, _):
             operation = str(uuid.uuid4())
-            first = await service.remove(mechanics["agent"], HOOK, "0", operation)
+            first = await service.remove(mechanics["agent"], HOOK, "0", operation, tenant_id=None)
             assert first.generation == 5
             before = await observe(mechanics)
             args = (mechanics["agent"], HOOK, "0", operation)
             second = await (
-                service.mutate(*args, ORDINARY) if method == "mutate" else service.remove(*args)
+                service.mutate(*args, ORDINARY, tenant_id=None)
+                if method == "mutate"
+                else service.remove(*args, tenant_id=None)
             )
             assert second == first and authority.publish_calls == 2
             assert await observe(mechanics) == before
@@ -491,13 +506,23 @@ def test_exhaustion_precedes_writes_but_not_current_exact_replay(mechanics: Any,
         before = await observe(mechanics)
         async with coordinator(module, mechanics) as (service, authority, _, _):
             if kind == "replay":
-                result = await service.remove(mechanics["agent"], HOOK, "0", operation)
+                result = await service.remove(
+                    mechanics["agent"], HOOK, "0", operation, tenant_id=None
+                )
                 assert result.generation == 2**63 - 1
                 after, _ = await observe(mechanics)
                 assert after == before[0] and authority.publish_calls == 1
             else:
                 await rejected(
-                    service.mutate(mechanics["agent"], HOOK, "0", str(uuid.uuid4()), PROTECTED), 409
+                    service.mutate(
+                        mechanics["agent"],
+                        HOOK,
+                        "0",
+                        str(uuid.uuid4()),
+                        PROTECTED,
+                        tenant_id=None,
+                    ),
+                    409,
                 )
                 assert await observe(mechanics) == before
 
@@ -522,7 +547,9 @@ def test_all_pending_attempts_bound_fresh_generation_after_fake_external_recover
     async def scenario() -> None:
         """@spec PROTECTED-HOOK-SOURCE-1/7/10."""
         async with coordinator(module, mechanics) as (service, _, _, _):
-            result = await service.remove(mechanics["agent"], HOOK, "0", str(uuid.uuid4()))
+            result = await service.remove(
+                mechanics["agent"], HOOK, "0", str(uuid.uuid4()), tenant_id=None
+            )
             assert result.generation == 20
             state, raw = await observe(mechanics)
             assert [row["generation"] for row in state[2]] == [19, 20]
@@ -545,7 +572,10 @@ def test_actual_phase_failures_preserve_exact_durable_boundary(mechanics: Any, f
         """@spec PROTECTED-HOOK-SOURCE-6/10."""
         async with coordinator(module, mechanics, fault=fault) as (service, authority, _, _):
             operation = str(uuid.uuid4())
-            await rejected(service.mutate(mechanics["agent"], HOOK, "0", operation, PROTECTED), 503)
+            await rejected(
+                service.mutate(mechanics["agent"], HOOK, "0", operation, PROTECTED, tenant_id=None),
+                503,
+            )
             state, raw = await observe(mechanics)
             assert not state[1] and state[0][0]["hook_generation"] == 3
             assert authority.publish_calls == 0
@@ -581,7 +611,9 @@ def test_delayed_ordinary_cas_loses_after_new_operation_and_gate_is_released(
             gate,
             _,
         ):
-            task = asyncio.create_task(old.remove(mechanics["agent"], HOOK, "0", str(uuid.uuid4())))
+            task = asyncio.create_task(
+                old.remove(mechanics["agent"], HOOK, "0", str(uuid.uuid4()), tenant_id=None)
+            )
             try:
                 await asyncio.wait_for(authority.publishing.wait(), 5)
                 async with asyncio.timeout(2):
@@ -589,7 +621,14 @@ def test_delayed_ordinary_cas_loses_after_new_operation_and_gate_is_released(
                         pass
                 async with coordinator(module, mechanics) as (new, _, _, _):
                     await rejected(
-                        new.mutate(mechanics["agent"], HOOK, "5", str(uuid.uuid4()), PROTECTED),
+                        new.mutate(
+                            mechanics["agent"],
+                            HOOK,
+                            "5",
+                            str(uuid.uuid4()),
+                            PROTECTED,
+                            tenant_id=None,
+                        ),
                         503,
                         "6",
                     )
@@ -622,7 +661,7 @@ def test_boundary_wait_cancellation_or_actual_gate_loss_precedes_registration(
         before = await observe(mechanics)
         async with coordinator(module, mechanics, fault="wait") as (service, authority, gate, work):
             task = asyncio.create_task(
-                service.remove(mechanics["agent"], HOOK, "0", str(uuid.uuid4()))
+                service.remove(mechanics["agent"], HOOK, "0", str(uuid.uuid4()), tenant_id=None)
             )
             try:
                 await asyncio.wait_for(authority.opened.wait(), 5)
@@ -683,18 +722,33 @@ def test_remove_of_absent_row_without_history_is_409_source_not_configured(
             _,
         ):
             error = await rejected(
-                service.remove(mechanics["agent"], HOOK, expected, str(uuid.uuid4())), 409
+                service.remove(
+                    mechanics["agent"], HOOK, expected, str(uuid.uuid4()), tenant_id=None
+                ),
+                409,
             )
             assert error.code == "source_not_configured"
             await rejected(
-                service.remove(str(uuid.uuid4()), HOOK, expected, str(uuid.uuid4())), 404
+                service.remove(
+                    str(uuid.uuid4()), HOOK, expected, str(uuid.uuid4()), tenant_id=None
+                ),
+                404,
             )
             assert authority.resolve_calls == 0 and authority.publish_calls == 0
         assert await observe(mechanics) == before
 
     run(scenario())
     parameters = inspect.signature(module.SourceMutationCoordinator.remove).parameters
-    assert list(parameters) == ["self", "agent_id", "hook", "expected_generation", "operation_id"]
+    assert list(parameters) == [
+        "self",
+        "agent_id",
+        "hook",
+        "expected_generation",
+        "operation_id",
+        "tenant_id",
+    ]
+    assert parameters["tenant_id"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert parameters["tenant_id"].default is inspect.Parameter.empty
 
 
 def test_constructor_rejects_same_underlying_pool_alias_before_checkout(mechanics: Any) -> None:

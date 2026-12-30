@@ -172,25 +172,29 @@ async def setup_voice(
         agent_id = (
             await session.execute(insert(Agent).values(name="voice-example").returning(Agent.id))
         ).scalar_one()
-        item = WorkItem(
-            tenant_id=DEFAULT_TENANT_ID,
-            agent_id=agent_id,
-            conversation_id="voice-example",
-            tracker_kind="github",
-            tracker_host="github.com",
-            tracker_issue_id="42",
-            tracker_scope_id="19",
-            code_host_kind="github",
-            code_host_host="github.com",
-            repository_project_id="19",
-            repository_path=REPOSITORY_PATH,
-            code_host_installation_id=12,
-        )
-        session.add(item)
-        await session.flush()
+        work_item_id = (
+            await session.execute(
+                insert(WorkItem)
+                .values(
+                    tenant_id=DEFAULT_TENANT_ID,
+                    agent_id=agent_id,
+                    conversation_id="voice-example",
+                    tracker_kind="github",
+                    tracker_host="github.com",
+                    tracker_issue_id="42",
+                    tracker_scope_id="19",
+                    code_host_kind="github",
+                    code_host_host="github.com",
+                    repository_project_id="19",
+                    repository_path=REPOSITORY_PATH,
+                    code_host_installation_id=12,
+                )
+                .returning(WorkItem.id)
+            )
+        ).scalar_one()
         source = VoiceSource(
             tenant_id=DEFAULT_TENANT_ID,
-            work_item_id=item.id,
+            work_item_id=work_item_id,
             message_id="7654",
             audience=GitHubConversation(
                 host="github.com", installation_id=12, repository_id=19, kind="issue", number=42

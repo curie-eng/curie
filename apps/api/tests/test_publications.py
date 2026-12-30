@@ -9354,3 +9354,100 @@ def test_an_adopted_predecessor_commit_advances_the_lineage_only_from_the_set(
     assert lineage(recovery) == lineage(ordinary)
     assert lineage(recovery)["head_sha"] == FIRST_REVISION_SHA
     assert lineage(recovery)["pr_number"] == PR_NUMBER
+
+
+def test_auto_policy_owes_its_decision_to_a_reply_wire_1_6_route(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """ADR 0309: an approval created already approved owes that decision as the
+    first status update; the pause never claims it is pending."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+
+    async def opt_in() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.agent_channels SET reply_wire_version = '1.6' "
+                        "WHERE agent_id = :id"
+                    ),
+                    {"id": uuid.UUID(deployment["agent_id"])},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(opt_in())
+    created, publication = _create_publication(
+        client, _publication_payload(deployment["id"], dedupe_key="auto-status")
+    )
+    assert created == 201
+    assert publication["status"] == "approved"
+    outbox = _rows(
+        "SELECT sequence, status, payload FROM curie.approval_status_outbox "
+        "WHERE approval_id = :id",
+        {"id": uuid.UUID(publication["approval_id"])},
+    )
+    assert len(outbox) == 1, outbox
+    assert (outbox[0]["sequence"], outbox[0]["status"]) == (2, "pending")
+    assert outbox[0]["payload"]["approval_state"] == "approved"
+    assert outbox[0]["payload"]["approver_display_name"] is None
+
+
+def test_concurrent_auto_policy_deliveries_of_one_dedupe_key_are_arbitrated(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """Two deliveries sharing a dedupe key, for two conversations, on two threads.
+    Each passes its opening replay lookup before the other commits, so the
+    loser's first colliding write is the automatic decision's outbox flush, which
+    sits under the replay arbitration: one 201 and one 409, never a 500."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+    payloads = [
+        _publication_payload(
+            deployment["id"],
+            conversation_id=f"thread-auto-race-{index}-{uuid.uuid4().hex[:6]}",
+            dedupe_key="auto-race",
+        )
+        for index in range(2)
+    ]
+    for payload in payloads:
+        selected = client.post(
+            f"/v1/internal/workspaces/{payload['deployment_id']}/selection",
+            json={
+                "conversation_id": _workspace_identity(payload),
+                "author": payload["author"],
+                "repo_full_name": payload["repo_full_name"],
+            },
+            headers=WORKER_HEADERS,
+        )
+        assert selected.status_code == 200, selected.text
+
+    def attempt(payload: dict[str, Any]) -> Any:
+        return client.post("/v1/internal/publications", json=payload, headers=WORKER_HEADERS)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(attempt, payloads))
+
+    assert sorted(response.status_code for response in responses) == [201, 409], [
+        (response.status_code, response.text[:200]) for response in responses
+    ]

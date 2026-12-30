@@ -24,7 +24,7 @@ FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "live-github-chain
 PENDING = FIXTURES / "pending"
 PASSING: dict[str, Any] = json.loads((FIXTURES / "record-pass.json").read_text())
 
-RULES_VECTOR = PENDING / "memory-rules-responses.json"
+RULES_VECTOR = REPO_ROOT / "tests" / "vectors" / "memory-rules-responses.json"
 OVERRIDES = PENDING / "overrides-response.json"
 WORK_ITEM_RULES = PENDING / "work-item-memory-rules.json"
 
@@ -119,15 +119,6 @@ def test_pending_5852_accept_output_feeds_beat_e_into_the_judge() -> None:
     # Counterexample: a reader accept that went through.
     record["beat_e"] = _beat_e(accept, reader_exit=0)
     assert not judge.judge_beat("beat_e", record).passed
-
-
-def test_pending_5852_vector_matches_the_product() -> None:
-    product = REPO_ROOT / "tests" / "vectors" / "memory-rules-responses.json"
-    if not product.exists():
-        pytest.skip(
-            "pending #5852: tests/vectors/memory-rules-responses.json is not on this checkout"
-        )
-    assert _load(product) == _load(RULES_VECTOR)
 
 
 def test_pending_5852_refusal_codes_match_the_product() -> None:

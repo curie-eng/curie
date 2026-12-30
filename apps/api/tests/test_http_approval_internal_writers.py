@@ -73,6 +73,10 @@ def tenant_in(mode: str) -> uuid.UUID:
 def move_agent(agent_id: str, tenant: uuid.UUID, *, bindings: bool = False) -> None:
     """@spec HTTP-APPROVAL-CONTINUITY-1: the agent, optionally its route bindings, change tenant."""
     sql_rows(
+        "DELETE FROM curie.coworker_team_members WHERE agent_id = :agent",
+        {"agent": uuid.UUID(agent_id)},
+    )
+    sql_rows(
         "UPDATE curie.agents SET tenant_id = :tenant WHERE id = :agent",
         {"tenant": tenant, "agent": uuid.UUID(agent_id)},
     )

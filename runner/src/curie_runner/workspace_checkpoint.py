@@ -257,7 +257,7 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
 
 
 # A fingerprint record per path: ("absent",), ("directory",), ("gitlink", oid),
-# ("symlink", oid, sha256) or ("file", mode, oid, sha256, size).
+# ("symlink", oid) or ("file", mode, oid, size).
 _Record = tuple[str | int, ...]
 
 
@@ -265,6 +265,7 @@ _Record = tuple[str | int, ...]
 class _Fingerprint:
     digest: str
     records: dict[str, _Record]
+    content_hashes: dict[str, str]
 
 
 def _safe_path(raw: bytes) -> str:
@@ -296,33 +297,56 @@ def _git_hasher(object_format: str) -> hashlib._Hash:
     return hashlib.new(object_format, usedforsecurity=False)
 
 
-def _open_parent(root_fd: int, parts: Iterable[str]) -> int | None:
-    """Open the parent directory without following symlinks, or None if absent."""
+class _DirStack:
+    """Cached open-directory prefix stack with strict ``O_NOFOLLOW`` containment."""
 
-    fd = os.dup(root_fd)
-    for part in parts:
-        try:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-        except OSError as exc:
-            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                return None
-            raise
-        finally:
+    def __init__(self, root_fd: int) -> None:
+        self._root_fd = root_fd
+        self._stack: list[tuple[str, int]] = []
+
+    def open_parent(self, parts: list[str]) -> int | None:
+        common = 0
+        limit = min(len(self._stack), len(parts))
+        while common < limit and self._stack[common][0] == parts[common]:
+            common += 1
+        while len(self._stack) > common:
+            _, fd = self._stack.pop()
             os.close(fd)
-        fd = child
-    return fd
+        parent_fd = self._stack[-1][1] if self._stack else self._root_fd
+        for part in parts[common:]:
+            try:
+                child = os.open(
+                    part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+                )
+            except OSError as exc:
+                if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return None
+                raise
+            self._stack.append((part, child))
+            parent_fd = child
+        return parent_fd
+
+    def close(self) -> None:
+        while self._stack:
+            _, fd = self._stack.pop()
+            os.close(fd)
 
 
 def _hash_file(
-    parent_fd: int, name: str, object_format: str, deadline: _Deadline
-) -> tuple[str, str, str, int]:
+    parent_fd: int,
+    name: str,
+    object_format: str,
+    deadline: _Deadline,
+    *,
+    compute_sha256: bool = False,
+) -> tuple[str, str, str | None, int]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY, dir_fd=parent_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             raise _changed("a workspace file changed type during the checkpoint")
         size = info.st_size
-        content = hashlib.sha256()
+        content = hashlib.sha256() if compute_sha256 else None
         oid = _git_hasher(object_format)
         oid.update(b"blob %d\0" % size)
         read = 0
@@ -332,37 +356,40 @@ def _hash_file(
             if not chunk:
                 break
             read += len(chunk)
-            content.update(chunk)
+            if content is not None:
+                content.update(chunk)
             oid.update(chunk)
         if read != size:
             raise _changed("a workspace file changed size during the checkpoint")
         mode = "100755" if info.st_mode & stat.S_IXUSR else "100644"
-        return mode, oid.hexdigest(), content.hexdigest(), size
+        return mode, oid.hexdigest(), content.hexdigest() if content is not None else None, size
     finally:
         os.close(fd)
 
 
-def _record(
-    root_fd: int,
+def _record_with_stack(
+    dir_stack: _DirStack,
     path: str,
     index_entry: tuple[str, str] | None,
     object_format: str,
     deadline: _Deadline,
-) -> _Record:
+    *,
+    compute_sha256: bool = False,
+) -> tuple[_Record, str | None]:
     deadline.remaining("hash")
     parts = path.split("/")
     try:
-        parent = _open_parent(root_fd, parts[:-1])
+        parent = dir_stack.open_parent(parts[:-1])
     except OSError:
         raise _unreadable("a workspace directory could not be read") from None
     if parent is None:
-        return ("absent",)
+        return ("absent",), None
     name = parts[-1]
     try:
         try:
             info = os.stat(name, dir_fd=parent, follow_symlinks=False)
         except FileNotFoundError:
-            return ("absent",)
+            return ("absent",), None
         if (
             index_entry is not None
             and index_entry[0] == _GITLINK_MODE
@@ -370,26 +397,36 @@ def _record(
         ):
             # A submodule directory is identified by its index entry, never
             # descended into; anything else at that path is its real type.
-            return ("gitlink", index_entry[1])
+            return ("gitlink", index_entry[1]), None
         if stat.S_ISLNK(info.st_mode):
             target = os.readlink(os.fsencode(name), dir_fd=parent)
             oid = _git_hasher(object_format)
             oid.update(b"blob %d\0" % len(target) + target)
-            return ("symlink", oid.hexdigest(), hashlib.sha256(target).hexdigest())
+            return ("symlink", oid.hexdigest()), None
         if stat.S_ISDIR(info.st_mode):
-            return ("directory",)
+            return ("directory",), None
         if stat.S_ISREG(info.st_mode):
-            mode, oid_hex, sha256, size = _hash_file(parent, name, object_format, deadline)
-            return ("file", mode, oid_hex, sha256, size)
+            mode, oid_hex, sha256, size = _hash_file(
+                parent, name, object_format, deadline, compute_sha256=compute_sha256
+            )
+            return ("file", mode, oid_hex, size), sha256
         raise _unsafe("workspace contains a special file")
     except OSError:
         raise _unreadable("a workspace file could not be read") from None
-    finally:
-        os.close(parent)
 
 
-def _fingerprint(git: _Git, object_format: str) -> _Fingerprint:
-    """Hash HEAD, the index listing and every candidate path's current content."""
+def _fingerprint(
+    git: _Git,
+    object_format: str,
+    *,
+    content_hash_paths: frozenset[str] = frozenset(),
+) -> _Fingerprint:
+    """Hash HEAD, the index listing and every candidate path's current content.
+
+    Content SHA-256 digests are computed only for ``content_hash_paths`` (the
+    changed regular files that enter the manifest), avoiding double hashing of
+    unchanged files across the before/after observation passes.
+    """
 
     _, head = git.run("rev-parse", "--verify", "--quiet", "HEAD", check=False)
     _, staged = git.run("ls-files", "-s", "-z")
@@ -415,12 +452,24 @@ def _fingerprint(git: _Git, object_format: str) -> _Fingerprint:
         root_fd = os.open(git.workspace, os.O_RDONLY | os.O_DIRECTORY)
     except OSError:
         raise _unreadable("managed workspace directory is missing") from None
+    dir_stack = _DirStack(root_fd)
+    records: dict[str, _Record] = {}
+    content_hashes: dict[str, str] = {}
     try:
-        records = {
-            path: _record(root_fd, path, index.get(path), object_format, git.deadline)
-            for path in sorted(paths)
-        }
+        for path in sorted(paths):
+            record, sha256 = _record_with_stack(
+                dir_stack,
+                path,
+                index.get(path),
+                object_format,
+                git.deadline,
+                compute_sha256=path in content_hash_paths,
+            )
+            records[path] = record
+            if sha256 is not None:
+                content_hashes[path] = sha256
     finally:
+        dir_stack.close()
         os.close(root_fd)
     canonical = json.dumps(
         {
@@ -431,7 +480,7 @@ def _fingerprint(git: _Git, object_format: str) -> _Fingerprint:
         sort_keys=True,
         separators=(",", ":"),
     )
-    return _Fingerprint(hashlib.sha256(canonical.encode()).hexdigest(), records)
+    return _Fingerprint(hashlib.sha256(canonical.encode()).hexdigest(), records, content_hashes)
 
 
 def _desired_entries(records: Mapping[str, _Record]) -> dict[str, tuple[str, str]]:
@@ -499,13 +548,23 @@ def _validate_repository(git: _Git, base_sha: str) -> tuple[str, Path]:
     return object_format, git.workspace / objects.decode("utf-8", "replace").strip()
 
 
-def _manifest(base_sha: str, changed: Iterable[str], records: Mapping[str, _Record]) -> bytes:
+def _manifest(
+    base_sha: str,
+    changed: Iterable[str],
+    records: Mapping[str, _Record],
+    content_hashes: Mapping[str, str],
+) -> bytes:
     entries: list[dict[str, object]] = []
     for path in changed:
         record = records.get(path, ("absent",))
         if record[0] == "file":
             entries.append(
-                {"mode": record[1], "path": path, "sha256": record[3], "size": record[4]}
+                {
+                    "mode": record[1],
+                    "path": path,
+                    "sha256": content_hashes[path],
+                    "size": record[3],
+                }
             )
         else:
             entries.append({"deleted": True, "path": path})
@@ -605,7 +664,10 @@ def capture_workspace_checkpoint(
                 env=with_base,
                 stdout=handle,
             )
-        second = _fingerprint(git, object_format)
+        changed_files = frozenset(
+            path for path in changed if first.records.get(path, ("absent",))[0] == "file"
+        )
+        second = _fingerprint(git, object_format, content_hash_paths=changed_files)
         if second.digest != first.digest:
             raise _changed("the workspace changed during the checkpoint")
 
@@ -628,7 +690,7 @@ def capture_workspace_checkpoint(
     headers = sum(1 for line in patch.split(b"\n") if line.startswith(b"diff --git "))
     if headers != len(changed):
         raise _changed("checkpoint patch headers disagree with the changed paths")
-    manifest = _manifest(base_sha, changed, first.records)
+    manifest = _manifest(base_sha, changed, first.records, second.content_hashes)
     if len(manifest) > MAX_MANIFEST_BYTES:
         raise CheckpointRefusal(
             "manifest_too_large", 422, f"checkpoint manifest exceeds {MAX_MANIFEST_BYTES} bytes"

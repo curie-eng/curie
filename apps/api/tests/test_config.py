@@ -56,6 +56,15 @@ def test_config_defaults_to_curie(client: Any) -> None:
     assert client.get("/config").json()["org_name"] == "Curie"
 
 
+def test_config_exposes_runner_default_model(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CURIE_DEFAULT_MODEL", "claude-sonnet-5")
+    get_settings.cache_clear()
+    try:
+        assert client.get("/config").json()["default_model"] == "claude-sonnet-5"
+    finally:
+        get_settings.cache_clear()
+
+
 def test_config_reflects_the_configured_org_name(
     client: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

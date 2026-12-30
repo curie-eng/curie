@@ -1,3 +1,4 @@
+import { openVersionInventory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -38,7 +39,7 @@ async function stubVersions(page: Page) {
 test("Versions tab renders real version rows without an Eval column", async ({ page }) => {
   await stubVersions(page);
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Versions", { exact: true }).click();
+  await openVersionInventory(page);
 
   const rows = page.getByTestId("version-row");
   await expect(rows).toHaveCount(2); // v1 (deployed prod) + v2 (undeployed)
@@ -56,6 +57,6 @@ test("Versions tab renders real version rows without an Eval column", async ({ p
 test("Versions tab falls back to ComingSoon when the API is unreachable", async ({ page }) => {
   await page.route(/\/api\/agents(\?.*)?$/, (route) => route.fulfill(json(500, { detail: "boom" })));
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Versions", { exact: true }).click();
+  await openVersionInventory(page);
   await expect(page.getByText("Versions are not available")).toBeVisible();
 });

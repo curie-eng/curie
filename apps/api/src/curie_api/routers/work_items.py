@@ -21,6 +21,7 @@ from .. import (
 )
 from ..auth import require_internal_worker_token
 from ..config import get_settings
+from ..coworker_policy import AdmissionSignal
 from ..deps import LivenessSessionDep, SessionDep
 from ..forges.types import RepositoryRef, TrackerIssueRef
 from ..personal_execution import ModelAuthMode, OwnerContext
@@ -112,6 +113,7 @@ class AdmissionFacts(BaseModel):
                 if owner is not None
                 else None
             ),
+            admission_signal=AdmissionSignal("manual_api"),
         )
 
 

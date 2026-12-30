@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from copy import deepcopy
+from dataclasses import dataclass
 from typing import Any, Final
 
 from opentelemetry.sdk.metrics import MeterProvider
@@ -355,11 +356,14 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/behavior-packs",
     "/agents/{agent_id}/budget",
     "/agents/{agent_id}/channels",
+    "/agents/{agent_id}/channels/approvers",
     "/agents/{agent_id}/channels/callers",
     "/agents/{agent_id}/connectors",
     "/agents/{agent_id}/connectors/{connector}",
     "/agents/{agent_id}/connectors/{connector}/proxy-key",
     "/agents/{agent_id}/connectors/{connector}/peer-credential",
+    "/agents/{agent_id}/connectors/{connector}/state-token",
+    "/agents/{agent_id}/connectors/{connector}/state-token/revoke",
     "/agents/{agent_id}/cost",
     "/agents/{agent_id}/factory-autonomy",
     "/agents/{agent_id}/factory-autonomy/default",
@@ -439,6 +443,8 @@ _HTTP_OPERATIONS = [
     # @spec HTTP-INVOCATION-EXECUTION-22
     "/v1/internal/identity/binding-classification/check",
     "/channel-read",
+    "/channel-turns",
+    "/channel-turns/{turn_id}",
     "/channels/admission",
     "/channels/factory-slack/mapped-root",
     "/channels/token",
@@ -458,6 +464,11 @@ _HTTP_OPERATIONS = [
     # Owner personal Claude enrollment (#5377).
     "/personal-claude/enrollment",
     "/coding-instructions",
+    "/coworker-teams",
+    "/coworker-teams/backfill",
+    "/coworker-teams/{team_id}",
+    "/coworker-teams/{team_id}/work-types",
+    "/coworker-teams/{team_id}/work-types/{work_type_id}",
     "/deploy-targets/list",
     "/deploy-targets/resolve",
     "/deployments",
@@ -607,12 +618,16 @@ _HTTP_OPERATIONS = [
     "/v1/work-item-progress/{request_id}/usage",
     "/v1/work-item-progress/{request_id}/verification",
     # Deliberate progress from a running turn (ADR 0130).
+    "/channel-turns/{turn_id}/usage",
     "/v1/turn-progress/{progress_id}",
     "/v1/factory/cards/{token}.svg",
     "/v1/connector-proofs/exchange",
     "/v1/connector-proofs/approval-redemption",
     "/v1/connector-proofs/approval-status",
+    "/v1/connector-proofs/approval-withdrawal",
+    "/v1/connector-proofs/approval-grant-status",
     "/v1/connector-proofs/peer-exchange",
+    "/v1/connector-proofs/state-token",
     "/v1/internal/connector-proofs/approval-grants",
     # Forge credential health (#4630).
     "/forges/credentials/health",
@@ -624,6 +639,7 @@ _HTTP_OPERATIONS = [
     "/schedules/{agent}/{name}/resume",
     "/work-items",
     "/work-items/completion-contract",
+    "/work-items/cost-summary",
     "/work-items/issue-read",
     "/work-items/questions",
     "/work-items/rule-proposal",
@@ -1227,6 +1243,66 @@ _METRICS: dict[str, dict[str, Any]] = {
     ),
 }
 
+@dataclass(frozen=True)
+class _CompiledBoundedDomain:
+    admission_key: tuple[str, str]
+    ceiling: int
+    reserved: frozenset[str]
+    overflow: str
+    pattern: re.Pattern[str]
+    is_agent: bool
+
+
+@dataclass(frozen=True)
+class _CompiledMetric:
+    instrument_type: str
+    attribute_keys: frozenset[str]
+    domains: Mapping[str, frozenset[str] | _CompiledBoundedDomain]
+    has_bounded: bool
+
+
+def _compile_bounded(metric: str, key: str, spec: Mapping[str, Any]) -> _CompiledBoundedDomain:
+    pattern_source = str(spec.get("pattern") or _AGENT_LABEL_RE.pattern)
+    pattern = _AGENT_LABEL_RE if pattern_source == _AGENT_LABEL_RE.pattern else re.compile(
+        pattern_source
+    )
+    return _CompiledBoundedDomain(
+        admission_key=("agent", key) if key == "agent" else (metric, key),
+        ceiling=int(spec["ceiling"]),
+        reserved=frozenset(spec["reserved"]),
+        overflow=str(spec["overflow"]),
+        pattern=pattern,
+        is_agent=key == "agent",
+    )
+
+
+def _compile_metrics(metrics: Mapping[str, Mapping[str, Any]]) -> dict[str, _CompiledMetric]:
+    compiled: dict[str, _CompiledMetric] = {}
+    for name, definition in metrics.items():
+        raw_attributes: Mapping[str, Any] = definition["attributes"]
+        domains: dict[str, frozenset[str] | _CompiledBoundedDomain] = {}
+        has_bounded = False
+        for key, domain in raw_attributes.items():
+            if isinstance(domain, Mapping):
+                has_bounded = True
+                domains[key] = _compile_bounded(name, key, domain)
+            else:
+                domains[key] = frozenset(domain)
+        compiled[name] = _CompiledMetric(
+            instrument_type=str(definition["type"]),
+            attribute_keys=frozenset(raw_attributes),
+            domains=domains,
+            has_bounded=has_bounded,
+        )
+    return compiled
+
+
+_COMPILED_METRICS: Final[dict[str, _CompiledMetric]] = _compile_metrics(_METRICS)
+_AGENT_BOUNDED_DOMAIN: Final[_CompiledBoundedDomain] = _compile_bounded(
+    "curie.agent.turn.completed", "agent", _AGENT_TURN_ATTRIBUTES["agent"]
+)
+_EMPTY_ATTRIBUTES: Final[dict[str, str]] = {}
+
 _provider: MeterProvider | None = None
 _instruments: dict[str, Any] = {}
 
@@ -1245,43 +1321,45 @@ def configure_meter_provider(provider: MeterProvider) -> MeterProvider:
     if provider is _provider:
         return provider
     meter = provider.get_meter("curie-telemetry")
+    factories: dict[str, Callable[[str, str, str], object]] = {
+        "counter": meter.create_counter,
+        "up_down_counter": meter.create_up_down_counter,
+        "histogram": meter.create_histogram,
+        "gauge": meter.create_gauge,
+    }
     instruments: dict[str, Any] = {}
     for name, definition in _METRICS.items():
-        factory = {
-            "counter": meter.create_counter,
-            "up_down_counter": meter.create_up_down_counter,
-            "histogram": meter.create_histogram,
-            "gauge": meter.create_gauge,
-        }[definition["type"]]
+        factory = factories[definition["type"]]
         instruments[name] = factory(
             name,
-            unit=definition["unit"],
-            description=definition["description"],
+            definition["unit"],
+            definition["description"],
         )
     _provider = provider
     _instruments = instruments
     return provider
 
 
-def _admit_bounded(metric: str, key: str, spec: Mapping[str, Any], value: str) -> str:
+def _admit_bounded_compiled(spec: _CompiledBoundedDomain, value: str) -> str:
     """Map one label onto the declared ceiling without raising."""
 
-    overflow = str(spec["overflow"])
-    admission_key = ("agent", key) if key == "agent" else (metric, key)
-    seen = _BOUNDED_SEEN.setdefault(admission_key, {})
-    pattern = re.compile(str(spec.get("pattern") or _AGENT_LABEL_RE.pattern))
-    if value in spec["reserved"]:
+    seen = _BOUNDED_SEEN.setdefault(spec.admission_key, {})
+    if value in spec.reserved or value in seen:
         normalized = value
-    elif pattern.fullmatch(value) is None:
-        normalized = overflow
-    elif value not in seen and len(seen) >= int(spec["ceiling"]):
-        normalized = overflow
+    elif spec.pattern.fullmatch(value) is None or len(seen) >= spec.ceiling:
+        normalized = spec.overflow
     else:
         seen[value] = None
         normalized = value
-    if key == "agent":
+    if spec.is_agent:
         _AGENT_METRIC_LABELS.add(normalized)
     return normalized
+
+
+def _admit_bounded(metric: str, key: str, spec: Mapping[str, Any], value: str) -> str:
+    """Map one label onto the declared ceiling without raising."""
+
+    return _admit_bounded_compiled(_compile_bounded(metric, key, spec), value)
 
 
 def agent_metric_label(agent_name: str | None) -> str:
@@ -1293,9 +1371,7 @@ def agent_metric_label(agent_name: str | None) -> str:
         label = "other"
     else:
         label = agent_name
-    return _admit_bounded(
-        "curie.agent.turn.completed", "agent", _AGENT_TURN_ATTRIBUTES["agent"], label
-    )
+    return _admit_bounded_compiled(_AGENT_BOUNDED_DOMAIN, label)
 
 
 def observed_agent_metric_labels() -> frozenset[str]:
@@ -1312,34 +1388,47 @@ def record_metric(
 ) -> None:
     """Validate and record one declared point."""
 
-    definition = _METRICS.get(name)
-    if definition is None:
+    compiled = _COMPILED_METRICS.get(name)
+    if compiled is None:
         raise ValueError(f"undeclared metric {name!r}")
-    supplied = dict(attributes or {})
-    domains: dict[str, Any] = definition["attributes"]
-    unknown = set(supplied) - set(domains)
-    if unknown:
-        raise ValueError(f"undeclared attribute for {name}: {sorted(unknown)!r}")
-    missing = set(domains) - set(supplied)
-    if missing:
-        raise ValueError(f"missing declared attribute for {name}: {sorted(missing)!r}")
-    normalized = dict(supplied)
-    for key, item in supplied.items():
-        domain = domains[key]
-        if isinstance(domain, dict):
-            if not isinstance(item, str):
-                raise ValueError(f"attribute {key!r} value must be a string")
-            normalized[key] = _admit_bounded(name, key, domain, item)
-            continue
-        if item not in domain:
-            raise ValueError(f"attribute {key!r} value {item!r} is outside its declared domain")
+    supplied = attributes if attributes is not None else _EMPTY_ATTRIBUTES
+    expected_keys = compiled.attribute_keys
+    if supplied.keys() != expected_keys:
+        unknown = supplied.keys() - expected_keys
+        if unknown:
+            raise ValueError(f"undeclared attribute for {name}: {sorted(unknown)!r}")
+        missing = expected_keys - supplied.keys()
+        if missing:
+            raise ValueError(f"missing declared attribute for {name}: {sorted(missing)!r}")
+    domains = compiled.domains
+    normalized: Mapping[str, str]
+    if compiled.has_bounded:
+        bounded_attrs: dict[str, str] = {}
+        for key, item in supplied.items():
+            domain = domains[key]
+            if isinstance(domain, _CompiledBoundedDomain):
+                if not isinstance(item, str):
+                    raise ValueError(f"attribute {key!r} value must be a string")
+                bounded_attrs[key] = _admit_bounded_compiled(domain, item)
+            elif not isinstance(item, str) or item not in domain:
+                raise ValueError(f"attribute {key!r} value {item!r} is outside its declared domain")
+            else:
+                bounded_attrs[key] = item
+        normalized = bounded_attrs
+    else:
+        for key, item in supplied.items():
+            domain = domains[key]
+            assert isinstance(domain, frozenset)
+            if not isinstance(item, str) or item not in domain:
+                raise ValueError(f"attribute {key!r} value {item!r} is outside its declared domain")
+        normalized = supplied
     if not math.isfinite(float(value)):
         raise ValueError("metric value must be finite")
     instrument = _instruments.get(name)
     if instrument is None:
         return
     context = _normalize_trace_context()
-    instrument_type = definition["type"]
+    instrument_type = compiled.instrument_type
     if instrument_type in {"counter", "up_down_counter"}:
         instrument.add(value, normalized, context=context)
     elif instrument_type == "histogram":

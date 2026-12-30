@@ -15,7 +15,7 @@ use curie_aci_protocol::{Budget, EventType, OutboundEvent, SessionStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiClient, ChannelOutcome, RoutingCheck};
-use crate::bundle::{git_status_is_clean_for_pack, pack_tar_gz};
+use crate::bundle::git_status_is_clean_for_pack;
 use crate::docker::{self, CheckSpec, StartSpec};
 use crate::evals::{
     eval_author, graded_answer, load_eval, outcome_label, rollup_line, score_turn, turn_completed,
@@ -38,6 +38,7 @@ mod channels;
 mod cluster_conn;
 mod coding_instructions;
 mod connector_images;
+mod coworker_teams;
 mod credential_env;
 mod deploy;
 mod dev;
@@ -69,6 +70,7 @@ pub use channels::*;
 pub use cluster_conn::*;
 pub use coding_instructions::*;
 pub use connector_images::*;
+pub use coworker_teams::*;
 pub use credential_env::*;
 pub use deploy::*;
 pub use dev::*;

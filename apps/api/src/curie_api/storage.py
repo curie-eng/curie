@@ -19,6 +19,9 @@ deliberately NOT built (no non-S3 demand today; ADR-0007, ADR-0026) — this
 extraction only makes it a drop-in when that demand arrives.
 """
 
+import os
+import tempfile
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from aci_protocol.s3 import build_s3_client as shared_build_s3_client
@@ -124,3 +127,71 @@ class BundleStore:
         obj = self._client.get_object(Bucket=self._bucket, Key=key)
         body: bytes = obj["Body"].read()
         return body
+
+
+def _resolve_bundle_path(bucket_root: Path, key: str) -> Path:
+    """Resolve an immutable bundle key safely beneath ``bucket_root``."""
+    if not key or key.startswith("/") or "\\" in key or "\x00" in key:
+        raise ValueError(f"invalid bundle key: {key!r}")
+    rel = PurePosixPath(key)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise ValueError(f"invalid bundle key: {key!r}")
+    resolved_root = bucket_root.resolve()
+    resolved_target = (resolved_root / rel).resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(f"bundle key escapes storage root: {key!r}")
+    return resolved_target
+
+
+class LocalFilesystemBundleStore:
+    """Local filesystem backing for the ``ObjectStore`` port (single-host dev)."""
+
+    def __init__(self, root: str | Path, bucket: str) -> None:
+        self._bucket_root = Path(root).resolve() / bucket
+
+    async def ensure_bucket(self) -> None:
+        await run_in_threadpool(self._ensure_bucket_sync)
+
+    def _ensure_bucket_sync(self) -> None:
+        self._bucket_root.mkdir(parents=True, exist_ok=True)
+
+    async def exists(self, key: str) -> bool:
+        return await run_in_threadpool(self._exists_sync, key)
+
+    def _exists_sync(self, key: str) -> bool:
+        return _resolve_bundle_path(self._bucket_root, key).is_file()
+
+    async def put(self, key: str, data: bytes, content_type: str) -> None:
+        del content_type  # Immutable archive bytes; content type is not stored on disk.
+        await run_in_threadpool(self._put_sync, key, data)
+
+    def _put_sync(self, key: str, data: bytes) -> None:
+        target = _resolve_bundle_path(self._bucket_root, key)
+        if target.exists():
+            raise FileExistsError(f"bundle key already exists: {key!r}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", dir=target.parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+            os.link(tmp_name, target)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+        else:
+            os.unlink(tmp_name)
+
+    async def get(self, key: str) -> bytes:
+        return await run_in_threadpool(self._get_sync, key)
+
+    def _get_sync(self, key: str) -> bytes:
+        target = _resolve_bundle_path(self._bucket_root, key)
+        return target.read_bytes()
+
+
+def build_bundle_store(settings: Settings) -> ObjectStore:
+    """Construct the configured ``ObjectStore`` implementation."""
+    if settings.object_store == "filesystem":
+        return LocalFilesystemBundleStore(settings.object_store_path, settings.bundle_bucket)
+    return BundleStore(settings)

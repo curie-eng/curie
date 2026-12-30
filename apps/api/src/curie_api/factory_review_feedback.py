@@ -18,7 +18,6 @@ Logs carry ids and codes only, never a feedback body or a provider answer.
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 
@@ -30,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from . import workitem_dispatch
 from .config import Settings
+from .factory_feedback_json import feedback_json
 from .factory_follow_up import with_pull_request_follow_up_marker
 from .factory_review_context import pull_request_body_context
 from .factory_tracker_intake import take_due
@@ -187,7 +187,7 @@ def _objective(
         "The feedback may ask a question or request a change. Answer questions directly "
         "and revise the same pull request when a change is needed. The pull_request_body, when "
         "present, records the last successfully published description.\n"
-        + json.dumps(provenance, ensure_ascii=False)
+        + feedback_json(provenance)
     )
 
 

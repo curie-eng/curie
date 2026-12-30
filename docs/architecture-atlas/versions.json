@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1.0",
-  "defaultVersion": "v0.17.6",
+  "defaultVersion": "v0.18.6",
   "versions": [
     {
       "id": "v0.7.1",
@@ -489,6 +489,102 @@
       "date": "2026-12-02",
       "branch": "main",
       "commit": "464201a0db8d060d30c3f6bf171b79d9c73e653e"
+    },
+    {
+      "id": "v0.17.7",
+      "label": "v0.17.7",
+      "file": "snapshots/v0.17.7.json",
+      "date": "2026-12-02",
+      "branch": "main",
+      "commit": "a2d951373b4d685ea14181ad2b901e4fcf7e405c"
+    },
+    {
+      "id": "v0.17.8",
+      "label": "v0.17.8",
+      "file": "snapshots/v0.17.8.json",
+      "date": "2026-12-03",
+      "branch": "main",
+      "commit": "5941f597f4f6e28c973129223f986295bdc18b05"
+    },
+    {
+      "id": "v0.17.9",
+      "label": "v0.17.9",
+      "file": "snapshots/v0.17.9.json",
+      "date": "2026-12-09",
+      "branch": "main",
+      "commit": "40277f89aa6a18df42778e145d9f05337823f4ba"
+    },
+    {
+      "id": "v0.17.10",
+      "label": "v0.17.10",
+      "file": "snapshots/v0.17.10.json",
+      "date": "2026-12-10",
+      "branch": "main",
+      "commit": "4baaaef1ddeaa59b3f926a5444511b35dd585f77"
+    },
+    {
+      "id": "v0.17.11",
+      "label": "v0.17.11",
+      "file": "snapshots/v0.17.11.json",
+      "date": "2026-12-10",
+      "branch": "main",
+      "commit": "321551c7b001af7b3cc981c4ad12924512a503ef"
+    },
+    {
+      "id": "v0.18.0",
+      "label": "v0.18.0",
+      "file": "snapshots/v0.18.0.json",
+      "date": "2026-12-12",
+      "branch": "task/release-v0.18.0",
+      "commit": "ca833f8efc59b1b7d78d672e80cdba5365bcf3d6"
+    },
+    {
+      "id": "v0.18.1",
+      "label": "v0.18.1",
+      "file": "snapshots/v0.18.1.json",
+      "date": "2026-12-13",
+      "branch": "main",
+      "commit": "e8c7cf448c639a91229bb5dd1a5217f9cb4b1173"
+    },
+    {
+      "id": "v0.18.2",
+      "label": "v0.18.2",
+      "file": "snapshots/v0.18.2.json",
+      "date": "2026-12-14",
+      "branch": "main",
+      "commit": "fa8872c1882466853211ce31514fb204b964b5bf"
+    },
+    {
+      "id": "v0.18.3",
+      "label": "v0.18.3",
+      "file": "snapshots/v0.18.3.json",
+      "date": "2026-12-14",
+      "branch": "main",
+      "commit": "de840cf575f6590c557ab9e7aae3014e5ec589ce"
+    },
+    {
+      "id": "v0.18.4",
+      "label": "v0.18.4",
+      "file": "snapshots/v0.18.4.json",
+      "date": "2026-12-17",
+      "branch": "main",
+      "commit": "2998c6ef22af631452bda309410c82cf356c0900"
+    },
+    {
+      "id": "v0.18.5",
+      "label": "v0.18.5",
+      "file": "snapshots/v0.18.5.json",
+      "date": "2026-12-23",
+      "branch": "main",
+      "commit": "1d494714d8b20bde50199cc2f8954e25709ced83"
+    },
+    {
+      "id": "v0.18.6",
+      "label": "v0.18.6",
+      "file": "snapshots/v0.18.6.json",
+      "date": "2026-12-24",
+      "branch": "main",
+      "commit": "7f33e2b3000c0962c75ff56dc075103fd4d0e47a"
     }
   ]
 }

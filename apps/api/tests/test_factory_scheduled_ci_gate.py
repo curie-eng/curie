@@ -140,9 +140,11 @@ def test_recovery_green_cannot_upgrade_an_unverified_scheduled_repair(admitted) 
             created_at, expires_at, next_due_at, reason
         )
         SELECT :request, w.id, w.publication_lineage_id, :head, 'observing',
-            clock_timestamp(), clock_timestamp() + interval '1 day', clock_timestamp(),
+            s.ts, s.ts + interval '1 day', s.ts,
             'ci_unverified'
-        FROM curie.work_items AS w WHERE w.id = :item
+        FROM curie.work_items AS w
+        CROSS JOIN (SELECT clock_timestamp() AS ts) AS s
+        WHERE w.id = :item
         """,
         {"request": published["id"], "item": published["work_item_id"], "head": HEAD_A},
     )

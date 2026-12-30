@@ -338,7 +338,7 @@ class ApprovalCardStore:
             return True
         if record is None:
             return False
-        if record.status in {"approved", "rejected", "expired"}:
+        if record.status in {"approved", "rejected", "expired", "withdrawn"}:
             when = record.resolved_at or (record.expires_at if record.status == "expired" else None)
             await self.settle(approval_id, settled_at=when)
         elif record.status == "pending" and self._config.approval_pending_retention_enabled:

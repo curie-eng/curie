@@ -32,8 +32,10 @@ from typing import Any
 
 from curie_telemetry import record_metric
 from fastapi import HTTPException, status
-from sqlalchemy import delete, func, or_, select
+from sqlalchemy import delete, func, insert, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
+from starlette.concurrency import run_in_threadpool
 
 from . import thread_attachments
 from .config import get_settings
@@ -64,15 +66,9 @@ def _expiry() -> Any:
     return func.now() + timedelta(seconds=get_settings().transcript_idle_ttl_seconds)
 
 
-def enforce_thread_cap(key: str, value: Any, *, reserve_bytes: int | None = None) -> None:
-    """Refuse a transcript larger than the per-thread cap.
-
-    ``reserve_bytes`` (#2927) also refuses a value that leaves less than that
-    much room under the cap. That refusal is the runner's compaction trigger, so
-    it records no persistence failure.
-    """
-    cap = get_settings().transcript_max_thread_bytes
-    size = json_size(value)
+def _check_thread_cap(
+    key: str, size: int, cap: int, *, reserve_bytes: int | None = None
+) -> None:
     if size > cap:
         record_metric(
             "curie.history.persistence.failure",
@@ -93,6 +89,26 @@ def enforce_thread_cap(key: str, value: Any, *, reserve_bytes: int | None = None
             f"value for key {key!r} is {size} bytes, leaving under the "
             f"{reserve_bytes}-byte reserve of the {cap}-byte per-thread transcript cap",
         )
+
+
+def enforce_thread_cap(key: str, value: Any, *, reserve_bytes: int | None = None) -> None:
+    """Refuse a transcript larger than the per-thread cap.
+
+    ``reserve_bytes`` (#2927) also refuses a value that leaves less than that
+    much room under the cap. That refusal is the runner's compaction trigger, so
+    it records no persistence failure.
+    """
+    cap = get_settings().transcript_max_thread_bytes
+    _check_thread_cap(key, json_size(value), cap, reserve_bytes=reserve_bytes)
+
+
+async def _enforce_thread_cap_async(
+    key: str, value: Any, *, reserve_bytes: int | None = None
+) -> None:
+    """Offload transcript JSON sizing to a worker thread before applying the cap."""
+    cap = get_settings().transcript_max_thread_bytes
+    size = await run_in_threadpool(json_size, value)
+    _check_thread_cap(key, size, cap, reserve_bytes=reserve_bytes)
 
 
 async def _delete_pre_identity(
@@ -217,6 +233,79 @@ async def _get_locked(
     return row
 
 
+async def _insert_transcript(
+    session: AsyncSession,
+    agent_id: uuid.UUID,
+    scope: str | None,
+    key: str,
+    value: Any,
+) -> ThreadTranscript:
+    """Insert a transcript row and return server timestamps without re-fetching JSONB."""
+    row_id = uuid.uuid4()
+    created_at, updated_at, expires_at = (
+        await session.execute(
+            insert(ThreadTranscript)
+            .values(
+                id=row_id,
+                agent_id=agent_id,
+                binding_scope=scope,
+                thread_key=key,
+                value=value,
+                version=1,
+                expires_at=_expiry(),
+            )
+            .returning(
+                ThreadTranscript.created_at,
+                ThreadTranscript.updated_at,
+                ThreadTranscript.expires_at,
+            )
+        )
+    ).one()
+    await session.commit()
+    return ThreadTranscript(
+        id=row_id,
+        agent_id=agent_id,
+        binding_scope=scope,
+        thread_key=key,
+        value=value,
+        version=1,
+        expires_at=expires_at,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+async def _update_transcript(
+    session: AsyncSession,
+    row: ThreadTranscript,
+    value: Any,
+) -> ThreadTranscript:
+    """Update a transcript row and return server timestamps without re-fetching JSONB."""
+    new_version = row.version + 1
+    updated_at, expires_at = (
+        await session.execute(
+            update(ThreadTranscript)
+            .where(ThreadTranscript.id == row.id)
+            .values(
+                value=value,
+                version=new_version,
+                expires_at=_expiry(),
+                updated_at=func.now(),
+            )
+            .returning(
+                ThreadTranscript.updated_at,
+                ThreadTranscript.expires_at,
+            )
+        )
+    ).one()
+    await session.commit()
+    set_committed_value(row, "value", value)
+    set_committed_value(row, "version", new_version)
+    set_committed_value(row, "updated_at", updated_at)
+    set_committed_value(row, "expires_at", expires_at)
+    return row
+
+
 async def put(
     session: AsyncSession,
     agent_id: uuid.UUID,
@@ -226,33 +315,20 @@ async def put(
     expected_version: int | None,
 ) -> ThreadTranscript:
     """Replace a thread's transcript, optionally compare-and-set. Commits."""
-    enforce_thread_cap(key, value)
+    await _enforce_thread_cap_async(key, value)
     row = await _get_locked(session, agent_id, scope, key)
     if row is None:
         if expected_version is not None:
             raise HTTPException(
                 status.HTTP_409_CONFLICT, "version mismatch: entry does not exist yet"
             )
-        row = ThreadTranscript(
-            agent_id=agent_id,
-            binding_scope=scope,
-            thread_key=key,
-            value=value,
-            expires_at=_expiry(),
+        return await _insert_transcript(session, agent_id, scope, key, value)
+    if expected_version is not None and expected_version != row.version:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"version mismatch: expected {expected_version}, stored {row.version}",
         )
-        session.add(row)
-    else:
-        if expected_version is not None and expected_version != row.version:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT,
-                f"version mismatch: expected {expected_version}, stored {row.version}",
-            )
-        row.value = value
-        row.version += 1
-        row.expires_at = _expiry()
-    await session.commit()
-    await session.refresh(row)
-    return row
+    return await _update_transcript(session, row, value)
 
 
 def _stores_record(value: list[Any], item: Any) -> bool:
@@ -283,32 +359,18 @@ async def append(
     row = await _get_locked(session, agent_id, scope, key)
     if row is None:
         value = [item]
-        enforce_thread_cap(key, value, reserve_bytes=reserve_bytes)
-        row = ThreadTranscript(
-            agent_id=agent_id,
-            binding_scope=scope,
-            thread_key=key,
-            value=value,
-            expires_at=_expiry(),
+        await _enforce_thread_cap_async(key, value, reserve_bytes=reserve_bytes)
+        return await _insert_transcript(session, agent_id, scope, key, value)
+    if not isinstance(row.value, list):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "cannot append: stored value is not a JSON array"
         )
-        session.add(row)
-    else:
-        if not isinstance(row.value, list):
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "cannot append: stored value is not a JSON array"
-            )
-        if _stores_record(row.value, item):
-            await session.commit()
-            await session.refresh(row)
-            return row
-        value = [*row.value, item]
-        enforce_thread_cap(key, value, reserve_bytes=reserve_bytes)
-        row.value = value
-        row.version += 1
-        row.expires_at = _expiry()
-    await session.commit()
-    await session.refresh(row)
-    return row
+    if _stores_record(row.value, item):
+        await session.commit()
+        return row
+    value = [*row.value, item]
+    await _enforce_thread_cap_async(key, value, reserve_bytes=reserve_bytes)
+    return await _update_transcript(session, row, value)
 
 
 async def remove(

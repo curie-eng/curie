@@ -252,7 +252,7 @@ def test_deleting_an_agent_removes_its_rules_even_when_a_candidate_names_a_reque
     )
 
     async def run(session: AsyncSession) -> None:
-        await delete_agent(session, agent)
+        await delete_agent(session, agent, tenant_id=None)
 
     pe.with_session(run)
 
@@ -306,7 +306,7 @@ def test_deleting_an_agent_removes_a_promoted_rule_linked_to_a_publication_linea
     )
 
     async def run(session: AsyncSession) -> None:
-        await delete_agent(session, agent)
+        await delete_agent(session, agent, tenant_id=None)
 
     pe.with_session(run)
 

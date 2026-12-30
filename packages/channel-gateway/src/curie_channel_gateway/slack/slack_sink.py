@@ -75,6 +75,7 @@ from .blocks import (
     render,
     resolved_approval_card,
     to_blocks,
+    withdrawn_approval_card,
 )
 from .navigation import ReplyNavigation
 from .slack_text import split_answer, split_verbatim_answer, verbatim_rich_text
@@ -1431,6 +1432,11 @@ class SlackReplyAdapter:
             text, blocks = expired_approval_card(
                 summary=message.text,
                 requested_by=settled.requested_by if settled is not None else "",
+            )
+        elif settled.decision == "withdrawn":
+            # The requester withdrew it (#6310): no resolver and no decision time.
+            text, blocks = withdrawn_approval_card(
+                summary=message.text, requested_by=settled.requested_by,
             )
         else:
             text, blocks = resolved_approval_card(

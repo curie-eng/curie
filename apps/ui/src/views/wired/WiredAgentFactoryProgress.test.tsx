@@ -40,16 +40,18 @@ function Harness({
   onSaved,
   env = "prod",
   channels,
+  showCliHints,
 }: {
   channel: string | null;
   onSaved: () => void;
   env?: "prod" | "dev";
   channels?: ChannelBinding[];
+  showCliHints?: boolean;
 }) {
   return (
     <StoreProvider>
       <StoreProbe env={env} />
-      <WiredAgentFactoryProgress agentId="a1" channel={channel} channels={channels} onSaved={onSaved} />
+      <WiredAgentFactoryProgress agentId="a1" channel={channel} channels={channels} onSaved={onSaved} showCliHints={showCliHints} />
     </StoreProvider>
   );
 }
@@ -86,6 +88,13 @@ describe("WiredAgentFactoryProgress", () => {
     expect(input).toHaveAttribute("placeholder", "none");
     expect(screen.getByTestId("factory-progress-current")).toHaveTextContent("No Slack progress channel set");
     expect(screen.getByTestId("factory-progress-clear")).toBeDisabled();
+  });
+
+  it("hides stack-specific commands in the co-worker progress pane", () => {
+    render(<Harness channel={null} onSaved={vi.fn()} showCliHints={false} />);
+    expect(screen.getByTestId("factory-progress-input")).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-progress-stack-note")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Copy command:/ })).toBeNull();
   });
 
   it("reseeds the input when the stored channel or the agent changes", () => {

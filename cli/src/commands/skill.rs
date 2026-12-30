@@ -200,10 +200,12 @@ pub async fn start(opts: StartOpts) -> Result<()> {
                 .is_some_and(|facts| recorded_ids_match(&saved.container_id, &facts.id))
     });
     // Packing is cheap relative to teardown and is how we know the snapshot is
-    // stale. Skip it unless auto-reload could actually fire: `--replace` does
-    // not need a digest, and an unverified identity must still refuse.
-    let current_digest = if identity_verified && !opts.replace {
-        crate::bundle::digest_source(&plugin_dir).ok()
+    // stale. Pack once with its digest so an auto-reload that proceeds can
+    // reuse the archive bytes instead of re-packing the tree below. Skip it
+    // unless auto-reload could actually fire: `--replace` does not need a
+    // digest, and an unverified identity must still refuse.
+    let prepacked = if identity_verified && !opts.replace {
+        crate::bundle::pack_with_digest(&plugin_dir).ok()
     } else {
         None
     };
@@ -217,7 +219,7 @@ pub async fn start(opts: StartOpts) -> Result<()> {
         recorded_digest: recorded_runner
             .as_ref()
             .and_then(|s| s.bundle_digest.as_deref()),
-        current_digest: current_digest.as_deref(),
+        current_digest: prepacked.as_ref().map(|p| p.digest.as_str()),
     });
     if recorded_plan == RecordedStatePlan::Refuse {
         let recorded_name = &recorded_runner
@@ -460,6 +462,7 @@ pub async fn start(opts: StartOpts) -> Result<()> {
         .connectors
         .values()
         .any(|spec| spec.url.is_none() && spec.unhosted_url.is_none());
+    let mut connectors_rebuilt = false;
     if declares_hosted_connectors {
         // Fail closed on a missing credential BEFORE anything is created. It
         // runs ahead of the rebuild below because there is no point spending
@@ -516,6 +519,7 @@ pub async fn start(opts: StartOpts) -> Result<()> {
                 }
                 return Err(err.context("rebuilding the bundle's connectors"));
             }
+            connectors_rebuilt = true;
         }
     }
 
@@ -526,7 +530,11 @@ pub async fn start(opts: StartOpts) -> Result<()> {
     // re-up of unchanged source (same digest, same directory) cannot have the
     // snapshot it just created torn down again, and after the connector
     // rebuild above so the packed bundle carries the lock the runner validates.
-    let snapshot = match crate::bundle::snapshot(&plugin_dir) {
+    let snapshot_result = match prepacked.filter(|_| !connectors_rebuilt) {
+        Some(packed) => crate::bundle::snapshot_from_packed(&plugin_dir, packed),
+        None => crate::bundle::snapshot(&plugin_dir),
+    };
+    let snapshot = match snapshot_result {
         Ok(snapshot) => snapshot,
         Err(err) => {
             // Nothing of the runner exists yet, but the ollama sidecar above may:

@@ -67,8 +67,15 @@ def test_repository_verification_declaration(tmp_path: Path) -> None:
     )
     assert gate_checks is not None
     assert [check["id"] for check in gate_checks] == [check.id for check in declaration.checks]
+    # Each row delegates to its scoped workflow job, whose same-run native
+    # success on the head is the factory proof shape (#6416), not the
+    # deferred Python aggregate.
+    delegated = {
+        "api": "Factory database tests (api)",
+        "worker": "Factory database tests (worker)",
+    }
     for check in declaration.checks:
-        assert check.delegated_to == "Python (ruff + mypy + pytest)"
+        assert check.delegated_to == delegated[check.id]
         assert check.command == COMMANDS[check.id]
         assert check.install == ("uv", "sync", "--locked")
         assert _install(list(check.install)) == check.install

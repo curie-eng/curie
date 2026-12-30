@@ -1797,7 +1797,7 @@ def _real_proof(client: TestClient, publication_id: str, head_sha: str) -> Any:
     async def prove() -> Any:
         async with client.app.state.sessionmaker() as session:
             publication = await publication_queries.get_publication(
-                session, uuid.UUID(publication_id)
+                session, uuid.UUID(publication_id), tenant_id=None
             )
             assert publication is not None and publication.lineage is not None
             repository = await lineage_repository(session, get_settings(), publication.lineage)

@@ -1,7 +1,10 @@
-# Software Factory administrator guide
+# Software development AI co-worker administrator guide
 
-Install a factory, prepare its repository runner, and improve it from
-observed outcomes. Developers then use the [user guide](factory-user-guide.md).
+Install a software development AI co-worker, connect it to a co-worker team,
+prepare its repository runner, and improve it from observed outcomes.
+Start with the [team setup guide](co-worker-team-setup.md) for the console's
+connections, routing, work types, autonomy, and co-worker assignment.
+Developers then use the [user guide](factory-user-guide.md).
 
 ```mermaid
 flowchart LR
@@ -14,7 +17,9 @@ flowchart LR
     F --> C
 ```
 
-## Set up the factory
+<a id="set-up-the-factory"></a>
+
+## Set up the co-worker
 
 Choose a [supported issue tracker and code host](dark-factory-quickstart.md#choose-your-tracker-and-code-host).
 For a laptop trial, follow the [local quickstart](dark-factory-quickstart.md).
@@ -27,7 +32,7 @@ kubeconfig. Check the context before installing:
 
 ```bash
 kubectl config get-contexts
-read -r -p "Factory Kubernetes context: " CURIE_CONTEXT
+read -r -p "Curie Kubernetes context: " CURIE_CONTEXT
 kubectl --context "$CURIE_CONTEXT" cluster-info
 read -r -p "Code repository path: " CURIE_REPO
 CURIE_NAMESPACE=curie
@@ -55,7 +60,7 @@ Run one small issue with an authorized labeler. Read its final status and linked
 PR or merge request before onboarding more repositories.
 
 Use [operations](../operations.md) and the
-[factory bundle reference](../../examples/dark-factory/README.md#deploy-it-as-the-factory-agent)
+[co-worker bundle reference](../../examples/dark-factory/README.md#deploy-it-as-the-factory-agent)
 for production settings.
 
 ## Prepare a repository runner
@@ -73,7 +78,7 @@ Then ask for a proposal:
 
 ```text
 Review the runner environment for <repository binding> and propose
-any changes needed for factory work.
+any changes needed for this co-worker's work.
 ```
 
 This should select the installed `factory-environment-setup` skill. It
@@ -90,7 +95,7 @@ curie cluster work-items --agent dark-factory
 ```
 
 ```text
-Review factory failures for <factory> over the last 30 days and
+Review failed work for <co-worker> over the last 30 days and
 propose repairs.
 ```
 
@@ -101,13 +106,14 @@ owners. Compare outcomes in a later window. The maintenance skill neither
 changes bindings nor retries old issues. See [maintenance details](factory-environments.md#review-failures-over-time)
 and [outcome measurement](measuring-factory-outcomes.md).
 
-## Let the factory propose rules, and accept them
+<a id="let-the-factory-propose-rules-and-accept-them"></a>
 
-The factory can propose a one-line rule for the repository, such as a
-convention reviewers corrected. A proposal exists only if the agent has
-proposals on and a review-driven revision of an open factory pull request
-offers it; merging an ordinary pull request alone creates nothing to accept.
-Proposals are off by default. Turn them on for the agent:
+## Let the co-worker propose rules, and accept them
+
+The co-worker can propose a one-line rule for the repository, such as a
+convention reviewers corrected. A proposal exists when proposals are enabled
+and a review-driven revision of its open pull request offers a rule. Proposals
+are off by default. Turn them on for the co-worker:
 
 ```bash
 curie cluster overrides dark-factory --memory-rule-proposals on \
@@ -119,16 +125,16 @@ The setting takes effect for the next request. While a pull request is open,
 a reviewer's reusable feedback starts a revision, and that revision may
 propose one rule. The rule stays hidden as a candidate until the pull request
 is merged; closing the pull request discards it. A proposed rule does nothing
-until a person accepts it: sign in to the console and open the **Memory** page,
-choose the agent and its repository, and under **Learned rules** open
+until a person accepts it: sign in to the console, select the co-worker, and
+open its **Memory** tab. Choose the repository, and under **Learned rules** open
 **Proposed** and accept or dismiss the rule. Later you can remove an accepted
 rule. The person needs a console login linked to a
 GitHub account with write access to that repository; the platform
 administrator creates that link (see
 [learned rules](../operations.md#learned-rules)). Each repository holds at most
-16 accepted rules. An accepted rule applies from the next ticket the factory
-admits; a request already running keeps the rules it started with. Removing a
-rule stops it applying to later tickets. A rule cannot add tools, credentials
+16 accepted rules. An accepted rule applies from the next ticket Curie admits
+for this co-worker; a request already running keeps the rules it started with.
+Removing a rule stops it applying to later tickets. A rule cannot add tools, credentials
 or budget, change acceptance criteria, or skip review and publication gates.
 
 For approvals, models, budgets, and stop controls, use the

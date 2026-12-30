@@ -3,7 +3,7 @@
 This is the workspace deployment path for a supported bundle. To reuse
 existing instructions and tools, start with [Bring your agent](bring-your-agent.md).
 For the primary developer use case, start with the
-[Software Factory](software-factory.md). Check the
+[software development AI co-worker](software-factory.md). Check the
 [capability and release reference](capabilities.md) before choosing a channel.
 The setup below creates and connects your Slack app.
 

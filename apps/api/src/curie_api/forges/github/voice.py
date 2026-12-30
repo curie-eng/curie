@@ -151,6 +151,7 @@ class GitHubVoice:
                 address,
                 agent_id=item.agent_id,
                 for_update=lock,
+                tenant_id=tenant,
             )
         except AmbiguousRoute:
             raise FeedbackIgnored("binding_missing") from None

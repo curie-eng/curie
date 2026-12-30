@@ -1088,10 +1088,18 @@ async def recovery(
     )
 
 
-async def list_metadata(session: AsyncSession, work_item_id: uuid.UUID) -> wire.CandidatePublicList:
+async def list_metadata(
+    session: AsyncSession,
+    work_item_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> wire.CandidatePublicList:
     """Operator metadata: ids, statuses, timestamps, counts, sizes and digests only."""
 
-    item = await session.get(WorkItem, work_item_id)
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
+    item = await session.scalar(query)
     if item is None:
         raise CandidateRefusal("work_item_not_found", 404)
     await _installation(session)

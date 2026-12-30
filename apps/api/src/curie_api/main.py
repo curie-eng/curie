@@ -8,9 +8,10 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from functools import partial
+from typing import Any
 
 import httpx
 import redis.asyncio as redis
@@ -27,11 +28,11 @@ from curie_telemetry import (
     record_metric,
 )
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from opentelemetry.trace import SpanKind, StatusCode
+from sqlalchemy import literal, select
 from starlette.routing import Match
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
-
-from curie_api.crud import agents as crud_agents
 
 from . import __version__, custody_store, oidc, rollout_hold
 from .approval_reminders import enqueue_reminder
@@ -50,6 +51,7 @@ from .db import (
 )
 from .db_pool_watch import PoolWatch
 from .evalqueue import EvalQueue
+from .expected_principal import ExpectedPrincipalMiddleware
 from .factory_slack_voice import build_slack_voice, stop_pump
 from .factory_voice_retention import purge_expired_drafts
 from .forges.registry import forges_registry
@@ -69,8 +71,9 @@ from .identity.http_transport import HttpIdentityClient
 from .identity_fence import IdentityFenceMiddleware
 from .k8s import build_lazy_pod_lister, build_lazy_pod_log_reader
 from .killswitch import KillSwitch
-from .langfuse import LangfuseClient
+from .langfuse import LangfuseClient, LangfuseUnavailableError
 from .lineage_reconciler import start_lineage_reconciler, start_rule_settlement
+from .models import Agent
 from .personal_custody_reconciler import start_personal_custody_reconciler
 from .protected_reconciler import ProtectedAdmissionReconciler
 from .remediation_admission import reconcile_admissions
@@ -87,6 +90,7 @@ from .routers import (
     bundles,
     channel_identities,
     channel_read,
+    channel_turns,
     channels,
     cluster_message_replies,
     coding_instructions,
@@ -95,6 +99,8 @@ from .routers import (
     connector_proofs,
     console,
     control,
+    coworker_team_backfill,
+    coworker_teams,
     deploy_targets,
     deployments,
     directory,
@@ -149,7 +155,7 @@ from .routers import (
 )
 from .schema_compat import assert_servable
 from .slack_approvers import build_approver_set_selector
-from .storage import BundleStore
+from .storage import build_bundle_store
 from .sweeper import run_expiry_sweeper
 from .threadreset import ThreadResetRequests
 from .ui_evidence_reconciler import start_ui_evidence_reconciler
@@ -201,7 +207,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     app.state.http_client = http_client
     app.state.langfuse = LangfuseClient(settings, http_client)
-    store = BundleStore(settings)
+    store = build_bundle_store(settings)
     await store.ensure_bucket()
     app.state.bundle_store = store
     # Lazy: resolving the cluster/credentials is deferred to the first pod-log
@@ -281,6 +287,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.resume_queue,
         interval_seconds=settings.resume_reconciler_interval_seconds,
         grace_seconds=settings.resume_reconciler_grace_seconds,
+        max_age_seconds=settings.resume_reconciler_max_age_seconds,
         batch_limit=settings.resume_reconciler_batch_limit,
         dead_letter_scan_limit=settings.resume_dead_letter_scan_limit,
         identity_runtime=identity_runtime(app.state),
@@ -511,6 +518,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     await work_item_task
                 except asyncio.CancelledError:
                     pass
+            await work_item_reconciler.aclose()
             custody_task = getattr(app.state, "personal_custody_reconciler_task", None)
             if custody_task is not None:
                 custody_task.cancel()
@@ -604,29 +612,154 @@ def configure_logging(level: str | None = None) -> logging.Logger:
     )
 
 
-def _route_template(app: FastAPI, request: Request) -> str:
-    """Resolve a bounded route template without using identifier-bearing paths."""
+class _RouteTrieNode:
+    __slots__ = ("literal", "param", "exact", "prefix_wildcards")
 
+    def __init__(self) -> None:
+        self.literal: dict[str, _RouteTrieNode] = {}
+        self.param: _RouteTrieNode | None = None
+        self.exact: list[tuple[int, Any, bool]] = []
+        self.prefix_wildcards: list[tuple[int, Any, bool]] = []
+
+
+def _flatten_routes(routes: Sequence[Any]) -> list[tuple[Any, bool]]:
+    """Unwrap ``_IncludedRouter`` entries while preserving declaration order.
+
+    Returns ``(route, allow_partial)`` pairs: direct top-level routes record a
+    ``Match.PARTIAL`` fallback template, whereas routes unwrapped from an
+    ``_IncludedRouter`` only record ``Match.FULL`` (matching ``_route_template``).
+    """
+
+    flattened: list[tuple[Any, bool]] = []
+    for route in routes:
+        included = getattr(route, "original_router", None)
+        if included is not None and not getattr(route, "path", None):
+            for candidate in getattr(included, "routes", ()):
+                flattened.append((candidate, False))
+        else:
+            flattened.append((route, True))
+    return flattened
+
+
+class _RouteTemplateIndex:
+    """Segment-trie + static fast-path index mirroring ``_route_template``."""
+
+    def __init__(self, routes: Sequence[Any]) -> None:
+        self._indexed_len = len(routes)
+        self._root = _RouteTrieNode()
+        self._fallbacks: list[tuple[int, Any, bool]] = []
+        self._static_full: dict[tuple[str, str], str] = {}
+        static_candidates: list[tuple[str, Sequence[str]]] = []
+
+        for idx, (route, allow_partial) in enumerate(_flatten_routes(routes)):
+            path = getattr(route, "path", None)
+            has_wrapper = getattr(route, "original_router", None) is not None
+            if not isinstance(path, str) or not path.startswith("/") or has_wrapper:
+                self._fallbacks.append((idx, route, allow_partial))
+                continue
+            segments = path.split("/")[1:]
+            node = self._root
+            is_prefix_wildcard = False
+            for seg in segments:
+                if ":path}" in seg:
+                    node.prefix_wildcards.append((idx, route, allow_partial))
+                    is_prefix_wildcard = True
+                    break
+                if "{" in seg:
+                    if node.param is None:
+                        node.param = _RouteTrieNode()
+                    node = node.param
+                else:
+                    child = node.literal.get(seg)
+                    if child is None:
+                        child = _RouteTrieNode()
+                        node.literal[seg] = child
+                    node = child
+            if not is_prefix_wildcard:
+                node.exact.append((idx, route, allow_partial))
+                if "{" not in path:
+                    methods = getattr(route, "methods", None)
+                    if methods:
+                        static_candidates.append((path, tuple(methods)))
+
+        if not self._fallbacks:
+            for path, methods in static_candidates:
+                for method in methods:
+                    key = (method, path)
+                    if key not in self._static_full:
+                        self._static_full[key] = self._match_candidates(
+                            {"type": "http", "method": method, "path": path}, path
+                        )
+
+    def matches_routes(self, routes: Sequence[Any]) -> bool:
+        return len(routes) == self._indexed_len
+
+    def resolve(self, scope: Scope) -> str:
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        if not self._fallbacks:
+            hit = self._static_full.get((method, path))
+            if hit is not None:
+                return hit
+        return self._match_candidates(scope, path)
+
+    def _match_candidates(self, scope: Scope, path: str) -> str:
+        candidates: list[tuple[int, Any, bool]] = list(self._fallbacks)
+        if path.startswith("/"):
+            segments = path.split("/")[1:]
+            nodes: list[_RouteTrieNode] = [self._root]
+            for seg in segments:
+                next_nodes: list[_RouteTrieNode] = []
+                for node in nodes:
+                    if node.prefix_wildcards:
+                        candidates.extend(node.prefix_wildcards)
+                    lit = node.literal.get(seg)
+                    if lit is not None:
+                        next_nodes.append(lit)
+                    if node.param is not None:
+                        next_nodes.append(node.param)
+                nodes = next_nodes
+                if not nodes:
+                    break
+            for node in nodes:
+                if node.prefix_wildcards:
+                    candidates.extend(node.prefix_wildcards)
+                if node.exact:
+                    candidates.extend(node.exact)
+        if not candidates:
+            return "unmatched"
+        if len(candidates) > 1:
+            candidates.sort(key=lambda item: item[0])
+        return _match_route_entries(candidates, scope)
+
+
+def _match_route_entries(entries: Sequence[tuple[int, Any, bool]], scope: Scope) -> str:
     partial: str | None = None
-    for route in app.routes:
-        match, _child_scope = route.matches(request.scope)
+    for _idx, route, allow_partial in entries:
+        match, _child_scope = route.matches(scope)
         if match is Match.FULL:
             path = getattr(route, "path", None)
             if path:
                 return str(path)
             included = getattr(route, "original_router", None)
             for candidate in getattr(included, "routes", ()):
-                candidate_match, _ = candidate.matches(request.scope)
+                candidate_match, _ = candidate.matches(scope)
                 candidate_path = getattr(candidate, "path", None)
                 if candidate_match is Match.FULL and candidate_path:
                     return str(candidate_path)
                 if candidate_match is Match.PARTIAL and candidate_path:
                     partial = str(candidate_path)
-        elif match is Match.PARTIAL:
+        elif match is Match.PARTIAL and allow_partial:
             path = getattr(route, "path", None)
             if path:
                 partial = str(path)
     return partial or "unmatched"
+
+
+def _route_template(app: FastAPI, request: Request) -> str:
+    """Resolve a bounded route template without using identifier-bearing paths."""
+
+    return _match_route_entries([(i, r, True) for i, r in enumerate(app.routes)], request.scope)
 
 
 _HTTP_METHOD_DOMAIN = frozenset({"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"})
@@ -643,13 +776,22 @@ class HttpTelemetryMiddleware:
     def __init__(self, app: ASGIApp, *, application: FastAPI) -> None:
         self.app = app
         self.application = application
+        self._route_index: _RouteTemplateIndex | None = None
+
+    def _resolve_operation(self, scope: Scope) -> str:
+        routes = self.application.routes
+        index = self._route_index
+        if index is None or not index.matches_routes(routes):
+            index = _RouteTemplateIndex(routes)
+            self._route_index = index
+        return index.resolve(scope)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
         request = Request(scope)
-        operation = _route_template(self.application, request)
+        operation = self._resolve_operation(scope)
         inbound_traceparent = request.headers.get(TRACEPARENT_STREAM_FIELD)
         canonical_traceparent = canonicalize_traceparent(inbound_traceparent)
         parent = extract_trace_context(
@@ -734,7 +876,11 @@ def create_app(
         """@spec HTTP-INVOCATION-EXECUTION-15."""
         client = http_identity_client
         if http_identity_runtime is not None and client is None:
-            client = HttpIdentityClient()
+            client = HttpIdentityClient(
+                admission_wait_seconds=float(
+                    get_settings().http_identity_admission_wait_seconds
+                ),
+            )
         app.state.http_identity_runtime = http_identity_runtime
         app.state.http_identity_client = client
         async with AsyncExitStack() as resources:
@@ -788,7 +934,10 @@ def create_app(
         try:
             async with asyncio.timeout(2):
                 async with request.app.state.liveness_sessionmaker() as session:
-                    await crud_agents.list_agents(session)
+                    # Lightweight constant probe against the agents table: verifies
+                    # connectivity and SELECT privilege without loading JSONB columns
+                    # or channel relationships.
+                    await session.execute(select(literal(1)).select_from(Agent).limit(1))
         except Exception:  # noqa: BLE001 - existing broad catch retained
             raise HTTPException(
                 status_code=503,
@@ -856,11 +1005,14 @@ def create_app(
     app.include_router(channel_read.internal_router)
     app.include_router(work_items.router)
     app.include_router(factory_autonomy.router)
+    app.include_router(coworker_teams.router)
+    app.include_router(coworker_team_backfill.router)
     app.include_router(factory_decisions.router)
     app.include_router(factory_facts.router)
     app.include_router(factory_status.router)
     app.include_router(forge_credential_health.router)
     app.include_router(turn_progress.router)
+    app.include_router(channel_turns.router)
     app.include_router(work_item_outcomes.router)
     app.include_router(cluster_message_replies.router)
     app.include_router(cluster_message_replies.internal_router)
@@ -891,8 +1043,17 @@ def create_app(
 
     # @spec IDENTITY-WRITER-LIFETIME-V1-8. Telemetry stays outside preparation.
     app.add_middleware(IdentityFenceMiddleware)
+    # Outside the fence, inside telemetry: a console write whose cookie names
+    # another identity than the page expects is refused before anything runs.
+    app.add_middleware(ExpectedPrincipalMiddleware)
 
     app.add_middleware(HttpTelemetryMiddleware, application=app)
+
+    @app.exception_handler(LangfuseUnavailableError)
+    async def _langfuse_unavailable_handler(
+        _request: Request, exc: LangfuseUnavailableError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": str(exc)})
 
     return app
 
@@ -913,7 +1074,10 @@ def create_configured_app() -> FastAPI:
         return create_app(http_identity_runtime=runtime)
     return create_app(
         http_identity_runtime=runtime,
-        http_identity_client=HttpIdentityClient(tls_context=tls),
+        http_identity_client=HttpIdentityClient(
+            tls_context=tls,
+            admission_wait_seconds=float(settings.http_identity_admission_wait_seconds),
+        ),
     )
 
 

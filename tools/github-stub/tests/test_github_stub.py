@@ -9,6 +9,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import ssl
 import subprocess
@@ -42,6 +43,36 @@ def _stub_type() -> Any:
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module.GithubStub
+
+
+def test_repeated_fixture_reads_release_database_connections(tmp_path: Path) -> None:
+    database = tmp_path / "fixture.sqlite"
+    connection = sqlite3.connect(database)
+    try:
+        connection.execute("CREATE TABLE objects(kind TEXT, id INTEGER, body TEXT)")
+        connection.execute("INSERT INTO objects VALUES ('issue', 1, '{\"number\": 1}')")
+        connection.commit()
+    finally:
+        connection.close()
+    code = """
+import gc, importlib.util, pathlib, resource, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (64, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+spec = importlib.util.spec_from_file_location('github_fixture', sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+stub = object.__new__(module.GithubStub)
+stub._database = pathlib.Path(sys.argv[2])
+gc.disable()
+for _ in range(200):
+    assert stub._rows('issue') == [{'number': 1}]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code, str(STUB_ROOT / "github_stub.py"), str(database)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def _app_key() -> str:
@@ -1387,3 +1418,108 @@ def test_the_production_write_check_refuses_the_reader_and_admits_the_writer_thr
     for who in ("reader", "unknown"):
         assert seen[who] is not None
         assert seen[who].detail["code"] == "memory_rules.write_access_required"
+
+
+def test_stalled_tls_peer_does_not_block_requests_or_shutdown(stub: Any) -> None:
+    """A TCP peer that stalls before TLS ClientHello must not freeze accept or close."""
+    closer: threading.Thread | None = None
+    closed_while_stalled = False
+    try:
+        with socket.create_connection((stub.host, stub.port), timeout=2.0):
+            with httpx.Client(
+                base_url=stub.base_url,
+                verify=ssl.create_default_context(cafile=str(stub.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                response = client.get(f"/repos/{REPO}")
+                assert response.status_code == 200, response.text
+                assert response.json()["full_name"] == REPO
+            closer = threading.Thread(target=stub.close, daemon=True)
+            closer.start()
+            closer.join(timeout=3.0)
+            closed_while_stalled = not closer.is_alive()
+    finally:
+        if closer is not None:
+            closer.join(timeout=5.0)
+    assert closed_while_stalled, "stalled TLS peer blocked GithubStub.close()"
+
+
+def test_stalled_tls_handshake_times_out_and_malformed_peers_do_not_break_serving(
+    tmp_path: Path, recording: dict[str, Any], issue_file: Path
+) -> None:
+    """Liveness: stalled handshakes time out and bad TLS peers leave serving intact."""
+    server = _stub_type()(tmp_path, recording, seed_tree=SEED_TREE, issue_file=issue_file)
+    server.handshake_timeout_s = 0.25
+    try:
+        server.start()
+        with socket.create_connection((server.host, server.port), timeout=2.0) as plain:
+            plain.sendall(b"GET / HTTP/1.0\r\n\r\n")
+            plain.settimeout(2.0)
+            try:
+                plain.recv(1024)
+            except OSError:
+                pass
+        with socket.create_connection((server.host, server.port), timeout=2.0) as stalled:
+            stalled.settimeout(2.0)
+            assert stalled.recv(1) == b""
+        with httpx.Client(
+            base_url=server.base_url,
+            verify=ssl.create_default_context(cafile=str(server.ca_file)),
+            trust_env=False,
+            timeout=2.0,
+        ) as client:
+            response = client.get(f"/repos/{REPO}")
+            assert response.status_code == 200, response.text
+            assert response.json()["full_name"] == REPO
+        assert server.unknown_requests == []
+    finally:
+        server.close()
+
+
+def test_close_ends_a_stalled_tls_handshake_at_once(
+    tmp_path: Path, recording: dict[str, Any], issue_file: Path
+) -> None:
+    """Liveness: close() releases a peer stalled before ClientHello, not after the timeout."""
+    server = _stub_type()(tmp_path, recording, seed_tree=SEED_TREE, issue_file=issue_file)
+    server.handshake_timeout_s = 30.0
+    server.start()
+    try:
+        with socket.create_connection((server.host, server.port), timeout=2.0) as stalled:
+            # The accept loop starts the stalled peer's worker before it accepts
+            # this request, so a served request means that worker is running.
+            with httpx.Client(
+                base_url=server.base_url,
+                verify=ssl.create_default_context(cafile=str(server.ca_file)),
+                trust_env=False,
+                timeout=2.0,
+            ) as client:
+                assert client.get(f"/repos/{REPO}").status_code == 200
+            server.close()
+            stalled.settimeout(2.0)
+            assert stalled.recv(1) == b""
+    finally:
+        server.close()
+
+
+def test_repeated_fixture_reads_release_database_descriptors(github: httpx.Client) -> None:
+    import gc
+
+    descriptors = Path('/proc/self/fd')
+    if not descriptors.is_dir():
+        if os.environ.get('CI'):
+            pytest.fail('descriptor inspection is required in CI')
+        pytest.skip('descriptor inspection requires procfs')
+    assert github.get(f'/repos/{REPO}/issues').status_code == 200
+    gc.collect()
+    before = len(list(descriptors.iterdir()))
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        for _ in range(40):
+            assert github.get(f'/repos/{REPO}/issues').status_code == 200
+        after = len(list(descriptors.iterdir()))
+    finally:
+        if enabled:
+            gc.enable()
+    assert after <= before + 8

@@ -52,6 +52,7 @@ from curie_api.forges.credential_providers import TokenSnapshot
 from curie_api.forges.errors import ForgeError, Unavailable
 from curie_api.forges.gitlab.transport import GitLabTransport
 from curie_api.forges.jira_cloud.transport import JiraTransport
+from curie_api.forges.linear.transport import LinearTransport
 from curie_api.forges.loader import load_forges_json
 from curie_api.forges.registry import ForgeRegistry, build_registry
 from curie_api.forges.types import CredentialScope, TrackerIssueRef
@@ -63,11 +64,12 @@ from pydantic import SecretStr, ValidationError
 JIRA_USER = "factory-bot@example.test"
 GITLAB_PROJECT = "42"
 JIRA_SCOPE = "site-0001"
+LINEAR_SCOPE = "00000000-0000-4000-8000-00000000a001"
 PROXY_VARS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 # Every forge entry a static token can authenticate: (section, kind, name).
 CODE_HOSTS = ("gitlab", "bitbucket_cloud", "bitbucket_dc")
-TRACKERS = ("gitlab_tracker", "jira_cloud")
+TRACKERS = ("gitlab_tracker", "jira_cloud", "linear")
 ENTRIES = CODE_HOSTS + TRACKERS
 NAMES = {
     "gitlab": "gl",
@@ -75,6 +77,7 @@ NAMES = {
     "bitbucket_dc": "bbdc",
     "gitlab_tracker": "gl-issues",
     "jira_cloud": "site",
+    "linear": "workspace",
 }
 
 
@@ -219,6 +222,17 @@ def _entry(kind: str, origin: str, credential: dict[str, Any]) -> dict[str, Any]
             "label": "curie",
             "mention": "factory-bot",
         }
+    if kind == "linear":
+        return {
+            "name": name,
+            "kind": "linear",
+            "host": "linear.test",
+            "api_url": f"{origin}/graphql",
+            "credential": credential,
+            "label": "curie",
+            "mention": "00000000-0000-4000-8000-0000000000b0",
+            "workspace_url_key": "acme",
+        }
     assert kind == "jira_cloud"
     return {
         "name": name,
@@ -263,8 +277,12 @@ def _token_file(tmp_path: Path, content: str) -> Path:
 # Driving one real request ------------------------------------------------------
 
 
+def _scope(kind: str) -> str:
+    return {"gitlab_tracker": GITLAB_PROJECT, "linear": LINEAR_SCOPE}.get(kind, JIRA_SCOPE)
+
+
 def _binding(kind: str) -> BindingConfig:
-    scope = GITLAB_PROJECT if kind == "gitlab_tracker" else JIRA_SCOPE
+    scope = _scope(kind)
     return BindingConfig(
         name="intake",
         tracker=NAMES[kind],
@@ -291,8 +309,7 @@ async def _drive(registry: ForgeRegistry, kind: str) -> None:
             return
         tracker_connection: Any = registry.tracker(name)
         config = registry.config.tracker(name)
-        scope = GITLAB_PROJECT if kind == "gitlab_tracker" else JIRA_SCOPE
-        issue = TrackerIssueRef(config.kind, config.host, scope, "7")
+        issue = TrackerIssueRef(config.kind, config.host, _scope(kind), "7")
         async with httpx.AsyncClient(timeout=10.0) as client:
             tracker = tracker_connection.for_binding(client, _binding(kind))
             await tracker.ticket_labels(issue)
@@ -311,6 +328,10 @@ def _expected_api(kind: str, token: str) -> tuple[str, str]:
         return "PRIVATE-TOKEN", token
     if kind == "jira_cloud":
         return "Authorization", _basic(JIRA_USER, token)
+    if kind == "linear":
+        # A Linear personal API key is the whole header value, no Bearer
+        # prefix (https://linear.app/developers/graphql, "Personal API keys").
+        return "Authorization", token
     return "Authorization", f"Bearer {token}"
 
 
@@ -649,6 +670,13 @@ async def _jira(client: httpx.AsyncClient, origin: str, token: str) -> None:
     await transport.get("/myself", what="myself")
 
 
+async def _linear(client: httpx.AsyncClient, origin: str, token: str) -> None:
+    transport = LinearTransport(
+        client, api_url=f"{origin}/graphql", token=_snapshot(token), entry=NAMES["linear"]
+    )
+    await transport.query("query CurieViewer { viewer { id } }", what="viewer")
+
+
 async def _cloud(client: httpx.AsyncClient, origin: str, token: str) -> None:
     await CloudTransport(
         client, api_url=origin, token=_snapshot(token), entry=NAMES["bitbucket_cloud"]
@@ -665,6 +693,7 @@ async def _dc(client: httpx.AsyncClient, origin: str, token: str) -> None:
 TRANSPORTS = {
     "gitlab": (_gitlab, "transport", "/api/v4"),
     "jira_cloud": (_jira, "myself", ""),
+    "linear": (_linear, "viewer", "/graphql"),
     "bitbucket_cloud": (_cloud, "transport", ""),
     "bitbucket_dc": (_dc, "transport", ""),
 }

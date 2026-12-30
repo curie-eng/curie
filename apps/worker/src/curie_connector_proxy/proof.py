@@ -378,6 +378,7 @@ async def obtain_workload_proof(
     caller_token: str,
     now: int,
     body_sha256: str | None = None,
+    require_attachment: bool = False,
 ) -> str:
     """Exchange an authenticated caller token for an audience-bound workload JWS.
 
@@ -387,9 +388,12 @@ async def obtain_workload_proof(
     """
 
     proxy_auth = sign_proxy_auth(config, now=now)
+    scope = "mcp" if body_sha256 is None else "upload"
+    if require_attachment:
+        scope = "attachment_upload"
     payload = {
         "caller_token": caller_token,
-        "scope": "mcp" if body_sha256 is None else "upload",
+        "scope": scope,
         "aud": config.audience,
     }
     if body_sha256 is not None:
@@ -437,7 +441,7 @@ async def obtain_workload_proof(
         raise ProofExchangeError(503, "authority_unavailable") from None
 
 
-APPROVAL_STATUSES = frozenset({"pending", "approved", "rejected", "expired"})
+APPROVAL_STATUSES = frozenset({"pending", "approved", "rejected", "expired", "withdrawn"})
 APPROVAL_NOT_FOUND = "approval_not_found"
 _RESOLVED_AT = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|\+00:00)$")
 

@@ -76,6 +76,7 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             release,
             chart,
             no_expose,
+            no_observability,
             adopt,
             fake_model,
             model,
@@ -91,7 +92,16 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
             e2e_connector_identity,
         } => {
             let file_values = ops::load_values_files(&values_files).await?;
-            let mut set = set;
+            let mut set = if no_observability {
+                let mut combined: Vec<String> = NO_OBSERVABILITY_SETS
+                    .iter()
+                    .map(|entry| (*entry).to_string())
+                    .collect();
+                combined.extend(set);
+                combined
+            } else {
+                set
+            };
             if forward_only {
                 set.push("api.migrate.forwardOnly=true".to_string());
             }
@@ -2092,6 +2102,32 @@ pub(super) async fn run(action: ClusterAction, context: Option<String>) -> Resul
                 .await?,
             )
         }
+        ClusterAction::CoworkerTeams { verb } => match verb {
+            CoworkerTeamsCommand::Backfill {
+                batch_size,
+                dry_run,
+                conn,
+            } => {
+                let (api_url, api_key, _cluster_api_pf) = commands::resolve_cluster_conn(
+                    conn.api_url,
+                    conn.api_key,
+                    &conn.namespace,
+                    &conn.release,
+                    dry_run,
+                )
+                .await?;
+                emit(
+                    commands::coworker_teams_backfill(commands::CoworkerTeamsBackfillOpts {
+                        api_url,
+                        api_key,
+                        tier: "cluster",
+                        batch_size,
+                        dry_run,
+                    })
+                    .await?,
+                )
+            }
+        },
         ClusterAction::Approvals {
             target,
             gate,

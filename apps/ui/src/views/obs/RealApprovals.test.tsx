@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StoreProvider } from "../../state/store";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConsoleSessionGate } from "../../state/session";
 import { RealApprovals } from "./RealApprovals";
 import {
@@ -13,6 +13,8 @@ import {
   type ApprovalAudit,
   type ApprovalOut,
 } from "../../api/client";
+
+const queryClient = new QueryClient();
 
 // Mock only the approvals data-layer calls; keep everything else (ApiError, the
 // store, primitives) real.
@@ -72,11 +74,11 @@ function approval(overrides: Partial<ApprovalOut> = {}): ApprovalOut {
 // Mounted the way main.tsx mounts the console: behind the global session gate.
 function renderView() {
   return render(
-    <StoreProvider>
+    <QueryClientProvider client={queryClient}>
       <ConsoleSessionGate>
         <RealApprovals />
       </ConsoleSessionGate>
-    </StoreProvider>,
+    </QueryClientProvider>,
   );
 }
 

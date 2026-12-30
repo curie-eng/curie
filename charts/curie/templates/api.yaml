@@ -224,6 +224,13 @@ spec:
                 secretKeyRef:
                   name: {{ include "curie.secretName" . }}
                   key: apiKey
+            {{- if .Values.inference.deploy }}
+            - name: CURIE_DEFAULT_MODEL
+              value: {{ .Values.inference.model | quote }}
+            {{- else if and (not .Values.agentSandbox.runner.fakeModel) .Values.agentSandbox.runner.model }}
+            - name: CURIE_DEFAULT_MODEL
+              value: {{ .Values.agentSandbox.runner.model | quote }}
+            {{- end }}
             - name: CURIE_APPROVAL_CHAT_ATTESTER_SECRET
               valueFrom:
                 secretKeyRef:
@@ -529,7 +536,7 @@ spec:
               value: {{ include "curie.codeHostTrust.path" . | quote }}
             {{- end }}
             - name: LANGFUSE_HOST
-              value: {{ include "curie.langfuse.url" . }}
+              value: {{ include "curie.langfuse.url" . | quote }}
             - name: LANGFUSE_PUBLIC_KEY
               value: {{ .Values.langfuse.init.projectPublicKey | quote }}
             - name: LANGFUSE_SECRET_KEY

@@ -129,6 +129,7 @@ worker:
   VALKEY_PORT: valkey.port
   VALKEY_TLS: valkey.tls
 api:
+  CURIE_DEFAULT_MODEL: inference.model or agentSandbox.runner.model
   ATTACHMENT_TRANSFER_TIMEOUT_SECONDS: worker.attachments.broker.transferTimeoutSeconds
   ATTACHMENT_ACCESS_ENABLED: worker.attachments.enabled and worker.attachments.mode
   ATTACHMENT_BROKER_URL: worker.attachments.broker

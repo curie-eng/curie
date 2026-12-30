@@ -220,11 +220,11 @@ _SPAN = re.compile(
 def from_markdown(text: str) -> dict[str, Any]:
     """The ADF ``doc`` for markdown ``text``."""
 
-    lines = _without_comments(text).split("\n")
+    lines = without_html_comments(text).split("\n")
     return {"type": "doc", "version": 1, "content": _parse_blocks(lines)}
 
 
-def _without_comments(text: str) -> str:
+def without_html_comments(text: str) -> str:
     """``text`` with every HTML comment outside a code fence removed."""
 
     kept: list[str] = []

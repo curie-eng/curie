@@ -7147,6 +7147,7 @@ mod tests {
                     address: c.to_string(),
                     adapter: None,
                     allowed_callers: None,
+                    allowed_approvers: None,
                     trigger_label: None,
                 })
                 .collect(),
@@ -7181,6 +7182,7 @@ mod tests {
                 address: address.to_string(),
                 adapter: adapter.map(str::to_string),
                 allowed_callers: None,
+                allowed_approvers: None,
                 trigger_label: None,
             })
             .collect();
@@ -7955,6 +7957,7 @@ mod tests {
             model_credentials: Vec::new(),
             model: None,
             minimal: false,
+            observability: false,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         }
@@ -8780,6 +8783,7 @@ mod tests {
                     address: "C1".into(),
                     adapter: None,
                     allowed_callers: None,
+                    allowed_approvers: None,
                     trigger_label: None,
                 }],
                 repo_full_name: None,
@@ -8812,6 +8816,7 @@ mod tests {
                     address: "C2".into(),
                     adapter: None,
                     allowed_callers: None,
+                    allowed_approvers: None,
                     trigger_label: None,
                 }],
                 repo_full_name: None,

@@ -2,7 +2,7 @@
 
 Operate a Curie installation with explicit workspace bindings, human approval,
 model settings and visibility into work. Start with the
-[Software Factory](software-factory.md), then apply these controls to other
+[software development AI co-worker](software-factory.md), then apply these controls to other
 supported [co-workers](co-workers.md).
 
 See the [capability reference](capabilities.md) for supported controls and the

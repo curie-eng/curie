@@ -23,6 +23,7 @@ from channel_protocol import (
 from channel_protocol.reply import (
     PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     PlainNotice,
     ReplyAck,
     ReplyPost,
@@ -351,11 +352,13 @@ def _settled_outcome(
 ) -> tuple[SettledOutcome, datetime | None] | None:
     """A resolved record's outcome to stamp and its decision time (#1084).
 
-    None for any record that is not approved or rejected: a pending one has no
-    verdict, and an expiry names no decision, so its caller settles it apart.
+    None for any record that is not approved, rejected or withdrawn: a pending
+    one has no verdict, and an expiry names no decision, so its caller settles
+    it apart. A withdrawal (#6310) names no resolver: the requester withdrew it,
+    and nobody approved or rejected it.
     """
 
-    if record.status not in ("approved", "rejected"):
+    if record.status not in ("approved", "rejected", "withdrawn"):
         return None
     return (
         SettledOutcome(
@@ -641,7 +644,10 @@ async def _place_the_resumed_reply(
                 "reading the reply placement failed for approval %s: %s", approval_id, exc
             )
             below = False
-        if below:
+        if below and self._sink.edits_in_place(
+            handle.kind,
+            TargetRoute(endpoint=handle.endpoint, adapter=handle.adapter),
+        ):
             return qevent.model_copy(
                 update={"reply_handle": handle.model_copy(update={"placeholder": wait_reply_ref})}
             )
@@ -1331,6 +1337,22 @@ async def _pause_for_approval(
             delivery._join_reply_blocks(base, inference, notice),
             plain_text=safe_notice is not None,
             plain_notice=safe_notice,
+            pending_approval_id=created.id,
+            # Reply wire 1.6 (ADR 0309 decision 4.1): the pause is the
+            # approval's first transition. Dropped unless the route declares 1.6.
+            # Never claimed for a row created already decided (a publication
+            # under automatic policy), whose decision the API's outbox reports,
+            # nor when the binding moved since the turn was queued: the approval
+            # stores the queued route, and its later updates go only there.
+            approval_status=(
+                ApprovalStatusUpdate(
+                    approval_id=created.id, approval_state="pending", sequence=1
+                )
+                if created.status == "pending"
+                and route.endpoint == handle.endpoint
+                and route.adapter == handle.adapter
+                else None
+            ),
         )
     except Exception as exc:  # noqa: BLE001 - the approval is already durable
         logger.warning("pending notice delivery failed for approval %s: %s", created.id, exc)
@@ -1408,7 +1430,15 @@ async def _pause_for_approval(
         # is the cluster-message relay (#2883): it has no card message to
         # mint and addresses the caller's session bucket by the turn's ref,
         # exactly as the publication card outbox does (#2757).
-        card_reply_ref = self._target_for(qevent).reply_ref if card_rides_the_turn else None
+        edits_card_channel = self._sink.edits_in_place(
+            card_kind,
+            TargetRoute(endpoint=card_endpoint, adapter=card_adapter),
+        )
+        card_reply_ref = (
+            self._target_for(qevent).reply_ref
+            if (card_rides_the_turn or (in_requesting_channel and not edits_card_channel))
+            else None
+        )
         card_ack = await self._sink.emit(
             ReplyPost(
                 version=REPLY_WIRE_VERSION,
@@ -1472,7 +1502,15 @@ async def _pause_for_approval(
         # card ref because settling consumes that ref, and a redelivered
         # resume must choose the same place. A lost memory only means the
         # answer edits the notice, as it did before.
-        if card_in_thread and card_ts and self._card_store is not None:
+        if (
+            card_in_thread
+            and card_ts
+            and self._sink.edits_in_place(
+                card_kind,
+                TargetRoute(endpoint=card_endpoint, adapter=card_adapter),
+            )
+            and self._card_store is not None
+        ):
             try:
                 await self._card_store.remember_reply_below_card(str(created.id))
             except Exception as exc:  # noqa: BLE001 - best-effort memory

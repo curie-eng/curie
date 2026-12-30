@@ -230,7 +230,16 @@ if program == "helm":
         sys.exit(0)
 
 if program == "kubectl":
+    # One injected read outcome, written by a test into the fixture root.
+    fault_file = root / "read-fault"
+    read_fault = fault_file.read_text() if fault_file.exists() else ""
     if args[:2] == ["get", "node"]:
+        if read_fault == "node-denied":
+            print("Forbidden", file=sys.stderr)
+            sys.exit(1)
+        if read_fault == "node-malformed":
+            print("not json")
+            sys.exit(0)
         if scenario == "evicted-old-image-gone-node":
             print(
                 'Error from server (NotFound): nodes "' + args[2] + '" not found',
@@ -335,7 +344,9 @@ if program == "kubectl":
             {
                 "kind": "Node",
                 "metadata": {
-                    "name": "acme-other-node" if scenario == "alias-wrong-node" else args[2]
+                    "name": "acme-other-node"
+                    if scenario == "alias-wrong-node" or read_fault == "node-mismatch"
+                    else args[2]
                 },
                 "status": {"images": images},
             }
@@ -509,7 +520,9 @@ if program == "kubectl":
         )
     elif scenario.startswith("alias-shorter"):
         pods[0]["spec"]["nodeName"] = "acme-node"
-        pods[1]["spec"]["nodeName"] = "acme-node"
+        pods[1]["spec"]["nodeName"] = (
+            "acme-node-b" if scenario == "alias-shorter-two-nodes" else "acme-node"
+        )
         pods[0]["status"]["containerStatuses"][0].update(
             image="docker.io/library/busybox:1.36", imageID=busybox_id
         )
@@ -724,6 +737,14 @@ if program == "kubectl":
             }
         ]
     if any(a.startswith("deployment") for a in args):
+        if read_fault == "workloads-denied":
+            print("Forbidden", file=sys.stderr)
+            sys.exit(1)
+        if read_fault == "workloads-malformed":
+            print("not json")
+            sys.exit(0)
+        if read_fault == "workloads-no-items":
+            emit({})
         if scenario == "missing-workload":
             workloads = [statefulset]
         target_namespace = args[args.index("-n") + 1]

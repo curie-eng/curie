@@ -19,6 +19,22 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   independent dispatcher/API key. Resolver identity and channel are derived
   from those credentials, never the request body. Do not add another auth
   scheme without an Accepted ADR.
+- **A console write must name the identity its cookie is live for.** Browser
+  tabs share one session cookie, so a sign-in in one tab swaps the credential
+  under a form open in another. `ExpectedPrincipalMiddleware`
+  (`expected_principal.py`), registered outside the identity fence, is the
+  one place that compares the console's percent-encoded
+  `X-Curie-Expected-Principal` (`<kind>:<subject>` as `GET /console/session`
+  returns it) with the live cookie row on every unsafe method, and refuses a
+  mismatch with 409 `expected_principal_mismatch` before the route runs. A
+  live cookie without the header is refused (409
+  `expected_principal_required`) only when the request carries
+  `Sec-Fetch-Mode`, i.e. a browser sent it: the CLI's owner client
+  authenticates with a copied cookie and `Origin` and must keep working. No
+  cookie, a dead cookie, the login-code exchange and the identity connect
+  confirm form pass through, and a foreign origin passes without a session
+  read so the route's own origin check still refuses it first. Do not repeat
+  this comparison per route.
 - **The `state` router authenticates differently, on purpose (ADR-0033, #410).**
   `require_state_access` (`routers/state.py`) accepts EITHER the platform key OR a
   scoped, path-`agent_id`-bound `state` token minted by the worker for the
@@ -36,7 +52,23 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   `rules_router` (`memory_rule_channel.py`), included before `router`, which
   answers 403 for another agent's validly signed credential. Accept, reject
   and remove stay on the memory router, out of reach of every sandbox
-  credential.
+  credential. ADR 0311 adds a third narrow `sbx.` scope, `state.connector`
+  (carrying `connector`, `reg`, `gen`, and `cred` claims), for hosted
+  connectors: `require_state_access` isolates each connector strictly to its
+  own `connector:<name>` namespace stored under
+  `binding_scope = "@connector:<reg_id>"`, verifies
+  `HostedConnectorRegistration.state_token_generation` (incremented atomically
+  on bulk revoke and by database trigger whenever `admitted_agents` transitions
+  to `NULL`), checks Valkey single-credential revocation, and enforces
+  per-registration rate limits and the 16 MiB connector namespace cap. Agent
+  sandboxes (`state` and `state.app`) are refused 403 on `connector:*`, and
+  non-`@connector:%` `connector:*` rows are quarantined across all callers.
+  Tokens are minted or revoked administratively on `routers/agents.py`, or
+  self-refreshed by a registered hosted connector via
+  `POST /v1/connector-proofs/state-token` on `routers/connector_proofs.py`
+  (amending ADR 0297 so a registered peer bearer credential can mint 1-hour
+  `state.connector` tokens over verified HTTPS); `state.connector` tokens are
+  refused on `_rules` and every non-state router.
 - **The `channels` ingress router is the SECOND such exception (ADR-0096
   decision 3, #1459).** `POST /channels/turns` accepts EITHER the platform key
   OR a `chn` token (`channel_token.py`) scoped to the binding row named in the
@@ -222,7 +254,11 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   bundle attachment onto a version an active deployment already references,
   and the `approval_routes` write. It checks presence of a binding, not its
   validity -- the worker keeps the validity backstop. Do not duplicate this
-  check per entry point.
+  check per entry point. Eval triggers are explicitly exempt (#2447):
+  `POST /evals/trigger` boots a bundle for grading without a deployment and
+  does not run this check, because an eval is non-interactive, so an
+  escalation there leaves nobody waiting; the worker's request-time escalation
+  stays as the backstop.
 - **Observability endpoints are read-only proxies, not new stores.** The
   `/observability/metrics/*` endpoints compute aggregates from Langfuse's
   public API (`metrics.py` + `langfuse.py`); the runner-pod-log endpoint
@@ -231,8 +267,8 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   and the cluster are the source of truth.
 - **The `/observability/runners/.../logs` endpoint has three distinct error
   states by design**: 503 when no kubeconfig is configured, 404 when the pod
-  is gone, 502 for any other cluster error. The UI renders each differently
-  (`apps/ui/CLAUDE.md`); do not collapse these into a single error shape.
+  is gone, 502 for any other cluster error. Callers tell them apart; do not
+  collapse these into a single error shape.
 
 ## Migrations: never develop against the shared compose DB
 

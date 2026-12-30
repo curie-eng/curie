@@ -121,8 +121,8 @@ def test_a_github_turn_completed_acks_locally_with_no_endpoint(
 # --- Every tracker surface kind is acknowledged locally (#4358 plan D9) ------
 
 
-def test_tracker_kinds_are_github_gitlab_and_jira() -> None:
-    assert tuple(TRACKER_KINDS) == ("github", "gitlab", "jira")
+def test_tracker_kinds_are_github_gitlab_jira_and_linear() -> None:
+    assert tuple(TRACKER_KINDS) == ("github", "gitlab", "jira", "linear")
 
 
 @pytest.mark.parametrize(

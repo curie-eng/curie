@@ -588,16 +588,18 @@ Workspace instruction files still reach the model, because the runner reads
 them itself (`workspace_instructions.py`):
 
 1. At session start, from the mounted workspace (the session's working
-   directory): `CLAUDE.md`, `.claude/CLAUDE.md`, every `.claude/rules/**/*.md` and `CLAUDE.local.md`,
-   plus the files they name with `@path` imports (five hops at most, never
-   from a code span or a fenced block, and at most 256 import attempts for
-   one section). They form one delimited section of the
-   system prompt after the bundle prompt and the model identity.
+   directory): `CLAUDE.md`, `.claude/CLAUDE.md`, every `.claude/rules/**/*.md`,
+   `CLAUDE.local.md` and `AGENTS.md`, plus the files they name with `@path`
+   imports (five hops at most, never from a code span or a fenced block, and at
+   most 256 import attempts for one section). `CLAUDE.md` content comes before
+   `AGENTS.md` content and takes precedence when both are present. They form
+   one delimited section of the system prompt after the bundle prompt and the
+   model identity.
 2. Every subagent starts with the same section.
-3. A `CLAUDE.md` in a directory below the working directory is delivered the
-   first time an agent reads a file at or below that directory, once per agent
-   and model session. A session reset starts a new model session, so it is
-   delivered again.
+3. A `CLAUDE.md` or `AGENTS.md` in a directory below the working directory is
+   delivered the first time an agent reads a file at or below that directory,
+   once per agent and model session. A session reset starts a new model
+   session, so it is delivered again.
 
 A path is read only when it is a regular file reached beneath the working
 directory. The runner walks each path one component at a time from a
@@ -700,6 +702,12 @@ The card and waiting notice describe the requested action in plain language,
 including when a bundle has no summary template or its template cannot render.
 Do not present MCP identifiers or argument field names as prose. Preserve the
 requested values and do not imply that the pending action has run.
+
+On permission approval resume, the runner gives the model the exact tool and
+arguments from the durable grant on the first unrestricted turn. This lets the
+model repeat the approved call after history compaction. The existing one-shot
+gate still checks the call. The portable user message keeps the original resume
+notice.
 
 Approval metadata references follow the same sentence boundary rules across API,
 worker, runner and the UI fallback for older API responses. A tool identifier

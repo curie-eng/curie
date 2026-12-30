@@ -78,11 +78,23 @@ def _signed_claim_change(token: str, **changes: Any) -> str:
     return f"{signed}.{signature}"
 
 
+@pytest.fixture(scope="module")
+def _github_app_private_key_pem() -> str:
+    """Generate one throwaway 2048-bit RSA key for the module instead of per case."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
 @pytest.fixture
 def precheck_case(
     clean_db: None,
     publication_stack: tuple[TestClient, str],
     auth_headers: dict[str, str],
+    _github_app_private_key_pem: str,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> Iterator[dict[str, Any]]:
@@ -200,16 +212,8 @@ def precheck_case(
         },
     )
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setenv("GITHUB_APP_ID", "51")
-    monkeypatch.setenv(
-        "GITHUB_APP_PRIVATE_KEY",
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ).decode(),
-    )
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", _github_app_private_key_pem)
     get_settings.cache_clear()
     truth: dict[str, Any] = {
         "number": PR_NUMBER,

@@ -266,6 +266,58 @@ def test_add_pull_request_labels_uses_the_documented_issue_endpoint_and_credenti
     assert github.issues[1]["labels"] == [{"name": "SMOKE"}, {"name": "ready"}]
 
 
+def test_pinned_labels_refuse_without_the_admitted_installation() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[])
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            host = _code_host(client, credentials=_CiCredentials())
+            await host.add_pull_request_labels(
+                PullRequestRef(_repository(), "123"), ["ci:deep"], pinned=True
+            )
+
+    with pytest.raises(Unauthorized):
+        asyncio.run(run())
+
+    assert requests == []
+
+
+def test_pinned_labels_post_with_the_admitted_installation_token() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=[{"name": "ci:deep"}])
+
+    expected: list[int | None] = []
+
+    class Recording(_CiCredentials):
+        def fresh_installation_token(
+            self, repo_full_name: str, expected_installation_id: int | None = None
+        ) -> tuple[int, str]:
+            expected.append(expected_installation_id)
+            return super().fresh_installation_token(repo_full_name, expected_installation_id)
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            host = _code_host(client, credentials=Recording(), installations={REPO.upper(): 41})
+            await host.add_pull_request_labels(
+                PullRequestRef(_repository(), "123"), ["ci:deep"], pinned=True
+            )
+
+    asyncio.run(run())
+
+    assert expected == [41]
+    [request] = requests
+    assert request.url.path == f"/repos/{REPO}/issues/123/labels"
+    assert request.headers["Authorization"] == "Bearer fixture-ci-token"
+    assert json.loads(request.content) == {"labels": ["ci:deep"]}
+
+
 def test_add_pull_request_labels_reports_an_external_forge_failure() -> None:
     requests: list[httpx.Request] = []
 
@@ -1126,6 +1178,11 @@ def _ci_handler(
                 200, json=[{"path": "src/app.py", "start_line": 7, "message": "assert 1 == 2"}]
             )
         if path.endswith("/rerun-failed-jobs"):
+            if rerun_status == 403:
+                # https://docs.github.com/en/rest/actions/workflow-runs#re-run-failed-jobs-from-a-workflow-run
+                return httpx.Response(
+                    rerun_status, json={"message": "Resource not accessible by integration"}
+                )
             return httpx.Response(rerun_status)
         return httpx.Response(404)
 
@@ -1423,10 +1480,16 @@ def test_observe_ci_failures_carry_a_fixed_reason(
     reason: str,
     ci_credentials: _CiCredentials,
 ) -> None:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        if status == 403:
+            # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+            return httpx.Response(status, json={"message": "BODYTEXT ghs_secret"})
+        return httpx.Response(status, text="BODYTEXT ghs_secret")
+
     with pytest.raises(error, match=f"^{reason}$"):
         _with_ci_host(
             ci_credentials,
-            lambda _request: httpx.Response(status, text="BODYTEXT ghs_secret"),
+            respond,
             lambda host: host.observe_ci(_repository(), REVISION_HEAD),
         )
 

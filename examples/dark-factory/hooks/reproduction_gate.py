@@ -102,6 +102,66 @@ def git(cwd: Path, *args: str) -> str:
     return result.stdout.decode("utf-8", "strict").strip()
 
 
+GIT_LINK_LIMIT = 1024
+
+
+def validate_git_link(marker: Path) -> None:
+    """Check the ``gitdir:`` link a linked worktree's ``.git`` file names.
+
+    Git reads this file to find the worktree's git directory, so a malformed,
+    oversized or unreachable link cannot establish a root safely and is
+    refused without running Git, the way every file reader here fails closed.
+    """
+    if marker.stat().st_size > GIT_LINK_LIMIT:
+        raise Refusal("The checkout's git link is too large to read safely.")
+    try:
+        text = marker.read_text("utf-8", "strict")
+    except UnicodeDecodeError:
+        raise Refusal("The checkout's git link is malformed; no root can be trusted.") from None
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) != 1 or not lines[0].startswith("gitdir: "):
+        raise Refusal("The checkout's git link is malformed; no root can be trusted.")
+    named = lines[0][len("gitdir: "):].strip()
+    if not named:
+        raise Refusal("The checkout's git link is malformed; no root can be trusted.")
+    target = Path(named)
+    if not target.is_absolute():
+        target = marker.parent / target
+    try:
+        resolved = target.resolve(strict=True)
+    except OSError:
+        raise Refusal(
+            "The checkout's git link names no reachable git directory; no root can be trusted."
+        ) from None
+    if not resolved.is_dir():
+        raise Refusal("The checkout's git link names no git directory; no root can be trusted.")
+
+
+def checkout_root(cwd: Path) -> Path:
+    """The checkout root for a tool cwd, without trusting a Git answer first.
+
+    Git's different-owner protection wants the repository's top level in
+    ``safe.directory``; an exception scoped to a nested tool cwd leaves the root
+    dubious, so Git refuses even to name it. Walk up from the resolved cwd to
+    the ``.git`` marker instead, then let Git confirm the discovery once that
+    exact root -- a linked worktree's root included -- is trusted. A cwd outside
+    a checkout, a redirected or malformed marker, or a root Git does not
+    confirm stays refused with a bounded reason.
+    """
+    for candidate in (cwd, *cwd.parents):
+        marker = candidate / ".git"
+        if marker.is_symlink():
+            raise Refusal("The checkout root is redirected by a symlink; it cannot be trusted.")
+        if not (marker.is_dir() or marker.is_file()):
+            continue
+        if marker.is_file():
+            validate_git_link(marker)
+        if Path(git(candidate, "rev-parse", "--show-toplevel")) != candidate:
+            raise Refusal("Git names a different working tree than the discovered checkout root.")
+        return candidate
+    raise Refusal("The tool cwd is outside a git checkout.")
+
+
 def snapshot(cwd: Path) -> dict[str, Any]:
     revision = git(cwd, "rev-parse", "HEAD")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
@@ -390,7 +450,7 @@ def handle(data: dict[str, Any]) -> dict[str, Any]:
     cwd = Path(required_text(data.get("cwd"), "checkout path")).resolve(strict=True)
     # A shell `cd` moves the reported cwd into a subdirectory; the state and its
     # exclude rule belong to the checkout root, so every event resolves it once.
-    cwd = Path(git(cwd, "rev-parse", "--show-toplevel")).resolve(strict=True)
+    cwd = checkout_root(cwd)
     if event == "PreToolUse":
         mutation_guard(tool, inputs, cwd)
     ticket = issue_ticket(data.get("tool_response")) if tool.endswith("get_issue") else None
@@ -474,9 +534,9 @@ def note_oversize_ticket_read(raw: bytes) -> None:
         found = re.search(rf'"{name}"\s*:\s*("(?:[^"\\]|\\.)*")', head)
         if found:
             fields[name] = json.loads(found.group(1))
-    if fields.get("hook_event_name") != "PostToolUse" or not fields.get(
-        "tool_name", ""
-    ).endswith("get_issue"):
+    if fields.get("hook_event_name") != "PostToolUse" or not fields.get("tool_name", "").endswith(
+        "get_issue"
+    ):
         return
     handle({**fields, "tool_input": {}, "tool_response": QUESTION_HEADING})
 
@@ -494,13 +554,24 @@ def main() -> None:
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
     except BaseException as exc:  # noqa: BLE001
-        reason = (
-            str(exc)
-            if isinstance(exc, Refusal)
-            else "The investigation gate could not validate its input or state."
-        )
-        if isinstance(exc, subprocess.TimeoutExpired):
+        if isinstance(exc, Refusal):
+            reason = str(exc)
+        elif isinstance(exc, subprocess.TimeoutExpired):
             reason = "The investigation gate reached its internal git deadline."
+        else:
+            # Report only the exception class and this hook's last frame. An
+            # exception message can contain checkout paths or command output.
+            line: int | None = None
+            frame = exc.__traceback__
+            while frame is not None:
+                if frame.tb_frame.f_code.co_filename == __file__:
+                    line = frame.tb_lineno
+                frame = frame.tb_next
+            location = f"hook line {line}" if line is not None else "hook location unknown"
+            reason = (
+                "The investigation gate could not validate its input or state "
+                f"({type(exc).__name__} at {location})."
+            )
         result = {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",

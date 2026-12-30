@@ -63,23 +63,25 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 # --- the binary under test ---------------------------------------------------
+# Running the integration test target builds both the test harness and the
+# `curie` binary in one feature-unified Cargo pass (integration tests depend on
+# CARGO_BIN_EXE_curie), avoiding a second compile of the crate graph.
+cargo test --locked --manifest-path "$REPO/cli/Cargo.toml" --test integration cluster_up_inference::retained_ >&2
+
 if [[ -n "${CURIE_BIN:-}" && -x "${CURIE_BIN}" ]]; then
   BIN="$CURIE_BIN"
 else
-  cargo build --release --locked --manifest-path "$REPO/cli/Cargo.toml" >&2
   # The target directory is configurable (CARGO_TARGET_DIR, a shared-target
   # config entry); ask cargo rather than assuming ./target.
   TARGET_DIR="$(cargo metadata --no-deps --format-version 1 \
     --manifest-path "$REPO/cli/Cargo.toml" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-  BIN="$TARGET_DIR/release/curie"
+  BIN="$TARGET_DIR/debug/curie"
 fi
 if [[ ! -x "$BIN" ]]; then
   echo "FAIL: no executable curie binary at $BIN" >&2
   exit 1
 fi
-
-cargo test --locked --manifest-path "$REPO/cli/Cargo.toml" --test integration cluster_up_inference::retained_ >&2
 
 # --- the retained install ----------------------------------------------------
 # Three YAML 1.1 boolean words, in three unrelated places, all of them strings
