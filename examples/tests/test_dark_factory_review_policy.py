@@ -545,6 +545,8 @@ def test_late_round_rules_reach_the_diff_reviewer_from_round_three_only(tmp_path
             rules = middle.rpartition(gate.contract())[2]
             assert rules.startswith(f"\n\n{LATE_RULES} (review round {round_} of 5):"), rules
             assert f"sent back {round_ - 1} times" in rules
+            # The label the approval message looks for.
+            assert '"- Fix before publishing: ' in rules
         if round_ < 5:
             _diff_changes(s, f"finding of round {round_}")
             _edit_source(s, f"rework {round_}")
@@ -570,6 +572,31 @@ def test_late_round_approval_with_notes_still_needs_the_final_checkout(tmp_path:
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
     # The approval spent no round, so the next review is round 3 again.
     assert f"{LATE_RULES} (review round 3 of 5):" in _diff_prompt(s)
+
+
+@pytest.mark.parametrize(
+    ("note", "reminded"),
+    [
+        ("Fix before publishing: pull request body, name the private port", True),
+        ("Known limit: a date in Arabic digits, it is accepted", False),
+    ],
+)
+def test_late_round_text_note_is_repeated_when_the_run_goes_to_publish(
+    tmp_path: Path, note: str, reminded: bool
+) -> None:
+    """The body is corrected after the approval, which stays valid without another review."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for round_ in (1, 2):
+        _diff_changes(s, f"finding of round {round_}")
+        _edit_source(s, f"rework {round_}")
+
+    _, context = s.review(DIFF, f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- {note}\n")
+
+    assert "Go to phase publish" in context
+    instruction = 'Make each "Fix before publishing:" correction in the pull request body first.'
+    assert (instruction in context) == reminded
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
 def test_late_round_rules_never_reach_the_plan_reviewer(tmp_path: Path) -> None:

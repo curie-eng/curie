@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: APPROVE
+NOTES:
+- Known limit: days=030 (leading zero), returns 422 although the value is 30, because parse_days's regex requires a first digit of 1-9.
+- Style: one blank line before `@route("/orders/summary")`; the surrounding module uses two.
+- Fix before publishing: pull request body, the red-on-base paragraph. Change "Both tests must fail with 404" to "Both tests should fail, since the route is absent on the base commit," because the 404 is not yet observed. Change the local run steps to follow docs/local-verification.md: use the non-default ports and endpoint, register cleanup before `docker compose up -d postgres`, and verify teardown afterwards.
+RISK: high - a fault in the tenant filter would expose one tenant's order counts to another, and the only test for that (AC2) runs in the delegated CI check, which has not yet run on this head commit.
+VERIFICATION:
+- AC1: delegated Database tests
+- AC2: delegated Database tests

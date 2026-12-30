@@ -2038,6 +2038,37 @@ Both halves at or above the minimum record sufficient. A null key limit counts a
 
 This observation does not admit or refuse a factory run. Admission remains the separate hold described by issue 4451.
 
+### Turn off the OpenRouter credit retry
+
+When OpenRouter refuses a model request only because other running requests hold
+the credit, the runner waits and sends it again. To do that, every OpenRouter
+request of a sandbox goes through a small relay inside its runner. The retry is
+on by default. `CURIE_CREDIT_RETRY=false` on the runner turns it off without a
+new image: the relay does not start, Claude Code calls OpenRouter directly, and
+that refusal ends the run as `model_credit_exhausted`. The setting applies to
+every agent of the release. Its values are `true`, `1`, `false` and `0`; any
+other value stops the runner at boot.
+
+It goes in the chart's `agentSandbox.runner.extraEnv`. A values file replaces
+that list whole, so build the file from the installed list and pass the chart
+version that is already installed:
+
+```bash
+helm get values <release> -n <ns> -o json | jq '{agentSandbox: {runner: {extraEnv:
+  ([.agentSandbox.runner.extraEnv[]? | select(.name != "CURIE_CREDIT_RETRY")]
+   + [{name: "CURIE_CREDIT_RETRY", value: "false"}])}}}' > credit-retry.json
+helm upgrade <release> <chart> -n <ns> --reset-then-reuse-values \
+  -f credit-retry.json --timeout <minimum>s
+```
+
+`<minimum>` is the
+[upgrade drain timeout](#pass-a-values-file-not---reuse-values), 21900
+seconds by default, because this is an ordinary Helm upgrade that drains the
+worker first. `curie cluster upgrade` skips the apply phase for a version that
+is already installed and known good, so use it with `--values-file credit-retry.json` only
+together with a version change. New sandboxes get the setting; a running one
+keeps what it booted with. To turn the retry on again, use `"true"`.
+
 ### The default factory agent
 
 Curie ships its factory agent as the bundle in
@@ -2501,7 +2532,16 @@ A history capacity result tells the
 operator to inspect work already done and retry. A model provider that answers
 HTTP 402 or reports exhausted
 credits, including an OpenRouter key's HTTP 403 spend limit, ends the run as
-`model_credit_exhausted` without retrying in the same run. An SDK `rate_limit` error or a
+`model_credit_exhausted` without retrying in the same run. The exception is
+OpenRouter's HTTP 402 for credit that other running requests hold
+(`limit_source` `openrouter_in_flight_budget`). The runner waits 60 seconds, or
+longer when `Retry-After` asks for it, and sends the same request again, up to
+three times, the last one within 210 seconds of the first. Each wait is a runner warning
+that starts `model provider refused a request while other requests hold the
+credit`. If the last attempt is refused too, the run ends as
+`model_credit_exhausted`. This retry is off when the runner has an HTTP proxy or
+a custom certificate configured, and an operator can
+[turn it off](#turn-off-the-openrouter-credit-retry). An SDK `rate_limit` error or a
 subscription session, weekly or model usage limit ends the run as
 `model_usage_limited` with failure class `model-usage-limited`, without retrying in the
 same run. A flag clean run of either cause gets an automatic retry only as

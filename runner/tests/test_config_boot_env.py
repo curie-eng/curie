@@ -45,6 +45,19 @@ def test_cleanup_timeout_is_runner_local_and_configurable() -> None:
     )
 
 
+@pytest.mark.parametrize("raw", ["off", "no", "flase", "2", "", " "])
+def test_a_misspelled_credit_retry_switch_refuses_the_boot(raw: str) -> None:
+    """An operator who believes the relay is off must not run with it on."""
+
+    with pytest.raises(ValueError, match="CURIE_CREDIT_RETRY must be true or false"):
+        RunnerConfig.from_env(dict(_BASE, CURIE_CREDIT_RETRY=raw))
+
+
+@pytest.mark.parametrize("raw", ["true", "1", "false", "0", " FALSE "])
+def test_a_valid_credit_retry_switch_boots(raw: str) -> None:
+    RunnerConfig.from_env(dict(_BASE, CURIE_CREDIT_RETRY=raw))
+
+
 def _field_names() -> set[str]:
     return {f.name for f in dataclasses.fields(RunnerConfig)}
 

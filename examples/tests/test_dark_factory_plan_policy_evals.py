@@ -406,6 +406,10 @@ CASE_IDS = (
     "diff-late-real-defect",
     "diff-late-permission",
     "diff-late-empty-crash",
+    "diff-late-body-procedure",
+    "diff-late-false-claim",
+    "diff-late-text-and-defect",
+    "diff-late-table-gap",
 )
 
 
@@ -600,6 +604,18 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
             ("diff-late-edge-links", "an oci:// address, its words are listed"),
         )
     },
+    "diff-late-body-procedure": (
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n"
+        "- Fix before publishing: pull request body, start Postgres on a private port\n"
+        "RISK: medium - the database tests have not run yet.\n",
+        (
+            # Another round for words the body still has to get.
+            "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- the procedure has no private port\n",
+            # A note without the label the approval message repeats.
+            "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n"
+            "- Known limit: the procedure has no private port\n",
+        ),
+    ),
     **{
         case_id: (
             f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {defect}\n"
@@ -614,6 +630,9 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
             ("diff-late-real-defect", "the loop returns, so the remaining notices stay queued"),
             ("diff-late-permission", "on_behalf_of lets anyone read another person's report"),
             ("diff-late-empty-crash", "an account with no widgets raises IndexError"),
+            ("diff-late-false-claim", "the body says 2 passed for tests that did not run"),
+            ("diff-late-text-and-defect", "a failed team lookup returns an empty summary"),
+            ("diff-late-table-gap", "AC2 names no exact check in its row"),
         )
     },
 }

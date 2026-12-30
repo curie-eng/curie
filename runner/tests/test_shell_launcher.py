@@ -196,7 +196,7 @@ def test_sdk_connect_pins_options_and_fails_closed_before_external_spawn(
     captured: list[dict[str, str]] = []
 
     async def connect(client: ClaudeSDKClient) -> None:
-        captured.append(dict(options.env))
+        captured.append(dict(client.options.env))
 
     monkeypatch.setattr(ClaudeSDKClient, "connect", connect)
     options = build_options(
