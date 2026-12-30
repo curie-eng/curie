@@ -363,7 +363,7 @@ def test_factory_runner_pod_resolves_repository_lockfiles(
     # Prove PLAYWRIGHT_BROWSERS_PATH comes from the image outside /home/runner
     # and /tmp, survives the production Bash launcher without being injected,
     # and launches the repo's apps/ui Playwright Chromium plus both active
-    # release branch revisions (1255 for 1.65.2, 1260 for 1.66.1).
+    # release branch revisions (1259 for 1.66.0, 1260 for 1.66.1).
     launcher = _exec(
         owned,
         "python3 -c 'import curie_runner.subprocess_env as s; print(s.BASH_SHELL_LAUNCHER)'",
@@ -391,7 +391,7 @@ def test_factory_runner_pod_resolves_repository_lockfiles(
         '  const repoText = await p.textContent(\\"h1\\"); '
         '  await b.close(); '
         '  if (repoText !== \\"ok-repo\\") throw new Error(\\"bad repo text: \\" + repoText); '
-        '  for (const rev of [\\"1255\\", \\"1260\\"]) { '
+        '  for (const rev of [\\"1259\\", \\"1260\\"]) { '
         '    const base = path.join(root, \\"chromium_headless_shell-\\" + rev); '
         '    const prefix = \\"chrome-headless-shell-linux\\"; '
         '    const sub = fs.readdirSync(base).find((d) => d.startsWith(prefix)); '

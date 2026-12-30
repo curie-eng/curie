@@ -22,7 +22,7 @@ import logging
 import os
 import time
 import uuid
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
@@ -58,6 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .credit_retry import CREDIT_RETRY_ENV, CreditRetryRelay, relay_upstream
 from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
     ConversationMessage,
@@ -78,6 +79,7 @@ from .personal_auth import (
     require_claude_reviewer_model,
     require_owner_grant,
 )
+from .sdk_auth import BASE_URL_ENV
 from .side_effects import ARGUMENTS_WITHHELD_TOOLS
 from .startup_diagnostics import StderrTail, sdk_initialize_diagnostics
 
@@ -815,10 +817,14 @@ class ClaudeAgentSession:
                 else _DEFAULT_MAX_BUFFER_SIZE
             ),
         )
-        self._options = replace(options, stderr=self._stderr_tail)
+        # connect() writes per-session values into env, and a reset builds the
+        # next session from the same options, so each session owns its copy.
+        self._options = replace(options, stderr=self._stderr_tail, env=dict(options.env))
         self._client = ClaudeSDKClient(self._options)
         # The fresh CLI config a personal connect created; close() removes it.
         self._personal_config: PersonalConfigDirs | None = None
+        # Retries OpenRouter's in-flight credit refusal; close() stops it.
+        self._credit_relay: CreditRetryRelay | None = None
 
     async def connect(self) -> None:
         # The SDK copies os.environ into the CLI at spawn. Install the parent
@@ -854,18 +860,45 @@ class ClaudeAgentSession:
         # both maps so options cannot select an unsanitized shell/interpreter.
         shell_env = sdk_shell_env()
         self._options.env.update(shell_env)
+        await self._start_credit_relay(combined_env)
         # The env restore runs inside the diagnostics window, so the finish
         # record is written only after the process env is the snapshot again.
         with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
             try:
                 parent = cli_parent_env(snapshot, shell_env=shell_env)
+                # The runner's own switch; the CLI env carries no trace of it.
+                parent.pop(CREDIT_RETRY_ENV, None)
                 self._options.env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                 os.environ.clear()
                 os.environ.update(parent)
                 await self._client.connect()
+            except BaseException:
+                await self._stop_credit_relay()
+                raise
             finally:
                 os.environ.clear()
                 os.environ.update(snapshot)
+
+    async def _start_credit_relay(self, env: Mapping[str, str]) -> None:
+        """Point the CLI at the credit retry relay when the provider needs it."""
+
+        upstream = relay_upstream(env)
+        if upstream is None:
+            return
+        relay = CreditRetryRelay(upstream)
+        try:
+            self._options.env[BASE_URL_ENV] = await relay.start()
+        except OSError as exc:
+            logger.warning(
+                "in-flight credit retry is off: no loopback listener (%s)", type(exc).__name__
+            )
+            return
+        self._credit_relay = relay
+
+    async def _stop_credit_relay(self) -> None:
+        relay, self._credit_relay = self._credit_relay, None
+        if relay is not None:
+            await relay.close()
 
     async def _connect_personal(self, snapshot: dict[str, str]) -> None:
         """Launch with the owner grant as the only model credential (#5373, ADR 0268).
@@ -977,13 +1010,17 @@ class ClaudeAgentSession:
             config, self._personal_config = self._personal_config, None
             if config is not None:
                 config.remove()
+            await self._stop_credit_relay()
 
     async def abort(self) -> None:
         transport = self._client._transport
-        if transport is not None:
-            if not isinstance(transport, CredentialSafeCLITransport):
-                raise RuntimeError("session transport does not own an isolated process group")
-            await transport.stop_process_group()
+        try:
+            if transport is not None:
+                if not isinstance(transport, CredentialSafeCLITransport):
+                    raise RuntimeError("session transport does not own an isolated process group")
+                await transport.stop_process_group()
+        finally:
+            await self._stop_credit_relay()
 
     async def export_replay_state(self) -> HarnessReplayState | None:
         """Export the provider transcript checkpoint/delta mirrored this turn."""
