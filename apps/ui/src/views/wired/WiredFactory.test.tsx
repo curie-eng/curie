@@ -293,7 +293,7 @@ describe("WiredFactory (#6201)", () => {
       renderView();
       await screen.findAllByTestId("factory-card");
       const card = (n: number) => screen.getAllByTestId("factory-card").find((l) => l.textContent?.includes(`#${n}`))!;
-      expect(card(7)).toHaveTextContent("labelled · ada");
+      expect(card(7)).toHaveTextContent("labeled · ada");
       expect(card(8)).toHaveTextContent("CI");
       expect(card(9)).not.toHaveTextContent("CI");
       expect(card(9)).not.toHaveTextContent("labelled");
@@ -351,7 +351,7 @@ describe("WiredFactory (#6201)", () => {
       // cancelled is in no lane: total cards is every state but one.
       expect(screen.getAllByTestId("factory-card")).toHaveLength(states.length - 1);
       expect(screen.queryByText("zq-title-cancelled")).toBeNull();
-      expect(screen.getByTestId("factory-cancelled")).toHaveTextContent("1 cancelled");
+      expect(screen.getByTestId("factory-cancelled")).toHaveTextContent("1 canceled");
     });
 
     it("titles each lane and shows its count", async () => {
@@ -400,7 +400,7 @@ describe("WiredFactory (#6201)", () => {
         ]),
       );
       renderView();
-      expect(await screen.findByTestId("factory-cancelled")).toHaveTextContent("3 cancelled");
+      expect(await screen.findByTestId("factory-cancelled")).toHaveTextContent("3 canceled");
       expect(screen.getAllByTestId("factory-card")).toHaveLength(1);
     });
 

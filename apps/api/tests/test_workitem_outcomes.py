@@ -1741,7 +1741,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
     closed = outcome("completed", "completed", "closed", cancelled=True)
     assert closed.state == "cancelled"
     assert closed.actionable_cause == (
-        "cancelled: the issue label was removed or the issue was closed; "
+        "canceled: the issue label was removed or the issue was closed; "
         f"pull request #{PR_NUMBER} is retained"
     )
     later = outcome("cancelled", "issue_cancelled", "merged", cancelled=True)

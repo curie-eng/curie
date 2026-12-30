@@ -1320,7 +1320,7 @@ def test_an_unapproved_draft_is_never_announced_as_ready(stack: Stack) -> None:
     card, notice = _texts(stack, root_ts)
     assert card == f"{CARD_POST}#{number}"
     assert "review did not approve it" in notice
-    assert "review it when you have time" not in notice
+    assert "is ready for you to review" not in notice
 
 
 # --- a call for help that nobody has to answer any more ----------------------------------

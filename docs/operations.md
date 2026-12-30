@@ -1901,7 +1901,7 @@ publication or an acknowledged, successfully settled base move. That authority
 may belong to an earlier completed request, including after a no-change
 follow-up; its operation and CI owners stay unchanged.
 
-Completed work without a PR, failed or cancelled requests, and locally closed
+Completed work without a PR, failed or canceled requests, and locally closed
 lineages do not enter this polling path. Stale revision, head, base or owner
 evidence also excludes a completed request, as do an unacknowledged outcome,
 an unfinished move, an active publication or a reserved review. An old
@@ -2236,7 +2236,7 @@ until chart-owned values land):
 | `CURIE_WORK_ITEM_DISPATCH_LEASE_SECONDS` | `30` | Reconciler publish lease |
 | `CURIE_WORK_ITEM_ACQUIRE_LEASE_SECONDS` | `60` | Worker acquire lease; the worker renews it every 20 s until start or defer, so a dead worker's unstarted requests re-dispatch within about 75 s. Minimum 40 |
 | `CURIE_WORK_ITEM_RUNTIME_TTL_SECONDS` | `45` | Runtime heartbeat expiry; interval is ttl / 3 |
-| `CURIE_WORK_ITEM_CANCEL_SETTLE_SECONDS` | `120` | A cancellation with no worker teardown receipt settles as cancelled after this |
+| `CURIE_WORK_ITEM_CANCEL_SETTLE_SECONDS` | `120` | A cancellation with no worker teardown receipt settles as canceled after this |
 | `CURIE_WORK_ITEM_BACKOFF_BASE_SECONDS` | `10` | Defer backoff base |
 | `CURIE_WORK_ITEM_BACKOFF_MAX_SECONDS` | `120` | Defer backoff cap |
 | `CURIE_WORK_ITEM_START_DEFERRAL_LIMIT` | `5` | The `not_started` defer that reaches this count fails the request with cause `start_failed`; only `not_started` defers count, and other non-capacity waits (such as `thread_busy`) keep the flat base backoff |
@@ -2331,7 +2331,7 @@ wait.
 Curie admits the retry in the same transaction that settles the failed
 request, and reserves its slot there. Relabeling the issue, a revision, an
 operator rerun or a restart never gives a slot back. Capacity waits,
-`workspace_timeout` waits and `start_failed` spend no slot, and a cancelled or
+`workspace_timeout` waits and `start_failed` spend no slot, and a canceled or
 deleted issue, a newer queued revision, a closed lineage, a publication that
 owns the result and `budget_exceeded` all suppress an ordinary retry.
 
@@ -2440,8 +2440,8 @@ Use it in this order:
 
 A refusal writes nothing and names its code: `stale_version` (read the item
 again), `work_item_cancelled`, `readmit_pending` (a relabel is already
-pending), `active_execution` (a request is waiting, queued, running or being cancelled),
-`no_failed_request` (the newest request completed, expired or was cancelled),
+pending), `active_execution` (a request is waiting, queued, running or being canceled),
+`no_failed_request` (the newest request completed, expired or was canceled),
 `teardown_unconfirmed` (a lost run's teardown is not observed yet),
 `allowance_exhausted` (it names the used count and the last cause; nothing here
 adds more), `not_retryable` (for example `no_pull_request`, a denial or
@@ -2577,7 +2577,7 @@ failed or expired run reads `Curie · PR merged: <url>` with `Status: MERGED`, a
 its result stays under `Details`. A run admitted after the merge, or one that
 ended before the work item had published to that pull request, keeps its own first
 line. The stored request does not change.
-The factory itself sends no status transition; a closing keyword in the pull request is the code host's own automation and may still close the issue. A cancelled run
+The factory itself sends no status transition; a closing keyword in the pull request is the code host's own automation and may still close the issue. A canceled run
 removes all four. The same pass removes a legacy `curie:queued`,
 `curie:running`, `curie:pr-open`, or `curie:needs-human` label by exact name
 whenever it sets or clears the state label, including after an upgrade.
@@ -2814,7 +2814,7 @@ reaches the gateway. The sandbox sets `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` to sk
 the session-title side request and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to declare the
 model's context window (`CURIE_FACTORY_MODEL_CONTEXT_TOKENS`), which silences the notice. A request that
 has not started, a delivery the tunnel rejected, or a run that escalates in
-the first few seconds is cancelled and opened again. A refusal still has to
+the first few seconds is canceled and opened again. A refusal still has to
 end as `no_pull_request` or `early_stop`, and the budget case still has to end as
 `execution_deadline`. The case is given up well before the hour-long
 never-started cap. Hidden checks run
@@ -2905,7 +2905,7 @@ requires exit 1 for an unknown id. The evidence records every id, delivery,
 comment, pull request head, status seen with its time, and CLI read.
 
 `run --scenario quiesce [--issue-file <ticket.md>]` is the live proof for
-issue #3198 that the worker upgrade quiesce marker clears after a cancelled
+issue #3198 that the worker upgrade quiesce marker clears after a canceled
 `helm upgrade`. It needs `CURIE_FACTORY_MODEL_API_KEY` so the seed request
 stays `running`. Path A runs `helm upgrade --reuse-values --timeout 60s`, which
 the client cancels while the drain gate waits; the marker must stay
@@ -3171,7 +3171,7 @@ A request it cannot run that way is refused with one of these codes:
 | `owner_principal_inactive` | The owner's principal is disabled or revoked. |
 | `enrollment_inactive` | The owner disconnected their enrollment. |
 | `enrollment_generation_mismatch` | The enrollment moved past the request's generation. |
-| `execution_authority_lost` | This worker no longer holds the request, or its WorkItem was cancelled. |
+| `execution_authority_lost` | This worker no longer holds the request, or its WorkItem was canceled. |
 | `owner_provenance_mismatch` | The thread's runtime booted for another owner, generation or mode. |
 
 A request that has not started defers with `not_started:<code>`, counted
@@ -3676,7 +3676,7 @@ The worker's progress lane derives what is owed from existing run records on eac
 
 A configured thread's root is one line, `Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
-1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
+1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
 4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing.

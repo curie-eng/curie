@@ -2864,7 +2864,7 @@ fn work_item_retry_refusal(status: reqwest::StatusCode, body: &str) -> crate::ex
             "no retry authority remains; readmit through the tracker if policy allows"
         }
         "not_found" => "run `curie cluster work-items` without an id to list the known work items",
-        "work_item_cancelled" => "a cancelled work item cannot be rerun; readmit it through the tracker",
+        "work_item_cancelled" => "a canceled work item cannot be rerun; readmit it through the tracker",
         "readmit_pending" => "a readmission is already pending; wait for it to be admitted",
         "no_failed_request" => {
             "only a work item whose newest request failed can be rerun; reread it with `curie cluster work-items ID`"

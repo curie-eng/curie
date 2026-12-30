@@ -384,7 +384,7 @@ _MAINTENANCE_REFUSALS = {
     "reason_unavailable": (
         f"this kind of problem can't be fixed automatically. {_LOOK_AT_PULL_REQUEST}"
     ),
-    "work_item_cancelled": "the run was cancelled. There's nothing you need to do.",
+    "work_item_cancelled": "the run was canceled. There's nothing you need to do.",
     "pr_closed": "the pull request is closed. There's nothing you need to do.",
     "identity_unverified": f"the pull request couldn't be confirmed. {_LOOK_AT_PULL_REQUEST}",
     "owner_changed": f"the owner of this run changed. {_LOOK_AT_PULL_REQUEST}",

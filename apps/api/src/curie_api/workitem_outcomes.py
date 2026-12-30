@@ -238,7 +238,7 @@ def _cause(
 ) -> str:
     if req is None:
         if state == "cancelled":
-            return "issue cancelled before any execution request was recorded"
+            return "issue canceled before any execution request was recorded"
         return (
             "no execution request recorded yet; an authorized issue mention "
             "admits one"
@@ -248,7 +248,7 @@ def _cause(
         return "revision waiting on the current run"
     if state == "cancellation_requested":
         reasons = {
-            "issue_cancelled": "the issue was cancelled (label removed or issue closed)",
+            "issue_cancelled": "the issue was canceled (label removed or issue closed)",
             "issue_deleted": "the tracker issue no longer exists",
             "execution_deadline": (
                 f"the {_deadline_seconds(req)} s execution deadline elapsed"
@@ -304,11 +304,11 @@ def _cause(
         )
     if state == "cancelled":
         if cause == "lineage_closed":
-            text = "cancelled: the pull request closed before this revision could start"
+            text = "canceled: the pull request closed before this revision could start"
         elif cause == "issue_deleted":
-            text = "cancelled: the tracker issue no longer exists"
+            text = "canceled: the tracker issue no longer exists"
         else:
-            text = "cancelled: the issue label was removed or the issue was closed"
+            text = "canceled: the issue label was removed or the issue was closed"
         if lineage is not None and lineage.pr_number is not None:
             text += f"; pull request #{lineage.pr_number} is retained"
         return text

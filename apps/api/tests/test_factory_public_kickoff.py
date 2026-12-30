@@ -186,7 +186,7 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
     assert source_marker not in caplog.text and report_marker not in caplog.text
     ready = [
         call for call in public_writes
-        if call.method == "chat.postMessage" and "review it when you have time" in call.text
+        if call.method == "chat.postMessage" and "is ready for you to review" in call.text
     ]
     assert len(ready) == 1
     assert ready[0].params["thread_ts"] == public["root_ts"]
@@ -260,7 +260,7 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
     if obligation == "settled":
         drain_public(kickoff)
         assert any(
-            "review it when you have time" in c.text
+            "is ready for you to review" in c.text
             for c in kickoff.slack.thread_posts(kickoff.factory_token, root)
         )
     configured = configure_public(kickoff, monkeypatch, CHANNEL)
@@ -318,7 +318,7 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
     ready = [
         call
         for call in kickoff.slack.thread_posts(kickoff.factory_token, root)
-        if "review it when you have time" in call.text
+        if "is ready for you to review" in call.text
     ]
     finished = [call for call in kickoff.slack.edits_of(card) if "Finished." in call.text]
     assert len(ready) == len(finished) == 1

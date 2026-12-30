@@ -126,7 +126,7 @@ _CAUSE_TEXT = {
         "the owner's personal Claude grant was missing or refused by the model provider. "
         f"The work is kept. {PERSONAL_RESUME_STEPS}"
     ),
-    "issue_cancelled": "the request was cancelled.",
+    "issue_cancelled": "the request was canceled.",
     "issue_deleted": "the tracker issue no longer exists.",
     "publication_denied": "a person denied the request to open the pull request.",
     "publication_expired": (

@@ -1429,7 +1429,7 @@ The judge has eight criteria, each computed from recorded observations only.
    message has the header `Factory run: finished`, the seven checklist steps
    marked done, and a `View pull request #N` button whose url is the observed
    pull request; exactly one other bot reply exists, and its text is
-   `<@SENDER> The pull request is ready. Please review it when you have time: <url>` with a delivered
+   `<@SENDER> The pull request is ready for you to review: <url>` with a delivered
    `ready` outbox row. A failed run can show a terminal card and a
    `This run needs your help to continue.` notify, but it fails the successful pull request
    check and cannot satisfy this acceptance criterion. No bot message

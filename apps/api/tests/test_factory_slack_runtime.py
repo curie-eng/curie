@@ -1041,7 +1041,7 @@ CARD_POST = "Factory run starting: "
 NEEDS_YOU = "This run needs your help to continue.\n"
 SEE_TICKET = "\nPlease see the ticket for the details and a suggested next step."
 NOT_STARTED = "This run didn't start:"
-READY = "The pull request is ready. Please review it when you have time:\n"
+READY = "The pull request is ready for you to review:\n"
 _KICKOFF_ROOTS = itertools.count(1)
 
 

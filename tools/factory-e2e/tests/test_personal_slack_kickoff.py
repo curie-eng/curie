@@ -3835,7 +3835,7 @@ def _progress_observations() -> dict[str, Any]:
     # Slack workspace, 2026-11-16).
     ready = _bot_reply(
         READY_TS,
-            f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+            f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
             f"<{PULL_URL}>"
     )
     return {
@@ -4625,7 +4625,7 @@ def test_read_back_matcher_rejects_a_post_in_another_thread(tmp_path: Path) -> N
         },
         reply(
             READY_TS,
-            f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+            f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
             f"{PULL_URL}"
         ),
     ]
@@ -4757,14 +4757,14 @@ def _person_first(observed: dict[str, Any]) -> None:
 
 def _ready_without_mention(observed: dict[str, Any]) -> None:
     observed["thread_replies"][1]["text"] = (
-        f"The pull request is ready. Please review it when you have time:\n{PULL_URL}"
+        f"The pull request is ready for you to review:\n{PULL_URL}"
     )
 
 
 def _ready_for_another_pull_request(observed: dict[str, Any]) -> None:
     other = "https://github.com/acme-corp/acme-fixture/pull/9"
     observed["thread_replies"][1]["text"] = (
-        f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+        f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
         f"<{other}>"
     )
 
@@ -4929,7 +4929,7 @@ def test_progress_card_thread_dump_is_anonymized_and_printed_by_the_judge(tmp_pa
     )
     assert dump[1]["edited"] is True
     assert dump[2]["text"] == (
-        "<@SENDER> The pull request is ready. Please review it when you have time:\n"
+        "<@SENDER> The pull request is ready for you to review:\n"
         "<https://github.com/example-org/example-repo/pull/8>"
     )
     blocks = dump[1]["blocks"]

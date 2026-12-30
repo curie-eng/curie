@@ -202,7 +202,7 @@ _HEADLINES: Final = {
         "your access, then send it again."
     ),
     "work_item_cancelled": (
-        "This run was cancelled, so this message wasn't used. Please add the factory label again "
+        "This run was canceled, so this message wasn't used. Please add the factory label again "
         "if the work should continue."
     ),
     "lineage_closed": (

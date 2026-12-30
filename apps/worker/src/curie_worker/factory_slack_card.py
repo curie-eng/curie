@@ -446,7 +446,7 @@ def ready_text(user: str | None, url: str) -> str:
     """The one notify reply for a request whose pull request is open."""
 
     who = mention(user)
-    notice = _ask("The pull request is ready. Please review it when you have time", url)
+    notice = _ask("The pull request is ready for you to review", url)
     return f"{who} {notice}" if who else notice
 
 
@@ -467,7 +467,7 @@ _HELP_OVER_TEXT: Final[dict[str, str]] = {
         "The question on this ticket has been answered. The work is continuing, and there's "
         "nothing you need to do right now."
     ),
-    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged. Thank you!",
+    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged successfully.",
     HELP_OVER_CLOSED: (f"{_NO_LONGER} The pull request was closed, so there's nothing left to do."),
     HELP_OVER_CANCELLED: (
         f"{_NO_LONGER} The ticket was closed or its factory label was removed, so there's nothing "
@@ -486,7 +486,7 @@ def help_over_text(state: str, pull_url: str) -> str:
     if state == HELP_OVER_CHECKS_PASSED:
         return _ask(
             "This run no longer needs your help to continue. The pull request's checks have "
-            "passed. Please review it when you have time",
+            "passed. The pull request is ready for you to review",
             pull_url,
         )
     return _HELP_OVER_TEXT[state]
@@ -534,7 +534,7 @@ _PUBLIC_LINES: dict[str, str] = {
     "working": "In progress.",
     "needs a person": "Paused. Please see the message below.",
     "finished": "Finished.",
-    "stopped": "This run was cancelled. There's nothing you need to do.",
+    "stopped": "This run was canceled. There's nothing you need to do.",
     # A question notice follows only when the asked person is linked in Slack.
     "waiting on answers": (
         "There's a question for you on this ticket. Please answer it there, and the work will "

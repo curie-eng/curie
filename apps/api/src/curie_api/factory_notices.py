@@ -525,7 +525,7 @@ def result_section(
         )
     elif cause == "issue_cancelled":
         text = (
-            "Stopped: this run was cancelled because the factory label was removed "
+            "Stopped: this run was canceled because the factory label was removed "
             "or the issue was closed. Please add the label again to start a new run.\n"
             # tools/factory-e2e reads the cause from this line.
             f"Cause: {cause}\n"

@@ -1016,7 +1016,7 @@ State labels Curie manages, one at a time:
 | `curie-factory:pr-open` | Finished with a pull request; removed when that pull request merges (it stays if the pull request closes without merging) |
 | `curie-factory:needs-human` | Failed or expired; the status comment says why |
 
-A cancelled run removes every state label. When the pull request merges, the label is removed and the status comment ends with `Pull request merged: <url>`. The factory itself sends no status transition on any tracker, so Jira and GitLab status stays with your own automation; a closing keyword in the pull request (`Closes #<id>`) is the code host's own automation and may still close the issue. Curie never changes your `curie-factory` label.
+A canceled run removes every state label. When the pull request merges, the label is removed and the status comment ends with `Pull request merged: <url>`. The factory itself sends no status transition on any tracker, so Jira and GitLab status stays with your own automation; a closing keyword in the pull request (`Closes #<id>`) is the code host's own automation and may still close the issue. Curie never changes your `curie-factory` label.
 
 ## Local kind capacity and recovery
 

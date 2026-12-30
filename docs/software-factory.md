@@ -330,7 +330,7 @@ delegated proof policy, the gate applies the binding's deep label (`ci:deep`
 for this repository) once per head before it reads any check result. The
 label starts the repository's scoped delegated-test workflow on that head;
 the pull request itself is never closed or reopened, so its own CI is not
-cancelled. Proof is every configured job passing in one native run on the
+canceled. Proof is every configured job passing in one native run on the
 head, never a check that passed while its tests were skipped or deferred.
 A job failure returns the run to implementation. If the jobs never run, the
 run stops unverified and the notice says to add the label or push with it

@@ -289,7 +289,7 @@ test("cards land in all four lanes", async ({ page }) => {
   await expect(page.getByTestId("factory-lane-running").getByTestId("factory-card")).toHaveCount(3);
   await expect(page.getByTestId("factory-lane-needs-you").getByTestId("factory-card")).toHaveCount(5);
   await expect(page.getByTestId("factory-lane-shipped").getByTestId("factory-card")).toHaveCount(3);
-  await expect(page.getByTestId("factory-cancelled")).toHaveText(/1 cancelled/);
+  await expect(page.getByTestId("factory-cancelled")).toHaveText(/1 canceled/);
 
   await expect(page.getByTestId("factory-kpi-in-flight")).toContainText("5");
   await expect(page.getByTestId("factory-kpi-needs-you")).toContainText("5");
@@ -323,10 +323,10 @@ test("cards carry origin chips and a waiting card links to the ask", async ({ pa
   await stubFactory(page);
   await openFactory(page);
 
-  // Origin chips: CI, labelled with the requester, and none for unknown.
+  // Origin chips: CI, labeled with the requester, and none for unknown.
   await expect(cardFor(page, "acme/payments", 398)).toContainText("CI");
-  await expect(cardFor(page, "acme/ledger", 401)).toContainText("labelled · U0REQUEST1");
-  await expect(cardFor(page, "acme/ledger", 390)).not.toContainText("labelled");
+  await expect(cardFor(page, "acme/ledger", 401)).toContainText("labeled · U0REQUEST1");
+  await expect(cardFor(page, "acme/ledger", 390)).not.toContainText("labeled");
 
   // The ask's own link when the detail has one, else the issue.
   await expect(cardFor(page, "acme/ledger", 390).getByRole("link", { name: "open the ask on GitHub" })).toHaveAttribute(

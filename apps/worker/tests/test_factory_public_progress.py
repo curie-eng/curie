@@ -332,7 +332,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert stack.client.portal.call(run)
     updates = [call for call in stack.slack.calls if call.method == "chat.update"]
     assert updates[-1].params["ts"] == edits[-1].params["ts"]
-    assert "This run was cancelled" in updates[-1].haystack
+    assert "This run was canceled" in updates[-1].haystack
 
 
 def _stopped_message(
