@@ -3724,7 +3724,7 @@ change on the issue does not change the message. The decision is recorded in
 
 The reply that asks a person to answer a run's questions works the same way.
 It is posted without them, and for a publicly accessible repository they are
-then edited in: at most three, each cut at 500 characters,
+then edited in: at most three, each shortened to 500 characters,
 with their choices and any recommendation as the run wrote them. The API reads
 them back from the run's comment on the ticket, because Curie stores no question
 text. The reply stays as posted for a private repository, after three failed

@@ -46,7 +46,7 @@ _LINK_LABEL_MAX: Final = 75
 # What a thread shows of a question round. A phone shows it without much scrolling.
 _QUESTIONS_SHOWN: Final = 3
 _QUESTION_MAX: Final = 500
-_ADVICE_MAX: Final = 200
+_QUESTION_LINES: Final = 8
 # Where a sentence starts that names the choice the run recommends.
 _RECOMMENDS: Final = re.compile(
     r"(?:^|(?<=[.?!;] ))(?=[^.?!;\n]*\b[Rr]ecommend)", re.MULTILINE
@@ -118,22 +118,22 @@ def _inert(line: str, *, limit: int = _TEXT_MAX) -> str:
     )
 
 
-def _shortened(question: str) -> str:
-    """``question`` in at most `_QUESTION_MAX` characters. A recommendation that the
-    cut would lose ends it, on its own line, since it is what a reader needs most."""
+def _shortened(question: str) -> list[str]:
+    """``question`` in few lines of at most `_QUESTION_MAX` characters in all.
 
-    if len(question) <= _QUESTION_MAX:
-        return question
-    cut = _QUESTION_MAX - 3
-    start = max((found.start() for found in _RECOMMENDS.finditer(question)), default=0)
-    advice = question[start:].partition("\n")[0]
-    # Nothing to rescue when it ends before the cut, or when much of it is shown anyway.
-    if start + len(advice) <= cut or start < _QUESTION_MAX - _ADVICE_MAX:
-        return question[:cut].rstrip() + "..."
-    if len(advice) > _ADVICE_MAX:
-        advice = advice[: _ADVICE_MAX - 3].rstrip() + "..."
-    room = min(start, _QUESTION_MAX - len(advice) - 4)
-    return f"{question[:room].rstrip()}...\n{advice}"
+    Its longest lines are cut first, so every choice on a line of its own still
+    shows. A recommendation inside one long line gets a line for the same reason.
+    """
+
+    lines = question.split("\n")
+    if len(lines) > _QUESTION_LINES:
+        lines = [*lines[: _QUESTION_LINES - 1], "..."]
+    if len(question) > _QUESTION_MAX and len(lines) == 1:
+        start = max((found.start() for found in _RECOMMENDS.finditer(question)), default=0)
+        lines = [line for line in (question[:start].rstrip(), question[start:]) if line]
+    room = _QUESTION_MAX - (len(lines) - 1)
+    limit = next(n for n in range(room, 0, -1) if sum(min(len(x), n) for x in lines) <= room)
+    return [x if len(x) <= limit else x[: limit - 3].rstrip() + "..." for x in lines]
 
 
 def _question_list(questions: Sequence[str]) -> str:
@@ -146,7 +146,7 @@ def _question_list(questions: Sequence[str]) -> str:
     lines = []
     for number, question in enumerate(questions[:_QUESTIONS_SHOWN], start=1):
         visible = "\n".join(filter(None, map(_visible_line, question.splitlines())))
-        first, *rest = _shortened(visible).split("\n")
+        first, *rest = _shortened(visible)
         lines.append(f"{number}. {_inert(first)}")
         lines.extend(f"   {_inert(line)}" for line in rest)
     more = len(questions) - _QUESTIONS_SHOWN

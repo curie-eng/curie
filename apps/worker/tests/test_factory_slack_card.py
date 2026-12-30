@@ -273,31 +273,23 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
         ),
         ("x" * 500, "1. " + "x" * 500),
         ("x" * 501, "1. " + "x" * 497 + "..."),
-        # The recommendation survives the cut, whether it is a line or a sentence.
+        # The longest lines are cut first, so every choice still shows.
         (
-            "x" * 600 + "\nRecommended: the first.",
-            "1. " + "x" * 473 + "...\n   Recommended: the first.",
+            "Which one? " + "x" * 600 + "\nA (recommended): the first. " + "y" * 300 + "\nB: other",
+            "1. Which one? " + "x" * 231 + "...\n   A (recommended): the first. "
+            + "y" * 214 + "...\n   B: other",
         ),
+        # A recommendation inside one long line gets its own.
         (
             "x" * 600 + "? My recommendation is B.",
             "1. " + "x" * 473 + "...\n   My recommendation is B.",
         ),
-        ("x" * 480 + ". I recommend A.", "1. " + "x" * 480 + ". I recommend A."),
-        (
-            "x" * 480 + ". I recommend A over B.",
-            "1. " + "x" * 475 + "...\n   I recommend A over B.",
-        ),
-        (
-            "x" * 600 + ". We recommend " + "y" * 300,
-            "1. " + "x" * 296 + "...\n   We recommend " + "y" * 184 + "...",
-        ),
-        # The question's own "recommend" is not the recommendation.
         (
             "Which do you recommend for " + "x" * 510 + "? I recommend B.",
             "1. Which do you recommend for " + "x" * 455 + "...\n   I recommend B.",
         ),
-        # One that starts well before the cut stays in place.
         ("Recommended: " + "y" * 600, "1. Recommended: " + "y" * 484 + "..."),
+        ("\n".join("abcdefghij"), "1. a\n" + "\n".join(f"   {c}" for c in "bcdefg") + "\n   ..."),
     ],
 )
 def test_a_shown_question_is_bounded(question: str, shown: str) -> None:
