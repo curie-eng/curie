@@ -280,7 +280,7 @@ findings. The run then ends as needing a person. Please fix the findings there,
 ask for the fix in a comment on the pull request, or close it. Only a person
 marks the draft ready for review. The bundle's review gate also stops new work late in the
 execution: no new implementation round near the deadline, and only an
-approved change may still be published at the end. Ambiguous requirements,
+approved change, or the draft above, may still be published at the end. Ambiguous requirements,
 unavailable reviewer calls, and a run out of time
 end with `Could not complete:` rather than an invented result. So does the last
 review when showing the change would do harm by itself, for example because the

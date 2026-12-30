@@ -621,9 +621,10 @@ _ADDS_TEST = re.compile(
     r"#\[(?:tokio::)?test\]|#\[cfg\(test\)\]|\bdef test_\w+\(|\bfunc Test\w+\("
     r"|@Test\b|\b(?:it|test|describe)\(['\"]"
 )
-_DRAFT_LINE = re.compile(r"^[-\s*`]*DRAFT:[\s*`]*(.*?)[\s*`.]*$", re.IGNORECASE)
+_DRAFT_LINE = re.compile(r"^[-\s*]*DRAFT:[\s*]*(.*?)[\s*.]*$", re.IGNORECASE)
+_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 # A code span, which stays as it is, or a character that Markdown would act on.
-_LIVE_TEXT = re.compile(r"`[^`]*`|@(?=\w)|<")
+_LIVE_TEXT = re.compile(r"(?<!\\)`[^`]*`|@(?=\w)|<")
 # A word that closes the issue named after it once the pull request merges.
 _CLOSES = re.compile(
     r"\b(clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)"
@@ -1239,6 +1240,22 @@ def _verdict_match(kind: str, text: str) -> re.Match[str] | None:
     return None if header is None else _VERDICT.search(text, header.end())
 
 
+def _with_fences(text: str) -> list[tuple[str, bool]]:
+    """Each line, and whether it is a code fence or inside one: quoted text."""
+    lines: list[tuple[str, bool]] = []
+    opened = ""
+    for line in text.splitlines():
+        mark = _FENCE.match(line)
+        if opened:
+            lines.append((line, True))
+            if mark and mark.group(1).startswith(opened) and not mark.group(2).strip():
+                opened = ""
+            continue
+        opened = mark.group(1) if mark else ""
+        lines.append((line, bool(opened)))
+    return lines
+
+
 def findings_of(kind: str, response: Any) -> str:
     """The reviewer's findings: its reply after the verdict, up to ``VERIFICATION:``.
 
@@ -1249,10 +1266,10 @@ def findings_of(kind: str, response: Any) -> str:
     if match is None:
         return ""
     kept: list[str] = []
-    for line in text[match.end() :].split("\n"):
-        if _VERIFICATION_HEAD.match(line):
+    for line, quoted in _with_fences(text[match.end() :]):
+        if not quoted and _VERIFICATION_HEAD.match(line):
             break
-        if not _DRAFT_LINE.match(line):
+        if quoted or not _DRAFT_LINE.match(line):
             kept.append(line)
     return _bounded("\n".join(kept).strip())
 
@@ -1268,15 +1285,12 @@ def allows_draft(response: Any) -> bool | None:
     if match is None:
         return None
     answers: list[str] = []
-    fenced = False
-    for line in text[match.end() :].splitlines():
-        if line.lstrip().startswith(("```", "~~~")):
-            fenced = not fenced
-        elif fenced:
+    for line, quoted in _with_fences(text[match.end() :]):
+        if quoted:
             continue
-        elif _VERIFICATION_HEAD.match(line):
+        if _VERIFICATION_HEAD.match(line):
             break
-        elif found := _DRAFT_LINE.match(line):
+        if found := _DRAFT_LINE.match(line):
             answers.append(found.group(1).lower())
     return all(answer == "yes" for answer in answers) if answers else None
 
@@ -1335,7 +1349,7 @@ def without_draft_notice(body: str) -> str:
     """
     if not body.startswith(UNAPPROVED_DRAFT_LINE):
         return body
-    lines = body.split("\n")
+    lines = body.splitlines()
     if DRAFT_NOTICE_END in lines:
         return "\n".join(lines[lines.index(DRAFT_NOTICE_END) + 1 :]).lstrip("\n")
     return "\n".join(lines[1:]).lstrip("\n")

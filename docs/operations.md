@@ -2097,8 +2097,9 @@ so, and names `curie build --plugin-dir <dir> --registry <ref>` instead; the
 deploy refuses the bundle until its lock records the layer. After a
 failed review the agent ends its reply with `Could not complete:` and
 the unresolved findings, and the factory status comment on the issue carries
-that result. When the last review of the run still asks for changes, the
-bundle publishes the reviewed checkout as a draft pull request instead
+that result. When the last review of a run without a pull request
+still asks for changes and says that the patch is safe to show, the bundle
+publishes the reviewed checkout as a draft pull request instead
 ([ADR 0321](adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)). The chart now ships
 `worker.deliveryBudgetSeconds` and `worker.runnerTotalTimeoutSeconds` at 10800,
 matching a three hour run, so a stock install does not cut a factory run at 600
