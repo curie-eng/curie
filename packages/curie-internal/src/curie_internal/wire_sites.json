@@ -1,12 +1,24 @@
 {
   "producers": {
+    "apps/api/src/curie_api/approval_reminders.py:enqueue_reminder:1": {
+      "language": "python",
+      "purpose": "payload-less approval reminder side-field on the runs stream"
+    },
     "apps/api/src/curie_api/delivery.py:module:1": {
       "language": "lua",
-      "purpose": "Runs enqueue with transport identity under an ownership checked Lua claim"
+      "purpose": "Guarded invocation enqueue with sealed context and transport identity"
     },
     "apps/api/src/curie_api/delivery.py:module:2": {
       "language": "lua",
-      "purpose": "Runs enqueue without transport identity under an ownership checked Lua claim"
+      "purpose": "Guarded invocation enqueue with sealed context without transport identity"
+    },
+    "apps/api/src/curie_api/delivery.py:module:3": {
+      "language": "lua",
+      "purpose": "Legacy and v1 runs enqueue with transport identity under an ownership checked Lua claim"
+    },
+    "apps/api/src/curie_api/delivery.py:module:4": {
+      "language": "lua",
+      "purpose": "Legacy and v1 runs enqueue without transport identity under an ownership checked Lua claim"
     },
     "apps/api/src/curie_api/deploy_notice.py:module:1": {
       "language": "lua",
@@ -16,9 +28,17 @@
       "language": "python",
       "purpose": "Eval job stream publication"
     },
-    "apps/api/src/curie_api/resumequeue.py:ResumeQueue.enqueue:1": {
+    "apps/api/src/curie_api/resumequeue.py:ResumeQueue._append:1": {
       "language": "python",
       "purpose": "Runs enqueue resuming an approved turn"
+    },
+    "apps/api/src/curie_api/resumequeue.py:module:1": {
+      "language": "lua",
+      "purpose": "Guarded selected resume enqueue with sealed context and trace parent, after fence and validity checks"
+    },
+    "apps/api/src/curie_api/resumequeue.py:module:2": {
+      "language": "lua",
+      "purpose": "Guarded selected resume enqueue with sealed context without trace parent, after fence and validity checks"
     },
     "apps/api/src/curie_api/turn_progress.py:module:1": {
       "language": "lua",
@@ -36,9 +56,13 @@
       "language": "lua",
       "purpose": "Runs enqueue with a durable wake marker"
     },
-    "apps/dispatcher/src/curie_dispatcher/queue.py:enqueue:1": {
+    "packages/curie-internal/src/curie_internal/turn_queue.py:enqueue:1": {
       "language": "python",
       "purpose": "Runs enqueue after dispatcher placeholder publication"
+    },
+    "packages/channel-gateway/src/curie_channel_gateway/slack/handlers.py:module:1": {
+      "language": "lua",
+      "purpose": "Atomic runs enqueue of retrying Slack deliveries with active lease fence check, dedupe claim promotion, and recorded placeholder cleanup"
     },
     "apps/worker/src/curie_worker/capacity_wait.py:module:1": {
       "language": "lua",
@@ -102,6 +126,10 @@
       "value": "curie:deploy-notice",
       "reason": "Deployment notice deterministic identity namespace, not a Valkey key"
     },
+    "apps/api/src/curie_api/factory_confirmed_steering.py:ConfirmedText.steering_id:1": {
+      "value": "f'curie:factory:confirmed-text:{self.draft_id}'",
+      "reason": "UUIDv5 name that gives every confirmation of the same voice draft one steering ID"
+    },
     "apps/api/src/curie_api/factory_notices.py:module:1": {
       "value": "curie:queued",
       "reason": "Accepted legacy factory state label, not a Valkey key"
@@ -118,11 +146,23 @@
       "value": "curie:needs-human",
       "reason": "Accepted legacy factory state label, not a Valkey key"
     },
+    "apps/api/src/curie_api/factory_scheduled_verification.py:_dispatch_key:1": {
+      "value": "f'curie:work-item:nightly-dispatch:{request_id}:{workflow_id}:{head_sha}'",
+      "reason": "Nightly dispatch claim and run receipt scoped to the execution request, workflow and exact repair head"
+    },
+    "apps/api/src/curie_api/hook_wake_signing.py:module:1": {
+      "value": "curie:hook-wake:v1",
+      "reason": "Webhook wake delivery reservation namespace, written with SET NX EX and a bounded TTL to dedupe signed deliveries"
+    },
     "apps/api/src/curie_api/identity_fence.py:module:1": {
       "value": "curie:identity:admission-fence",
       "reason": "Admission generation fence brackets identity authority mutations with pending and stable states"
     },
-    "apps/dispatcher/src/curie_dispatcher/admission.py:module:1": {
+    "apps/api/src/curie_api/routers/publication_code_host.py:_apply_publication_labels:1": {
+      "value": "f'curie:publication-labels:{publication.id}'",
+      "reason": "Successful per-publication pull request labeling marker with a 30-day TTL"
+    },
+    "packages/channel-gateway/src/curie_channel_gateway/slack/admission.py:module:1": {
       "value": "curie:identity:admission-fence",
       "reason": "Admission cache reads the shared identity generation fence before reusing or storing decisions"
     },
@@ -222,48 +262,68 @@
       "value": "curie:work-item:ci:",
       "reason": "Shared channel protocol CI round key declaration"
     },
+    "packages/connector-auth/src/curie_connector_auth/replay.py:RedisReplayStore.reserve:1": {
+      "value": "curie:connector-approval:",
+      "reason": "Connector approval replay reservation scoped by issuer, audience and nonce with a token expiry bound"
+    },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:1": {
       "value": "curie:kill:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:10": {
-      "value": "curie:thread-reset-result:",
+      "value": "curie:thread-reset-inflight",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:11": {
-      "value": "curie:channel",
+      "value": "curie:thread-reset-result:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:12": {
-      "value": "curie:hook",
+      "value": "curie:channel",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:13": {
-      "value": "curie:github-review",
+      "value": "curie:hook",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:14": {
-      "value": "curie:github-review:held",
+      "value": "curie:github-review",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:15": {
-      "value": "curie:deploy-notice:dedupe:",
+      "value": "curie:github-review:held",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:16": {
-      "value": "curie:cluster-message-replies",
+      "value": "curie:deploy-notice:dedupe:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:17": {
-      "value": "curie:work-item:ci-rerun",
+      "value": "curie:cluster-message-replies",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:18": {
+      "value": "curie:work-item:ci-rerun",
+      "reason": "Canonical shared internal wire key declaration"
+    },
+    "packages/curie-internal/src/curie_internal/keyspace.py:module:19": {
       "value": "curie:work-item:review-feedback",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:2": {
       "value": "curie:kill-events",
+      "reason": "Canonical shared internal wire key declaration"
+    },
+    "packages/curie-internal/src/curie_internal/keyspace.py:module:20": {
+      "value": "curie:slack-mention-receipt:",
+      "reason": "Canonical shared internal wire key declaration"
+    },
+    "packages/curie-internal/src/curie_internal/keyspace.py:module:21": {
+      "value": "curie:slack-voice-source:",
+      "reason": "Canonical shared internal wire key declaration"
+    },
+    "packages/curie-internal/src/curie_internal/keyspace.py:module:22": {
+      "value": "curie:factory-ci-deep",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:3": {
@@ -283,15 +343,15 @@
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:7": {
-      "value": "curie:slack-root-context:",
+      "value": "curie:slack-delivery-retry:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:8": {
-      "value": "curie:thread-reset-requests",
+      "value": "curie:slack-root-context:",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/keyspace.py:module:9": {
-      "value": "curie:thread-reset-inflight",
+      "value": "curie:thread-reset-requests",
       "reason": "Canonical shared internal wire key declaration"
     },
     "packages/curie-internal/src/curie_internal/wire_inventory.py:module:1": {

@@ -827,6 +827,64 @@ pub async fn install_sre_bot(opts: SreBotInstallOpts) -> Result<SreBotInstallRes
     Ok(SreBotInstallResult::Installed(Box::new(deployed)))
 }
 
+/// Install all human-facing Curie workflows without factory execution assets.
+/// Bundle-owned paths select the payloads; the generic installer owns file safety.
+pub fn install_curie_skills(
+    options: crate::agent_skills::InstallOptions,
+) -> Result<Box<dyn CliOutput>> {
+    // Digests of the first shipped skill trees (PR #4554). Append a digest
+    // before changing an embedded skill so an untouched installation upgrades.
+    let skills: Vec<crate::agent_skills::SkillFiles<'_>> = [
+        (
+            "preparation",
+            "prepare-factory-ticket",
+            &[
+                "b4c5b268d73dad0a010ccc51c04e9049fdb1b0516af1634f60d0834c962b3d85",
+                "123752a5668200fae36335d9488412fe96a29824121e539ae44935a40a86f800",
+            ][..],
+        ),
+        (
+            "review",
+            "review-pr",
+            &[
+                "4c13897920b1ab2deeeda90a6cb00b2b465b0c3a8576eeb552185322fb6efbc8",
+                "a99e46d6434fb4b25f2aeb48fc43b7bd43a6ad25cb7e57ca7b0cf52fc2b61a00",
+            ][..],
+        ),
+        (
+            "environment",
+            "factory-environment-setup",
+            &[
+                "a828913e1486f3dd8d7409f4a6f551c5e7d386230c3f8198b8f447ca3f753d6e",
+                "8ac17b7cd4b4e680da68e5c991a704a9b93b7c843f551d4ed6193d632cb762f0",
+            ][..],
+        ),
+        (
+            "environment",
+            "factory-environment-maintenance",
+            &["ef6d8023e0b3f28ea5ac66748803bf193741635b86e7022c72eab44246a17219"][..],
+        ),
+    ]
+    .into_iter()
+    .map(|(resource, name, previous_versions)| {
+        let prefix = format!("{resource}/skills/{name}/");
+        let files = DARK_FACTORY_BUNDLE_FILES
+            .iter()
+            .filter_map(|(path, bytes)| {
+                path.strip_prefix(&prefix)
+                    .map(|relative| (relative, *bytes))
+            })
+            .collect();
+        crate::agent_skills::SkillFiles {
+            name,
+            files,
+            previous_versions,
+        }
+    })
+    .collect();
+    crate::agent_skills::install_set(&skills, options)
+}
+
 /// Every tracked file of `examples/dark-factory`, embedded so a released
 /// binary can render the factory bundle without a source checkout (#3619).
 pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
@@ -849,6 +907,22 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
     (
         "runner.Dockerfile",
         include_bytes!("../../examples/dark-factory/runner.Dockerfile"),
+    ),
+    (
+        "pnpm-overlay/tar/package.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/tar/package.json"),
+    ),
+    (
+        "pnpm-overlay/tar/package-lock.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/tar/package-lock.json"),
+    ),
+    (
+        "pnpm-overlay/cross-spawn/package.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/cross-spawn/package.json"),
+    ),
+    (
+        "pnpm-overlay/cross-spawn/package-lock.json",
+        include_bytes!("../../examples/dark-factory/pnpm-overlay/cross-spawn/package-lock.json"),
     ),
     (
         "values.yaml",
@@ -875,16 +949,80 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../examples/dark-factory/hooks/hooks.json"),
     ),
     (
+        "hooks/decisions_section.py",
+        include_bytes!("../../examples/dark-factory/hooks/decisions_section.py"),
+    ),
+    (
         "hooks/review_gate.py",
         include_bytes!("../../examples/dark-factory/hooks/review_gate.py"),
+    ),
+    (
+        "hooks/reproduction_gate.py",
+        include_bytes!("../../examples/dark-factory/hooks/reproduction_gate.py"),
     ),
     (
         "evals/cases.json",
         include_bytes!("../../examples/dark-factory/evals/cases.json"),
     ),
     (
+        "evals/investigation-cases.json",
+        include_bytes!("../../examples/dark-factory/evals/investigation-cases.json"),
+    ),
+    (
+        "evals/question-format.md",
+        include_bytes!("../../examples/dark-factory/evals/question-format.md"),
+    ),
+    (
         "skills/implement-issue/SKILL.md",
         include_bytes!("../../examples/dark-factory/skills/implement-issue/SKILL.md"),
+    ),
+    (
+        "preparation/evals/README.md",
+        include_bytes!("../../examples/dark-factory/preparation/evals/README.md"),
+    ),
+    (
+        "preparation/evals/publication-cases.json",
+        include_bytes!("../../examples/dark-factory/preparation/evals/publication-cases.json"),
+    ),
+    (
+        "preparation/README.md",
+        include_bytes!("../../examples/dark-factory/preparation/README.md"),
+    ),
+    (
+        "preparation/skills/prepare-factory-ticket/SKILL.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/SKILL.md"),
+    ),
+    (
+        "preparation/skills/prepare-factory-ticket/references/specification.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/specification.md"),
+    ),
+    (
+        "environment/skills/factory-environment-setup/SKILL.md",
+        include_bytes!("../../examples/dark-factory/environment/skills/factory-environment-setup/SKILL.md"),
+    ),
+    (
+        "environment/skills/factory-environment-maintenance/SKILL.md",
+        include_bytes!("../../examples/dark-factory/environment/skills/factory-environment-maintenance/SKILL.md"),
+    ),
+    (
+        "review/evals/README.md",
+        include_bytes!("../../examples/dark-factory/review/evals/README.md"),
+    ),
+    (
+        "review/evals/replay-cases.json",
+        include_bytes!("../../examples/dark-factory/review/evals/replay-cases.json"),
+    ),
+    (
+        "review/skills/review-pr/SKILL.md",
+        include_bytes!("../../examples/dark-factory/review/skills/review-pr/SKILL.md"),
+    ),
+    (
+        "review/skills/review-pr/references/review.md",
+        include_bytes!("../../examples/dark-factory/review/skills/review-pr/references/review.md"),
+    ),
+    (
+        "review/skills/review-pr/references/feedback.md",
+        include_bytes!("../../examples/dark-factory/review/skills/review-pr/references/feedback.md"),
     ),
     (
         "verification/contract.md",
@@ -893,7 +1031,8 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
 ];
 
 /// Files rendered with the executable bit, matching their tracked mode.
-const DARK_FACTORY_EXECUTABLE_FILES: &[&str] = &["hooks/review_gate.py"];
+const DARK_FACTORY_EXECUTABLE_FILES: &[&str] =
+    &["hooks/review_gate.py", "hooks/reproduction_gate.py"];
 
 pub struct DarkFactoryRenderOpts {
     pub out: PathBuf,
@@ -2570,6 +2709,12 @@ fn route_binding_as_write(
         // notification first (`refuse_unwritable_notifications`).
         notification: None,
         approvers: binding.approvers.clone(),
+        expires_in_seconds: binding.expires_in_seconds,
+        proof_required_tools: None,
+        approver_ticket: None,
+        source_ticket_signer: None,
+        separation: None,
+        remind_every_s: binding.remind_every_s,
     }
 }
 
@@ -2602,6 +2747,16 @@ fn sre_approvals_route_map(
                 users: Some(approvers.to_vec()),
                 emails: None,
             }),
+            expires_in_seconds: existing
+                .and_then(|routes| routes.get(SRE_APPROVALS_ROUTE))
+                .and_then(|binding| binding.expires_in_seconds),
+            proof_required_tools: None,
+            approver_ticket: None,
+            source_ticket_signer: None,
+            separation: None,
+            remind_every_s: existing
+                .and_then(|routes| routes.get(SRE_APPROVALS_ROUTE))
+                .and_then(|binding| binding.remind_every_s),
         },
     );
     map
@@ -2677,7 +2832,9 @@ async fn bind_sre_approvals_route(
         .unwrap_or_default();
     if desired != current {
         refuse_unwritable_notifications(existing)?;
-        client.set_approval_routes(&agent.id, &desired).await?;
+        client
+            .set_approval_routes(&agent.id, &desired, None)
+            .await?;
         let action = if existing.is_some_and(|routes| routes.contains_key(SRE_APPROVALS_ROUTE)) {
             "rebound"
         } else {
@@ -4802,14 +4959,16 @@ mod dark_factory_render_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/dark-factory")
     }
 
-    /// Every file under the example, relative to its root, excluding the lock
-    /// a local build writes.
+    /// Every file under the example, excluding generated lock and cache files.
     fn source_files() -> Vec<(String, PathBuf)> {
         fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
             for entry in std::fs::read_dir(dir).expect("read example dir") {
                 let path = entry.expect("dir entry").path();
                 if path.is_dir() {
-                    if path.file_name().and_then(|n| n.to_str()) == Some("__pycache__") {
+                    if matches!(
+                        path.file_name().and_then(|n| n.to_str()),
+                        Some("__pycache__" | ".ruff_cache")
+                    ) {
                         continue;
                     }
                     walk(root, &path, out);
@@ -4871,15 +5030,17 @@ mod dark_factory_render_tests {
                 .unwrap_or_else(|e| panic!("{name} was not written: {e}"));
             assert_eq!(written.as_slice(), *bytes, "{name} bytes differ");
         }
-        let mode = std::fs::metadata(out.join("hooks/review_gate.py"))
-            .unwrap()
-            .permissions()
-            .mode();
-        assert_eq!(
-            mode & 0o111,
-            0o111,
-            "review_gate.py mode {mode:o} is not executable"
-        );
+        for hook in ["hooks/review_gate.py", "hooks/reproduction_gate.py"] {
+            let mode = std::fs::metadata(out.join(hook))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "{hook} mode {mode:o} is not executable"
+            );
+        }
         let readme_mode = std::fs::metadata(out.join("README.md"))
             .unwrap()
             .permissions()

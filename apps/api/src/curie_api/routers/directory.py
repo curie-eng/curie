@@ -15,7 +15,7 @@ from sqlalchemy import select
 from .. import directory_credential, directory_service, directory_sync, identity_audit
 from ..auth import require_platform_key, verify_platform_key
 from ..config import get_settings
-from ..deps import SessionDep
+from ..deps import SessionDep, request_session
 from ..directory_credential import DirectoryClaims
 from ..identity_fence import lock_identity_reader
 from ..models import IdentityNamespace, Principal, Team
@@ -62,7 +62,10 @@ class DirectoryRoute(APIRoute):
                             epoch = body.get("expected_epoch") if isinstance(body, dict) else None
                             team_id = uuid.UUID(request.path_params["team_id"])
                             if type(epoch) is int and epoch >= 0:
-                                async with request.app.state.sessionmaker() as session:
+                                async with request_session(request) as session:
+                                    # @spec IDENTITY-WRITER-LIFETIME-V1-7. Discard the
+                                    # incomplete dependency work before recording failure.
+                                    await session.rollback()
                                     await directory_service.authenticate(session, claims)
                                     await directory_sync.record_failure(
                                         session,
@@ -192,6 +195,7 @@ async def read_directory_binding(
         # Reuse ingestion's active/tenant and governed-email/issuer checks.
         # Its row locks are released on session close without any mutation.
         await directory_service.scoped_namespaces(session, claims, config)
+        assert config.managed_by is not None
         return DirectoryBindingOut(
             tenant_id=claims.scope.tenant_id,
             issuer=config.issuer,
@@ -312,6 +316,7 @@ async def issue_directory_credential(
         )
         if len(teams) != len(body.team_ids):
             raise directory_sync.DirectorySyncError("team_out_of_scope")
+        assert config.managed_by is not None
         scope = directory_sync.DirectoryScope(
             body.tenant_id, config.issuer, config.managed_by, frozenset(body.team_ids)
         )
@@ -492,6 +497,7 @@ async def provision_directory_namespace(
 ) -> DirectoryNamespaceOut:
     try:
         config = await directory_service.configuration(session, body.tenant_id, write=True)
+        assert config.governed_domains is not None
         valid = (
             body.kind == "slack_workspace"
             and body.provider == "slack"

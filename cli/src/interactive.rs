@@ -6,6 +6,7 @@
 //! any required values, then keeps prompts, command output, and workflow results
 //! inside the alternate-screen interface.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
@@ -75,6 +76,12 @@ struct RecipeAnswers {
     values: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone)]
+struct CachedSecretsStatus {
+    saved_names: std::result::Result<Vec<String>, String>,
+    credential_status_lines: Vec<Line<'static>>,
+}
+
 #[derive(Debug)]
 struct App {
     recipes: Vec<Recipe>,
@@ -82,6 +89,7 @@ struct App {
     target_idx: usize,
     selected: usize,
     message: String,
+    secrets_cache: RefCell<Option<CachedSecretsStatus>>,
 }
 
 pub async fn run() -> Result<()> {
@@ -99,16 +107,26 @@ pub async fn run() -> Result<()> {
 }
 
 fn event_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| draw(frame, app))?;
+        if dirty {
+            terminal.draw(|frame| draw(frame, app))?;
+            dirty = false;
+        }
         if !event::poll(Duration::from_millis(200))? {
             continue;
         }
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        if app.handle_key(key, terminal)? {
-            break;
+        match event::read()? {
+            Event::Key(key) => {
+                if app.handle_key(key, terminal)? {
+                    break;
+                }
+                dirty = true;
+            }
+            Event::Resize(_, _) => {
+                dirty = true;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -128,7 +146,24 @@ impl App {
             target_idx: 0,
             selected: 0,
             message: "Select an action. Enter runs it; q exits.".into(),
+            secrets_cache: RefCell::new(None),
         }
+    }
+
+    fn secrets_status_with<F>(&self, load: F) -> CachedSecretsStatus
+    where
+        F: FnOnce() -> CachedSecretsStatus,
+    {
+        let mut cache = self.secrets_cache.borrow_mut();
+        cache.get_or_insert_with(load).clone()
+    }
+
+    fn secrets_status(&self) -> CachedSecretsStatus {
+        self.secrets_status_with(load_secrets_status)
+    }
+
+    fn invalidate_secrets_cache(&self) {
+        *self.secrets_cache.borrow_mut() = None;
     }
 
     fn visible_indices(&self) -> Vec<usize> {
@@ -202,6 +237,9 @@ impl App {
                 run_recipe_in_tui(terminal, self, &recipe)
             }
         };
+        // Any action or workflow may have saved, removed, or migrated secrets,
+        // so refresh the cached status on the next render frame.
+        self.invalidate_secrets_cache();
         self.message = match result {
             Ok(message) => message,
             Err(err) => format!("Action failed: {err:#}"),
@@ -536,36 +574,46 @@ fn prompt_select<T: Clone>(
         return Ok(None);
     }
     let mut selected = 0usize;
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| {
-            draw(frame, app);
-            draw_select_prompt(frame, title, label, &choices, selected);
-        })?;
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => return Ok(None),
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
-            (KeyCode::Enter, _) => return Ok(Some(choices[selected].value.clone())),
-            (KeyCode::Down | KeyCode::Char('j'), _) => {
-                selected = (selected + 1) % choices.len();
+        if dirty {
+            terminal.draw(|frame| {
+                draw(frame, app);
+                draw_select_prompt(frame, title, label, &choices, selected);
+            })?;
+            dirty = false;
+        }
+        match event::read()? {
+            Event::Resize(_, _) => {
+                dirty = true;
             }
-            (KeyCode::Up | KeyCode::Char('k'), _) => {
-                selected = if selected == 0 {
-                    choices.len() - 1
-                } else {
-                    selected - 1
-                };
-            }
-            (KeyCode::Char(ch), _) if ch.is_ascii_digit() => {
-                if let Some(digit) = ch.to_digit(10) {
-                    let idx = digit as usize;
-                    if idx > 0 && idx <= choices.len() {
-                        selected = idx - 1;
+            Event::Key(key) => match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => return Ok(None),
+                (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
+                (KeyCode::Enter, _) => return Ok(Some(choices[selected].value.clone())),
+                (KeyCode::Down | KeyCode::Char('j'), _) => {
+                    selected = (selected + 1) % choices.len();
+                    dirty = true;
+                }
+                (KeyCode::Up | KeyCode::Char('k'), _) => {
+                    selected = if selected == 0 {
+                        choices.len() - 1
+                    } else {
+                        selected - 1
+                    };
+                    dirty = true;
+                }
+                (KeyCode::Char(ch), _) if ch.is_ascii_digit() => {
+                    if let Some(digit) = ch.to_digit(10) {
+                        let idx = digit as usize;
+                        if idx > 0 && idx <= choices.len() {
+                            selected = idx - 1;
+                            dirty = true;
+                        }
                     }
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -581,35 +629,45 @@ fn prompt_text(
     allow_empty: bool,
 ) -> Result<Option<String>> {
     let mut value = String::new();
+    let mut dirty = true;
     loop {
-        terminal.draw(|frame| {
-            draw(frame, app);
-            draw_prompt(frame, title, label, default, &value, secret, allow_empty);
-        })?;
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        match (key.code, key.modifiers) {
-            (KeyCode::Esc, _) => return Ok(None),
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
-            (KeyCode::Enter, _) => {
-                if value.is_empty() {
-                    if let Some(default) = default {
-                        return Ok(Some(default.to_string()));
+        if dirty {
+            terminal.draw(|frame| {
+                draw(frame, app);
+                draw_prompt(frame, title, label, default, &value, secret, allow_empty);
+            })?;
+            dirty = false;
+        }
+        match event::read()? {
+            Event::Resize(_, _) => {
+                dirty = true;
+            }
+            Event::Key(key) => match (key.code, key.modifiers) {
+                (KeyCode::Esc, _) => return Ok(None),
+                (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
+                (KeyCode::Enter, _) => {
+                    if value.is_empty() {
+                        if let Some(default) = default {
+                            return Ok(Some(default.to_string()));
+                        }
+                        if allow_empty {
+                            return Ok(Some(String::new()));
+                        }
+                        continue;
                     }
-                    if allow_empty {
-                        return Ok(Some(String::new()));
-                    }
-                    continue;
+                    return Ok(Some(value));
                 }
-                return Ok(Some(value));
-            }
-            (KeyCode::Backspace, _) => {
-                value.pop();
-            }
-            (KeyCode::Char(ch), _) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                value.push(ch);
-            }
+                (KeyCode::Backspace, _) => {
+                    if value.pop().is_some() {
+                        dirty = true;
+                    }
+                }
+                (KeyCode::Char(ch), _) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    value.push(ch);
+                    dirty = true;
+                }
+                _ => {}
+            },
             _ => {}
         }
     }
@@ -1409,38 +1467,49 @@ fn model_credential_status(
     "missing"
 }
 
-fn secrets_status_lines() -> Vec<Line<'static>> {
-    let indexed_names = match crate::secrets::list_names() {
-        Ok(names) => names,
-        Err(err) => {
-            return vec![Line::from(format!(
-                "Unable to read saved credential names: {err:#}"
-            ))];
+fn load_secrets_status() -> CachedSecretsStatus {
+    match crate::secrets::list_names() {
+        Ok(indexed_names) => {
+            let mut saved_names = BTreeSet::new();
+            let mut legacy_names = BTreeSet::new();
+            for name in &indexed_names {
+                if !MODEL_CREDENTIAL_NAMES.contains(&name.as_str()) {
+                    continue;
+                }
+                if crate::secrets::is_saved(name).unwrap_or(false) {
+                    saved_names.insert(name.clone());
+                } else {
+                    legacy_names.insert(name.clone());
+                }
+            }
+            CachedSecretsStatus {
+                saved_names: Ok(indexed_names),
+                credential_status_lines: vec![Line::from(format!(
+                    "Model credential: {}",
+                    model_credential_status(&saved_names, &legacy_names)
+                ))],
+            }
         }
-    };
-    let saved_names = indexed_names
-        .iter()
-        .filter(|name| crate::secrets::is_saved(name).unwrap_or(false))
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let legacy_names = indexed_names
-        .into_iter()
-        .filter(|name| !saved_names.contains(name))
-        .collect::<BTreeSet<_>>();
-    vec![Line::from(format!(
-        "Model credential: {}",
-        model_credential_status(&saved_names, &legacy_names)
-    ))]
+        Err(err) => {
+            let msg = format!("{err:#}");
+            CachedSecretsStatus {
+                saved_names: Err(msg.clone()),
+                credential_status_lines: vec![Line::from(format!(
+                    "Unable to read saved credential names: {msg}"
+                ))],
+            }
+        }
+    }
 }
 
-fn maybe_add_secret_status(lines: &mut Vec<Line<'static>>, workflow: Workflow) {
+fn maybe_add_secret_status(lines: &mut Vec<Line<'static>>, app: &App, workflow: Workflow) {
     match workflow {
         Workflow::ExploreExamples | Workflow::DeployToSlack => {
             lines.push(Line::from(Span::styled(
                 "Credential status",
                 Style::default().fg(Color::Yellow).bold(),
             )));
-            lines.extend(secrets_status_lines());
+            lines.extend(app.secrets_status().credential_status_lines);
             lines.push(Line::from(""));
         }
         // The parity-ladder explainer needs no credential status.
@@ -1459,6 +1528,33 @@ fn find_repo_root(mut dir: PathBuf) -> Option<PathBuf> {
     }
 }
 
+/// Incremental cache of wrapped output lines keyed on `(max_width, source_len)`.
+/// Because `RunView` and `ChatView` only append lines, wrapping new lines
+/// incrementally avoids both double-wrapping per tick and O(N^2) re-wrapping
+/// during streaming output.
+#[derive(Debug, Default)]
+struct WrappedCache {
+    max_width: usize,
+    source_len: usize,
+    wrapped: Vec<String>,
+}
+
+impl WrappedCache {
+    fn sync(&mut self, lines: &[String], max_width: usize) -> &[String] {
+        let max_width = max_width.max(1);
+        if self.max_width != max_width || self.source_len > lines.len() {
+            self.wrapped.clear();
+            self.max_width = max_width;
+            self.source_len = 0;
+        }
+        if self.source_len < lines.len() {
+            wrap_output_lines_into(&lines[self.source_len..], max_width, &mut self.wrapped);
+            self.source_len = lines.len();
+        }
+        &self.wrapped
+    }
+}
+
 #[derive(Debug)]
 struct RunView {
     title: String,
@@ -1466,6 +1562,7 @@ struct RunView {
     scroll: u16,
     follow: bool,
     running: bool,
+    wrapped_cache: WrappedCache,
 }
 
 impl RunView {
@@ -1476,6 +1573,7 @@ impl RunView {
             scroll: 0,
             follow: true,
             running: true,
+            wrapped_cache: WrappedCache::default(),
         }
     }
 
@@ -1483,6 +1581,7 @@ impl RunView {
         self.lines.push(line.into());
     }
 
+    #[cfg(test)]
     fn follow_tail(&mut self, terminal_width: u16, terminal_height: u16) {
         if self.follow {
             self.scroll = self.max_scroll(terminal_width, terminal_height);
@@ -1491,10 +1590,22 @@ impl RunView {
 
     fn max_scroll(&self, terminal_width: u16, terminal_height: u16) -> u16 {
         let (output_width, viewport) = run_view_dimensions(terminal_width, terminal_height);
-        wrap_output_lines(&self.lines, output_width)
-            .len()
+        wrapped_line_count(&self.lines, output_width)
             .saturating_sub(viewport)
             .min(u16::MAX as usize) as u16
+    }
+
+    fn prepare_render(&mut self, output_width: usize, viewport: usize) -> (&[String], u16) {
+        let wrapped = self.wrapped_cache.sync(&self.lines, output_width);
+        let max_scroll = wrapped
+            .len()
+            .saturating_sub(viewport)
+            .min(u16::MAX as usize) as u16;
+        if self.follow {
+            self.scroll = max_scroll;
+        }
+        let scroll = self.scroll.min(max_scroll);
+        (wrapped, scroll)
     }
 
     fn scroll_up(&mut self, amount: u16, terminal_width: u16, terminal_height: u16) {
@@ -1527,6 +1638,7 @@ struct ChatView {
     action_prompt: String,
     allow_free_text: bool,
     composing: bool,
+    wrapped_cache: WrappedCache,
 }
 
 impl ChatView {
@@ -1553,21 +1665,28 @@ impl ChatView {
             action_prompt: "Try a prompt".to_string(),
             allow_free_text: true,
             composing: false,
+            wrapped_cache: WrappedCache::default(),
         }
     }
 
     fn max_scroll(&self, terminal_width: u16, terminal_height: u16) -> u16 {
         let (width, viewport) = chat_transcript_dimensions(self, terminal_width, terminal_height);
-        wrap_output_lines(&self.lines, width)
-            .len()
+        wrapped_line_count(&self.lines, width)
             .saturating_sub(viewport)
             .min(u16::MAX as usize) as u16
     }
 
-    fn follow_tail(&mut self, terminal_width: u16, terminal_height: u16) {
+    fn prepare_render(&mut self, output_width: usize, viewport: usize) -> (&[String], u16) {
+        let wrapped = self.wrapped_cache.sync(&self.lines, output_width);
+        let max_scroll = wrapped
+            .len()
+            .saturating_sub(viewport)
+            .min(u16::MAX as usize) as u16;
         if self.follow {
-            self.scroll = self.max_scroll(terminal_width, terminal_height);
+            self.scroll = max_scroll;
         }
+        let scroll = self.scroll.min(max_scroll);
+        (wrapped, scroll)
     }
 
     fn choice_count(&self) -> usize {
@@ -1644,60 +1763,96 @@ fn read_chat_input(
     chat: &mut ChatView,
 ) -> Result<Option<String>> {
     chat.input.clear();
+    let mut dirty = true;
     loop {
-        let size = terminal.size()?;
-        chat.follow_tail(size.width, size.height);
-        terminal.draw(|frame| draw_chat_view(frame, chat))?;
-        let event = event::read()?;
-        if let Event::Mouse(mouse) = event {
-            match mouse.kind {
-                MouseEventKind::ScrollUp => chat.scroll_up(3, size.width, size.height),
-                MouseEventKind::ScrollDown => chat.scroll_down(3, size.width, size.height),
-                _ => {}
-            }
-            continue;
+        if dirty {
+            terminal.draw(|frame| draw_chat_view(frame, chat))?;
+            dirty = false;
         }
-        let Event::Key(key) = event else { continue };
-        match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
-            (KeyCode::Esc, _) if chat.composing => chat.composing = false,
-            (KeyCode::Esc, _) => return Ok(None),
-            (KeyCode::Enter, _) if chat.composing && !chat.input.trim().is_empty() => {
-                return Ok(Some(chat.input.trim().to_string()));
+        let event = event::read()?;
+        match event {
+            Event::Resize(_, _) => {
+                dirty = true;
             }
-            (KeyCode::Enter, _) => {
-                if chat.free_text_selected() {
-                    chat.composing = true;
-                } else if let Some(action) = chat.actions.get(chat.action_idx) {
-                    return Ok(Some(action.value.clone()));
+            Event::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::ScrollUp => {
+                    let size = terminal.size()?;
+                    chat.scroll_up(3, size.width, size.height);
+                    dirty = true;
                 }
-            }
-            (KeyCode::Backspace, _) if chat.composing => {
-                chat.input.pop();
-            }
-            (KeyCode::Up, _) if chat.composing => {
-                chat.scroll_up(1, size.width, size.height);
-            }
-            (KeyCode::Down, _) if chat.composing => {
-                chat.scroll_down(1, size.width, size.height);
-            }
-            (KeyCode::PageUp, _) => chat.scroll_up(10, size.width, size.height),
-            (KeyCode::PageDown, _) => chat.scroll_down(10, size.width, size.height),
-            (KeyCode::Home, _) if !chat.composing => {
-                chat.follow = false;
-                chat.scroll = 0;
-            }
-            (KeyCode::End, _) if !chat.composing => chat.follow = true,
-            (KeyCode::Down | KeyCode::Tab, _) if !chat.composing => {
-                chat.move_selection(1);
-            }
-            (KeyCode::Up | KeyCode::BackTab, _) if !chat.composing => {
-                chat.move_selection(-1);
-            }
-            (KeyCode::Char(ch), _)
-                if chat.composing && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                chat.input.push(ch);
+                MouseEventKind::ScrollDown => {
+                    let size = terminal.size()?;
+                    chat.scroll_down(3, size.width, size.height);
+                    dirty = true;
+                }
+                _ => {}
+            },
+            Event::Key(key) => {
+                let size = terminal.size()?;
+                match (key.code, key.modifiers) {
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(None),
+                    (KeyCode::Esc, _) if chat.composing => {
+                        chat.composing = false;
+                        dirty = true;
+                    }
+                    (KeyCode::Esc, _) => return Ok(None),
+                    (KeyCode::Enter, _) if chat.composing && !chat.input.trim().is_empty() => {
+                        return Ok(Some(chat.input.trim().to_string()));
+                    }
+                    (KeyCode::Enter, _) => {
+                        if chat.free_text_selected() {
+                            chat.composing = true;
+                            dirty = true;
+                        } else if let Some(action) = chat.actions.get(chat.action_idx) {
+                            return Ok(Some(action.value.clone()));
+                        }
+                    }
+                    (KeyCode::Backspace, _) if chat.composing => {
+                        if chat.input.pop().is_some() {
+                            dirty = true;
+                        }
+                    }
+                    (KeyCode::Up, _) if chat.composing => {
+                        chat.scroll_up(1, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::Down, _) if chat.composing => {
+                        chat.scroll_down(1, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::PageUp, _) => {
+                        chat.scroll_up(10, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::PageDown, _) => {
+                        chat.scroll_down(10, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::Home, _) if !chat.composing => {
+                        chat.follow = false;
+                        chat.scroll = 0;
+                        dirty = true;
+                    }
+                    (KeyCode::End, _) if !chat.composing => {
+                        chat.follow = true;
+                        dirty = true;
+                    }
+                    (KeyCode::Down | KeyCode::Tab, _) if !chat.composing => {
+                        chat.move_selection(1);
+                        dirty = true;
+                    }
+                    (KeyCode::Up | KeyCode::BackTab, _) if !chat.composing => {
+                        chat.move_selection(-1);
+                        dirty = true;
+                    }
+                    (KeyCode::Char(ch), _)
+                        if chat.composing && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                    {
+                        chat.input.push(ch);
+                        dirty = true;
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -1724,35 +1879,67 @@ fn run_chat_turn(
     let readers = [stdout_reader(stdout, tx.clone()), stderr_reader(stderr, tx)];
     let mut canceled = false;
     let mut envelope = Vec::new();
+    let mut dirty = true;
 
     loop {
         while let Ok(line) = rx.try_recv() {
             consume_chat_line(chat, &mut envelope, line);
+            dirty = true;
         }
-        let size = terminal.size()?;
-        chat.follow_tail(size.width, size.height);
-        terminal.draw(|frame| draw_chat_view(frame, chat))?;
+        if dirty {
+            terminal.draw(|frame| draw_chat_view(frame, chat))?;
+            dirty = false;
+        }
         if event::poll(Duration::from_millis(50))? {
-            let input_event = event::read()?;
-            if let Event::Mouse(mouse) = input_event {
-                match mouse.kind {
-                    MouseEventKind::ScrollUp => chat.scroll_up(3, size.width, size.height),
-                    MouseEventKind::ScrollDown => chat.scroll_down(3, size.width, size.height),
-                    _ => {}
+            match event::read()? {
+                Event::Resize(_, _) => {
+                    dirty = true;
                 }
-            } else if let Event::Key(key) = input_event {
-                match (key.code, key.modifiers) {
-                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                        child.kill().context("canceling agent response")?;
-                        canceled = true;
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::ScrollUp => {
+                        let size = terminal.size()?;
+                        chat.scroll_up(3, size.width, size.height);
+                        dirty = true;
                     }
-                    (KeyCode::Up, _) => chat.scroll_up(1, size.width, size.height),
-                    (KeyCode::Down, _) => chat.scroll_down(1, size.width, size.height),
-                    (KeyCode::PageUp, _) => chat.scroll_up(10, size.width, size.height),
-                    (KeyCode::PageDown, _) => chat.scroll_down(10, size.width, size.height),
-                    (KeyCode::End, _) => chat.follow = true,
+                    MouseEventKind::ScrollDown => {
+                        let size = terminal.size()?;
+                        chat.scroll_down(3, size.width, size.height);
+                        dirty = true;
+                    }
                     _ => {}
+                },
+                Event::Key(key) => {
+                    let size = terminal.size()?;
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                            child.kill().context("canceling agent response")?;
+                            canceled = true;
+                            dirty = true;
+                        }
+                        (KeyCode::Up, _) => {
+                            chat.scroll_up(1, size.width, size.height);
+                            dirty = true;
+                        }
+                        (KeyCode::Down, _) => {
+                            chat.scroll_down(1, size.width, size.height);
+                            dirty = true;
+                        }
+                        (KeyCode::PageUp, _) => {
+                            chat.scroll_up(10, size.width, size.height);
+                            dirty = true;
+                        }
+                        (KeyCode::PageDown, _) => {
+                            chat.scroll_down(10, size.width, size.height);
+                            dirty = true;
+                        }
+                        (KeyCode::End, _) => {
+                            chat.follow = true;
+                            dirty = true;
+                        }
+                        _ => {}
+                    }
                 }
+                _ => {}
             }
         }
         if let Some(status) = child.try_wait().context("waiting for agent response")? {
@@ -1856,33 +2043,49 @@ fn run_curie_in_tui_with_env(
     let mut canceled = false;
 
     let status_result = (|| -> Result<std::process::ExitStatus> {
+        let mut dirty = true;
         loop {
             while let Ok(line) = rx.try_recv() {
                 view.push(line);
+                dirty = true;
             }
-            let size = terminal.size()?;
-            view.follow_tail(size.width, size.height);
-            terminal.draw(|frame| {
-                draw(frame, app);
-                draw_run_view(frame, view);
-            })?;
+            if dirty {
+                terminal.draw(|frame| {
+                    draw(frame, app);
+                    draw_run_view(frame, view);
+                })?;
+                dirty = false;
+            }
 
             if event::poll(Duration::from_millis(50))? {
-                if let Event::Key(key) = event::read()? {
-                    match (key.code, key.modifiers) {
-                        (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                            child.kill().context("canceling curie command")?;
-                            canceled = true;
-                        }
-                        (KeyCode::Up | KeyCode::Char('k'), _) => {
-                            view.scroll_up(1, size.width, size.height);
-                        }
-                        (KeyCode::Down | KeyCode::Char('j'), _) => {
-                            view.scroll_down(1, size.width, size.height);
-                        }
-                        (KeyCode::End, _) => view.follow = true,
-                        _ => {}
+                match event::read()? {
+                    Event::Resize(_, _) => {
+                        dirty = true;
                     }
+                    Event::Key(key) => {
+                        let size = terminal.size()?;
+                        match (key.code, key.modifiers) {
+                            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                                child.kill().context("canceling curie command")?;
+                                canceled = true;
+                                dirty = true;
+                            }
+                            (KeyCode::Up | KeyCode::Char('k'), _) => {
+                                view.scroll_up(1, size.width, size.height);
+                                dirty = true;
+                            }
+                            (KeyCode::Down | KeyCode::Char('j'), _) => {
+                                view.scroll_down(1, size.width, size.height);
+                                dirty = true;
+                            }
+                            (KeyCode::End, _) => {
+                                view.follow = true;
+                                dirty = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
                 }
             }
             if let Some(status) = child.try_wait().context("waiting for curie command")? {
@@ -1954,36 +2157,52 @@ fn show_run_view(
     view: &mut RunView,
 ) -> Result<()> {
     view.running = false;
+    let mut dirty = true;
     loop {
-        let size = terminal.size()?;
-        view.follow_tail(size.width, size.height);
-        terminal.draw(|frame| {
-            draw(frame, app);
-            draw_run_view(frame, view);
-        })?;
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        match (key.code, key.modifiers) {
-            (KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'), _) => return Ok(()),
-            (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(()),
-            (KeyCode::Up | KeyCode::Char('k'), _) => {
-                view.scroll_up(1, size.width, size.height);
+        if dirty {
+            terminal.draw(|frame| {
+                draw(frame, app);
+                draw_run_view(frame, view);
+            })?;
+            dirty = false;
+        }
+        match event::read()? {
+            Event::Resize(_, _) => {
+                dirty = true;
             }
-            (KeyCode::Down | KeyCode::Char('j'), _) => {
-                view.scroll_down(1, size.width, size.height);
+            Event::Key(key) => {
+                let size = terminal.size()?;
+                match (key.code, key.modifiers) {
+                    (KeyCode::Enter | KeyCode::Esc | KeyCode::Char('q'), _) => return Ok(()),
+                    (KeyCode::Char('c'), KeyModifiers::CONTROL) => return Ok(()),
+                    (KeyCode::Up | KeyCode::Char('k'), _) => {
+                        view.scroll_up(1, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::Down | KeyCode::Char('j'), _) => {
+                        view.scroll_down(1, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::PageUp, _) => {
+                        view.scroll_up(10, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::PageDown, _) => {
+                        view.scroll_down(10, size.width, size.height);
+                        dirty = true;
+                    }
+                    (KeyCode::Home, _) => {
+                        view.follow = false;
+                        view.scroll = 0;
+                        dirty = true;
+                    }
+                    (KeyCode::End, _) => {
+                        view.follow = true;
+                        dirty = true;
+                    }
+                    _ => {}
+                }
             }
-            (KeyCode::PageUp, _) => {
-                view.scroll_up(10, size.width, size.height);
-            }
-            (KeyCode::PageDown, _) => {
-                view.scroll_down(10, size.width, size.height);
-            }
-            (KeyCode::Home, _) => {
-                view.follow = false;
-                view.scroll = 0;
-            }
-            (KeyCode::End, _) => view.follow = true,
             _ => {}
         }
     }
@@ -2133,7 +2352,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                 "Saved secrets",
                 Style::default().fg(Color::Yellow).bold(),
             )));
-            match crate::secrets::list_names() {
+            match app.secrets_status().saved_names {
                 Ok(names) if names.is_empty() => {
                     lines.push(Line::from("No Curie secrets saved."));
                 }
@@ -2143,7 +2362,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
                     }
                 }
                 Err(err) => {
-                    lines.push(Line::from(format!("Unable to read secret index: {err:#}")));
+                    lines.push(Line::from(format!("Unable to read secret index: {err}")));
                 }
             }
             lines.push(Line::from(""));
@@ -2168,7 +2387,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
             lines.push(Line::from("3. Chat for as many turns as needed"));
             lines.push(Line::from("4. Stop the runner when you leave chat"));
             lines.push(Line::from(""));
-            maybe_add_secret_status(&mut lines, Workflow::ExploreExamples);
+            maybe_add_secret_status(&mut lines, app, Workflow::ExploreExamples);
         }
         RecipeKind::Workflow(Workflow::ParityLadder) => {
             lines.push(Line::from(Span::styled(
@@ -2203,7 +2422,7 @@ fn draw_detail(frame: &mut Frame<'_>, area: Rect, app: &App) {
             lines.push(Line::from("4. <tier> deploy -> <tier> comms --slack"));
             lines.push(Line::from("5. @mention the bot in Slack to test"));
             lines.push(Line::from(""));
-            maybe_add_secret_status(&mut lines, Workflow::DeployToSlack);
+            maybe_add_secret_status(&mut lines, app, Workflow::DeployToSlack);
         }
     }
     if !recipe.fields.is_empty() {
@@ -2258,7 +2477,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     );
 }
 
-fn draw_run_view(frame: &mut Frame<'_>, view: &RunView) {
+fn draw_run_view(frame: &mut Frame<'_>, view: &mut RunView) {
     let frame_area = frame.area();
     let area = Rect {
         x: frame_area.x.saturating_add(2),
@@ -2271,34 +2490,27 @@ fn draw_run_view(frame: &mut Frame<'_>, view: &RunView) {
         .constraints([Constraint::Min(5), Constraint::Length(2)])
         .split(area);
     let status = if view.running { "running" } else { "finished" };
-    let output_width = chunks[0].width.saturating_sub(2).max(1) as usize;
-    let wrapped_lines = wrap_output_lines(&view.lines, output_width);
-    let lines = wrapped_lines
-        .iter()
-        .map(|line| Line::from(line.as_str()))
-        .collect::<Vec<_>>();
-    let viewport = chunks[0].height.saturating_sub(2) as usize;
-    let max_scroll = wrapped_lines
-        .len()
-        .saturating_sub(viewport)
-        .min(u16::MAX as usize) as u16;
-
-    frame.render_widget(Clear, area);
-    frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .scroll((view.scroll.min(max_scroll), 0))
-            .block(
-                Block::default()
-                    .title(format!("{} · {status}", view.title))
-                    .borders(Borders::ALL),
-            ),
-        chunks[0],
-    );
+    let title = format!("{} · {status}", view.title);
     let help = if view.running {
         "Up/Down scroll    End follow output    Ctrl-C cancel"
     } else {
         "Up/Down or PgUp/PgDn scroll    Home/End jump    Enter return"
     };
+    let output_width = chunks[0].width.saturating_sub(2).max(1) as usize;
+    let viewport = chunks[0].height.saturating_sub(2) as usize;
+    let (wrapped_lines, scroll) = view.prepare_render(output_width, viewport);
+    let lines = wrapped_lines
+        .iter()
+        .map(|line| Line::from(line.as_str()))
+        .collect::<Vec<_>>();
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .scroll((scroll, 0))
+            .block(Block::default().title(title).borders(Borders::ALL)),
+        chunks[0],
+    );
     frame.render_widget(
         Paragraph::new(Span::styled(help, Style::default().fg(Color::Gray)))
             .alignment(Alignment::Center),
@@ -2306,7 +2518,7 @@ fn draw_run_view(frame: &mut Frame<'_>, view: &RunView) {
     );
 }
 
-fn draw_chat_view(frame: &mut Frame<'_>, chat: &ChatView) {
+fn draw_chat_view(frame: &mut Frame<'_>, chat: &mut ChatView) {
     let area = frame.area();
     let (action_height, input_height) = chat_panel_heights(chat);
     let chunks = Layout::default()
@@ -2335,7 +2547,8 @@ fn draw_chat_view(frame: &mut Frame<'_>, chat: &ChatView) {
     );
 
     let output_width = chunks[1].width.saturating_sub(2).max(1) as usize;
-    let wrapped = wrap_output_lines(&chat.lines, output_width);
+    let viewport = chunks[1].height.saturating_sub(2) as usize;
+    let (wrapped, scroll) = chat.prepare_render(output_width, viewport);
     let transcript = wrapped
         .iter()
         .map(|line| {
@@ -2347,14 +2560,9 @@ fn draw_chat_view(frame: &mut Frame<'_>, chat: &ChatView) {
             Line::from(Span::styled(line.as_str(), style))
         })
         .collect::<Vec<_>>();
-    let viewport = chunks[1].height.saturating_sub(2) as usize;
-    let max_scroll = wrapped
-        .len()
-        .saturating_sub(viewport)
-        .min(u16::MAX as usize) as u16;
     frame.render_widget(
         Paragraph::new(Text::from(transcript))
-            .scroll((chat.scroll.min(max_scroll), 0))
+            .scroll((scroll, 0))
             .block(Block::default().title("Conversation").borders(Borders::ALL)),
         chunks[1],
     );
@@ -2459,8 +2667,7 @@ fn run_view_dimensions(terminal_width: u16, terminal_height: u16) -> (usize, usi
     )
 }
 
-fn wrap_output_lines(lines: &[String], max_width: usize) -> Vec<String> {
-    let mut wrapped = Vec::new();
+fn wrap_output_lines_into(lines: &[String], max_width: usize, wrapped: &mut Vec<String>) {
     for line in lines {
         if line.is_empty() {
             wrapped.push(String::new());
@@ -2480,7 +2687,38 @@ fn wrap_output_lines(lines: &[String], max_width: usize) -> Vec<String> {
         }
         wrapped.push(current);
     }
+}
+
+#[cfg(test)]
+fn wrap_output_lines(lines: &[String], max_width: usize) -> Vec<String> {
+    let mut wrapped = Vec::new();
+    wrap_output_lines_into(lines, max_width, &mut wrapped);
     wrapped
+}
+
+/// Count how many wrapped display lines `lines` will occupy at `max_width`
+/// without allocating intermediate `String` or `Vec` buffers.
+fn wrapped_line_count(lines: &[String], max_width: usize) -> usize {
+    let mut total = 0;
+    for line in lines {
+        if line.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut width = 0;
+        let mut has_chars = false;
+        for ch in line.chars() {
+            let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if has_chars && width + char_width > max_width {
+                total += 1;
+                width = 0;
+            }
+            width += char_width;
+            has_chars = true;
+        }
+        total += 1;
+    }
+    total
 }
 
 fn draw_prompt(
@@ -3047,5 +3285,61 @@ mod tests {
         let bare_nested = bare.path().join("a").join("b");
         fs::create_dir_all(&bare_nested).unwrap();
         assert_eq!(find_repo_root(bare_nested), None);
+    }
+
+    #[test]
+    fn wrapped_cache_and_line_count_match_wrap_output_lines_incrementally_and_on_resize() {
+        let mut lines = vec!["abcdef".to_string(), "ab界cd".to_string(), String::new()];
+        let mut cache = WrappedCache::default();
+        assert_eq!(cache.sync(&lines, 4), wrap_output_lines(&lines, 4));
+        assert_eq!(
+            wrapped_line_count(&lines, 4),
+            wrap_output_lines(&lines, 4).len()
+        );
+
+        // Appending new lines wraps only the tail and stays identical to a full wrap.
+        lines.push("123456789".to_string());
+        assert_eq!(cache.sync(&lines, 4), wrap_output_lines(&lines, 4));
+        assert_eq!(
+            wrapped_line_count(&lines, 4),
+            wrap_output_lines(&lines, 4).len()
+        );
+
+        // Changing terminal width invalidates and re-wraps cleanly.
+        assert_eq!(cache.sync(&lines, 6), wrap_output_lines(&lines, 6));
+        assert_eq!(
+            wrapped_line_count(&lines, 6),
+            wrap_output_lines(&lines, 6).len()
+        );
+    }
+
+    #[test]
+    fn app_secrets_cache_reuses_loaded_status_until_invalidated() {
+        let app = App::new();
+        let mut loads = 0usize;
+        let sample = |n: usize| CachedSecretsStatus {
+            saved_names: Ok(vec![format!("SECRET_{n}")]),
+            credential_status_lines: vec![Line::from("Model credential: available")],
+        };
+
+        let first = app.secrets_status_with(|| {
+            loads += 1;
+            sample(loads)
+        });
+        let second = app.secrets_status_with(|| {
+            loads += 1;
+            sample(loads)
+        });
+        assert_eq!(loads, 1, "repeated render frames must hit the cache");
+        assert_eq!(first.saved_names, Ok(vec!["SECRET_1".to_string()]));
+        assert_eq!(second.saved_names, first.saved_names);
+
+        app.invalidate_secrets_cache();
+        let refreshed = app.secrets_status_with(|| {
+            loads += 1;
+            sample(loads)
+        });
+        assert_eq!(loads, 2, "invalidation must reload on the next access");
+        assert_eq!(refreshed.saved_names, Ok(vec!["SECRET_2".to_string()]));
     }
 }

@@ -10,6 +10,7 @@ the two real halves.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Coroutine
@@ -23,6 +24,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curie_connector_proxy import caller, server
 from curie_worker import caller_token
+from nacl.signing import SigningKey
 from yarl import URL
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -30,7 +32,7 @@ _TOKENS = json.loads(
     (_ROOT / "tests" / "vectors" / "connector-caller-token.json").read_text(encoding="utf-8")
 )
 _VECTOR = next(v for v in _TOKENS["vectors"] if v["name"] == "a_plain_agent_name")
-_SEED = str(_VECTOR["seed"])
+_SEED = base64.b64encode(bytes(range(*_VECTOR["seed_range"]))).decode()
 _EXP = int(_VECTOR["exp"])
 _NOW = _EXP - 10
 _CALLER_TOKEN = str(_VECTOR["minted"])
@@ -54,6 +56,7 @@ class _Upstream:
 
     def __init__(self) -> None:
         self.seen: list[dict[str, Any]] = []
+        self.receiving = asyncio.Event()
         # Bytes each request delivered before it ended, recorded even when the
         # body was cut off, so a refused upload's reach is observed.
         self.received: list[int] = []
@@ -73,6 +76,7 @@ class _Upstream:
             async for chunk in request.content.iter_any():
                 count += len(chunk)
                 chunks.append(chunk)
+                self.receiving.set()
         finally:
             self.received.append(count)
         body = b"".join(chunks)
@@ -92,6 +96,7 @@ async def _serving(
     *,
     routes: tuple[server.RouteConfig, ...] = (_REVIEW,),
     admits: frozenset[str] = frozenset({"acme-dev"}),
+    gated_tools: tuple[str, ...] = (),
 ) -> AsyncIterator[tuple[_Upstream, TestServer]]:
     upstream = _Upstream()
     upstream_server = TestServer(upstream.app, handler_cancellation=True)
@@ -102,6 +107,7 @@ async def _serving(
         public_keys=(caller.public_key(str(_VECTOR["public"])),),
         admits=admits,
         connector=_CONNECTOR,
+        gated_tools=gated_tools,
         routes=routes,
     )
     proxy = TestServer(server.make_app(config, clock=lambda: _NOW), handler_cancellation=True)
@@ -183,6 +189,49 @@ def test_a_chunked_body_within_the_route_limit_is_relayed() -> None:
 
 
 @pytest.mark.parametrize(
+    ("method", "content_type", "prefix", "suffix"),
+    [
+        pytest.param("POST", "application/octet-stream", b"", b"", id="raw-post"),
+        pytest.param(
+            "POST",
+            "multipart/form-data; boundary=fixture",
+            b'--fixture\r\nContent-Disposition: form-data; name="attachment"\r\n\r\n',
+            b"\r\n--fixture--\r\n",
+            id="multipart-post",
+        ),
+        pytest.param("PUT", "application/octet-stream", b"", b"", id="raw-put"),
+    ],
+)
+def test_a_gated_connector_streams_declared_route_uploads(
+    method: str, content_type: str, prefix: bytes, suffix: bytes
+) -> None:
+    first_payload_bytes = b"\x00\xff"
+    remaining_payload = b"x" * (2 * 1024 * 1024)
+    route = server.RouteConfig(
+        path=_REVIEW.path, methods=frozenset({"POST", "PUT"}), max_body_bytes=_ROUTE_LIMIT
+    )
+
+    async def go() -> None:
+        async with _serving(routes=(route,), gated_tools=("reviewer/write*",)) as (upstream, proxy):
+
+            async def chunks() -> AsyncIterator[bytes]:
+                yield prefix + first_payload_bytes
+                await upstream.receiving.wait()
+                yield remaining_payload + suffix
+
+            headers = {caller.HEADER: _route_token(), "Content-Type": content_type}
+            async with asyncio.timeout(10):
+                status, _, _ = await _post(proxy, route.path, chunks(), headers, method=method)
+            assert status == 201
+            [seen] = upstream.seen
+            assert seen["method"] == method
+            assert seen["headers"]["Content-Type"] == content_type
+            assert seen["body"] == prefix + first_payload_bytes + remaining_payload + suffix
+
+    _run(go)
+
+
+@pytest.mark.parametrize(
     ("token", "refusal"),
     [
         (None, caller.MISSING),
@@ -216,6 +265,101 @@ def test_a_route_admits_only_a_live_route_token_for_this_connector(
     _run(go)
 
 
+_FORGED = _TOKENS["forged_principal_headers"]
+_FORGED_CCR = [case for case in _FORGED["cases"] if case["token_kind"] == "ccr"]
+
+
+def _no_principal_header(headers: Any) -> bool:
+    """No copy of the principal header, in any letter case."""
+
+    wanted = str(_FORGED["header"]).lower()
+    return all(name.lower() != wanted for name in headers)
+
+
+def test_the_forged_principal_cases_cover_the_route_path() -> None:
+    # @spec CONNECTOR-REQUESTER-4
+    assert _FORGED["header"] == caller.PRINCIPAL_HEADER
+    assert _FORGED_CCR
+    assert any(len(case["inbound"]) > 1 for case in _FORGED_CCR)
+    for case in _FORGED_CCR:
+        assert set(case) == {"name", "why", "token_kind", "inbound"}
+
+
+@pytest.mark.parametrize("case", _FORGED_CCR, ids=lambda c: c["name"])
+def test_a_forged_principal_header_is_stripped_on_a_route(case: dict[str, Any]) -> None:
+    # @spec CONNECTOR-REQUESTER-4: a ccr carries no human authority, so any
+    # principal header beside one is forged and stripped, every copy in any
+    # letter case, while the route token itself is still admitted.
+    inbound = [(str(name), str(value)) for name, value in case["inbound"]]
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            status, _, _ = await _post_pairs(
+                proxy,
+                "/v1/review",
+                b"{}",
+                [(caller.HEADER, _route_token(run=_RUN, work_item=_WORK_ITEM)), *inbound],
+            )
+            assert status == 201
+            [seen] = upstream.seen
+            assert _no_principal_header(seen["headers"])
+            assert seen["headers"].getall(caller.PRINCIPAL_HEADER, []) == []
+            for _name, value in inbound:
+                assert value not in seen["headers"].values()
+            assert seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            assert seen["headers"][caller.RUN_HEADER] == _RUN
+            assert caller.HEADER not in seen["headers"]
+
+    _run(go)
+
+
+async def _post_pairs(
+    proxy: TestServer, path: str, data: object, headers: list[tuple[str, str]]
+) -> tuple[int, bytes, Any]:
+    # A header list, not a dict, so a name can repeat in different cases.
+    url = URL(f"http://{proxy.host}:{proxy.port}{path}", encoded=True)
+    async with aiohttp.ClientSession() as client:
+        async with client.post(url, data=data, headers=headers) as a:
+            return a.status, await a.read(), a.headers
+
+
+def _signed_route(claims: dict[str, object]) -> str:
+    seed = base64.b64decode(_SEED)
+    payload = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("ascii")
+    head = f"ccr.{_b64url(payload)}"
+    return f"{head}.{_b64url(SigningKey(seed).sign(head.encode('ascii')).signature)}"
+
+
+def _b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def test_a_route_token_carrying_a_principal_never_reaches_the_route() -> None:
+    # @spec CONNECTOR-REQUESTER-2: ccr keeps its closed claims. The same claims
+    # without the principal are admitted, so the principal is what refuses.
+    human = next(v for v in _TOKENS["vectors"] if v["name"] == "a_human_requester")
+    base: dict[str, object] = {"agent": "acme-dev", "connector": _CONNECTOR, "exp": _EXP}
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            status, answer, _ = await _post(
+                proxy,
+                "/v1/review",
+                b"{}",
+                {caller.HEADER: _signed_route({**base, "principal": human["principal"]})},
+            )
+            assert status == server.REFUSAL_STATUS
+            assert json.loads(answer) == server.refusal_body(caller.INVALID)
+            assert upstream.seen == []
+            status, _, _ = await _post(
+                proxy, "/v1/review", b"{}", {caller.HEADER: _signed_route(base)}
+            )
+            assert status == 201
+            assert len(upstream.seen) == 1
+
+    _run(go)
+
+
 @pytest.mark.parametrize("path", ["/mcp", "/v1/other", "/v1/review/extra", "/v1/Review"])
 def test_a_route_token_reaches_no_other_path(path: str) -> None:
     # @spec ADR-0240 d3: matched exactly, so a route token cannot reach MCP,
@@ -232,7 +376,16 @@ def test_a_route_token_reaches_no_other_path(path: str) -> None:
 
 @pytest.mark.parametrize(
     "path",
-    ["/v1/review", "/v1//review", "/v1/review/", "/v1/./review", "/V1/Review", "/v1/%72eview"],
+    [
+        "/v1/review",
+        "/v1//review",
+        "/v1/review/",
+        "/v1/./review",
+        "/V1/Review",
+        "/v1/%72eview",
+        "/v1;v=1/review;v=1",
+        "/v1/review%3bv=1",
+    ],
 )
 @pytest.mark.parametrize("method", ["POST", "PUT"])
 def test_no_token_reaches_another_spelling_or_method_of_a_route(path: str, method: str) -> None:

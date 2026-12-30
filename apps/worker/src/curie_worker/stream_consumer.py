@@ -13,7 +13,6 @@ per-message business logic and passes them in.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
@@ -23,6 +22,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 from curie_internal.streams import ensure_group
+from curie_internal.valkey import is_failover_error
 from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from redis.exceptions import (
@@ -36,6 +36,7 @@ from redis.exceptions import (
 )
 
 from .broker import StreamBroker
+from .cancel_join import join_cancelled
 from .consumer_liveness import ConsumerLivenessStore
 from .delivery_lease import (
     DeliveryLease,
@@ -50,6 +51,8 @@ from .upgrade_drain import UpgradeDrainGate
 # relative to any rollout, so a released fleet resumes claiming promptly, and far
 # longer than one EXISTS, so the poll costs nothing measurable while idle.
 _QUIESCE_POLL_S = 1.0
+# The most an over-cap notice may spend reaching the channel (#5985).
+_OVER_CAP_NOTICE_TIMEOUT_S = 30.0
 
 # One stream entry as redis returns it with decode_responses=True.
 StreamEntry = tuple[str, dict[str, str]]
@@ -143,6 +146,7 @@ class StreamConsumer:
         leases: DeliveryLeaseStore | None = None,
         on_lease_lost: LeaseLostHandler | None = None,
         on_entry_vanished: LeaseLostHandler | None = None,
+        on_over_cap_dead_lettered: LeaseLostHandler | None = None,
         drain: UpgradeDrainGate | None = None,
         liveness_store: ConsumerLivenessStore | None = None,
     ) -> None:
@@ -198,12 +202,20 @@ class StreamConsumer:
         # stop and leaves a turn producing effects on a sandbox we no longer own.
         self._on_lease_lost: LeaseLostHandler | None = on_lease_lost
         self._on_entry_vanished: LeaseLostHandler | None = on_entry_vanished
+        # Fired after an entry that spent its delivery budget is dead-lettered
+        # (#5985), so the owning lane can tell the person. No handler reached a
+        # result for it: its owners died, or every attempt failed.
+        self._on_over_cap_dead_lettered: LeaseLostHandler | None = on_over_cap_dead_lettered
         # Lease objects captured for a vanished-entry notice. The handler's
         # ``_delivery_lease`` finally drops ``_held_leases`` and cancels the
         # heartbeat task; the notice runs on a separate task and must still
         # see the lease after that.
         self._notice_lease: dict[str, DeliveryLease] = {}
         self._lease_loss_tasks: set[asyncio.Task[None]] = set()
+        # Over-cap notices in flight (#5985). They run off the maintenance
+        # tick, which holds the reclaim lock, so a slow channel never stalls
+        # crash recovery for the group.
+        self._over_cap_notice_tasks: set[asyncio.Task[None]] = set()
         # The pre-upgrade drain gate (#2010), or None for a consumer that has no
         # platform to be rolled by (compose, the base-only unit tests). While it
         # reports a drain in progress this consumer takes NO new work -- neither
@@ -272,6 +284,7 @@ class StreamConsumer:
     async def _consume(self, spec: ReadLoopSpec, handler: EntryHandler) -> None:
         """Blocking-read loop: read the group, dispatch each entry to ``handler``,
         and survive transient transport faults until stop is requested."""
+        recover_pending = False
         while not self._should_stop():
             if await self._claims_paused():
                 # Take nothing new while an upgrade drains. The in-flight
@@ -280,6 +293,11 @@ class StreamConsumer:
                 await self._sleep_or_stop(_QUIESCE_POLL_S)
                 continue
             try:
+                if recover_pending:
+                    await self._recover_local_pending_once()
+                    recover_pending = False
+                    if self._should_stop():
+                        return
                 resp = await self._redis.xreadgroup(
                     spec.group,
                     spec.consumer,
@@ -288,6 +306,7 @@ class StreamConsumer:
                     block=spec.block_ms,
                 )
             except RedisTimeoutError as exc:
+                recover_pending = self._delivery is not None and self._liveness_store is not None
                 # A blocking-read timeout is the routine idle case (no entries
                 # arrived within block_ms plus the socket timeout margin), not a
                 # fault -- log at DEBUG so an idle worker doesn't flood WARNING.
@@ -295,15 +314,19 @@ class StreamConsumer:
                 spec.logger.debug(spec.timeout_msg, exc)
                 await self._sleep_or_stop(spec.backoff_s)
                 continue
-            except RedisConnectionError as exc:
-                # A real connection fault (a Valkey failover, pod-to-pod blip):
-                # transient but worth a WARNING. Back off and retry; redis-py
-                # reconnects on the next attempt.
+            except (RedisConnectionError, ResponseError) as exc:
+                if not is_failover_error(exc):
+                    raise
+                recover_pending = self._delivery is not None and self._liveness_store is not None
+                # The shared client invalidates stale pooled sockets. Keep the
+                # read loop alive while the primary endpoint converges.
                 spec.logger.warning(spec.connection_msg, exc)
                 await self._sleep_or_stop(spec.backoff_s)
                 continue
             if not resp:
                 continue
+            if self._should_stop():
+                return
             streams = cast("list[tuple[str, list[StreamEntry]]]", resp)
             for _stream, entries in streams:
                 for entry_id, fields in entries:
@@ -505,11 +528,12 @@ class StreamConsumer:
     ) -> None:
         """Run one supervised consumer generation with structured teardown.
 
-        ``request_stop`` is graceful: stop/cancel new-work loops, drain existing
-        handlers while the lease refresher stays alive, then remove the alive
-        lease. A child/refresher failure is terminal: cancel and join every loop
-        and handler, reset generation-local ownership/accounting, and re-raise so
-        the process supervisor starts exactly one clean generation.
+        ``request_stop`` is graceful: let the blocking read finish, cancel the
+        other new-work loops, drain existing handlers while the lease refresher
+        stays alive, then remove the alive lease. A child/refresher failure is
+        terminal: cancel and join every loop and handler, reset
+        generation-local ownership/accounting, and re-raise so the process
+        supervisor starts exactly one clean generation.
         """
 
         self._reset_generation()
@@ -572,10 +596,13 @@ class StreamConsumer:
             if graceful:
                 # No new ownership after this point. Eval dispatch shields its
                 # inline handler; runs handlers already live in the in-flight set.
+                read_task = tasks.get("read")
                 background = {
-                    task for name, task in tasks.items() if name != "liveness"
+                    task for name, task in tasks.items() if name not in {"liveness", "read"}
                 }
                 await self._cancel_and_join(background)
+                if read_task is not None:
+                    await asyncio.gather(read_task, return_exceptions=True)
 
                 # Snapshot after producer loops are joined, so no new handler can
                 # appear while graceful drain is in progress.
@@ -827,6 +854,133 @@ class StreamConsumer:
             )
             return False
 
+    def _can_batch_lease_checks(self, *, include_state: bool = False) -> bool:
+        """True when lease/state ``EXISTS`` reads can share one read-only pipeline.
+
+        Falls back to per-entry calls when no lease store is configured, when
+        the store or consumer overrides or patches the single-entry checks, or
+        when the underlying client does not support ``pipeline()``.
+        """
+        leases = self._leases
+        if not isinstance(leases, DeliveryLeaseStore):
+            return False
+        if (
+            "_lease_is_live" in self.__dict__
+            or type(self)._lease_is_live is not StreamConsumer._lease_is_live
+            or "is_live" in leases.__dict__
+            or type(leases).is_live is not DeliveryLeaseStore.is_live
+        ):
+            return False
+        if include_state and (
+            "_has_delivery_state" in self.__dict__
+            or type(self)._has_delivery_state is not StreamConsumer._has_delivery_state
+            or "has_state" in leases.__dict__
+            or type(leases).has_state is not DeliveryLeaseStore.has_state
+        ):
+            return False
+        return callable(getattr(leases._redis, "pipeline", None))
+
+    async def _batch_lease_is_live(self, entry_ids: list[str]) -> dict[str, bool] | None:
+        """Batch read-only lease-liveness ``EXISTS`` checks for one pending page.
+
+        Returns ``None`` when batching is ineligible so callers fall back to
+        :meth:`_lease_is_live`. Fails closed as OWNED (``True``) on error.
+        """
+        if not entry_ids or not self._can_batch_lease_checks(include_state=False):
+            return None
+        leases = self._leases
+        assert isinstance(leases, DeliveryLeaseStore)
+        stream, group = self._spec.stream, self._spec.group
+        try:
+            async with leases._redis.pipeline(transaction=False) as pipe:
+                for entry_id in entry_ids:
+                    lease_key, _state_key = leases._keys(stream, group, entry_id)
+                    pipe.exists(lease_key)
+                results = await pipe.execute()
+        except Exception:
+            self._spec.logger.warning(
+                "lease liveness batch unreadable for %d entries on stream %s; "
+                "treating them as OWNED and skipping this pass",
+                len(entry_ids),
+                stream,
+                exc_info=True,
+            )
+            return dict.fromkeys(entry_ids, True)
+        if len(results) != len(entry_ids):
+            self._spec.logger.warning(
+                "unexpected lease liveness batch length (%d for %d entries) on stream %s; "
+                "treating them as OWNED and skipping this pass",
+                len(results),
+                len(entry_ids),
+                stream,
+            )
+            return dict.fromkeys(entry_ids, True)
+        return {
+            entry_id: bool(exists)
+            for entry_id, exists in zip(entry_ids, results, strict=True)
+        }
+
+    async def _batch_lease_checks(
+        self, entry_ids: list[str], *, require_delivery_state: bool
+    ) -> dict[str, tuple[bool, bool]] | None:
+        """Batch read-only lease-liveness and optional delivery-state ``EXISTS`` checks.
+
+        Returns ``{entry_id: (is_live, has_state)}`` or ``None`` when batching
+        is ineligible. Fails closed as ``(True, False)`` (OWNED / ABSENT) on error.
+        """
+        if not entry_ids or not self._can_batch_lease_checks(
+            include_state=require_delivery_state
+        ):
+            return None
+        leases = self._leases
+        assert isinstance(leases, DeliveryLeaseStore)
+        stream, group = self._spec.stream, self._spec.group
+        try:
+            async with leases._redis.pipeline(transaction=False) as pipe:
+                for entry_id in entry_ids:
+                    lease_key, state_key = leases._keys(stream, group, entry_id)
+                    pipe.exists(lease_key)
+                    if require_delivery_state:
+                        pipe.exists(state_key)
+                results = await pipe.execute()
+        except Exception:
+            self._spec.logger.warning(
+                "lease eligibility batch unreadable for %d entries on stream %s; "
+                "failing closed and skipping this pass",
+                len(entry_ids),
+                stream,
+                exc_info=True,
+            )
+            return dict.fromkeys(entry_ids, (True, False))
+        if not require_delivery_state:
+            if len(results) != len(entry_ids):
+                self._spec.logger.warning(
+                    "unexpected lease eligibility batch length (%d for %d entries) on stream %s; "
+                    "failing closed and skipping this pass",
+                    len(results),
+                    len(entry_ids),
+                    stream,
+                )
+                return dict.fromkeys(entry_ids, (True, False))
+            return {
+                entry_id: (bool(exists), False)
+                for entry_id, exists in zip(entry_ids, results, strict=True)
+            }
+        step = 2
+        if len(results) != len(entry_ids) * step:
+            self._spec.logger.warning(
+                "unexpected lease eligibility batch length (%d for %d entries) on stream %s; "
+                "failing closed and skipping this pass",
+                len(results),
+                len(entry_ids),
+                stream,
+            )
+            return dict.fromkeys(entry_ids, (True, False))
+        return {
+            entry_id: (bool(results[i * step]), bool(results[i * step + 1]))
+            for i, entry_id in enumerate(entry_ids)
+        }
+
     @asynccontextmanager
     async def _delivery_lease(
         self, entry_id: str, fields: dict[str, str]
@@ -893,8 +1047,7 @@ class StreamConsumer:
             # than consulting a lease we have already finished with.
             self._held_leases.pop(entry_id, None)
             heartbeat.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await heartbeat
+            cancelled_while_stopping = await join_cancelled(heartbeat)
             try:
                 await self._leases.release(
                     spec.stream,
@@ -913,6 +1066,9 @@ class StreamConsumer:
                     entry_id,
                     exc_info=True,
                 )
+            finally:
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping
 
     async def _heartbeat_lease(
         self, lease: DeliveryLease, entry_id: str, fields: dict[str, str]
@@ -955,9 +1111,16 @@ class StreamConsumer:
                 try:
                     # Waiting for terminal settlement is part of the attempt
                     # bound too; a blocked lock cannot carry authority past TTL.
-                    async with asyncio.timeout(
-                        min(interval_s, deadline - attempt_send)
-                    ), lease.settlement_lock:
+                    # The bound is the local deadline, not the heartbeat
+                    # cadence: a renewal round trip slower than one interval
+                    # but faster than the remaining ownership window still
+                    # confirms authority, and capping the attempt at one
+                    # interval would fence out a healthy owner whenever the
+                    # store's latency passes the cadence.
+                    async with (
+                        asyncio.timeout(lease.local_deadline_monotonic - attempt_send),
+                        lease.settlement_lock,
+                    ):
                         if lease.acknowledged.is_set():
                             return
                         if lease.lost.is_set():
@@ -981,6 +1144,17 @@ class StreamConsumer:
                             reason = "renewal refused by Valkey"
                         if budget is None:
                             # Drop authority before probing the vanished entry.
+                            lease.lost.set()
+                        elif (
+                            lease.lost.is_set()
+                            or time.monotonic() >= lease.local_deadline_monotonic
+                        ):
+                            # A confirmation delivered after the prior local
+                            # deadline elapsed cannot restore authority
+                            # (ADR-0207): the fence already moved, however
+                            # the response beat its own timeout callback.
+                            budget = None
+                            reason = "renewal confirmed after the local lease deadline"
                             lease.lost.set()
                         else:
                             lease.budget = budget
@@ -1157,8 +1331,12 @@ class StreamConsumer:
         *,
         reason: str,
         delivery_count: int,
-    ) -> None:
+    ) -> bool | None:
         """Move an entry to the graveyard and ack it off the main group.
+
+        Returns True once the entry is settled on the graveyard, False when the
+        fence refused and nothing was written. A lane override that answers
+        None reports no settlement, so the lane sends no over-cap notice.
 
         ``fields`` are the original entry's fields, kept verbatim so a human or a
         replay tool can inspect them; ``None`` writes a metadata-only row (the
@@ -1222,7 +1400,7 @@ class StreamConsumer:
                 "curie.queue.settle",
                 attributes={**attributes, "outcome": "pending"},
             )
-            return
+            return False
 
         target = self._spec.dead_letter_target
         # Escape the original's own ``dl_*`` keys (see above) so the metadata
@@ -1306,6 +1484,33 @@ class StreamConsumer:
         )
         if error is not None:
             raise error
+        return True
+
+    def _notice_over_cap(self, entry_id: str, fields: dict[str, str] | None) -> None:
+        """Start the lane's notice for a dead-lettered over-cap entry (#5985).
+
+        On its own task and bounded, because the caller holds the reclaim lock:
+        a slow channel must not stall crash recovery for the whole group.
+        """
+
+        handler = self._on_over_cap_dead_lettered
+        if handler is None or fields is None:
+            return
+
+        async def notice() -> None:
+            try:
+                async with asyncio.timeout(_OVER_CAP_NOTICE_TIMEOUT_S):
+                    await handler(entry_id, fields)
+            except Exception:
+                self._spec.logger.exception(
+                    "over-cap notice failed for entry %s on stream %s",
+                    entry_id,
+                    self._spec.stream,
+                )
+
+        task = asyncio.create_task(notice())
+        self._over_cap_notice_tasks.add(task)
+        task.add_done_callback(self._over_cap_notice_tasks.discard)
 
     async def _dead_letter_over_cap(self) -> set[str]:
         """Dead-letter pending entries that have exhausted their delivery budget.
@@ -1350,12 +1555,31 @@ class StreamConsumer:
             )
             if not pending:
                 break
+            candidate_ids = [
+                str(row["message_id"])
+                for row in pending
+                if str(row["message_id"]) not in self._inflight_ids
+                and (
+                    self._spec.entry_eligibility is not None
+                    or int(row["times_delivered"]) >= self._spec.max_delivery
+                )
+            ]
+            live_by_id = (
+                await self._batch_lease_is_live(candidate_ids)
+                if len(candidate_ids) > 1
+                else None
+            )
             for row in pending:
                 entry_id = str(row["message_id"])
                 # An entry in flight on THIS consumer is not an orphan: it is
                 # being worked right now, and its count must not be judged. This
                 # guard stays ahead of the cap check.
                 if entry_id in self._inflight_ids:
+                    continue
+                if (
+                    self._spec.entry_eligibility is None
+                    and int(row["times_delivered"]) < self._spec.max_delivery
+                ):
                     continue
                 # ADR-0131: "a live lease is checked before cap evaluation so a
                 # healthy long turn cannot be dead-lettered." This is the
@@ -1364,7 +1588,12 @@ class StreamConsumer:
                 # ahead of the cap check for the same reason: an entry somebody
                 # is actively working has not spent its budget on failures, and
                 # its count must not be judged.
-                if await self._lease_is_live(entry_id):
+                is_live = (
+                    live_by_id[entry_id]
+                    if live_by_id is not None
+                    else await self._lease_is_live(entry_id)
+                )
+                if is_live:
                     continue
                 fields: dict[str, str] | None = None
                 if self._spec.entry_eligibility is not None:
@@ -1408,7 +1637,7 @@ class StreamConsumer:
                 try:
                     if self._spec.entry_eligibility is None:
                         fields = await self._entry_fields(entry_id)
-                    await self._dead_letter(
+                    settled = await self._dead_letter(
                         entry_id,
                         fields,
                         reason=self._spec.over_cap_reason,
@@ -1419,6 +1648,9 @@ class StreamConsumer:
                         self._spec.dead_letter_fail_log,
                         entry_id,
                     )
+                else:
+                    if settled:
+                        self._notice_over_cap(entry_id, fields)
             if len(pending) < page_size:
                 break
             # Exclusive lower bound: resume after the last id of this page.
@@ -1550,7 +1782,7 @@ class StreamConsumer:
         return selected
 
     async def _recover_local_pending_once(self) -> None:
-        """Recover rows canceled by an earlier generation with this same name."""
+        """Recover pending rows owned by this consumer name."""
 
         if self._liveness_store is None:
             raise RuntimeError("consumer liveness store is required")
@@ -1664,16 +1896,38 @@ class StreamConsumer:
         """
 
         selected: list[StreamEntry] = []
+        if budget is not None and budget <= 0:
+            return selected
+        candidate_ids = [
+            str(row["message_id"])
+            for row in rows
+            if str(row["message_id"]) not in self._inflight_ids
+            and str(row["message_id"]) not in over_cap
+        ]
+        batch_checks = (
+            await self._batch_lease_checks(
+                candidate_ids, require_delivery_state=require_delivery_state
+            )
+            if len(candidate_ids) > 1 or (require_delivery_state and len(candidate_ids) == 1)
+            else None
+        )
         for row in rows:
             entry_id = str(row["message_id"])
             if entry_id in self._inflight_ids or entry_id in over_cap:
                 continue
             if budget is not None and len(selected) >= budget:
                 break
-            if await self._lease_is_live(entry_id):
-                continue
-            if require_delivery_state and not await self._has_delivery_state(entry_id):
-                continue
+            if batch_checks is not None:
+                is_live, has_state = batch_checks[entry_id]
+                if is_live:
+                    continue
+                if require_delivery_state and not has_state:
+                    continue
+            else:
+                if await self._lease_is_live(entry_id):
+                    continue
+                if require_delivery_state and not await self._has_delivery_state(entry_id):
+                    continue
             fields: dict[str, str] | None = None
             if self._spec.entry_eligibility is not None:
                 observed_owner = str(row["consumer"])
@@ -1722,7 +1976,7 @@ class StreamConsumer:
                 try:
                     if self._spec.entry_eligibility is None:
                         fields = await self._entry_fields(entry_id)
-                    await self._dead_letter(
+                    settled = await self._dead_letter(
                         entry_id,
                         fields,
                         reason=self._spec.over_cap_reason,
@@ -1733,6 +1987,9 @@ class StreamConsumer:
                         self._spec.dead_letter_fail_log,
                         entry_id,
                     )
+                else:
+                    if settled:
+                        self._notice_over_cap(entry_id, fields)
                 continue
             idle_for_row = (
                 (

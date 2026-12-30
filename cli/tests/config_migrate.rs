@@ -2481,6 +2481,74 @@ fn removed_metadata_ci_extra_env_is_refused_by_the_chart() {
     assert!(!stderr.contains("sentinel-4397-do-not-print"), "{stderr}");
 }
 
+/// ADR 0274: a released worker extraEnv lease migrates to the chart value
+/// and then renders. The reserved name fails the chart until promotion.
+/// The released worker accepts a positive float with no upper bound, so a
+/// fractional lease and a lease above the old chart cap of 43200 both migrate.
+#[test]
+fn retained_hook_claim_lease_extra_env_migrates_and_renders() {
+    for (raw, expected, rendered_value) in [
+        ("14400", 14400.0, "value: \"14400\""),
+        ("14400.5", 14400.5, "value: \"14400.5\""),
+        ("86400", 86400.0, "value: \"86400\""),
+    ] {
+        let values = json!({
+            "worker": {
+                "extraEnv": [{
+                    "name": "CURIE_HOOK_CLAIM_LEASE_S",
+                    "value": raw
+                }]
+            }
+        });
+        if !helm_is_absent() {
+            let refused = helm_template_with_values(&values);
+            let stderr = String::from_utf8_lossy(&refused.stderr);
+            assert!(
+                !refused.status.success(),
+                "retained extraEnv {raw} must fail the chart"
+            );
+            assert!(
+                stderr.contains(
+                    "worker.extraEnv contains chart-owned environment variable CURIE_HOOK_CLAIM_LEASE_S"
+                ) && stderr.contains("worker.hookClaimLeaseSeconds"),
+                "the refusal must name the successor: {stderr}"
+            );
+        }
+        let outcome = migrate_installed_config(
+            values,
+            Some("curie-0.8.5"),
+            &FactoryMigrationContext::NotRequired,
+        )
+        .unwrap();
+        assert_eq!(
+            number_at(&outcome.values, &["worker", "hookClaimLeaseSeconds"]),
+            Some(expected),
+            "retained {raw} must keep the released numeric domain"
+        );
+        assert!(!extra_env_names(&outcome.values, &["worker", "extraEnv"])
+            .iter()
+            .any(|name| name == "CURIE_HOOK_CLAIM_LEASE_S"));
+        if helm_is_absent() {
+            continue;
+        }
+        let rendered = helm_template_with_values(&outcome.values);
+        let stdout = String::from_utf8_lossy(&rendered.stdout);
+        let stderr = String::from_utf8_lossy(&rendered.stderr);
+        assert!(
+            rendered.status.success(),
+            "migrated lease {raw} must render: {stderr}"
+        );
+        let lease_lines = stdout
+            .lines()
+            .filter(|line| line.contains("CURIE_HOOK_CLAIM_LEASE_S"))
+            .count();
+        assert!(
+            lease_lines >= 2 && stdout.contains(rendered_value),
+            "api and worker must both publish {raw}, saw {lease_lines} names: {stdout}"
+        );
+    }
+}
+
 /// Reserved names that map to a single Helm key yet need no extraEnv
 /// migration: no released guide ever told an operator to set them through
 /// extraEnv. Adding a reservation to `charts/curie/files/reserved-env.yaml`
@@ -2492,6 +2560,12 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_ACTION_EXECUTOR_MAX_CONCURRENT_SANDBOXES",
     "CURIE_ATTACHMENT_THREAD_MAX_BYTES",
     "CURIE_ATTACHMENT_THREAD_MAX_FILES",
+    "CURIE_CHANNEL_GATEWAY_ALLOW_INSECURE",
+    "CURIE_CHANNEL_GATEWAY_CA_FILE",
+    "CURIE_CHANNEL_GATEWAY_URL",
+    // HTTP-INVOCATION-EXECUTION-20: operator file directories were introduced as Helm values.
+    "CURIE_HTTP_IDENTITY_DIR",
+    "CURIE_HTTP_RECEIVER_DIR",
     // #5005 / ADR 0244: new chart-owned lazy settings have no released extraEnv source.
     // Broker origins are derived from the private Service, not migrated into a values map.
     "ATTACHMENT_BROKER_URL",
@@ -2518,6 +2592,8 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_E2E_REGISTRY_INSECURE",
     "CURIE_E2E_REGISTRY_TOKEN_HOSTS",
     "CURIE_E2E_SOURCE_HOSTS",
+    // The connector priority class derives from priorityClasses.platform.name from introduction.
+    "CURIE_CONNECTOR_PRIORITY_CLASS",
     // Trust file paths are generated from a mounted ConfigMap, not migrated extraEnv paths.
     "CURIE_CODE_HOST_CA_BUNDLE",
     "CURIE_REPO_CA_BUNDLE",
@@ -2533,6 +2609,11 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_AGENT_CONNECTOR_SECRET_POOLS",
     "CURIE_API_KEY",
     "CURIE_API_PREFLIGHT_TIMEOUT_SECONDS",
+    // ADR 0297 Run 2a: internal API TLS listener and connector workload proof settings
+    // are chart values from introduction, never extraEnv.
+    "CURIE_API_TLS_CERT_FILE",
+    "CURIE_API_TLS_KEY_FILE",
+    "CURIE_API_TLS_PORT",
     "CURIE_API_URL",
     "CURIE_APPROVAL_CHAT_ATTESTER_SECRET",
     "CURIE_APPROVAL_RECOVERY_ENABLED",
@@ -2545,9 +2626,15 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_CONNECTOR_CALLER_PREVIOUS_PUBLIC_KEY",
     "CURIE_CONNECTOR_CALLER_PUBLIC_KEY",
     "CURIE_CONNECTOR_CALLER_SIGNING_KEY",
+    "CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME",
+    "CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY",
+    "CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME",
+    "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN",
+    "CURIE_CONNECTOR_PROOF_REQUIRED",
     "CURIE_CONNECTOR_PROXY_IMAGE",
     "CURIE_CONNECTOR_PROXY_IMAGE_PULL_POLICY",
     "CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS",
+    "CURIE_CONNECTOR_SERVICE_ACCOUNTS",
     "CURIE_CONNECTOR_RECONCILE",
     "CURIE_CONNECTOR_RECONCILE_INTERVAL_S",
     "CURIE_CREDENTIALS",
@@ -2564,11 +2651,17 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_E2E_SERVICE_ACCOUNT_NAMESPACE",
     "CURIE_E2E_TTL_SECONDS",
     "CURIE_E2E_WORKER_CLUSTER_ROLE",
+    // Issue 5581: the model credit minimum is a chart value from introduction.
+    "CURIE_FACTORY_MIN_MODEL_CREDIT_USD",
+    "CURIE_FACTORY_PUBLICATION_LABELS",
     "CURIE_FAKE_MODEL",
     "CURIE_INTERNAL_WORKER_TOKEN",
     "CURIE_MODEL",
     "CURIE_PLUGIN_DIR",
     "CURIE_PUBLICATION_ALLOW_DEPENDENCY_ADDITIONS",
+    // #5428: publication candidate retention arrived as chart values.
+    "CURIE_PUBLICATION_CANDIDATES_ENABLED",
+    "CURIE_PUBLICATION_CANDIDATE_MAX_BYTES",
     "CURIE_PUBLICATION_CPU_LIMIT",
     "CURIE_PUBLICATION_CPU_REQUEST",
     "CURIE_PUBLICATION_ENABLED",
@@ -2593,8 +2686,12 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_PUBLICATION_RESULT_MAX_ATTEMPTS",
     "CURIE_PUBLICATION_RETENTION_SECONDS",
     "CURIE_PUBLICATION_SERVICE_ACCOUNT_NAME",
+    // Requester coding instructions (ADR 0278) arrived as a chart value, never extraEnv.
+    "CURIE_REQUESTER_CODING_INSTRUCTIONS_APPLY",
     "CURIE_RUNNER_IMAGE",
     "CURIE_RUNNER_PORT",
+    // Sandbox admission is generated chart policy from introduction, never an extraEnv input.
+    "CURIE_SANDBOX_ADMISSION",
     "CURIE_SANDBOX_QUOTA_LIMITS_CPU",
     "CURIE_SANDBOX_QUOTA_LIMITS_MEMORY",
     "CURIE_SANDBOX_QUOTA_REQUESTS_CPU",
@@ -2616,16 +2713,28 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_WORKSPACE_MAX_COMPRESSION_RATIO",
     "CURIE_WORKSPACE_MAX_CONCURRENT_CLONES",
     "CURIE_WORKSPACE_MAX_MEMBERS",
+    "CURIE_WORKSPACE_RECOVERY_ENABLED",
+    "CURIE_WORKSPACE_RECOVERY_MAX_BYTES",
     "CURIE_WORKSPACE_REFERENCE_TTL_SECONDS",
     "CURIE_WORKSPACE_SCRATCH_ROOT",
     "CURIE_WORKSPACE_TOTAL_TIMEOUT_SECONDS",
     "CURIE_WORKSPACE_UPLOAD_TIMEOUT_SECONDS",
     "CURIE_WORK_ITEM_MAX_TURNS",
     "ENVIRONMENT",
+    // The new settle setting has no prior extraEnv values to migrate.
+    "FACTORY_BASE_LABEL_SETTLE_S",
     // The factory settings arrived with #4397 as chart values, never extraEnv.
     "FACTORY_CI_WAIT_S",
     "FACTORY_ENABLED",
+    // OAuth linking settings are first-class values from introduction (#5719).
+    "FACTORY_GITHUB_APP_CLIENT_ID",
+    "FACTORY_GITHUB_APP_CLIENT_SECRET",
     "FACTORY_INTAKE",
+    // Repair is opt-in through its chart value from the first release.
+    "FACTORY_MAINTENANCE_REPAIR_ENABLED",
+    // Personal mode moved from extraEnv to factory.modelAuthMode with no
+    // migration: the render refuses an extraEnv entry and names the key.
+    "FACTORY_MODEL_AUTH_MODE",
     "GITHUB_API_URL",
     "GITHUB_APP_ID",
     "GITHUB_APP_PRIVATE_KEY",

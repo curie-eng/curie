@@ -253,10 +253,18 @@ async def _observe_servable(engine: AsyncEngine, *, metadata_schema: str) -> str
         raise SchemaServingUnavailable("schema_probe_unavailable") from None
 
 
-async def assert_servable(engine: AsyncEngine, *, metadata_schema: str) -> str:
+SCHEMA_PROBE_TIMEOUT_SECONDS = 30.0
+
+
+async def assert_servable(
+    engine: AsyncEngine,
+    *,
+    metadata_schema: str,
+    timeout_seconds: float = SCHEMA_PROBE_TIMEOUT_SECONDS,
+) -> str:
     """@spec PROTECTED-HOOK-SOURCE-2/10."""
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(timeout_seconds):
             return await _observe_servable(engine, metadata_schema=metadata_schema)
     except TimeoutError:
         raise SchemaServingUnavailable("schema_probe_timeout") from None

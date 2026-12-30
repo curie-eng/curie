@@ -1,22 +1,23 @@
 """The aiohttp ACI channel: health, status, event stream, interrupt, steer."""
 
+from __future__ import annotations
+
 import json
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import anyio
 import pytest
 from aci_protocol import SessionStatus, parse_ndjson
 from aiohttp.test_utils import TestClient, TestServer
-from curie_runner import RunTracer, SideEffectClassifier, create_app
-from curie_runner import session as session_module
-from curie_runner.__main__ import build_runner
-from curie_runner.config import RunnerConfig
-from curie_runner.fake import FakeModelSession
-from curie_runner.session import SessionRunner
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+if TYPE_CHECKING:
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
+
+pytestmark = pytest.mark.xdist_independent
+
 
 _TURN_EPOCH_HEADER = "X-Curie-Turn-Epoch"
 
@@ -52,6 +53,9 @@ class _EpochControlledSession:
 
 
 def _runner() -> tuple[SessionRunner, FakeModelSession]:
+    from curie_runner import RunTracer, SideEffectClassifier
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
     fake = FakeModelSession()
     runner = SessionRunner(
         max_usd_per_day=None,
@@ -76,6 +80,8 @@ def _boot_runner(tmp_path: Path, *, managed_workspace: bool) -> tuple[SessionRun
     if managed_workspace:
         workspace_path = tmp_path / "workspace"
         (workspace_path / ".git").mkdir(parents=True)
+    from curie_runner.config import RunnerConfig
+
     config = RunnerConfig.from_env(
         {
             "CURIE_PLUGIN_DIR": str(plugin_dir),
@@ -84,6 +90,8 @@ def _boot_runner(tmp_path: Path, *, managed_workspace: bool) -> tuple[SessionRun
             "CURIE_BUDGET": ('{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}'),
         }
     )
+    from curie_runner.__main__ import build_runner
+
     return (
         build_runner(
             config,
@@ -95,6 +103,7 @@ def _boot_runner(tmp_path: Path, *, managed_workspace: bool) -> tuple[SessionRun
 
 
 def test_healthz_status_and_event_round_trip() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -123,6 +132,7 @@ def test_healthz_status_and_event_round_trip() -> None:
 
 def test_an_ungranted_runner_does_not_advertise_channel_read() -> None:
     from aci_protocol import CHANNEL_READ_STATUS_FIELD
+    from curie_runner import create_app
 
     runner, _ = _runner()
 
@@ -138,6 +148,12 @@ def test_an_ungranted_runner_does_not_advertise_channel_read() -> None:
 
 
 def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root() -> None:
+    from curie_runner import RunTracer, SideEffectClassifier, create_app
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
     exporter = InMemorySpanExporter()
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
@@ -160,7 +176,7 @@ def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root
             inherited = await client.post(
                 "/v1/event",
                 json=_EVENT_FRAME,
-                headers={"traceparent": traceparent},
+                headers={"traceparent": traceparent, "tracestate": "vendor=value"},
             )
             assert inherited.status == 200
             missing = await client.post("/v1/event", json=_EVENT_FRAME)
@@ -181,6 +197,7 @@ def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root
     assert missing.context is not None
     assert malformed.context is not None
     assert inherited.context.trace_id == int(trace_id, 16)
+    assert inherited.context.trace_state.get("vendor") == "value"
     assert inherited.parent is not None
     assert inherited.parent.span_id == int(parent_span_id, 16)
     assert missing.parent is None
@@ -198,6 +215,7 @@ def test_event_header_uses_explicit_parent_and_missing_or_malformed_is_safe_root
 
 
 def test_event_rejects_non_event_frame() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -210,6 +228,7 @@ def test_event_rejects_non_event_frame() -> None:
 
 
 def test_interrupt_endpoint_acks() -> None:
+    from curie_runner import create_app
     runner, fake = _runner()
 
     async def go() -> None:
@@ -224,6 +243,7 @@ def test_interrupt_endpoint_acks() -> None:
 
 
 def test_steer_takes_an_event_frame_and_conflicts_without_a_turn() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
     steer_frame = {"kind": "event", "type": "message", "text": "do X", "user": "U", "ts": "2"}
 
@@ -244,6 +264,9 @@ def test_steer_takes_an_event_frame_and_conflicts_without_a_turn() -> None:
 def test_reset_endpoint_starts_a_fresh_session() -> None:
     # The factory hands out a NEW fake each call, so a reset is observable: the
     # runner's live session object changes identity after /v1/reset (#550).
+    from curie_runner import RunTracer, SideEffectClassifier, create_app
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.session import SessionRunner
     sessions: list[FakeModelSession] = []
 
     def factory() -> FakeModelSession:
@@ -281,6 +304,7 @@ def test_reset_endpoint_starts_a_fresh_session() -> None:
 
 
 def test_reset_is_refused_while_a_turn_is_active() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -296,6 +320,7 @@ def test_reset_is_refused_while_a_turn_is_active() -> None:
 
 
 def test_reset_requires_auth_when_a_token_is_configured() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -310,6 +335,7 @@ def test_reset_requires_auth_when_a_token_is_configured() -> None:
 
 
 def test_control_status_requires_auth_while_probe_status_remains_open() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -327,6 +353,7 @@ def test_control_status_requires_auth_while_probe_status_remains_open() -> None:
 
 
 def test_authenticated_status_attests_actual_mounted_workspace_boot(tmp_path: Path) -> None:
+    from curie_runner import create_app
     runner, workspace_path = _boot_runner(tmp_path, managed_workspace=True)
     assert workspace_path is not None
 
@@ -365,6 +392,7 @@ def test_authenticated_status_attests_actual_mounted_workspace_boot(tmp_path: Pa
 
 
 def test_authenticated_status_attests_unmounted_boot_without_cwd(tmp_path: Path) -> None:
+    from curie_runner import create_app
     runner, workspace_path = _boot_runner(tmp_path, managed_workspace=False)
     assert workspace_path is None
 
@@ -394,6 +422,7 @@ _EVENT_FRAME = {"kind": "event", "type": "message", "text": "hi", "user": "U", "
 
 
 def test_event_without_auth_header_is_401() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -407,6 +436,7 @@ def test_event_without_auth_header_is_401() -> None:
 
 
 def test_event_with_wrong_token_is_401() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -421,6 +451,7 @@ def test_event_with_wrong_token_is_401() -> None:
 
 
 def test_event_with_malformed_header_is_401() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -436,6 +467,7 @@ def test_event_with_malformed_header_is_401() -> None:
 
 
 def test_event_with_correct_token_proceeds() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -451,6 +483,7 @@ def test_event_with_correct_token_proceeds() -> None:
 
 
 def test_steer_with_correct_token_and_no_turn_is_409_not_401() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
     steer_frame = {"kind": "event", "type": "message", "text": "do X", "user": "U", "ts": "2"}
 
@@ -466,6 +499,7 @@ def test_steer_with_correct_token_and_no_turn_is_409_not_401() -> None:
 
 
 def test_interrupt_requires_auth_and_proceeds_with_token() -> None:
+    from curie_runner import create_app
     runner, fake = _runner()
     interrupt_frame = {"kind": "interrupt", "reason": "stop"}
 
@@ -484,6 +518,8 @@ def test_interrupt_requires_auth_and_proceeds_with_token() -> None:
 
 
 def test_timeout_route_auth_epoch_validation_and_turn_isolation() -> None:
+    from curie_runner import RunTracer, SideEffectClassifier, create_app
+    from curie_runner.session import SessionRunner
     """Only the authenticated current epoch may label and stop its own turn."""
 
     async def go() -> None:
@@ -593,6 +629,8 @@ def test_timeout_route_auth_epoch_validation_and_turn_isolation() -> None:
 
 
 def test_capacity_admission_uses_the_turn_that_owns_the_lock() -> None:
+    from curie_runner import RunTracer, SideEffectClassifier, create_app
+    from curie_runner.session import SessionRunner
     async def go() -> None:
         session = _EpochControlledSession()
         runner = SessionRunner(
@@ -635,7 +673,7 @@ def test_capacity_admission_uses_the_turn_that_owns_the_lock() -> None:
             await first.text()
             with anyio.fail_after(2):
                 while (await control_status())["turn_epoch"] != second_epoch:
-                    await anyio.sleep(0.01)
+                    await anyio.sleep(0.002)
             assert session.turn == 0
 
             stale = await client.post(
@@ -665,7 +703,7 @@ def test_capacity_admission_uses_the_turn_that_owns_the_lock() -> None:
             denied_epoch = denied.headers[_TURN_EPOCH_HEADER]
             with anyio.fail_after(2):
                 while (await control_status())["turn_epoch"] != denied_epoch:
-                    await anyio.sleep(0.01)
+                    await anyio.sleep(0.002)
             refusal = await client.post(
                 "/v1/turn-admit",
                 headers={**_AUTH, _TURN_EPOCH_HEADER: denied_epoch},
@@ -684,7 +722,10 @@ def test_capacity_admission_uses_the_turn_that_owns_the_lock() -> None:
 def test_capacity_admission_without_grant_times_out_before_query(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_CAPACITY_ADMISSION_TIMEOUT_S", 0.05)
+    from curie_runner import RunTracer, SideEffectClassifier, create_app
+    from curie_runner import session as session_module
+    from curie_runner.session import SessionRunner
+    monkeypatch.setattr(session_module, "_CAPACITY_ADMISSION_TIMEOUT_S", 0.02)
 
     async def go() -> None:
         session = _EpochControlledSession()
@@ -717,6 +758,7 @@ def test_capacity_admission_without_grant_times_out_before_query(
 
 
 def test_steer_without_auth_header_is_401() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
     steer_frame = {"kind": "event", "type": "message", "text": "do X", "user": "U", "ts": "2"}
 
@@ -740,6 +782,7 @@ def test_steer_without_auth_header_is_401() -> None:
     ],
 )
 def test_unconfigured_token_passes_through(token: str | None) -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -753,6 +796,7 @@ def test_unconfigured_token_passes_through(token: str | None) -> None:
 
 @pytest.mark.parametrize("path", ["/healthz", "/status"])
 def test_probe_endpoints_never_gated(path: str) -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -774,6 +818,7 @@ _MEMORY_TOKEN = "sbx.eyJtZW1vcnkiOiJ3cml0ZSJ9.turn-memory-sentinel"
 def test_bad_channel_read_frames_never_echo_the_nested_credential(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    from curie_runner import create_app
     token = "channel.read.example.nested-credential-sentinel"
     capability = {"url": "https://api.example.com/channel-read", "token": token}
     bad_frames = [
@@ -805,6 +850,7 @@ def test_bad_channel_read_frames_never_echo_the_nested_credential(
 
 
 def test_bad_event_error_does_not_echo_memory_token() -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
     bad_frames = [
         # Missing the required text field: a whole-object validation error.
@@ -837,6 +883,7 @@ def test_bad_event_error_does_not_echo_memory_token() -> None:
 
 
 def test_memory_token_absent_from_logs(caplog: pytest.LogCaptureFixture) -> None:
+    from curie_runner import create_app
     runner, _ = _runner()
 
     async def go() -> None:
@@ -873,3 +920,73 @@ def test_memory_token_absent_from_logs(caplog: pytest.LogCaptureFixture) -> None
 
             text = "".join(traceback.format_exception(*record.exc_info))
             assert "turn-memory-sentinel" not in text, record.name
+
+
+def test_snapshot_offloads_sync_snapshotter_off_event_loop() -> None:
+    import asyncio
+    import threading
+
+    from curie_runner import create_app
+    from curie_runner.workspace_snapshot import WorkspaceSnapshot
+
+    base_sha = "a" * 40
+    entered = threading.Event()
+    release = threading.Event()
+    worker_thread_ids: list[int] = []
+
+    def blocking_snapshotter(sha: str) -> WorkspaceSnapshot:
+        worker_thread_ids.append(threading.get_ident())
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return WorkspaceSnapshot(
+            repo_full_name="acme-corp/acme-bot",
+            base_sha=sha,
+            patch=b"diff --git a/a.txt b/a.txt\n",
+            changed_paths=("a.txt",),
+            contains_workflow_files=False,
+        )
+
+    async def go() -> None:
+        loop_thread = threading.get_ident()
+        runner, _ = _runner()
+        await runner.start()
+        app = create_app(runner, token=_TOKEN, snapshotter=blocking_snapshotter)
+        async with TestClient(TestServer(app)) as client:
+            snapshot_task = asyncio.create_task(
+                client.post("/v1/snapshot", json={"base_sha": base_sha}, headers=_AUTH)
+            )
+            assert await asyncio.to_thread(entered.wait, 5.0)
+            # Event loop stays responsive while the sync snapshotter is blocked.
+            health = await client.get("/healthz")
+            assert health.status == 200
+            assert (await health.json())["ok"] is True
+            release.set()
+            resp = await snapshot_task
+            assert resp.status == 200
+            payload = await resp.json()
+            assert payload["base_sha"] == base_sha
+            assert payload["changed_paths"] == ["a.txt"]
+        assert worker_thread_ids == [worker_thread_ids[0]]
+        assert worker_thread_ids[0] != loop_thread
+
+        async_thread_ids: list[int] = []
+
+        async def async_snapshotter(sha: str) -> WorkspaceSnapshot:
+            async_thread_ids.append(threading.get_ident())
+            return WorkspaceSnapshot(
+                repo_full_name="acme-corp/acme-bot",
+                base_sha=sha,
+                patch=b"",
+                changed_paths=(),
+                contains_workflow_files=False,
+            )
+
+        runner2, _ = _runner()
+        await runner2.start()
+        app2 = create_app(runner2, token=_TOKEN, snapshotter=async_snapshotter)
+        async with TestClient(TestServer(app2)) as client:
+            resp = await client.post("/v1/snapshot", json={"base_sha": base_sha}, headers=_AUTH)
+            assert resp.status == 200
+        assert async_thread_ids == [loop_thread]
+
+    asyncio.run(go())

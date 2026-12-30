@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -38,6 +39,7 @@ PR_TEMPLATE = REPO_ROOT / ".github" / "PULL_REQUEST_TEMPLATE.md"
 BUG_REPORT = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "bug_report.yml"
 PYPROJECT = REPO_ROOT / "pyproject.toml"
 VERIFY_FIX_PIN = REPO_ROOT / "cli" / "scripts" / "verify-fix-pin.sh"
+TEST_MODULE = REPO_ROOT / "tools" / "fix-pin-ci" / "tests" / "test_fix_pin_ci.py"
 
 VALID_SELECTOR = "apps/api/tests/test_fix_pin_ci_gate.py::test_exact_declaration"
 FACTORY_SELECTOR = (
@@ -358,6 +360,9 @@ def _run_needs_curie(
     *,
     include_body: bool = True,
     github_output: bool = True,
+    with_stack_tier: bool = False,
+    checker: Path = CHECKER,
+    cwd: Path = REPO_ROOT,
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the cargo-guard probe. It must reuse the declaration parser."""
     event_path = _write_event(tmp_path, body, include_body=include_body)
@@ -366,15 +371,18 @@ def _run_needs_curie(
         environment["GITHUB_OUTPUT"] = str(_github_output(tmp_path))
     else:
         environment.pop("GITHUB_OUTPUT", None)
+    command = [
+        sys.executable,
+        str(checker),
+        "--event",
+        str(event_path),
+        "--needs-curie",
+    ]
+    if with_stack_tier:
+        command.append("--with-stack-tier")
     return subprocess.run(
-        [
-            sys.executable,
-            str(CHECKER),
-            "--event",
-            str(event_path),
-            "--needs-curie",
-        ],
-        cwd=REPO_ROOT,
+        command,
+        cwd=cwd,
         capture_output=True,
         check=False,
         env=environment,
@@ -387,11 +395,14 @@ def _needed_output(tmp_path: Path) -> str:
     return f"needed={outputs['needed']}\n"
 
 
-def _probe_outputs(tmp_path: Path) -> dict[str, str]:
+def _probe_outputs(tmp_path: Path, *, with_stack_tier: bool = False) -> dict[str, str]:
     lines = _github_output(tmp_path).read_text(encoding="utf-8").splitlines()
     outputs = dict(line.split("=", 1) for line in lines)
     assert len(lines) == len(outputs)
-    assert set(outputs) == {"needed", "needs_stack", "needs_kind", "needs_factory_upgrade"}
+    expected_keys = {"needed", "needs_stack", "needs_kind", "needs_factory_upgrade"}
+    if with_stack_tier:
+        expected_keys.add("stack_tier")
+    assert set(outputs) == expected_keys
     return outputs
 
 
@@ -1043,18 +1054,31 @@ def _workflow_trigger(document: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_required_workflows_reach_one_task_branch_without_widening_pushes() -> None:
+    # Heavy workflows whose full checks run on merge_group target only the
+    # protected release trains so stacked PRs on task/** do not duplicate CI;
+    # lightweight / PR-only metadata checks still run on task/**.
+    release_train_only_pr_workflows = {"ci.yaml", "codeql.yaml"}
     for path in REQUIRED_WORKFLOWS:
         trigger = _workflow_trigger(_load_workflow(path))
         pull_request = trigger.get("pull_request")
         assert isinstance(pull_request, dict), f"{path.name} must run for pull requests"
-        assert pull_request.get("branches") == ["main", "next", "task/**"], path.name
+        expected_pr_branches = (
+            ["main", "next"]
+            if path.name in release_train_only_pr_workflows
+            else ["main", "next", "task/**"]
+        )
+        assert pull_request.get("branches") == expected_pr_branches, path.name
 
         push = trigger.get("push")
         if path.name in {"pr-body.yaml", "fix-pin.yaml"}:
             assert push is None, f"{path.name} must remain pull request only"
         else:
             assert isinstance(push, dict), f"{path.name} must retain its push trigger"
-            assert push.get("branches") == ["main", "next"], path.name
+            expected = ["main", "next"]
+            if path.name in {"ci.yaml", "helm-ci.yaml"}:
+                # Maintenance backport branches cut from a release tag.
+                expected = ["main", "next", "backport/**"]
+            assert push.get("branches") == expected, path.name
 
 
 def _python_job(
@@ -1091,6 +1115,215 @@ def _fix_pin_job() -> tuple[dict[str, Any], list[dict[str, Any]]]:
     steps = job.get("steps")
     assert isinstance(steps, list), "the fix pin job must retain steps"
     return job, [step for step in steps if isinstance(step, dict)]
+
+
+CI_DURATIONS_ARGUMENT = "--durations=25"
+REPORT_CHARS = set("fEsxXpPaAR")
+
+
+def _is_supported_reporting_argument(argument: str) -> bool:
+    """Whether the workflow command contract admits this reporting flag.
+
+    #2293 item 20: only a complete supported form may pass, validated the way
+    the pinned pytest CLI parses it. ``--durations`` takes an integer value,
+    ``--durations-min`` a float value, both only as ``--flag=value``, and ``-r``
+    a nonempty run of the report characters the pinned CLI documents. The old
+    ``--durations`` prefix match reported unknown suffixes, valueless flags and
+    malformed numbers green while the pinned parser exits 4 on them.
+    """
+    if argument.startswith("-r"):
+        return len(argument) > 2 and set(argument[2:]) <= REPORT_CHARS
+    option, separator, value = argument.partition("=")
+    if not separator or not value:
+        return False
+    if option == "--durations":
+        try:
+            int(value)
+        except ValueError:
+            return False
+        return True
+    if option == "--durations-min":
+        try:
+            float(value)
+        except ValueError:
+            return False
+        return True
+    return False
+
+
+def _runtime_exclusions() -> set[tuple[str, str]]:
+    """The exclusion arguments the full Python suite invocation must carry."""
+    exclusions = {("--ignore", module) for module in KIND_MODULES} | {
+        ("--deselect", ADMITTED_AGENT_SELECTOR.split("::", 1)[0]),
+        ("--ignore", "tools/factory-e2e/tests/test_c4_tracker_scope.py"),
+        ("--deselect", "tools/factory-e2e/tests/test_c4_dynamic_base.py"),
+        ("--ignore", "examples/tests/test_sre_bot_observability_runtime.py"),
+        ("--ignore", "tools/factory-e2e/tests/test_c4_dry_run.py"),
+        ("--ignore", "tools/factory-e2e/tests/test_factory_resource_retry.py"),
+        ("--ignore", "tools/factory-e2e/tests/test_factory_retry_live.py"),
+        ("--ignore", "tools/ci-retry-gate"),
+        ("--ignore", "tools/ci-workflow-paths"),
+        ("--ignore", "tools/ci-release-target-parity"),
+        ("--ignore", "tools/e2e-ci-selection"),
+        ("--ignore", "tools/helm-ci-gate"),
+        ("--ignore", "tools/fix-pin-ci"),
+        ("--ignore", "tools/p0-closes-ci"),
+        ("--ignore", "tools/runtime-assertion-gate"),
+        ("--ignore", "tools/dependency-audit-paths"),
+        ("--ignore", "tools/close-on-next"),
+    }
+    return exclusions | {
+        ("--ignore-glob", f"{path}/tests/*")
+        for option, path in exclusions
+        if option == "--ignore" and not path.endswith(".py")
+    }
+
+
+def _shard_pytest_boundary(document: dict[str, Any]) -> tuple[int, str, dict[str, str]]:
+    """The python-pytest job's pytest step: index, script and env bindings.
+
+    This is the reader boundary the reporting flag contract drives: the
+    committed workflow and every alternate artifact go through the same YAML
+    reader, step lookup and ``${{ }}`` binding resolution.
+    """
+    _, steps = _python_job(document, "python-pytest")
+    pytest_index = _single_step_index(
+        steps,
+        lambda step: step.get("id") == "pytest",
+        "normal Python suite",
+    )
+    pytest_step = steps[pytest_index]
+    pytest_script = _string(pytest_step, "run")
+    assert "${{" not in pytest_script
+    pytest_env = pytest_step.get("env")
+    assert isinstance(pytest_env, dict)
+    bindings: dict[str, str] = {}
+    for meaning, expression in {
+        "shard": "${{ matrix.shard }}",
+        "deselect": "${{ steps.python-runtime.outputs.pytest_deselect }}",
+        "scope": "${{ steps.python-runtime.outputs.pytest_scope }}",
+        "shards": "${{ steps.python-runtime.outputs.pytest_shards }}",
+        "storage_shards": "${{ steps.python-runtime.outputs.pytest_storage_shards }}",
+        "full_shards": "${{ steps.python-runtime.outputs.pytest_full_shards }}",
+        "stack_tier": "${{ steps.python-runtime.outputs.stack_tier }}",
+        "event_name": "${{ github.event_name }}",
+    }.items():
+        names = [name for name, value in pytest_env.items() if value == expression]
+        assert len(names) == 1, expression
+        bindings[meaning] = names[0]
+    return pytest_index, pytest_script, bindings
+
+
+def _recorded_pytest_commands(
+    pytest_script: str, bindings: dict[str, str]
+) -> list[tuple[list[str], int, str]]:
+    """Record the argv the pytest step hands uv, per shard and deselect.
+
+    The unmodified shell script runs with a recording ``uv`` shell function at
+    its command boundary, so each recorded argv is the full invocation the
+    workflow would hand to the pinned pytest CLI.
+    """
+    recorded = []
+    for shard in range(1, 13):
+        for deselect in ("", "examples/tests/test_sre_bot_observability_runtime.py"):
+            environment = {
+                **os.environ,
+                "BASH_FUNC_uv%%": "() { printf '%s\\0' \"$@\"; }",
+                bindings["shard"]: str(shard),
+                bindings["deselect"]: deselect,
+                bindings["scope"]: "full",
+                bindings["shards"]: "12",
+                bindings["storage_shards"]: "12",
+                bindings["full_shards"]: "12",
+                bindings["stack_tier"]: "full",
+                bindings["event_name"]: "push",
+            }
+            result = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", pytest_script],
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert result.returncode == 0, result.stdout + result.stderr
+            pytest_command = result.stdout.split("\0")
+            assert pytest_command.pop() == ""
+            recorded.append((pytest_command, shard, deselect))
+    return recorded
+
+
+def _assert_full_suite(command: list[str], shard: int, deselect: str) -> None:
+    """Assert a recorded argv is exactly the full Python suite invocation."""
+    assert command[:3] == ["run", "pytest", "-q"]
+    if deselect:
+        assert command.count("--deselect") == 1
+        assert command[-2:] == ["--deselect", deselect]
+        command = command[:-2]
+    distribution = [
+        "-n",
+        "4",
+        "--dist",
+        "loadgroup",
+        "--ci-shard",
+        f"{shard}/12",
+        "--reruns",
+        "1",
+    ]
+    extra = command[3:]
+    assert extra[: len(distribution)] == distribution
+    arguments = iter(extra[len(distribution) :])
+    excluded = []
+    reporting = []
+    junit = []
+    for argument in arguments:
+        if argument in {"--ignore", "--ignore-glob", "--deselect"}:
+            path = next(arguments, None)
+            assert path is not None, f"{argument} requires a path"
+            excluded.append((argument, path))
+        elif argument.startswith(("--ignore=", "--ignore-glob=", "--deselect=")):
+            option, path = argument.split("=", 1)
+            excluded.append((option, path))
+        elif argument in {"--junitxml", "-o"}:
+            value = next(arguments, None)
+            assert value is not None, f"{argument} requires a value"
+            junit.append((argument, value))
+        else:
+            reporting.append(argument)
+    assert junit == [
+        ("--junitxml", "shard-result-durations/junit.xml"),
+        ("-o", "junit_family=xunit1"),
+    ], f"the full Python suite must write exactly the xunit1 duration report, got {junit!r}"
+    runtime_exclusions = _runtime_exclusions()
+    assert len(excluded) == len(runtime_exclusions) and set(excluded) == runtime_exclusions, (
+        "the Python suite must use exactly the required runtime and CI policy exclusions, "
+        f"got {excluded!r}"
+    )
+    assert all(
+        _is_supported_reporting_argument(argument) for argument in reporting
+    ), f"the full Python suite permits only supported reporting flags, got {command!r}"
+
+
+def _write_alternate_ci_workflow(tmp_path: Path, reporting_argument: str) -> Path:
+    """Write an anonymous ci.yaml whose pytest step carries one new flag.
+
+    The mutation stays inside the python-pytest job's pytest_args line, so the
+    artifact differs from the committed workflow by that one reporting token:
+    the reader, the shard bindings and the runtime exclusions all still apply,
+    and no path under the repository's .github is touched.
+    """
+    original = CI_WORKFLOW.read_text(encoding="utf-8")
+    anchor = f'--ci-shard "$SHARD/$PYTEST_SHARDS" --reruns 1 -rsR {CI_DURATIONS_ARGUMENT} '
+    assert original.count(anchor) == 1, "exactly one pytest step must carry the reporting flag"
+    path = tmp_path / "ci.yaml"
+    path.write_text(
+        original.replace(
+            anchor,
+            anchor.replace(CI_DURATIONS_ARGUMENT, reporting_argument),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    return path
 
 
 def test_ci_keeps_the_required_python_status_and_keeps_the_fix_pin_gate_off_it() -> None:
@@ -1130,12 +1363,16 @@ def test_ci_keeps_the_required_python_status_and_keeps_the_fix_pin_gate_off_it()
     ]
     assert job.get("if") == "always()", "the required Python check must not be skippable"
     shard_job, steps = _python_job(document, "python-pytest")
-    # #3858: the shards wait for the `changes` selection and run only when it
-    # selected pytest; the required job above still reports either way.
+    # #3858, #5574: the shards wait for the `changes` selection and run only when
+    # it selected pytest and the run is deep (the queue, or a labeled pull
+    # request). An unlabeled pull request defers them. The required job above
+    # still reports either way.
     shard_needs = shard_job.get("needs")
     shard_needs = [shard_needs] if isinstance(shard_needs, str) else list(shard_needs or [])
     assert "changes" in shard_needs
-    assert shard_job.get("if") == "${{ needs.changes.outputs.pytest == 'true' }}"
+    assert shard_job.get("if") == (
+        "${{ needs.changes.outputs.pytest == 'true' && needs.changes.outputs.deep == 'true' }}"
+    )
 
     permissions = job.get("permissions")
     assert isinstance(permissions, dict), "the Python job must declare job level permissions"
@@ -1161,7 +1398,8 @@ def test_ci_keeps_the_required_python_status_and_keeps_the_fix_pin_gate_off_it()
         steps,
         lambda step: (
             _string(step, "run").strip()
-            == "python3 scripts/wait-for-langfuse.py --start --timeout-seconds 480"
+            == 'python3 scripts/wait-for-langfuse.py --start --tier "$STACK_TIER"'
+            " --timeout-seconds 480"
         ),
         "dev stack startup",
     )
@@ -1171,144 +1409,50 @@ def test_ci_keeps_the_required_python_status_and_keeps_the_fix_pin_gate_off_it()
         "shared database migration",
     )
     # Dedicated kind runtime modules run through their own CI callers.
-    pytest_index = _single_step_index(
-        steps,
-        lambda step: step.get("id") == "pytest",
-        "normal Python suite",
-    )
-    pytest_step = steps[pytest_index]
-    pytest_script = _string(pytest_step, "run")
-    assert "${{" not in pytest_script
-    pytest_env = pytest_step.get("env")
-    assert isinstance(pytest_env, dict)
-    bindings = {}
-    for meaning, expression in {
-        "shard": "${{ matrix.shard }}",
-        "deselect": "${{ steps.python-runtime.outputs.pytest_deselect }}",
-        "scope": "${{ steps.python-runtime.outputs.pytest_scope }}",
-    }.items():
-        names = [name for name, value in pytest_env.items() if value == expression]
-        assert len(names) == 1, expression
-        bindings[meaning] = names[0]
-    runtime_exclusions = {("--ignore", module) for module in KIND_MODULES} | {
-        ("--deselect", ADMITTED_AGENT_SELECTOR.split("::", 1)[0]),
-        ("--ignore", "tools/factory-e2e/tests/test_c4_tracker_scope.py"),
-        ("--ignore", "examples/tests/test_sre_bot_observability_runtime.py"),
-        ("--ignore", "tools/factory-e2e/tests/test_c4_dry_run.py"),
-        ("--ignore", "tools/ci-retry-gate"),
-        ("--ignore", "tools/ci-workflow-paths"),
-        ("--ignore", "tools/ci-release-target-parity"),
-        ("--ignore", "tools/e2e-ci-selection"),
-        ("--ignore", "tools/helm-ci-gate"),
-        ("--ignore", "tools/fix-pin-ci"),
-        ("--ignore", "tools/p0-closes-ci"),
-        ("--ignore", "tools/runtime-assertion-gate"),
-        ("--ignore", "tools/dependency-audit-paths"),
-        ("--ignore", "tools/close-on-next"),
-    }
-    runtime_exclusions |= {
-        ("--ignore-glob", f"{path}/tests/*")
-        for option, path in runtime_exclusions
-        if option == "--ignore" and not path.endswith(".py")
-    }
-
-    def assert_full_suite(command: list[str], shard: int, deselect: str) -> None:
-        assert command[:3] == ["run", "pytest", "-q"]
-        if deselect:
-            assert command.count("--deselect") == 1
-            assert command[-2:] == ["--deselect", deselect]
-            command = command[:-2]
-        distribution = [
-            "-n",
-            "4",
-            "--dist",
-            "loadgroup",
-            "--ci-shard",
-            f"{shard}/6",
-            "--reruns",
-            "1",
-        ]
-        extra = command[3:]
-        assert extra[: len(distribution)] == distribution
-        arguments = iter(extra[len(distribution) :])
-        excluded = []
-        reporting = []
+    pytest_index, pytest_script, bindings = _shard_pytest_boundary(document)
+    # Run the unmodified Bash with a recording uv function at its command
+    # boundary, then hold every recorded argv to the full suite contract.
+    recorded = _recorded_pytest_commands(pytest_script, bindings)
+    for pytest_command, shard, deselect in recorded:
+        _assert_full_suite(pytest_command, shard, deselect)
+    # Every mutation the contract must refuse, checked against a real
+    # recorded shard 1 command: selection changes, an unsupported reporting
+    # flag (#2293 item 20), and the exclusion-reduction and option-swap
+    # controls below.
+    pytest_command, _, _ = recorded[0]
+    runtime_exclusions = _runtime_exclusions()
+    for mutation in (
+        ["--ignore", "apps/api/tests"],
+        ["--ignore=apps/api/tests"],
+        ["--ignore-glob=*"],
+        ["--deselect=apps/api/tests"],
+        ["--ci-shard-tiers", "6,6"],
+        ["--junitxml", "elsewhere/junit.xml"],
+        ["apps/api/tests/test_config.py"],
+        ["--durations-unsupported=30"],
+        list(sorted(runtime_exclusions)[0]),
+    ):
+        with pytest.raises(AssertionError):
+            _assert_full_suite([*pytest_command, *mutation], 1, "")
+    for missing_option, missing_path in runtime_exclusions:
+        reduced: list[str] = []
+        arguments = iter(pytest_command)
         for argument in arguments:
             if argument in {"--ignore", "--ignore-glob", "--deselect"}:
-                path = next(arguments, None)
-                assert path is not None, f"{argument} requires a path"
-                excluded.append((argument, path))
-            elif argument.startswith(("--ignore=", "--ignore-glob=", "--deselect=")):
-                option, path = argument.split("=", 1)
-                excluded.append((option, path))
-            else:
-                reporting.append(argument)
-        assert len(excluded) == len(runtime_exclusions) and set(excluded) == runtime_exclusions, (
-            "the Python suite must use exactly the required runtime and CI policy exclusions, "
-            f"got {excluded!r}"
-        )
-        report_chars = set("fEsxXpPaAR")
-        assert all(
-            argument.startswith("--durations")
-            or (
-                argument.startswith("-r")
-                and len(argument) > 2
-                and set(argument[2:]) <= report_chars
-            )
-            for argument in reporting
-        ), f"the full Python suite permits only reporting flags, got {command!r}"
-
-    # Run the unmodified Bash with a recording uv function at its command boundary.
-    for shard in range(1, 7):
-        for deselect in ("", "examples/tests/test_sre_bot_observability_runtime.py"):
-            environment = {
-                **os.environ,
-                "BASH_FUNC_uv%%": "() { printf '%s\\0' \"$@\"; }",
-                bindings["shard"]: str(shard),
-                bindings["deselect"]: deselect,
-                bindings["scope"]: "full",
-            }
-            result = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", pytest_script],
-                env=environment,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            assert result.returncode == 0, result.stdout + result.stderr
-            pytest_command = result.stdout.split("\0")
-            assert pytest_command.pop() == ""
-            assert_full_suite(pytest_command, shard, deselect)
-            if shard == 1 and not deselect:
-                for mutation in (
-                    ["--ignore", "apps/api/tests"],
-                    ["--ignore=apps/api/tests"],
-                    ["--ignore-glob=*"],
-                    ["--deselect=apps/api/tests"],
-                    ["apps/api/tests/test_config.py"],
-                    list(sorted(runtime_exclusions)[0]),
-                ):
-                    with pytest.raises(AssertionError):
-                        assert_full_suite([*pytest_command, *mutation], shard, deselect)
-                for missing_option, missing_path in runtime_exclusions:
-                    reduced: list[str] = []
-                    arguments = iter(pytest_command)
-                    for argument in arguments:
-                        if argument in {"--ignore", "--ignore-glob", "--deselect"}:
-                            path = next(arguments)
-                            if (argument, path) != (missing_option, missing_path):
-                                reduced.extend((argument, path))
-                        elif argument != f"{missing_option}={missing_path}":
-                            reduced.append(argument)
-                    with pytest.raises(AssertionError):
-                        assert_full_suite(reduced, shard, deselect)
-                    replaced = [
-                        *reduced,
-                        "--ignore" if missing_option == "--deselect" else "--deselect",
-                        missing_path,
-                    ]
-                    with pytest.raises(AssertionError):
-                        assert_full_suite(replaced, shard, deselect)
+                path = next(arguments)
+                if (argument, path) != (missing_option, missing_path):
+                    reduced.extend((argument, path))
+            elif argument != f"{missing_option}={missing_path}":
+                reduced.append(argument)
+        with pytest.raises(AssertionError):
+            _assert_full_suite(reduced, 1, "")
+        replaced = [
+            *reduced,
+            "--ignore" if missing_option == "--deselect" else "--deselect",
+            missing_path,
+        ]
+        with pytest.raises(AssertionError):
+            _assert_full_suite(replaced, 1, "")
     assert stack_index < migration_index < pytest_index
 
     # The half that keeps the win. Nothing about the gate may drift back into
@@ -1329,17 +1473,187 @@ def test_ci_keeps_the_required_python_status_and_keeps_the_fix_pin_gate_off_it()
         lambda step: "docker compose -f compose.dev.yaml logs" in _string(step, "run"),
         "failure stack diagnostic",
     )
-    diagnostic_if = _string(steps[diagnostic_index], "if")
+    diagnostic_if = _pull_request_condition(steps[diagnostic_index])
     assert "failure()" in diagnostic_if
     assert "steps.python-runtime.outputs.pytest == 'true'" in diagnostic_if
     assert pytest_index < diagnostic_index
+
+
+@pytest.mark.parametrize(
+    "reporting_argument",
+    [
+        pytest.param(CI_DURATIONS_ARGUMENT, id="the-committed-duration"),
+        pytest.param("--durations=10", id="another-supported-duration"),
+        pytest.param("--durations-min=30", id="supported-minimum-duration"),
+        pytest.param("--durations-min=0.5", id="supported-fractional-minimum"),
+        pytest.param("-rsR", id="supported-report-characters"),
+    ],
+)
+def test_ci_reporting_argument_contract_accepts_supported_reporting_arguments(
+    tmp_path: Path, reporting_argument: str
+) -> None:
+    """The contract keeps admitting every supported reporting form.
+
+    Each form reaches the validator through the real workflow reader and the
+    real full-shell recording, from an alternate artifact that differs from
+    the committed workflow by that one reporting token. #2293 item 20: fixing
+    the false green must not stop the contract admitting what it legitimately
+    admitted, including the committed ``--durations=25``.
+    """
+    workflow = _write_alternate_ci_workflow(tmp_path, reporting_argument)
+    _, pytest_script, bindings = _shard_pytest_boundary(_load_workflow(workflow))
+    for pytest_command, shard, deselect in _recorded_pytest_commands(pytest_script, bindings):
+        _assert_full_suite(pytest_command, shard, deselect)
+
+
+@pytest.mark.parametrize(
+    "reporting_argument",
+    [
+        pytest.param("--durations-unsupported=30", id="unknown-duration-suffix"),
+        pytest.param("--durations", id="duration-without-a-value"),
+        pytest.param("--durations=", id="empty-duration-value"),
+        pytest.param("--durations=bad", id="malformed-duration-integer"),
+        pytest.param("--durations-min", id="minimum-without-a-value"),
+        pytest.param("--durations-min=bad", id="malformed-minimum-number"),
+        pytest.param("--maxfail=1", id="a-pytest-option-that-is-no-reporting-flag"),
+    ],
+)
+def test_ci_reporting_argument_contract_rejects_unsupported_reporting_arguments(
+    tmp_path: Path, reporting_argument: str
+) -> None:
+    """Unknown suffixes, missing values and malformed numbers stay refused.
+
+    #2293 item 20: the prefix match reported exactly these green while the
+    pinned pytest parser exits 4 on the same flags. Each one still reaches the
+    validator through the real reader and the real full-shell recording, so
+    the rejection is the workflow command contract's, not a copied command's.
+    """
+    workflow = _write_alternate_ci_workflow(tmp_path, reporting_argument)
+    _, pytest_script, bindings = _shard_pytest_boundary(_load_workflow(workflow))
+    recorded = _recorded_pytest_commands(pytest_script, bindings)
+    assert recorded, "the pytest step must record a command"
+    for pytest_command, shard, deselect in recorded:
+        with pytest.raises(AssertionError, match="reporting"):
+            _assert_full_suite(pytest_command, shard, deselect)
+
+
+def _pinned_pytest_collects(argv_tail: list[str]) -> subprocess.CompletedProcess[str]:
+    """Parse one argv tail with the pinned pytest CLI, collecting no test.
+
+    Collect-only selects this test module and executes no test, so the exit
+    code is the parser's verdict on the arguments alone. The subprocess runs
+    the same interpreter and pinned pytest the suite runs, no other binary.
+    """
+    return subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", *argv_tail],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+
+
+@pytest.mark.parametrize(
+    ("reporting_argument", "parser_exit", "parser_error", "admitted"),
+    [
+        pytest.param("--durations=25", 0, "", True, id="supported-duration"),
+        pytest.param("--durations-min=30", 0, "", True, id="supported-minimum-duration"),
+        pytest.param("--durations-min=0.5", 0, "", True, id="supported-fractional-minimum"),
+        pytest.param("-rsR", 0, "", True, id="supported-report-characters"),
+        pytest.param(
+            "--maxfail=1",
+            0,
+            "",
+            False,
+            id="parser-accepted-but-no-reporting-flag",
+        ),
+        pytest.param(
+            "--durations-unsupported=30",
+            4,
+            "unrecognized arguments",
+            False,
+            id="unknown-duration-suffix",
+        ),
+        pytest.param(
+            "--durations=bad",
+            4,
+            "invalid int value",
+            False,
+            id="malformed-duration-integer",
+        ),
+        pytest.param(
+            "--durations-min=bad",
+            4,
+            "invalid float value",
+            False,
+            id="malformed-minimum-number",
+        ),
+        pytest.param(
+            "--durations=",
+            4,
+            "invalid int value",
+            False,
+            id="empty-duration-value",
+        ),
+    ],
+)
+def test_ci_reporting_argument_parser_agreement(
+    reporting_argument: str, parser_exit: int, parser_error: str, admitted: bool
+) -> None:
+    """The contract admits exactly the reporting forms the parser admits.
+
+    Every example runs through the pinned pytest CLI in a bounded collect-only
+    subprocess, and the same example must get the verdict the table pins: the
+    supported forms pass the parser and the contract both, the malformed ones
+    fail both. ``--maxfail`` is the control in the other direction: the parser
+    accepts it, and the contract must still refuse it, because a pytest option
+    is not a reporting flag. #2293 item 20: the prefix match disagreed with the
+    parser on every malformed form here.
+    """
+    completed = _pinned_pytest_collects([reporting_argument, str(TEST_MODULE)])
+    assert completed.returncode == parser_exit, completed.stdout + completed.stderr
+    if parser_error:
+        assert parser_error in completed.stderr, completed.stderr
+    assert _is_supported_reporting_argument(reporting_argument) is admitted, (
+        f"the contract must {'admit' if admitted else 'refuse'} {reporting_argument!r}, "
+        "in agreement with the pinned parser"
+    )
+
+
+def test_ci_reporting_argument_parser_agreement_rejects_a_valueless_duration() -> None:
+    """A ``--durations`` without its value is a usage error, not a flag.
+
+    The valueless form only parses as a trailing token, so it cannot ride the
+    parametrize list: the parser must see it after the selected module. The
+    contract must refuse it exactly as the parser does.
+    """
+    completed = _pinned_pytest_collects([str(TEST_MODULE), "--durations"])
+    assert completed.returncode == 4, completed.stdout + completed.stderr
+    assert "expected one argument" in completed.stderr, completed.stderr
+    assert _is_supported_reporting_argument("--durations") is False, (
+        "the contract must refuse a duration flag without its value"
+    )
+
+
+def _pull_request_condition(step: dict[str, Any]) -> str:
+    condition = _string(step, "if")
+    if condition == "github.event_name != 'merge_group'":
+        return ""
+    prefix = "${{ github.event_name != 'merge_group' && ("
+    if condition.startswith(prefix):
+        assert condition.endswith(") }}")
+        return condition.removeprefix(prefix).removesuffix(") }}")
+    return condition
 
 
 def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     """Everything the gate needs must be in the job that now runs it."""
     job, steps = _fix_pin_job()
     assert "needs" not in job, "the required fix pin check must not be skippable"
-    assert not _string(job, "if"), "the job must run for every configured pull request event"
+    assert not _pull_request_condition(job), (
+        "the job must run for every configured pull request event"
+    )
     trigger = _workflow_trigger(_load_workflow(FIX_PIN_WORKFLOW))["pull_request"]
     assert set(trigger["types"]) == {"opened", "synchronize", "reopened", "edited"}
 
@@ -1370,7 +1684,7 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
 
     probe = steps[probe_index]
     assert probe.get("id") == "fix-pin-curie"
-    assert not _string(probe, "if"), (
+    assert not _pull_request_condition(probe), (
         "the probe must run for every pull request, including bodies with no "
         "live selector; gating it on its own output would skip the decision"
     )
@@ -1380,6 +1694,7 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         "--event",
         "$GITHUB_EVENT_PATH",
         "--needs-curie",
+        "--with-stack-tier",
     ]
     assert '--event "$GITHUB_EVENT_PATH"' in _string(probe, "run")
 
@@ -1387,6 +1702,10 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     gate_environment = gate.get("env")
     assert isinstance(gate_environment, dict)
     assert gate_environment.get("CARGO_TARGET_DIR") == "${{ github.workspace }}/cli/target"
+    assert (
+        gate_environment.get("CURIE_CI_STACK_TIER")
+        == "${{ steps.fix-pin-curie.outputs.stack_tier }}"
+    )
     assert gate_environment.get("GH_TOKEN"), "the gate needs a token to read issue labels"
     assert shlex.split(_string(gate, "run")) == [
         "python3",
@@ -1411,7 +1730,7 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     helm_index = _single_step_index(
         steps,
         lambda step: (
-            _string(step, "uses") == "azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310"
+            _string(step, "uses") == "azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e"
             and (step.get("with") or {}).get("version") == "v3.16.4"
         ),
         "pinned Helm setup",
@@ -1422,10 +1741,10 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         "fix pin Cargo cache",
     )
     cache = steps[cache_index]
-    cache_action = "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6"
+    cache_action = "Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0"
     assert cache.get("name") == "Cargo cache"
     assert cache.get("uses") == cache_action
-    assert _string(cache, "if") == CARGO_NEEDED_GUARD
+    assert _pull_request_condition(cache) == CARGO_NEEDED_GUARD
     assert cache.get("with") == {
         "workspaces": "cli",
         "shared-key": "curie-cli-release",
@@ -1456,16 +1775,39 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
     # selector naming an integration test dials Postgres and Valkey through
     # `uv run pytest <selector>`, so the split job has to boot its own or those
     # selectors fail for the environment rather than for the pin.
+    install_uv_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Install uv",
+        "install uv",
+    )
+    install_uv_backoff_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Back off before retrying Install uv",
+        "install uv backoff",
+    )
+    install_uv_retry_index = _single_step_index(
+        steps,
+        lambda step: step.get("name") == "Install uv (retry)",
+        "install uv retry",
+    )
     sync_index = _single_step_index(
         steps,
         lambda step: _string(step, "run").strip() == "uv sync",
         "workspace sync",
     )
+    mirror_index = _single_step_index(
+        steps,
+        lambda step: (
+            _string(step, "run").strip() == "bash cli/scripts/configure-docker-hub-mirror.sh"
+        ),
+        "Docker Hub mirror setup",
+    )
     stack_index = _single_step_index(
         steps,
         lambda step: (
             _string(step, "run").strip()
-            == "python3 scripts/wait-for-langfuse.py --start --timeout-seconds 480"
+            == 'python3 scripts/wait-for-langfuse.py --start '
+            '--tier "$STACK_TIER" --timeout-seconds 480'
         ),
         "dev stack startup",
     )
@@ -1474,10 +1816,28 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: "uv run alembic upgrade head" in _string(step, "run"),
         "shared database migration",
     )
-    assert sync_index < probe_index
-    assert helm_index < stack_index < migration_index < gate_index
+    assert (
+        probe_index
+        < install_uv_index
+        < install_uv_backoff_index
+        < install_uv_retry_index
+        < sync_index
+        < migration_index
+    )
+    for index in (install_uv_index, install_uv_backoff_index, install_uv_retry_index, sync_index):
+        assert CARGO_NEEDED_GUARD in _pull_request_condition(steps[index]), (
+            "a body with no live selector never reaches the verifier, so it "
+            "must not pay for uv setup or workspace sync either"
+        )
+    mirror_condition = _pull_request_condition(steps[mirror_index])
+    assert STACK_NEEDED_GUARD in mirror_condition
+    assert KIND_NEEDED_GUARD in mirror_condition
+    assert helm_index < mirror_index < stack_index < migration_index < gate_index
+    stack_env = steps[stack_index].get("env")
+    assert isinstance(stack_env, dict)
+    assert stack_env.get("STACK_TIER") == "${{ steps.fix-pin-curie.outputs.stack_tier }}"
     for index in (stack_index, migration_index):
-        assert STACK_NEEDED_GUARD in _string(steps[index], "if"), (
+        assert STACK_NEEDED_GUARD in _pull_request_condition(steps[index]), (
             "a body with no live selector never reaches the verifier, so it "
             "must not pay for a compose stack either"
         )
@@ -1487,7 +1847,7 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: "compose.dev.yaml logs" in _string(step, "run"),
         "failure stack diagnostic",
     )
-    diagnostic_if = _string(steps[diagnostic_index], "if")
+    diagnostic_if = _pull_request_condition(steps[diagnostic_index])
     assert "failure()" in diagnostic_if
     assert STACK_NEEDED_GUARD in diagnostic_if
     assert gate_index < diagnostic_index
@@ -1497,29 +1857,32 @@ def test_the_fix_pin_job_is_required_and_carries_the_whole_gate() -> None:
         lambda step: _string(step, "run").strip() == "python3 scripts/wait-for-langfuse.py",
         "dev stack readiness",
     )
-    assert STACK_NEEDED_GUARD in _string(steps[readiness_index], "if")
+    readiness_if = _pull_request_condition(steps[readiness_index])
+    assert STACK_NEEDED_GUARD in readiness_if
+    assert FULL_STACK_TIER_GUARD in readiness_if
     assert stack_index < readiness_index < migration_index
     kind_index = _single_step_index(
         steps,
         lambda step: (
             _string(step, "uses").startswith("helm/kind-action@")
-            and _string(step, "if") == KIND_NEEDED_GUARD
+            and _pull_request_condition(step) == KIND_NEEDED_GUARD
         ),
         "kind tools installation for the isolated registration pin",
     )
     assert steps[kind_index]["with"]["install_only"] is True
-    assert probe_index < kind_index < gate_index
+    assert probe_index < mirror_index < kind_index < gate_index
     disk_index = _single_step_index(
         steps,
         lambda step: "/usr/local/lib/android" in _string(step, "run"),
         "disk reclaim for the four candidate images",
     )
-    assert _string(steps[disk_index], "if") == KIND_NEEDED_GUARD
-    assert probe_index < disk_index < kind_index
+    assert _pull_request_condition(steps[disk_index]) == KIND_NEEDED_GUARD
+    assert probe_index < mirror_index < disk_index < kind_index
 
 
 CARGO_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needed == 'true'"
 STACK_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_stack == 'true'"
+FULL_STACK_TIER_GUARD = "steps.fix-pin-curie.outputs.stack_tier == 'full'"
 KIND_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_kind == 'true'"
 FACTORY_UPGRADE_NEEDED_GUARD = "steps.fix-pin-curie.outputs.needs_factory_upgrade == 'true'"
 SUBSTRING_GUARD = "contains(github.event.pull_request.body, 'Fix pin:')"
@@ -1588,9 +1951,11 @@ def test_factory_upgrade_workflow_prepares_assets_before_verification() -> None:
     assert probe_index < prepare_index < download_index < gate_index
     for index in (prepare_index, download_index):
         step = steps[index]
-        assert _string(step, "if") == FACTORY_UPGRADE_NEEDED_GUARD
+        assert _pull_request_condition(step) == FACTORY_UPGRADE_NEEDED_GUARD
         assert step.get("continue-on-error", False) is False
-    assert not _string(steps[gate_index], "if"), "every declaration must reach the policy gate"
+    assert not _pull_request_condition(steps[gate_index]), (
+        "every declaration must reach the policy gate"
+    )
 
 
 def test_factory_upgrade_setup_exports_source_local_paths(tmp_path: Path) -> None:
@@ -1736,15 +2101,14 @@ def test_selector_tooling_builds_only_when_the_parser_would_invoke_curie() -> No
         (
             "pinned Helm setup",
             lambda step: (
-                _string(step, "uses") == "azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310"
+                _string(step, "uses") == "azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e"
             ),
         ),
     ):
         step = steps[_single_step_index(steps, predicate, description)]
-        condition = _string(step, "if")
-        # The workflow runs only for pull requests, so these steps need only
-        # the parser's answer.
-        assert not _string(job, "if"), f"{description} must run on edited pull requests"
+        condition = _pull_request_condition(step)
+        # On PR events, these steps still depend only on the parser's answer.
+        assert not _pull_request_condition(job), f"{description} must run on edited pull requests"
         assert CARGO_NEEDED_GUARD in condition, (
             f"{description} must build only when the parser says the binary "
             f"is needed: {condition!r}"
@@ -1758,11 +2122,11 @@ def test_selector_tooling_builds_only_when_the_parser_would_invoke_curie() -> No
     # would turn the "closes a bug with no declaration" rejection into a
     # skipped step.
     gate = steps[_single_step_index(steps, _is_fix_pin_gate, "fix pin caller")]
-    assert CARGO_NEEDED_GUARD not in _string(gate, "if"), (
+    assert CARGO_NEEDED_GUARD not in _pull_request_condition(gate), (
         "the gate must still run for a body with no declaration, or the "
         "bug-without-declaration rejection can never fire"
     )
-    assert SUBSTRING_GUARD not in _string(gate, "if")
+    assert SUBSTRING_GUARD not in _pull_request_condition(gate)
 
 
 def test_default_template_body_does_not_need_curie(tmp_path: Path) -> None:
@@ -1869,7 +2233,7 @@ def test_needs_curie_fails_closed_without_github_output(tmp_path: Path) -> None:
         (f"Fix pin: {VALID_SELECTOR}", True, True, False, False),
         (f"Fix pin: {FACTORY_SELECTOR}", True, True, False, False),
         (f"Fix pin: {LOCAL_SELECTOR}", True, True, False, False),
-        (f"Fix pin: {CHART_SELECTOR}", True, True, False, False),
+        (f"Fix pin: {CHART_SELECTOR}", True, False, False, False),
         (f"Fix pin: {NOTES_RELEASE_TARGET_SELECTOR}", True, False, True, False),
         (
             "Fix pin: charts/curie/ci/notes-release-target-extra-assertions.sh",
@@ -1885,7 +2249,7 @@ def test_needs_curie_fails_closed_without_github_output(tmp_path: Path) -> None:
             False,
             False,
         ),
-        ("Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins", True, True, False, False),
+        ("Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins", True, False, False, False),
         (
             "Fix pin: tools/factory-e2e/tests/test_c4_initial_binding_extra.py::test_example",
             True,
@@ -1974,6 +2338,407 @@ def test_probe_selects_infrastructure_from_the_parsed_pin(
     }
     assert _probe_outputs(tmp_path) == expected
     assert dict(line.split("=", 1) for line in completed.stdout.splitlines()) == expected
+
+
+@pytest.mark.parametrize(
+    ("body", "needed", "stack", "kind", "factory_upgrade", "stack_tier"),
+    [
+        pytest.param(
+            "Fix pin: cli/tests/verify_fix_pin.rs::ci_gate_pins",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="rust-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/chat_enqueue.rs::xadd_lands_the_exact_seam_shape_on_real_valkey",
+            True,
+            True,
+            False,
+            False,
+            "core",
+            id="rust-valkey-pin",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/resume_wait.rs::"
+            "await_resume_times_out_when_the_approval_is_never_resolved",
+            True,
+            True,
+            False,
+            False,
+            "core",
+            id="rust-resume-valkey-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {CHART_SELECTOR}",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="helm-render-script-pin",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/runtime/connector-apply-race-runtime.sh",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="helm-runtime-provision-kind-pin",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/automatic-thread-isolation.sh",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="helm-kind-create-pin",
+        ),
+        pytest.param(
+            "Fix pin: packages/aci-protocol/tests/test_conformance.py::test_example",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-package-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: runner/tests/test_approval.py::test_example",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-runner-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/worker/tests/test_thread_reset_vector.py::"
+            "test_thread_reset_keys_match_the_frozen_vector",
+            True,
+            False,
+            False,
+            False,
+            "",
+            id="python-worker-unit-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_agents.py::test_create_agent",
+            True,
+            True,
+            False,
+            False,
+            "storage",
+            id="python-api-storage-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_github_review_pending_outbox.py::"
+            "test_review_enqueue_span_uses_the_canonical_stored_parent",
+            True,
+            True,
+            False,
+            False,
+            "storage",
+            id="python-transitive-helper-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/api/tests/test_langfuse_integration.py::test_example",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="python-langfuse-full-integration-pin",
+        ),
+        pytest.param(
+            "Fix pin: apps/worker/tests/kernel/test_consumer.py::"
+            "test_consumes_stream_entry_end_to_end_and_acks",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="python-kernel-full-integration-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {INITIAL_BINDING_SELECTOR}",
+            True,
+            False,
+            True,
+            False,
+            "",
+            id="kind-initial-binding-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {FACTORY_UPGRADE_SELECTOR}",
+            True,
+            False,
+            True,
+            True,
+            "",
+            id="kind-factory-upgrade-pin",
+        ),
+        pytest.param(
+            f"Fix pin: {VALID_SELECTOR}",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-python-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: cli/tests/does_not_exist.rs::test_missing",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-rust-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: charts/curie/ci/does-not-exist.sh",
+            True,
+            True,
+            False,
+            False,
+            "full",
+            id="missing-chart-file-fails-closed",
+        ),
+        pytest.param(
+            "Fix pin: n/a - docs only",
+            False,
+            False,
+            False,
+            False,
+            "",
+            id="not-applicable-needs-nothing",
+        ),
+    ],
+)
+def test_probe_with_stack_tier_classifies_real_selectors(
+    tmp_path: Path,
+    body: str,
+    needed: bool,
+    stack: bool,
+    kind: bool,
+    factory_upgrade: bool,
+    stack_tier: str,
+) -> None:
+    completed = _run_needs_curie(tmp_path, body, with_stack_tier=True)
+    assert completed.returncode == 0, completed.stderr
+    expected = {
+        "needed": str(needed).lower(),
+        "needs_stack": str(stack).lower(),
+        "needs_kind": str(kind).lower(),
+        "needs_factory_upgrade": str(factory_upgrade).lower(),
+        "stack_tier": stack_tier,
+    }
+    assert _probe_outputs(tmp_path, with_stack_tier=True) == expected
+    assert dict(line.split("=", 1) for line in completed.stdout.splitlines()) == expected
+
+
+@pytest.mark.parametrize(
+    ("files", "selector", "expected_stack", "expected_kind", "expected_tier"),
+    [
+        pytest.param(
+            {"apps/api/tests/test_unit.py": "def test_pure():\n    assert 1 + 1 == 2\n"},
+            "apps/api/tests/test_unit.py::test_pure",
+            False,
+            False,
+            "",
+            id="pure-python-unit",
+        ),
+        pytest.param(
+            {"apps/api/tests/test_broken.py": "def test_broken(:\n"},
+            "apps/api/tests/test_broken.py::test_broken",
+            True,
+            False,
+            "full",
+            id="unparseable-python-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/test_dynamic.py": (
+                    "import importlib\n\n"
+                    "def test_dynamic():\n"
+                    "    importlib.import_module('curie_api.db')\n"
+                ),
+            },
+            "apps/api/tests/test_dynamic.py::test_dynamic",
+            True,
+            False,
+            "full",
+            id="dynamic-import-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/helper_db.py": (
+                    "import asyncpg\n\ndef connect():\n    return asyncpg\n"
+                ),
+                "apps/api/tests/test_via_helper.py": (
+                    "from helper_db import connect\n\n"
+                    "def test_via_helper():\n"
+                    "    assert connect() is not None\n"
+                ),
+            },
+            "apps/api/tests/test_via_helper.py::test_via_helper",
+            True,
+            False,
+            "full",
+            id="transitive-local-helper-uses-stack",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport redis\n\n"
+                    "@pytest.fixture\n"
+                    "def custom_cache():\n"
+                    "    return redis.Redis()\n"
+                ),
+                "apps/api/tests/test_custom_fixture.py": (
+                    "def test_uses_custom(custom_cache):\n    assert custom_cache is not None\n"
+                ),
+            },
+            "apps/api/tests/test_custom_fixture.py::test_uses_custom",
+            True,
+            False,
+            "full",
+            id="dynamic-conftest-stack-fixture-detected",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport asyncpg\n\n"
+                    "@pytest.fixture(autouse=True)\n"
+                    "def auto_db():\n"
+                    "    return asyncpg\n"
+                ),
+                "apps/api/tests/test_under_autouse.py": "def test_pure():\n    assert True\n",
+            },
+            "apps/api/tests/test_under_autouse.py::test_pure",
+            True,
+            False,
+            "full",
+            id="autouse-stack-conftest-fixture-fails-closed",
+        ),
+        pytest.param(
+            {
+                "apps/api/tests/conftest.py": (
+                    "import pytest\nimport asyncpg\n\n"
+                    "@pytest.fixture(autouse=True)\n"
+                    "def auto_pure():\n"
+                    "    return 'in-memory'\n\n"
+                    "@pytest.fixture\n"
+                    "def opt_in_db():\n"
+                    "    return asyncpg\n"
+                ),
+                "apps/api/tests/test_pure_under_mixed_conftest.py": (
+                    "def test_pure():\n    assert True\n"
+                ),
+            },
+            "apps/api/tests/test_pure_under_mixed_conftest.py::test_pure",
+            False,
+            False,
+            "",
+            id="pure-autouse-conftest-with-opt-in-db-stays-stack-free",
+        ),
+        pytest.param(
+            {
+                "charts/curie/ci/live-compose.sh": (
+                    "#!/usr/bin/env bash\ndocker compose -f compose.dev.yaml up -d\n"
+                ),
+            },
+            "charts/curie/ci/live-compose.sh",
+            True,
+            False,
+            "full",
+            id="chart-script-compose-up-fails-closed",
+        ),
+        pytest.param(
+            {
+                "charts/curie/ci/runtime/kind-pin.sh": (
+                    "#!/usr/bin/env bash\n# fix-pin-provision: kind-calico\necho ok\n"
+                ),
+            },
+            "charts/curie/ci/runtime/kind-pin.sh",
+            False,
+            True,
+            "",
+            id="chart-script-provision-header-needs-kind",
+        ),
+        pytest.param(
+            {
+                "cli/tests/unit_only.rs": "#[test]\nfn pure_check() { assert_eq!(1, 1); }\n",
+            },
+            "cli/tests/unit_only.rs::pure_check",
+            False,
+            False,
+            "",
+            id="synthetic-rust-unit-pin",
+        ),
+        pytest.param(
+            {
+                "cli/tests/valkey_only.rs": (
+                    "async fn test_stream() { let _ = support::valkey_or_skip(\"t\").await; }\n"
+                ),
+            },
+            "cli/tests/valkey_only.rs::test_stream",
+            True,
+            False,
+            "core",
+            id="synthetic-rust-valkey-pin",
+        ),
+        pytest.param(
+            {
+                "cli/tests/langfuse_cli.rs": (
+                    "fn test_lf() { let _ = std::env::var(\"TEST_LANGFUSE_HOST\"); }\n"
+                ),
+            },
+            "cli/tests/langfuse_cli.rs::test_lf",
+            True,
+            False,
+            "full",
+            id="synthetic-rust-langfuse-pin",
+        ),
+    ],
+)
+def test_probe_fail_closed_and_synthetic_repo_classification(
+    tmp_path: Path,
+    files: dict[str, str],
+    selector: str,
+    expected_stack: bool,
+    expected_kind: bool,
+    expected_tier: str,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checker = checkout / "tools" / "fix-pin-ci" / "check.py"
+    checker.parent.mkdir(parents=True)
+    shutil.copy2(CHECKER, checker)
+    for relative, content in files.items():
+        destination = checkout / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(content, encoding="utf-8")
+
+    completed = _run_needs_curie(
+        tmp_path,
+        f"Fix pin: {selector}\n",
+        with_stack_tier=True,
+        checker=checker,
+        cwd=checkout,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert _probe_outputs(tmp_path, with_stack_tier=True) == {
+        "needed": "true",
+        "needs_stack": str(expected_stack).lower(),
+        "needs_kind": str(expected_kind).lower(),
+        "needs_factory_upgrade": "false",
+        "stack_tier": expected_tier,
+    }
 
 
 def test_pull_request_template_documents_the_required_declaration() -> None:
@@ -2174,275 +2939,35 @@ def test_missing_gh_fails_closed_without_calling_curie(tmp_path: Path) -> None:
     assert not call_log.exists(), "an unavailable label API must not open the gate"
 
 
-def test_unit_pin_for_a_found_live_issue_fails_without_a_waiver(tmp_path: Path) -> None:
-    """A unit selector cannot pin a defect found on a live surface (#2243)."""
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "found:live" in completed.stderr, shown
-    assert "unit" in completed.stderr, shown
-    assert "Fix pin waiver:" in completed.stderr, shown
-    assert not call_log.exists(), "a pin below the discovery surface must not reach curie"
-
-
-def test_unit_pin_for_a_found_live_issue_passes_with_a_waiver(tmp_path: Path) -> None:
-    """The explicit waiver is the only way a below-surface pin may proceed."""
-    completed, call_log = _run_checker(
-        tmp_path,
-        (
-            f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n"
-            "Fix pin waiver: live retest is manual; the unit pin covers the regression\n"
-        ),
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert json.loads(call_log.read_text(encoding="utf-8")) == [
-        "dev",
-        "verify-fix-pin",
-        "HEAD",
-        VALID_SELECTOR,
-    ]
-
-
-def test_live_pin_for_a_found_live_issue_passes_without_a_waiver(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {LIVE_SELECTOR}\n",
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert json.loads(call_log.read_text(encoding="utf-8")) == [
-        "dev",
-        "verify-fix-pin",
-        "HEAD",
-        LIVE_SELECTOR,
-    ]
-
-
-def test_helm_render_pin_for_a_found_live_issue_fails_without_a_waiver(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "labels", [FOUND_UNIT_LABELS, FOUND_LOCAL_LABELS, FOUND_CLUSTER_LABELS, FOUND_LIVE_LABELS]
+)
+@pytest.mark.parametrize(
+    "selector", [VALID_SELECTOR, LOCAL_SELECTOR, LIVE_SELECTOR, CHART_SELECTOR]
+)
+def test_reproducing_pin_is_verified_regardless_of_discovery_tier(
+    tmp_path: Path, labels: str, selector: str
 ) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {CHART_SELECTOR}\n",
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "found:live" in completed.stderr, shown
-    assert "cluster" in completed.stderr, shown
-    assert not call_log.exists(), "a helm-render pin must not pass for a live-found issue"
-
-
-def test_unit_pin_for_a_found_unit_issue_passes_without_a_waiver(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=FOUND_UNIT_LABELS,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert call_log.exists(), "an at-surface pin must still be verified"
-
-
-def test_unit_pin_for_a_found_local_issue_fails_without_a_waiver(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=FOUND_LOCAL_LABELS,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "found:local" in completed.stderr, shown
-    assert not call_log.exists(), "a unit pin must not pass for a local-found issue"
-
-
-@pytest.mark.parametrize("gh_labels", [FOUND_UNIT_LABELS, FOUND_LOCAL_LABELS])
-def test_local_pin_satisfies_unit_and_local_discovery_surfaces(
-    tmp_path: Path, gh_labels: str
-) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {LOCAL_SELECTOR}\n",
-        gh_labels=gh_labels,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert call_log.exists(), "an at surface local pin must be verified"
-
-
-@pytest.mark.parametrize("gh_labels", [FOUND_CLUSTER_LABELS, FOUND_LIVE_LABELS])
-def test_local_pin_refuses_cluster_and_live_discovery_surfaces_without_a_waiver(
-    tmp_path: Path, gh_labels: str
-) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {LOCAL_SELECTOR}\n",
-        gh_labels=gh_labels,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "local" in completed.stderr, shown
-    assert not call_log.exists(), "a below surface local pin must not reach curie"
-
-
-def test_local_test_live_filename_is_still_a_local_pin(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {LOCAL_LIVE_SELECTOR}\n",
-        gh_labels=FOUND_CLUSTER_LABELS,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "is a local pin" in completed.stderr, shown
-    assert not call_log.exists(), "a local path named test_live remains below cluster"
-
-
-def test_helm_render_pin_for_a_found_cluster_issue_passes_without_a_waiver(
-    tmp_path: Path,
-) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {CHART_SELECTOR}\n",
-        gh_labels=FOUND_CLUSTER_LABELS,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert json.loads(call_log.read_text(encoding="utf-8")) == [
-        "dev",
-        "verify-fix-pin",
-        "HEAD",
-        CHART_SELECTOR,
-    ]
-
-
-def test_nested_chart_runtime_selector_meets_the_cluster_floor(tmp_path: Path) -> None:
-    """charts/curie/ci/runtime/ scripts are cluster pins like top-level ones (#4367)."""
-    selector = "charts/curie/ci/runtime/workspace-dependency-diagnostic-runtime.sh"
     completed, call_log = _run_checker(
         tmp_path,
         f"Closes #12\n\nFix pin: {selector}\n",
-        gh_labels=FOUND_CLUSTER_LABELS,
+        gh_labels=labels,
     )
-
     assert completed.returncode == 0, completed.stderr
     assert json.loads(call_log.read_text(encoding="utf-8")) == [
-        "dev",
-        "verify-fix-pin",
-        "HEAD",
-        selector,
+        "dev", "verify-fix-pin", "HEAD", selector,
     ]
 
 
-def test_unlabeled_bug_with_a_unit_pin_keeps_no_tier_floor(tmp_path: Path) -> None:
-    """Existing bugs without a found:* label keep the pre-#2243 behaviour."""
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=BUG_LABELS,
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert call_log.exists(), "an unlabeled bug must still verify a declared selector"
-
-
-def test_waiver_without_a_reason_fails_closed_without_calling_curie(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\nFix pin waiver:\n",
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-
-    assert completed.returncode != 0, f"{completed.stdout}\n{completed.stderr}"
-    assert "Fix pin waiver" in completed.stderr
-    assert not call_log.exists(), "an unexplained waiver must not reach curie"
-
-
-def test_duplicate_waiver_lines_fail_closed_without_calling_curie(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        (
-            f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n"
-            "Fix pin waiver: first\n"
-            "Fix pin waiver: second\n"
-        ),
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-
-    assert completed.returncode != 0, f"{completed.stdout}\n{completed.stderr}"
-    assert "Fix pin waiver" in completed.stderr
-    assert not call_log.exists(), "duplicate waivers must not reach curie"
-
-
-def test_pin_tier_comes_from_selector_location_not_from_prose(tmp_path: Path) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        (f"Closes #12\n\nThis pin is a live Slack test.\nFix pin: {VALID_SELECTOR}\n"),
-        gh_labels=FOUND_LIVE_LABELS,
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "unit" in completed.stderr, shown
-    assert not call_log.exists(), "prose claiming a higher tier must not raise the pin"
-
-
-def test_found_live_in_the_issue_body_without_the_label_still_raises_the_floor(
-    tmp_path: Path,
-) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=BUG_LABELS,
-        gh_body="### Discovery surface\n\nfound:live\n",
-    )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "found:live" in completed.stderr, shown
-    assert not call_log.exists()
-
-
-def test_found_live_mentioned_in_issue_prose_does_not_raise_the_floor(
-    tmp_path: Path,
-) -> None:
-    completed, call_log = _run_checker(
-        tmp_path,
-        f"Closes #12\n\nFix pin: {VALID_SELECTOR}\n",
-        gh_labels=BUG_LABELS,
-        gh_body=(
-            "### Discovery surface\n\nfound:unit\n\n"
-            "### What happened\n\nThis was not found:live; it failed in pytest.\n"
-        ),
-    )
-
-    assert completed.returncode == 0, completed.stderr
-    assert call_log.exists(), "narrative found:* mentions must not raise the floor"
-
-
-def test_strictest_found_label_across_closed_bugs_is_the_floor(tmp_path: Path) -> None:
-    """A fake gh returns one label list; the gate must still fail on found:live."""
+def test_issue_discovery_field_does_not_require_a_higher_pin(tmp_path: Path) -> None:
     completed, call_log = _run_checker(
         tmp_path,
         f"Closes #12, #13\n\nFix pin: {VALID_SELECTOR}\n",
         gh_labels='["bug", "found:unit", "found:live"]',
+        gh_body="### Discovery surface\n\nfound:live\n",
     )
-    shown = f"{completed.stdout}\n{completed.stderr}"
-
-    assert completed.returncode != 0, shown
-    assert "found:live" in completed.stderr, shown
-    assert not call_log.exists()
+    assert completed.returncode == 0, completed.stderr
+    assert call_log.exists()
 
 
 def test_python_suite_collects_the_fix_pin_gate_tests() -> None:
@@ -2456,10 +2981,6 @@ def test_bug_report_template_records_the_discovery_surface() -> None:
         assert label in template, f"bug template must name {label}"
 
 
-def test_pull_request_template_documents_the_tier_waiver() -> None:
-    template = PR_TEMPLATE.read_text(encoding="utf-8")
-    assert "Fix pin waiver: <reason>" in template
-    assert "found:live" in template
 
 
 MAIN_MILESTONE = "v0.8.5"

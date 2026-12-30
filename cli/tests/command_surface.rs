@@ -536,6 +536,24 @@ fn process_dev_help_lists_cluster_upgrade_matrix() {
 }
 
 #[test]
+fn process_regenerate_voice_fixtures_requires_a_source_checkout() {
+    let outside_checkout = tempfile::tempdir().expect("create an empty directory");
+    let output = Command::new(bin())
+        .current_dir(outside_checkout.path())
+        .env("KUBECONFIG", "/dev/null")
+        .args(["--json", "dev", "regenerate-voice-fixtures", "--check"])
+        .output()
+        .expect("run curie dev regenerate-voice-fixtures");
+    assert_eq!(output.status.code(), Some(2), "{}", output_text(&output));
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("usage error is a JSON object");
+    assert_eq!(
+        report["fix"],
+        "Run `curie dev regenerate-voice-fixtures` from a Curie source checkout."
+    );
+}
+
+#[test]
 fn process_dev_e2e_ci_selection_delegates_path_selection() {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -868,10 +886,25 @@ fn agent_target_verbs_expose_the_same_flags_on_both_tiers() {
         let extra: Vec<_> = cluster.iter().filter(|f| !local.contains(*f)).collect();
         let mut extra: Vec<&str> = extra.iter().map(|f| f.as_str()).collect();
         extra.sort_unstable();
+        let mut expected = vec!["--context", "--namespace", "--release"];
+        if verb == "memory" {
+            // The learned rule flags are cluster only: no session login exists locally (#5797).
+            expected.extend([
+                "--accept",
+                "--agent-scope",
+                "--expected-version",
+                "--reject",
+                "--remove",
+                "--rule-state",
+                "--rules",
+                "--scope-key",
+                "--session-file",
+            ]);
+        }
+        expected.sort_unstable();
         assert_eq!(
-            extra,
-            ["--context", "--namespace", "--release"],
-            "cluster {verb} should add exactly --context/--namespace/--release"
+            extra, expected,
+            "cluster {verb} should add exactly {expected:?}"
         );
     }
 }

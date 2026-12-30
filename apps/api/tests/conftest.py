@@ -8,6 +8,8 @@ of main and reddened another lane's suite. Integration tests still run against a
 real Postgres (and real Valkey/Langfuse); nothing here mocks them.
 """
 
+from __future__ import annotations
+
 import asyncio
 import os
 import secrets
@@ -20,24 +22,71 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-import asyncpg
 import pytest
-import redis
-from alembic import command
-from botocore.exceptions import (
-    ConnectionClosedError,
-    ConnectTimeoutError,
-    EndpointConnectionError,
-    ReadTimeoutError,
-)
 from curie_api.config import get_settings
-from curie_api.main import create_app
-from curie_test_support.valkey import connect_or_skip
-from fastapi.testclient import TestClient
-from sqlalchemy import make_url
-from sqlalchemy.engine import URL
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.sql import text
+
+# Deferred to first db-touching fixture use (see _lazy_db_imports):
+# asyncpg, redis, alembic.command, botocore exceptions, curie_api.main,
+# curie_test_support.valkey, fastapi TestClient, sqlalchemy helpers.
+# Pure unit tests in this directory never request a db fixture, so a worker
+# holding only those tests must not pay this import graph at collection.
+asyncpg: Any = None
+redis: Any = None
+command: Any = None
+ConnectionClosedError = ConnectTimeoutError = EndpointConnectionError = ReadTimeoutError = ()  # type: ignore[assignment]
+create_app: Any = None
+connect_or_skip: Any = None
+TestClient: Any = None
+make_url: Any = None
+URL: Any = None
+DBAPIError: Any = None
+AsyncEngine: Any = None
+create_async_engine: Any = None
+NullPool: Any = None
+text: Any = None
+_db_imports_done = False
+
+
+def _lazy_db_imports() -> None:
+    global _db_imports_done, asyncpg, redis, command, create_app
+    global connect_or_skip, TestClient, make_url, URL, DBAPIError, AsyncEngine
+    global create_async_engine, NullPool, text
+    global ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
+    if _db_imports_done:
+        return
+    import asyncpg as _asyncpg
+    import redis as _redis
+    from alembic import command as _command
+    from botocore.exceptions import (
+        ConnectionClosedError as _CCE,
+    )
+    from botocore.exceptions import (
+        ConnectTimeoutError as _CTE,
+    )
+    from botocore.exceptions import (
+        EndpointConnectionError as _ECE,
+    )
+    from botocore.exceptions import (
+        ReadTimeoutError as _RTE,
+    )
+    from curie_api.main import create_app as _create_app
+    from curie_test_support.valkey import connect_or_skip as _connect_or_skip
+    from fastapi.testclient import TestClient as _TestClient
+    from sqlalchemy import make_url as _make_url
+    from sqlalchemy.engine import URL as _URL
+    from sqlalchemy.exc import DBAPIError as _DBAPIError
+    from sqlalchemy.ext.asyncio import AsyncEngine as _AsyncEngine
+    from sqlalchemy.ext.asyncio import create_async_engine as _create_engine
+    from sqlalchemy.pool import NullPool as _NullPool
+    from sqlalchemy.sql import text as _text
+
+    asyncpg, redis, command = _asyncpg, _redis, _command
+    ConnectionClosedError, ConnectTimeoutError = _CCE, _CTE
+    EndpointConnectionError, ReadTimeoutError = _ECE, _RTE
+    create_app, connect_or_skip, TestClient = _create_app, _connect_or_skip, _TestClient
+    make_url, URL, DBAPIError, AsyncEngine = _make_url, _URL, _DBAPIError, _AsyncEngine
+    create_async_engine, NullPool, text = _create_engine, _NullPool, _text
+    _db_imports_done = True
 
 # Test modules import shared helpers from this directory; see _migration_support.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -45,13 +94,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 # keep pytest's assertion detail for them.
 pytest.register_assert_rewrite("forge_fakes")
 
-from _migration_support import (  # noqa: E402
-    IsolatedMigrationDb,
-    MigrationTemplates,
-    admin_execute,
-    alembic_config,
-    render_url,
+from identity_fence_support import (  # noqa: E402
+    fence_key_for_worker,
+    installed_fence_key,
 )
+
+# Deferred: _migration_support imports asyncpg/alembic/sqlalchemy at module
+# level, which pure unit tests here never touch. Bound on first db-fixture use.
+_migration_support: Any = None
+
+
+def _ms() -> Any:
+    global _migration_support
+    if _migration_support is None:
+        import _migration_support as _m
+
+        _migration_support = _m
+    return _migration_support
+
+
+@pytest.fixture(scope="session")
+def identity_fence_key(testrun_uid: str, worker_id: str) -> str:
+    """@spec IDENTITY-WRITER-LIFETIME-V1-10."""
+    return fence_key_for_worker(testrun_uid, worker_id)
+
+
+@pytest.fixture(autouse=True)
+def identity_fence_backend(identity_fence_key: str) -> Iterator[str]:
+    """@spec IDENTITY-WRITER-LIFETIME-V1-10."""
+    with installed_fence_key(identity_fence_key):
+        yield identity_fence_key
+
 
 # The object-store credential the suite talks to compose's RustFS with. The code
 # default in `curie_api.config` is deliberately empty so that omitting these
@@ -66,10 +139,25 @@ os.environ.setdefault("S3_SECRET_KEY", "rustfssecret")
 # Production enables the work-item reconciler. Suite create_app() must not:
 # a 5s pass races TRUNCATE on the shared engine. Loop tests construct it.
 os.environ.setdefault("CURIE_WORK_ITEM_RECONCILER_ENABLED", "false")
+# The learned rule settlement sweep has no off switch; its first sweep waits one
+# interval, so a suite app's never runs. Its tests drive start_rule_settlement.
+os.environ.setdefault("MEMORY_RULE_SETTLEMENT_INTERVAL_S", "86400")
 # The deploy notice outbox reconciler likewise: its 5s pass holds pooled
 # connections from the TestClient's loop, which a test driving the same app
 # from its own loop then receives (#1331). Its tests call reconcile_once.
 os.environ.setdefault("CURIE_DEPLOY_NOTICE_RECONCILER_ENABLED", "false")
+# The expiry sweeper, dead-letter watcher, UI evidence reconciler and DB pool
+# watch are idle background loops whose dedicated tests override their intervals
+# or invoke their pass functions directly. Turning them off by default avoids
+# starting and cancelling extra tasks (and eager Valkey/pool-watch startup work)
+# on every function-scoped TestClient(create_app()) lifespan.
+os.environ.setdefault("APPROVAL_SWEEP_INTERVAL_S", "0")
+os.environ.setdefault("DEAD_LETTER_WATCH_INTERVAL_S", "0")
+os.environ.setdefault("UI_EVIDENCE_RECONCILE_INTERVAL_S", "0")
+os.environ.setdefault("DB_POOL_WATCH_INTERVAL_SECONDS", "0")
+# The suite's create_app() is one process with no pod template to compare, which
+# the personal rollout hold (#5377) treats as held. Its tests turn it back on.
+os.environ.setdefault("CURIE_PERSONAL_ROLLOUT_HOLD", "false")
 get_settings.cache_clear()
 # A dedicated placeholder attester key for authenticated chat approval tests.
 # It is intentionally distinct from the platform key: sharing those keys would
@@ -157,6 +245,7 @@ async def _drop(base: URL, run_db: str) -> None:
 
 @pytest.fixture(scope="session")
 def _disposable_db() -> Any:
+    _lazy_db_imports()
     # Not autouse: pure unit tests (no client/db fixtures) still run without a
     # database. Any db-touching fixture (client, migrated, clean_db) pulls this
     # in, which sets DATABASE_URL before the app engine or alembic is created.
@@ -173,8 +262,15 @@ def _disposable_db() -> Any:
     get_settings.cache_clear()
     try:
         # Inside the try so a failed migration still drops the run's database.
-        command.upgrade(alembic_config(), "head")
-        yield run_db
+        command.upgrade(_ms().alembic_config(), "head")
+        truncate_session = _TruncateSession(os.environ["DATABASE_URL"])
+        global _ACTIVE_TRUNCATE_SESSION
+        _ACTIVE_TRUNCATE_SESSION = truncate_session
+        try:
+            yield run_db
+        finally:
+            _ACTIVE_TRUNCATE_SESSION = None
+            truncate_session.close()
     finally:
         asyncio.run(_drop(base, run_db))
         os.environ.pop("DATABASE_URL", None)
@@ -186,31 +282,93 @@ def migrated(_disposable_db: Any) -> None:
     """The disposable DB is created and migrated by _disposable_db."""
 
 
-async def _truncate() -> None:
-    engine = create_async_engine(get_settings().database_url)
+def _truncate_sql() -> Any:
+    _lazy_db_imports()
+    return text(
+    "TRUNCATE curie.execution_requests, curie.work_items, "
+    "curie.deploy_notice_outbox, "
+    "curie.approvals, curie.deployments, "
+    "curie.agent_versions, curie.agents, "
+    "curie.console_sessions, curie.github_review_deliveries, "
+    "curie.factory_poll_cursors, curie.tenant_identity_providers, "
+    "curie.factory_facts_requests, "
+    "curie.personal_claude_enrollments, "
+    "curie.personal_claude_custody CASCADE"
+    )
+
+
+_TRUNCATE_SQL: Any = None
+
+
+async def _truncate_once(url: str) -> None:
+    _lazy_db_imports()
+    engine = create_async_engine(url, poolclass=NullPool)
     try:
         async with engine.begin() as conn:
-            await conn.execute(
-                text(
-                    "TRUNCATE curie.execution_requests, curie.work_items, "
-                    "curie.deploy_notice_outbox, "
-                    "curie.approvals, curie.deployments, "
-                    "curie.agent_versions, curie.agents, "
-                    "curie.console_sessions, curie.github_review_deliveries, "
-                    "curie.factory_poll_cursors CASCADE"
-                )
-            )
+            await conn.execute(_truncate_sql())
     finally:
         await engine.dispose()
 
 
+async def _truncate() -> None:
+    await _truncate_once(get_settings().database_url)
+
+
+class _TruncateSession:
+    """Worker-scoped event loop and single-connection engine for clean_db.
+
+    Reuses one asyncpg connection across tests in the worker instead of opening
+    and tearing down a fresh SQLAlchemy engine and TCP connection on every test.
+    Falls back to a disposable NullPool engine if a test temporarily changes
+    DATABASE_URL away from the worker's disposable database.
+    """
+
+    def __init__(self, url: str) -> None:
+        _lazy_db_imports()
+        self._url = url
+        self._runner = asyncio.Runner()
+        self._engine: AsyncEngine = create_async_engine(
+            url, pool_size=1, max_overflow=0
+        )
+
+    async def _run_truncate(self) -> None:
+        try:
+            async with self._engine.begin() as conn:
+                await conn.execute(_truncate_sql())
+        except (DBAPIError, asyncpg.PostgresConnectionError, OSError):
+            await self._engine.dispose()
+            async with self._engine.begin() as conn:
+                await conn.execute(_truncate_sql())
+
+    def truncate(self) -> None:
+        current_url = get_settings().database_url
+        if current_url != self._url:
+            self._runner.run(_truncate_once(current_url))
+            return
+        self._runner.run(self._run_truncate())
+
+    def close(self) -> None:
+        try:
+            self._runner.run(self._engine.dispose())
+        finally:
+            self._runner.close()
+
+
+_ACTIVE_TRUNCATE_SESSION: _TruncateSession | None = None
+
+
 @pytest.fixture
 def clean_db(migrated: None) -> None:
+    _lazy_db_imports()
+    if _ACTIVE_TRUNCATE_SESSION is not None:
+        _ACTIVE_TRUNCATE_SESSION.truncate()
+        return
     asyncio.run(_truncate())
 
 
 @pytest.fixture
 def client(_disposable_db: Any) -> Any:
+    _lazy_db_imports()
     # Depends on _disposable_db so the app engine is built against the disposable
     # DB (the app lifespan already requires the compose stack: RustFS, Valkey).
     # Give each fixture instance its own client address so a session request in
@@ -264,6 +422,7 @@ def runs_stream() -> Iterator[str]:
 
 @pytest.fixture
 def valkey(runs_stream: str) -> Iterator[redis.Redis]:
+    _lazy_db_imports()
     client = connect_or_skip(decode_responses=True)
     yield client
     client.delete(runs_stream)
@@ -272,6 +431,7 @@ def valkey(runs_stream: str) -> Iterator[redis.Redis]:
 
 @pytest.fixture
 def hooks_client(_disposable_db: Any, runs_stream: str) -> Iterator[TestClient]:
+    _lazy_db_imports()
     # Built AFTER runs_stream so the app reads the per-test stream name.
     with _test_client(TestClient(create_app())) as test_client:
         yield test_client
@@ -283,8 +443,9 @@ def auth_headers() -> dict[str, str]:
 
 
 @pytest.fixture(scope="session")
-def _migration_templates() -> Iterator[MigrationTemplates]:
-    templates = MigrationTemplates(make_url(get_settings().database_url))
+def _migration_templates() -> Iterator[Any]:
+    _lazy_db_imports()
+    templates = _ms().MigrationTemplates(make_url(get_settings().database_url))
     try:
         yield templates
     finally:
@@ -293,8 +454,8 @@ def _migration_templates() -> Iterator[MigrationTemplates]:
 
 @pytest.fixture
 def isolated_migration_db(
-    _migration_templates: MigrationTemplates,
-) -> Iterator[IsolatedMigrationDb]:
+    _migration_templates: Any,
+) -> Iterator[Any]:
     """A throwaway database ALL to itself, for a test that downgrades/upgrades.
 
     The session ``_disposable_db`` is shared across every test in the run, so
@@ -306,18 +467,19 @@ def isolated_migration_db(
     perturbed. It starts empty; ``.at(revision)`` swaps in a clone of the
     session template at that revision.
     """
+    _lazy_db_imports()
     base = make_url(get_settings().database_url)
     run_db = f"curie_test_mig_{secrets.token_hex(4)}"
     saved_url = os.environ.get("DATABASE_URL")
-    asyncio.run(admin_execute(base, f'CREATE DATABASE "{run_db}"'))
+    asyncio.run(_ms().admin_execute(base, f'CREATE DATABASE "{run_db}"'))
     try:
-        os.environ["DATABASE_URL"] = render_url(base.set(database=run_db))
+        os.environ["DATABASE_URL"] = _ms().render_url(base.set(database=run_db))
         get_settings.cache_clear()
-        yield IsolatedMigrationDb(base, run_db, _migration_templates)
+        yield _ms().IsolatedMigrationDb(base, run_db, _migration_templates)
     finally:
         if saved_url is None:
             os.environ.pop("DATABASE_URL", None)
         else:
             os.environ["DATABASE_URL"] = saved_url
         get_settings.cache_clear()
-        asyncio.run(admin_execute(base, f'DROP DATABASE IF EXISTS "{run_db}" WITH (FORCE)'))
+        asyncio.run(_ms().admin_execute(base, f'DROP DATABASE IF EXISTS "{run_db}" WITH (FORCE)'))

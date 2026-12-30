@@ -4,6 +4,10 @@ The umbrella Helm chart: Langfuse + Postgres + Valkey + ClickHouse + RustFS +
 OTel Collector, plus the Agent Sandbox substrate and its security rails. Full
 component and rail detail in `charts/curie/README.md`.
 
+The gateway in `templates/channel-gateway.yaml` also requires one replica and
+Recreate: its durable SQLite replay ledger has one writer. Scaling requires a
+shared replay store and a separate reviewed change; there is no replica knob.
+
 ## Load-bearing invariants
 
 - **Values, not templates, for anything that varies by environment.** Per
@@ -66,7 +70,7 @@ component and rail detail in `charts/curie/README.md`.
     `timeoutSeconds` explicitly; the kubelet's 1s default is invisible in the
     manifest and each timed-out probe counts as a failure. Both rules are pinned
     for *every* rendered container, with no allowlist, by
-    `ci/probe-window-assertions.sh`. The remaining hardcoded probe blocks
+    policy P3 in `ci/policy/`. The remaining hardcoded probe blocks
     (`ui.yaml`, `clickhouse.yaml`, `valkey.yaml`, `rustfs.yaml`,
     `otel-collector.yaml`, `mail-adapter.yaml`, `inference.yaml`, and the
     `curie.heartbeatProbes` helper used by `worker.yaml` and `dispatcher.yaml`)
@@ -85,7 +89,7 @@ component and rail detail in `charts/curie/README.md`.
   at the time of writing it selects `api.yaml`, `dispatcher.yaml`, `worker.yaml`,
   `agent-sandbox.yaml` (the runner) and `mail-adapter.yaml`. Adding a workload
   means adding the include. The CI half is
-  `ci/instrumented-workload-assertions.sh` (#2360): it enumerates first-party
+  policy P5 in `ci/policy/` (#2360): it enumerates first-party
   workloads from rendered chart-owned images (`ghcr.io/curie-eng/curie-*` and
   single-component `curie-*` names), includes the runner SandboxTemplate,
   classifies bootstrap/hooks/prewarm/UI as exemptions rather than skipping
@@ -194,6 +198,17 @@ component and rail detail in `charts/curie/README.md`.
   other resources (#2097). The helper drops colliding names so first-class
   values win. A new first-class worker timeout env must be added to that
   reserved dict, not only to `templates/worker.yaml`.
+- **Every chart pod spec sets `enableServiceLinks: false`.** Kubernetes
+  injects `<SERVICE>_PORT=tcp://<ip>:<port>` and its siblings for every
+  Service in the namespace, so a Service named `<release>-<x>` shadows any
+  `CURIE_<X>_PORT` setting in a pod that does not set the value explicitly.
+  The lazy-attachment `<release>-attachment-broker` Service turned
+  `CURIE_ATTACHMENT_BROKER_PORT` into a URL and failed `WorkerConfig()` in
+  the post-upgrade drain hook, which failed the upgrade with the fleet
+  still quiesced (#5350). No chart workload reads service-link variables;
+  addresses come from explicit env. This covers Deployments, StatefulSets,
+  DaemonSets, Jobs, CronJobs, bare Pods and the SandboxTemplate pod
+  template. Pinned by `ci/service-links-assertions.sh`.
 - **Placement-class lookups go through `curie.placement.class`; never
   index `.Values.placement.<class>` directly in a template.** Helm's
   values coalescing deletes a key whose replayed value is YAML null, so
@@ -255,7 +270,7 @@ component and rail detail in `charts/curie/README.md`.
   path for e2e/scratch clusters.
 - **CRDs in `crds/` are vendored, never templated.** Helm does not
   upgrade or delete `crds/` content; a teardown needs a manual
-  `kubectl delete crd <name>`. Do not move CRD definitions into `templates/`
+  `kubectl --context <context> delete crd <name>`. Do not move CRD definitions into `templates/`
   to make them "manageable" -- that changes install ordering guarantees
   Helm's `crds/` convention provides.
 - **The controller (`agentSandbox.controller.deploy`) is cluster-scoped.**
@@ -341,26 +356,25 @@ helm template charts/curie -f charts/curie/values-dev.yaml   # chart-authoring c
 Runtime check (the cheap default for a chart/sandbox/bundle change): installs a
 trimmed slice, runs the bundle-fetch init pair, and exec-asserts on the runner:
 ```bash
-curie dev chart-runtime-e2e            # implemented by scripts/chart-runtime-e2e.sh
-curie dev chart-runtime-e2e --force    # same, on a scratch context not named k8scratch
+curie dev chart-runtime-e2e --context <context>  # implemented by scripts/chart-runtime-e2e.sh
 ```
 A ticket whose AC is a runtime check (like #56, the bundle-fetch credential
 isolation) is only satisfied by running this and pasting its output -- lint /
 template do not exercise the init container or the live runner.
 
-It refuses any kube context not named `k8scratch`, because it installs and
-uninstalls a real release; `--force` is the override, and points at a disposable
-cluster only. The other script flags (`--namespace`, `--release`, `--chart`,
+It requires an explicit `--context <context>` for a disposable cluster because
+it installs and uninstalls a real release. The other script flags
+(`--namespace`, `--release`, `--chart`,
 `--runner-image`, `--expect-vulnerable`, `--keep`) are not yet exposed through
 `curie dev`; reach them with `bash scripts/chart-runtime-e2e.sh --help`.
 
 Cluster verification (a disposable local cluster, `kind` or `k3s`):
 ```bash
-helm install curie-dev charts/curie -n curie-dev --create-namespace \
+helm --kube-context <context> install curie-dev charts/curie -n curie-dev --create-namespace \
   -f charts/curie/values-dev.yaml
-kubectl get pods -n curie-dev -w
-helm test curie-dev -n curie-dev                              # re-runs the three preflights + the security probe suite
-kubectl logs -n curie-dev job/curie-dev-preflight-avx
-kubectl logs -n curie-dev job/curie-dev-security-probe        # rails 1, 2, 4
-kubectl logs -n curie-dev curie-dev-security-probe-hardening  # rail 3
+kubectl --context <context> get pods -n curie-dev -w
+helm --kube-context <context> test curie-dev -n curie-dev       # re-runs the three preflights + the security probe suite
+kubectl --context <context> logs -n curie-dev job/curie-dev-preflight-avx
+kubectl --context <context> logs -n curie-dev job/curie-dev-security-probe        # rails 1, 2, 4
+kubectl --context <context> logs -n curie-dev curie-dev-security-probe-hardening  # rail 3
 ```

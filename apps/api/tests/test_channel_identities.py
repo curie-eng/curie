@@ -478,7 +478,8 @@ def env(settings_reset: None, monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyP
 @contextmanager
 def _app(env: pytest.MonkeyPatch, token: str) -> Iterator[TestClient]:
     """Boot the real app (lifespan included) with ``SLACK_BOT_TOKEN=token``."""
-    env.setenv("SLACK_BOT_TOKEN", token)
+    env.setenv("CURIE_CHANNEL_GATEWAY_URL", "https://gateway.example.com" if token else "")
+    env.setenv("CURIE_CHANNEL_GATEWAY_TOKEN", "api-caller-credential" if token else "")
     get_settings.cache_clear()
     try:
         with TestClient(create_app()) as test_client:
@@ -748,6 +749,121 @@ def test_attributes_cannot_smuggle_a_credential(
     )
     assert good_patch.status_code == 200, good_patch.text
     assert good_patch.json()["attributes"] == {"team_id": "T0123456"}
+
+
+# --- scopes cannot smuggle a credential either (#5246) ---------------------
+
+# Synthetic credential-shaped scope values the attributes deny already
+# refuses; gitleaks:allow -- fabricated test fixtures, never real credentials.
+_PASTED_SCOPES = [
+    RAW_TOKEN,
+    CANARY,
+    "xoxe.xoxp-1-abc",
+    "xapp-1-abc",
+    "ghp_abc123def456",
+    "sk-ant-api03-abc",
+    "sk_live_abc123",
+    "rk_live_abc123",
+    "lin_api_abc123",
+    "AIzaSyA1b2c3D4e5F6g7",
+    "AKIAIOSFODNN7EXAMPLE",
+    "0123456789abcdef" * 2,
+    "eyJhbGciOiJIUzI1NiJ9.e30.sig",
+]
+
+
+@pytest.mark.parametrize("scope", _PASTED_SCOPES)
+def test_scope_credential_values_are_refused_without_persistence(
+    api: TestClient, auth_headers: dict[str, str], scope: str
+) -> None:
+    # A second row, and one in another tenant, must both survive a refused
+    # request untouched. That is update isolation, not a new tenant
+    # authorization policy: this router stays platform-administrator-only.
+    other = _create(api, auth_headers, name="other", scopes=["chat:write"])
+    tenant_id = _committed_tenant()
+    foreign = _create(
+        api, auth_headers, name="foreign", tenant_id=tenant_id, scopes=["im:history"]
+    )
+
+    # Create: refused before the insert, so no row exists afterwards.
+    posted = api.post(
+        BASE,
+        json={
+            "provider": "slack",
+            "name": "pasted",
+            "scopes": ["chat:write", scope, "users:read"],
+        },
+        headers=auth_headers,
+    )
+    assert posted.status_code == 422
+    assert scope not in posted.text
+    names = {row["name"] for row in api.get(BASE, headers=auth_headers).json()}
+    assert "pasted" not in names
+
+    # Update: refused before the lock, before any field is applied, so the
+    # target keeps its scopes AND every other valid field this same body
+    # supplied.
+    target = _create(api, auth_headers, name="target", scopes=["chat:write"])
+    patched = api.patch(
+        f"{BASE}/{target['id']}",
+        json={
+            "scopes": ["chat:write", scope],
+            "name": "renamed",
+            "attributes": {"team_id": "T0123456"},
+            "status": "disabled",
+        },
+        headers=auth_headers,
+    )
+    assert patched.status_code == 422
+    assert scope not in patched.text
+    fetched = api.get(f"{BASE}/{target['id']}", headers=auth_headers).json()
+    assert fetched["scopes"] == ["chat:write"]
+    assert fetched["name"] == "target"
+    assert fetched["attributes"] == {}
+    assert fetched["status"] == "active"
+
+    # Neither the second row nor the second-tenant row moved.
+    assert api.get(f"{BASE}/{other['id']}", headers=auth_headers).json() == other
+    assert api.get(f"{BASE}/{foreign['id']}", headers=auth_headers).json() == foreign
+
+
+def test_scope_empty_list_create_and_update_round_trip(
+    api: TestClient, auth_headers: dict[str, str]
+) -> None:
+    # An explicitly empty list is a valid write on both surfaces, not a refusal.
+    created = _create(api, auth_headers, scopes=[])
+    assert created["scopes"] == []
+    created = _create(api, auth_headers, name="emptied", scopes=["chat:write"])
+    updated = api.patch(
+        f"{BASE}/{created['id']}", json={"scopes": []}, headers=auth_headers
+    )
+    assert updated.status_code == 200, updated.text
+    assert updated.json()["scopes"] == []
+    assert api.get(f"{BASE}/{created['id']}", headers=auth_headers).json()["scopes"] == []
+
+
+def test_unrelated_patch_retains_scopes(api: TestClient, auth_headers: dict[str, str]) -> None:
+    # Omitted scopes on a PATCH touching other fields: unchanged, not cleared.
+    created = _create(api, auth_headers, scopes=["chat:write", "users:read"])
+    patched = api.patch(
+        f"{BASE}/{created['id']}", json={"name": "renamed-bot"}, headers=auth_headers
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["name"] == "renamed-bot"
+    assert patched.json()["scopes"] == ["chat:write", "users:read"]
+
+
+def test_patch_scopes_to_null_rejected_without_mutation(
+    api: TestClient, auth_headers: dict[str, str]
+) -> None:
+    # Explicit null keeps its existing refusal (may be omitted, not null), and
+    # the rejected body mutates nothing.
+    created = _create(api, auth_headers, scopes=["chat:write"])
+    response = api.patch(f"{BASE}/{created['id']}", json={"scopes": None}, headers=auth_headers)
+    assert response.status_code == 422
+    unchanged = api.get(f"{BASE}/{created['id']}", headers=auth_headers).json()
+    assert unchanged["scopes"] == ["chat:write"]
+    assert unchanged["name"] == "default"
 
 
 @pytest.mark.parametrize(
@@ -1021,7 +1137,6 @@ def test_declared_identity_gets_its_own_row(
     clean_identities: None, env: pytest.MonkeyPatch, auth_headers: dict[str, str]
 ) -> None:
     env.setenv("CURIE_SLACK_IDENTITIES", _IDENTITIES_WITH_SUPPORT_BOT)
-    env.setenv("CURIE_SLACK_BOT_TOKEN__1", "xapp-support-TOKEN")
     with _app(env, CANARY) as app:
         response = app.get(BASE, params={"provider": "slack"}, headers=auth_headers)
     assert response.status_code == 200
@@ -1040,16 +1155,15 @@ def test_declared_identity_gets_its_own_row(
     assert support_row["attributes"] == {"app_token_ref": "env:CURIE_SLACK_APP_TOKEN__1"}
 
 
-def test_declared_identity_without_bot_token_gets_no_row(
+def test_declared_identity_bootstraps_without_api_token_access(
     clean_identities: None, env: pytest.MonkeyPatch, auth_headers: dict[str, str]
 ) -> None:
     env.setenv("CURIE_SLACK_IDENTITIES", _IDENTITIES_WITH_SUPPORT_BOT)
     # Declared, but its bot token env var is blank: no row, same as
-    # identities.slack_bot_tokens would treat it as unconfigured.
-    env.setenv("CURIE_SLACK_BOT_TOKEN__1", "")
+    # the gateway would treat its provider credential as unconfigured.
     with _app(env, CANARY) as app:
         response = app.get(BASE, params={"provider": "slack"}, headers=auth_headers)
-    assert [row["name"] for row in response.json()] == ["default"]
+    assert {row["name"] for row in response.json()} == {"default", "support-bot"}
 
 
 def test_operator_created_named_row_suppresses_only_that_name(
@@ -1062,7 +1176,6 @@ def test_operator_created_named_row_suppresses_only_that_name(
             app, auth_headers, name="support-bot", credential_ref="env:MY_TOKEN"
         )
     env.setenv("CURIE_SLACK_IDENTITIES", _IDENTITIES_WITH_SUPPORT_BOT)
-    env.setenv("CURIE_SLACK_BOT_TOKEN__1", "xapp-support-TOKEN")
     with _app(env, CANARY) as app:
         listed = app.get(BASE, params={"provider": "slack"}, headers=auth_headers).json()
     rows = {row["name"]: row for row in listed}
@@ -1085,7 +1198,6 @@ def test_concurrent_bootstrap_of_named_identity_yields_one_row(
     from curie_api.channel_identities import bootstrap_static_slack
     from curie_api.db import create_sessionmaker
 
-    env.setenv("CURIE_SLACK_BOT_TOKEN__1", CANARY)
     identities = (
         SlackIdentity(
             name="default",
@@ -1104,7 +1216,7 @@ def test_concurrent_bootstrap_of_named_identity_yields_one_row(
     async def bootstrap_once() -> bool:
         # No SLACK_BOT_TOKEN: isolates this race to the named identity alone.
         settings = get_settings().model_copy(
-            update={"slack_bot_token": "", "slack_identities": identities}
+            update={"channel_gateway_url": "", "slack_identities": identities}
         )
         engine = create_async_engine(settings.database_url)
         try:
@@ -1128,7 +1240,9 @@ async def _bootstrap_once(token: str) -> bool:
     from curie_api.channel_identities import bootstrap_static_slack
     from curie_api.db import create_sessionmaker
 
-    settings = get_settings().model_copy(update={"slack_bot_token": token})
+    settings = get_settings().model_copy(
+        update={"channel_gateway_url": "https://gateway.example.com" if token else ""}
+    )
     engine = create_async_engine(settings.database_url)
     try:
         return await bootstrap_static_slack(create_sessionmaker(engine), settings)

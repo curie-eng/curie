@@ -10,10 +10,12 @@ from aci_protocol import (
     Event,
     HookRunRef,
     QueuedTurn,
+    TurnSource,
 )
 
+from .. import channel_turns
 from ..delivery_lease import DeliveryLease
-from ..hook_runs import HookRunOutcome, HookRunRecorder, HookRunState
+from ..hook_runs import HookRunOutcome, HookRunRecorder, HookRunRecorderError, HookRunState
 from ..runner_client import (
     TurnStream,
 )
@@ -21,6 +23,7 @@ from ..sandbox.types import (
     SandboxHandle,
 )
 from ..turn_progress import (
+    TurnProgressPlan,
     activate_turn_progress,
     deactivate_turn_progress,
 )
@@ -35,7 +38,7 @@ from .log import logger
 
 @dataclass
 class _HookRunCarry:
-    """One delivery's validated hook run and actual start state."""
+    """One delivery's validated hook run and observed execution state."""
 
     recorder: HookRunRecorder | None = None
     ref: HookRunRef | None = None
@@ -44,6 +47,7 @@ class _HookRunCarry:
     retry_expires_at: datetime | None = None
     this_attempt_started: bool = False
     any_attempt_started: bool = False
+    canned_reply_delivered: bool = False
     # The run row as this delivery read it; a sweep's coverage read keys off it (#2878).
     state: HookRunState | None = None
     # This delivery's one sweep coverage read, reused by its notice (#2878).
@@ -59,7 +63,7 @@ def _hook_success_outcome() -> HookRunOutcome | None:
     carry = constants._HOOK_RUN_CARRY.get()
     if carry is None:
         return None
-    if carry.this_attempt_started:
+    if carry.this_attempt_started or carry.canned_reply_delivered:
         return "ran"
     if carry.any_attempt_started:
         return "failed"
@@ -154,6 +158,29 @@ async def _close_hook_run_after_error(
         )
 
 
+async def _close_hook_run_after_refusal(self: Kernel, qevent: QueuedTurn) -> None:
+    """Close the cron run of a definitively identity-refused delivery (#5305).
+
+    The refusal can precede the run's validation in ``_process_event``, so
+    this reads the reference from the event rather than the carry, and it
+    needs no started attempt. A missing or malformed reference has no run to
+    close. A run already terminal keeps its outcome. A backend failure
+    propagates so the caller leaves the delivery pending. No notice or reply
+    follows: the refusal permits no further side effect.
+    """
+    if qevent.source is not TurnSource.CRON or self._hook_runs is None or qevent.hook_run is None:
+        return
+    carry = constants._HOOK_RUN_CARRY.get()
+    if carry is not None and carry.successor_maybe_published:
+        # A sweep's next slice may exist; its run stays open (#2878).
+        return
+    try:
+        await self._hook_runs.close(qevent.hook_run, "failed", "identity_refused")
+    except HookRunRecorderError as exc:
+        if exc.code not in {"invalid_ref", "missing"}:
+            raise
+
+
 async def _post_notice_after_error(self: Kernel, qevent: QueuedTurn, carry: _HookRunCarry) -> None:
     """Post the notice owed after an exception: the pending one, else a fresh one."""
     text = carry.notice_pending
@@ -162,6 +189,24 @@ async def _post_notice_after_error(self: Kernel, qevent: QueuedTurn, carry: _Hoo
         text = await self._coverage_notice(qevent, "failed")
     if text is not None:
         await self._post_coverage_notice(qevent, routing._route_from_handle(qevent), text)
+
+
+async def _own_opened_turn(
+    self: Kernel, handle: SandboxHandle, turn: TurnStream, plan: TurnProgressPlan | None
+) -> None:
+    """Record the turn this delivery just opened (ADR 0270 decision 3 [D2]).
+
+    A lost lease then stops it at its own sandbox. The record stops the turn
+    at once when the lease was lost while the start was in flight; if that
+    stop is cancelled the turn is closed here, since the caller never gets it.
+    """
+    try:
+        await self._own_execution(handle, turn.turn_epoch)
+    except BaseException:  # noqa: BLE001 - the unreturned turn is closed, then re-raised
+        turn.close()
+        if plan is not None and self._progress is not None:
+            await deactivate_turn_progress(self._progress, plan)
+        raise
 
 
 async def _start_turn_under_hook_control(
@@ -174,6 +219,13 @@ async def _start_turn_under_hook_control(
 ) -> TurnStream:
     """Serialize runner admission with the operator pause action."""
 
+    from .identity import check
+
+    await check(self, "start")
+    # ADR 0270 decision 3: a turn on a principal-bearing route runs for at most
+    # the requester window. Every credential below, and the runner's stream
+    # deadline, is bound from this capped budget.
+    remaining_s, window_bound = self._bound_requester_turn(handle, remaining_s)
     if event.tool_access is not None:
         # @spec WORKER-TOOL-ACCESS-2: every path that opens a turn comes
         # through here, the attachment handoff included.
@@ -192,6 +244,10 @@ async def _start_turn_under_hook_control(
     )
     if progress is not None:
         extra["progress"] = progress
+    if self.record_channel_turns:
+        turn_headers = await channel_turns.attach_channel_turn(self._config)
+        if turn_headers:
+            extra["turn_correlation"] = turn_headers
     # ADR-0188: mint the memory credential here, after the claim, from the
     # same ``remaining_s`` the stream timeout is bound from.
     mint = constants._MEMORY_MINT.get()
@@ -210,6 +266,10 @@ async def _start_turn_under_hook_control(
             if not allowed:
                 raise failures.HookPaused("cron hook paused before runner start")
             try:
+                # ADR 0270 decision 3: immediately before the runner start, the
+                # window the token has left caps (or refuses) the turn once more.
+                remaining_s, rebound = self._bound_requester_turn(handle, remaining_s)
+                window_bound = window_bound or rebound
                 turn = await self._runner.start_turn(
                     handle.base_url,
                     event,
@@ -221,11 +281,18 @@ async def _start_turn_under_hook_control(
                 if plan is not None and self._progress is not None:
                     await deactivate_turn_progress(self._progress, plan)
                 raise
+            await _own_opened_turn(self, handle, turn, plan)
+            if window_bound:
+                turn.requester_window_bound = True
             if mint is not None:
                 self._record_turn_deadline(mint.grant, remaining_s)
             memory._note_live_memory_turn(turn)
             return turn
     try:
+        # ADR 0270 decision 3: immediately before the runner start, the
+        # window the token has left caps (or refuses) the turn once more.
+        remaining_s, rebound = self._bound_requester_turn(handle, remaining_s)
+        window_bound = window_bound or rebound
         turn = await self._runner.start_turn(
             handle.base_url,
             event,
@@ -237,6 +304,9 @@ async def _start_turn_under_hook_control(
         if plan is not None and self._progress is not None:
             await deactivate_turn_progress(self._progress, plan)
         raise
+    await _own_opened_turn(self, handle, turn, plan)
+    if window_bound:
+        turn.requester_window_bound = True
     if mint is not None:
         self._record_turn_deadline(mint.grant, remaining_s)
     # This attempt owns the turn, so it closes the steers that join it.

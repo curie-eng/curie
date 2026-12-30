@@ -1,7 +1,7 @@
 # Local Dev Onboarding
 
 This is the **contributor** path for engineers working on Curie. To use a
-released co-worker, start with [Software Factory](software-factory.md),
+released co-worker, start with [software development AI co-worker](software-factory.md),
 [bring your agent](bring-your-agent.md), or the
 [quickstart chooser](../QUICKSTART.md#choose-your-starting-point). Installing a
 release does not require cloning Curie or building its contributor toolchains.

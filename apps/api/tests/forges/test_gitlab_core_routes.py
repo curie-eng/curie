@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges import types
 from curie_api.forges.identity import issue_lock_keys
 from curie_api.forges.types import RepositoryRef, TrackerIssueRef
@@ -64,7 +65,7 @@ def _opened(install: GitLabInstall) -> tuple[dict[str, Any], dict[str, Any], int
     MR iid and the publication."""
 
     _iid, item, first = _admitted(install)
-    epoch = gl.start_request(first["id"])
+    epoch = gl.start_request(install.client, first["id"])
     deployment_id = gl.deployment(install, item["agent_id"])
     selected = gl.select_workspace(install, deployment_id, item, first["requester"])
     assert selected.status_code == 200, selected.text
@@ -191,6 +192,7 @@ def _facts(install: GitLabInstall, iid: int, repository: RepositoryRef) -> Admis
         requester=f"gitlab:{DEVELOPER.id}:{DEVELOPER.login}",
         request_id=uuid.uuid4(),
         trigger_label=LABEL,
+        admission_signal=AdmissionSignal("label"),
     )
 
 
@@ -238,6 +240,7 @@ def test_gitlab_core_not_adopted_note_links_the_stored_merge_request(
             "runtime_epoch": request["runtime_epoch"],
             "outcome": "failed",
             "cause": "pull_request_not_adopted",
+            "retry_safety": "uncertain",
         },
     )
     assert failed.status_code == 200, failed.text

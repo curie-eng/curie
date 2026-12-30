@@ -25,8 +25,9 @@ from curie_protected_hooks.worker_verification import Dispatchable
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from . import caller_token
 from .behaviorpacks import BehaviorPacks
-from .binding import ResolvedDeployment, binding_adapter_for_handle
+from .binding import HttpIdentityBinding, ResolvedDeployment, binding_adapter_for_handle
 from .kernel.routing import _thread_key_for
 from .protected_configuration import ProtectedExecutionConfig
 from .protected_history import protected_history_key
@@ -106,6 +107,7 @@ class ProtectedBindingResolver:
 SELECT a.id AS agent_id, a.name AS agent_name,
        c.kind AS kind, c.address AS address, c.adapter AS adapter,
        c.endpoint AS endpoint,
+       c.reply_wire_version AS reply_wire_version,
        v.id AS version_id, v.version_label AS version_label,
        v.bundle_ref AS bundle_ref, v.bundle_sha256 AS bundle_sha256
 FROM {db_schema}.agents a
@@ -143,6 +145,23 @@ WHERE a.id = :agent_id AND c.kind = :kind AND c.address = :address
         ):
             raise ValueError("protected delivery does not match its execution profile")
         return delivery
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """Explicitly local: protected deliveries never come from HTTP invocation ingress.
+
+        @spec HTTP-INVOCATION-EXECUTION-18.
+        """
+        return None
+
+    async def connector_requester_identity_for(self, agent_id: uuid.UUID) -> bool:
+        """Never opted in: a protected delivery has no HTTP context to project.
+
+        @spec CONNECTOR-REQUESTER-1.
+        """
+        _ = agent_id
+        return False
 
     async def resolve(
         self, kind: str, adapter: str | None, address: str
@@ -201,6 +220,7 @@ WHERE a.id = :agent_id AND c.kind = :kind AND c.address = :address
             memory_writes=False,
             endpoint=row["endpoint"],
             adapter=row["adapter"],
+            reply_wire_version=row["reply_wire_version"],
         )
 
     async def resolve_agent(self, agent_id: uuid.UUID) -> ResolvedDeployment | None:
@@ -244,9 +264,16 @@ WHERE a.id = :agent_id AND c.kind = :kind AND c.address = :address
         caller_work_item: str | None = None,
         caller_exp_ceiling: int | None = None,
         token_ttl_s: float | None = None,
+        caller_principal: caller_token.CallerPrincipal | None = None,
     ) -> dict[str, str]:
-        """Render a protected boot environment with transcript-only authority."""
+        """Render a protected boot environment with transcript-only authority.
+
+        No caller token is minted here, so a requester principal has nowhere
+        to go and refuses. @spec CONNECTOR-REQUESTER-2.
+        """
         _ = caller_run, caller_work_item, caller_exp_ceiling
+        if caller_principal is not None:
+            raise ValueError("protected caller authority is unavailable")
         profile = self._profile()
         history_key = self._boot_history_key(
             resolved, thread_key, kind=kind, address=address, isolate_memory=isolate_memory
@@ -344,8 +371,13 @@ class ProtectedMediatedBindingResolver(ProtectedBindingResolver):
         caller_work_item: str | None = None,
         caller_exp_ceiling: int | None = None,
         token_ttl_s: float | None = None,
+        caller_principal: caller_token.CallerPrincipal | None = None,
     ) -> dict[str, str]:
-        if any(value is not None for value in (caller_run, caller_work_item, caller_exp_ceiling)):
+        """@spec CONNECTOR-REQUESTER-2: no caller authority, requester included."""
+        if any(
+            value is not None
+            for value in (caller_run, caller_work_item, caller_exp_ceiling, caller_principal)
+        ):
             raise ValueError("protected caller authority is unavailable")
         self._boot_history_key(
             resolved, thread_key, kind=kind, address=address, isolate_memory=isolate_memory

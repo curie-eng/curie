@@ -10,10 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import uuid
 from collections.abc import Awaitable, Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,6 +34,7 @@ from aci_protocol import (
     TurnSource,
 )
 from channel_protocol.reply import ReplyAck, ReplyEvent
+from curie_worker import workspace as managed_workspace
 from curie_worker.approvals import (
     ApprovalBackendError,
     ApprovalClient,
@@ -46,6 +49,7 @@ from curie_worker.binding import (
     FactoryBindingRefused,
     FactoryContext,
     FactoryWake,
+    HttpIdentityBinding,
 )
 from curie_worker.config import WorkerConfig
 from curie_worker.consumer_liveness import ConsumerLivenessStore, ThreadLockOwnerLiveness
@@ -54,7 +58,9 @@ from curie_worker.kernel.failures import ThreadBusyError
 from curie_worker.reply_sink import ReplySink, TargetRoute, build_reply_sink
 from curie_worker.runner_client import RunnerWorkspaceSnapshot
 from curie_worker.sandbox import SandboxError, SuspendedThreadError
+from curie_worker.sandbox.types import OwnerBusy
 from curie_worker.workitem_dispatch import (
+    TerminationClaim,
     WorkItemAcquireGrant,
     WorkItemConflict,
     WorkItemHeartbeat,
@@ -69,6 +75,8 @@ from curie_worker.workspace import WorkspacePreparationError, WorkspaceRepositor
 from redis.exceptions import ResponseError
 
 from apps.worker.tests.queue_fixtures import factory_context, factory_conversation, wait_until
+from apps.worker.tests.requester_context_doubles import AbsentRequesterContext
+from apps.worker.tests.test_workspace import _conflict_preparer, _git
 
 AGENT_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 DEPLOYMENT_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
@@ -78,6 +86,19 @@ ISSUE_URL = f"https://github.com/{WORK_ITEM_REPO}/issues/123"
 
 
 class _Binding:
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = AGENT_ID
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
     def _deployment(self) -> object:
         return SimpleNamespace(
             agent_id=AGENT_ID,
@@ -151,11 +172,54 @@ class _Workspace:
     def release(self, _thread_key: str) -> None:
         return None
 
+    def current(self, _thread_key: str) -> object:
+        # The retained prepared base the publication snapshot is anchored at.
+        return SimpleNamespace(repo_full_name=WORK_ITEM_REPO, base_sha="a1" * 20)
 
-class _WorkItems:
+
+@dataclass(kw_only=True)
+class _TerminationLease:
+    """One request's runtime lease as the termination claim moves it (#5377).
+
+    The rule of apps/api/src/curie_api/workitem_dispatch.py::claim_termination:
+    another owner's live lease refuses the claim (``duplicate``); the live
+    owner's own claim renews the lease and keeps the epoch, so the turn it is
+    stopping still finishes with the epoch it started with; a claim that takes
+    the runtime over (another owner, a lapsed lease, or no owner) advances the
+    epoch. A stopping request's claim never moves the request version; a
+    terminal request's teardown claim advances only the version.
+    """
+
+    runtime_epoch: int
+    version: int
+    runtime_owner: str | None = None
+    lease_live: bool = False
+
+    def claim(self, owner: str, *, terminal: bool = False) -> bool:
+        """Apply one claim by ``owner``; False when it is refused ``duplicate``."""
+
+        live_owner = self.lease_live and self.runtime_owner == owner
+        if self.lease_live and self.runtime_owner is not None and not live_owner:
+            return False
+        if terminal:
+            self.version += 1
+        elif not live_owner:
+            self.runtime_epoch += 1
+        self.runtime_owner = owner
+        self.lease_live = True
+        return True
+
+    def granted(self) -> TerminationClaim:
+        return TerminationClaim(runtime_epoch=self.runtime_epoch, request_version=self.version)
+
+
+class _WorkItems(AbsentRequesterContext):
     """Dispatch double: the acquire grant carries the WorkItem repository."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self, conflict_workspace: managed_workspace.ConflictWorkspace | None = None
+    ) -> None:
+        self.conflict_workspace = conflict_workspace
         self.calls: list[str] = []
         self.after_finish: Callable[[], Awaitable[None]] | None = None
         self.finishes: list[dict[str, object]] = []
@@ -163,6 +227,8 @@ class _WorkItems:
         self.starts: dict[uuid.UUID, WorkItemStartGrant] = {}
         self.terminal_outcomes: dict[uuid.UUID, str] = {}
         self.deadline_holds: set[uuid.UUID] = set()
+        # The starting owner's live lease, which a termination claim renews.
+        self.leases: dict[uuid.UUID, _TerminationLease] = {}
 
     async def acquire(
         self,
@@ -187,7 +253,12 @@ class _WorkItems:
             conversation_id=factory_conversation(wake),
             wait_deadline=datetime.now(UTC) + timedelta(hours=1),
             repository_path=WORK_ITEM_REPO,
+            execution_kind="implementation",
+            recovery_candidate_id=None,
             context=factory_context(AGENT_ID, wake),
+            resource_gate=None,
+            predecessor_claim_name=None,
+            conflict_workspace=self.conflict_workspace,
         )
         self.acquisitions[request_id] = grant
         return grant
@@ -229,10 +300,11 @@ class _WorkItems:
             lease_held_to_deadline=request_id in self.deadline_holds,
             context=grant.context,
             refusal=None,
+            conflict_workspace=grant.conflict_workspace,
         )
 
     async def start(
-        self, request_id: uuid.UUID, *, context: FactoryContext, **_: object
+        self, request_id: uuid.UUID, *, context: FactoryContext, **kwargs: object
     ) -> WorkItemStartGrant:
         self.calls.append("start")
         acquired = self.acquisitions[request_id]
@@ -246,6 +318,13 @@ class _WorkItems:
             heartbeat_interval_s=60.0,
         )
         self.starts[request_id] = started
+        owner = kwargs.get("owner")
+        self.leases[request_id] = _TerminationLease(
+            runtime_epoch=started.runtime_epoch,
+            version=1,
+            runtime_owner=owner if isinstance(owner, str) else None,
+            lease_live=True,
+        )
         return started
 
     async def hold_for_approval(
@@ -269,7 +348,9 @@ class _WorkItems:
         self.deadline_holds.discard(request_id)
         return WorkItemHeartbeat(status="running", terminal_cause=None, work_item_cancelled=False)
 
-    async def issue_read_context(self, request_id: uuid.UUID) -> tuple[str, str]:
+    async def issue_read_context(
+        self, request_id: uuid.UUID, *, publication_recovery: bool
+    ) -> tuple[str, str]:
         self.calls.append("issue_read_context")
         return f"{WORK_ITEM_REPO}#7", f"wir.capability-for-{request_id}"
 
@@ -286,6 +367,16 @@ class _WorkItems:
         self.finishes.append(kwargs)
         if self.after_finish is not None:
             await self.after_finish()
+
+    async def claim_termination(self, request_id: uuid.UUID, *, owner: str) -> TerminationClaim:
+        """A stopping request's claim: renewed by its live owner, else taken over."""
+
+        self.calls.append("claim_termination")
+        # A request this double never started has no owner, so a claim takes it over.
+        lease = self.leases.setdefault(request_id, _TerminationLease(runtime_epoch=1, version=1))
+        if not lease.claim(owner):
+            raise WorkItemConflict("duplicate")
+        return lease.granted()
 
     async def get_request(self, request_id: uuid.UUID) -> WorkItemRequestView:
         self.calls.append("get_request")
@@ -493,71 +584,104 @@ def test_work_item_execution_checks_out_the_work_item_repository(make_harness) -
     asyncio.run(exercise())
 
 
-@pytest.mark.parametrize("mint_mode", ["context", "absent", "error"])
-def test_factory_turn_receives_only_authoritative_publication_context(
-    make_harness, mint_mode: str
-) -> None:
-    async def exercise() -> None:
-        request_id = uuid.uuid4()
-        expected = PublicationContext(
-            agent_id=AGENT_ID,
+def _execution_publication_context(request_id: uuid.UUID, head: str) -> PublicationContext:
+    return PublicationContext(
+        agent_id=AGENT_ID,
+        deployment_id=DEPLOYMENT_ID,
+        work_item_id=request_id,
+        execution_request_id=request_id,
+        runtime_epoch=1,
+        conversation_id=f"work-item-{request_id}",
+        lineage_id=uuid.uuid4(),
+        lineage_version=2,
+        expected_head=head,
+        queued_event_id=f"work-item-{request_id}-execute-1",
+        precheck_url="https://api.example.com/publications/precheck",
+        capability="ppc.example.signature",
+        observed_title="Existing pull request",
+        observed_body_sha256="b" * 64,
+        observed_at=datetime.now(UTC),
+    )
+
+
+class _TurnPublicationApi:
+    def __init__(self, expected: PublicationContext, mint_mode: str) -> None:
+        self.expected = expected
+        self.mint_mode = mint_mode
+        self.mint_calls: list[dict[str, object]] = []
+
+    async def get_publication_lineage(self, *_args: object) -> PublicationLineage | None:
+        if self.mint_mode == "absent":
+            return None
+        return PublicationLineage(
+            id=self.expected.lineage_id,
             deployment_id=DEPLOYMENT_ID,
-            work_item_id=request_id,
-            execution_request_id=request_id,
-            runtime_epoch=1,
-            conversation_id=f"work-item-{request_id}",
-            lineage_id=uuid.uuid4(),
-            lineage_version=2,
-            expected_head="a" * 40,
-            queued_event_id=f"work-item-{request_id}-execute-1",
-            precheck_url="https://api.example.com/publications/precheck",
-            capability="ppc.example.signature",
-            observed_title="Existing pull request",
-            observed_body_sha256="b" * 64,
-            observed_at=datetime.now(UTC),
+            conversation_id=self.expected.conversation_id,
+            repo_full_name=WORK_ITEM_REPO,
+            base_sha="c" * 40,
+            branch="curie/thread-example",
+            pr_number=7,
+            pr_url=f"https://github.com/{WORK_ITEM_REPO}/pull/7",
+            head_sha=self.expected.expected_head,
+            state="open",
+            version=2,
+            latest_revision=1,
+            has_pending_revision=False,
+            has_pending_outcome=False,
+            visible_outcome_revision=1,
         )
 
-        class PublicationApi:
-            def __init__(self) -> None:
-                self.mint_calls: list[dict[str, object]] = []
+    async def get_publication_precheck_context(self, **kwargs: object) -> PublicationContext | None:
+        self.mint_calls.append(kwargs)
+        if self.mint_mode == "error":
+            raise RuntimeError("publication context mint unavailable")
+        if self.mint_mode == "conflict_stale":
+            return self.expected.model_copy(update={"expected_head": "c" * 40})
+        return (
+            None
+            if self.mint_mode == "absent"
+            else self.expected.model_copy(update={"queued_event_id": kwargs["queued_event_id"]})
+        )
 
-            async def get_publication_lineage(self, *_args: object) -> PublicationLineage | None:
-                if mint_mode == "absent":
-                    return None
-                return PublicationLineage(
-                    id=expected.lineage_id,
-                    deployment_id=DEPLOYMENT_ID,
-                    conversation_id=expected.conversation_id,
-                    repo_full_name=WORK_ITEM_REPO,
-                    base_sha="c" * 40,
-                    branch="curie/thread-example",
-                    pr_number=7,
-                    pr_url=f"https://github.com/{WORK_ITEM_REPO}/pull/7",
-                    head_sha=expected.expected_head,
-                    state="open",
-                    version=2,
-                    latest_revision=1,
-                    has_pending_revision=False,
-                    has_pending_outcome=False,
-                    visible_outcome_revision=1,
-                )
 
-            async def get_publication_precheck_context(
-                self, **kwargs: object
-            ) -> PublicationContext | None:
-                self.mint_calls.append(kwargs)
-                if mint_mode == "error":
-                    raise RuntimeError("publication context mint unavailable")
-                return expected if mint_mode == "context" else None
+def _conflict_workspace_factory(
+    preparer: managed_workspace.WorkspacePreparer,
+) -> Callable[[Any], managed_workspace.WorkspaceClaimCoordinator]:
+    def factory(substrate: Any) -> managed_workspace.WorkspaceClaimCoordinator:
+        return managed_workspace.WorkspaceClaimCoordinator(
+            preparer=preparer, substrate=substrate, suspended_error=SuspendedThreadError
+        )
 
-        publication_api = PublicationApi()
+    return factory
+
+
+@pytest.mark.parametrize("mint_mode", ["context", "absent", "error", "conflict", "conflict_stale"])
+def test_factory_turn_receives_only_authoritative_publication_context(
+    make_harness,
+    mint_mode: str,
+    tmp_path: Path,
+) -> None:
+    async def exercise() -> None:
+        head = "a" * 40
+        pins = None
+        workspace_factory: Callable[[Any], Any] = _Workspace
+        if mint_mode.startswith("conflict"):
+            preparer, _, _, head, base = _conflict_preparer(
+                managed_workspace, tmp_path, WORK_ITEM_REPO
+            )
+            pins = managed_workspace.ConflictWorkspace(head, base, ("rules.txt",))
+            workspace_factory = _conflict_workspace_factory(preparer)
+
+        request_id = uuid.uuid4()
+        expected = _execution_publication_context(request_id, head)
+        publication_api = _TurnPublicationApi(expected, mint_mode)
         async with make_harness(
             binding=_Binding(),
-            workspace_factory=_Workspace,
+            workspace_factory=workspace_factory,
             publication_creator=publication_api,
             runner_api_base_url="http://runner-api.example.com:8000",
         ) as h:
-            h.kernel._work_items = _WorkItems()
+            h.kernel._work_items = _WorkItems(pins)
             h.runner.default_script = [Final(text="Done.", status=SessionStatus.DONE)]
             captured: list[Event] = []
             start_turn = h.kernel._runner.start_turn
@@ -573,10 +697,10 @@ def test_factory_turn_receives_only_authoritative_publication_context(
                 )
 
             assert publication_api.mint_calls
-            if mint_mode == "error":
+            if mint_mode in ("error", "conflict_stale"):
                 assert captured == []
             else:
-                assert len(captured) == 2
+                assert len(captured) == (1 if pins is not None else 2)
                 assert len(publication_api.mint_calls) == len(captured)
                 for turn in captured:
                     assert turn.publication_context == (
@@ -631,9 +755,11 @@ def test_existing_pr_refusal_finishes_execute_once_without_starting_the_runner(
 @pytest.mark.parametrize(
     ("status", "code"), [(409, "invalid_context"), (503, "precheck_unavailable")]
 )
-def test_other_precheck_backend_errors_exhaust_the_existing_execute_retry_budget(
+def test_other_precheck_backend_errors_end_the_execute_turn_without_a_retry(
     make_harness, status: int, code: str
 ) -> None:
+    """ADR 0269: a started execute turn is one attempt inside a delivery."""
+
     async def exercise() -> None:
         publications = _HttpPrecheckApi([(status, {"detail": {"code": code}})])
         try:
@@ -649,20 +775,23 @@ def test_other_precheck_backend_errors_exhaust_the_existing_execute_retry_budget
                     _turn(f"work-item-{uuid.uuid4()}-execute-1", f"Resolve {ISSUE_URL}")
                 )
 
-                assert len(publications.mints) == h.config.max_attempts
+                assert h.config.max_attempts == 3
+                assert len(publications.mints) == 1
                 assert h.runner.opened == []
                 assert items.calls.count("finish") == 1
                 assert items.finishes[0]["outcome"] == "failed"
-                assert items.finishes[0]["cause"] == "runner_escalated"
+                assert items.finishes[0]["cause"] == "runner_error"
         finally:
             await publications.aclose()
 
     asyncio.run(exercise())
 
 
-def test_a_transient_generic_precheck_refusal_still_allows_a_factory_turn(
+def test_a_transient_generic_precheck_refusal_ends_a_started_factory_turn(
     make_harness,
 ) -> None:
+    """ADR 0269: the delivery does not ask again, so the second answer is unread."""
+
     async def exercise() -> None:
         publications = _HttpPrecheckApi(
             [(409, {"detail": {"code": "invalid_context"}}), (204, None)]
@@ -690,10 +819,14 @@ def test_a_transient_generic_precheck_refusal_still_allows_a_factory_turn(
                     _turn(f"work-item-{uuid.uuid4()}-execute-1", f"Resolve {ISSUE_URL}")
                 )
 
-                assert len(publications.mints) == 2
-                assert len(h.runner.opened) == 1
-                assert items.finishes == []
-                assert items.calls.count("hold_for_approval") == 1
+                assert len(publications.mints) == 1
+                assert h.runner.opened == []
+                assert items.calls.count("hold_for_approval") == 0
+                [finish] = items.finishes
+                assert finish["outcome"] == "failed"
+                assert finish["cause"] == "runner_error"
+                # No turn end was observed, so the SQL lifecycle admits nothing.
+                assert finish["retry_safety"] == "uncertain"
         finally:
             await publications.aclose()
 
@@ -961,10 +1094,10 @@ def test_credit_exhausted_escalation_finishes_with_its_cause_and_message(
     asyncio.run(exercise())
 
 
-def test_model_unreachable_on_every_attempt_finishes_with_its_cause_and_message(
+def test_model_unreachable_finishes_after_one_attempt_with_its_cause_and_message(
     make_harness,
 ) -> None:
-    """#4333: an outage longer than the retries names the cause, not ``unclassified``."""
+    """#4333: a model outage names the cause, not ``unclassified``."""
 
     async def exercise() -> None:
         async with make_harness(
@@ -985,12 +1118,14 @@ def test_model_unreachable_on_every_attempt_finishes_with_its_cause_and_message(
 
             await h.kernel.process_event(_turn(f"work-item-{request_id}-execute-1", prompt))
 
-            # Retryable with no side effect: every attempt is spent first.
-            assert h.runner.opened == [prompt, prompt, prompt]
+            # ADR 0269: one attempt per delivery. The finish carries the fact
+            # the SQL lifecycle needs to admit a fresh request.
+            assert h.runner.opened == [prompt]
             assert work_items.calls.count("finish") == 1
             finish = work_items.finishes[0]
             assert finish["outcome"] == "failed"
             assert finish["cause"] == "model_unreachable"
+            assert finish["retry_safety"] == "no_effects"
             assert isinstance(finish["detail"], str)
             assert "API Error: Connection refused (ECONNREFUSED)" in finish["detail"]
 
@@ -998,7 +1133,7 @@ def test_model_unreachable_on_every_attempt_finishes_with_its_cause_and_message(
 
 
 def test_workspace_retry_fault_finishes_with_redacted_bounded_stage_and_reason(
-    make_harness,
+    make_harness, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """#4367: work-item finish consumes safe detail before reply formatting."""
 
@@ -1026,17 +1161,28 @@ def test_workspace_retry_fault_finishes_with_redacted_bounded_stage_and_reason(
             h.kernel._work_items = work_items
             # Start the real execution before the workspace retry fails. A
             # fault before start defers the request and has no finish reader.
-            h.runner.default_script = [
-                ErrorEvent(message="retry this clean attempt", classification="runner-error"),
-                Final(text="", status=SessionStatus.CLASSIFIED_FAILURE),
-            ]
+            # An owner slot refusal after start is the one failure a started
+            # execute turn still retries inside the delivery (ADR 0269).
+            cap_token = h.kernel._cap_caller_token_to_deadline
+            refusals: list[str] = []
+
+            async def refuse_the_owner_slot_once(*args: object, **kwargs: object) -> object:
+                if not refusals:
+                    refusals.append("owner_busy")
+                    raise OwnerBusy
+                return await cap_token(*args, **kwargs)
+
+            monkeypatch.setattr(
+                h.kernel, "_cap_caller_token_to_deadline", refuse_the_owner_slot_once
+            )
             request_id = uuid.uuid4()
             prompt = f"Resolve {ISSUE_URL}"
 
             await h.kernel.process_event(_turn(f"work-item-{request_id}-execute-1", prompt))
 
-            assert h.runner.opened == [prompt]
-            assert h.kernel._workspace.selections == [WORK_ITEM_REPO] * 3
+            assert refusals == ["owner_busy"]
+            assert h.runner.opened == []
+            assert h.kernel._workspace.selections == [WORK_ITEM_REPO] * 2
             assert work_items.calls.count("start") == 1
             assert work_items.calls.count("finish") == 1
             finish = work_items.finishes[0]
@@ -1068,6 +1214,61 @@ class _DeferRecordingWorkItems(_WorkItems):
         self.calls.append("defer")
         self.defers.append((request_id, kwargs))
         return None
+
+
+@pytest.mark.parametrize("ancestry", ["unrelated", "ambiguous", "base-rewritten"])
+def test_conflict_ancestry_refusal_reaches_the_request_before_start(
+    make_harness, tmp_path: Path, caplog: pytest.LogCaptureFixture, ancestry: str
+) -> None:
+    preparer, source, _, head, base = _conflict_preparer(
+        managed_workspace, tmp_path, WORK_ITEM_REPO
+    )
+    tree = _git(source, "rev-parse", "HEAD^{tree}").strip()
+    if ancestry in ("unrelated", "base-rewritten"):
+        base = _git(source, "commit-tree", tree, "-m", "Independent history").strip()
+        reason = (
+            "no common ancestor within the history limit"
+            if ancestry == "unrelated"
+            else "the admitted base is outside the fetched branch history"
+        )
+    else:
+        left, right = head, base
+        head = _git(
+            source, "commit-tree", tree, "-p", left, "-p", right, "-m", "First merge"
+        ).strip()
+        base = _git(
+            source, "commit-tree", tree, "-p", right, "-p", left, "-m", "Second merge"
+        ).strip()
+        reason = "the admitted commits lack one distinct merge base"
+    _git(source, "branch", "candidate", head)
+    if ancestry != "base-rewritten":
+        _git(source, "update-ref", "refs/heads/main", base)
+
+    async def exercise() -> None:
+        request_id = uuid.uuid4()
+        expected = _execution_publication_context(request_id, head)
+        items = _DeferRecordingWorkItems()
+        items.conflict_workspace = managed_workspace.ConflictWorkspace(head, base, ("rules.txt",))
+        async with make_harness(
+            binding=_Binding(),
+            workspace_factory=_conflict_workspace_factory(preparer),
+            publication_creator=_TurnPublicationApi(expected, "conflict"),
+            work_items=items,
+            max_attempts=3,
+        ) as h:
+            await h.kernel.process_event(_turn(expected.queued_event_id, ISSUE_URL))
+            assert h.runner.opened == []
+            assert "start" not in items.calls
+            assert not preparer.objects.put_inputs
+            [(deferred, data)] = items.defers
+            assert deferred == request_id and data["capacity"] is False
+            assert data["start_failure_detail"] == f"workspace conflict-ancestry failed: {reason}"
+            assert (
+                sum("workspace start failed" in line and reason in line for line in caplog.messages)
+                == 1
+            )
+
+    asyncio.run(exercise())
 
 
 def test_pre_start_archive_fault_defers_with_its_redacted_bounded_stage_and_reason(
@@ -1926,24 +2127,38 @@ class _OrphanWorkItems:
 
     def __init__(self) -> None:
         self.claimed: list[tuple[uuid.UUID, str]] = []
-        self.recorded: list[tuple[uuid.UUID, int, str]] = []
+        self.recorded: list[tuple[uuid.UUID, int, int, str]] = []
+        # The previous incarnation, under the same stable consumer name, died
+        # and its lease lapsed: stored epoch 7, request version 3.
+        self.lease = _TerminationLease(
+            runtime_epoch=7, version=3, runtime_owner="test-consumer", lease_live=False
+        )
 
-    async def claim_termination(self, request_id: uuid.UUID, *, owner: str) -> int:
+    async def claim_termination(self, request_id: uuid.UUID, *, owner: str) -> TerminationClaim:
         self.claimed.append((request_id, owner))
-        return 7
+        # The first claim takes the lapsed runtime over and advances the epoch;
+        # the re-claim renews that live lease. Neither moves the version.
+        if not self.lease.claim(owner):
+            raise WorkItemConflict("duplicate")
+        return self.lease.granted()
 
     async def get_request(self, _request_id: uuid.UUID) -> object:
         return SimpleNamespace(
             status="cancellation_requested",
-            runtime_epoch=7,
+            runtime_epoch=self.lease.runtime_epoch,
             runtime_claim_name=self.CLAIM,
             runtime_sandbox_name=self.SANDBOX,
         )
 
     async def record_termination(
-        self, request_id: uuid.UUID, *, runtime_epoch: int, observation: str
+        self,
+        request_id: uuid.UUID,
+        *,
+        runtime_epoch: int,
+        expected_request_version: int,
+        observation: str,
     ) -> None:
-        self.recorded.append((request_id, runtime_epoch, observation))
+        self.recorded.append((request_id, runtime_epoch, expected_request_version, observation))
 
 
 def test_terminate_wake_for_an_orphan_tears_down_its_stored_claim(make_harness) -> None:
@@ -1973,12 +2188,15 @@ def test_terminate_wake_for_an_orphan_tears_down_its_stored_claim(make_harness) 
 
             await h.kernel.process_event(_turn(f"work-item-{request_id}-terminate", "terminate"))
 
-            assert [c[0] for c in work_items.claimed] == [request_id]
+            # The gating claim, then the re-claim under the thread lock (#5377).
+            assert work_items.claimed == [(request_id, "test-consumer")] * 2
             assert len(terminated) == 1
             assert terminated[0]["claim_name"] == _OrphanWorkItems.CLAIM
             assert terminated[0]["sandbox_name"] == _OrphanWorkItems.SANDBOX
-            assert [(r[0], r[1]) for r in work_items.recorded] == [(request_id, 7)]
-            assert _OrphanWorkItems.CLAIM in work_items.recorded[0][2]
+            # Recorded with the re-claim's epoch and request version: the
+            # takeover's epoch 8, and the version no cancellation claim moved.
+            assert [(r[0], r[1], r[2]) for r in work_items.recorded] == [(request_id, 8, 3)]
+            assert _OrphanWorkItems.CLAIM in work_items.recorded[0][3]
 
     asyncio.run(exercise())
 
@@ -2294,6 +2512,127 @@ async def _park_factory_request(
     assert held.held and held.started and not held.finished
     assert held.claim_name is not None and held.sandbox_name is not None
     return held
+
+
+@pytest.mark.parametrize("resolution", [b"feature rule", b"<<<<<<< HEAD"])
+def test_conflict_permission_resume_publishes_only_for_its_original_execution(
+    make_harness, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: bytes
+) -> None:
+    preparer, _, _, head, base = _conflict_preparer(managed_workspace, tmp_path, WORK_ITEM_REPO)
+    request_id = uuid.uuid4()
+    expected = _execution_publication_context(request_id, head)
+    rows: dict[str, dict[str, Any]] = {}
+    publications: list[dict[str, Any]] = []
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if request.method == "GET":
+            row = rows.get(path.rsplit("/", 1)[-1])
+            if row is None:
+                return httpx.Response(404, json={"detail": "approval not found"})
+            return httpx.Response(200, json=row)
+        data = json.loads(request.content)
+        if path.endswith("/publications"):
+            publications.append(data)
+            return httpx.Response(
+                201,
+                json={
+                    "id": str(uuid.uuid4()),
+                    "approval_id": str(uuid.uuid4()),
+                    "status": "pending",
+                },
+            )
+        assert path.endswith("/approvals")
+        approval_id = str(uuid.uuid4())
+        rows[approval_id] = dict(data, id=approval_id, status="pending")
+        return httpx.Response(201, json=rows[approval_id])
+
+    async def exercise() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+            client = ApprovalClient(
+                api_base_url="http://api.example.test",
+                api_key="example-platform-key",
+                worker_token="example-worker-token",
+                client=http,
+                read_timeout_s=5,
+            )
+
+            class PublicationApi(_TurnPublicationApi):
+                create_publication = staticmethod(client.create_publication)
+
+            items = _WorkItems(managed_workspace.ConflictWorkspace(head, base, ("rules.txt",)))
+            async with make_harness(
+                binding=_Binding(),
+                approvals=client,
+                approval_reader=client,
+                workspace_factory=_conflict_workspace_factory(preparer),
+                workspace_scratch_root=str(tmp_path),
+                publication_creator=PublicationApi(expected, "conflict"),
+                work_items=items,
+            ) as h:
+                held = await _park_factory_request(h, request_id)
+                [own] = rows.values()
+                own["status"] = "approved"
+                del h.kernel._held_work_items[held.thread_key]
+                for source in (
+                    f"work-item-{uuid.uuid4()}-execute-1",
+                    f"work-item-{request_id}-execute-2",
+                ):
+                    stale_id = str(uuid.uuid4())
+                    rows[stale_id] = dict(own, id=stale_id, dedupe_key=source)
+                    stale = _turn(f"approval-{stale_id}-resolved", "Resolved stale request")
+                    await h.kernel.process_event(stale)
+                    assert await h.kernel._markers.is_terminal(stale.event_id)
+                stale_ci = _turn(f"work-item-{request_id}-ci-2", "Repair a failed check")
+                await h.kernel.process_event(stale_ci)
+                assert await h.kernel._markers.is_terminal(stale_ci.event_id)
+                assert h.runner.opened == [ISSUE_URL] and not publications and not items.finishes
+
+                first = _turn(f"approval-{own['id']}-resolved", "[approval resolved] approved")
+                await h.kernel.process_event(first)
+                [nested] = [row for row in rows.values() if row["dedupe_key"] == first.event_id]
+                nested["status"] = "approved"
+
+                async def snapshot(
+                    *args: object, base_sha: str, **kwargs: object
+                ) -> RunnerWorkspaceSnapshot:
+                    assert base_sha == base
+                    return RunnerWorkspaceSnapshot(
+                        repo_full_name=WORK_ITEM_REPO,
+                        base_sha=base,
+                        patch=(
+                            b"diff --git a/feature.txt b/feature.txt\n"
+                            b"new file mode 100644\n--- /dev/null\n+++ b/feature.txt\n"
+                            b"@@ -0,0 +1 @@\n+feature behavior\n"
+                            b"diff --git a/rules.txt b/rules.txt\n"
+                            b"--- a/rules.txt\n+++ b/rules.txt\n"
+                            b"@@ -1 +1,2 @@\n base rule\n+" + resolution + b"\n"
+                        ),
+                        changed_paths=("feature.txt", "rules.txt"),
+                        contains_workflow_files=False,
+                        publication_title="Resolve rules",
+                        publication_body="Keep both rules.",
+                    )
+
+                monkeypatch.setattr(h.kernel._runner, "snapshot", snapshot)
+                h.runner.default_script = _PUBLISH_TURN
+                second = _turn(f"approval-{nested['id']}-resolved", "[approval resolved] approved")
+                await h.kernel.process_event(second)
+                assert h.runner.opened == [ISSUE_URL, first.text, second.text]
+                if resolution == b"<<<<<<< HEAD":
+                    assert publications == []
+                    [refusal] = items.finishes
+                    assert refusal["cause"] == "publication_refused"
+                    assert "conflict marker" in refusal["detail"]
+                    return
+                [published] = publications
+                assert published["dedupe_key"] == second.event_id
+                assert published["work_item_request_id"] == str(request_id)
+                assert published["work_item_runtime_epoch"] == held.runtime_epoch
+                assert published["base_sha"] == base
+                assert items.finishes == []
+
+    asyncio.run(exercise())
 
 
 @pytest.mark.parametrize("continuation", ["ci", "approval"])
@@ -3022,6 +3361,7 @@ def test_refused_resume_finish_transport_failure_cannot_restore_ended_held_run(
             self.runtime_claims: dict[uuid.UUID, tuple[str, str]] = {}
             self.finish_attempts: list[dict[str, object]] = []
             self.terminations: list[uuid.UUID] = []
+            self.termination_claims = 0
 
         async def start(
             self, request_id: uuid.UUID, *, claim_name: str, sandbox_name: str,
@@ -3051,10 +3391,13 @@ def test_refused_resume_finish_transport_failure_cannot_restore_ended_held_run(
             await self.fail_finish.wait()
             raise WorkItemTransportError("finish response unavailable")
 
-        async def claim_termination(self, request_id: uuid.UUID, *, owner: str) -> int:
+        async def claim_termination(
+            self, request_id: uuid.UUID, *, owner: str
+        ) -> TerminationClaim:
             assert request_id == self.refused_request_id
             assert owner == "test-consumer"
-            return self.starts[request_id].runtime_epoch
+            self.termination_claims += 1
+            return await super().claim_termination(request_id, owner=owner)
 
         async def get_request(self, request_id: uuid.UUID) -> WorkItemRequestView:
             view = await super().get_request(request_id)
@@ -3062,9 +3405,15 @@ def test_refused_resume_finish_transport_failure_cannot_restore_ended_held_run(
             return replace(view, runtime_claim_name=claim_name, runtime_sandbox_name=sandbox_name)
 
         async def record_termination(
-            self, request_id: uuid.UUID, *, runtime_epoch: int, observation: str,
+            self, request_id: uuid.UUID, *, runtime_epoch: int,
+            expected_request_version: int, observation: str,
         ) -> None:
-            assert runtime_epoch == self.starts[request_id].runtime_epoch
+            # The epoch and version the re-claim under the thread lock returned
+            # (#5377): the gating claim took the released hold over and advanced
+            # the epoch once, the re-claim renewed it, and neither moved the version.
+            assert self.termination_claims == 2
+            assert runtime_epoch == self.starts[request_id].runtime_epoch + 1
+            assert expected_request_version == 1
             assert self.runtime_claims[request_id][0] in observation
             self.terminal_outcomes[request_id] = "cancelled"
             self.terminations.append(request_id)
@@ -3093,6 +3442,9 @@ def test_refused_resume_finish_transport_failure_cannot_restore_ended_held_run(
                     items.terminal_outcomes[request_id] = "cancelled"
                     await h.kernel.interrupt_agent(AGENT_ID)
                 else:
+                    # The API's stop releases the parked approval hold
+                    # (lifecycle._release_parked_hold), so the lease has lapsed.
+                    items.leases[request_id].lease_live = False
                     await h.kernel._terminate_work_item(
                         _turn(f"work-item-{request_id}-terminate", "terminate"), request_id,
                     )

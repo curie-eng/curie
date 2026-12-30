@@ -10,6 +10,22 @@ trap 'rm -rf "$TMP"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+retry_acquisition() {
+  local description="$1" attempt delay=2
+  shift
+  for attempt in 1 2 3 4 5; do
+    if "$@"; then
+      return 0
+    fi
+    if (( attempt == 5 )); then
+      fail "$description failed after $attempt attempts"
+    fi
+    echo "$description failed on attempt $attempt; retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$((delay * 2))
+  done
+}
+
 # The one place this gate names the Prometheus chart version. The assertions
 # below cross-check it against the version cli/src/examples.rs actually installs.
 PROMETHEUS_CHART_VERSION=29.27.0
@@ -30,34 +46,38 @@ done
 export HELM_CACHE_HOME="$TMP/helm/cache"
 export HELM_CONFIG_HOME="$TMP/helm/config"
 export HELM_DATA_HOME="$TMP/helm/data"
-helm repo add grafana-community https://grafana-community.github.io/helm-charts >/dev/null
-helm repo add grafana https://grafana.github.io/helm-charts >/dev/null
-helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null
-helm repo update >/dev/null
+retry_acquisition "helm repo add grafana-community" helm repo add grafana-community https://grafana-community.github.io/helm-charts >/dev/null
+retry_acquisition "helm repo add grafana" helm repo add grafana https://grafana.github.io/helm-charts >/dev/null
+retry_acquisition "helm repo add prometheus-community" helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null
+retry_acquisition "helm repo update" helm repo update --fail-on-repo-update-fail >/dev/null
+
+pull_chart() {
+  local chart="$1" version="$2"
+  retry_acquisition "chart $chart version $version" helm pull "$chart" --version "$version" --destination "$TMP"
+}
+pull_chart grafana-community/grafana 12.11.1
+pull_chart grafana-community/loki 18.10.1
+pull_chart grafana/alloy 1.11.1
+pull_chart prometheus-community/prometheus "$PROMETHEUS_CHART_VERSION"
 
 # These release names are part of the migration contract. In particular, Grafana
 # must upgrade the existing grafana release so its PVC and service account remain.
-helm template grafana grafana-community/grafana \
-  --version 12.11.1 \
+helm template grafana "$TMP/grafana-12.11.1.tgz" \
   --namespace observability \
   -f "$ASSETS/grafana-values.yaml" >"$TMP/grafana.yaml"
-helm template loki grafana-community/loki \
-  --version 18.10.1 \
+helm template loki "$TMP/loki-18.10.1.tgz" \
   --namespace observability \
   -f "$ASSETS/loki-values.yaml" >"$TMP/loki.yaml"
-helm template alloy grafana/alloy \
-  --version 1.11.1 \
+helm template alloy "$TMP/alloy-1.11.1.tgz" \
   --namespace observability \
   -f "$ASSETS/alloy-values.yaml" >"$TMP/alloy.yaml"
 # The Docker-runtime variant is what the CLI's render_alloy_values writes; the
 # Rust test alloy_docker_variant_matches_ci_fixture keeps this fixture equal to
 # it, so the gate never re-implements the rewrite.
-helm template alloy grafana/alloy \
-  --version 1.11.1 \
+helm template alloy "$TMP/alloy-1.11.1.tgz" \
   --namespace observability \
   -f "$SCRIPT_DIR/fixtures/alloy-docker-values.yaml" >"$TMP/alloy-docker.yaml"
-helm template prometheus prometheus-community/prometheus \
-  --version "$PROMETHEUS_CHART_VERSION" \
+helm template prometheus "$TMP/prometheus-${PROMETHEUS_CHART_VERSION}.tgz" \
   --namespace observability \
   -f "$ASSETS/prometheus-values.yaml" >"$TMP/prometheus.yaml"
 # A monitoring stack that was already in the cluster before this installer ran
@@ -66,8 +86,7 @@ helm template prometheus prometheus-community/prometheus \
 # and object names are the real ones, so the scrape-boundary assertion below is
 # fed what Kubernetes service discovery would actually present rather than an
 # invented fixture that could drift from the chart.
-helm template legacy prometheus-community/prometheus \
-  --version "$PROMETHEUS_CHART_VERSION" \
+helm template legacy "$TMP/prometheus-${PROMETHEUS_CHART_VERSION}.tgz" \
   --namespace other-monitoring \
   -f "$ASSETS/prometheus-values.yaml" >"$TMP/prometheus-second-source.yaml"
 
@@ -973,13 +992,24 @@ for label, docs in (("install", curie_install_docs), ("upgrade", curie_upgrade_d
     assert queue.get("enabled") is True
     assert queue.get("storage") == "file_storage"
     assert isinstance(queue.get("queue_size"), int) and 0 < queue["queue_size"] <= 100000
+    langfuse_exporters = at(config, "service", "pipelines", "traces/langfuse", "exporters")
     trace_exporters = at(config, "service", "pipelines", "traces", "exporters")
     assert "debug" not in config.get("exporters", {}), (
         f"{label} production render must omit the debug exporter"
     )
-    assert trace_exporters == ["otlphttp/langfuse", "otlphttp/tempo"], (
-        f"{label} production render must export traces to Langfuse and Tempo without debug"
+    assert langfuse_exporters == ["otlphttp/langfuse"], (
+        f"{label} production Langfuse pipeline must export only to Langfuse, got {langfuse_exporters!r}"
     )
+    assert trace_exporters == ["otlphttp/tempo"], (
+        f"{label} production unfiltered traces pipeline must export only to Tempo, got {trace_exporters!r}"
+    )
+    langfuse_processors = at(config, "service", "pipelines", "traces/langfuse", "processors")
+    assert "filter/langfuse_platform_noise" in langfuse_processors, (
+        f"{label} Langfuse pipeline must drop platform noise"
+    )
+    assert "filter/langfuse_platform_noise" not in at(
+        config, "service", "pipelines", "traces", "processors"
+    ), f"{label} Tempo pipeline must keep platform spans"
     soak_exporter = at(config, "exporters", "prometheusremotewrite/soak")
     assert soak_exporter.get("endpoint") == (
         "http://prometheus-server.observability.svc.cluster.local/api/v1/write"
@@ -1350,8 +1380,10 @@ if [[ -z "$promtool_bin" || ! -x "$promtool_bin" ]]; then
   esac
   os="$(uname -s | tr '[:upper:]' '[:lower:]')"
   tarball="prometheus-${PROM_VERSION}.${os}-${arch}.tar.gz"
-  curl -fsSL "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/${tarball}" \
-    | tar -xz -C "$TMP" --strip-components=1 "prometheus-${PROM_VERSION}.${os}-${arch}/promtool"
+  # Download to a file so a retried transfer cannot hand tar a truncated stream.
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$TMP/$tarball" \
+    "https://github.com/prometheus/prometheus/releases/download/v${PROM_VERSION}/${tarball}"
+  tar -xzf "$TMP/$tarball" -C "$TMP" --strip-components=1 "prometheus-${PROM_VERSION}.${os}-${arch}/promtool"
   promtool_bin="$TMP/promtool"
 fi
 [[ -x "$promtool_bin" ]] || fail "promtool is not executable"
@@ -1393,8 +1425,7 @@ alertmanager:
       secretName: alertmanager-signer-token
       readOnly: true
 YAML
-helm template prometheus prometheus-community/prometheus \
-  --version "$PROMETHEUS_CHART_VERSION" \
+helm template prometheus "$TMP/prometheus-${PROMETHEUS_CHART_VERSION}.tgz" \
   --namespace observability \
   -f "$ASSETS/prometheus-values.yaml" \
   -f "$ASSETS/alertmanager-webhook.yaml" \
@@ -1402,8 +1433,7 @@ helm template prometheus prometheus-community/prometheus \
   -f "$ASSETS/alertmanager-heartbeat.yaml" >"$TMP/prometheus-heartbeat.yaml"
 # The same install without the heartbeat overlay, so the rule_files it must keep
 # are the chart's own rendered defaults, not a list copied into this script.
-helm template prometheus prometheus-community/prometheus \
-  --version "$PROMETHEUS_CHART_VERSION" \
+helm template prometheus "$TMP/prometheus-${PROMETHEUS_CHART_VERSION}.tgz" \
   --namespace observability \
   -f "$ASSETS/prometheus-values.yaml" \
   -f "$ASSETS/alertmanager-webhook.yaml" >"$TMP/prometheus-no-heartbeat.yaml"
@@ -1508,8 +1538,10 @@ else
   esac
   os="$(uname -s | tr '[:upper:]' '[:lower:]')"
   tarball="alertmanager-${AM_VERSION}.${os}-${arch}.tar.gz"
-  curl -fsSL "https://github.com/prometheus/alertmanager/releases/download/v${AM_VERSION}/${tarball}" \
-    | tar -xz -C "$TMP" --strip-components=1 "alertmanager-${AM_VERSION}.${os}-${arch}/amtool"
+  # Download to a file so a retried transfer cannot hand tar a truncated stream.
+  curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$TMP/$tarball" \
+    "https://github.com/prometheus/alertmanager/releases/download/v${AM_VERSION}/${tarball}"
+  tar -xzf "$TMP/$tarball" -C "$TMP" --strip-components=1 "alertmanager-${AM_VERSION}.${os}-${arch}/amtool"
   amtool_bin="$TMP/amtool"
 fi
 [[ -x "$amtool_bin" ]] || fail "amtool is not executable"

@@ -4,7 +4,7 @@ The Claude Code CLI ships its own built-in skills (``update-config`` among them,
 which steered #3625's "sign every reply" request away from ``remember``). With
 ``skills`` unset the SDK keeps every one of them in the model's listing. The
 runner therefore always passes ``skills`` as the bundle's own list, and an
-explicit ``setting_sources`` so the SDK does not quietly drop ``local``.
+explicit empty ``setting_sources`` so the CLI loads no settings file (ADR 0298).
 """
 
 import importlib
@@ -21,9 +21,9 @@ import pytest
 from curie_runner import build_options, load_plugins
 from runner_boot_session import initialized_session_sync
 
-# Today's settings loading, kept on purpose. With ``skills`` set and
-# ``setting_sources`` left unset, the SDK fills in ``["user", "project"]``.
-_SETTING_SOURCES = ["user", "project", "local"]
+# No setting source (ADR 0298). With ``skills`` set and ``setting_sources``
+# left unset, the SDK would fill in ``["user", "project"]``.
+_SETTING_SOURCES: list[str] = []
 
 
 def _bundle(root: Path, skills: dict[str, str]) -> str:
@@ -43,10 +43,10 @@ def _bundle(root: Path, skills: dict[str, str]) -> str:
     return str(root)
 
 
-def _options(plugin_dir: str | None, **kwargs: object):
+def _options(plugin_dir: str | None, *, model: str | None = None, **kwargs: object):
     return build_options(
         plugins=load_plugins(plugin_dir),
-        model=None,
+        model=model,
         system_prompt=None,
         max_turns=20,
         max_budget_usd=1.0,
@@ -205,7 +205,9 @@ def test_a_skill_folder_the_sdk_rejects_is_skipped_with_a_warning(
     # The session still boots: the SDK builds its CLI command from these options.
     options = replace(_options(plugin_dir, skills=skills), cli_path="claude")
     command = SubprocessCLITransport(prompt="", options=options)._build_command()  # noqa: SLF001
-    assert "Skill(probe:greet),Skill(probe:hello)" in command
+    assert [arg for arg in command if arg.startswith("--allowedTools")] == [
+        "--allowedTools=Skill(probe:greet),Skill(probe:hello)"
+    ]
 
 
 # --- surviving a renamed SDK skill-name validator ------------------------------------
@@ -311,3 +313,115 @@ def test_the_local_skill_name_rule_matches_the_sdk(name: str) -> None:
     assert _accepts(_local_validate_skill_name, name) is _accepts(sdk_validator, name), (
         f"the local skill-name rule and the SDK's disagree on {name!r}"
     )
+
+
+# --- personal mode keeps the settings loading (#5373, ADR 0268) -------------------------
+#
+# Personal mode changes who authenticates, not what the CLI loads: the same
+# empty setting sources (ADR 0298), the same bundle skill list and strict MCP
+# config, and never ``--bare`` (bare mode skips CLAUDE_CODE_OAUTH_TOKEN:
+# https://code.claude.com/docs/en/authentication, "Generate a long-lived token").
+# The reviewer alias resolves from the explicit reviewer model alone.
+
+_REVIEWER_ENV = "ANTHROPIC_DEFAULT_OPUS_MODEL"
+_CREDENTIAL_ENVS = ("CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "CURIE_MODEL_AUTH_MODE")
+
+
+def _clear_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in (*_CREDENTIAL_ENVS, _REVIEWER_ENV):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.mark.parametrize(
+    ("ambient_credential", "reviewer"),
+    [
+        # The service prefix rule would pick openai/gpt-6.1-sol for these.
+        ("sk-or-PLACEHOLDER", "claude-opus-5-5"),
+        ("PLACEHOLDER-non-anthropic", "claude-fable-5-1"),
+        # And claude-opus-5-5 for this one.
+        ("sk-ant-oat01-PLACEHOLDER-owner", "claude-sonnet-5-5[1m]"),
+    ],
+)
+def test_personal_options_keep_settings_loading_and_take_the_explicit_reviewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ambient_credential: str,
+    reviewer: str,
+) -> None:
+    from claude_agent_sdk._internal.transport.subprocess_cli import SubprocessCLITransport
+    from curie_runner.personal_auth import AUTH_MODE_ENV
+    from curie_runner.plugin import bundle_skill_names
+
+    _clear_credentials(monkeypatch)
+    monkeypatch.setenv(AUTH_MODE_ENV, "personal")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", ambient_credential)
+    monkeypatch.setenv(_REVIEWER_ENV, "claude-opus-4-1-20250805")
+    plugin_dir = _bundle(tmp_path, {"greet": "greet", "hello": "hello"})
+
+    options = _options(plugin_dir, skills=bundle_skill_names(plugin_dir), reviewer_model=reviewer)
+
+    assert options.env[_REVIEWER_ENV] == reviewer
+    assert options.setting_sources == _SETTING_SOURCES
+    assert options.skills == ["probe:greet", "probe:hello"]
+    assert options.strict_mcp_config is True
+    command = SubprocessCLITransport(
+        prompt="", options=replace(options, cli_path="claude")
+    )._build_command()  # noqa: SLF001 -- the argv the CLI is spawned with
+    assert "--bare" not in command
+    assert "--setting-sources=" in command
+    assert "--strict-mcp-config" in command
+
+
+@pytest.mark.parametrize(
+    ("credential_env", "credential", "default"),
+    [
+        ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-PLACEHOLDER", "claude-opus-5-5"),
+        ("ANTHROPIC_API_KEY", "sk-ant-api03-PLACEHOLDER", "claude-opus-5-5"),
+        ("ANTHROPIC_API_KEY", "sk-or-PLACEHOLDER", "openai/gpt-6.1-sol"),
+    ],
+)
+@pytest.mark.parametrize("mode", [None, "service"], ids=["mode-absent", "mode-service"])
+def test_service_options_keep_the_credential_prefix_reviewer_default(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+    credential_env: str,
+    credential: str,
+    default: str,
+) -> None:
+    _clear_credentials(monkeypatch)
+    if mode is not None:
+        monkeypatch.setenv("CURIE_MODEL_AUTH_MODE", mode)
+    monkeypatch.setenv(credential_env, credential)
+
+    assert _options(None).env[_REVIEWER_ENV] == default
+    # An explicit service reviewer is passed through as it is, Claude or not.
+    assert _options(None, reviewer_model="openai/gpt-6.1-sol").env[_REVIEWER_ENV] == (
+        "openai/gpt-6.1-sol"
+    )
+    assert _options(None).setting_sources == _SETTING_SOURCES
+
+
+@pytest.mark.parametrize(
+    ("credential", "session_model", "default"),
+    [
+        ("sk-ant-api03-PLACEHOLDER", "claude-sonnet-5-5", "claude-opus-5-5"),
+        ("sk-or-PLACEHOLDER", "claude-sonnet-5-5", "openai/gpt-6.1-sol"),
+        # An unrecognised prefix takes the session's own model, the one model
+        # the configured endpoint is known to serve.
+        ("PLACEHOLDER-gateway", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("PLACEHOLDER-gateway", None, "claude-opus-5-5"),
+    ],
+)
+def test_reviewer_default_by_credential_prefix_and_session_model(
+    monkeypatch: pytest.MonkeyPatch,
+    credential: str,
+    session_model: str | None,
+    default: str,
+) -> None:
+    _clear_credentials(monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", credential)
+
+    assert _options(None, model=session_model).env[_REVIEWER_ENV] == default
+    # An explicit reviewer model wins in every case.
+    explicit = _options(None, model=session_model, reviewer_model="acme-reviewer-model")
+    assert explicit.env[_REVIEWER_ENV] == "acme-reviewer-model"

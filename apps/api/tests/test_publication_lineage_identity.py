@@ -11,6 +11,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -46,7 +47,7 @@ from apps.api.tests.test_github_factory_base import (
 from apps.api.tests.test_workitem_outcomes import with_session
 
 REPO = "acme-corp/acme-bot"
-WORKER_TOKEN = "remote-dev-publication-worker-token"
+WORKER_TOKEN = "example-publication-worker-token"
 WORKER_HEADERS = {"X-Curie-Worker-Token": WORKER_TOKEN}
 BASE_SHA = "0123456789abcdef0123456789abcdef01234567"
 FIRST_REVISION_SHA = "1123456789abcdef0123456789abcdef01234567"
@@ -190,10 +191,25 @@ def review_lineage_app(
             return httpx.Response(
                 200, json={"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": sha}}
             )
+        matching_prefix = f"/repos/{REPO}/git/matching-refs/heads/"
+        if request.url.path.startswith(matching_prefix):
+            # https://docs.github.com/en/rest/git/refs#list-matching-references
+            prefix = request.url.path.removeprefix(matching_prefix)
+            return httpx.Response(
+                200,
+                json=[
+                    {"ref": f"refs/heads/{branch}", "object": {"type": "commit", "sha": sha}}
+                    for branch, sha in truth["branches"].items()
+                    if branch.startswith(prefix)
+                ],
+            )
         # https://docs.github.com/en/rest/git/commits#get-a-commit-object
         if request.url.path.startswith(f"/repos/{REPO}/git/commits/"):
             commit = truth["commits"].get(request.url.path.rsplit("/", 1)[-1])
             return httpx.Response(200, json=commit) if commit else httpx.Response(404)
+        compared = _COMPARE.fullmatch(request.url.path)
+        if compared:
+            return _compare(truth["commits"], compared[1], compared[2])
         # https://docs.github.com/en/rest/pulls/pulls
         if request.method == "POST" and request.url.path == f"/repos/{REPO}/pulls":
             fields = json.loads(request.content)
@@ -239,6 +255,45 @@ def review_lineage_app(
         asyncio.run(injected.aclose())
         _RESOLVERS.clear()
         get_settings.cache_clear()
+
+
+def _compare(commits: Mapping[str, Any], base: str, head: str) -> httpx.Response:
+    """GitHub's compare of ``base...head`` over ``commits``, following every parent."""
+
+    # https://docs.github.com/en/rest/commits/commits#compare-two-commits
+    if base not in commits or head not in commits:
+        return httpx.Response(404)
+
+    def history(sha: str) -> list[str]:
+        seen, queue = [sha], [sha]
+        while queue:
+            for parent in (commits.get(queue.pop(0)) or {}).get("parents", []):
+                if parent["sha"] not in seen:
+                    seen.append(parent["sha"])
+                    queue.append(parent["sha"])
+        return seen
+
+    base_side, head_side = history(base), history(head)
+    merge_base = next((sha for sha in head_side if sha in base_side), None)
+    status = "diverged"
+    if base == head:
+        status = "identical"
+    elif base in head_side:
+        status = "ahead"
+    elif head in base_side:
+        status = "behind"
+    return httpx.Response(
+        200,
+        json={
+            "status": status,
+            "ahead_by": len([sha for sha in head_side if sha not in base_side]),
+            "behind_by": len([sha for sha in base_side if sha not in head_side]),
+            "merge_base_commit": {"sha": merge_base} if merge_base else None,
+        },
+    )
+
+
+_COMPARE = re.compile(rf"/repos/{REPO}/compare/([0-9a-f]+)\.\.\.([0-9a-f]+)")
 
 
 @contextmanager
@@ -439,6 +494,12 @@ def _start_publication_request(
             "claim_name": "publication-claim",
             "sandbox_name": "publication-sandbox",
             "context": acquired.json()["context"],
+            "delivered_limits": {
+                "memory_bytes": None,
+                "ephemeral_storage_bytes": None,
+                "scratch_bytes": {},
+                "max_turns": None,
+            },
         },
         headers=WORKER_HEADERS,
     )
@@ -602,7 +663,7 @@ def _advance_lineage(
         expected_publication_version, lease_owner = _claim_publication_lease(
             publication_id, "lineage-identity-test-worker"
         )
-    with _publication_commit_http(client, publication_id, head_sha):
+    with _publication_commit_http(client, publication_id, head_sha, marker_revision=publication_id):
         return _patch_lineage(
             client,
             publication_id,
@@ -1050,6 +1111,9 @@ def _moved_base_graph(
                     await engine.dispose()
             payload = graph["commits"].get(sha)
             return httpx.Response(200, json=payload) if payload else httpx.Response(404)
+        compared = _COMPARE.fullmatch(path)
+        if compared:
+            return _compare(graph["commits"], compared[1], compared[2])
         if path.startswith(f"/repos/{REPO}/git/ref/heads/"):
             return httpx.Response(
                 200,
@@ -1230,6 +1294,7 @@ def test_label_readmission_of_headless_all_null_base_uses_moved_repository_defau
                 "runtime_epoch": started["runtime_epoch"],
                 "outcome": "failed",
                 "cause": "provider_error",
+                "retry_safety": "uncertain",
             },
             headers=WORKER_HEADERS,
         )
@@ -1311,8 +1376,9 @@ def test_label_readmission_of_headless_all_null_base_uses_moved_repository_defau
             _lineage_row(publication["lineage_id"]),
         ) == before
         assert _rows("SELECT * FROM curie.work_items WHERE id = :id", {"id": item_id}) == [item]
-        for sha in (FIRST_REVISION_SHA, MOVED_PARENT_SHA, LATER_BASE_SHA):
-            assert ("GET", f"/repos/{REPO}/git/commits/{sha}") in calls
+        assert ("GET", f"/repos/{REPO}/git/commits/{FIRST_REVISION_SHA}") in calls
+        for relation in ((BASE_SHA, MOVED_PARENT_SHA), (MOVED_PARENT_SHA, LATER_BASE_SHA)):
+            assert ("GET", f"/repos/{REPO}/compare/{relation[0]}...{relation[1]}") in calls
         assert ("GET", f"/repos/{REPO}/git/ref/heads/release/stable") in calls
         assert ("GET", f"/repos/{REPO}/git/ref/heads/next") not in calls
         stale = _settle_moved(
@@ -1721,13 +1787,17 @@ def test_settlement_rechecks_stored_authority_after_remote_read_without_partial_
 def _real_proof(client: TestClient, publication_id: str, head_sha: str) -> Any:
     from curie_api.crud import publication_queries
     from curie_api.factory_rediscovery import publishing_code_host
-    from curie_api.publication_verification import publication_base_ref, verify_publication_commit
+    from curie_api.publication_verification import (
+        publication_base_ref,
+        publication_revision_ids,
+        verify_publication_commit,
+    )
     from curie_api.repository_access import lineage_repository
 
     async def prove() -> Any:
         async with client.app.state.sessionmaker() as session:
             publication = await publication_queries.get_publication(
-                session, uuid.UUID(publication_id)
+                session, uuid.UUID(publication_id), tenant_id=None
             )
             assert publication is not None and publication.lineage is not None
             repository = await lineage_repository(session, get_settings(), publication.lineage)
@@ -1736,7 +1806,12 @@ def _real_proof(client: TestClient, publication_id: str, head_sha: str) -> Any:
             )
             branch = await publication_base_ref(session, code_host, publication, repository)
             return await verify_publication_commit(
-                code_host, repository, publication, commit_sha=head_sha, base_branch=branch
+                code_host,
+                repository,
+                publication,
+                commit_sha=head_sha,
+                base_branch=branch,
+                revision_ids=publication_revision_ids(publication),
             )
 
     return client.portal.call(prove)

@@ -23,36 +23,42 @@ import posixpath
 import re
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, cast, get_args
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
 
-from aci_protocol import BootEnv
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
+
+from .publication_spec import (
+    _CA_BUNDLE_ENV,
+    _CONFLICT_PREPARE_SCRIPT,
+    _CONFLICT_PUBLISH_SCRIPT,
+    _HEADER_FORM_ENV,
+    _MARKER_LOG_LINE,
+    _MAX_JOB_ERROR,
+    _ORIGIN_ENV,
+    _PUBLICATION_SCRIPT_PREDECESSORS,
+    _PUBLISH_SCRIPT,
+    HEADER_FORMS,
+    MAX_PATCH_BYTES,
+    HeaderForm,
+    PublicationPayload,
+    PublicationResourceError,
+    PublicationResourceNames,
+    PublicationScriptMismatch,
+    PublicationTransport,
+    _redact,
+    _valid_publication_branch,
+    clean_origin,
+    marker_adopted_revision,
+    publication_resource_names,
+    valid_base_branch,
+    valid_repository_path,
+)
 
 if TYPE_CHECKING:
     from .publication_loop import PublicationJobObservation
 
-MAX_PATCH_BYTES = 900_000
-_AUTHORIZATION_LOG = re.compile(
-    r"(?:Authorization|PRIVATE-TOKEN):\s*(?:(?:Basic|Bearer|token)\s+)?[^\s]+", re.IGNORECASE
-)
-_URL_USERINFO = re.compile(r"(https?://)[^/\s@]+@", re.IGNORECASE)
-_MARKER_LOG_LINE = re.compile(r"^CURIE_[A-Z_]+=")
-# Failed Job text leaves the cluster into thread history; keep it bounded.
-_MAX_JOB_ERROR = 1500
-_REPOSITORY_SEGMENT = re.compile(r"[A-Za-z0-9._-]+")
-
-# How git sends the push credential, as the API names it (ADR 0197). GitHub
-# is ``authorization_basic`` with ``x-access-token``; GitLab refuses a Bearer
-# header, so the form travels with the credential instead of being assumed.
-HeaderForm = Literal["authorization_basic", "authorization_bearer", "private_token"]
-HEADER_FORMS: frozenset[str] = frozenset(get_args(HeaderForm))
-# The Job's env names for the transport facts, read back on adoption.
-_ORIGIN_ENV = "CODE_HOST_ORIGIN"
-_HEADER_FORM_ENV = "CODE_HOST_HEADER_FORM"
-# The same boot contract key the sandbox reads, named from its one declaration.
-_CA_BUNDLE_ENV = BootEnv.env_key("repo_ca_bundle")
 _CA_VOLUME = "code-host-trust"
 # The per-publication ConfigMap key carrying the CA PEM. The Job lives in the
 # publication namespace, so it must not reference the release namespace's
@@ -62,81 +68,10 @@ _CA_CONFIG_MAP_KEY = "code-host-ca.pem"
 _CONFIG_MAP_MAX_BYTES = 1_048_576
 
 
-def _redact(text: str) -> str:
-    text = _AUTHORIZATION_LOG.sub("Authorization: [REDACTED]", text)
-    return _URL_USERINFO.sub(r"\1[REDACTED]@", text)
-
-
 def _field(obj: Any, name: str, attr: str | None = None) -> Any:
     if isinstance(obj, dict):
         return obj.get(name)
     return getattr(obj, attr or name, None)
-
-
-class PublicationResourceError(RuntimeError):
-    """A publication cannot be represented by the hardened Job contract."""
-
-
-@dataclass(frozen=True)
-class PublicationTransport:
-    """Where and how the Job pushes, as the API's credential named it.
-
-    None of these is secret. ``origin`` is the code host's scheme, host and
-    optional base path; the clone URL is the origin plus the repository path.
-    ``ca_bundle_ref`` is the path of a PEM bundle mounted in the Job, or None
-    for the public trust store.
-    """
-
-    origin: str
-    header_form: HeaderForm
-    ca_bundle_ref: str | None = None
-
-
-def clean_origin(origin: str) -> bool:
-    """Whether ``origin`` is a credential-free HTTPS origin with no trailing slash."""
-
-    try:
-        parsed = urlsplit(origin)
-        _ = parsed.port
-    except ValueError:
-        return False
-    return (
-        parsed.scheme == "https"
-        and bool(parsed.hostname)
-        and parsed.username is None
-        and parsed.password is None
-        and not parsed.query
-        and not parsed.fragment
-        and not origin.endswith("/")
-    )
-
-
-def valid_repository_path(path: str) -> bool:
-    """A repository path of two or more plain segments (``owner/name`` or deeper)."""
-
-    segments = path.split("/")
-    return len(segments) >= 2 and all(
-        _REPOSITORY_SEGMENT.fullmatch(segment) and segment not in {".", ".."}
-        for segment in segments
-    )
-
-
-def valid_base_branch(branch: str) -> bool:
-    """Whether a required short branch name can name an exact heads ref."""
-
-    return (
-        isinstance(branch, str)
-        and 0 < len(branch) <= 1024
-        and branch not in {"@", "HEAD"}
-        and not branch.startswith(("-", "/", "refs/heads/"))
-        and not branch.endswith(("/", "."))
-        and re.fullmatch(r"[0-9a-fA-F]{40,64}", branch) is None
-        and re.search(r"[\x00-\x20\x7f~^:?*\[\\]", branch) is None
-        and not any(part in branch for part in ("..", "@{", "//"))
-        and all(
-            not part.startswith(".") and not part.endswith(".lock") for part in branch.split("/")
-        )
-    )
 
 
 @dataclass(frozen=True)
@@ -167,231 +102,12 @@ class PublicationJobSettings:
 
 
 @dataclass(frozen=True)
-class PublicationPayload:
-    publication_id: uuid.UUID
-    revision_id: uuid.UUID
-    revision_number: int
-    repo_full_name: str
-    clean_clone_url: str
-    base_branch: str
-    base_sha: str
-    expected_prior_head: str
-    expected_remote_head: str | None
-    patch: bytes
-    branch: str
-    title: str
-    transport: PublicationTransport
-    branch_prefix: str | None = None
-
-
-@dataclass(frozen=True)
-class PublicationResourceNames:
-    config_map: str
-    secret: str
-    job: str
-
-
-@dataclass(frozen=True)
 class PublicationResources:
     names: PublicationResourceNames
     config_map: dict[str, Any]
     secret: dict[str, Any]
     job: dict[str, Any]
     owner_uid: str
-
-
-def deterministic_publication_branch(publication_id: uuid.UUID) -> str:
-    return f"curie/publication-{publication_id.hex}"
-
-
-def publication_resource_names(publication_id: uuid.UUID) -> PublicationResourceNames:
-    suffix = publication_id.hex[:20]
-    return PublicationResourceNames(
-        config_map=f"curie-publication-{suffix}",
-        secret=f"curie-publication-{suffix}",
-        job=f"curie-publication-{suffix}",
-    )
-
-
-_PUBLISH_SCRIPT = r"""#!/bin/bash
-set -euo pipefail
-umask 077
-if [[ -n "${PUBLICATION_BRANCH_PREFIX:-}" && "$BRANCH" != "${PUBLICATION_BRANCH_PREFIX}"* ]]; then
-  echo "publication branch does not carry the required prefix" >&2
-  exit 1
-fi
-
-redact() {
-  # Credentials are never deliberately logged. This filter is defence in depth
-  # for diagnostics git returns: it drops userinfo from any URL, including the
-  # configured origin's, and any credential header.
-  auth_scheme='([Bb][Aa][Ss][Ii][Cc]|[Bb][Ee][Aa][Rr][Ee][Rr]|'
-  auth_scheme+='[Tt][Oo][Kk][Ee][Nn])'
-  sed -E -e 's#(https?://)[^/@[:space:]]*@#\1#g' \
-      -e "s#(Authorization|PRIVATE-TOKEN):[[:space:]]*(${auth_scheme}[[:space:]]+)?"\
-"[^[:space:]]+#Authorization: [REDACTED]#gI"
-}
-
-git_with_timeout() {
-  # Git must not forward an operator credential to a redirected origin. Keep
-  # this invocation-scoped so no credential or transport setting is persisted
-  # in the checkout configuration.
-  timeout --signal=TERM "${GIT_TIMEOUT_SECONDS}s" git -c http.followRedirects=false \
-    -c include.path=/tmp/curie-git-auth.config "$@"
-}
-
-cleanup_auth() {
-  rm -f /tmp/curie-git-user /tmp/curie-git-pass /tmp/curie-askpass \
-    /tmp/curie-git-auth.config
-}
-trap cleanup_auth EXIT
-
-credential_path="${CURIE_CREDENTIAL_PATH:-/credentials/credential}"
-patch_path="${CURIE_PATCH_PATH:-/publication/changes.patch}"
-work_dir="${CURIE_WORK_DIR:-/work}"
-export CURIE_CREDENTIAL_PATH="$credential_path"
-
-if [[ "$CLEAN_CLONE_URL" != "$CODE_HOST_ORIGIN/"* ]]; then
-  echo "publication clone URL is not under the code host origin" >&2
-  exit 1
-fi
-
-# The header form decides how git presents the credential (ADR 0197). Basic is
-# a username and password through askpass; any other form is one extra header
-# scoped to the origin, written to an include file so it never enters argv or
-# the environment.
-python - <<'PY'
-import base64
-import os
-from pathlib import Path
-
-value = Path(os.environ["CURIE_CREDENTIAL_PATH"]).read_text().strip()
-form = os.environ["CODE_HOST_HEADER_FORM"]
-origin = os.environ["CODE_HOST_ORIGIN"]
-user, password, header = "", "", ""
-if form == "authorization_basic":
-    scheme, _, encoded = value.partition(" ")
-    if scheme.lower() != "basic":
-        raise SystemExit("publication credential is not Basic authorization")
-    try:
-        user, password = base64.b64decode(encoded, validate=True).decode().split(":", 1)
-    except (ValueError, UnicodeError):
-        raise SystemExit("publication credential is not valid Basic authorization")
-elif form == "authorization_bearer":
-    if not value.lower().startswith("bearer "):
-        raise SystemExit("publication credential is not Bearer authorization")
-    header = f"Authorization: {value}"
-elif form == "private_token":
-    header = f"PRIVATE-TOKEN: {value}"
-else:
-    raise SystemExit("publication credential header form is unknown")
-if any(char in value for char in "\r\n\0\"\\"):
-    raise SystemExit("publication credential contains a forbidden character")
-Path("/tmp/curie-git-user").write_text(user)
-Path("/tmp/curie-git-pass").write_text(password)
-config = f'[http "{origin}/"]\n\textraHeader = "{header}"\n' if header else ""
-Path("/tmp/curie-git-auth.config").write_text(config)
-PY
-
-cat >/tmp/curie-askpass <<'ASKPASS'
-#!/bin/sh
-case "$1" in
-  *sername*) cat /tmp/curie-git-user ;;
-  *) cat /tmp/curie-git-pass ;;
-esac
-ASKPASS
-chmod 0700 /tmp/curie-askpass
-export GIT_ASKPASS=/tmp/curie-askpass
-export GIT_TERMINAL_PROMPT=0
-
-if [[ ! -s "$patch_path" ]]; then
-  echo "publication Job requires a non-empty patch" >&2
-  exit 1
-fi
-
-mkdir -p "$work_dir"
-cd "$work_dir"
-git_with_timeout clone "$CLEAN_CLONE_URL" repo 2> >(redact >&2)
-cd repo
-git_with_timeout remote set-url origin "$CLEAN_CLONE_URL"
-git_with_timeout config --get remote.origin.url | grep -Fx "$CLEAN_CLONE_URL" >/dev/null
-if ! git_with_timeout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
-  git_with_timeout fetch --depth=1 origin "$BASE_SHA" 2> >(redact >&2)
-fi
-git_with_timeout checkout --detach "$BASE_SHA" 2> >(redact >&2)
-git_with_timeout switch -c "$BRANCH" 2> >(redact >&2)
-remote_head=$(git_with_timeout ls-remote origin "refs/heads/$BRANCH" \
-  2> >(redact >&2) | awk '{print $1}')
-if [[ "$remote_head" != "$EXPECTED_REMOTE_HEAD" ]]; then
-  echo "publication branch head conflict" >&2
-  exit 1
-fi
-git_with_timeout apply --check --binary "$patch_path"
-git_with_timeout apply --binary "$patch_path"
-git_with_timeout add --all
-if git_with_timeout diff --cached --quiet; then
-  echo "publication patch produced no changes" >&2
-  exit 1
-fi
-git_with_timeout -c user.name="$GIT_USER_NAME" -c user.email="$GIT_USER_EMAIL" commit \
-  -m "$COMMIT_TITLE" -m "Curie-Revision: $REVISION_ID"
-if [[ -z "$EXPECTED_REMOTE_HEAD" ]]; then
-  if [[ -z "$BASE_BRANCH" || "$BASE_BRANCH" == refs/heads/* || "$BASE_BRANCH" == -* ]] || \
-      ! git_with_timeout check-ref-format "refs/heads/$BASE_BRANCH"; then
-    echo "publication base branch is invalid" >&2
-    exit 1
-  fi
-  approved_commit=$(git_with_timeout rev-parse HEAD)
-  git_with_timeout fetch --no-tags origin "refs/heads/$BASE_BRANCH" 2> >(redact >&2)
-  base_tip=$(git_with_timeout rev-parse --verify 'FETCH_HEAD^{commit}')
-  if [[ "$base_tip" != "$BASE_SHA" ]]; then
-    replay_reason=publication_base_moved_replay_failed
-    if git_with_timeout merge-base --is-ancestor "$BASE_SHA" "$base_tip"; then
-      if git_with_timeout checkout --detach "$base_tip" 2> >(redact >&2); then
-        if git_with_timeout -c user.name="$GIT_USER_NAME" -c user.email="$GIT_USER_EMAIL" \
-            cherry-pick "$approved_commit" 2> >(redact >&2); then
-          replay_reason=
-        else
-          replay_status=$?
-          if [[ "$replay_status" -eq 1 ]]; then
-            if conflicts=$(git_with_timeout diff --name-only --diff-filter=U); then
-              if [[ -n "$conflicts" ]]; then
-                replay_reason=publication_base_moved_conflict
-              elif git_with_timeout rev-parse --verify CHERRY_PICK_HEAD >/dev/null 2>&1 && \
-                  git_with_timeout diff --cached --quiet; then
-                replay_reason=publication_base_moved_empty
-              fi
-            fi
-          fi
-        fi
-      fi
-    else
-      ancestry_status=$?
-      if [[ "$ancestry_status" -eq 1 ]]; then
-        replay_reason=publication_base_moved_unrelated
-      fi
-    fi
-    if [[ -n "$replay_reason" ]]; then
-      case "$replay_reason" in
-        publication_base_moved_conflict) detail='approved patch does not apply to the new tip' ;;
-        publication_base_moved_empty) detail='approved patch replay produced no changes' ;;
-        publication_base_moved_unrelated)
-          detail='new tip does not descend from the approved base' ;;
-        *) detail='approved patch replay failed' ;;
-      esac
-      echo "$replay_reason: base branch $BASE_BRANCH moved from $BASE_SHA to $base_tip; $detail" >&2
-      exit 1
-    fi
-  fi
-fi
-commit_sha=$(git_with_timeout rev-parse HEAD)
-# The lease is the branch guard: the push lands only if the remote branch still
-# holds the head this revision was approved against.
-git_with_timeout push \
-  --force-with-lease=refs/heads/$BRANCH:$EXPECTED_REMOTE_HEAD \
-  origin "HEAD:refs/heads/$BRANCH" 2> >(redact >&2)
-echo "CURIE_COMMIT_SHA=$commit_sha"
-"""
 
 
 def _owner_reference(settings: PublicationJobSettings, owner_uid: str) -> list[dict[str, Any]]:
@@ -405,40 +121,6 @@ def _owner_reference(settings: PublicationJobSettings, owner_uid: str) -> list[d
             "blockOwnerDeletion": False,
         }
     ]
-
-
-def publication_branch_is_valid(branch: str, branch_prefix: str | None) -> bool:
-    """Accept a stored lineage branch without renaming it.
-
-    Historical branches stay under ``curie/``. A platform-named automatic
-    branch (``<prefix>publication-<hex>``) stays valid after the operator
-    clears that prefix. An optional prefix, when still recorded, must match.
-    Components that git itself rejects (``.lock``, a trailing dot, ``..``)
-    never pass.
-    """
-
-    if ".." in branch or branch.startswith(("/", ".")) or "//" in branch or branch.endswith("/"):
-        return False
-    parts = branch.split("/")
-    if any(not part or part.endswith(".lock") or part.endswith(".") for part in parts):
-        return False
-    if branch_prefix:
-        rest = branch.removeprefix(branch_prefix)
-        if not (
-            branch.startswith(branch_prefix)
-            and rest != ""
-            and re.fullmatch(r"[A-Za-z0-9._/-]+", rest) is not None
-        ):
-            return False
-    historical = re.fullmatch(r"curie/[A-Za-z0-9._/-]+", branch) is not None
-    named = (
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}/publication-[0-9a-f]+", branch) is not None
-    )
-    return historical or named
-
-
-def _valid_publication_branch(payload: PublicationPayload) -> bool:
-    return publication_branch_is_valid(payload.branch, payload.branch_prefix)
 
 
 def _check_transport(
@@ -508,11 +190,20 @@ def build_publication_resources(
     *,
     credential: str,
     settings: PublicationJobSettings,
+    prepare_merge: bool = False,
 ) -> PublicationResources:
     if len(payload.patch) > MAX_PATCH_BYTES:
         raise PublicationResourceError(
             f"publication patch exceeds the {MAX_PATCH_BYTES} raw-byte limit"
         )
+    if payload.publication_mode not in (None, "base_conflict_merge"):
+        raise PublicationResourceError("publication mode is unknown")
+    conflict = payload.publication_mode == "base_conflict_merge"
+    script = _CONFLICT_PUBLISH_SCRIPT if conflict else _PUBLISH_SCRIPT
+    if prepare_merge:
+        if not conflict:
+            raise PublicationResourceError("only a conflict merge can be prepared")
+        script = _CONFLICT_PREPARE_SCRIPT
     if not payload.patch:
         # A metadata-only revision has nothing to push; the API applies it.
         raise PublicationResourceError("the publication Job only pushes a non-empty patch")
@@ -528,7 +219,21 @@ def build_publication_resources(
         raise PublicationResourceError(
             "publication expected prior head must be 40-64 lowercase hexadecimal characters"
         )
-    if payload.base_sha != payload.expected_prior_head:
+    if conflict:
+        if payload.adoptable_revision_ids:
+            raise PublicationResourceError(
+                "conflict publication cannot adopt predecessor revisions"
+            )
+        if (
+            payload.expected_remote_head != payload.expected_prior_head
+            or payload.base_sha == payload.expected_prior_head
+            or payload.lineage_base_sha is None
+            or re.fullmatch(r"[0-9a-f]{40,64}", payload.lineage_base_sha) is None
+        ):
+            raise PublicationResourceError("conflict publication has invalid merge parents or base")
+        if any(line.startswith("Curie-Revision:") for line in payload.title.splitlines()):
+            raise PublicationResourceError("publication title contains a revision marker")
+    elif payload.base_sha != payload.expected_prior_head:
         raise PublicationResourceError("publication base SHA does not match expected prior head")
     if payload.expected_remote_head is not None and (
         re.fullmatch(r"[0-9a-f]{40,64}", payload.expected_remote_head) is None
@@ -537,9 +242,22 @@ def build_publication_resources(
         raise PublicationResourceError("publication expected remote head is invalid")
     if payload.revision_number <= 0:
         raise PublicationResourceError("publication revision number must be positive")
+    if payload.revision_id in payload.adoptable_revision_ids or len(
+        set(payload.adoptable_revision_ids)
+    ) != len(payload.adoptable_revision_ids):
+        raise PublicationResourceError("publication adoptable revisions are invalid")
+    if conflict and not prepare_merge:
+        if (
+            payload.expected_merge_sha is None
+            or re.fullmatch(r"[0-9a-f]{40,64}", payload.expected_merge_sha) is None
+            or payload.expected_merge_sha in (payload.expected_prior_head, payload.base_sha)
+        ):
+            raise PublicationResourceError("the conflict push requires a recorded merge SHA")
+    elif payload.expected_merge_sha is not None:
+        raise PublicationResourceError("only the conflict push accepts a recorded merge SHA")
     ca_mount = _check_transport(payload, settings)
     ca_pem = _read_ca_bundle(settings) if ca_mount is not None else None
-    config_map_bytes = len(payload.patch) + len(_PUBLISH_SCRIPT.encode())
+    config_map_bytes = len(payload.patch) + len(script.encode())
     if ca_pem is not None:
         config_map_bytes += len(ca_pem.encode())
     if config_map_bytes > _CONFIG_MAP_MAX_BYTES:
@@ -550,7 +268,7 @@ def build_publication_resources(
         raise PublicationResourceError("publication credential is empty")
     if min(settings.active_deadline_seconds, settings.git_timeout_seconds) <= 0:
         raise PublicationResourceError("publication timeouts must be positive")
-    names = publication_resource_names(payload.publication_id)
+    names = publication_resource_names(payload.publication_id, prepare_merge=prepare_merge)
     owner_uid = settings.owner_uid or str(
         uuid.uuid5(uuid.NAMESPACE_URL, f"curie:{settings.namespace}:{settings.owner_name}")
     )
@@ -585,8 +303,20 @@ def build_publication_resources(
         "active_deadline_seconds": settings.active_deadline_seconds,
         "git_timeout_seconds": settings.git_timeout_seconds,
     }
+    if payload.expected_merge_sha is not None:
+        contract["expected_merge_sha"] = payload.expected_merge_sha
+    if prepare_merge:
+        contract["prepare_merge"] = True
+    if conflict:
+        contract["publication_mode"] = payload.publication_mode
+        contract["lineage_base_sha"] = payload.lineage_base_sha
     if ca_pem is not None:
         contract["ca_bundle_sha256"] = hashlib.sha256(ca_pem.encode()).hexdigest()
+    adoptable = " ".join(str(revision) for revision in payload.adoptable_revision_ids)
+    if adoptable:
+        # Absent for an ordinary publication, so its hash input is unchanged
+        # and a worker upgrade still adopts the Jobs it left running.
+        contract["adoptable_revision_ids"] = adoptable
     annotations = {
         "curietech.ai/publication-contract-sha256": hashlib.sha256(
             json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()
@@ -606,7 +336,7 @@ def build_publication_resources(
         "binaryData": {
             "changes.patch": base64.b64encode(payload.patch).decode("ascii"),
         },
-        "data": {"publish.sh": _PUBLISH_SCRIPT},
+        "data": {"publish.sh": script},
     }
     if ca_pem is not None:
         config_map["data"][_CA_CONFIG_MAP_KEY] = ca_pem
@@ -636,6 +366,14 @@ def build_publication_resources(
         {"name": "GIT_USER_EMAIL", "value": settings.git_user_email},
         {"name": "GIT_TIMEOUT_SECONDS", "value": str(settings.git_timeout_seconds)},
     ]
+    if payload.expected_merge_sha is not None:
+        env.append({"name": "EXPECTED_MERGE_SHA", "value": payload.expected_merge_sha})
+    if conflict:
+        env.append({"name": "PUBLICATION_MODE", "value": "base_conflict_merge"})
+        assert payload.lineage_base_sha is not None
+        env.append({"name": "LINEAGE_BASE_SHA", "value": payload.lineage_base_sha})
+    if adoptable:
+        env.append({"name": "ADOPTABLE_REVISION_IDS", "value": adoptable})
     volume_mounts: list[dict[str, Any]] = [
         {"name": "publication", "mountPath": "/publication", "readOnly": True},
         {"name": "credentials", "mountPath": "/credentials", "readOnly": True},
@@ -736,7 +474,7 @@ def build_publication_resources(
 def _as_serialized_mapping(obj: Any) -> dict[str, Any]:
     if isinstance(obj, dict):
         return copy.deepcopy(obj)
-    serialized = k8s_client.ApiClient().sanitize_for_serialization(obj)
+    serialized = k8s_client.ApiClient().sanitize_for_serialization(obj)  # type: ignore[no-untyped-call]
     if not isinstance(serialized, dict):
         raise PublicationResourceError("Kubernetes returned a non-object publication resource")
     return serialized
@@ -815,6 +553,36 @@ def validate_adopted_resource(
             "data": expected["data"],
         }
         if _expected_projection(actual, contract) != contract:
+            expected_data = contract["data"]
+            actual_data = actual.get("data")
+            expected_script = expected_data.get("publish.sh")
+            observed_script = (
+                actual_data.get("publish.sh") if isinstance(actual_data, dict) else None
+            )
+            predecessors = (
+                _PUBLICATION_SCRIPT_PREDECESSORS.get(
+                    hashlib.sha256(expected_script.encode()).hexdigest(), frozenset()
+                )
+                if isinstance(expected_script, str)
+                else frozenset()
+            )
+            script_only = (
+                actual.get("immutable") is expected["immutable"]
+                and _expected_projection(actual.get("binaryData"), contract["binaryData"])
+                == contract["binaryData"]
+                and isinstance(actual_data, dict)
+                and set(actual_data) == set(expected_data)
+                and isinstance(observed_script, str)
+                and hashlib.sha256(observed_script.encode()).hexdigest() in predecessors
+                and all(
+                    key == "publish.sh" or actual_data.get(key) == value
+                    for key, value in expected_data.items()
+                )
+            )
+            if script_only:
+                raise PublicationScriptMismatch(
+                    f"refusing to adopt ConfigMap {expected_metadata['name']!r}: payload mismatch"
+                )
             raise PublicationResourceError(
                 f"refusing to adopt ConfigMap {expected_metadata['name']!r}: payload mismatch"
             )
@@ -929,9 +697,9 @@ class KubernetesPublicationCluster:
 
     def __init__(self, namespace: str, *, kubeconfig: str | None = None) -> None:
         try:
-            k8s_config.load_incluster_config()
+            k8s_config.load_incluster_config()  # type: ignore[no-untyped-call]
         except k8s_config.ConfigException:
-            k8s_config.load_kube_config(config_file=kubeconfig)
+            k8s_config.load_kube_config(config_file=kubeconfig)  # type: ignore[no-untyped-call]
         self.namespace = namespace
         self._core = k8s_client.CoreV1Api()
         self._batch = k8s_client.BatchV1Api()
@@ -984,20 +752,43 @@ class KubernetesPublicationCluster:
         # matching label on a hostile or stale object from authorizing partial
         # adoption. Reads are exact-name GETs; publication RBAC needs no Secret
         # list permission.
+        config_map_needs_replace = False
         for obj in objects:
             kind = str(obj["kind"])
             if existing[kind] is not None:
-                validate_adopted_resource(
-                    kind,
-                    obj,
-                    existing[kind],
-                    # A stale immutable Secret is replaced by UID below when
-                    # no Job exists, so reading/comparing credential bytes is
-                    # unnecessary in that recovery shape.
-                    compare_secret_value=not (kind == "Secret" and existing["Job"] is None),
-                )
+                try:
+                    validate_adopted_resource(
+                        kind,
+                        obj,
+                        existing[kind],
+                        # A stale immutable Secret is replaced by UID below when
+                        # no Job exists, so reading/comparing credential bytes is
+                        # unnecessary in that recovery shape.
+                        compare_secret_value=not (kind == "Secret" and existing["Job"] is None),
+                    )
+                except PublicationScriptMismatch:
+                    if kind != "ConfigMap" or existing["Job"] is not None:
+                        raise
+                    config_map_needs_replace = True
 
         config_map, secret, job = objects
+        if config_map_needs_replace:
+            serialized_config_map = _as_serialized_mapping(existing["ConfigMap"])
+            config_map_uid = (serialized_config_map.get("metadata") or {}).get("uid")
+            if not config_map_uid:
+                raise PublicationResourceError(
+                    f"refusing to replace ConfigMap {resources.names.config_map!r} "
+                    "without a stable UID"
+                )
+            self._core.delete_namespaced_config_map(
+                resources.names.config_map,
+                self.namespace,
+                body=cast(
+                    k8s_client.V1DeleteOptions,
+                    {"preconditions": {"uid": config_map_uid}},
+                ),
+            )
+            existing["ConfigMap"] = None
         if existing["ConfigMap"] is None:
             self._create("ConfigMap", config_map)
 
@@ -1015,7 +806,10 @@ class KubernetesPublicationCluster:
             self._core.delete_namespaced_secret(
                 resources.names.secret,
                 self.namespace,
-                body={"preconditions": {"uid": secret_uid}},
+                body=cast(
+                    k8s_client.V1DeleteOptions,
+                    {"preconditions": {"uid": secret_uid}},
+                ),
             )
             existing["Secret"] = None
         if existing["Secret"] is None:
@@ -1048,6 +842,44 @@ class KubernetesPublicationCluster:
                 observed,
                 compare_secret_value=kind != "Secret",
             )
+
+    def validate_existing_prepare(self, resources: PublicationResources) -> None:
+        """Validate an existing prepare Job across an immutable publish.sh upgrade.
+
+        Everything stays exact: owner and metadata contract, patch bytes,
+        ConfigMap keys other than publish.sh, Secret shape and the whole Job
+        spec. Only a ConfigMap carrying an older Curie publish.sh is allowed;
+        an existing prepare Job already references that immutable ConfigMap,
+        and the later push Job reconstructs the commit and checks the stored
+        merge SHA before pushing.
+        """
+
+        owner_name = resources.config_map["metadata"]["ownerReferences"][0]["name"]
+        live_uid = self.owner_uid(str(owner_name))
+        objects = [
+            copy.deepcopy(resources.config_map),
+            copy.deepcopy(resources.secret),
+            copy.deepcopy(resources.job),
+        ]
+        for obj in objects:
+            obj["metadata"]["ownerReferences"][0]["uid"] = live_uid
+        for obj in objects:
+            kind = str(obj["kind"])
+            observed = self._read_existing(kind, obj)
+            if observed is None:
+                raise PublicationResourceError(
+                    f"in-flight publication is missing deterministic {kind}"
+                )
+            try:
+                validate_adopted_resource(
+                    kind,
+                    obj,
+                    observed,
+                    compare_secret_value=kind != "Secret",
+                )
+            except PublicationScriptMismatch:
+                if kind != "ConfigMap":
+                    raise
 
     def observe(self, job_name: str) -> PublicationJobObservation:
         # Local import avoids a module import cycle: publication_loop owns the
@@ -1208,6 +1040,7 @@ class KubernetesPublicationCluster:
         return PublicationJobObservation(
             phase=phase,
             commit_sha=commit_match.group(1) if commit_match else None,
+            adopted_revision_id=marker_adopted_revision(logs),
             logs=logs,
             error=error,
             transport=job_transport(job),

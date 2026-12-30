@@ -14,8 +14,9 @@ ship a fail-open.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import ValidationError
@@ -149,10 +150,28 @@ def _mcp_server_names(obj: object) -> set[str] | None:
     return None if servers is None else set(servers)
 
 
+def _wrap_mcp_payload(obj: object) -> dict[str, Any]:
+    """Wrap a bare servers map in ``{"mcpServers": ...}``, preserving a full config."""
+
+    return obj if isinstance(obj, dict) and "mcpServers" in obj else {"mcpServers": obj}
+
+
+def _stdio_server_names(servers: Mapping[str, McpServer] | None) -> set[str] | None:
+    """Filter a parsed server map down to stdio servers, propagating ``None`` poison."""
+
+    if servers is None:
+        return None
+    return {
+        name
+        for name, server in servers.items()
+        if server.command is not None and server.type in (None, "stdio")
+    }
+
+
 def _mcp_servers(obj: object) -> dict[str, McpServer] | None:
     """``_mcp_server_names`` with each server's declaration kept."""
 
-    payload = obj if isinstance(obj, dict) and "mcpServers" in obj else {"mcpServers": obj}
+    payload = _wrap_mcp_payload(obj)
     try:
         config = McpConfig.model_validate(payload)
     except ValidationError:
@@ -183,14 +202,7 @@ def declared_stdio_server_names(root: str | Path) -> set[str] | None:
     only servers that may call a connector route (ADR 0240 decision 1).
     """
 
-    servers = declared_mcp_servers(root)
-    if servers is None:
-        return None
-    return {
-        name
-        for name, server in servers.items()
-        if server.command is not None and server.type in (None, "stdio")
-    }
+    return _stdio_server_names(declared_mcp_servers(root))
 
 
 def declared_mcp_servers(root: str | Path) -> dict[str, McpServer] | None:

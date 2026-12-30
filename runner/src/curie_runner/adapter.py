@@ -49,15 +49,16 @@ from claude_agent_sdk._internal.session_store import project_key_for_directory
 from claude_agent_sdk._internal.transport.subprocess_cli import _DEFAULT_MAX_BUFFER_SIZE
 from claude_agent_sdk.types import (
     CanUseTool,
-    McpSdkServerConfig,
     PermissionMode,
     SessionKey,
     SessionStore,
     SessionStoreEntry,
     SettingSource,
 )
+from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
     ConversationMessage,
     HarnessReplayState,
@@ -66,7 +67,18 @@ from .history import (
     validate_assistant_groups,
     validate_group_provenance,
 )
+from .mcp_argv import CredentialSafeCLITransport
 from .mcp_argv import install as install_mcp_argv_offload
+from .personal_auth import (
+    AuthMode,
+    PersonalConfigDirs,
+    effective_auth_mode,
+    inspect_managed_policy,
+    personal_cli_env,
+    require_claude_reviewer_model,
+    require_owner_grant,
+)
+from .side_effects import ARGUMENTS_WITHHELD_TOOLS
 from .startup_diagnostics import StderrTail, sdk_initialize_diagnostics
 
 install_mcp_argv_offload()
@@ -172,14 +184,48 @@ def _recover_assistant_groups(
 # the flag-settings layer (``ClaudeAgentOptions.settings``, the ``--settings``
 # CLI flag, highest priority among user-controlled settings), and with both
 # texts empty the CLI emits no attribution instruction at all, so no model --
-# Claude or otherwise -- ever sees one.
+# Claude or otherwise -- ever sees one. This is the only settings layer the
+# runner uses (ADR 0298). It is passed as inline JSON on the CLI's argv, not
+# as a file, so there is nothing on disk for the agent to rewrite.
 _SDK_ATTRIBUTION_OFF_SETTINGS = json.dumps({"attribution": {"commit": "", "pr": ""}})
 _SDK_TITLE_MODEL_ENV = "ANTHROPIC_DEFAULT_HAIKU_MODEL"
 _SDK_REVIEWER_MODEL_ENV = "ANTHROPIC_DEFAULT_OPUS_MODEL"
-# The settings the CLI loads, passed explicitly (#3766, ADR-0189). Today's
-# loading, kept on purpose: ``[]`` would also stop a workspace ``CLAUDE.md``.
-_SETTING_SOURCES: tuple[SettingSource, ...] = ("user", "project", "local")
+# The CLI loads no setting source (ADR 0298, amending ADR 0189). The ``user``,
+# ``project`` and ``local`` settings files are all agent writable, and the CLI
+# applies a file written mid-session to the next tool call: its hooks run and
+# its ``env`` reaches the process that holds the model credential. The runner
+# reads the workspace instruction files itself (workspace_instructions.py).
+_SETTING_SOURCES: tuple[SettingSource, ...] = ()
 _SDK_DISABLE_TERMINAL_TITLE_ENV = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+
+
+def _withhold_arguments(entries: list[Any]) -> list[Any]:
+    """Empty the input of each withheld tool call in an assistant entry.
+
+    The native mirror leaves the runner as the turn's checkpoint, so the input
+    the action frame withholds (ADR 0286 decision 4) is withheld here too. Only
+    a ``tool_use`` block of an assistant message's own content is a call; any
+    other payload, including another tool's input or result that happens to
+    hold a call-shaped value, is kept verbatim. The portable projection writes
+    the same empty input, so native and portable content still correspond
+    exactly on replay. ``entries`` is a fresh copy and is changed in place.
+    """
+
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") != "assistant":
+            continue
+        message = entry.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (
+                isinstance(block, dict)
+                and block.get("type") == "tool_use"
+                and block.get("name") in ARGUMENTS_WITHHELD_TOOLS
+            ):
+                block["input"] = {}
+    return entries
 
 
 class _SeededSessionStore:
@@ -224,7 +270,7 @@ class _SeededSessionStore:
         return HarnessReplayState(
             harness="claude",
             kind=kind,
-            entries=tuple(json.loads(json.dumps(selected))),
+            entries=tuple(_withhold_arguments(json.loads(json.dumps(selected)))),
         )
 
     def request_full_checkpoint(self) -> None:
@@ -265,6 +311,35 @@ def _checkpoint_keeps_system_prompt(
         and isinstance(attachment := entry.get("attachment"), dict)
         and attachment.get("type") == "prompt_snapshot"
     )
+
+
+def _without_approval_pause(entries: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Discard the approval pause reminder while retaining the transcript chain.
+
+    The bundled CLI records the stop reason as an attachment and renders it
+    after the next user message. Keep the earlier tool result in the history.
+    """
+    kept: list[dict[str, Any]] = []
+    skipped_parents: dict[str, Any] = {}
+    for entry in entries:
+        parent = entry.get("parentUuid")
+        if isinstance(parent, str) and parent in skipped_parents:
+            parent = skipped_parents[parent]
+            entry = {**entry, "parentUuid": parent}
+
+        attachment = entry.get("attachment")
+        if (
+            entry.get("type") == "attachment"
+            and isinstance(attachment, dict)
+            and attachment.get("type") == "hook_stopped_continuation"
+            and attachment.get("hookEvent") == "PreToolUse"
+            and attachment.get("message") == APPROVAL_PAUSE_STOP_REASON
+        ):
+            if isinstance(entry_id := entry.get("uuid"), str):
+                skipped_parents[entry_id] = parent
+            continue
+        kept.append(entry)
+    return kept
 
 
 def build_structured_resume(
@@ -322,14 +397,11 @@ def build_structured_resume(
         )
         checkpoint = ()
     if checkpoint:
-        native_entries = cast(
-            "list[SessionStoreEntry]",
-            json.loads(json.dumps(checkpoint)),
-        )
+        native_entries = cast("list[SessionStoreEntry]", _without_approval_pause(checkpoint))
         store = _SeededSessionStore(
             key,
             native_entries,
-            checkpoint_required=False,
+            checkpoint_required=len(native_entries) != len(checkpoint),
         )
         return StructuredResume(
             session_id=session_id,
@@ -393,7 +465,12 @@ def _content_block_to_dict(block: object) -> dict[str, Any] | None:
     if isinstance(block, ThinkingBlock):
         return {"type": "thinking", "thinking": block.thinking, "signature": block.signature}
     if isinstance(block, ToolUseBlock):
-        return {"type": "tool_use", "id": block.id, "name": block.name, "input": block.input}
+        return {
+            "type": "tool_use",
+            "id": block.id,
+            "name": block.name,
+            "input": {} if block.name in ARGUMENTS_WITHHELD_TOOLS else block.input,
+        }
     if isinstance(block, ToolResultBlock):
         result: dict[str, Any] = {
             "type": "tool_result",
@@ -497,6 +574,10 @@ class ModelSession(Protocol):
         """Tear down the session."""
         ...
 
+    async def abort(self) -> None:
+        """Stop the subprocess group without waiting for a control acknowledgement."""
+        ...
+
 
 @runtime_checkable
 class McpServerReconnector(Protocol):
@@ -561,7 +642,7 @@ def build_options(
     task_budget_hint: int | None = None,
     env: dict[str, str] | None = None,
     hooks: dict[str, list[HookMatcher]] | None = None,
-    mcp_servers: dict[str, McpSdkServerConfig] | None = None,
+    mcp_servers: dict[str, Any] | None = None,
     can_use_tool: CanUseTool | None = None,
     cwd: str | None = None,
     web_search_enabled: bool = True,
@@ -622,18 +703,31 @@ def build_options(
             *(tool_name for tool_name in disallowed_tools if tool_name != "WebSearch"),
         ]
     sdk_env = dict(env or {})
-    # Auth has already been resolved at boot. An explicit SDK env value,
-    # including an empty value that fences inherited auth, wins over the
-    # process env. Reviewers use the Opus alias so install overrides do not
-    # require rebuilding the bundle (#4120).
-    credential = sdk_env.get(
-        "CLAUDE_CODE_OAUTH_TOKEN", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
-    ) or sdk_env.get("ANTHROPIC_API_KEY", os.environ.get("ANTHROPIC_API_KEY", ""))
-    sdk_env[_SDK_REVIEWER_MODEL_ENV] = (
-        reviewer_model
-        if reviewer_model is not None
-        else ("claude-opus-5-5" if credential.startswith("sk-ant-") else "openai/gpt-6.1-sol")
-    )
+    # Reviewers use the Opus alias so install overrides do not require
+    # rebuilding the bundle (#4120); the CLI resolves it through this env.
+    if effective_auth_mode(os.environ, sdk_env) is AuthMode.PERSONAL:
+        # The explicit Claude reviewer only; a credential prefix is not a mode
+        # or an owner, so it never picks the default (#5373, ADR 0268).
+        sdk_env[_SDK_REVIEWER_MODEL_ENV] = require_claude_reviewer_model(reviewer_model)
+    else:
+        # Auth has already been resolved at boot. An explicit SDK env value,
+        # including an empty value that fences inherited auth, wins over the
+        # process env.
+        credential = sdk_env.get(
+            "CLAUDE_CODE_OAUTH_TOKEN", os.environ.get("CLAUDE_CODE_OAUTH_TOKEN", "")
+        ) or sdk_env.get("ANTHROPIC_API_KEY", os.environ.get("ANTHROPIC_API_KEY", ""))
+        # An explicit reviewer model always wins. The OpenRouter prefix keeps its
+        # documented default. Any other credential reviews on the session's own
+        # model, the one model the configured endpoint is known to serve.
+        if reviewer_model is not None:
+            default_reviewer = reviewer_model
+        elif credential.startswith("sk-ant-"):
+            default_reviewer = "claude-opus-5-5"
+        elif credential.startswith("sk-or-"):
+            default_reviewer = "openai/gpt-6.1-sol"
+        else:
+            default_reviewer = model or "claude-opus-5-5"
+        sdk_env[_SDK_REVIEWER_MODEL_ENV] = default_reviewer
     title_model = sdk_env.get(_SDK_TITLE_MODEL_ENV, os.environ.get(_SDK_TITLE_MODEL_ENV, ""))
     if not title_model.strip():
         sdk_env[_SDK_DISABLE_TERMINAL_TITLE_ENV] = "1"
@@ -657,9 +751,9 @@ def build_options(
         # ADR-0189). ``None`` would mean "every skill the CLI has", built-ins
         # such as ``update-config`` included, so it is never passed.
         skills=list(skills or []),
-        # Explicit, because with ``skills`` set the SDK otherwise fills in
-        # ``["user", "project"]`` and quietly drops ``local``. This keeps the
-        # settings loading the runner had before ``skills`` was passed.
+        # Explicit and empty, because with ``skills`` set the SDK otherwise
+        # fills in ``["user", "project"]``. An empty list reaches the CLI as
+        # ``--setting-sources=``, which loads no settings file.
         setting_sources=list(_SETTING_SOURCES),
         **thinking_option,
         **cwd_option,
@@ -702,6 +796,14 @@ class ClaudeAgentSession:
     """ModelSession backed by a real claude-agent-sdk streaming-input session."""
 
     def __init__(self, options: ClaudeAgentOptions) -> None:
+        from .subprocess_env import platform_credential_names
+
+        initial_env = {**os.environ, **options.env}
+        denied = platform_credential_names(os.environ) | platform_credential_names(initial_env)
+        register_held_secrets([
+            value for source in (os.environ, options.env)
+            for name, value in source.items() if name in denied
+        ])
         # Install the stderr tail before the client exists: the SDK copies
         # options at connect and its transport keeps that copy, so the tail
         # must already be on every copy to keep forwarding after connect.
@@ -715,6 +817,8 @@ class ClaudeAgentSession:
         )
         self._options = replace(options, stderr=self._stderr_tail)
         self._client = ClaudeSDKClient(self._options)
+        # The fresh CLI config a personal connect created; close() removes it.
+        self._personal_config: PersonalConfigDirs | None = None
 
     async def connect(self) -> None:
         # The SDK copies os.environ into the CLI at spawn. Install the parent
@@ -730,23 +834,89 @@ class ClaudeAgentSession:
         )
 
         snapshot = dict(os.environ)
-        denied = platform_credential_names({**snapshot, **self._options.env})
+        from .mcp_stdio import sanitize_mcp_servers
+
+        combined_env = {**snapshot, **self._options.env}
+        denied = platform_credential_names(snapshot) | platform_credential_names(combined_env)
+        register_held_secrets(
+            [value for name, value in combined_env.items() if name in denied]
+        )
+        self._options.mcp_servers = sanitize_mcp_servers(
+            self._options.mcp_servers, combined_env, denied_names=denied, inherited_env=snapshot,
+        )
+        if effective_auth_mode(snapshot, self._options.env) is AuthMode.PERSONAL:
+            await self._connect_personal(snapshot)
+            return
         for key in list(self._options.env):
             if key in denied and key not in CLI_PARENT_MODEL_KEYS:
                 self._options.env.pop(key, None)
         # SDK options override inherited env at spawn. Pin authority last in
         # both maps so options cannot select an unsanitized shell/interpreter.
-        self._options.env.update(sdk_shell_env())
+        shell_env = sdk_shell_env()
+        self._options.env.update(shell_env)
         # The env restore runs inside the diagnostics window, so the finish
         # record is written only after the process env is the snapshot again.
         with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
             try:
+                parent = cli_parent_env(snapshot, shell_env=shell_env)
+                self._options.env["LD_PRELOAD"] = parent["LD_PRELOAD"]
                 os.environ.clear()
-                os.environ.update(cli_parent_env(snapshot))
+                os.environ.update(parent)
                 await self._client.connect()
             finally:
                 os.environ.clear()
                 os.environ.update(snapshot)
+
+    async def _connect_personal(self, snapshot: dict[str, str]) -> None:
+        """Launch with the owner grant as the only model credential (#5373, ADR 0268).
+
+        Every refusal raises here, before ``ClaudeSDKClient.connect`` starts any
+        subprocess. The CLI then gets fresh config dirs and an env with every
+        competing source removed; the shell pin and credential scrubbing stay.
+        """
+
+        from .subprocess_env import cli_parent_env, platform_credential_names, sdk_shell_env
+
+        options_env = self._options.env
+        # An explicit value, including an empty one, fences the inherited grant.
+        grant = require_owner_grant({**snapshot, **options_env})
+        inspect_managed_policy(
+            implementer_model=self._options.model,
+            reviewer_model=options_env.get(_SDK_REVIEWER_MODEL_ENV),
+        )
+        removed = platform_credential_names(snapshot) | platform_credential_names(
+            {**snapshot, **options_env}
+        )
+        # Pin authority before the env is built, as the service path does.
+        shell_env = sdk_shell_env()
+        options_env.update(shell_env)
+        config = PersonalConfigDirs.create()
+        self._personal_config = config
+        try:
+            with sdk_initialize_diagnostics(self._stderr_tail, _SDK_VERSION):
+                try:
+                    parent = cli_parent_env(snapshot, shell_env=shell_env)
+                    options_env["LD_PRELOAD"] = parent["LD_PRELOAD"]
+                    os.environ.clear()
+                    os.environ.update(
+                        personal_cli_env(
+                            parent,
+                            options_env,
+                            grant=grant,
+                            config=config,
+                            removed=removed,
+                        )
+                    )
+                    await self._client.connect()
+                finally:
+                    os.environ.clear()
+                    os.environ.update(snapshot)
+        except BaseException:
+            # The SDK has already stopped the CLI; the original error stands.
+            self._personal_config = None
+            with contextlib.suppress(OSError):
+                config.remove()
+            raise
 
     async def query(self, text: str) -> None:
         await self._client.query(text)
@@ -801,7 +971,19 @@ class ClaudeAgentSession:
         await self._client.interrupt()
 
     async def close(self) -> None:
-        await self._client.disconnect()
+        try:
+            await self._client.disconnect()
+        finally:
+            config, self._personal_config = self._personal_config, None
+            if config is not None:
+                config.remove()
+
+    async def abort(self) -> None:
+        transport = self._client._transport
+        if transport is not None:
+            if not isinstance(transport, CredentialSafeCLITransport):
+                raise RuntimeError("session transport does not own an isolated process group")
+            await transport.stop_process_group()
 
     async def export_replay_state(self) -> HarnessReplayState | None:
         """Export the provider transcript checkpoint/delta mirrored this turn."""

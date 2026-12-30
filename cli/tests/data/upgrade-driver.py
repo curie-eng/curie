@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Recording helm/kubectl boundary for `curie cluster upgrade`.
 
 Installed under both names; dispatch is on ``sys.argv[0]``. Every invocation is
@@ -49,10 +49,9 @@ implementation detail of the observer):
   applied   -- a ``helm upgrade`` has been issued
   converged -- the convergence observation has read the live workloads
 
-`convergence.observe` compares live containers against Helm's INSTALLED
-manifest, never against ``--to``. So ``target`` (what ``helm get manifest``
-renders) and ``served_*`` (what the live pods run) are separate knobs: a
-fixture that moves them together can never make ``images`` false.
+Upgrade convergence compares live containers against the requested chart render.
+The requested, installed and running image pins vary independently; the status
+observer still uses Helm's installed manifest.
 """
 
 import copy
@@ -116,8 +115,33 @@ WORKLOADS = "deployments,statefulsets,daemonsets,pods,jobs"
 #                     once instead of retrying to its 300s deadline. This is a
 #                     Rollout-facet issue: it must not be the reason any named
 #                     convergence sub-flag goes false.
-#   checkpoint_patch_fails  False | "always" | "after-converge". A record
-#                           patch exits nonzero at the selected moment.
+#   checkpoint_patch_fails  False | "always" | "after-converge" |
+#                           "transient-once" | "committed-then-5xx" |
+#                           "always-transient" | "committed-then-transient-read" |
+#                           "committed-on-third-5xx".
+#                           "always" and "after-converge" exit nonzero with a
+#                           non-transient stderr. "transient-once" returns one
+#                           apiserver 5xx on the first record patch and does not
+#                           commit it. "committed-then-5xx" applies that first
+#                           record patch, then returns the same 5xx.
+#                           "always-transient" returns that 5xx for every record
+#                           patch and never commits it.
+#                           "committed-then-transient-read" applies that first
+#                           record patch, returns the 5xx, and makes the next
+#                           checkpoint read return a transport timeout once.
+#                           "committed-on-third-5xx" rejects two patches, then
+#                           commits the third and answers 5xx.
+#                           The 5xx line is the apiserver text from issue #5412.
+#   ownership_patch_fails  None | "committed-then-5xx" |
+#                           "release-committed-then-5xx". Apply the first
+#                           acquire/takeover or release patch, then return 5xx.
+#   ownership_create_fails None | "transient-once" | "committed-then-5xx".
+#   checkpoint_read_failures  Reads failing after the injected write error:
+#                           0 disables, a positive count is finite, -1 persists.
+#   late_checkpoint_patch  None | "record" | "release". Return 5xx, then
+#                           commit after the next checkpoint read snapshots
+#                           the old state, before returning that old state.
+#   late_checkpoint_foreign  Commit a different holder and sentinel record.
 #   acquire_conflict  None | "create" | "patch". The selected ownership write
 #                     loses to a deterministic external holder.
 #   stale_record_cas  an external writer advances resourceVersion and installs
@@ -186,7 +210,12 @@ BASE = {
     "deployment_unreadable_after": None,
     "deployment_absent": None,
     "target": "0.9.0",
+    "requested_image": None,
+    "extra_containers": 0,
+    "installed_image": None,
+    "running_image": None,
     "show_chart": "0.9.0",
+    "app_version": None,
     "ready": 1,
     "updated": 1,
     "unavailable": 0,
@@ -200,6 +229,11 @@ BASE = {
     "selector_drift": False,
     "terminal": False,
     "checkpoint_patch_fails": False,
+    "ownership_patch_fails": None,
+    "ownership_create_fails": None,
+    "checkpoint_read_failures": 0,
+    "late_checkpoint_patch": None,
+    "late_checkpoint_foreign": False,
     "acquire_conflict": None,
     "stale_record_cas": False,
     "release_conflict": False,
@@ -423,6 +457,54 @@ SCENARIOS = {
     # Every checkpoint write fails, starting with the first one before any
     # mutation.
     "persist-fails": {"checkpoint_patch_fails": "always"},
+    # One apiserver 5xx on the first record patch, then the same patch succeeds.
+    "record-transient-once": {"checkpoint_patch_fails": "transient-once"},
+    "record-commit-after-read": {"late_checkpoint_patch": "record"},
+    "release-commit-after-read": {"late_checkpoint_patch": "release"},
+    "record-foreign-commit-after-read": {
+        "late_checkpoint_patch": "record",
+        "late_checkpoint_foreign": True,
+    },
+    # The first record patch commits and the apiserver still answers 5xx.
+    "record-committed-then-5xx": {"checkpoint_patch_fails": "committed-then-5xx"},
+    # Every record patch answers 5xx and leaves the object unchanged.
+    "record-transient-always": {"checkpoint_patch_fails": "always-transient"},
+    # Commit the first record patch, lose its response, then time out one read.
+    "record-committed-then-transient-read": {
+        "checkpoint_patch_fails": "committed-then-transient-read",
+    },
+    "record-transient-then-transient-read": {
+        "checkpoint_patch_fails": "transient-once",
+        "checkpoint_read_failures": 1,
+    },
+    "record-transient-reads-exhausted": {
+        "checkpoint_patch_fails": "transient-once",
+        "checkpoint_read_failures": -1,
+    },
+    "record-third-committed-then-5xx": {
+        "checkpoint_patch_fails": "committed-on-third-5xx",
+    },
+    "create-committed-then-transient-read": {
+        "ownership_create_fails": "committed-then-5xx",
+        "checkpoint_read_failures": 1,
+    },
+    "create-transient-then-transient-read": {
+        "ownership_create_fails": "transient-once",
+        "checkpoint_read_failures": 1,
+    },
+    "create-transient-reads-exhausted": {
+        "ownership_create_fails": "transient-once",
+        "checkpoint_read_failures": -1,
+    },
+    "release-committed-then-transient-read": {
+        "ownership_patch_fails": "release-committed-then-5xx",
+        "checkpoint_read_failures": 1,
+    },
+    "acquire-committed-then-5xx": {"ownership_patch_fails": "committed-then-5xx"},
+    "takeover-committed-then-5xx": {
+        "pending_status": "pending-upgrade",
+        "ownership_patch_fails": "committed-then-5xx",
+    },
     # Only the checkpoint write that FOLLOWS a failed Converge fails. The
     # convergence failure is the real verdict; the persist error must travel
     # beside it rather than replace it.
@@ -491,6 +573,8 @@ SCENARIOS = {
 root = Path(os.environ["UPGRADE_DRIVER_ROOT"])
 scenario = dict(BASE)
 scenario.update(SCENARIOS[os.environ["UPGRADE_DRIVER_SCENARIO"]])
+if (root / "image-pins.json").exists():
+    scenario.update(json.loads((root / "image-pins.json").read_text()))
 if scenario["after_converge"] is None:
     scenario["after_converge"] = scenario["after"]
 program = Path(sys.argv[0]).name
@@ -514,7 +598,8 @@ else:
     chart_version = scenario["before"]
 served = scenario["served_after"] if upgraded else scenario["served_before"]
 image = f"{REPO}:{served}"
-target_image = f"{REPO}:{scenario['target']}"
+target_image = scenario["installed_image"] or f"{REPO}:{scenario['target']}"
+image = scenario["running_image"] or image
 
 
 def emit(value):
@@ -759,6 +844,39 @@ def patch_kind(operations):
     return "unknown"
 
 
+# kubectl's apiserver 5xx line, as reported for a checkpoint patch (#5412).
+TRANSIENT_APISERVER_5XX = (
+    'Error from server (InternalError): an error on the server ("") '
+    "has prevented the request from succeeding"
+)
+
+
+def patches_captured(kinds):
+    """Patches of the named kinds already copied, including this call's patch."""
+    count = 0
+    for path in captured("patch", ".json"):
+        try:
+            operations = json.loads(path.read_text())
+        except (OSError, json.JSONDecodeError):
+            continue
+        if patch_kind(operations) in kinds:
+            count += 1
+    return count
+
+
+def record_patches_captured():
+    """Record patches already copied, including the one this call just captured."""
+    return patches_captured({"record"})
+
+
+def transient_failure(read_failures=None):
+    remaining = scenario["checkpoint_read_failures"] if read_failures is None else read_failures
+    if remaining:
+        (root / "transient-checkpoint-read").write_text(str(remaining))
+    print(TRANSIENT_APISERVER_5XX, file=sys.stderr)
+    sys.exit(1)
+
+
 def conflict(message):
     print(
         f"Error from server (Conflict): Operation cannot be fulfilled on "
@@ -781,6 +899,11 @@ expected = {
         },
     },
 }
+
+expected["spec"]["template"]["spec"]["containers"].extend(
+    {"name": f"sidecar{index}", "image": target_image}
+    for index in range(scenario["extra_containers"])
+)
 
 live = copy.deepcopy(expected)
 live["metadata"]["generation"] = 3
@@ -815,7 +938,7 @@ pod = {
             {
                 "name": "api",
                 "image": image,
-                "imageID": "containerd://sha256:" + "a" * 64,
+                "imageID": scenario["running_image"] or "containerd://sha256:" + "a" * 64,
                 "ready": True,
                 "state": {"running": {}},
             }
@@ -903,11 +1026,13 @@ def effective_name_value(values, key):
 
     A release value that is present wins even when it is "" or None (Helm
     deletes a null key, and an empty string renders as empty); only an absent
-    key falls back to the chart default.
+    key falls back to the chart default. The target chart's defaults name
+    nothing until that chart is the installed one.
     """
     if key in values:
         return values[key]
-    return chart_values().get(key)
+    installed = upgraded or scenario["before"] == scenario["after"]
+    return chart_values().get(key) if installed else None
 
 
 def fullname(values):
@@ -933,13 +1058,25 @@ def sandbox_template(name, image):
         "metadata": {
             "name": name,
             "namespace": NAMESPACE,
+            "annotations": {"meta.helm.sh/release-name": RELEASE},
             "labels": {
                 "app.kubernetes.io/name": "curie",
                 "app.kubernetes.io/instance": RELEASE,
                 "app.kubernetes.io/component": "agent-sandbox",
             },
         },
-        "spec": {"podTemplate": {"spec": {"containers": [{"name": "runner", "image": image}]}}},
+        "spec": {
+            "podTemplate": {
+                "metadata": {
+                    "labels": {
+                        "app.kubernetes.io/name": "curie",
+                        "app.kubernetes.io/instance": RELEASE,
+                        "app.kubernetes.io/component": "runner-sandbox",
+                    }
+                },
+                "spec": {"containers": [{"name": "runner", "image": image}]},
+            }
+        },
     }
 
 
@@ -963,7 +1100,8 @@ def sandbox_templates():
     if runner.get("digest"):
         platform = f"{image}@{runner['digest']}"
     else:
-        platform = f"{image}:{runner.get('tag') or scenario['show_chart']}"
+        tag = runner.get("tag") or scenario["app_version"] or scenario["show_chart"]
+        platform = f"{image}:{tag}"
     agents = set()
     for key in POOL_AGENT_MAPS:
         if isinstance(sandbox.get(key), dict):
@@ -978,7 +1116,10 @@ def sandbox_templates():
         layer = layers.get(agent)
         agent_image = platform if scenario["template_ignores_runner_images"] or not layer else layer
         agent_image = stale.get(agent, agent_image)
-        items.append(sandbox_template(f"{prefix}-agent-{agent}-runner", agent_image))
+        item = sandbox_template(f"{prefix}-agent-{agent}-runner", agent_image)
+        item["metadata"]["annotations"] = {"meta.helm.sh/release-name": RELEASE}
+        item["spec"]["podTemplate"]["metadata"]["labels"]["curietech.ai/agent"] = agent
+        items.append(item)
     return items
 
 
@@ -1115,6 +1256,13 @@ if program == "helm":
     # numeric release revision at version:
     # https://github.com/helm/helm/blob/v3.20.0/cmd/helm/status.go
     if args[0] == "history":
+        if (root / "runner-rollback").exists():
+            emit([
+                {"revision": 1, "status": "superseded",
+                 "chart": "curie-0.8.6", "app_version": "0.8.6"},
+                {"revision": 3 if rolled_back else 2, "status": "deployed",
+                 "chart": "curie-0.8.6", "app_version": "0.8.6"},
+            ])
         history = release_history()
         if history is None:
             print("Error: release: not found", file=sys.stderr)
@@ -1166,7 +1314,7 @@ if program == "helm":
             "name": RELEASE,
             "chart": "curie",
             "version": chart_version,
-            "appVersion": chart_version,
+            "appVersion": scenario["app_version"] or chart_version,
             "namespace": NAMESPACE,
             "revision": row["revision"],
             "status": row["status"],
@@ -1178,6 +1326,10 @@ if program == "helm":
             metadata["version"] = 2
         emit(metadata)
     if args[0] == "rollback":
+        if (root / "runner-rollback").exists():
+            assert args[2] == "1"
+            print("Rollback to 1 was a success")
+            sys.exit(0)
         history = release_history() or []
         requested = args[2] if len(args) > 2 else ""
         serving = next((row for row in history if row["status"] == "deployed"), None)
@@ -1190,6 +1342,20 @@ if program == "helm":
         print(f'Rollback to {requested} was a success')
         sys.exit(0)
     if args[:2] == ["get", "values"]:
+        if "--all" in args and (root / "runner-reconcile.json").exists():
+            emit({"agentSandbox": {"deploy": True}})
+        if "--all" in args and (upgraded or converged):
+            def coalesce(defaults, supplied):
+                result = copy.deepcopy(defaults)
+                for key, value in supplied.items():
+                    if value is None:
+                        result.pop(key, None)
+                    elif isinstance(value, dict) and isinstance(result.get(key), dict):
+                        result[key] = coalesce(result[key], value)
+                    else:
+                        result[key] = copy.deepcopy(value)
+                return result
+            emit(coalesce(chart_values(), release_values(flag_value("--revision"))))
         # An absent Helm release cannot have retained values. GetValues.Run
         # uses the same revision lookup as GetMetadata.Run:
         # https://github.com/helm/helm/blob/v3.20.0/pkg/action/get_values.go
@@ -1224,10 +1390,16 @@ if program == "helm":
         print(json.dumps(expected))
         sys.exit(0)
     if args[:2] == ["show", "chart"]:
+        if os.environ.get("UPGRADE_DRIVER_REAL_HELM"):
+            import subprocess
+            sys.exit(subprocess.call([os.environ["UPGRADE_DRIVER_REAL_HELM"], *args]))
         print(
             "name: curie\nversion: {v}\nappVersion: {v}".format(v=scenario["show_chart"])
         )
         sys.exit(0)
+    if args[:2] == ["show", "values"] and os.environ.get("UPGRADE_DRIVER_REAL_HELM"):
+        import subprocess
+        sys.exit(subprocess.call([os.environ["UPGRADE_DRIVER_REAL_HELM"], *args]))
     if args[:2] == ["show", "values"] and (root / "chart-values.json").exists():
         # JSON is YAML. Without the file this falls through to exit 64 below.
         print((root / "chart-values.json").read_text())
@@ -1277,6 +1449,16 @@ if program == "helm":
             values = json.loads(Path(values_file).read_text()) if values_file else {}
             if values_file:
                 capture("render-values", ".json", values_file)
+            requested = copy.deepcopy(expected)
+            requested["spec"]["template"]["spec"]["containers"][0]["image"] = (
+                scenario["requested_image"] or target_image
+            )
+            digest = values.get("api", {}).get("image", {}).get("digest")
+            if digest:
+                for container in requested["spec"]["template"]["spec"]["containers"]:
+                    container["image"] = f"{REPO}@{digest}"
+            print(json.dumps(requested))
+            print("---")
             worker = values.get("worker", {})
             if (
                 worker.get("deploy", True) is False
@@ -1386,15 +1568,52 @@ if program == "kubectl":
             sys.exit(1)
         print("sandboxclaim deleted")
         sys.exit(0)
+    if args[:3] == ["patch", "namespace", NAMESPACE]:
+        # The runner admission registration of a deployed agent.
+        print(f"namespace/{NAMESPACE} patched")
+        sys.exit(0)
+    if args[:2] == ["-n", NAMESPACE] and args[2:4] == ["patch", SANDBOX_TEMPLATES]:
+        path = root / "runner-reconcile.json"
+        document = json.loads(path.read_text())
+        target = next(item for item in document["items"] if item["metadata"]["name"] == args[4])
+        operations = json.loads(flag_value("-p"))
+        for operation in operations:
+            node = target
+            parts = operation["path"].strip("/").split("/")
+            for key in parts[:-1]:
+                node = node[int(key)] if isinstance(node, list) else node[key]
+            key = int(parts[-1]) if isinstance(node, list) else parts[-1]
+            if operation["op"] == "test":
+                assert node[key] == operation["value"]
+            else:
+                assert operation["op"] == "replace"
+                node[key] = operation["value"]
+        path.write_text(json.dumps(document))
+        emit(target)
     if args[:2] == ["-n", NAMESPACE] and args[2:4] == ["get", SANDBOX_TEMPLATES]:
+        if (root / "runner-reconcile.json").exists():
+            emit(json.loads((root / "runner-reconcile.json").read_text()))
+        platform_control = root / "platform-canary.json"
+        if converged and platform_control.exists():
+            control = json.loads(platform_control.read_text())
+            if control == "unreadable":
+                print("Error from server (Forbidden): templates is forbidden", file=sys.stderr)
+                sys.exit(1)
+            emit(control)
         inputs = retirement_inputs()
+        applied = max(
+            (index for index, call in enumerate(previous) if call[:2] == ["helm", "upgrade"]),
+            default=0,
+        )
         prior_reads = sum(
             call[:5] == ["kubectl", "-n", NAMESPACE, "get", SANDBOX_TEMPLATES]
-            for call in previous
+            for call in previous[applied:]
         )
-        # Only retirement's first read fails; the later canary still sees
-        # the healthy rendered templates and can complete the upgrade.
-        if upgraded and prior_reads == 0:
+        # Template reconciliation reads the templates straight after Helm and
+        # retirement reads them next. Only retirement's read fails; reconciliation
+        # and the later canary still see the healthy rendered templates and can
+        # complete the upgrade.
+        if upgraded and prior_reads == 1:
             if inputs.get("fail_read") == "templates":
                 print("Error from server (Forbidden): templates is forbidden", file=sys.stderr)
                 sys.exit(1)
@@ -1455,12 +1674,18 @@ if program == "kubectl":
         if manifest is None:
             print("error: create requires -f", file=sys.stderr)
             sys.exit(64)
+        first_create = len(captured("created", ".json")) == 1
+        if first_create and scenario["ownership_create_fails"] == "transient-once":
+            transient_failure()
         created = json.loads(Path(manifest).read_text())
         metadata = created.setdefault("metadata", {})
         metadata.setdefault("name", CHECKPOINT)
         metadata.setdefault("namespace", NAMESPACE)
         metadata["resourceVersion"] = "100"
-        emit(save_checkpoint(created))
+        created = save_checkpoint(created)
+        if first_create and scenario["ownership_create_fails"] == "committed-then-5xx":
+            transient_failure()
+        emit(created)
     if args[0] == "patch" and args[1:3] == ["configmap", CHECKPOINT]:
         patch_file = flag_value("--patch-file")
         if patch_file is None:
@@ -1489,7 +1714,64 @@ if program == "kubectl":
             save_checkpoint(external)
             (root / "sentinel-record.txt").write_text(SENTINEL_RECORD)
             conflict("the object has been modified")
+        if kind == scenario["late_checkpoint_patch"] and patches_captured({kind}) == 1:
+            committed = apply_patch(current, operations)
+            committed["metadata"]["resourceVersion"] = next_resource_version(current)
+            if scenario["late_checkpoint_foreign"]:
+                committed.setdefault("data", {})["record"] = SENTINEL_RECORD
+                committed["metadata"]["annotations"] = {
+                    HOLDER_ANNOTATION: PATCH_WINNER,
+                    ACTION_ANNOTATION: WINNING_ACTION,
+                }
+            (root / "late-checkpoint-write.json").write_text(json.dumps(committed))
+            transient_failure()
         fails = scenario["checkpoint_patch_fails"]
+        if kind == "record" and fails == "transient-once" and record_patches_captured() == 1:
+            transient_failure()
+        if kind == "record" and fails == "committed-then-5xx" and record_patches_captured() == 1:
+            try:
+                committed = apply_patch(current, operations)
+            except (KeyError, TypeError, ValueError) as error:
+                conflict(str(error))
+            committed["metadata"]["resourceVersion"] = next_resource_version(current)
+            save_checkpoint(committed)
+            print(TRANSIENT_APISERVER_5XX, file=sys.stderr)
+            sys.exit(1)
+        if kind == "record" and fails == "committed-on-third-5xx":
+            if record_patches_captured() < 3:
+                transient_failure()
+            if record_patches_captured() == 3:
+                committed = apply_patch(current, operations)
+                committed["metadata"]["resourceVersion"] = next_resource_version(current)
+                save_checkpoint(committed)
+                transient_failure()
+        if (
+            (
+                kind == "record"
+                and fails == "committed-then-transient-read"
+                and record_patches_captured() == 1
+            )
+            or (
+                kind in {"acquire", "takeover"}
+                and scenario["ownership_patch_fails"] == "committed-then-5xx"
+                and patches_captured({"acquire", "takeover"}) == 1
+            )
+            or (
+                kind == "release"
+                and scenario["ownership_patch_fails"] == "release-committed-then-5xx"
+                and patches_captured({"release"}) == 1
+            )
+        ):
+            try:
+                committed = apply_patch(current, operations)
+            except (KeyError, TypeError, ValueError) as error:
+                conflict(str(error))
+            committed["metadata"]["resourceVersion"] = next_resource_version(current)
+            save_checkpoint(committed)
+            transient_failure(1 if kind == "record" else None)
+        if kind == "record" and fails == "always-transient":
+            print(TRANSIENT_APISERVER_5XX, file=sys.stderr)
+            sys.exit(1)
         if kind == "record" and (
             fails == "always" or (fails == "after-converge" and converged)
         ):
@@ -1518,7 +1800,20 @@ if program == "kubectl":
                     file=sys.stderr,
                 )
                 sys.exit(1)
+            marker = root / "transient-checkpoint-read"
+            if marker.exists():
+                remaining = int(marker.read_text())
+                if remaining == 1:
+                    marker.unlink()
+                elif remaining > 1:
+                    marker.write_text(str(remaining - 1))
+                print("error: i/o timeout", file=sys.stderr)
+                sys.exit(1)
             checkpoint = read_checkpoint()
+            pending = root / "late-checkpoint-write.json"
+            if pending.exists():
+                save_checkpoint(json.loads(pending.read_text()))
+                pending.unlink()
             if checkpoint is not None:
                 emit(checkpoint)
             print(

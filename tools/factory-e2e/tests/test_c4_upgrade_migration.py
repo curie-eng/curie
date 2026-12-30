@@ -33,6 +33,12 @@ from urllib.request import Request, urlopen
 
 import pytest
 import yaml
+from c4_candidate_artifacts import (
+    containerd_image_references,
+    require_supplied_cli_or_cargo,
+    supplied_candidate_cli,
+    supplied_candidate_images,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 REPOSITORY = "acme-corp/acme-bot"
@@ -186,7 +192,13 @@ def _github_fixture(module: Any) -> type:
             self._put("issue", 3815, issue)
 
         def _rest(
-            self, method: str, path: str, query: dict[str, list[str]], body: Any
+            self,
+            method: str,
+            path: str,
+            query: dict[str, list[str]],
+            body: Any,
+            *,
+            actor: dict[str, Any] = module.BOT,
         ) -> tuple[int, Any] | None:
             with sqlite3.connect(self._database) as database:
                 database.execute(
@@ -294,7 +306,7 @@ def _github_fixture(module: Any) -> type:
                     if path.endswith("/statuses"):
                         return 200, self._page(rows, query)
                     return 200, {"state": "success", "total_count": len(rows), "statuses": rows}
-            return super()._rest(method, path, query, body)
+            return super()._rest(method, path, query, body, actor=actor)
 
         def issue(self, number: int, labels: list[str], *, authorized: bool = True) -> None:
             actor = module.HUMAN if authorized else {
@@ -463,6 +475,9 @@ class _Candidate:
         self.old_chart = self.assets / "curie-0.12.5.tgz"
         self.env = dict(os.environ)
         self.images: dict[str, str] = {}
+        self.owned_images: list[str] = []
+        self.reused_images = False
+        self.copied_source = False
         self.image_ids: dict[str, str] = {}
         self.image_descriptors: dict[str, dict[str, str]] = {}
         self.old_images: dict[str, str] = {}
@@ -528,7 +543,13 @@ class _Candidate:
 
     def prepare(self) -> None:
         __tracebackhide__ = True
-        for executable in ("cargo", "docker", "kind", "helm", "kubectl", "openssl", "git"):
+        prebuilt_cli = supplied_candidate_cli()
+        prebuilt_images = supplied_candidate_images(("api", "worker", "ui", "runner"))
+        required_executables = (
+            "docker", "kind", "helm", "kubectl", "openssl", "git",
+            *require_supplied_cli_or_cargo(prebuilt_cli),
+        )
+        for executable in required_executables:
             if shutil.which(executable) is None:
                 raise RuntimeError(f"required executable unavailable: {executable}")
         hosted_ci = (
@@ -569,6 +590,8 @@ class _Candidate:
         paths = self.command(
             "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"
         ).stdout.split("\0")
+        need_source_copy = prebuilt_cli is None or prebuilt_images is None
+        self.copied_source = need_source_copy
         digest = hashlib.sha256()
         for relative in sorted(set(paths) - {""}):
             path = ROOT / relative
@@ -580,30 +603,44 @@ class _Candidate:
                 continue
             data = path.read_bytes()
             digest.update(relative.encode() + b"\0" + hashlib.sha256(data).digest())
-            destination = self.source / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, destination)
+            if need_source_copy:
+                destination = self.source / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, destination)
+        if not need_source_copy:
+            self.source = ROOT
         self.source_digest = digest.hexdigest()
         chart = yaml.safe_load((self.source / "charts/curie/Chart.yaml").read_text())
         self.target = str(chart["version"])
-        build_env = dict(self.env)
-        build_env["CARGO_TARGET_DIR"] = str(ROOT / ".projects/4628/cargo-target")
-        self.command(
-            "cargo", "build", "--locked", "--manifest-path", str(self.source / "cli/Cargo.toml"),
-            "--bin", "curie", env=build_env, timeout=2400,
-        )
-        shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "debug/curie", self.binary)
-        for component in ("api", "worker", "ui", "runner"):
-            image = f"curie-c4-{component}:{self.run_id}"
-            self.images[component] = image
-            dockerfile = (
-                "runner/Dockerfile" if component == "runner" else f"apps/{component}/Dockerfile"
-            )
+        if prebuilt_cli is not None:
+            self.binary = prebuilt_cli
+            self.command(str(self.binary), "--version", timeout=30)
+        else:
+            build_env = dict(self.env)
+            build_env["CARGO_TARGET_DIR"] = str(ROOT / ".projects/4628/cargo-target")
             self.command(
-                "docker", "build", "--label", f"curie.c4.run={self.run_id}",
-                "--label", f"curie.c4.source={self.source_digest}", "-t", image,
-                "-f", str(self.source / dockerfile), str(self.source), timeout=2400,
+                "cargo", "build", "--locked", "--manifest-path",
+                str(self.source / "cli/Cargo.toml"),
+                "--bin", "curie", env=build_env, timeout=2400,
             )
+            shutil.copy2(Path(build_env["CARGO_TARGET_DIR"]) / "debug/curie", self.binary)
+        for component in ("api", "worker", "ui", "runner"):
+            if prebuilt_images is not None:
+                image = prebuilt_images[component]
+                self.images[component] = image
+                self.reused_images = True
+            else:
+                image = f"curie-c4-{component}:{self.run_id}"
+                self.images[component] = image
+                self.owned_images.append(image)
+                dockerfile = (
+                    "runner/Dockerfile" if component == "runner" else f"apps/{component}/Dockerfile"
+                )
+                self.command(
+                    "docker", "build", "--label", f"curie.c4.run={self.run_id}",
+                    "--label", f"curie.c4.source={self.source_digest}", "-t", image,
+                    "-f", str(self.source / dockerfile), str(self.source), timeout=2400,
+                )
             inspected = json.loads(self.command("docker", "image", "inspect", image).stdout)[0]
             self.image_ids[component] = inspected["Id"]
             descriptor = inspected.get("Descriptor")
@@ -631,7 +668,7 @@ class _Candidate:
 
     def cleanup(self) -> None:
         __tracebackhide__ = True
-        for image in self.images.values():
+        for image in self.owned_images:
             try:
                 removed = self.command("docker", "image", "rm", image, checked=False, timeout=60)
                 if removed.returncode and "No such image" not in removed.stderr:
@@ -643,21 +680,24 @@ class _Candidate:
                     self.failures.append("private candidate image alias remains")
             except (RuntimeError, OSError, subprocess.SubprocessError, sqlite3.Error):
                 self.failures.append("private candidate image cleanup did not complete")
-        try:
-            expected = ROOT / ".projects" / "4628" / f"c4-{self.run_id}" / "source"
-            if (
-                self.source != expected
-                or self.source.is_symlink()
-                or self.source.resolve() != expected
-            ):
-                self.failures.append("source snapshot cleanup refused an unexpected or linked path")
-            else:
-                if self.source.exists():
-                    shutil.rmtree(self.source)
-                if self.source.exists() or self.source.is_symlink():
-                    self.failures.append("owned source snapshot remains")
-        except (RuntimeError, OSError):
-            self.failures.append("owned source snapshot cleanup did not complete")
+        if self.copied_source:
+            try:
+                expected = ROOT / ".projects" / "4628" / f"c4-{self.run_id}" / "source"
+                if (
+                    self.source != expected
+                    or self.source.is_symlink()
+                    or self.source.resolve() != expected
+                ):
+                    self.failures.append(
+                        "source snapshot cleanup refused an unexpected or linked path"
+                    )
+                else:
+                    if self.source.exists():
+                        shutil.rmtree(self.source)
+                    if self.source.exists() or self.source.is_symlink():
+                        self.failures.append("owned source snapshot remains")
+            except (RuntimeError, OSError):
+                self.failures.append("owned source snapshot cleanup did not complete")
         if self.failures:
             raise RuntimeError("; ".join(self.failures))
 
@@ -1237,8 +1277,16 @@ class _Installation:
             "'host', w.tracker_host, 'repository_id', w.repository_project_id, "
             "'repository', w.repository_path, 'agent_id', w.agent_id, "
             "'base', w.base_branch, 'conversation', w.conversation_id, "
+            "'source', w.base_source, 'commit', w.base_commit, "
+            "'status', r.status, 'owner', r.acquire_owner, "
+            "'deferral', r.last_deferral_reason, "
+            "'started', (SELECT count(*) FROM curie.execution_requests q "
+            "WHERE q.work_item_id=w.id AND q.started_at IS NOT NULL), "
             "'requests', (SELECT count(*) FROM curie.execution_requests r "
-            "WHERE r.work_item_id=w.id))), '[]'::json) FROM curie.work_items w"
+            "WHERE r.work_item_id=w.id))), '[]'::json) FROM curie.work_items w "
+            "LEFT JOIN LATERAL (SELECT status, acquire_owner, last_deferral_reason "
+            "FROM curie.execution_requests WHERE work_item_id=w.id "
+            "ORDER BY sequence DESC LIMIT 1) r ON true"
         )
 
     def poll_observations(self, after: float, minimum: int = 2) -> list[dict[str, list[str]]]:
@@ -1250,13 +1298,19 @@ class _Installation:
             time.sleep(1)
         return []
 
-    def wait_items(self, numbers: set[str]) -> list[dict[str, Any]]:
-        deadline = time.monotonic() + 90
-        rows = self.work_items()
-        while time.monotonic() < deadline and not numbers <= {row["issue"] for row in rows}:
-            time.sleep(1)
+    def wait_base_selections(self) -> list[dict[str, Any]]:
+        # ADR 0253 resolves after the default 60-second label settling interval.
+        deadline = time.monotonic() + 180
+        while True:
             rows = self.work_items()
-        return rows
+            try:
+                _assert_base_selections(rows)
+            except AssertionError:
+                if time.monotonic() >= deadline:
+                    return rows
+            else:
+                return rows
+            time.sleep(1)
 
     def runtime_images(self) -> dict[str, dict[str, Any]]:
         """Link each Docker build identity and running pod through verified content."""
@@ -1302,7 +1356,7 @@ class _Installation:
         observed: dict[str, dict[str, Any]] = {}
         for component, reference in self.candidate.images.items():
             try:
-                references = {reference, "docker.io/library/" + reference}
+                references = containerd_image_references(reference)
                 targets = {
                     (row[1], row[2])
                     for row in image_rows if len(row) >= 3 and row[0] in references
@@ -1379,8 +1433,13 @@ class _Installation:
                 "cri_id": runtime_id,
                 "pod_image_ids": [status.get("imageID", "") for status in statuses],
                 "provenance_matches": (
-                    labels.get("curie.c4.source") == self.candidate.source_digest
-                    and labels.get("curie.c4.run") == self.candidate.run_id
+                    (
+                        self.candidate.reused_images
+                        or (
+                            labels.get("curie.c4.source") == self.candidate.source_digest
+                            and labels.get("curie.c4.run") == self.candidate.run_id
+                        )
+                    )
                     and config.get("architecture") == node_info["architecture"]
                     and config.get("os") == node_info["operatingSystem"]
                 ),
@@ -1546,6 +1605,27 @@ def test_v0125_factory_without_required_ci_upgrade_dry_run(
     assert not run.stub.unknown_requests
 
 
+def _assert_base_selections(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """ADR 0253 defers branch refusal until claim, after intake creates a row."""
+    by_number = {row["issue"]: row for row in rows}
+    assert {"4701", "4704", "4705"} <= by_number.keys()
+    assert not {"4702", "4703"} & by_number.keys()
+    assert by_number["4701"]["base"] == "maint"
+    assert by_number["4701"]["source"] == "default"
+    assert by_number["4704"]["base"] == "release"
+    assert by_number["4704"]["source"] == "label"
+    for number in ("4701", "4704"):
+        assert re.fullmatch(r"[0-9a-f]{40}", by_number[number]["commit"] or "")
+    refused = by_number["4705"]
+    assert (refused["base"], refused["source"], refused["commit"]) == (None, None, None)
+    assert refused["requests"] == 1
+    assert refused["started"] == 0
+    assert refused["status"] == "waiting"
+    assert refused["owner"] is None
+    assert refused["deferral"] == "base_not_allowed"
+    return by_number
+
+
 def test_v0125_factory_upgrade_uses_supported_flow(released_factory: _Installation) -> None:
     run = released_factory
     before = run.snapshot()
@@ -1651,17 +1731,21 @@ def test_v0125_factory_upgrade_uses_supported_flow(released_factory: _Installati
     run.stub.issue(4704, [LABEL, "base:release"])
     run.stub.issue(4705, [LABEL, "base:unapproved"])
     run.stub.issue(4701, [LABEL])
-    rows = run.wait_items({"4701", "4704"})
+    rows = run.wait_base_selections()
     polls = run.poll_observations(stamp)
     assert len(polls) >= 2
     assert any(query.get("labels") == [LABEL] for query in polls)
-    by_number = {row["issue"]: row for row in rows}
-    assert {"4701", "4704"} <= by_number.keys()
-    assert not {"4702", "4703", "4705"} & by_number.keys()
-    assert by_number["4701"]["base"] == "maint"
-    assert by_number["4704"]["base"] == "release"
+    by_number = _assert_base_selections(rows)
+    refusal_comments = [
+        row["body"] for row in run.stub._rows("comment")
+        if row["issue_number"] == 4705 and "<!-- curie-factory-base-refusal -->" in row["body"]
+    ]
+    assert len(refusal_comments) == 1
+    assert "unapproved" in refusal_comments[0]
+    assert "not an allowed base" in refusal_comments[0]
     for number in ("4701", "4704"):
         item = by_number[number]
+        assert item["commit"] == run.stub._ref("main")
         assert item["scope"] == item["repository_id"] == str(REPOSITORY_ID)
         assert item["repository"] == REPOSITORY
         assert item["agent_id"] == run.agent_id
@@ -1717,6 +1801,7 @@ def test_v0125_factory_upgrade_uses_supported_flow(released_factory: _Installati
         assert metadata["verdict"]["kind"] == ("green" if fresh else "pending")
         if not fresh:
             assert metadata["verdict"]["reason"] == "checks_awaiting_metadata_rerun"
+    _assert_base_selections(run.work_items())
     assert not run.stub.unknown_requests
 
 

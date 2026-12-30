@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 import uuid
 from dataclasses import dataclass
@@ -20,8 +19,6 @@ from .models import ExecutionRequest, Publication, ThreadPublicationLineage, Wor
 from .publication_pulls import PullRequestRefused, revision_refusal
 
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40,64}")
-_ANCESTRY_READ_LIMIT = 1024
-_ANCESTRY_TIMEOUT_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -38,6 +35,7 @@ class VerifiedPublicationCommit:
     parent_sha: str
     base_branch: str
     first_publication: bool
+    second_parent_sha: str | None = None
 
 
 def forge_failure(exc: ForgeError) -> HTTPException:
@@ -60,21 +58,7 @@ def forge_failure(exc: ForgeError) -> HTTPException:
 
 
 def _valid_base_ref(branch: str | None) -> bool:
-    return (
-        valid_base_branch(branch)
-        and isinstance(branch, str)
-        and len(branch) <= 1024
-        and not branch.startswith(("refs/", "/"))
-        and not branch.endswith((".", "/"))
-        and branch != "@"
-        and "@{" not in branch
-        and "//" not in branch
-        and re.fullmatch(r"[0-9a-fA-F]{40,64}", branch) is None
-        and not any(ord(char) < 32 or ord(char) == 127 or char in "~^:?*[\\" for char in branch)
-        and all(
-            not part.startswith(".") and not part.endswith(".lock") for part in branch.split("/")
-        )
-    )
+    return isinstance(branch, str) and len(branch) <= 1024 and valid_base_branch(branch)
 
 
 def stored_publication_base_ref(
@@ -148,6 +132,16 @@ async def publication_base_ref(
     return branch
 
 
+def publication_revision_ids(publication: Publication) -> frozenset[uuid.UUID]:
+    """The revision markers a commit may carry to stand for ``publication``.
+
+    Its own revision, and the earlier failed revisions it may adopt, fixed at
+    creation (migration 0175, #5429).
+    """
+
+    return frozenset((publication.id, *publication.adoptable_revision_ids))
+
+
 def _valid_commit(commit: Commit, sha: str) -> bool:
     return (
         isinstance(commit, Commit)
@@ -170,8 +164,17 @@ async def verify_publication_commit(
     *,
     commit_sha: str,
     base_branch: str,
+    revision_ids: frozenset[uuid.UUID],
 ) -> VerifiedPublicationCommit:
-    """Prove the exact revision parent, or both first-publication ancestry relations."""
+    """Prove the exact revision parent, or both first-publication ancestry relations.
+
+    The commit must carry the marker of one of ``revision_ids``, each of which
+    is the publication's own revision or one it may adopt
+    (`publication_revision_ids`); anything else is refused.
+    """
+
+    if not revision_ids or not revision_ids <= publication_revision_ids(publication):
+        raise PullRequestRefused("revision_mismatch", "the verification names another revision")
 
     lineage = publication.lineage
     if lineage is None or lineage.id != publication.lineage_id:
@@ -180,6 +183,7 @@ async def verify_publication_commit(
         raise PullRequestRefused("lineage_stale", "stored publication lineage is incomplete")
     first_publication = lineage.head_sha is None and lineage.pr_number is None
     expected_prior_head = publication.expected_prior_head
+    conflict_repair = publication.publication_mode == "base_conflict_merge"
     if (
         _COMMIT_SHA.fullmatch(commit_sha) is None
         or expected_prior_head is None
@@ -196,6 +200,16 @@ async def verify_publication_commit(
         or lineage.base_sha != publication.base_sha
     ):
         raise PullRequestRefused("revision_mismatch", "first publication authority is not current")
+    if conflict_repair and (
+        first_publication
+        or commit_sha != publication.expected_merge_sha
+        or lineage.status != "open"
+        or lineage.head_sha != expected_prior_head
+        or lineage.base_ref != base_branch
+        or expected_prior_head == publication.base_sha
+        or revision_ids != {publication.id}
+    ):
+        raise PullRequestRefused("revision_mismatch", "conflict repair authority is not current")
     snapshot = (
         publication.id,
         publication.version,
@@ -205,62 +219,47 @@ async def verify_publication_commit(
         expected_prior_head,
     )
     commit = await code_host.read_commit(repository, commit_sha)
-    if not _valid_commit(commit, commit_sha) or len(commit.parents) != 1:
+    if not _valid_commit(commit, commit_sha) or not commit.parents:
         raise PullRequestRefused("revision_mismatch", "remote revision commit is invalid")
     parent_sha = commit.parents[0]
     refusal = revision_refusal(
         commit,
         commit_sha=commit_sha,
-        revision_id=publication.id,
+        revision_ids=revision_ids,
         expected_parent=parent_sha if first_publication else expected_prior_head,
+        expected_second_parent=publication.base_sha if conflict_repair else None,
     )
     if refusal is not None:
         raise PullRequestRefused("revision_mismatch", refusal)
-    if first_publication:
-        cache = {commit_sha: commit}
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _ANCESTRY_TIMEOUT_SECONDS
-
-        async def reachable(start: str, target: str) -> bool:
-            pending = [start]
-            visited: set[str] = set()
-            while pending:
-                if loop.time() >= deadline:
-                    raise Unavailable("publication_ancestry_unproved")
-                sha = pending.pop()
-                if sha == target:
-                    return True
-                if sha in visited:
-                    continue
-                visited.add(sha)
-                if sha not in cache:
-                    if len(cache) - 1 >= _ANCESTRY_READ_LIMIT:
-                        raise Unavailable("publication_ancestry_unproved")
-                    ancestor = await code_host.read_commit(repository, sha)
-                    if not _valid_commit(ancestor, sha):
-                        raise Unavailable("publication_ancestry_unproved")
-                    cache[sha] = ancestor
-                pending.extend(reversed(cache[sha].parents))
-            return False
-
+    if first_publication or conflict_repair:
+        # One forge answer per relation; the HTTP client timeouts bound each.
         try:
-            async with asyncio.timeout_at(deadline):
-                tip = await code_host.branch_head(repository, base_branch)
-                if not isinstance(tip, str) or _COMMIT_SHA.fullmatch(tip) is None:
-                    raise Unavailable("publication_ancestry_unproved")
-                if not await reachable(parent_sha, snapshot[4]) or not await reachable(
-                    tip, parent_sha
-                ):
-                    raise PullRequestRefused(
-                        "base_ancestry_mismatch",
-                        "the publication parent is not on the approved base branch history",
-                    )
+            tip = await code_host.branch_head(repository, base_branch)
+            if not isinstance(tip, str) or _COMMIT_SHA.fullmatch(tip) is None:
+                raise Unavailable("publication_ancestry_unproved")
+            if conflict_repair:
+                target = publication.base_sha
+                on_base = (
+                    await code_host.is_ancestor(repository, lineage.base_sha, target)
+                    and await code_host.is_ancestor(repository, target, tip)
+                    and not await code_host.is_ancestor(repository, target, expected_prior_head)
+                )
+            else:
+                on_base = await code_host.is_ancestor(
+                    repository, expected_prior_head, parent_sha
+                ) and await code_host.is_ancestor(repository, parent_sha, tip)
         except (ForgeError, TimeoutError):
             raise Unavailable("publication_ancestry_unproved") from None
+        if not on_base:
+            raise PullRequestRefused(
+                "base_ancestry_mismatch",
+                "the publication parent is not on the approved base branch history",
+            )
     return VerifiedPublicationCommit(
         *snapshot,
         commit_sha=commit_sha,
         parent_sha=parent_sha,
         base_branch=base_branch,
         first_publication=first_publication,
+        second_parent_sha=publication.base_sha if conflict_repair else None,
     )

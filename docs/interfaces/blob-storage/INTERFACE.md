@@ -1,7 +1,7 @@
 ---
 seam: Blob storage (S3/RustFS)
 kind: CLEAN
-impls: 1 backend (S3/RustFS) behind the ObjectStore port
+impls: 2 backends (S3/RustFS and local filesystem for single-host dev) behind the ObjectStore port
 grade: B+
 vision_row: Blob storage
 epics:
@@ -14,7 +14,7 @@ order: 9
 > Part of the Curie swappable-seam catalog — see the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 1 backend (S3/RustFS) behind the ObjectStore port &nbsp;·&nbsp; **Swap-readiness grade:** B+
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 2 backends (S3/RustFS and local filesystem for single-host dev) behind the ObjectStore port &nbsp;·&nbsp; **Swap-readiness grade:** B+
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol`/typed port class · SOFT = swap via env/URL/prefix/wire, no code interface · NONE = not built yet.
@@ -72,17 +72,21 @@ Cloudflare R2) needs no code, only env/settings:
 
 ## Implementations today
 
-One backend (S3/RustFS) behind the port, reached by one boto3 builder, three
-AWS CLI shell sites, and Langfuse's own S3 client:
+Two backends (S3/RustFS and local filesystem for single-host dev) sit behind the bundle port:
 
 1. **`ObjectStore` port:** `apps/api/src/curie_api/storage.py` (`Protocol`: the
   four ops `ensure_bucket` / `exists` / `put` / `get` + the write-once contract). Consumers (`deps`/`gitflow`/`deploy`) type
-  against it, so a second backend is a drop-in.
-2. **API writer:** `apps/api/src/curie_api/storage.py::BundleStore`, the S3/RustFS backing
-  (async-offloaded boto3); client built by the shared `build_s3_client` factory.
-3. **Worker reader:** `apps/worker/src/curie_worker/bundle_store.py::BundleReader`: a local `BundleReader`
-  Protocol (the read-only slice of the port; the worker does not import the API
-package) with `BundleStore` as its S3/RustFS backing.
+  against it, selected via `build_bundle_store` (`CURIE_OBJECT_STORE=s3|filesystem`).
+2. **API writers:** `apps/api/src/curie_api/storage.py::BundleStore` (S3/RustFS,
+  async-offloaded boto3 via `build_s3_client`) and
+  `apps/api/src/curie_api/storage.py::LocalFilesystemBundleStore` (atomic
+  write-once files under `CURIE_OBJECT_STORE_PATH`, used by default in local
+  Docker Compose).
+3. **Worker readers:** `apps/worker/src/curie_worker/bundle_store.py::BundleReader`
+  (the read-only slice of the port; the worker does not import the API
+  package) with `BundleStore` (S3/RustFS) and `LocalFilesystemBundleReader`
+  (local filesystem, refused on `CURIE_SANDBOX_SUBSTRATE=kubernetes`), selected
+  via `build_bundle_reader`.
 4. **Chart bundle-fetch init:** `charts/curie/templates/agent-sandbox.yaml`
   uses the AWS CLI (`aws s3 cp` after `aws configure set default.s3.addressing_style path`),
   a second dialect of the same S3 protocol. It has its own key-free branch, gated on
@@ -104,15 +108,20 @@ package) with `BundleStore` as its S3/RustFS backing.
 7. **Worker workspace/attachment store:** `WorkspaceObjectPort`
   (`apps/worker/src/curie_worker/workspace.py::WorkspaceObjectPort`;
   `put_stream` / `get_stream` / `presign_get` / `delete` / `list_keys`), backed
-  by `WorkspaceObjectStore`
-  (`apps/worker/src/curie_worker/workspace.py::WorkspaceObjectStore`) and built
-  in `apps/worker/src/curie_worker/run.py::build`. The inbound-attachment lane
+  by `WorkspaceObjectStore` (S3/RustFS) or
+  `apps/worker/src/curie_worker/workspace_fs.py::LocalFilesystemWorkspaceStore`
+  (single-host filesystem with a lazy loopback-only HTTP server for
+  `presign_get`, keeping the strict HTTP(S) contract of `WorkspaceRef.decode`
+  and `decode_attachment_refs`) and built in
+  `apps/worker/src/curie_worker/run.py::build`. The inbound-attachment lane
   reuses this same port
   (`apps/worker/src/curie_worker/attachments.py::AttachmentCoordinator`).
+  Workspace recovery snapshots and publication candidate retention remain
+  S3-only (`RecoveryObjectStore` / `CandidateObjectStore`).
 8. **Chart workspace-init and attachments-init:**
   `charts/curie/templates/agent-sandbox.yaml` fetches workspace archives and
   parked attachments through presigned HTTP GET URLs from
-  `apps/worker/src/curie_worker/workspace.py::WorkspaceObjectStore.presign_get`.
+  `packages/curie-internal/src/curie_internal/workspace_objects.py::WorkspaceObjectSigner.presign_get`.
   These consumers sit alongside the AWS CLI bundle-fetch path.
 
 Langfuse web and worker are separate S3 consumers. The chart helper
@@ -163,7 +172,7 @@ including why the instance role and IMDS are deliberately unavailable.
 **Workspace and attachment operations are a third adapter surface.**
 `WorkspaceObjectPort` is not a slice of `ObjectStore`: a non-S3 backend must also
 provide streaming put/get, delete, list, and presigned reads
-(`apps/worker/src/curie_worker/workspace.py::WorkspaceObjectStore.presign_get`).
+(`packages/curie-internal/src/curie_internal/workspace_objects.py::WorkspaceObjectSigner.presign_get`).
 Its `delete` operation must be idempotent when a key is absent, and `list_keys` must
 be read-after-write consistent for owner records that were just written. Attachment
 retention arbitrates ownership by scanning those records before deleting bytes
@@ -201,6 +210,9 @@ streaming/presign/delete/list implementation.
 
 ## Cross-links
 
-- **Epic(s):** #83 — vision epic for the blob-storage seam (extract a port only when a non-S3 backend lands).
+**Epic(s):** #83 is the vision epic for the blob-storage seam. The port was
+already extracted by #282 under ADR-0026; a non-S3 adapter remains deferred
+until a real non-S3 backend is needed.
+
 - **Vision doc:** [architecture-vision.md](../../architecture-vision.md) — Job 4 (Blob storage), grade B+
 - **ADR(s):** [ADR-0007](../../adr/0007-adopt-not-build-boundaries.md): Adopt-not-build boundaries (RustFS adopted under Apache 2.0, "offer BYO-S3"); [ADR-0026](../../adr/0026-extract-storage-port-defer-second-adapter.md): extract the storage port and defer the second adapter

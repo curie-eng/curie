@@ -3,7 +3,7 @@
     "UserPromptSubmit": [
       {
         "hooks": [
-          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 10}
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 30}
         ]
       }
     ],
@@ -11,15 +11,27 @@
       {
         "matcher": "Agent|Task|Bash|Edit|Write|MultiEdit|NotebookEdit|.*publish_changes|.*report_progress",
         "hooks": [
-          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 10}
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 30}
+        ]
+      },
+      {
+        "matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit|.*ask_questions|.*publish_changes",
+        "hooks": [
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/reproduction_gate.py", "timeout": 10}
         ]
       }
     ],
     "PostToolUse": [
       {
-        "matcher": "Agent|Task|Skill|Edit|Write|MultiEdit|NotebookEdit|Bash",
+        "matcher": "Agent|Task|Skill|Edit|Write|MultiEdit|NotebookEdit|Bash|.*get_issue",
         "hooks": [
-          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 10}
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 30}
+        ]
+      },
+      {
+        "matcher": "Bash|.*get_issue|.*ask_questions",
+        "hooks": [
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/reproduction_gate.py", "timeout": 10}
         ]
       }
     ],
@@ -27,7 +39,13 @@
       {
         "matcher": "Agent|Task|Bash",
         "hooks": [
-          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 10}
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/review_gate.py", "timeout": 30}
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {"type": "command", "command": "python3 ${CLAUDE_PLUGIN_ROOT}/hooks/reproduction_gate.py", "timeout": 10}
         ]
       }
     ]

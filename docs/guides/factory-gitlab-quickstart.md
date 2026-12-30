@@ -1,4 +1,4 @@
-# Software Factory with GitLab
+# Software development AI co-worker with GitLab
 
 Delegate a GitLab issue and review the resulting merge request. This walkthrough
 creates a disposable local kind cluster and uses GitLab for issues, code,
@@ -32,7 +32,7 @@ bot user's personal access token. A self-managed server can also use a service
 account, project access token or group access token. Record its expiry and
 plan to replace it before expiration. Curie never mints or rotates static
 tokens; replace it as described in
-[Replace a static token](dark-factory-quickstart.md#replace-a-static-token).
+[Replace a static token](factory-quickstart-reference.md#replace-a-static-token).
 
 Save the token in a local file outside the repository using your editor. Do not
 put it in a command, commit or chat. Quickstart reads the file into a Kubernetes
@@ -66,7 +66,7 @@ with a trailing newline works. A token with a line break or other control
 character inside it is refused at startup, naming the entry and the file.
 
 The URL is the web base, including any self-managed sub-path. For a private
-certificate, also follow [custom CA configuration](dark-factory-quickstart.md#self-managed-servers)
+certificate, also follow [custom CA configuration](factory-quickstart-reference.md#self-managed-servers)
 and add the same `--ca-file` to every quickstart invocation below.
 
 Enter a real Anthropic or OpenRouter API key silently:
@@ -82,7 +82,7 @@ Select explicit models for that credential:
 ```bash
 case "$CURIE_CREDENTIALS" in
   sk-ant-*) CURIE_MODEL=claude-sonnet-5-5; CURIE_REVIEWER_MODEL=claude-opus-5-5 ;;
-  sk-or-*) CURIE_MODEL=z-ai/glm-5.3-flash; CURIE_REVIEWER_MODEL=openai/gpt-6.1-sol ;;
+  sk-or-*) CURIE_MODEL=deepseek/deepseek-v4.1-flash-1214; CURIE_REVIEWER_MODEL=openai/gpt-6.2-sol ;;
   *) printf 'Use an Anthropic or OpenRouter key.\n'; false ;;
 esac
 ```
@@ -143,6 +143,13 @@ Do not supply GitHub App flags: GitLab quickstart refuses them.
 
 ## Delegate a bounded issue
 
+You can use the [preparation skill](factory-preparation.md) in your coding agent
+to investigate and review the complete issue before submission. Install it with
+`curie factory skills install --agent codex` using a CLI build that contains the
+command; the guide covers other clients and source builds. Publication and
+selection use your agent's tracker connection when available, with the same
+start authority requirements described below.
+
 For the Python trial above, create this issue in GitLab:
 
 > Normalize greeting names. Trim leading and trailing whitespace in `greet`.
@@ -181,7 +188,11 @@ curie cluster work-items --agent dark-factory --context "$CURIE_CONTEXT" \
 In a new GitLab issue comment, mention the token user's username and state a
 specific change, for example `@factory-bot please add a tab-only name test`.
 Replace `factory-bot` with your actual token user. The author needs project
-write access. Ordinary comments and edits do not start work. Authorized merge
+write access. Outside an open question, ordinary comments and edits do not start
+work. When the factory has asked its numbered questions on the issue (the
+`curie-factory:questions` label), a plain comment from a Developer or higher
+answers them with no mention, and the factory reads the thread and starts
+again. Authorized merge
 request feedback mentioning the same user is also supported; discussion
 replies stay in their thread. Feedback publication requires fresh human
 approval even when initial publication was automatic. See

@@ -117,7 +117,7 @@ impl ChannelChange {
 
 /// The surface kinds a trigger label may sit on: every tracker surface
 /// (#4361, #4397 decision 10). The API states the same set.
-pub(crate) const TRIGGER_LABEL_KINDS: [&str; 3] = ["github", "gitlab", "jira"];
+pub(crate) const TRIGGER_LABEL_KINDS: [&str; 4] = ["github", "gitlab", "jira", "linear"];
 
 /// The label families a trigger label may not start with: the factory's state
 /// labels, `base:` labels and `repo:` labels, which the API also refuses.
@@ -876,6 +876,24 @@ mod channels_tests {
         let (class, _fix) = crate::exit::classify(&err);
         assert_eq!(class, crate::exit::ExitClass::Usage);
         assert!(err.to_string().contains("--endpoint"), "{err}");
+    }
+
+    #[test]
+    fn every_factory_state_label_is_refused_as_a_trigger_label() {
+        // The reserved `curie-factory:` family covers every state label, as the
+        // API's does.
+        for state in [
+            "curie-factory:queued",
+            "curie-factory:running",
+            "curie-factory:pr-open",
+            "curie-factory:needs-human",
+        ] {
+            let err = super::valid_trigger_label(state).unwrap_err();
+            let (class, _fix) = crate::exit::classify(&err);
+            assert_eq!(class, crate::exit::ExitClass::Usage);
+            assert!(err.to_string().contains("curie-factory:"), "{err}");
+        }
+        assert!(super::valid_trigger_label("curie-factory-fast").is_ok());
     }
 
     #[test]

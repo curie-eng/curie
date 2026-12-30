@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -36,6 +37,7 @@ from curie_api.forges.capabilities import CODE_HOST_OPERATIONS, Operation, Suppo
 from curie_api.forges.credential_providers import StaticTokenProvider, TokenSnapshot
 from curie_api.forges.errors import Ambiguous, NotFound, Unavailable, Unsupported
 from curie_api.forges.paths import valid_repository_path
+from curie_api.forges.retarget import retarget_checked
 from curie_api.forges.types import (
     Actor,
     CheckSource,
@@ -45,6 +47,7 @@ from curie_api.forges.types import (
     Commit,
     Credential,
     CredentialScope,
+    EvidenceFile,
     FactoryPublication,
     FeedbackKind,
     FeedbackPage,
@@ -57,6 +60,7 @@ from curie_api.forges.types import (
     RerunObserver,
     RerunRecord,
     ReviewFeedback,
+    StoredEvidence,
     publication_body,
     publication_url,
     status_key,
@@ -67,14 +71,21 @@ logger = logging.getLogger(__name__)
 
 CAPABILITIES: Mapping[Operation, Support] = {
     **dict.fromkeys(CODE_HOST_OPERATIONS, Support.SUPPORTED),
+    Operation.CURRENT_INSTALLATION_CREDENTIAL: Support.UNSUPPORTED,
     Operation.CI_DIAGNOSTICS: Support.UNSUPPORTED,
     Operation.RERUN_FAILED: Support.UNSUPPORTED,
     Operation.USER_CAN_WRITE: Support.UNSUPPORTED,
+    # Account ids map to logins only on GitHub (ADR 0198, #5414).
+    Operation.ACCOUNT_LOGIN: Support.UNSUPPORTED,
     Operation.REQUIRED_CHECKS: Support.UNSUPPORTED,
+    # UI evidence hosting is GitHub only (ADR 0197).
+    Operation.STORE_EVIDENCE: Support.UNSUPPORTED,
+    Operation.DELETE_EVIDENCE: Support.UNSUPPORTED,
 }
 # A feedback listing re-reads this far behind its cursor and drops what it
 # already returned, so a comment stamped late is still listed once (decision 10.5).
 OVERLAP = timedelta(seconds=120)
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40,64}")
 _OVERLAP_MS = round(OVERLAP.total_seconds() * 1000)
 
 _PULL_STATES = {
@@ -321,6 +332,9 @@ class BitbucketDcCodeHost:
             return None
         return _text(branch.get("displayId")) or None
 
+    async def current_installation_credential(self, repository: RepositoryRef) -> Credential:
+        raise Unsupported(Operation.CURRENT_INSTALLATION_CREDENTIAL)
+
     async def credential(self, repository: RepositoryRef, scope: CredentialScope) -> Credential:
         """The Bearer credential for git on ``<api_url>/scm/<KEY>/<slug>.git``,
         refused when the repository was renamed since it was stored."""
@@ -362,6 +376,28 @@ class BitbucketDcCodeHost:
             ),
             message=_text(payload.get("message")),
         )
+
+    async def is_ancestor(self, repository: RepositoryRef, ancestor: str, descendant: str) -> bool:
+        if ancestor == descendant:
+            return True
+        await self.ensure_version(Operation.IS_ANCESTOR)
+        repo = self.repo_path(repository)
+        try:
+            response = await self._http.request(
+                "GET",
+                f"{repo}/commits/{quote(ancestor, safe='')}/merge-base",
+                what="merge_base",
+                params={"otherCommitId": descendant},
+            )
+        except NotFound:
+            raise Unavailable("merge_base") from None
+        # 204: the forge answered that the two commits share no ancestor.
+        if response.status_code == 204:
+            return False
+        found = object_of(response, "merge_base").get("id")
+        if not isinstance(found, str) or _COMMIT_SHA.fullmatch(found) is None:
+            raise Unavailable("merge_base")
+        return found == ancestor
 
     # Pull requests -----------------------------------------------------------
 
@@ -590,6 +626,56 @@ class BitbucketDcCodeHost:
         )
         return await self._pull(pull_request.repository, updated)
 
+    async def retarget_pull_request(
+        self,
+        pull_request: PullRequestRef,
+        *,
+        base_ref: str,
+        expected_head_sha: str,
+    ) -> PullRequest:
+        await self.ensure_version(Operation.RETARGET_PULL_REQUEST)
+        repository = pull_request.repository
+        path = self.pull_path(pull_request)
+        version: int | None = None
+
+        async def parse(payload: dict[str, Any]) -> PullRequest:
+            if type(payload.get("id")) is not int or str(payload["id"]) != pull_request.number:
+                raise Unavailable("pull_request_mismatch")
+            for side in ("fromRef", "toRef"):
+                branch = _dict(payload.get(side))
+                if (
+                    str(_dict(branch.get("repository")).get("id")) != repository.project_id
+                    or not isinstance(branch.get("displayId"), str)
+                    or branch.get("id") != f"refs/heads/{branch['displayId']}"
+                ):
+                    raise Unavailable("pull_request_mismatch")
+            return await self._pull(repository, payload)
+
+        async def read() -> PullRequest:
+            nonlocal version
+            current = await self.read_pull(pull_request)
+            reported = current.payload.get("version")
+            if type(reported) is not int or reported < 0:
+                raise Unavailable("pull_request_version")
+            version = reported
+            return await parse(current.payload)
+
+        async def update() -> PullRequest:
+            updated = await self._http.put_versioned(
+                path,
+                what="pull_request",
+                json={"version": version, "toRef": {"id": f"refs/heads/{base_ref}"}},
+            )
+            return await parse(updated)
+
+        return await retarget_checked(
+            pull_request,
+            base_ref=base_ref,
+            expected_head_sha=expected_head_sha,
+            read=read,
+            update=update,
+        )
+
     async def read_pull_request(self, pull_request: PullRequestRef) -> PullRequest:
         await self.ensure_version(Operation.READ_PULL_REQUEST)
         read = await self.read_pull(pull_request)
@@ -633,6 +719,22 @@ class BitbucketDcCodeHost:
         await self.ensure_version(Operation.REQUIRED_CHECKS)
         raise Unsupported(Operation.REQUIRED_CHECKS)
 
+    async def store_evidence(
+        self,
+        repository: RepositoryRef,
+        *,
+        key: str,
+        files: Sequence[EvidenceFile],
+        message: str,
+        stamp: datetime,
+    ) -> StoredEvidence:
+        await self.ensure_version(Operation.STORE_EVIDENCE)
+        raise Unsupported(Operation.STORE_EVIDENCE)
+
+    async def delete_evidence(self, repository: RepositoryRef, *, key: str) -> bool:
+        await self.ensure_version(Operation.DELETE_EVIDENCE)
+        raise Unsupported(Operation.DELETE_EVIDENCE)
+
     async def ci_diagnostics(
         self, repository: RepositoryRef, head_sha: str, *, base_ref: str | None
     ) -> CiReport:
@@ -655,6 +757,10 @@ class BitbucketDcCodeHost:
         # and omits inherited grants even then (decision 11).
         await self.ensure_version(Operation.USER_CAN_WRITE)
         raise Unsupported(Operation.USER_CAN_WRITE)
+
+    async def account_login(self, repository: RepositoryRef, account_id: str) -> str | None:
+        await self.ensure_version(Operation.ACCOUNT_LOGIN)
+        raise Unsupported(Operation.ACCOUNT_LOGIN)
 
     # Review feedback ---------------------------------------------------------
 

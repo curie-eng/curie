@@ -15,7 +15,9 @@ import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from datetime import datetime
 from typing import Any
+from urllib.parse import urlencode
 
 from curie_api.forges import types
 from curie_api.forges.capabilities import CODE_HOST_OPERATIONS, Operation, Support
@@ -37,6 +39,7 @@ from curie_api.forges.gitlab.transport import (
     encode_segment,
     parse_time,
 )
+from curie_api.forges.retarget import retarget_checked
 from curie_api.forges.types import (
     Actor,
     CiReport,
@@ -44,6 +47,7 @@ from curie_api.forges.types import (
     Commit,
     Credential,
     CredentialScope,
+    EvidenceFile,
     FactoryPublication,
     FeedbackPage,
     PullRequest,
@@ -54,6 +58,7 @@ from curie_api.forges.types import (
     RerunObserver,
     RerunRecord,
     ReviewFeedback,
+    StoredEvidence,
     publication_body,
     publication_url,
 )
@@ -63,7 +68,13 @@ logger = logging.getLogger(__name__)
 
 CODE_HOST_CAPABILITIES: Mapping[Operation, Support] = {
     **dict.fromkeys(CODE_HOST_OPERATIONS, Support.SUPPORTED),
+    Operation.CURRENT_INSTALLATION_CREDENTIAL: Support.UNSUPPORTED,
+    # Account ids map to logins only on GitHub (ADR 0198, #5414).
+    Operation.ACCOUNT_LOGIN: Support.UNSUPPORTED,
     Operation.REQUIRED_CHECKS: Support.UNSUPPORTED,
+    # UI evidence hosting is GitHub only (ADR 0197).
+    Operation.STORE_EVIDENCE: Support.UNSUPPORTED,
+    Operation.DELETE_EVIDENCE: Support.UNSUPPORTED,
 }
 _STATES = {
     "opened": PullRequestState.OPEN,
@@ -72,6 +83,7 @@ _STATES = {
     "locked": PullRequestState.CLOSED,
 }
 # The title prefixes GitLab reads as a draft; the factory writes ``Draft: ``.
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40,64}")
 _DRAFT_PREFIX = re.compile(r"^\s*(?:draft:|\[draft\]|\(draft\))\s*", re.IGNORECASE)
 DRAFT_PREFIX = "Draft: "
 # GitLab can refuse a merge request for a branch pushed a moment ago with a 400
@@ -180,6 +192,9 @@ class GitLabCodeHost:
             default_branch=_text(project.get("default_branch")) or None,
         )
 
+    async def current_installation_credential(self, repository: RepositoryRef) -> Credential:
+        raise Unsupported(Operation.CURRENT_INSTALLATION_CREDENTIAL)
+
     async def credential(self, repository: RepositoryRef, scope: CredentialScope) -> Credential:
         """Decision 16: refused when the project was renamed since it was stored,
         or when its clone URL is not on the configured web base."""
@@ -213,6 +228,23 @@ class GitLabCodeHost:
             parents=tuple(p for p in (parents if isinstance(parents, list) else []) if p),
             message=_text(commit.get("message")),
         )
+
+    async def is_ancestor(self, repository: RepositoryRef, ancestor: str, descendant: str) -> bool:
+        if ancestor == descendant:
+            return True
+        # Compare carries no ahead/behind status, so ask for the merge base. A 404
+        # does not say whether a ref is missing or the commits share no ancestor.
+        query = urlencode([("refs[]", ancestor), ("refs[]", descendant)])
+        try:
+            base = await self._transport.get_object(
+                f"{self._project(repository)}/repository/merge_base?{query}"
+            )
+        except NotFound:
+            raise Unavailable("ancestry_unknown") from None
+        found = base.get("id")
+        if not isinstance(found, str) or _COMMIT_SHA.fullmatch(found) is None:
+            raise Unavailable("malformed")
+        return found == ancestor
 
     # Merge requests ----------------------------------------------------------------
 
@@ -377,6 +409,38 @@ class GitLabCodeHost:
         updated = await self._transport.write("PUT", path, json=change)
         return self._pull(pull_request.repository, updated)
 
+    async def retarget_pull_request(
+        self,
+        pull_request: PullRequestRef,
+        *,
+        base_ref: str,
+        expected_head_sha: str,
+    ) -> PullRequest:
+        repository = pull_request.repository
+        path = self._merge_request(pull_request)
+
+        def parse(payload: Mapping[str, Any]) -> PullRequest:
+            if any(
+                type(payload.get(field)) is not int or str(payload[field]) != repository.project_id
+                for field in ("project_id", "source_project_id", "target_project_id")
+            ):
+                raise Unavailable("pull_request_mismatch")
+            return self._pull(repository, payload)
+
+        async def read() -> PullRequest:
+            return parse(await self._transport.get_object(path))
+
+        async def update() -> PullRequest:
+            return parse(await self._transport.write("PUT", path, json={"target_branch": base_ref}))
+
+        return await retarget_checked(
+            pull_request,
+            base_ref=base_ref,
+            expected_head_sha=expected_head_sha,
+            read=read,
+            update=update,
+        )
+
     async def read_pull_request(self, pull_request: PullRequestRef) -> PullRequest:
         payload = await self._transport.get_object(self._merge_request(pull_request))
         return self._pull(pull_request.repository, payload)
@@ -388,6 +452,20 @@ class GitLabCodeHost:
 
     async def required_checks(self, repository: RepositoryRef, branch: str) -> frozenset[str]:
         raise Unsupported(Operation.REQUIRED_CHECKS)
+
+    async def store_evidence(
+        self,
+        repository: RepositoryRef,
+        *,
+        key: str,
+        files: Sequence[EvidenceFile],
+        message: str,
+        stamp: datetime,
+    ) -> StoredEvidence:
+        raise Unsupported(Operation.STORE_EVIDENCE)
+
+    async def delete_evidence(self, repository: RepositoryRef, *, key: str) -> bool:
+        raise Unsupported(Operation.DELETE_EVIDENCE)
 
     async def ci_diagnostics(
         self, repository: RepositoryRef, head_sha: str, *, base_ref: str | None
@@ -424,6 +502,9 @@ class GitLabCodeHost:
 
         self._project(repository)
         return await self._transport.can_write(repository.project_id, actor.id)
+
+    async def account_login(self, repository: RepositoryRef, account_id: str) -> str | None:
+        raise Unsupported(Operation.ACCOUNT_LOGIN)
 
     # Review feedback ---------------------------------------------------------------
 

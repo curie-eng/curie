@@ -25,8 +25,8 @@ _PIP_REQUIREMENTS = _REPO_ROOT / "runner" / "pip-requirements.txt"
 _UV_LOCK = _REPO_ROOT / "uv.lock"
 _GENERATED_REQUIREMENTS = "/tmp/runner-dependency-pins.txt"
 _PIP_REQUIREMENTS_COPY = "COPY runner/pip-requirements.txt ./runner/pip-requirements.txt"
-_PIP_VERSION = "26.2.1"
-_PIP_WHEEL_HASH = "sha256:71138adf1f4ca900cdb7d289c21b7494329f2332b6d85f0e1c42108c0384ed3e"
+_PIP_VERSION = "26.3"
+_PIP_WHEEL_HASH = "sha256:f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13"
 _HASH_OPTION = re.compile(r"--hash=(sha256:[0-9a-f]{64})")
 _HASH_VALUE = re.compile(r"sha256:[0-9a-f]{64}")
 _REGISTRY = '{ registry = "https://pypi.org/simple" }'
@@ -135,7 +135,7 @@ def _dockerfile_violations(dockerfile_text: str) -> list[str]:
 
 def test_real_lock_exports_hashes_matching_each_lock_record() -> None:
     lock_text = _UV_LOCK.read_text(encoding="utf-8")
-    packages = {p["name"]: p for p in tomllib.loads(lock_text)["package"]}
+    packages = tomllib.loads(lock_text)["package"]
 
     result = _run_exporter(lock_text)
 
@@ -144,12 +144,20 @@ def test_real_lock_exports_hashes_matching_each_lock_record() -> None:
     assert lines
     for line in lines:
         requirement, hashes = _split_line(line)
-        name = Requirement(requirement.split(" ;")[0]).name
+        pin = Requirement(requirement)
+        (specifier,) = pin.specifier
+        name = pin.name
+        matching = [
+            package
+            for package in packages
+            if package["name"] == name and package.get("version") == specifier.version
+        ]
+        assert specifier.operator == "==" and len(matching) == 1, requirement
         assert hashes, f"{line[:80]} carries no --hash"
         assert all(_HASH_VALUE.fullmatch(h) for h in hashes), line[:120]
         assert hashes == sorted(set(hashes)), f"{name} hashes not sorted and unique"
-        assert set(hashes) == _record_hashes(packages[name]), (
-            f"{name} hashes differ from its uv.lock record"
+        assert set(hashes) == _record_hashes(matching[0]), (
+            f"{name}=={specifier.version} hashes differ from its uv.lock record"
         )
 
 

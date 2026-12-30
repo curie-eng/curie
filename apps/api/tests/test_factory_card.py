@@ -34,8 +34,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from curie_api.config import get_settings
 from curie_api.factory_card import CardInput, render_card
-from curie_api.factory_progress import phase_view, record_wait_ci
+from curie_api.factory_progress import record_wait_ci
 from curie_api.models import ExecutionRequestPhaseReport
+from curie_internal.factory_phase_view import phase_view
 from forge_fakes.github_comments import _rows, admitted, comments  # noqa: F401  (fixtures)
 from test_factory_progress import (
     ACTIVITY,
@@ -144,7 +145,7 @@ def test_a_running_card_is_an_uncached_svg_behind_no_auth(admitted: Any) -> None
     number = 9801
     _label(client, github, number)
     request_id = _request(number)["id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     token = _token(request_id)
     assert re.fullmatch(r"[0-9a-f]{64}", token)
 
@@ -194,7 +195,7 @@ def test_the_card_escapes_the_issue_title_and_shows_the_note_in_italics(
     sink.titles[number] = HOSTILE_TITLE
     _label(client, github, number)
     request_id = _request(number)["id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     note = "Reading <the> issue & its comments"
     assert report(client, request_id, "read_issue", note=note).status_code == 201
     _reconcile()  # fetches and stores the title once
@@ -212,7 +213,8 @@ def test_the_card_escapes_the_issue_title_and_shows_the_note_in_italics(
     assert "<script>alert(1)</script>" in text  # decoded text content, never markup
     assert "RUNNING" in text
     style = _style(root)
-    (holder,) = [e for e in root.iter() if (e.text or "").strip() == note.strip()]
+    (holder,) = [e for e in root.iter() if note in (e.text or "")]
+    assert (holder.text or "").startswith("Agent update ")
     assert _is_italic(holder, style)
 
 
@@ -221,7 +223,7 @@ def test_a_card_with_a_kickback_badges_the_plan_arc(admitted: Any) -> None:  # n
     number = 9806
     _label(client, github, number)
     request_id = _request(number)["id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     for phase, loop_round in (("read_issue", None), ("plan", 1), ("plan_review", 1)):
         assert (
             report(client, request_id, phase, round=loop_round, declaration=STAGED_DECLARATION)
@@ -247,12 +249,12 @@ def test_a_card_with_a_kickback_badges_the_plan_arc(admitted: Any) -> None:  # n
     assert "round 2 of 3" in _all_text(after)
 
 
-def test_platform_wait_ci_keeps_the_latest_agent_note_in_the_card(admitted: Any) -> None:  # noqa: F811
+def test_platform_wait_ci_attributes_the_last_note_without_repeating_it(admitted: Any) -> None:  # noqa: F811
     client, github, _sink = admitted
     number = 9808
     _label(client, github, number)
     request_id = _request(number)["id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     note = "Review passed and publication requested"
     for phase, loop_round, progress_note in (
         ("implement", 1, None),
@@ -288,8 +290,11 @@ def test_platform_wait_ci_keeps_the_latest_agent_note_in_the_card(admitted: Any)
     assert response.status_code == 200, response.text
     root = _parse(response.text)
     assert "current" in _classes(_stage(root, "wait_ci"))
-    (holder,) = [element for element in root.iter() if (element.text or "") == note]
-    assert _is_italic(holder, _style(root))
+    text = _all_text(root)
+    assert "Waiting · CI" in text
+    assert "Platform wait recorded" in text
+    assert "last agent note" in text
+    assert note not in text
 
 
 @pytest.mark.parametrize(
@@ -307,7 +312,7 @@ def test_terminal_cause_selects_the_card_pill_at_the_route(
     number = 9807
     _label(client, github, number)
     request_id = _request(number)["id"]
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     assert (
         report(client, request_id, "implement", round=1, declaration=STAGED_DECLARATION)
         .status_code
@@ -316,7 +321,12 @@ def test_terminal_cause_selects_the_card_pill_at_the_route(
     finished = client.post(
         f"/v1/internal/work-items/requests/{request_id}/finish",
         headers=WORKER,
-        json={"runtime_epoch": epoch, "outcome": "failed", "cause": cause},
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": cause,
+            "retry_safety": "uncertain",
+        },
     )
     assert finished.status_code == 200, finished.text
 
@@ -629,7 +639,8 @@ def test_staged_header_uses_recorded_activity_and_the_declared_reviewer() -> Non
     assert "last tool Bash" in text
     assert "anthropic/claude-opus-5.5" in text
     assert "loop cap 3" in text
-    (holder,) = [element for element in root.iter() if (element.text or "") == note]
+    (holder,) = [element for element in root.iter() if note in (element.text or "")]
+    assert (holder.text or "").startswith("Agent update ")
     assert _is_italic(holder, _style(root))
 
 

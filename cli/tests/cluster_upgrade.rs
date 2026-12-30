@@ -18,7 +18,7 @@ use curie::ops::{
 use curie::ui::CliOutput;
 use serde_json::{json, Value};
 
-pub(super) const FACTORY_READ_WRAPPER: &str = r#"#!/usr/bin/python3
+pub(super) const FACTORY_READ_WRAPPER: &str = r#"#!/usr/bin/env python3
 import json
 import os
 import sys
@@ -266,7 +266,7 @@ impl FactoryResolverFixture {
             .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
             .env(
                 "PATH",
-                format!("{}:/usr/bin:/bin", self.dir.path().display()),
+                crate::support::executable::isolated_fixture_path(self.dir.path()),
             )
             .env("UPGRADE_DRIVER_ROOT", self.dir.path())
             .env("UPGRADE_DRIVER_SCENARIO", "healthy")
@@ -712,7 +712,7 @@ fn upgrade_release_not_found_preserves_supplied_values_in_admission_and_apply() 
     }
     crate::support::executable::install(
         &dir.path().join("helm"),
-        r#"#!/usr/bin/python3
+        r#"#!/usr/bin/env python3
 import json
 import os
 import sys
@@ -758,7 +758,10 @@ os.execv(str(delegate), [str(delegate), *args])
         ])
         .arg(&file)
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
-        .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+        .env(
+            "PATH",
+            crate::support::executable::isolated_fixture_path(dir.path()),
+        )
         .env("UPGRADE_DRIVER_ROOT", dir.path())
         .env("UPGRADE_DRIVER_SCENARIO", "healthy")
         .env("VALUES_FILES_REAL_HELM", helm.trim())
@@ -1640,6 +1643,90 @@ async fn upgrade_retires_claims_of_every_cleared_runner_layer_after_apply() {
         .await
         .expect("upgrade");
     assert!(plain.retired_claims.is_empty());
+}
+
+/// Helm installs the target runner admission policy and resumes the worker in
+/// one step. Deployed runner templates are therefore made admissible before
+/// Helm runs, and brought in line with the applied chart straight after it,
+/// ahead of the claim retirement whose deletes wait on pods.
+#[tokio::test]
+async fn apply_prepares_runner_templates_before_helm_and_reconciles_before_claim_retirement() {
+    let mut host =
+        FakeUpgradeHost::installed("0.10.0").with_runner_layer_clears(&["factory", "sre-bot"]);
+    let out = run_lifecycle(opts("0.11.0"), &mut host)
+        .await
+        .expect("upgrade");
+    assert_eq!(output_json(&out)["status"], "succeeded", "{out:?}");
+    assert_eq!(
+        host.apply_steps,
+        vec![
+            "prepare runner templates",
+            "helm upgrade",
+            "reconcile runner templates",
+            "retire runner layer claims",
+        ]
+    );
+}
+
+/// A template that cannot be made admissible stops the upgrade before Helm
+/// can install a policy that would refuse it.
+#[tokio::test]
+async fn unprepared_runner_templates_fail_the_upgrade_before_helm_runs() {
+    let mut host = FakeUpgradeHost::installed("0.10.0")
+        .prepare_templates_error("namespaces \"acme\" is forbidden");
+    let out = run_lifecycle(opts("0.11.0"), &mut host)
+        .await
+        .expect("a failed preparation is a completed failure payload");
+    let json = output_json(&out);
+    assert_eq!(json["status"], "failed", "{json}");
+    assert_eq!(json["phase"], "apply", "{json}");
+    assert_eq!(host.mutate_calls, 0, "Helm must not run");
+    assert_eq!(host.apply_steps, vec!["prepare runner templates"]);
+    assert_eq!(host.current_version(), "0.10.0");
+    let fail_forward = &json["fail_forward"];
+    let reason = fail_forward["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("before Helm ran") && reason.contains("forbidden"),
+        "{json}"
+    );
+    assert!(
+        fail_forward["command"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cluster upgrade"),
+        "nothing was applied, so the remedy is a rerun: {json}"
+    );
+}
+
+/// A template left out of line with the applied chart fails the upgrade. The
+/// layered-claim retirement behind it can neither hide nor skip that.
+#[tokio::test]
+async fn runner_template_reconcile_failure_fails_the_upgrade_ahead_of_claim_retirement() {
+    let mut host = FakeUpgradeHost::installed("0.10.0")
+        .with_runner_layer_clears(&["factory"])
+        .reconcile_templates_error("could not reconcile SandboxTemplate acme-agent-factory-runner");
+    let out = run_lifecycle(opts("0.11.0"), &mut host)
+        .await
+        .expect("a failed reconcile is a completed failure payload");
+    let json = output_json(&out);
+    assert_eq!(json["status"], "failed", "{json}");
+    assert_eq!(json["phase"], "apply", "{json}");
+    assert_eq!(
+        host.apply_steps,
+        vec![
+            "prepare runner templates",
+            "helm upgrade",
+            "reconcile runner templates",
+        ]
+    );
+    assert!(host.retired_claims.is_empty());
+    assert!(
+        json["fail_forward"]["reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("could not reconcile SandboxTemplate"),
+        "{json}"
+    );
 }
 
 const STOCK_LAYER: &str = "ghcr.io/curie-eng/curie-dark-factory-runner@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";

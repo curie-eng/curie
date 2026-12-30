@@ -23,6 +23,7 @@ import pytest
 import redis
 import redis.asyncio
 from curie_worker import run
+from curie_worker.boot_grace import BOOT_GRACE_S
 from curie_worker.config import WorkerConfig
 from curie_worker.run import (
     _MAX_TUNABLE_SECONDS,
@@ -46,6 +47,85 @@ _FAKE_SDK_CRED = "oauth-PLACEHOLDER"
 
 def test_substrate_config_claim_timeout_defaults_to_90s() -> None:
     assert _substrate_config({}).claim_timeout_seconds == 90.0
+
+
+def test_substrate_config_capacity_inventory_timeout_defaults_to_5s() -> None:
+    assert _substrate_config({}).capacity_inventory_timeout_seconds == 5.0
+
+
+def test_substrate_config_capacity_inventory_timeout_reads_env() -> None:
+    cfg = _substrate_config({"CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS": "7.5"})
+    assert cfg.capacity_inventory_timeout_seconds == 7.5
+
+
+def _admission_contract() -> dict[str, Any]:
+    return {
+        "quota_name": "acme-sandbox-quota",
+        "priority_class": "acme-sandbox",
+        "ceiling": 2,
+        "hard": {
+            "pods": "2",
+            "requests.cpu": "500m",
+            "requests.memory": "512Mi",
+            "limits.cpu": "2",
+            "limits.memory": "2Gi",
+        },
+    }
+
+
+@pytest.mark.parametrize("ceiling", [0, 2])
+def test_substrate_config_reads_complete_admission_contract(ceiling: int) -> None:
+    contract = {**_admission_contract(), "ceiling": ceiling}
+    config = _substrate_config({"CURIE_SANDBOX_ADMISSION": json.dumps(contract)})
+    assert config.admission is not None
+    assert config.admission.quota_name == "acme-sandbox-quota"
+    assert config.admission.priority_class == "acme-sandbox"
+    assert config.admission.ceiling == ceiling
+    assert dict(config.admission.hard) == contract["hard"]
+
+
+@pytest.mark.parametrize("raw", ["", "{", "null", "[]", '"contract"', "{}"])
+def test_substrate_config_refuses_malformed_admission_json_or_shape(raw: str) -> None:
+    with pytest.raises(ValueError):
+        _substrate_config({"CURIE_SANDBOX_ADMISSION": raw})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"quota_name": "bad/name"},
+        {"priority_class": ""},
+        {"ceiling": -1},
+        {"ceiling": True},
+        {"ceiling": 2.0},
+        {"ceiling": "2"},
+        {"unexpected": "field"},
+        {"hard": {"pods": "2"}},
+        {"hard": {**_admission_contract()["hard"], "pods": "-1"}},
+        {"hard": {**_admission_contract()["hard"], "limits.cpu": "NaN"}},
+        {"hard": {**_admission_contract()["hard"], "limits.memory": 2}},
+        {"hard": {**_admission_contract()["hard"], "unsupported": "1"}},
+    ],
+)
+def test_substrate_config_refuses_invalid_admission_schema(changes: dict[str, Any]) -> None:
+    contract = {**_admission_contract(), **changes}
+    with pytest.raises(ValueError):
+        _substrate_config({"CURIE_SANDBOX_ADMISSION": json.dumps(contract)})
+
+
+def test_substrate_config_refuses_kubernetes_admission_for_docker() -> None:
+    with pytest.raises(ValueError):
+        _substrate_config(
+            {
+                "CURIE_SANDBOX_SUBSTRATE": "docker",
+                "CURIE_SANDBOX_ADMISSION": json.dumps(_admission_contract()),
+            }
+        )
+
+
+@pytest.mark.parametrize("backend", ["kubernetes", "docker"])
+def test_substrate_config_without_admission_contract_remains_disabled(backend: str) -> None:
+    assert _substrate_config({"CURIE_SANDBOX_SUBSTRATE": backend}).admission is None
 
 
 def test_substrate_config_claim_timeout_reads_env() -> None:
@@ -132,6 +212,8 @@ def test_substrate_config_defaults_unchanged_by_the_bounds_guard() -> None:
         ("CURIE_SUSPENDED_ROUTE_TTL_SECONDS", "-5"),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "0"),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "-1"),
+        ("CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", "0"),
+        ("CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS", "-1"),
     ],
 )
 def test_substrate_config_refuses_a_non_positive_knob(var: str, raw: str) -> None:
@@ -155,6 +237,7 @@ def test_substrate_config_refuses_a_non_positive_knob(var: str, raw: str) -> Non
         "CURIE_ROUTE_TTL_SECONDS",
         "CURIE_SUSPENDED_ROUTE_TTL_SECONDS",
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
     ],
 )
 def test_substrate_config_refuses_above_the_documented_maximum(var: str) -> None:
@@ -170,6 +253,11 @@ def test_substrate_config_refuses_above_the_documented_maximum(var: str) -> None
         ("CURIE_ROUTE_TTL_SECONDS", "route_ttl_seconds", 31536000),
         ("CURIE_SUSPENDED_ROUTE_TTL_SECONDS", "suspended_route_ttl_seconds", 31536000),
         ("CURIE_CLAIM_TIMEOUT_SECONDS", "claim_timeout_seconds", 31536000.0),
+        (
+            "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
+            "capacity_inventory_timeout_seconds",
+            31536000.0,
+        ),
     ],
 )
 def test_substrate_config_accepts_exactly_the_documented_maximum(
@@ -240,8 +328,15 @@ def test_substrate_config_refuses_an_unparseable_ttl_naming_the_env_var(raw: str
     assert "CURIE_ROUTE_TTL_SECONDS" in str(exc.value)
 
 
+@pytest.mark.parametrize(
+    "var",
+    [
+        "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
+    ],
+)
 @pytest.mark.parametrize("raw", ["inf", "-inf", "nan", "1e400"])
-def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
+def test_substrate_config_refuses_a_non_finite_claim_timeout(var: str, raw: str) -> None:
     # The float-only failure mode a positivity check alone misses. float("inf")
     # (and float("1e400"), which overflows to inf) makes
     # `deadline = time.monotonic() + claim_timeout_seconds` at
@@ -250,8 +345,8 @@ def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
     # comparison against it is False, so the wait loop never runs and every
     # claim fails instantly. Neither is caught by `value > 0`.
     with pytest.raises(ValueError) as exc:
-        _substrate_config({"CURIE_CLAIM_TIMEOUT_SECONDS": raw})
-    assert "CURIE_CLAIM_TIMEOUT_SECONDS" in str(exc.value)
+        _substrate_config({var: raw})
+    assert var in str(exc.value)
     # The range check rejects all four on its own (inf fails the upper bound;
     # -inf and nan fail `0 < value`), so `pytest.raises(ValueError)` plus the
     # env-var name would pass with the non-finite branch deleted. Pinning the
@@ -267,6 +362,7 @@ def test_substrate_config_refuses_a_non_finite_claim_timeout(raw: str) -> None:
         "CURIE_ROUTE_TTL_SECONDS",
         "CURIE_SUSPENDED_ROUTE_TTL_SECONDS",
         "CURIE_CLAIM_TIMEOUT_SECONDS",
+        "CURIE_CAPACITY_INVENTORY_TIMEOUT_SECONDS",
     ],
 )
 def test_substrate_config_refuses_a_huge_integer_literal(var: str) -> None:
@@ -487,16 +583,21 @@ def test_docker_runner_snapshot_checks_the_claims_code_host_origin(
         check=True,
         capture_output=True,
     )
+    prepared = subprocess.run(
+        ["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True
+    ).stdout.strip()
     (tmp_path / "README.md").write_text("Code host change\n")
 
     captured = capture_workspace_snapshot(
         tmp_path,
+        base_sha=prepared,
         expected_repo=repo_name,
         trusted_origin=forwarded["CURIE_REPO_ORIGIN"],
         repository_path=forwarded["CURIE_REPO_PATH"],
     )
 
     assert captured.repo_full_name == repo_name
+    assert captured.base_sha == prepared
     assert captured.changed_paths == ("README.md",)
     assert b"Code host change" in captured.patch
 
@@ -970,7 +1071,7 @@ def test_supervise_policy_reads_worker_config() -> None:
         "max_restart_backoff_s": 30.0,
         "max_consecutive_failures": 5,
         "failure_reset_s": 120.0,
-        "boot_grace_s": run._BOOT_GRACE_S,
+        "boot_grace_s": BOOT_GRACE_S,
     }
 
 
@@ -1018,6 +1119,9 @@ class _FakeCardStore:
         self._events = events
         self._raises = raises
         self._stall_s = stall_s
+
+    async def run_retention(self, reader: Any, shutdown: asyncio.Event) -> None:
+        self._events.append("approval-reference-retention")
 
     async def migrate_legacy_thread_keyed_refs(self) -> None:
         # Recorded before the stall so the ordering assertion still holds on the
@@ -1084,11 +1188,13 @@ class _FakeRuntime:
 
     def __init__(self, card_store: _FakeCardStore, events: list[str]) -> None:
         self.card_store = card_store
+        self.approval_reference_reader = object()
         self.consumer = _FakeSupervisedTask(events, "runs")
         self.killswitch = _FakeSupervisedTask(events, "killswitch")
         self.eval_consumer = _FakeSupervisedTask(events, "evals")
         self.deploy_notice_consumer = _FakeSupervisedTask(events, "deploy-notices")
         self.connector_loop = None
+        self.factory_tool_observer = None
         self.cron_loop = _FakeCronLoop(events)
         self.runner = _FakeTransport()
         self.sink = _FakeTransport()
@@ -1253,6 +1359,7 @@ def test_run_migrates_legacy_card_refs_once_at_boot(
     # Exactly once: it is a boot migration, not something supervised or retried,
     # and a second pass would re-walk the keyspace on every restart for nothing.
     assert events.count("migrate") == 1
+    assert events.count("approval-reference-retention") == 1
 
 
 def test_run_migrates_legacy_card_refs_before_the_consumers_start(
@@ -1457,6 +1564,64 @@ def test_build_wires_the_sweep_coverage_into_the_kernel(
             assert runtime.cron_loop is not None
             assert sweep._trigger_source is runtime.cron_loop._source
         finally:
+            affinity_redis.close()
+            await runtime.runner.close()
+            await runtime.sink.aclose()
+            await runtime.eval_http.aclose()
+            await runtime.async_redis.aclose()
+            await runtime.pressure_async_redis.aclose()
+            await runtime.eval_redis.aclose()
+            await runtime.engine.dispose()
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_build_wires_the_recovery_collector_only_when_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+    sync_redis: redis.Redis,
+    enabled: bool,
+) -> None:
+    """ADR 0251: the recovery collector is opt in and never replaces the claim coordinator."""
+    from curie_worker.workspace import WorkspaceClaimCoordinator
+    from curie_worker.workspace_recovery_storage import RecoveryCollector, RecoveryObjectStore
+
+    assert "workspace-recovery-gc" in run._SUPERVISED_OPERATIONS
+    endpoint = sync_redis.connection_pool.connection_kwargs
+    config = WorkerConfig(
+        fake_model=True,
+        valkey_host=str(endpoint["host"]),
+        valkey_port=int(endpoint["port"]),
+        valkey_password=str(endpoint.get("password") or ""),
+        valkey_db=int(endpoint.get("db", 0)),
+        s3_access_key="PLACEHOLDER",
+        s3_secret_key="PLACEHOLDER",
+        workspace_enabled=True,
+        workspace_recovery_enabled=enabled,
+    )
+    monkeypatch.setattr(DockerSandboxClient, "ensure_image", lambda self: None)
+
+    async def exercise() -> None:
+        runtime = run.build(config, {"CURIE_SANDBOX_SUBSTRATE": "docker"})
+        affinity_redis = runtime.consumer._kernel._substrate._affinity._redis
+        collector = runtime.workspace_recovery_gc
+        try:
+            # Recovery on or off, ordinary managed workspaces are still built.
+            assert isinstance(runtime.consumer._kernel._workspace, WorkspaceClaimCoordinator)
+            if not enabled:
+                assert collector is None
+                return
+            assert isinstance(collector, RecoveryCollector)
+            store = collector._store
+            assert isinstance(store, RecoveryObjectStore)
+            assert store._bucket == config.workspace_bucket
+            assert store._key("workspace-recovery/x") == "private/workspace-recovery/x"
+            with pytest.raises(ValueError):
+                store._key("workspaces/x")
+            assert collector._collector_id == config.consumer_name
+        finally:
+            if collector is not None:
+                collector._store._client.close()
             affinity_redis.close()
             await runtime.runner.close()
             await runtime.sink.aclose()
@@ -1742,3 +1907,90 @@ def test_supervise_keeps_tracebacks_for_local_os_errors_during_boot(
 
     records = [r for r in caplog.records if r.name == "curie_worker.run"]
     assert all(r.levelno == logging.ERROR and r.exc_info for r in records)
+
+
+@pytest.mark.parametrize("value", ["kube", "k8s", "Docker-compose", "fargate", ""])
+def test_an_unknown_sandbox_substrate_refuses_worker_start(value: str) -> None:
+    # It used to select Kubernetes silently.
+    with pytest.raises(ValueError, match="not a sandbox substrate"):
+        run.sandbox_substrate({"CURIE_SANDBOX_SUBSTRATE": value})
+    with pytest.raises(ValueError, match="not a sandbox substrate"):
+        _substrate_config({"CURIE_SANDBOX_SUBSTRATE": value})
+
+
+@pytest.mark.parametrize(
+    ("value", "kind"),
+    [
+        (None, "kubernetes"),
+        ("kubernetes", "kubernetes"),
+        (" Docker ", "docker"),
+        ("static", "static"),
+    ],
+)
+def test_sandbox_substrate_names_one_of_the_three_backends(value: str | None, kind: str) -> None:
+    env = {} if value is None else {"CURIE_SANDBOX_SUBSTRATE": value}
+    assert run.sandbox_substrate(env) == kind
+
+
+def test_the_static_substrate_refuses_quota_admission_and_repository_pools() -> None:
+    with pytest.raises(ValueError, match="quota admission"):
+        _substrate_config(
+            {
+                "CURIE_SANDBOX_SUBSTRATE": "static",
+                "CURIE_SANDBOX_ADMISSION": json.dumps(_admission_contract()),
+            }
+        )
+    with pytest.raises(ValueError, match="CURIE_REPO_RUNNER_POOLS"):
+        _substrate_config(
+            {
+                "CURIE_SANDBOX_SUBSTRATE": "static",
+                "CURIE_REPO_RUNNER_POOLS": json.dumps(
+                    {
+                        "acme/app": {
+                            "pool": "curie-repo-app",
+                            "digests": ["sha256:" + c * 64 for c in "acd"],
+                            "base": "sha256:" + "b" * 64,
+                            "docker": False,
+                        }
+                    }
+                ),
+            }
+        )
+
+
+def test_the_static_client_needs_its_inventory_ca_and_lease_store(tmp_path: Path) -> None:
+    shells = json.dumps([{"slot": "s0", "host": "shell.internal", "pool": "curie-runner-pool"}])
+    generic = SubstrateConfig(namespace="default", warm_pool="curie-runner-pool")
+    sync = redis.Redis()
+    env = {"CURIE_SANDBOX_SUBSTRATE": "static", "CURIE_STATIC_SHELLS": shells}
+    with pytest.raises(ValueError, match="action executor"):
+        _sandbox_client(WorkerConfig(action_executor_enabled=True), env, generic, redis_client=sync)
+    with pytest.raises(ValueError, match="Valkey"):
+        _sandbox_client(WorkerConfig(), env, generic)
+    with pytest.raises(ValueError, match="CURIE_STATIC_SHELL_CA_FILE"):
+        _sandbox_client(WorkerConfig(), env, generic, redis_client=sync)
+    from curie_test_support.static_shell import CONTROL_TOKEN, make_shell_tls
+
+    tls = make_shell_tls(tmp_path)
+    full = {
+        **env,
+        "CURIE_STATIC_SHELL_CA_FILE": str(tls.ca),
+        "CURIE_STATIC_SHELL_CONTROL_TOKEN": CONTROL_TOKEN,
+    }
+    agents = SubstrateConfig(
+        namespace="default", warm_pool="curie-runner-pool", agent_pools=frozenset({"sre"})
+    )
+    with pytest.raises(ValueError, match="no static shell: sre"):
+        _sandbox_client(WorkerConfig(), full, agents, redis_client=sync)
+    secrets = SubstrateConfig(
+        namespace="default",
+        warm_pool="curie-runner-pool",
+        connector_secret_pools=frozenset({"mail"}),
+    )
+    with pytest.raises(ValueError, match="no static shell: mail"):
+        _sandbox_client(WorkerConfig(), full, secrets, redis_client=sync)
+    client = _sandbox_client(WorkerConfig(), full, generic, redis_client=sync)
+    from curie_worker.sandbox import StaticPoolSandboxClient
+
+    assert isinstance(client, StaticPoolSandboxClient)
+    assert client.pools == frozenset({"curie-runner-pool"})

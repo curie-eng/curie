@@ -27,9 +27,13 @@ from curie_api.forges.errors import Unavailable
 from curie_api.forges.types import RepositoryRef
 
 if TYPE_CHECKING:
+    from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+    from curie_api.config import Settings
     from curie_api.forges.github.code_host import GitHubCodeHost
     from curie_api.forges.github.comments import GitHubMarkedComments, TokenSource
     from curie_api.forges.github.tracker import GitHubTracker
+    from curie_api.forges.github.voice import GitHubVoice
 
 
 def html_base(api_url: str, host: str) -> str:
@@ -53,6 +57,25 @@ class GitHubTrackerConnection:
         self.config = config
         self._app = _github_app(config.name, config.credential)
         self.html_base = html_base(config.api_url, config.host)
+        # Only to read the App's own bot login; tokens still come from the caller.
+        self._provider = github_app_provider(self._app, api_url=config.api_url, ca_bundle=ca_bundle)
+
+    async def _bot_login(self) -> str:
+        """The login an installation token of this App writes as, ``<slug>[bot]``.
+
+        The slug is read under the App JWT and cached
+        (`GitHubCredentials.app_slug`,
+        https://docs.github.com/en/rest/apps/apps#get-the-authenticated-app).
+        Unreadable is ``Unavailable("own_identity_unreadable")``.
+        """
+
+        from curie_api.github_app import GitHubAppError
+
+        try:
+            slug: str = await run_in_threadpool(self._provider.credentials.app_slug)
+        except GitHubAppError:
+            raise Unavailable("own_identity_unreadable") from None
+        return f"{slug}[bot]"
 
     def for_repository(
         self,
@@ -75,6 +98,7 @@ class GitHubTrackerConnection:
             label=self.config.label if label is None else label,
             mention=self.config.mention,
             app_id=self._app.app_id,
+            own_login=self._bot_login,
         )
 
 
@@ -162,6 +186,22 @@ class GitHubCodeHostConnection:
             credentials=self._provider.credentials,
             marked_comments=self._marked_comments(client, installations, repository),
             installations=installations,
+            repository_paths={repository.project_id: repository.path}
+            if repository is not None
+            else {},
+        )
+
+    def voice_adapter(
+        self,
+        sessions: async_sessionmaker[AsyncSession],
+        settings: Settings,
+        client: httpx.AsyncClient,
+    ) -> GitHubVoice:
+        from curie_api.factory_voice import build_voice_draft_service
+        from curie_api.forges.github.voice import GitHubVoice
+
+        return GitHubVoice(
+            self, sessions, settings, client, build_voice_draft_service(settings, sessions)
         )
 
     def _marked_comments(

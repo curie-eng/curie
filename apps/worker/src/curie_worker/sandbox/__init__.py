@@ -11,6 +11,12 @@ Public surface for F1 (the worker kernel):
 from .affinity import AffinityStore
 from .docker import DockerError, DockerSandboxClient, RunnerHardening
 from .k8s import KubernetesSandboxClient
+from .static import (
+    StaticPoolSandboxClient,
+    StaticShellSlot,
+    parse_static_shells,
+    shell_ssl_context,
+)
 from .substrate import HISTORY_ENV, SESSION_ENV, SandboxSubstrate
 from .types import (
     AGENT_LABEL,
@@ -18,7 +24,12 @@ from .types import (
     MANAGED_BY_LABEL,
     MANAGED_BY_VALUE,
     THREAD_HASH_LABEL,
+    AdmissionConfig,
+    AdmissionRejection,
     CapacityExhaustedError,
+    CapacityInventory,
+    CapacityPod,
+    CapacityRejection,
     ClaimTimeoutError,
     ClaimView,
     MissingAgentPoolError,
@@ -26,6 +37,7 @@ from .types import (
     PressureCandidate,
     PressureScanResult,
     QuotaRejection,
+    QuotaStatus,
     RepoRunnerPoolRefused,
     RouteChangedError,
     RouteRecord,
@@ -43,6 +55,12 @@ from .types import (
 )
 
 __all__ = [
+    "AdmissionConfig",
+    "AdmissionRejection",
+    "CapacityInventory",
+    "CapacityPod",
+    "CapacityRejection",
+    "QuotaStatus",
     "AGENT_LABEL",
     "EXECUTOR_THREAD_KEY_PREFIX",
     "HISTORY_ENV",
@@ -61,6 +79,10 @@ __all__ = [
     "ClaimView",
     "DockerError",
     "DockerSandboxClient",
+    "StaticPoolSandboxClient",
+    "StaticShellSlot",
+    "parse_static_shells",
+    "shell_ssl_context",
     "KubernetesSandboxClient",
     "NoRouteError",
     "PressureCandidate",

@@ -30,11 +30,13 @@ from channel_protocol.reply import (
     ReplyUpdate,
     TurnCompleted,
 )
+from curie_test_support.channel_gateway import reply_gateway
 from curie_worker.behaviorpacks import BehaviorPacks
 from curie_worker.binding import (
     BUDGET_ENV,
     BUNDLE_REF_ENV,
     PLUGIN_DIR_ENV,
+    HttpIdentityBinding,
     ResolvedDeployment,
 )
 from curie_worker.config import WorkerConfig
@@ -64,6 +66,22 @@ class StubBinding:
     the server-minted reply handle, not from a lookup it cannot reach.
     """
 
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        resolved = self._by_route.get((kind, address))
+        if resolved is None:
+            return None
+        agent_id = resolved.agent_id
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
+
     def __init__(self, by_route: dict[tuple[str, str], ResolvedDeployment]) -> None:
         self._by_route = by_route
         self.resolve_calls: list[tuple[str, str]] = []
@@ -73,6 +91,9 @@ class StubBinding:
     ) -> ResolvedDeployment | None:
         self.resolve_calls.append((kind, address))
         return self._by_route.get((kind, address))
+
+    async def approval_agent_name(self, event_id: str) -> str | None:
+        return None
 
     def boot_env(
         self,
@@ -93,6 +114,18 @@ class StubBinding:
 
     def packs_for(self, resolved: ResolvedDeployment) -> BehaviorPacks:
         return BehaviorPacks.from_config(resolved.behavior_packs)
+
+
+_reply_gateways = []
+
+
+@pytest.fixture(autouse=True)
+def owned_reply_gateways():
+    try:
+        yield
+    finally:
+        while _reply_gateways:
+            _reply_gateways.pop().__exit__(None, None, None)
 
 
 def _resolved(
@@ -195,12 +228,10 @@ def test_the_same_turn_through_the_slack_adapter_edits_exactly_one_message(
         try:
             port = server.port
             assert port is not None
-            sink = build_reply_sink(
-                WorkerConfig(
-                    slack_bot_token="xoxb-test",
-                    slack_api_base_url=f"http://127.0.0.1:{port}/slack/api/",
-                )
-            )
+            gateway = reply_gateway({"default": "xoxb-test"}, f"http://127.0.0.1:{port}/slack/api/")
+            values = gateway.__enter__()
+            _reply_gateways.append(gateway)
+            sink = build_reply_sink(WorkerConfig(**values))
             binding = StubBinding({("slack", "C1"): _resolved()})
             async with make_harness(binding=binding, sink=sink, shimmer=False) as h:
                 h.runner.default_script = [
@@ -331,12 +362,10 @@ def test_the_slack_adapter_renders_the_hub_button_from_the_affordance() -> None:
         try:
             port = server.port
             assert port is not None
-            sink = build_reply_sink(
-                WorkerConfig(
-                    slack_bot_token="xoxb-test",
-                    slack_api_base_url=f"http://127.0.0.1:{port}/slack/api/",
-                )
-            )
+            gateway = reply_gateway({"default": "xoxb-test"}, f"http://127.0.0.1:{port}/slack/api/")
+            values = gateway.__enter__()
+            _reply_gateways.append(gateway)
+            sink = build_reply_sink(WorkerConfig(**values))
             from channel_protocol.reply import REPLY_WIRE_VERSION, ReplyTarget
 
             structured = (

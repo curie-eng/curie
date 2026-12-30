@@ -14,22 +14,20 @@ from __future__ import annotations
 import dataclasses
 import json
 import re
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
 
 import anyio
-import claude_agent_sdk
 import pytest
 from claude_agent_sdk import ClaudeSDKClient
 from curie_runner.adapter import build_options
 from curie_runner.check import run_check
 from curie_runner.plugin import bundle_mcp_servers, load_plugins
 from plugin_format.approval_policy import effective_tool_prefix
+from sdk_cli_support import sdk_cli_available
 
-_BUNDLED_CLI = Path(claude_agent_sdk.__file__).parent / "_bundled" / "claude"
-_CLI_AVAILABLE = _BUNDLED_CLI.is_file() or shutil.which("claude") is not None
+_CLI_AVAILABLE = sdk_cli_available()
 
 # A one-tool stdio server on the interpreter running the tests, so the real CLI
 # can connect it without relying on the host's `python3` having `mcp` installed.
@@ -73,8 +71,9 @@ def _bundle(root: Path, *, inline: dict[str, Any] | None, root_mcp: dict[str, An
 
 
 def test_bundle_mcp_servers_keys_both_declaration_surfaces_as_plugin_servers(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("TOKEN", "connector-placeholder")
     root = _bundle(
         tmp_path / "b",
         inline={"alpha": {"command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/a.js", "${TOKEN}"]}},
@@ -87,19 +86,15 @@ def test_bundle_mcp_servers_keys_both_declaration_surfaces_as_plugin_servers(
         },
     )
     servers = bundle_mcp_servers(str(root))
-    assert servers == {
-        "plugin:probe-bundle:alpha": {
-            "command": "node",
-            # The plugin root is the loader-supplied variable the --mcp-config
-            # path lacks; every other ${VAR} is left for the CLI to expand.
-            "args": [f"{root}/a.js", "${TOKEN}"],
-            "env": {"CLAUDE_PLUGIN_ROOT": str(root)},
-        },
-        "plugin:probe-bundle:beta": {
+    assert set(servers) == {"plugin:probe-bundle:alpha", "plugin:probe-bundle:beta"}
+    alpha = servers["plugin:probe-bundle:alpha"]
+    assert alpha["command"] == "node"
+    assert alpha["args"] == [f"{root}/a.js", "${TOKEN}"]
+    assert alpha["env"] == {"CLAUDE_PLUGIN_ROOT": str(root)}
+    assert servers["plugin:probe-bundle:beta"] == {
             "type": "http",
             "url": "${BETA_URL}",
             "headers": {"X": str(root)},
-        },
     }
     # The CLI normalizes a server key to its live prefix by replacing every
     # character outside [A-Za-z0-9_-] with "_"; that must land on the prefix
@@ -247,8 +242,7 @@ def test_real_loader_optional_secret_child_environment(
     own = next(s for s in registered if s["name"] == "plugin:probe-bundle:own")
     assert own["status"] == "connected", own
     # Observed through the real bundled Claude Code loader: an unset variable
-    # is delivered as the literal placeholder. This control must not be inferred
-    # from our projection; the child process records its actual environment.
+    # is delivered as the literal placeholder. The child records its actual env.
     expected = (
         {"present": False, "value": None}
         if optional and binding is None
@@ -278,21 +272,55 @@ def test_ambient_workspace_mcp_json_does_not_load_but_the_bundle_server_does(
     assert [tool["name"] for tool in own["tools"]] == ["ping"]
 
 
+def _with_project_source(options: Any, *, strict: bool) -> Any:
+    """The runner's options with the CLI's ``project`` setting source turned back on.
+
+    The runner passes no setting source (ADR 0298), which by itself keeps a
+    workspace ``.mcp.json`` from loading. The controls below turn the source
+    on so that strict mode is the only thing left between the session and the
+    ambient server.
+    """
+
+    return dataclasses.replace(options, setting_sources=["project"], strict_mcp_config=strict)
+
+
 @pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")
 def test_negative_control_without_strict_the_workspace_server_loads(
     tmp_path: Path, isolated_home: Path
 ) -> None:
     # Proves the fixture above is capable of failing: the same workspace, with
-    # only strict mode turned back off, registers the ambient server.
+    # the project source on and strict mode off, registers the ambient server.
     plugin_dir, workspace = _session_under_test(tmp_path)
-    options = dataclasses.replace(
-        _options(plugins=load_plugins(str(plugin_dir)), cwd=str(workspace)),
-        strict_mcp_config=False,
+    options = _with_project_source(
+        _options(plugins=load_plugins(str(plugin_dir)), cwd=str(workspace)), strict=False
     )
 
     names = {s["name"] for s in anyio.run(_registered, options)}
 
     assert "ambient" in names, names
+
+
+@pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")
+def test_strict_mode_alone_keeps_the_workspace_server_out(
+    tmp_path: Path, isolated_home: Path
+) -> None:
+    # The other half of the control: with the project source still on, strict
+    # mode by itself drops the ambient server. Strict mode stays a guard of
+    # its own and does not lean on the empty setting sources list.
+    plugin_dir, workspace = _session_under_test(tmp_path)
+    options = _with_project_source(
+        _options(
+            plugins=load_plugins(str(plugin_dir)),
+            mcp_servers=bundle_mcp_servers(str(plugin_dir)),
+            cwd=str(workspace),
+        ),
+        strict=True,
+    )
+
+    by_name = {s["name"]: s for s in anyio.run(_registered, options)}
+
+    assert "ambient" not in by_name, by_name
+    assert by_name["plugin:probe-bundle:own"]["status"] == "connected", by_name
 
 
 @pytest.mark.skipif(not _CLI_AVAILABLE, reason="requires the Claude Code CLI the SDK spawns")

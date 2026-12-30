@@ -20,11 +20,12 @@ use crate::factory_intake::{
 use crate::factory_quickstart::instance::{self, Credential, ObjectWrite, Observation};
 use crate::factory_quickstart::{
     agent_settings, bundle_dir, bundle_line, check_credit, check_prerequisites, cluster_agent,
-    confirm_remote_context, credential_line, deployed_release_snapshot, ensure_factory_agent,
-    forge_egress_line, initial_agent_line, install_plan_lines, keep_surface_plan_line,
-    kept_surface_line, native, read_token, run_self, surface_to_keep, unconfirmed_remote_context,
-    validate_agent_flags, Action, CredentialDecision, InstallSteps, QuickstartOpts,
-    QuickstartOutput, DEFAULT_AGENT,
+    confirm_existing_context, credential_line, deployed_release_snapshot, ensure_factory_agent,
+    ensure_k3s_kubeconfig_in_env, forge_egress_line, initial_agent_line, install_plan_lines,
+    keep_surface_plan_line, kept_surface_line, native, read_token, resolve_cluster_provider,
+    run_self, surface_to_keep, unconfirmed_existing_context, validate_agent_flags, ClusterProvider,
+    CredentialDecision, HostClusterEnv, InstallSteps, QuickstartOpts, QuickstartOutput,
+    DEFAULT_AGENT,
 };
 use crate::ops::CommonOpts;
 use crate::ui::DryRunPlan;
@@ -298,14 +299,14 @@ fn describe(plan: &GitlabPlan) -> Vec<String> {
             plan.label.as_deref(),
         ),
     ));
+    for (args, _) in settings(plan) {
+        lines.push(format!("curie {}", args.join(" ")));
+    }
     for args in deploy_argvs(plan, &bundle_path(plan)) {
         lines.push(format!("curie {}", args.join(" ")));
     }
     if plan.label.is_none() {
         lines.push(keep_surface_plan_line("gitlab", &plan.facts.path));
-    }
-    for (args, _) in settings(plan) {
-        lines.push(format!("curie {}", args.join(" ")));
     }
     lines
 }
@@ -336,9 +337,14 @@ pub(in crate::factory_quickstart) async fn quickstart(
     } else {
         crate::kube_context::current_context_name()
     };
+    let host_env = HostClusterEnv::detect();
+    let planned_provider = (opts.context.is_none() && current.is_none())
+        .then(|| resolve_cluster_provider(opts.cluster_provider, &host_env).0);
     check_prerequisites(
         opts.context.as_deref(),
         current.as_deref(),
+        planned_provider,
+        host_env.k3s.already_installed,
         crate::ops::on_path,
     )?;
 
@@ -352,16 +358,15 @@ pub(in crate::factory_quickstart) async fn quickstart(
     let real_interactive = std::io::stdin().is_terminal();
     if !opts.dry_run {
         crate::ui::ui().note(&expiry);
-        if let Some(name) = unconfirmed_remote_context(opts.context.as_deref(), current.as_deref())
+        if let Some(name) =
+            unconfirmed_existing_context(opts.context.as_deref(), current.as_deref())
         {
-            confirm_remote_context(name, real_interactive)?;
+            confirm_existing_context(name, real_interactive)?;
         }
     }
-    let planned = native::plan_install(&opts, current.as_deref(), real_interactive).await?;
-    let creates_kind = planned.install.actions.iter().any(|action| {
-        matches!(action, Action::External { program, args }
-            if program == "kind" && args.first().is_some_and(|arg| arg == "create"))
-    });
+    let planned =
+        native::plan_install(&opts, current.as_deref(), &host_env, real_interactive).await?;
+    let creates_cluster = super::super::creates_local_cluster(&planned.install.actions);
     let common = CommonOpts {
         namespace: opts.namespace.clone(),
         release: opts.release.clone(),
@@ -390,7 +395,10 @@ pub(in crate::factory_quickstart) async fn quickstart(
                 }
             }
         }
-    } else if !creates_kind {
+    } else if !creates_cluster {
+        if planned.install.local_provider == Some(ClusterProvider::K3s) {
+            ensure_k3s_kubeconfig_in_env();
+        }
         crate::kube_context::pin_for_cluster_command(Some(&planned.install.context))?;
         deployed_release_snapshot(&common).await?
     } else {
@@ -441,7 +449,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
     let mut observation = Observation::new(&common, snapshot.as_ref().map(|s| s.revision));
     let mut secret_creates = Vec::new();
     let mut trust = None;
-    if !opts.dry_run && !creates_kind {
+    if !opts.dry_run && !creates_cluster {
         let token = read_token(&token_file)?;
         let credentials: Vec<Credential<'_>> = resolution
             .credentials
@@ -588,7 +596,7 @@ async fn execute_gitlab(
         Ok(chart)
     })
     .await?;
-    let credit_remaining_usd = check_credit(release_has_real_model).await;
+    let credit_remaining_usd = check_credit(opts, release_has_real_model).await;
     let held = ensure_factory_agent(
         &common,
         &plan.agent,
@@ -604,6 +612,9 @@ async fn execute_gitlab(
     .await?;
     // A label-less rerun keeps the surface the agent already holds (#4620).
     let kept = surface_to_keep(&held, "gitlab", &plan.facts.path, plan.label.as_deref());
+    for (args, step) in settings(plan) {
+        run_self(&args, step, None, None).await?;
+    }
     for (index, args) in deploy_argvs(plan, &dir).into_iter().enumerate() {
         if index > 0 && kept.is_some() {
             crate::ui::ui().note(&kept_surface_line(&plan.agent, "gitlab", &plan.facts.path));
@@ -615,9 +626,6 @@ async fn execute_gitlab(
             _ => "Binding the GitLab project".to_string(),
         };
         run_self(&args, &step, None, None).await?;
-    }
-    for (args, step) in settings(plan) {
-        run_self(&args, step, None, None).await?;
     }
     Ok(QuickstartOutput::AgentAdded {
         context: plan.install.context.clone(),

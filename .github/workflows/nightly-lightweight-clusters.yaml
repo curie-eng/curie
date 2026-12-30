@@ -1,0 +1,458 @@
+name: Nightly lightweight cluster E2E
+
+# Overnight regression and benchmark suite for issue #6323 (item 7). Runs
+# outside merge_group so neither PR latency nor merge-queue throughput
+# regresses.
+#
+# Exercises kind, native single-node k3s, and k3d (k3s in Docker) on identical
+# ubuntu-24.04 runners with the lightweight `--no-observability` profile:
+#   1. Cluster bootstrap (k3s/k3d disable traefik, servicelb, metrics-server,
+#      keeping kube-router NetworkPolicy and local-path PVCs).
+#   2. Lightweight Curie install via
+#      `curie cluster up --no-observability -f charts/curie/values-k3s-light.yaml`.
+#   3. `helm test` security and NetworkPolicy probes on the live cluster.
+#   4. Structured metrics (step count, per-step and total startup time, idle
+#      RAM/disk footprint, optional issue-label-to-PR duration) written to
+#      GITHUB_STEP_SUMMARY and uploaded as `metrics-<provider>.json` artifacts.
+#   5. Optional live Software Factory issue-to-PR check when a disposable repo
+#      and factory/model secrets are provided.
+on:
+  schedule:
+    - cron: "30 10 * * *"   # 10:30 UTC, off-peak; separate from nightly-kind and nightly-graded-ladder
+  workflow_dispatch:
+    inputs:
+      providers:
+        description: "Cluster providers to test"
+        required: false
+        type: choice
+        options: [all, kind, k3s, k3d]
+        default: all
+      model:
+        description: "OpenRouter model route for the optional live factory check"
+        required: false
+        default: "z-ai/glm-5.2"
+      repo:
+        description: "Optional disposable GitHub repo (owner/repo) for live issue-to-PR verification"
+        required: false
+        default: ""
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-cli:
+    name: Build the curie release binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustc --version
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Upload curie binary
+        uses: actions/upload-artifact@v7
+        with:
+          name: curie-x86_64-linux-${{ github.sha }}
+          path: cli/target/release/curie
+          if-no-files-found: error
+
+  nightly-cluster:
+    name: Nightly lightweight cluster E2E (${{ matrix.provider }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    needs: build-cli
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [kind, k3s, k3d]
+    steps:
+      - name: Check provider filter
+        id: filter
+        env:
+          SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs.providers || 'all' }}
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          if [[ "$SELECTED" == "all" || "$SELECTED" == "$PROVIDER" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.filter.outputs.run == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Download the curie binary built by build-cli
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: curie-x86_64-linux-${{ github.sha }}
+          path: cli/target/release
+
+      - name: Make curie executable
+        if: steps.filter.outputs.run == 'true'
+        run: chmod +x cli/target/release/curie
+
+      - name: Install Helm
+        if: steps.filter.outputs.run == 'true'
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.17.3
+
+      - name: Restore kind and kubectl from the Actions cache
+        if: steps.filter.outputs.run == 'true' && matrix.provider == 'kind'
+        uses: ./.github/actions/kind-tool-cache
+        timeout-minutes: 5
+        continue-on-error: true
+
+      - name: Install kind CLI
+        if: steps.filter.outputs.run == 'true' && matrix.provider == 'kind'
+        uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          version: v0.24.0
+          node_image: kindest/node:v1.31.4@sha256:2cb39f7295fe7eafee0842b1052a599a4fb0f8bcf3f83d96c7f4864c357c6c30
+          install_only: true
+
+      - name: Install k3d CLI
+        if: steps.filter.outputs.run == 'true' && matrix.provider == 'k3d'
+        run: curl -sSfL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 bash
+
+      - name: Capture pre-bootstrap RAM and disk baseline
+        if: steps.filter.outputs.run == 'true'
+        id: baseline
+        run: |
+          set -euo pipefail
+          ram_used=$(free -m | awk '/^Mem:/ {print $3}')
+          disk_used=$(df -m / | awk 'NR==2 {print $3}')
+          echo "ram_used_mb=$ram_used" >> "$GITHUB_OUTPUT"
+          echo "disk_used_mb=$disk_used" >> "$GITHUB_OUTPUT"
+
+      - name: Bootstrap lightweight ${{ matrix.provider }} cluster
+        if: steps.filter.outputs.run == 'true'
+        id: bootstrap
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          set -euo pipefail
+          start_ts=$(date +%s)
+          kubeconfig="$RUNNER_TEMP/curie-nightly.yaml"
+          steps_to_start=2
+          if [[ "$PROVIDER" == "k3s" ]]; then
+            curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
+              --disable traefik \
+              --disable servicelb \
+              --disable metrics-server \
+              --write-kubeconfig-mode 644" sh -
+            steps_to_start=1
+            kubeconfig=/etc/rancher/k3s/k3s.yaml
+            context=default
+          elif [[ "$PROVIDER" == "k3d" ]]; then
+            k3d cluster create curie-nightly \
+              --k3s-arg "--disable=traefik@server:0" \
+              --k3s-arg "--disable=servicelb@server:0" \
+              --k3s-arg "--disable=metrics-server@server:0"
+            k3d kubeconfig write curie-nightly --output "$kubeconfig"
+            context=k3d-curie-nightly
+          else
+            kind create cluster --name curie-nightly --kubeconfig "$kubeconfig"
+            context=kind-curie-nightly
+          fi
+          echo "KUBECONFIG=$kubeconfig" >> "$GITHUB_ENV"
+          echo "CLUSTER_CONTEXT=$context" >> "$GITHUB_ENV"
+          export KUBECONFIG="$kubeconfig"
+          kubectl --context "$context" wait --for=condition=Ready nodes --all --timeout=180s
+          if [[ "$PROVIDER" == "kind" ]]; then
+            kubectl --context "$context" -n kube-system scale deployment/coredns --replicas=1
+          fi
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "bootstrap_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+          echo "steps_to_start=$steps_to_start" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install Curie with values-k3s-light.yaml
+        if: steps.filter.outputs.run == 'true'
+        id: install
+        env:
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.model || 'z-ai/glm-5.2' }}
+        run: |
+          set -euo pipefail
+          start_ts=$(date +%s)
+          up_args=(
+            cluster up
+            --context "$CLUSTER_CONTEXT"
+            --namespace curie
+            --release curie
+            --no-observability
+            --no-expose
+            --chart charts/curie
+            -f charts/curie/values-k3s-light.yaml
+          )
+          if [[ -n "$OPENROUTER_API_KEY" ]]; then
+            export CURIE_CREDENTIALS="$OPENROUTER_API_KEY"
+            up_args+=(--model "$MODEL")
+          else
+            up_args+=(--dev)
+          fi
+          ./cli/target/release/curie "${up_args[@]}"
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "curie_install_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+
+      - name: Verify release status and helm test probes
+        if: steps.filter.outputs.run == 'true'
+        id: verify
+        run: |
+          set -euo pipefail
+          start_ts=$(date +%s)
+          ./cli/target/release/curie cluster status \
+            --context "$CLUSTER_CONTEXT" \
+            --namespace curie \
+            --release curie
+          helm --kube-context "$CLUSTER_CONTEXT" test curie -n curie --timeout 5m
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "helm_test_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+
+      - name: Optional live factory issue-to-PR check
+        if: steps.filter.outputs.run == 'true'
+        id: factory_e2e
+        env:
+          FACTORY_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.repo || '' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.model || 'z-ai/glm-5.2' }}
+          GH_TOKEN: ${{ secrets.CURIE_FACTORY_TEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FACTORY_REPO" || -z "$OPENROUTER_API_KEY" || -z "$GH_TOKEN" ]]; then
+            echo "issue_to_pr_seconds=" >> "$GITHUB_OUTPUT"
+            echo "issue_to_pr_status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          start_ts=$(date +%s)
+          issue_url="$(gh issue create --repo "$FACTORY_REPO" \
+            --title "nightly(${{ matrix.provider }}): bounded smoke issue" \
+            --body "Automated nightly verification issue for ${{ matrix.provider }} (${GITHUB_RUN_ID}). Add a short comment line to README.md mentioning nightly verification." \
+            --label "curie-factory")"
+          issue_num="${issue_url##*/}"
+          echo "Opened disposable issue: $issue_url"
+          cleanup() {
+            gh issue close "$issue_num" --repo "$FACTORY_REPO" --comment "Nightly verification finished." || true
+          }
+          trap cleanup EXIT
+          python3 - "$FACTORY_REPO" "$issue_num" "$start_ts" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+
+          repo, issue_num, start_ts_s, gh_output, _summary = sys.argv[1:6]
+          def emit(seconds: str, status: str) -> None:
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write(f"issue_to_pr_seconds={seconds}\n")
+                  out.write(f"issue_to_pr_status={status}\n")
+
+          start_ts = int(start_ts_s)
+          deadline = start_ts + 900
+          while time.time() < deadline:
+              proc = subprocess.run(
+                  [
+                      "gh", "pr", "list",
+                      "--repo", repo,
+                      "--state", "open",
+                      "--search", f"in:body #{issue_num}",
+                      "--json", "url",
+                  ],
+                  text=True, capture_output=True, check=False,
+              )
+              if proc.returncode == 0:
+                  items = json.loads(proc.stdout or "[]")
+                  if items:
+                      pr_url = items[0]["url"]
+                      elapsed = int(time.time()) - start_ts
+                      emit(str(elapsed), "passed")
+                      subprocess.run(["gh", "pr", "close", pr_url, "--repo", repo, "--delete-branch"], check=False)
+                      raise SystemExit(0)
+              time.sleep(20)
+          emit("", "timeout")
+          print(f"Timed out waiting for a PR linked to #{issue_num} on {repo}", file=sys.stderr)
+          raise SystemExit(1)
+          PY
+
+      - name: Record and export structured metrics
+        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outputs.ready == 'true'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          BASELINE_RAM_MB: ${{ steps.baseline.outputs.ram_used_mb }}
+          BASELINE_DISK_MB: ${{ steps.baseline.outputs.disk_used_mb }}
+          BOOTSTRAP_S: ${{ steps.bootstrap.outputs.bootstrap_seconds }}
+          STEPS_TO_START: ${{ steps.bootstrap.outputs.steps_to_start }}
+          INSTALL_S: ${{ steps.install.outputs.curie_install_seconds }}
+          HELM_TEST_S: ${{ steps.verify.outputs.helm_test_seconds }}
+          ISSUE_TO_PR_S: ${{ steps.factory_e2e.outputs.issue_to_pr_seconds }}
+          ISSUE_TO_PR_STATUS: ${{ steps.factory_e2e.outputs.issue_to_pr_status }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/metrics-${PROVIDER}.json"
+          python3 - "$out" <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import sys
+
+          def to_int(name: str):
+              raw = os.environ.get(name, "").strip()
+              return int(raw) if raw.isdigit() else None
+
+          def run_lines(cmd: list[str]) -> str:
+              return subprocess.run(cmd, text=True, capture_output=True, check=False).stdout
+
+          free_out = run_lines(["free", "-m"])
+          ram_total = ram_used = None
+          for line in free_out.splitlines():
+              if line.startswith("Mem:"):
+                  parts = line.split()
+                  if len(parts) >= 3:
+                      ram_total, ram_used = int(parts[1]), int(parts[2])
+
+          df_out = run_lines(["df", "-m", "/"])
+          disk_total = disk_used = None
+          lines = df_out.splitlines()
+          if len(lines) >= 2:
+              parts = lines[1].split()
+              if len(parts) >= 3:
+                  disk_total, disk_used = int(parts[1]), int(parts[2])
+
+          ram_baseline = to_int("BASELINE_RAM_MB")
+          disk_baseline = to_int("BASELINE_DISK_MB")
+          ram_delta = (ram_used - ram_baseline) if (ram_used is not None and ram_baseline is not None) else None
+          disk_delta = (disk_used - disk_baseline) if (disk_used is not None and disk_baseline is not None) else None
+
+          bootstrap_s = to_int("BOOTSTRAP_S")
+          install_s = to_int("INSTALL_S")
+          helm_test_s = to_int("HELM_TEST_S")
+          steps_base = to_int("STEPS_TO_START")
+          steps_to_start = (steps_base + (1 if install_s is not None else 0)) if steps_base is not None else None
+          total_startup = (
+              sum(v for v in (bootstrap_s, install_s) if v is not None)
+              if bootstrap_s is not None and install_s is not None
+              else None
+          )
+
+          timings = dict(
+              bootstrap=bootstrap_s,
+              curie_install=install_s,
+              helm_test=helm_test_s,
+              total_startup=total_startup,
+              issue_to_pr=to_int("ISSUE_TO_PR_S"))
+          footprint = dict(
+              ram_baseline_mb=ram_baseline,
+              ram_used_mb=ram_used,
+              ram_delta_mb=ram_delta,
+              ram_total_mb=ram_total,
+              disk_baseline_mb=disk_baseline,
+              disk_used_mb=disk_used,
+              disk_delta_mb=disk_delta,
+              disk_total_mb=disk_total)
+          record = dict(
+              provider=os.environ["PROVIDER"],
+              run_id=os.environ.get("GITHUB_RUN_ID"),
+              sha=os.environ.get("GITHUB_SHA"),
+              timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              steps_to_start=steps_to_start,
+              timings_seconds=timings,
+              issue_to_pr_status=os.environ.get("ISSUE_TO_PR_STATUS") or "not_run",
+              footprint=footprint)
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2)
+              fh.write("\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write(f"### Lightweight cluster metrics ({record['provider']})\n\n")
+                  sf.write("| Metric | Value |\n|---|---|\n")
+                  sf.write(f"| Steps to start | `{record['steps_to_start']}` |\n")
+                  sf.write(f"| Bootstrap time | `{bootstrap_s}s` |\n")
+                  sf.write(f"| Curie install time | `{install_s}s` |\n")
+                  sf.write(f"| Total startup time | `{total_startup}s` |\n")
+                  sf.write(f"| Helm test time | `{helm_test_s}s` |\n")
+                  sf.write(f"| Issue-to-PR duration | `{record['timings_seconds']['issue_to_pr']}s` ({record['issue_to_pr_status']}) |\n")
+                  sf.write(f"| RAM delta (used / baseline / total) | `{ram_delta} MiB` (`{ram_used}` / `{ram_baseline}` / `{ram_total} MiB`) |\n")
+                  sf.write(f"| Disk delta (used / baseline / total `/`) | `{disk_delta} MiB` (`{disk_used}` / `{disk_baseline}` / `{disk_total} MiB`) |\n\n")
+          PY
+          echo "Saved metrics to $out"
+
+      - name: Upload structured metrics artifact
+        if: always() && steps.filter.outputs.run == 'true' && steps.bootstrap.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: metrics-${{ matrix.provider }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/metrics-${{ matrix.provider }}.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Dump cluster diagnostics on failure
+        if: failure() && steps.filter.outputs.run == 'true'
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl get events -n curie --sort-by=.lastTimestamp | tail -50 || true
+          kubectl describe pods -n curie -l app.kubernetes.io/component=runner-sandbox || true
+          kubectl logs -n curie -l app.kubernetes.io/component=worker --tail=100 || true
+
+      - name: Tear down ${{ matrix.provider }} cluster
+        if: always() && steps.filter.outputs.run == 'true'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: |
+          if [[ "$PROVIDER" == "k3s" ]]; then
+            if [[ -x /usr/local/bin/k3s-uninstall.sh ]]; then
+              /usr/local/bin/k3s-uninstall.sh || true
+            fi
+          elif [[ "$PROVIDER" == "k3d" ]]; then
+            k3d cluster delete curie-nightly || true
+          else
+            kind delete cluster --name curie-nightly || true
+          fi
+
+  file-failures:
+    name: File nightly lightweight cluster regression issue
+    needs: [build-cli, nightly-cluster]
+    if: |
+      always() && (
+        needs.build-cli.result == 'failure' ||
+        needs.nightly-cluster.result == 'failure'
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Create or update nightly failure issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          title="Nightly lightweight cluster E2E failure"
+          existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
+          body="Nightly lightweight cluster E2E failed: $RUN_URL (build-cli=${{ needs.build-cli.result }}, nightly-cluster=${{ needs.nightly-cluster.result }})."
+          if [[ -n "$existing" ]]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

@@ -405,7 +405,7 @@ def test_email_approver_team_uses_exact_authenticated_mailbox(team_client, liste
 
 @pytest.mark.parametrize("change", ["membership", "route", "policy_added"])
 def test_team_and_explicit_route_are_rechecked_after_external_group_lookup(team_client, change):
-    from curie_api.usergroups import UserGroupMembership
+    from curie_channel_gateway.group_models import UserGroupMembership
 
     client, world = team_client
 
@@ -477,13 +477,32 @@ def test_foreign_tenant_oidc_session_cannot_approve(team_client):
         return token
 
     token = db(prepare)
+    foreign_headers = {
+        "Cookie": f"{CONSOLE_SESSION_COOKIE}={token}",
+        "Origin": "https://testserver",
+    }
     response = client.post(
         f"/approvals/{world['approval']}/resolve",
         json={"decision": "approved"},
-        headers={"Cookie": f"{CONSOLE_SESSION_COOKIE}={token}", "Origin": "https://testserver"},
+        headers=foreign_headers,
     )
-    assert response.status_code == 403, response.text
-    assert audits(world)[0].action == "denied"
+    unknown = client.post(
+        f"/approvals/{uuid.uuid4()}/resolve",
+        json={"decision": "approved"},
+        headers=foreign_headers,
+    )
+    assert response.status_code == 404, response.text
+    assert response.status_code == unknown.status_code
+    assert response.content == unknown.content
+    assert audits(world) == []
+
+    async def unchanged(s):
+        approval = await s.get(Approval, world["approval"])
+        assert approval is not None
+        assert approval.status == "pending"
+        assert approval.resolved_at is None
+
+    db(unchanged)
 
 
 def test_serving_mail_adapter_cannot_answer_fixed_slack_card_with_team_membership(team_client):

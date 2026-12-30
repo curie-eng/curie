@@ -22,19 +22,26 @@ transcript key -- is the caller's job.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import secrets
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Literal
 
 from aci_protocol import BootEnv
 from curie_telemetry import operation_span, record_metric
 from curie_telemetry.redact import redact_text
 from opentelemetry.trace import SpanKind, StatusCode
+from urllib3.exceptions import MaxRetryError
+from urllib3.exceptions import TimeoutError as HTTPTimeoutError
 
 from ..binding import (
     BUNDLE_REF_ENV,
@@ -44,27 +51,46 @@ from ..binding import (
     RUNNER_TOKEN_ENV,
     SANDBOX_TOKEN_TTL_SECONDS,
     boot_token_facts,
+    caller_requester_facts,
 )
-from ..workitem_dispatch import TerminationObservation
+from ..workitem_dispatch import ResourceGate, TerminationObservation
 from . import tool_daemon
 from .affinity import AffinityStore
 from .docker import DockerSandboxClient
 from .k8s import KubernetesSandboxClient
+from .quota import admission_quota_headroom, resource_vector
+from .static import StaticPoolSandboxClient
+from .tool_probe import PROBE_PREFIX, ProbeResult, ProbeSelection, pinned_runner_digest
 from .types import (
     AGENT_LABEL,
     EXECUTOR_THREAD_KEY_PREFIX,
     MANAGED_BY_LABEL,
     MANAGED_BY_VALUE,
+    OWNER_PRINCIPAL_LABEL,
     THREAD_HASH_LABEL,
     TURN_PROGRESS_ELIGIBILITY_ENV,
+    AdmissionRejection,
+    AdmissionReservation,
+    AdmissionUnavailableError,
     CapacityExhaustedError,
+    CapacityInventory,
+    CapacityRejection,
     ClaimNameConflict,
+    ClaimProvenance,
     ClaimTimeoutError,
+    ClaimView,
+    DeliveredLimits,
     KubeTransientError,
     MissingAgentPoolError,
     NoRouteError,
+    OwnerBusy,
+    PersonalCreate,
+    PersonalModeUnsupported,
+    PressureCandidate,
     PressureScanResult,
+    ProvenanceMismatch,
     QuotaRejection,
+    RecordedPod,
     RepoRunnerPoolRefused,
     RouteChangedError,
     RouteRecord,
@@ -76,10 +102,12 @@ from .types import (
     SubstrateConfig,
     SuspendedThreadError,
     UnschedulableClaimError,
+    WorkItemRouteOwner,
     agent_warm_pool_name,
     claim_warm_pool,
     has_connector_secrets,
     is_executor_thread_key,
+    provenance_admits,
     repo_runner_entry,
 )
 
@@ -136,6 +164,12 @@ _CONTROL_REQUEST_TIMEOUT_S = 5.0
 _MIN_POLL_BUDGET_S = 0.5
 _GONE_READ_TIMEOUT_S = 1.0
 _POD_TERMINATION_TIMEOUT_S = 2.0
+_POD_LIMITS_TIMEOUT_S = 2.0
+# Runner pod identities kept for termination diagnosis (#5427); one per live sandbox.
+_RECORDED_PODS_CAP = 1024
+# The gate dimensions whose current limit is a sandbox template fact.
+_SUBSTRATE_GATE_DIMENSIONS = frozenset({"memory", "ephemeral_storage", "scratch"})
+_probe_monotonic = time.monotonic
 
 
 def _poll_sleeps(config: SubstrateConfig) -> Iterator[float]:
@@ -163,6 +197,20 @@ def _poll_sleeps(config: SubstrateConfig) -> Iterator[float]:
     while True:
         interval = min(interval * config.poll_backoff_factor, cap)
         yield interval
+
+
+def _inventory_unavailable(exc: BaseException) -> bool:
+    """Whether ``exc`` means the admission inventory could not be read in time.
+
+    A transport failure, a 5xx, or the bounded read budget running out leaves
+    the inventory incomplete rather than wrong. Admission turns this into
+    ``AdmissionUnavailableError`` (a durable wait), and maintenance reports it
+    as ``inventory-unavailable``; any other error stays its own failure.
+    """
+
+    if isinstance(exc, (TimeoutError, HTTPTimeoutError, KubeTransientError)):
+        return True
+    return isinstance(exc, MaxRetryError) and isinstance(exc.reason, HTTPTimeoutError)
 
 
 def _sandbox_attributes(operation: str, outcome: str) -> dict[str, str]:
@@ -227,6 +275,11 @@ class SandboxSubstrate:
         self._config = config
         self._boot_credential_revoker: Callable[[str, str], bool] | None = None
         self._boot_credential_minter: Callable[[Mapping[str, str]], dict[str, str]] | None = None
+        self._pending_tool_probe: str | None = None
+        # The runner pod identity read at start, by sandbox name, with the
+        # claim it was read under. Bounded: the oldest record is dropped first.
+        self._recorded_pods: OrderedDict[str, tuple[str, RecordedPod]] = OrderedDict()
+        self._recorded_pods_lock = threading.Lock()
 
     def set_boot_credential_revoker(self, revoker: Callable[[str, str], bool]) -> None:
         """Report a released boot credential. The kernel wires the API call."""
@@ -243,6 +296,164 @@ class SandboxSubstrate:
         """
 
         self._boot_credential_minter = minter
+
+    @staticmethod
+    def _capacity_contains(inventory: CapacityInventory, name: str) -> bool:
+        return (
+            name in inventory.claims
+            or name in inventory.sandboxes.values()
+            or any(pod.claim_name == name for pod in inventory.pods.values())
+        )
+
+    def _admission_inventory(
+        self,
+        *,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        timeout: float | None = None,
+    ) -> CapacityInventory:
+        config = self._config.admission
+        assert config is not None
+        configured = self._config.capacity_inventory_timeout_seconds
+        request_timeout = configured if timeout is None else min(configured, timeout)
+        return self._k8s.capacity_inventory(
+            priority_class=config.priority_class,
+            known_claim_resources=known_claim_resources,
+            request_timeout_seconds=request_timeout,
+        )
+
+    def _reconcile_admission(self, *, deadline: float | None = None) -> CapacityInventory:
+        config = self._config.admission
+        assert config is not None
+        namespace = self._config.namespace
+        entries = self._affinity.admission_entries(namespace, config.quota_name)
+        inventory_timeout = self._config.capacity_inventory_timeout_seconds
+
+        def read() -> CapacityInventory:
+            remaining = inventory_timeout if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("sandbox admission reconciliation deadline expired")
+            return self._admission_inventory(
+                known_claim_resources={name: row.resources for name, row in entries.items()},
+                timeout=remaining,
+            )
+
+        inventory = read()
+        grace = self._config.claim_timeout_seconds + REAP_GRACE_MARGIN_SECONDS
+        for name, row in entries.items():
+            if inventory.observed_at <= row.updated_at:
+                continue
+            present = self._capacity_contains(inventory, name)
+            if row.state == "bound":
+                if not present:
+                    self._affinity.admission_update(namespace, config.quota_name, name, row, None)
+                continue
+            if row.state != "retiring":
+                if inventory.observed_at - row.updated_at < grace:
+                    continue
+                retiring = replace(row, state="retiring", updated_at=time.time())
+                if not self._affinity.admission_update(
+                    namespace, config.quota_name, name, row, retiring
+                ):
+                    continue
+                row = retiring
+            if present or inventory.observed_at <= row.updated_at:
+                try:
+                    remaining = 1.0 if deadline is None else deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("sandbox admission reconciliation deadline expired")
+                    self._retire_claim(name, request_timeout_seconds=min(1.0, remaining))
+                except Exception as exc:  # noqa: BLE001 - uncertain deletion stays charged
+                    logger.warning(
+                        "sandbox admission retirement unconfirmed (%s)", type(exc).__name__
+                    )
+                    continue
+                inventory = read()
+            if (
+                inventory.observed_at > row.updated_at
+                and not self._capacity_contains(inventory, name)
+            ):
+                self._affinity.admission_update(namespace, config.quota_name, name, row, None)
+        return inventory
+
+    def _refuse_admission(self, rejection: AdmissionRejection) -> None:
+        logger.warning(
+            "sandbox admission refused evidence_type=admission "
+            "quota=%s requested=%s used=%s hard=%s",
+            rejection.quota_name, rejection.requested, rejection.used, rejection.hard,
+            extra={"evidence_type": "admission"},
+        )
+        raise CapacityExhaustedError(rejection)
+
+    def _evaluate_admission(
+        self,
+        name: str,
+        *,
+        operation: Literal["reserve", "inspect"],
+        pool: str,
+        runner_resources: dict[str, Any] | None,
+        agent_name: str | None,
+        executor_secret_names: frozenset[str] | None,
+    ) -> AdmissionReservation | None:
+        config = self._config.admission
+        if config is None:
+            return None
+        try:
+            requested = resource_vector(self._k8s.claim_resources(
+                pool=pool, runner_resources=runner_resources, agent_name=agent_name,
+                executor_secret_names=executor_secret_names,
+            ))
+            if set(requested) != set(config.hard):
+                raise ValueError("sandbox admission footprint is incomplete")
+            inventory = self._reconcile_admission()
+            quota = self._k8s.read_quota(config.quota_name, request_timeout_seconds=1.0)
+        except Exception as exc:
+            if not _inventory_unavailable(exc):
+                raise
+            raise AdmissionUnavailableError("sandbox admission inventory unavailable") from exc
+        live_headroom = admission_quota_headroom(config, self._config.namespace, requested, quota)
+        hard = resource_vector(config.hard)
+        if config.ceiling == 0:
+            self._refuse_admission(AdmissionRejection(
+                config.quota_name, requested, dict.fromkeys(hard, "0"), {**hard, "pods": "0"}
+            ))
+        if not live_headroom:
+            self._refuse_admission(AdmissionRejection(
+                config.quota_name, requested, quota.status_used, hard
+            ))
+        now = time.time()
+        reservation = AdmissionReservation(
+            state="preparing",
+            resources=requested,
+            owner_token=secrets.token_hex(16) if operation == "reserve" else "",
+            created_at=now,
+            updated_at=now,
+        )
+        accepted, used = self._affinity.reserve_admission(
+            self._config.namespace,
+            config.quota_name,
+            name,
+            reservation,
+            hard,
+            inventory,
+            operation=operation,
+        )
+        if not accepted:
+            self._refuse_admission(AdmissionRejection(config.quota_name, requested, used, hard))
+        return reservation if operation == "reserve" else None
+
+    def _advance_admission(
+        self, name: str, row: AdmissionReservation | None, state: Literal["submitted", "bound"]
+    ) -> AdmissionReservation | None:
+        if row is None:
+            return None
+        config = self._config.admission
+        assert config is not None
+        updated = replace(row, state=state, updated_at=time.time())
+        if not self._affinity.admission_update(
+            self._config.namespace, config.quota_name, name, row, updated
+        ):
+            raise RouteChangedError("sandbox admission creator lost ownership")
+        return updated
 
     def _remember_claim_credential(self, claim_name: str, env: Mapping[str, str] | None) -> None:
         token = None
@@ -289,6 +500,10 @@ class SandboxSubstrate:
             )
         if not agent or not cred:
             return
+        if claim_name is not None:
+            self._affinity.mark_claim_credential_retiring(
+                claim_name, ttl_s=SANDBOX_TOKEN_TTL_SECONDS
+            )
         revoker = self._boot_credential_revoker
         if revoker is None:
             return
@@ -311,13 +526,24 @@ class SandboxSubstrate:
     ) -> None:
         """Revoke the boot credential, delete the claim, then retire its daemon.
 
-        Every claim delete uses this. The daemon (ADR 0217) is retired even when
+        Every claim delete uses this. An admission reservation under ``name`` is
+        marked retiring first. The daemon (ADR 0217) is retired even when
         the claim delete raised, with its own ``request_timeout_seconds`` budget
         so a delete that timed out cannot starve it, and the claim's error is the
         one raised. ``daemon=False`` is a caller that retires the daemon itself.
         """
 
         try:
+            admission = self._config.admission
+            if admission is not None:
+                row = self._affinity.admission_entries(
+                    self._config.namespace, admission.quota_name
+                ).get(name)
+                if row is not None and row.state != "retiring":
+                    self._affinity.admission_update(
+                        self._config.namespace, admission.quota_name, name, row,
+                        replace(row, state="retiring", updated_at=time.time()),
+                    )
             self._report_boot_credential(claim_name=name, handle=handle, env=env)
             self._k8s.delete_claim(name, request_timeout_seconds=request_timeout_seconds)
         except Exception:
@@ -400,6 +626,8 @@ class SandboxSubstrate:
         """Reap retries a report whose claim is already gone."""
 
         for claim_name, _agent, _cred in self._affinity.iter_claim_credentials():
+            if not self._affinity.claim_credential_retiring(claim_name):
+                continue
             try:
                 still_there = self._k8s.get_claim(
                     claim_name, request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S
@@ -419,11 +647,126 @@ class SandboxSubstrate:
 
         if handle.namespace != self._config.namespace:
             return None
+        with self._recorded_pods_lock:
+            entry = self._recorded_pods.get(handle.sandbox_name)
+        recorded = entry[1] if entry is not None and entry[0] == handle.claim_name else None
         return self._k8s.pod_termination(
             handle.sandbox_name,
             since=since,
             request_timeout_seconds=_POD_TERMINATION_TIMEOUT_S,
+            recorded=recorded,
         )
+
+    def _record_pod(self, handle: SandboxHandle, recorded: RecordedPod | None) -> None:
+        with self._recorded_pods_lock:
+            self._recorded_pods.pop(handle.sandbox_name, None)
+            if recorded is None:
+                return
+            self._recorded_pods[handle.sandbox_name] = (handle.claim_name, recorded)
+            while len(self._recorded_pods) > _RECORDED_PODS_CAP:
+                self._recorded_pods.popitem(last=False)
+
+    def delivered_limits(self, handle: SandboxHandle, *, max_turns: int | None) -> DeliveredLimits:
+        """The limits ``handle``'s runtime was actually given (ADR 0269, #5427).
+
+        Read from the created pod, never from desired configuration. An
+        unreadable pod reports every substrate limit as unobserved, which can
+        never release a later gate. ``max_turns`` is what the runtime booted with.
+        """
+
+        observed: DeliveredLimits | None = None
+        if handle.namespace == self._config.namespace:
+            try:
+                observed = self._k8s.pod_limits(
+                    handle.sandbox_name, request_timeout_seconds=_POD_LIMITS_TIMEOUT_S
+                )
+            except Exception as exc:  # noqa: BLE001 - an unread limit is unobserved
+                logger.warning("delivered limits unreadable (%s)", type(exc).__name__)
+            self._record_pod(handle, None if observed is None else observed.recorded)
+        if observed is None:
+            return DeliveredLimits(
+                memory_bytes=None,
+                ephemeral_storage_bytes=None,
+                scratch_bytes={},
+                max_turns=max_turns,
+            )
+        # The recorded pod stays behind the seam; the caller gets limits only.
+        return replace(observed, max_turns=max_turns, recorded=None)
+
+    def resource_gate_readiness(
+        self,
+        gate: ResourceGate,
+        *,
+        env: Mapping[str, str] | None,
+        workspace_repo: str | None,
+        agent_name: str | None,
+        runner_resources: dict[str, Any] | None,
+    ) -> int | None:
+        """The current limit for ``gate``'s dimension when a claim could deliver it, else None.
+
+        Creates nothing. The pool is the one a claim would select, and the limit
+        is that pool's template plus the override, resolved as a claim resolves
+        it. With admission configured, the resolved footprint must also fit the
+        configured hard ceiling, each quantity at most its hard value. That is
+        not live headroom: a full quota is a capacity wait at claim time. A
+        template that does not resolve, or a scratch volume it does not
+        declare, is None. Runner refusals raise as they do at claim.
+        """
+
+        if gate.dimension not in _SUBSTRATE_GATE_DIMENSIONS:
+            raise ValueError(f"{gate.dimension} is not a sandbox limit")
+        _runner, pool = self.select_runner(
+            workspace_repo=workspace_repo, env=env, agent_name=agent_name
+        )
+        admission = self._config.admission
+        try:
+            limits = self._k8s.claim_limits(
+                pool=pool, runner_resources=runner_resources, agent_name=agent_name
+            )
+            if admission is not None:
+                requested = resource_vector(
+                    self._k8s.claim_resources(
+                        pool=pool,
+                        runner_resources=runner_resources,
+                        agent_name=agent_name,
+                        executor_secret_names=None,
+                    )
+                )
+                hard = resource_vector(admission.hard)
+                if set(requested) != set(hard) or any(
+                    Decimal(requested[key]) > Decimal(hard[key]) for key in hard
+                ):
+                    return None
+        except Exception as exc:  # noqa: BLE001 - an unresolved template is not ready
+            logger.info("resource gate template unresolved (%s)", type(exc).__name__)
+            return None
+        if gate.dimension == "memory":
+            return limits.memory_bytes
+        if gate.dimension == "ephemeral_storage":
+            return limits.ephemeral_storage_bytes
+        return limits.scratch_bytes.get(gate.volume) if gate.volume is not None else None
+
+    def predecessor_absent(self, thread_key: str, claim_name: str) -> bool:
+        """Fence a failed predecessor's runtime before its successor claims (ADR 0269).
+
+        Releases ``claim_name`` only while the thread's route names it, then
+        confirms the claim object is gone and no route names it. Anything short
+        of that, including an unreadable claim, is False.
+        """
+
+        try:
+            # A release waits, bounded, for the claim and its sandbox to go.
+            self.release_if_claim(thread_key, claim_name, wait_gone=True)
+            record = self._affinity.get(thread_key)
+            if record is not None and record.handle.claim_name == claim_name:
+                return False
+            return (
+                self._k8s.get_claim(claim_name, request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S)
+                is None
+            )
+        except Exception as exc:  # noqa: BLE001 - unconfirmed absence is presence
+            logger.info("predecessor runtime absence unconfirmed (%s)", type(exc).__name__)
+            return False
 
     # -- claim / lookup -------------------------------------------------------
 
@@ -440,6 +783,7 @@ class SandboxSubstrate:
         runner_resources: dict[str, Any] | None = None,
         caller_run: str | None = None,
         executor_secret_names: frozenset[str] | None = None,
+        personal: PersonalCreate | None = None,
     ) -> SandboxHandle:
         """Return the thread's live sandbox, claiming a warm one if needed.
 
@@ -461,6 +805,13 @@ class SandboxSubstrate:
         agree with the ``action-exec:`` thread key prefix, which is what
         pressure filtering keys on; a mismatch raises ``ValueError`` before any
         route read or Kubernetes write.
+
+        ``personal`` makes this a personal owner's claim (#5378, ADR 0268): a
+        live route is reused only when it recorded exactly the same owner
+        provenance and its claim still binds a ready sandbox, and otherwise
+        (including unknown provenance) it is retired under the owner slot,
+        observed gone, and replaced. Without it a route that booted with a
+        personal grant is never reused either, so no mode crosses.
         """
 
         if (executor_secret_names is not None) != is_executor_thread_key(thread_key):
@@ -482,6 +833,7 @@ class SandboxSubstrate:
                 # route is evicted, so a refusal leaves the thread as it was.
                 preflight = self._preflight_repo_runner(workspace_repo, env, agent_name)
                 record = self._affinity.get(thread_key)
+                predecessors: tuple[SandboxHandle, ...] = ()
                 if record is not None:
                     if record.state is RouteState.SUSPENDED:
                         raise SuspendedThreadError(thread_key)
@@ -494,11 +846,19 @@ class SandboxSubstrate:
                     if (
                         sandbox is not None
                         and sandbox.operating_mode == "Running"
+                        and provenance_admits(
+                            None if personal is None else personal.provenance, record.handle
+                        )
                         and self._route_matches_runner(
                             record.handle,
                             workspace_repo,
                             agent_name=agent_name,
                             desired=preflight,
+                        )
+                        # ``adopt`` leaves a stale personal route for this
+                        # create, so a personal reuse applies adopt's test too.
+                        and (
+                            personal is None or (sandbox.ready and self._claim_binds(record.handle))
                         )
                     ):
                         if fresh_only:
@@ -506,9 +866,14 @@ class SandboxSubstrate:
                         self._affinity.touch(thread_key, self._config.route_ttl_seconds)
                         handle = record.handle
                         outcome = "reused"
+                    elif personal is not None:
+                        # #5378: kept, and retired under the owner slot and
+                        # observed gone (claim and sandbox) before the create.
+                        predecessors = (record.handle,)
                     else:
-                        # A stopped sandbox, or a runner image its repository's
-                        # policy no longer names (ADR 0216).
+                        # A stopped sandbox, a runner image its repository's
+                        # policy no longer names (ADR 0216), or a runtime that
+                        # booted for another owner, generation or mode (#5378).
                         # Never hand back a stale route or let it win the fresh claim.
                         self._evict_stale(thread_key, record)
                 if handle is None:
@@ -525,6 +890,8 @@ class SandboxSubstrate:
                         caller_run=caller_run,
                         executor_secret_names=executor_secret_names,
                         repo_runner=preflight,
+                        personal=personal,
+                        predecessors=predecessors,
                     )
                     outcome = "claimed"
             except Exception as exc:  # noqa: BLE001 - existing broad catch retained
@@ -565,6 +932,35 @@ class SandboxSubstrate:
             return None
         return record.handle
 
+    def bind_work_item(
+        self, thread_key: str, claim_name: str, owner: WorkItemRouteOwner
+    ) -> None:
+        """Record a delivery's adoption while its caller holds the thread lock."""
+
+        record = self._affinity.get(thread_key)
+        if record is None or record.handle.claim_name != claim_name:
+            raise RouteChangedError(thread_key)
+        if not self._affinity.replace_if_generation(
+            thread_key,
+            expected_claim=claim_name,
+            expected_generation=record.handle.generation,
+            record=replace(record, work_item_owner=owner),
+            ttl_seconds=self._config.route_ttl_seconds,
+        ):
+            raise RouteChangedError(thread_key)
+
+    def owns_work_item_claim(
+        self, thread_key: str, claim_name: str, owner: WorkItemRouteOwner
+    ) -> bool:
+        """Compare the route's claim and delivery identity under the thread lock."""
+
+        record = self._affinity.get(thread_key)
+        return (
+            record is not None
+            and record.handle.claim_name == claim_name
+            and record.work_item_owner == owner
+        )
+
     def touch_live(self, thread_key: str, claim_name: str) -> bool:
         """Refresh the route TTL while a turn streams on ``claim_name`` (#3188).
 
@@ -603,14 +999,32 @@ class SandboxSubstrate:
             return result
         # Executor routes never reach the kernel's reclamation (@spec
         # ACTION-EXECUTOR-5): the loop releases its own sandbox on every path.
-        return PressureScanResult(
-            tuple(
-                candidate
-                for candidate in result.candidates
-                if candidate.record.handle.namespace == self._config.namespace
-                and not is_executor_thread_key(candidate.thread_key)
-            ),
-            "complete",
+        candidates = tuple(
+            candidate
+            for candidate in result.candidates
+            if candidate.record.handle.namespace == self._config.namespace
+            and not is_executor_thread_key(candidate.thread_key)
+        )
+        if isinstance(self._k8s, StaticPoolSandboxClient):
+            candidates = await asyncio.to_thread(self._static_pressure_candidates, candidates)
+        return PressureScanResult(candidates, "complete")
+
+    def _static_pressure_candidates(
+        self, candidates: tuple[PressureCandidate, ...]
+    ) -> tuple[PressureCandidate, ...]:
+        """Only idle routes in an exhausted static pool can make room there.
+
+        Static capacity is per pool (a per-agent shell set), unlike a
+        namespace quota, so retiring a route of a pool with free shells would
+        cost that thread its warm runner and free nothing anyone waits for.
+        """
+
+        assert isinstance(self._k8s, StaticPoolSandboxClient)
+        exhausted = self._k8s.exhausted_pools()
+        return tuple(
+            candidate
+            for candidate in candidates
+            if self._k8s.claim_pool(candidate.record.handle.claim_name) in exhausted
         )
 
     async def pressure_get(self, thread_key: str) -> RouteRecord | None:
@@ -645,7 +1059,9 @@ class SandboxSubstrate:
         record = self._affinity.get(thread_key)
         return None if record is None else record.handle.workspace_repo
 
-    def adopt(self, thread_key: str) -> SandboxHandle | None:
+    def adopt(
+        self, thread_key: str, *, provenance: ClaimProvenance | None = None
+    ) -> SandboxHandle | None:
         """Adopt an existing ready live route without ever creating one.
 
         This is the workspace-safe route primitive: callers can distinguish a
@@ -654,32 +1070,35 @@ class SandboxSubstrate:
         suspended route is preserved for ``resume()``; a live route whose
         claim or sandbox is stale or unready is evicted so a subsequent fresh
         claim cannot accidentally inherit it.
+
+        A ready route that did not record ``provenance`` exactly (#5378; for
+        None, one that booted with a personal grant) is not adopted: None, so
+        the caller replaces it through a fresh claim, which retires it. A
+        personal request (``provenance`` given) evicts nothing here either:
+        its create retires a stale route under the owner slot and observes it
+        gone first, since a claim deleted here can vanish from the owner's
+        claim inventory while its sandbox still runs.
         """
 
         record = self._affinity.get(thread_key)
         if record is None or record.state is not RouteState.LIVE:
             return None
 
-        claim = self._k8s.get_claim(
-            record.handle.claim_name,
-            request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
-        )
-        if claim is None or not claim.ready or claim.sandbox_name != record.handle.sandbox_name:
-            self._evict_stale(thread_key, record)
-            return None
-
-        sandbox = self._k8s.get_sandbox(
-            record.handle.sandbox_name,
-            request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
-        )
-        if sandbox is None or not sandbox.ready or sandbox.operating_mode != "Running":
-            self._evict_stale(thread_key, record)
-            return None
-
+        stale = not self._claim_binds(record.handle)
+        if not stale:
+            sandbox = self._k8s.get_sandbox(
+                record.handle.sandbox_name,
+                request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
+            )
+            stale = sandbox is None or not sandbox.ready or sandbox.operating_mode != "Running"
         # A runner whose image its repository's entry no longer names is
         # retired, so the caller's fresh claim boots the current one (ADR 0216).
-        if not self._route_matches_runner(record.handle, None):
-            self._evict_stale(thread_key, record)
+        if stale or not self._route_matches_runner(record.handle, None):
+            if provenance is None:
+                self._evict_stale(thread_key, record)
+            return None
+
+        if not provenance_admits(provenance, record.handle):
             return None
 
         if not self._affinity.touch(thread_key, self._config.route_ttl_seconds):
@@ -699,6 +1118,7 @@ class SandboxSubstrate:
         validate_candidate: Callable[[SandboxHandle], None] | None = None,
         runner_resources: dict[str, Any] | None = None,
         caller_run: str | None = None,
+        personal: PersonalCreate | None = None,
     ) -> SandboxHandle:
         """Cold create a runner, then CAS it over one retained route.
 
@@ -710,19 +1130,31 @@ class SandboxSubstrate:
         An executor route is refused with ``ValueError`` before any write: its
         replacement would boot from the unstripped pool template (@spec
         ACTION-EXECUTOR-5).
+
+        A personal handoff (#5378) is retire-then-create instead: the owner has
+        one native process slot, so ``_claim_fresh`` deletes the retained claim
+        and observes it gone before the candidate is created. The route still
+        names the old claim until the CAS below.
+
+        Only a runtime of this request's own provenance hands on its session
+        and history (#5378). Any other one (another owner, generation or mode,
+        or unknown provenance) is replaced by a new session identity, as
+        ``claim()`` replaces it.
         """
 
         _refuse_executor_key(thread_key, "handoff")
+        inherits = provenance_admits(None if personal is None else personal.provenance, expected)
         boot = dict(env)
-        boot[SESSION_ENV] = expected.session_id
-        if expected.history_ref is not None:
-            boot[HISTORY_ENV] = expected.history_ref
+        if inherits:
+            boot[SESSION_ENV] = expected.session_id
+            if expected.history_ref is not None:
+                boot[HISTORY_ENV] = expected.history_ref
         candidate = self._claim_fresh(
             thread_key,
             env=boot,
             state=RouteState.LIVE,
-            session_id=expected.session_id,
-            history_ref=expected.history_ref,
+            session_id=expected.session_id if inherits else None,
+            history_ref=expected.history_ref if inherits else None,
             agent_name=agent_name,
             workspace_repo=workspace_repo,
             workspace_materialized_head=workspace_materialized_head,
@@ -731,6 +1163,7 @@ class SandboxSubstrate:
             publish=False,
             runner_resources=runner_resources,
             caller_run=caller_run,
+            personal=personal,
         )
         try:
             if validate_candidate is not None:
@@ -830,6 +1263,7 @@ class SandboxSubstrate:
         publication_visible_outcome_revision: int | None = None,
         runner_resources: dict[str, Any] | None = None,
         caller_run: str | None = None,
+        personal: PersonalCreate | None = None,
     ) -> SandboxHandle:
         """Rehydrate a suspended thread into a fresh claim.
 
@@ -848,6 +1282,15 @@ class SandboxSubstrate:
         An executor route is refused with ``ValueError`` before any route read
         or write: executor routes are never suspended, and a replacement would
         boot from the unstripped pool template (@spec ACTION-EXECUTOR-5).
+
+        #5378: only a suspended runtime of this request's own provenance hands
+        on its session and history; any other one is replaced by a new
+        session. A personal resume deletes nothing before the owner slot: the
+        suspended claim is retired under the owner lease, after the grant
+        read, and observed gone, and its route goes only once the replacement
+        exists. A refusal (``OwnerBusy``, the grant read, authorization)
+        before that teardown leaves the route and the suspended claim as
+        they were, so the thread can still be resumed after revalidation.
         """
 
         _refuse_executor_key(thread_key, "resume")
@@ -865,28 +1308,31 @@ class SandboxSubstrate:
                 if record is None:
                     raise NoRouteError(thread_key)
                 old = record.handle
+                inherits = provenance_admits(None if personal is None else personal.provenance, old)
                 boot = dict(env) if env else {}
-                boot.setdefault(SESSION_ENV, old.session_id)
+                if inherits:
+                    boot.setdefault(SESSION_ENV, old.session_id)
                 if not boot.get(RUNNER_TOKEN_ENV):
                     boot[RUNNER_TOKEN_ENV] = secrets.token_urlsafe(32)
-                if old.history_ref is not None:
+                if inherits and old.history_ref is not None:
                     boot.setdefault(HISTORY_ENV, old.history_ref)
                 # Every refusal is decided before the suspended claim is retired.
                 resume_repo = workspace_repo or old.workspace_repo
                 runner = self._preflight_repo_runner(resume_repo, boot, agent_name)
 
-                self._retire_claim(
-                    old.claim_name,
-                    request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
-                    handle=old,
-                )
-                self._affinity.delete_if_claim(thread_key, old.claim_name)
+                if personal is None:
+                    self._retire_claim(
+                        old.claim_name,
+                        request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
+                        handle=old,
+                    )
+                    self._affinity.delete_if_claim(thread_key, old.claim_name)
                 handle = self._claim_fresh(
                     thread_key,
                     env=boot,
                     state=RouteState.LIVE,
-                    session_id=old.session_id,
-                    history_ref=old.history_ref,
+                    session_id=old.session_id if inherits else None,
+                    history_ref=old.history_ref if inherits else None,
                     agent_name=agent_name,
                     workspace_repo=resume_repo,
                     workspace_materialized_head=(
@@ -901,6 +1347,8 @@ class SandboxSubstrate:
                     runner_resources=runner_resources,
                     caller_run=caller_run,
                     repo_runner=runner,
+                    personal=personal,
+                    predecessors=() if personal is None else (old,),
                 )
             except Exception as exc:  # noqa: BLE001 - existing broad catch retained
                 error = exc
@@ -1020,7 +1468,9 @@ class SandboxSubstrate:
         )
         return dropped
 
-    def release_if_claim(self, thread_key: str, claim_name: str) -> bool:
+    def release_if_claim(
+        self, thread_key: str, claim_name: str, *, wait_gone: bool = False
+    ) -> bool:
         """Release the thread's session only while its route names ``claim_name``.
 
         A WorkItem run releases the claim it recorded, never whatever the
@@ -1030,7 +1480,8 @@ class SandboxSubstrate:
         retired and the route dropped exactly as ``release`` does, and the call
         returns True. The caller holds the cross-worker thread lock, which a
         successor's claim also holds, so the read and the delete cannot
-        interleave with it.
+        interleave with it. ``wait_gone`` then waits, bounded, for the claim
+        and its sandbox to be absent, as ``release`` does (#5378).
         """
 
         started = time.monotonic()
@@ -1053,6 +1504,8 @@ class SandboxSubstrate:
                     )
                     self._affinity.delete_if_claim(thread_key, claim_name)
                     released = True
+                    if wait_gone:
+                        self._await_quota_freed(claim_name, record.handle.sandbox_name)
             except Exception as exc:  # noqa: BLE001 - failure boundary
                 error = exc
                 if hasattr(span, "set_status"):
@@ -1330,7 +1783,7 @@ class SandboxSubstrate:
     def delete_detached(
         self,
         record: RouteRecord,
-        rejection: QuotaRejection,
+        rejection: CapacityRejection,
         *,
         deadline: float,
     ) -> bool:
@@ -1383,10 +1836,47 @@ class SandboxSubstrate:
                     if remaining <= 0:
                         return False
                     try:
-                        if self._k8s.quota_has_headroom(
-                            rejection,
-                            request_timeout_seconds=min(_GONE_READ_TIMEOUT_S, remaining),
+                        if self._config.admission is not None:
+                            inventory = self._reconcile_admission(deadline=deadline)
+                            admission = self._config.admission
+                            rows = self._affinity.admission_entries(
+                                self._config.namespace, admission.quota_name
+                            )
+                            if (
+                                record.handle.claim_name not in rows
+                                and not self._capacity_contains(inventory, record.handle.claim_name)
+                            ):
+                                probe = AdmissionReservation(
+                                    state="preparing",
+                                    resources=resource_vector(rejection.requested),
+                                    owner_token="", created_at=time.time(), updated_at=time.time(),
+                                )
+                                headroom, _used = self._affinity.reserve_admission(
+                                    self._config.namespace, admission.quota_name, "", probe,
+                                    admission.hard, inventory, operation="inspect",
+                                )
+                                remaining = deadline - time.monotonic()
+                                if remaining <= 0:
+                                    return False
+                                quota = self._k8s.read_quota(
+                                    admission.quota_name,
+                                    request_timeout_seconds=min(_GONE_READ_TIMEOUT_S, remaining),
+                                )
+                                if headroom and admission_quota_headroom(
+                                    admission, self._config.namespace, rejection.requested, quota
+                                ):
+                                    return True
+                        elif isinstance(rejection, QuotaRejection) and self._k8s.quota_has_headroom(
+                            rejection, request_timeout_seconds=min(_GONE_READ_TIMEOUT_S, remaining)
                         ):
+                            return True
+                        elif (
+                            isinstance(self._k8s, StaticPoolSandboxClient)
+                            and isinstance(rejection, AdmissionRejection)
+                            and self._k8s.pool_has_headroom(rejection.quota_name)
+                        ):
+                            # The retired route's shell was proven clean and
+                            # returned to the pool the refused claim needs.
                             return True
                     except Exception as exc:  # noqa: BLE001 - quota state is unknown
                         logger.warning(
@@ -1414,12 +1904,32 @@ class SandboxSubstrate:
         return None if view is None else view.bundle_ref
 
     def reap_orphans(self) -> list[str]:
-        """Measure orphan cleanup at the substrate seam for every backend."""
+        """Run the orphan sweep and the admission reconciliation as two operations.
+
+        Each runs whatever the other did, and each reports its own outcome
+        (#5976). The sweep is the cleanup outcome on ``curie.sandbox.cleanup``:
+        ``orphan-cleaned``, ``observed`` or ``failed``. Reconciling the
+        admission ledger against the full capacity inventory is reported as
+        ``curie.sandbox.lifecycle`` with ``operation=reconcile`` and outcome
+        ``reconciled``, ``inventory-unavailable`` (the inventory could not be
+        read completely, for example a Pod LIST 503) or ``failed``, plus a
+        ``sandbox.inventory.*`` event on the same cleanup span. A failed
+        inventory read therefore never hides orphans the sweep removed, and an
+        incomplete inventory is never counted as reconciled:
+        ``_reconcile_admission`` changes the ledger only from a complete read,
+        and the admission path reads its own inventory before every decision.
+
+        A sweep failure is raised, with any reconciliation failure attached as
+        a note; otherwise a reconciliation failure is raised. Either way the
+        maintenance tick logs the failing tick once and its other steps run.
+        """
 
         deleted: list[str] = []
         observed_claims: set[str] = set()
         inventory: dict[RouteState, set[str]] = {state: set() for state in RouteState}
-        error: Exception | None = None
+        sweep_error: Exception | None = None
+        reconcile_error: Exception | None = None
+        reconcile_outcome: str | None = None
         with operation_span(
             "curie.sandbox.cleanup",
             kind=SpanKind.INTERNAL,
@@ -1430,7 +1940,7 @@ class SandboxSubstrate:
                 inventory = self._affinity.route_inventory()
                 deleted, observed_claims = self._reap_orphans(inventory)
             except Exception as exc:  # noqa: BLE001 - existing broad catch retained
-                error = exc
+                sweep_error = exc
                 if hasattr(span, "set_status"):
                     span.set_status(StatusCode.ERROR)
                 span.add_event(
@@ -1442,12 +1952,39 @@ class SandboxSubstrate:
                     "sandbox.cleanup.completed",
                     {"outcome": "orphan-cleaned" if deleted else "observed"},
                 )
-        outcome = "failed" if error is not None else ("orphan-cleaned" if deleted else "observed")
+            if self._config.admission is not None:
+                try:
+                    self._reconcile_admission()
+                except Exception as exc:  # noqa: BLE001 - reported, then re-raised below
+                    reconcile_error = exc
+                    reconcile_outcome = (
+                        "inventory-unavailable" if _inventory_unavailable(exc) else "failed"
+                    )
+                    span.add_event(
+                        "sandbox.inventory.failed",
+                        {"outcome": reconcile_outcome, "error.class": type(exc).__name__},
+                    )
+                else:
+                    reconcile_outcome = "reconciled"
+                    span.add_event("sandbox.inventory.reconciled", {"outcome": "reconciled"})
+        outcome = (
+            "failed" if sweep_error is not None else ("orphan-cleaned" if deleted else "observed")
+        )
         attributes = _sandbox_attributes("cleanup", outcome)
         record_metric("curie.sandbox.lifecycle", attributes=attributes)
         record_metric("curie.sandbox.cleanup", float(len(deleted)), attributes=attributes)
-        if error is not None:
-            raise error
+        if reconcile_outcome is not None:
+            record_metric(
+                "curie.sandbox.lifecycle",
+                attributes=_sandbox_attributes("reconcile", reconcile_outcome),
+            )
+        if sweep_error is not None:
+            if reconcile_error is not None:
+                sweep_error.add_note(
+                    f"admission inventory reconciliation also failed: "
+                    f"{type(reconcile_error).__name__}"
+                )
+            raise sweep_error
         active_routes = inventory[RouteState.LIVE]
         suspended_routes = inventory[RouteState.SUSPENDED]
         _record_inventory(
@@ -1463,6 +2000,8 @@ class SandboxSubstrate:
                 "outcome": "observed",
             },
         )
+        if reconcile_error is not None:
+            raise reconcile_error
         return deleted
 
     def _reap_orphans(self, inventory: dict[RouteState, set[str]]) -> tuple[list[str], set[str]]:
@@ -1597,8 +2136,7 @@ class SandboxSubstrate:
             present = bool(probe(derived))
         except Exception:  # noqa: BLE001 - an unreadable pool must not fail the claim
             logger.warning(
-                "could not read SandboxWarmPool %s; the claim keeps the chart pool choice",
-                derived,
+                "could not read the agent SandboxWarmPool; the claim keeps the chart pool choice",
             )
             return None
         return derived if present else None
@@ -1637,7 +2175,7 @@ class SandboxSubstrate:
             except Exception as exc:
                 # Only the class: an API error body can carry object detail.
                 logger.warning(
-                    "could not read SandboxWarmPool %s (%s)", entry.pool, type(exc).__name__
+                    "could not read the repository SandboxWarmPool (%s)", type(exc).__name__
                 )
                 raise KubeTransientError(f"could not read SandboxWarmPool {entry.pool}") from exc
             if not present:
@@ -1737,6 +2275,148 @@ class SandboxSubstrate:
             deadline - time.monotonic(),
         )
 
+    def _claim_pool(
+        self,
+        *,
+        env: Mapping[str, str] | None,
+        agent_name: str | None,
+        runner: RepoRunnerPool | None,
+    ) -> str:
+        config = self._config
+        if isinstance(self._k8s, DockerSandboxClient):
+            return config.warm_pool
+        if runner is not None:
+            return runner.pool
+        if isinstance(self._k8s, StaticPoolSandboxClient):
+            dedicated = config.agent_pools | config.connector_secret_pools
+            return (
+                agent_warm_pool_name(config.warm_pool, agent_name)
+                if agent_name in dedicated
+                else config.warm_pool
+            )
+        pool = claim_warm_pool(
+            config.warm_pool,
+            env,
+            agent_name,
+            config.agent_pools,
+            config.connector_secret_pools,
+        )
+        # A per-agent pool cloned after a hosted connector deploy is usable
+        # even when the chart did not list the agent. Absence keeps the
+        # choice above, including the generic pool and the secret refusal.
+        if pool == config.warm_pool:
+            derived = self._existing_agent_pool(config.warm_pool, agent_name)
+            if derived is not None:
+                pool = derived
+        return pool
+
+    def preflight_capacity(
+        self,
+        *,
+        env: dict[str, str] | None = None,
+        workspace_repo: str | None = None,
+        agent_name: str | None = None,
+        runner_resources: dict[str, Any] | None = None,
+    ) -> None:
+        if self._config.admission is None:
+            return
+        runner, pool = self.select_runner(
+            workspace_repo=workspace_repo, env=env, agent_name=agent_name
+        )
+        self._evaluate_admission(
+            "",
+            operation="inspect",
+            pool=pool,
+            runner_resources=runner_resources,
+            agent_name=agent_name,
+            executor_secret_names=None,
+        )
+
+    def select_runner(
+        self,
+        *,
+        workspace_repo: str | None,
+        env: Mapping[str, str] | None = None,
+        agent_name: str | None = None,
+        repo_runner: RepoRunnerPool | None = None,
+    ) -> tuple[RepoRunnerPool | None, str]:
+        """Recompute a claim's runner without creating or changing a route."""
+        runner = (
+            repo_runner
+            if repo_runner is not None
+            else self._preflight_repo_runner(workspace_repo, env, agent_name)
+        )
+        return runner, self._claim_pool(env=env, agent_name=agent_name, runner=runner)
+
+    def inspect_tools(
+        self, *, workspace_repo: str, agent_name: str, selector_env: Mapping[str, str]
+    ) -> tuple[ProbeSelection, bool]:
+        if not isinstance(self._k8s, KubernetesSandboxClient):
+            raise ValueError("image observations require the Kubernetes substrate")
+        runner, pool = self.select_runner(
+            workspace_repo=workspace_repo, agent_name=agent_name, env=selector_env
+        )
+        selection = self._k8s.inspect_tool_probe(pool, deadline=time.monotonic() + 10)
+        if runner is not None:
+            declared = frozenset(runner.digests)
+        elif pool != self._config.warm_pool:
+            pinned = pinned_runner_digest(selection)
+            declared = frozenset() if pinned is None else frozenset({pinned})
+        else:
+            platform = self._config.platform_runner_digest
+            declared = frozenset() if platform is None else frozenset({platform})
+        if pinned_runner_digest(selection) not in declared:
+            declared = frozenset()
+        return replace(selection, declared_digests=declared), bool(
+            runner is not None and runner.docker and runner.daemon is not None
+        )
+
+    def probe_tools(self, selection: ProbeSelection, *, agent_name: str) -> ProbeResult:
+        if not selection.declared_digests:
+            raise ValueError("runner has no declared immutable identity")
+        if not isinstance(self._k8s, KubernetesSandboxClient):
+            raise ValueError("image observations require the Kubernetes substrate")
+        name = PROBE_PREFIX + uuid.uuid4().hex[:16]
+        deadline = _probe_monotonic() + 120
+        if self._pending_tool_probe is not None:
+            if not self._k8s.delete_tool_probe(self._pending_tool_probe, deadline=deadline - 90):
+                raise ClaimTimeoutError("previous observation release unconfirmed")
+            self._pending_tool_probe = None
+        reservation = self._evaluate_admission(
+            name,
+            operation="reserve",
+            pool=selection.pool,
+            runner_resources=None,
+            agent_name=agent_name,
+            executor_secret_names=frozenset(),
+        )
+        self._pending_tool_probe = name
+        try:
+            self._k8s.create_tool_probe(name, selection, deadline=deadline - 30)
+            reservation = self._advance_admission(name, reservation, "submitted")
+            while _probe_monotonic() < deadline - 30:
+                claim = self._k8s.get_claim(
+                    name,
+                    request_timeout_seconds=max(0.001, min(5, deadline - 30 - _probe_monotonic())),
+                )
+                if claim is not None and claim.quota_rejection is not None:
+                    raise CapacityExhaustedError(claim.quota_rejection)
+                if claim is not None and claim.sandbox_name is not None:
+                    result = self._k8s.read_tool_probe(claim.sandbox_name, deadline=deadline - 30)
+                    if result is not None:
+                        return result
+                time.sleep(min(0.2, max(0, deadline - 30 - _probe_monotonic())))
+            raise ClaimTimeoutError("tool observation timed out")
+        finally:
+            if not self._k8s.delete_tool_probe(name, deadline=deadline):
+                raise ClaimTimeoutError("observation release unconfirmed")
+            self._pending_tool_probe = None
+            admission = self._config.admission
+            if reservation is not None and admission is not None:
+                self._affinity.admission_update(
+                    self._config.namespace, admission.quota_name, name, reservation, None
+                )
+
     def _claim_fresh(
         self,
         thread_key: str,
@@ -1756,10 +2436,15 @@ class SandboxSubstrate:
         caller_run: str | None = None,
         executor_secret_names: frozenset[str] | None = None,
         repo_runner: RepoRunnerPool | None = None,
+        personal: PersonalCreate | None = None,
+        predecessors: tuple[SandboxHandle, ...] = (),
     ) -> SandboxHandle:
         # ``repo_runner`` is a caller's preflight of ``workspace_repo``'s entry,
         # refusals already decided. None recomputes it: a repository without an
-        # entry resolves to None again with no probe.
+        # entry resolves to None again with no probe. ``predecessors`` (a
+        # personal create only) are runtimes of this thread its caller kept
+        # instead of deleting: retired under the owner slot, and their routes
+        # dropped only once this create has bound (#5378).
         config = self._config
         nonce = uuid.uuid4().hex[:6]
         name = config.claim_name_for(thread_key, nonce)
@@ -1767,39 +2452,32 @@ class SandboxSubstrate:
         labels = {THREAD_HASH_LABEL: thread_hash}
         if agent_name:
             labels[AGENT_LABEL] = agent_name
+        provenance = None if personal is None else personal.provenance
+        if personal is not None:
+            assert provenance is not None
+            # #5378, ADR 0268 decision 2: refused before any container call.
+            if isinstance(self._k8s, (DockerSandboxClient, StaticPoolSandboxClient)):
+                raise PersonalModeUnsupported()
+            env = {**(env or {}), **self._take_owner_slot(thread_key, personal, predecessors)}
+            labels.update(provenance.labels())
 
         # Docker has no warm pools and passes connector secrets directly to
         # the runner. The rendered pool check applies only to Kubernetes.
         # A repository bound to a runner pool (ADR 0216) claims that pool,
         # checked before any credential is minted so a refusal has no side
         # effects. A repository without one routes exactly as before.
-        runner = (
-            repo_runner
-            if repo_runner is not None
-            else self._preflight_repo_runner(workspace_repo, env, agent_name)
+        runner, pool = self.select_runner(
+            workspace_repo=workspace_repo, env=env, agent_name=agent_name,
+            repo_runner=repo_runner,
         )
-        if isinstance(self._k8s, DockerSandboxClient):
-            pool = config.warm_pool
-        elif runner is not None:
-            pool = runner.pool
-        else:
-            pool = claim_warm_pool(
-                config.warm_pool,
-                env,
-                agent_name,
-                config.agent_pools,
-                config.connector_secret_pools,
-            )
-            # A per-agent pool cloned after a hosted connector deploy is usable
-            # even when the chart did not list the agent. Absence keeps the
-            # choice above, including the generic pool and the secret refusal.
-            if pool == config.warm_pool:
-                derived = self._existing_agent_pool(config.warm_pool, agent_name)
-                if derived is not None:
-                    pool = derived
-        if env is not None and self._boot_credential_minter is not None:
-            env = self._boot_credential_minter(env)
-        self._remember_claim_credential(name, env)
+        reservation = self._evaluate_admission(
+            name,
+            pool=pool,
+            runner_resources=runner_resources,
+            agent_name=agent_name,
+            executor_secret_names=executor_secret_names,
+            operation="reserve",
+        )
         # Passed only for an executor claim, so a client that predates the
         # keyword keeps serving ordinary claims unchanged.
         executor_kwargs: dict[str, Any] = (
@@ -1814,6 +2492,12 @@ class SandboxSubstrate:
         provisioned: tool_daemon.Provisioned | None = None
         marked = remembered = created = False
         try:
+            if personal is not None:
+                # After the inventory, the grant read, the predecessor's
+                # absence and admission: the request is still authorized and
+                # the owner lease still this create's, or nothing is written
+                # (a refusal, or ``OwnerBusy``).
+                personal.fence()
             if daemon is not None:
                 # Associated before the first object exists, so even a crash
                 # mid-provision leaves the claim's daemon findable.
@@ -1833,6 +2517,10 @@ class SandboxSubstrate:
             # From here this attempt owns the claim name, even when the create
             # raises after the API server stored it.
             created = True
+            if env is not None and self._boot_credential_minter is not None:
+                env = self._boot_credential_minter(env)
+            self._remember_claim_credential(name, env)
+            reservation = self._advance_admission(name, reservation, "submitted")
             self._k8s.create_claim(
                 name,
                 pool=pool,
@@ -1844,14 +2532,28 @@ class SandboxSubstrate:
                 tool_daemon=None if provisioned is None else provisioned.mount,
                 **executor_kwargs,
             )
+            reservation = self._advance_admission(name, reservation, "bound")
             sandbox_name = self._await_bound(name, deadline)
             bound = self._await_service_fqdn(sandbox_name, deadline)
             if provisioned is not None:
                 tool_daemon.await_ready(self._k8s, provisioned, deadline, _poll_sleeps(config))
-        except Exception as exc:
+        except BaseException as exc:  # noqa: BLE001 - retire owned resources on creator interruption
             # A 409 means the name is someone else's claim: never retire it.
             if created and not isinstance(exc, ClaimNameConflict):
                 self._retire_claim_quietly(name, env=env, daemon=False)
+            # Nothing was submitted under this name, so this attempt's own
+            # reservation is released now rather than after the reconcile grace.
+            if not created and reservation is not None and config.admission is not None:
+                try:
+                    self._affinity.admission_update(
+                        config.namespace, config.admission.quota_name, name, reservation, None
+                    )
+                except Exception as cleanup:  # noqa: BLE001 - the primary error wins
+                    logger.warning(
+                        "sandbox admission reservation of %s not released (%s)",
+                        name,
+                        type(cleanup).__name__,
+                    )
             # Only what this attempt created goes: its objects by uid, and the
             # marker and credential only if this attempt wrote them.
             try:
@@ -1866,6 +2568,10 @@ class SandboxSubstrate:
         credential_agent, credential_id, credential_exp = boot_token_facts(
             (env or {}).get(HISTORY_TOKEN_ENV)
         )
+        # ADR 0270 decision 3: the requester this runner's cct booted with and
+        # its expiry, read from the env actually submitted (after the per-claim
+        # minter), so every boot records a fact and never None.
+        caller_requester, caller_token_exp = caller_requester_facts(env)
         handle = SandboxHandle(
             thread_key=thread_key,
             claim_name=name,
@@ -1873,6 +2579,8 @@ class SandboxSubstrate:
             namespace=config.namespace,
             service_fqdn=bound.service_fqdn or "",
             port=bound.port if bound.port is not None else config.runner_port,
+            transport=bound.transport,
+            base_path=bound.base_path,
             # The route must describe the runner that actually booted.  Bound
             # claims receive their authoritative identity in this exact env;
             # the explicit values remain fallbacks for lifecycle callers that
@@ -1888,15 +2596,25 @@ class SandboxSubstrate:
             carries_caller_token=CONNECTOR_CALLER_TOKEN_ENV in (env or {}),
             carries_turn_progress=TURN_PROGRESS_ELIGIBILITY_ENV in (env or {}),
             caller_run=caller_run,
+            caller_requester=caller_requester,
+            caller_token_exp=caller_token_exp,
             state_credential_agent=credential_agent,
             state_credential_id=credential_id,
             state_token_exp=credential_exp,
             bundle_ref=(env or {}).get(BUNDLE_REF_ENV),
             runner_digests=None if runner is None else runner.digests,
             runner_docker=False if runner is None else runner.docker,
+            model_auth_mode=None if provenance is None else provenance.model_auth_mode,
+            owner_tenant_id=None if provenance is None else provenance.owner_tenant_id,
+            owner_principal_id=None if provenance is None else provenance.owner_principal_id,
+            enrollment_generation=(
+                None if provenance is None else provenance.enrollment_generation
+            ),
         )
         if not publish:
             return handle
+        for predecessor in predecessors:
+            self._affinity.delete_if_claim(thread_key, predecessor.claim_name)
         record = RouteRecord(handle=handle, state=state)
         for _ in range(3):
             if self._affinity.put_if_absent(thread_key, record, config.route_ttl_seconds):
@@ -1934,6 +2652,15 @@ class SandboxSubstrate:
             except Exception:
                 self._retire_claim_quietly(name, handle=handle)
                 raise
+            if adoptable and not provenance_admits(provenance, winner.handle):
+                # #5378: the winner booted for another owner, generation or
+                # mode. Neither adopted nor evicted: this request is refused.
+                self._retire_claim(
+                    name,
+                    request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
+                    handle=handle,
+                )
+                raise ProvenanceMismatch()
             if adoptable:
                 self._retire_claim(
                     name,
@@ -1952,6 +2679,92 @@ class SandboxSubstrate:
         )
         raise NoRouteError(f"could not record a route for {thread_key} after repeated races")
 
+    def _take_owner_slot(
+        self,
+        thread_key: str,
+        personal: PersonalCreate,
+        predecessors: tuple[SandboxHandle, ...] = (),
+    ) -> Mapping[str, str]:
+        """Make this thread the owner's one native process; return its grant env.
+
+        ADR 0268 decision 2 (#5378). Under the owner launch lease: list the
+        owner's claims by label; another thread's claim, suspended or not, is
+        the owner's live slot (``OwnerBusy``). Then read the grant (a fresh
+        authority check after all preparation; a refusal raises before any
+        delete). This thread's own earlier claims, and the ``predecessors``
+        the caller kept (whose claim the listing may no longer show while its
+        sandbox still runs), are deleted and observed gone, claim and
+        sandbox, before the caller creates the successor. Every request here
+        carries a timeout well inside the lease TTL.
+        """
+
+        personal.begin()
+        principal = personal.provenance.owner_principal_id
+        try:
+            views = self._k8s.list_claims(
+                label_selector=f"{OWNER_PRINCIPAL_LABEL}={principal}",
+                request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
+            )
+        except Exception as exc:  # noqa: BLE001 - any failure is a retryable read
+            # Only the class: an API error body can carry object detail.
+            raise KubeTransientError(
+                f"owner claim inventory failed ({type(exc).__name__})"
+            ) from None
+        own_prefix = self._config.claim_name_for(thread_key, "")
+        if any(not view.name.startswith(own_prefix) for view in views):
+            logger.info("owner launch for thread %s deferred: the owner holds a claim", thread_key)
+            raise OwnerBusy()
+        grant_env = dict(personal.grant_env())
+        if views or predecessors:
+            self._retire_predecessors(thread_key, views, predecessors)
+        return grant_env
+
+    def _retire_predecessors(
+        self,
+        thread_key: str,
+        views: list[ClaimView],
+        predecessors: tuple[SandboxHandle, ...] = (),
+    ) -> None:
+        """Delete this thread's earlier owner claims and observe them gone."""
+
+        record = self._affinity.get(thread_key)
+        handles = {handle.claim_name: handle for handle in predecessors}
+        if record is not None:
+            handles.setdefault(record.handle.claim_name, record.handle)
+        claim_names = {view.name for view in views} | {h.claim_name for h in predecessors}
+        sandbox_names = {view.sandbox_name for view in views if view.sandbox_name}
+        for name in sorted(claim_names):
+            handle = handles.get(name)
+            if handle is not None:
+                sandbox_names.add(handle.sandbox_name)
+            self._retire_claim(
+                name,
+                request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S,
+                handle=handle,
+            )
+        deadline = time.monotonic() + self._config.release_gone_timeout_seconds
+        sleeps = _poll_sleeps(self._config)
+        while time.monotonic() < deadline:
+            timeout = min(_GONE_READ_TIMEOUT_S, max(0.001, deadline - time.monotonic()))
+            try:
+                present = any(
+                    self._k8s.get_claim(name, request_timeout_seconds=timeout) is not None
+                    for name in claim_names
+                ) or any(
+                    self._k8s.get_sandbox(name, request_timeout_seconds=timeout) is not None
+                    for name in sandbox_names
+                )
+            except Exception:  # noqa: BLE001 - absence is not proven
+                present = True
+            if not present:
+                return
+            time.sleep(max(0.0, min(next(sleeps), deadline - time.monotonic())))
+        logger.warning(
+            "owner launch for thread %s deferred: its previous runtime is still present",
+            thread_key,
+        )
+        raise OwnerBusy()
+
     def _egress_class(self, workspace_repo: str | None, runner: RepoRunnerPool | None) -> str:
         """The chart's egress class for the daemon Pod: ``public``, or the
         allowlist of the repository's binding path (``repo-<sha256[:16]>``)."""
@@ -1960,6 +2773,14 @@ class SandboxSubstrate:
         if runner is None or not runner.egress or found is None:
             return "public"
         return "repo-" + hashlib.sha256(found[0].encode()).hexdigest()[:16]
+
+    def _claim_binds(self, handle: SandboxHandle) -> bool:
+        """Whether a route's claim still exists, is ready and names its sandbox."""
+
+        claim = self._k8s.get_claim(
+            handle.claim_name, request_timeout_seconds=_CONTROL_REQUEST_TIMEOUT_S
+        )
+        return claim is not None and claim.ready and claim.sandbox_name == handle.sandbox_name
 
     def _evict_stale(self, thread_key: str, record: RouteRecord) -> None:
         """Retire a route whose sandbox is gone: delete its claim (idempotent)
@@ -1979,12 +2800,13 @@ class SandboxSubstrate:
         last_unschedulable: str | None = None
         last_pod_name = claim_name
         sleeps = _poll_sleeps(self._config)
-        polled = False
+        poll_count = 0
+        saw_claim = False
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or (polled and remaining < _MIN_POLL_BUDGET_S):
+            if remaining <= 0 or (poll_count > 0 and remaining < _MIN_POLL_BUDGET_S):
                 break
-            polled = True
+            poll_count += 1
             try:
                 claim = self._k8s.get_claim(
                     claim_name,
@@ -1997,6 +2819,7 @@ class SandboxSubstrate:
                 logger.info("transient read of claim %s: %s", claim_name, exc)
                 claim = None
             if claim is not None:
+                saw_claim = True
                 last_pod_name = claim.sandbox_name or claim_name
                 last_quota_rejection = claim.quota_rejection
                 if claim.quota_rejection is not None:
@@ -2013,9 +2836,15 @@ class SandboxSubstrate:
                     last_ready_condition = (claim.ready_reason, claim.ready_message)
                 if claim.ready and claim.sandbox_name:
                     return claim.sandbox_name
-                if claim.quota_rejection is None:
-                    # The latest read wins: a pod placed after an early
-                    # Unschedulable is a slow start, not missing capacity.
+                if (
+                    claim.quota_rejection is None
+                    and poll_count >= 3
+                    and (poll_count - 3) % 4 == 0
+                ):
+                    # Skip the first two fast warm-bind ticks and sample every
+                    # fourth poll thereafter to cut apiserver Pod reads during
+                    # normal warm/cold binds. A final probe on timeout ensures
+                    # the latest pod state always decides UnschedulableClaimError.
                     # Cold-path pods carry the claim's name until the claim
                     # reports its sandbox (#3169).
                     last_unschedulable = self._k8s.pod_unschedulable(
@@ -2031,6 +2860,17 @@ class SandboxSubstrate:
             time.sleep(max(0.0, min(next(sleeps), deadline - time.monotonic())))
         if last_quota_rejection is not None:
             raise CapacityExhaustedError(last_quota_rejection)
+        if saw_claim:
+            # The latest read wins: a pod placed after an early Unschedulable
+            # is a slow start, not missing capacity. Reading once right at
+            # timeout also catches short-timeout claims that only polled once.
+            last_unschedulable = self._k8s.pod_unschedulable(
+                last_pod_name,
+                request_timeout_seconds=min(
+                    _CONTROL_REQUEST_TIMEOUT_S,
+                    max(_GONE_READ_TIMEOUT_S, deadline - time.monotonic()),
+                ),
+            )
         condition_detail = "no Ready condition was observed"
         if last_ready_condition is not None:
             reason, message = last_ready_condition

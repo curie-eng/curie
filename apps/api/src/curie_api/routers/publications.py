@@ -27,6 +27,7 @@ from curie_api.crud import lineages as crud_lineages
 from curie_api.crud import publication_queries as crud_publication_queries
 from curie_api.crud import publications as crud_publications
 from curie_api.crud import workspaces as crud_workspaces
+from curie_api.factory_maintenance_observer import repair_refusal
 from curie_api.schemas.publications import (
     PublicationContextMint,
     PublicationCreate,
@@ -39,13 +40,27 @@ from curie_api.schemas.publications import (
 )
 from curie_api.schemas.workspaces import RepositoryCredentialOut
 
-from .. import factory_ci, factory_progress
+from .. import (
+    factory_ci,
+    factory_decision_github,
+    factory_decisions_section,
+    factory_progress,
+    factory_publication_scope,
+    memory_rules_context,
+    requester_instruction_context,
+)
 from ..auth import (
-    require_api_key,
+    CallerTenantDep,
+    require_administrator,
     require_internal_worker_token,
 )
 from ..config import get_settings
 from ..deps import SessionDep
+from ..factory_comment_text import (
+    append_github_ask_line,
+    end_trailing_decisions,
+    without_trailing_blank_lines,
+)
 from ..factory_rediscovery import issue_marker, publishing_code_host
 from ..forges.config import RepositoryBindingConfig
 from ..forges.errors import ForgeError, NotFound, Unauthorized, Unavailable
@@ -58,8 +73,10 @@ from ..forges.types import (
     RepositoryRef,
     TrackerIssueRef,
 )
+from ..identity.http_approval import identity_runtime
 from ..models import (
     ExecutionRequest,
+    FactoryMaintenanceAdmission,
     Publication,
     PublicationReviewReservation,
     ThreadPublicationLineage,
@@ -88,6 +105,7 @@ from ..publication_verification import (
     VerifiedPublicationCommit,
     forge_failure,
     publication_base_ref,
+    publication_revision_ids,
     verify_publication_commit,
 )
 from ..repository_access import (
@@ -156,6 +174,20 @@ async def _closing_reference(
         raise unavailable from None
     try:
         reference: str = await tracker.closing_reference(item.tracker_issue, item.repository)
+    except NotFound:
+        locked = await lifecycle.lock_work_item(session, item.id)
+        if locked is not None:
+            await lifecycle.request_cancellation(
+                session,
+                work_item_id=locked.id,
+                expected_work_item_version=locked.version,
+                cause="issue_deleted",
+            )
+            await session.commit()
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "publication.issue_deleted", "message": "the tracker issue no longer exists"},
+        ) from None
     except ForgeError:
         raise unavailable from None
     return reference, item.tracker_issue
@@ -185,13 +217,15 @@ async def _work_item_policy(
 router = APIRouter(
     prefix="/publications",
     tags=["publications"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 internal_router = APIRouter(prefix="/v1/internal/publications", tags=["internal-publications"])
 
 # Code host reasons for a pull request whose facts do not match the request.
 _INVALID_PULL_REASONS = frozenset({"malformed_response", "pull_request_mismatch"})
 _FULL_COMMIT_SHA = re.compile(r"[0-9a-fA-F]{40}")
+# A running request past its lease or deadline; visible to the worker, not retried.
+WORK_ITEM_AUTHORITY_EXPIRED = "publication.work_item_authority_expired"
 _GITHUB_UNAVAILABLE_DETAIL = {
     "code": "publication.github_unavailable",
     "message": (
@@ -448,6 +482,29 @@ async def _refresh_publication_lineage(
     return lineage
 
 
+async def _github_publication_mention(
+    request: Request, session: AsyncSession, work_item_request_id: uuid.UUID
+) -> str | None:
+    """The GitHub tracker's mention for this request, or None for any other kind."""
+
+    execution = await session.get(ExecutionRequest, work_item_request_id)
+    if execution is None:
+        return None
+    work_item = await session.get(WorkItem, execution.work_item_id)
+    if work_item is None or work_item.tracker_kind != GITHUB:
+        return None
+    registry = getattr(request.app.state, "forges", None)
+    if registry is None:
+        return None
+    tracker = registry.github_tracker()
+    if tracker is None:
+        return None
+    mention = tracker.config.mention
+    if not isinstance(mention, str) or not mention.strip():
+        return None
+    return mention
+
+
 @internal_router.post(
     "",
     response_model=PublicationOut,
@@ -460,6 +517,17 @@ async def create_publication(
     session: SessionDep,
     response: Response,
 ) -> PublicationOut:
+    # #5798: only the platform writes the learned rules line. Refused before any
+    # other work, so a patch problem never masks the reserved line.
+    if memory_rules_context.carries_annotation(data.body):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "publication.learned_rules_annotation_reserved",
+                "message": "a line starting with 'Learned rules:' is written only "
+                "by the platform; remove it and publish again",
+            },
+        )
     try:
         patch = data.decoded_patch()
     except ValueError as exc:
@@ -472,9 +540,25 @@ async def create_publication(
             f"publication patch exceeds the {patch_limit_bytes}-byte limit",
         )
     traceparent = canonicalize_traceparent(request.headers.get(TRACEPARENT_STREAM_FIELD))
+    # ADR 0278 section 6: only the platform writes the requester annotation.
+    if requester_instruction_context.carries_annotation(data.body):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "publication.requester_annotation_reserved",
+                "message": "a line starting with 'Requester preferences:' is written only "
+                "by the platform; remove it and publish again",
+            },
+        )
 
     if data.work_item_request_id is not None:
         work_item_request_id = data.work_item_request_id
+        # Everything the platform adds below follows the agent's text. Close a
+        # trailing Decisions section first so none of it joins that section.
+        folded = factory_decisions_section.fold_decisions_section(data.body or "")
+        sectioned = end_trailing_decisions(folded)
+        if sectioned != (data.body or ""):
+            data = data.model_copy(update={"body": sectioned})
         prior_paths = (
             await session.scalars(
                 select(Publication.changed_paths).where(
@@ -499,7 +583,7 @@ async def create_publication(
         if factory_ci.python_paths(changed_paths):
             try:
                 observations = await factory_progress.read_verification_observations(
-                    session, data.work_item_request_id
+                    session, work_item_request_id
                 )
             except ValueError as exc:
                 raise HTTPException(
@@ -562,7 +646,7 @@ async def create_publication(
             body = data.body or ""
             missing = [statement for statement in statements if statement not in body]
             if missing:
-                body = f"{body.rstrip()}\n\n{'\n'.join(missing)}"
+                body = f"{without_trailing_blank_lines(body)}\n\n{'\n'.join(missing)}"
                 data = data.model_copy(update={"body": body})
         # Every factory pull request body references its ticket (#4358 plan D7),
         # in the tracker's own form; a body that already carries it is kept.
@@ -576,13 +660,53 @@ async def create_publication(
                 body = f"{body}\n\n{reference}" if body else reference
             marker = issue_marker(issue)
             if marker not in (line.strip() for line in body.splitlines()):
-                body = f"{body.rstrip()}\n\n{marker}"
+                body = f"{without_trailing_blank_lines(body)}\n\n{marker}"
             if body != data.body:
                 data = data.model_copy(update={"body": body})
+        # The ask line sits immediately before the ADR 0278 evidence line, which
+        # stays last. With no applied selection the ask line is last. GitHub only.
+        mention = await _github_publication_mention(request, session, work_item_request_id)
+        if mention is not None:
+            asked = append_github_ask_line(data.body or "", mention, "pull_request")
+            if asked != (data.body or ""):
+                data = data.model_copy(update={"body": asked})
+        # Last, from the acknowledged execution record (ADR 0278 section 6), and
+        # before the publication contract is captured below.
+        digest = await requester_instruction_context.applied_digest(session, work_item_request_id)
+        if digest is not None:
+            annotated = requester_instruction_context.annotate(data.body or "", digest)
+            data = data.model_copy(update={"body": annotated})
+        # The learned rules line (#5798), from the same acknowledged record, goes
+        # immediately before the requester line, which stays last.
+        applied = await memory_rules_context.applied_rules(session, work_item_request_id)
+        if applied is not None:
+            annotated = memory_rules_context.annotate(data.body or "", applied)
+            data = data.model_copy(update={"body": annotated})
 
     async def metadata_check() -> None:
+        refusal = await repair_refusal(
+            session, data.work_item_request_id, settings, request.app.state.http_client, record=True
+        )
+        if refusal:
+            await session.commit()
+            raise crud_errors.PublicationLineageConflict(
+                refusal, "Maintenance publication authority changed."
+            )
         if patch:
             return
+        if (
+            data.work_item_request_id is not None
+            and await session.scalar(
+                select(FactoryMaintenanceAdmission.id).where(
+                    FactoryMaintenanceAdmission.repair_request_id == data.work_item_request_id
+                )
+            )
+            is not None
+        ):
+            raise crud_errors.PublicationLineageConflict(
+                "publication.repair_patch_required",
+                "A maintenance repair must publish a new commit.",
+            )
         if (
             data.work_item_request_id is None
             or data.work_item_runtime_epoch is None
@@ -642,6 +766,17 @@ async def create_publication(
                 "neither files nor pull request metadata changed",
             )
 
+    async def record_scope(agent_id: uuid.UUID, conversation_id: str) -> None:
+        await factory_publication_scope.record_scope_verdict(
+            request.app.state.sessionmaker,
+            settings,
+            request.app.state.http_client,
+            data,
+            patch,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+        )
+
     try:
         publication, created = await crud_publications.create_publication(
             session,
@@ -649,7 +784,41 @@ async def create_publication(
             patch=patch,
             metadata_check=metadata_check,
             traceparent=traceparent,
+            identity_runtime=identity_runtime(request.app.state),
+            record_scope=record_scope if data.validated_changes is not None else None,
         )
+    except factory_publication_scope.ScopeDecisionRequired as exc:
+        await session.rollback()
+        if exc.created:
+            try:
+                await factory_decision_github.publish_decision(
+                    request.app.state.sessionmaker,
+                    settings,
+                    request.app.state.http_client,
+                    exc.view.id,
+                )
+            except Exception as error:  # noqa: BLE001 - delivery is reconciled later
+                logger.info(
+                    "factory decision comment left for reconciliation decision=%s reason=%s",
+                    exc.view.id,
+                    type(error).__name__,
+                )
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": factory_publication_scope.DECISION_REQUIRED,
+                "message": f"A factory decision is required for this patch ({exc.view.reference}).",
+            },
+        ) from exc
+    except factory_publication_scope.ScopeUnavailable as exc:
+        await session.rollback()
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            {
+                "code": "publication.scope_unavailable",
+                "message": "The scope of this patch could not be verified.",
+            },
+        ) from exc
     except PublicationPrecheckRefused as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -668,6 +837,14 @@ async def create_publication(
         ) from exc
     except crud_errors.PublicationReplayConflict as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
+    except crud_errors.PublicationAuthorityExpired as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": WORK_ITEM_AUTHORITY_EXPIRED,
+                "message": "the running work item request no longer has publication authority",
+            },
+        ) from exc
     except crud_errors.PublicationLineageConflict as exc:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -710,8 +887,52 @@ async def get_publication_lineage(
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from exc
     if lineage is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "publication lineage not found")
+    lineage = await _retire_abandoned_readmit_lineage(request, session, lineage)
+    if lineage is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "publication lineage not found")
     lineage = await _refresh_publication_lineage(request, session, lineage)
     return await _publication_lineage_out(session, lineage)
+
+
+async def _retire_abandoned_readmit_lineage(
+    request: Request,
+    session: SessionDep,
+    lineage: ThreadPublicationLineage,
+) -> ThreadPublicationLineage | None:
+    """Retire a never-pushed failed-execution lineage before a re-admitted
+    run reads it (#4948).
+
+    A first publication that failed before any push leaves an open headless
+    lineage pinned at the run's starting base, and the re-admitted run would
+    otherwise prepare its workspace there instead of at the WorkItem's
+    re-admit base. When the lineage's only publications are the failed prior
+    executions of one live WorkItem, the lineage is closed and the caller
+    answers absent, so the next publication opens a fresh lineage at the new
+    base.
+
+    Remote branch absence is established through the production CodeHost port
+    first: null database fields alone never prove no push, a branch that
+    exists remotely although no push was recorded is preserved, and any
+    unavailable or unauthorized read fails closed, keeping the lineage and
+    its pin exactly as they were. Returns the lineage row to answer with, or
+    None when the lineage is now absent.
+    """
+
+    if not await crud_lineages.readmit_retirement_eligible(session, lineage):
+        return lineage
+    settings = get_settings()
+    repository = await lineage_repository(session, settings, lineage)
+    code_host = publishing_code_host(settings, request.app.state.http_client, repository)
+    try:
+        remote_head = await code_host.branch_head(repository, lineage.branch)
+    except ForgeError:
+        # Unavailable, unauthorized, or an upstream failure never proves the
+        # branch is absent; the lineage keeps pinning as before.
+        return lineage
+    if remote_head is not None:
+        # Pushed but unrecorded: the remote branch outranks the local record.
+        return lineage
+    return await crud_lineages.retire_abandoned_headless_lineage(session, lineage)
 
 
 async def _verified_identity(
@@ -766,12 +987,18 @@ async def advance_publication_lineage(
 ) -> PublicationLineageOut:
     settings = get_settings()
     try:
-        publication = await crud_publication_queries.get_publication(session, publication_id)
+        publication = await crud_publication_queries.get_publication(
+            session, publication_id, tenant_id=None
+        )
         if publication is None or publication.lineage is None:
             raise LookupError("publication lineage not found")
         identity = await _verified_identity(request, session, publication, data)
         first_parent_proof: VerifiedPublicationCommit | None = None
-        if publication.lineage.head_sha is None or publication.lineage.pr_number is None:
+        if (
+            publication.lineage.head_sha is None
+            or publication.lineage.pr_number is None
+            or publication.publication_mode == "base_conflict_merge"
+        ):
             repository = await lineage_repository(session, settings, publication.lineage)
             code_host = publishing_code_host(settings, request.app.state.http_client, repository)
             base_branch = await publication_base_ref(session, code_host, publication, repository)
@@ -781,6 +1008,7 @@ async def advance_publication_lineage(
                 publication,
                 commit_sha=data.head_sha,
                 base_branch=base_branch,
+                revision_ids=publication_revision_ids(publication),
             )
         lineage = await crud_lineages.advance_publication_lineage(
             session,
@@ -867,14 +1095,22 @@ async def _replay_held_review_feedback(request: Request, lineage: ThreadPublicat
 
 
 @router.get("", response_model=list[PublicationOut])
-async def list_publications(session: SessionDep, limit: int = 100) -> list[PublicationOut]:
-    rows = await crud_publication_queries.list_publications(session, limit=min(max(limit, 1), 200))
+async def list_publications(
+    session: SessionDep, tenant_id: CallerTenantDep, limit: int = 100
+) -> list[PublicationOut]:
+    rows = await crud_publication_queries.list_publications(
+        session, limit=min(max(limit, 1), 200), tenant_id=tenant_id
+    )
     return [PublicationOut.model_validate(row) for row in rows]
 
 
 @router.get("/{publication_id}", response_model=PublicationOut)
-async def get_publication(publication_id: uuid.UUID, session: SessionDep) -> PublicationOut:
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+async def get_publication(
+    publication_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
+) -> PublicationOut:
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=tenant_id
+    )
     if publication is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "publication not found")
     return PublicationOut.model_validate(publication)
@@ -911,7 +1147,9 @@ async def redeem_publication_credential(
     response: Response,
 ) -> RepositoryCredentialOut:
     response.headers["Cache-Control"] = "no-store"
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=None
+    )
     repo = publication.repo_full_name if publication is not None else None
     deployment_id = publication.deployment_id if publication is not None else None
 
@@ -946,8 +1184,10 @@ async def redeem_publication_credential(
             status.HTTP_409_CONFLICT,
             "publication must be approved before a write credential can be redeemed",
         )
-    deployment = await crud_deployments.get_deployment(session, publication.deployment_id)
-    approval = await crud_approvals.get_approval(session, publication.approval_id)
+    deployment = await crud_deployments.get_deployment(
+        session, publication.deployment_id, tenant_id=None
+    )
+    approval = await crud_approvals.get_approval(session, publication.approval_id, tenant_id=None)
     if deployment is None or approval is None:
         await refused(status.HTTP_409_CONFLICT, "publication workspace binding is absent")
     assert deployment is not None and approval is not None
@@ -990,7 +1230,19 @@ async def redeem_publication_credential(
             status.HTTP_403_FORBIDDEN,
             "publication repository is no longer authorized for this thread",
         )
-    agent = await crud_agents.get_agent(session, deployment.agent_id)
+    maintenance_refusal = await repair_refusal(
+        session,
+        publication.execution_request_id,
+        settings,
+        request.app.state.http_client,
+        record=True,
+    )
+    if maintenance_refusal:
+        await refused(
+            status.HTTP_409_CONFLICT,
+            {"code": maintenance_refusal, "message": "Maintenance publication authority changed."},
+        )
+    agent = await crud_agents.get_agent(session, deployment.agent_id, tenant_id=None)
     if not policy_still_authorizes(agent, approval):
         await refused(
             status.HTTP_409_CONFLICT,

@@ -25,12 +25,14 @@ import asyncio
 import time
 import uuid
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from typing import Protocol
 
 from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
 from redis.asyncio import Redis
+
+from .cancel_join import join_cancelled
 
 # ASCII RS: consumer names are hostname-pid and do not contain this.
 _OWNER_SEP = "\x1e"
@@ -115,6 +117,12 @@ class LockLease:
         self.key = key
         self.token = token
         self._lost = False
+
+    @property
+    def lost(self) -> bool:
+        """True once a renewal or fence found the token gone; never resets."""
+
+        return self._lost
 
     def mark_lost(self) -> None:
         self._lost = True
@@ -270,6 +278,14 @@ class ThreadLock:
         finally:
             self._held_tokens.discard(token)
 
+    async def _release_owned(self, key: str, token: str) -> bool:
+        """Atomically verify token ownership and delete the lock in one Lua RTT."""
+        try:
+            released = await self._redis.eval(_RELEASE_LUA, 1, key, token)
+            return bool(released)
+        finally:
+            self._held_tokens.discard(token)
+
     async def _renew(self, key: str, token: str) -> bool:
         renewed = await self._redis.eval(_RENEW_LUA, 1, key, token, self._ttl_ms)
         return bool(renewed)
@@ -299,10 +315,24 @@ class ThreadLock:
             raise
         finally:
             renewer.cancel()
-            with suppress(asyncio.CancelledError):
-                await renewer
+            cancelled_while_stopping = await join_cancelled(renewer)
             try:
-                if not body_failed:
-                    await lease.ensure_owned()
+                if body_failed:
+                    await self.release(key, token)
+                elif lease.lost:
+                    await self.release(key, token)
+                    raise LockLeaseLost(key)
+                else:
+                    try:
+                        released = await self._release_owned(key, token)
+                    except Exception as exc:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key) from exc
+                    if not released:
+                        lease.mark_lost()
+                        raise LockLeaseLost(key)
             finally:
-                await self.release(key, token)
+                # The lock is released first, then the cancellation that
+                # arrived while the renewer was stopping goes on its way.
+                if cancelled_while_stopping is not None:
+                    raise cancelled_while_stopping

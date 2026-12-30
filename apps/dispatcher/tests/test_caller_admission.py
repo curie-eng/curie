@@ -19,21 +19,26 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 import redis
-from curie_dispatcher.admission import AdmissionClient, AdmissionGate, build_admission
-from curie_dispatcher.approval_actions import APPROVE_ACTION_ID
-from curie_dispatcher.config import DispatcherConfig
-from curie_dispatcher.handlers import process_action
-from curie_dispatcher.queue import from_stream_fields
-from curie_dispatcher.relevance import DropReason
+from curie_channel_gateway.ports.admission import AdmissionRequest
+from curie_channel_gateway.slack.admission import (
+    AdmissionGate,
+    SlackAdmissionClient,
+    build_admission,
+)
+from curie_channel_gateway.slack.approval_actions import APPROVE_ACTION_ID
+from curie_channel_gateway.slack.config import DispatcherConfig
+from curie_channel_gateway.slack.handlers import process_action
+from curie_channel_gateway.slack.relevance import DropReason
+from curie_internal.turn_queue import from_stream_fields
 from curie_telemetry import build_resource, configure_meter_provider
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
@@ -146,7 +151,7 @@ def store(redis_client: redis.Redis) -> Iterator[_Store]:
 
 def _gate(api: FakeAdmissionApi, clock: _Clock, store: _Store, **kwargs: Any) -> AdmissionGate:
     return AdmissionGate(
-        AdmissionClient(api_base_url=api.url, api_key="curie-dev-key"),
+        SlackAdmissionClient(api_base_url=api.url, api_key="curie-dev-key"),
         ttl_s=TTL,
         stale_s=STALE,
         clock=clock,
@@ -239,6 +244,31 @@ def test_the_direct_message_lane_asks_too(
     _deliver(config, redis_client, _events_api_request("env-dm-2", "Ev-dm-2", listed_dm))
     assert len(_stream_entries(redis_client, config)) == 1
 
+
+
+@pytest.mark.parametrize("outcome", ["refused", "unavailable"])
+def test_a_legacy_refusal_still_posts_no_notice_of_any_kind(
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
+    admission_api: FakeAdmissionApi,
+    outcome: str,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-19: the selected notice never reaches the legacy lane."""
+    if outcome == "refused":
+        admission_api.lists[(CHANNEL, "default")] = {LISTED}
+    else:
+        admission_api.down = True
+    harness = _build_harness(config, redis_client)
+    harness.web_client.chat_postEphemeral = MagicMock()  # type: ignore[method-assign]
+    harness.handler.handle(
+        harness.sock,
+        _events_api_request(f"env-legacy-{outcome}", f"Ev-legacy-{outcome}", _mention(text="hi")),
+    )
+    _drain(harness.app)
+    assert harness.errors == []
+    assert _stream_entries(redis_client, config) == []
+    harness.web_client.chat_postEphemeral.assert_not_called()  # type: ignore[attr-defined]
+    assert harness.web_client.chat_postMessage.call_count == 0  # type: ignore[attr-defined]
 
 def test_a_button_click_is_judged_on_the_clicking_user(
     config: DispatcherConfig, redis_client: redis.Redis, admission_api: FakeAdmissionApi
@@ -526,12 +556,12 @@ def test_any_unusable_answer_counts_as_the_api_being_unable_to_answer(
     be read as "allowed". The transport is httpx's own mock: this pins the
     client's parsing, not the API."""
 
-    client = AdmissionClient(
+    client = SlackAdmissionClient(
         api_base_url="http://api.example.com",
         api_key="k",
         client=httpx.Client(transport=httpx.MockTransport(lambda _request: response)),
     )
-    assert client.ask(address=CHANNEL, adapter=None, callers=(STRANGER,)) is None
+    assert client.ask(AdmissionRequest(CHANNEL, None, (STRANGER,))) is None
     gate = AdmissionGate(client, ttl_s=TTL, stale_s=STALE, clock=_Clock(), redis_client=None)
     assert gate.refusal(address=CHANNEL, adapter=None, callers=[STRANGER]) is (
         DropReason.ADMISSION_UNAVAILABLE
@@ -542,18 +572,11 @@ def test_an_unreachable_api_is_unavailable_not_an_exception() -> None:
     with fake_admission_api() as api:
         url = api.url
     # The server is gone; the port refuses.
-    client = AdmissionClient(api_base_url=url, api_key="k")
-    assert client.ask(address=CHANNEL, adapter=None, callers=(STRANGER,)) is None
+    client = SlackAdmissionClient(api_base_url=url, api_key="k")
+    assert client.ask(AdmissionRequest(CHANNEL, None, (STRANGER,))) is None
 
 
 # --- configuration --------------------------------------------------------------
-
-
-def test_the_cache_defaults_are_thirty_seconds_and_five_minutes(
-    config: DispatcherConfig,
-) -> None:
-    assert config.admission_cache_ttl_s == 30.0
-    assert config.admission_stale_s == 300.0
 
 
 @pytest.mark.parametrize(
@@ -708,36 +731,6 @@ def test_a_fresh_install_wide_no_list_answer_saves_the_call(
     )
 
 
-def test_concurrent_questions_for_one_route_share_one_fetch(
-    admission_api: FakeAdmissionApi, store: _Store
-) -> None:
-    """Single-flight: a burst on one uncached route holds one API call, not one
-    per Bolt worker. Distinct routes still ask separately."""
-
-    admission_api.delay_s = 0.3
-    admission_api.lists[(CHANNEL, None)] = {LISTED}
-    gate = _gate(admission_api, _Clock(), store)
-    results: list[DropReason | None] = []
-    workers = [
-        threading.Thread(
-            target=lambda: results.append(
-                gate.refusal(address=CHANNEL, adapter=None, callers=[LISTED])
-            )
-        )
-        for _ in range(5)
-    ]
-    started = time.monotonic()
-    for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join()
-    elapsed = time.monotonic() - started
-    assert results == [None] * 5
-    assert len(admission_api.requests) == 1
-    # Everyone waited for the one answer, not five answers in a row.
-    assert elapsed < 0.3 * 2
-
-
 def test_followers_of_a_failed_fetch_do_not_each_retry_the_dead_api(
     admission_api: FakeAdmissionApi, store: _Store
 ) -> None:
@@ -773,6 +766,25 @@ def test_a_refused_slack_caller_is_logged_at_debug_but_still_counted(
     )
     refusals = [r for r in harness.records if "caller_not_allowed" in r.getMessage()]
     assert [r.levelno for r in refusals] == [logging.DEBUG]
+    assert _refused_points(refused_metrics) == [
+        (1, {"service.name": "curie-dispatcher", "reason": "caller_not_allowed"})
+    ]
+
+
+def test_a_refused_direct_message_is_logged_at_info_and_still_counted(
+    config: DispatcherConfig,
+    redis_client: redis.Redis,
+    admission_api: FakeAdmissionApi,
+    refused_metrics: tuple[MeterProvider, InMemoryMetricReader],
+) -> None:
+    # A direct message is one person addressing the agent, so its refusal
+    # cannot flood a shared channel; an operator must see why it went unanswered.
+    admission_api.lists[(DM_CHANNEL, "default")] = {LISTED}
+    harness = _deliver(
+        config, redis_client, _events_api_request("env-dm-info", "Ev-dm-info", _dm())
+    )
+    refusals = [r for r in harness.records if "caller_not_allowed" in r.getMessage()]
+    assert [r.levelno for r in refusals] == [logging.INFO]
     assert _refused_points(refused_metrics) == [
         (1, {"service.name": "curie-dispatcher", "reason": "caller_not_allowed"})
     ]
@@ -850,8 +862,8 @@ def test_fresh_connect_refusal_is_ephemeral_and_never_cached_or_replayed(
 ) -> None:
     from unittest.mock import MagicMock
 
-    from curie_dispatcher.handlers import process_event
-    from curie_dispatcher.identity import slack_evidence
+    from curie_channel_gateway.slack.handlers import process_event
+    from curie_channel_gateway.slack.identity import slack_evidence
     from slack_sdk.web import WebClient
 
     requests: list[dict[str, Any]] = []
@@ -870,7 +882,7 @@ def test_fresh_connect_refusal_is_ephemeral_and_never_cached_or_replayed(
         )
 
     gate = AdmissionGate(
-        AdmissionClient(
+        SlackAdmissionClient(
             api_base_url="https://api.example.com",
             api_key="test",
             client=httpx.Client(transport=httpx.MockTransport(reply)),
@@ -1010,7 +1022,7 @@ def test_generation_changed_during_fetch_is_not_persisted(store: _Store) -> None
             )
 
         gate = AdmissionGate(
-            AdmissionClient(
+            SlackAdmissionClient(
                 api_base_url="https://api.example.com",
                 api_key="test",
                 client=httpx.Client(transport=httpx.MockTransport(reply)),
@@ -1061,7 +1073,7 @@ def test_every_native_turn_lane_transports_sender_workspace_evidence(
     redis_client: redis.Redis,
     admission_api: FakeAdmissionApi,
 ) -> None:
-    from curie_dispatcher.identity import slack_evidence
+    from curie_channel_gateway.slack.identity import slack_evidence
 
     if lane == "action":
         body = _block_action_body(

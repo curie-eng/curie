@@ -211,6 +211,10 @@ priorityClasses:
 # ---------------------------------------------------------------------------
 langfuse:
   deploy: true
+  # Set disabled: true alongside deploy: false (and an empty host) to run
+  # without Langfuse at all (no Langfuse pods, empty LANGFUSE_HOST on api and
+  # worker). Conflicts with deploy: true or a non-empty host.
+  disabled: false
   # Langfuse writes every ingested event to <rustfs.bucket>/events/ and never
   # deletes it after ingest; ClickHouse keeps the trace. Each trace costs about
   # three inodes on the RustFS volume, and on a long-lived install those
@@ -379,7 +383,7 @@ langfuse:
     # Probe cadences. Liveness must outlast readiness: this replicas:1 +
     # Recreate Deployment runs Prisma/ClickHouse boot migrations at container
     # start, and init containers do NOT re-run on a liveness restart. Cutoffs:
-    # readiness 310s, liveness 370s. Formula/rationale: ci/probe-window-assertions.sh header.
+    # readiness 310s, liveness 370s. Formula/rationale: ci/policy/engine.py (P3).
     readinessProbe:
       initialDelaySeconds: 20
       periodSeconds: 10
@@ -424,7 +428,7 @@ langfuse:
     # Probe cadences, deliberately equal to langfuse.web's above: same boot
     # migrations, same replicas:1 + Recreate constraint, cadence kept equal to
     # web's. Cutoffs: readiness 310s, liveness 370s. Formula/rationale:
-    # ci/probe-window-assertions.sh header.
+    # ci/policy/engine.py (P3).
     readinessProbe:
       initialDelaySeconds: 20
       periodSeconds: 10
@@ -495,7 +499,7 @@ postgres:
   # Probe cadences. Liveness MUST outlast readiness here because `pg_isready`
   # returns non-zero for the whole of WAL recovery after an unclean stop, and a
   # restart re-enters the same recovery. Cutoffs: readiness 60s, liveness 310s.
-  # Formula/rationale: ci/probe-window-assertions.sh header.
+  # Formula/rationale: ci/policy/engine.py (P3).
   readinessProbe:
     initialDelaySeconds: 5
     periodSeconds: 5
@@ -782,6 +786,37 @@ connectorCaller:
   existingSecret: ""
   signingKeyKey: signingKey
   verifyKeyKey: verifyKey
+
+# An operator-named ServiceAccount for one agent's hosted connector. Without an
+# entry a connector pod runs as the namespace's `default` ServiceAccount. A
+# connector that authenticates to a cloud provider through workload identity
+# federation (its projected ServiceAccount token is exchanged with the cloud's
+# token service) should run as its own ServiceAccount, so no other pod in the
+# namespace shares that cloud identity.
+#
+# Each entry names an agent, one of its hosted connectors as connectors.yaml
+# declares it, and the ServiceAccount its Deployment runs as. The API renders
+# `serviceAccountName` into that connector's pod template and nothing else
+# changes. The mapping lives here, not in the bundle, so a bundle can never
+# pick another agent's ServiceAccount or a Curie component's own.
+#
+# Curie does not create the ServiceAccount and grants the worker nothing new:
+# create it in the release namespace, with its cloud federation, before you
+# deploy. A missing one leaves the connector unable to start a pod. Whether its
+# token is mounted is the ServiceAccount's own automountServiceAccountToken.
+# An entry for an undeclared or remote connector renders nothing.
+#
+# connectorServiceAccounts:
+#   - agent: acme-bot
+#     connector: storage
+#     serviceAccountName: acme-bot-storage
+connectorServiceAccounts: []
+
+# Cluster-wide workload proof requirement for hosted connectors (ADR 0297 Run 2a).
+# When true, the API renders proof_required to both the caller proxy and the
+# connector server for every hosted connector, and requires workload proofs on
+# exchange. Individual connectors may also opt in via PUT /agents/{id}/connectors/{name}.
+connectorProofRequired: false
 
 # The connector action executor (ACTION-EXECUTOR-1). One switch, rendered as
 # CURIE_ACTION_EXECUTOR_ENABLED into both the API and the worker so the two can
@@ -1140,9 +1175,11 @@ otelCollector:
   # sending queue. The chart rejects an exporter that omits either protection.
   extraExporters: {}
   # @spec charts/curie/README.md: Optional trace processors.
-  # Additional Collector processor definitions. Select IDs for traces below;
-  # selected processors run after memory_limiter and before batch. Built-in
-  # names are reserved and both keys default to no change in any pipeline.
+  # Additional Collector processor definitions. Select IDs for the trace
+  # pipelines below. Selected processors run after memory_limiter and before
+  # batch on traces/langfuse and, when it renders, on traces. The built-in
+  # filter/langfuse_platform_noise runs after those IDs and before batch on
+  # traces/langfuse only. Built-in names are reserved.
   extraProcessors: {}
   extraTracePipelineProcessors: []
   # Only awsemf exporters may bypass exporterhelper validation on contrib
@@ -1150,8 +1187,11 @@ otelCollector:
   # exporter and checked Collector version. Other network exporters retain
   # the bounded retry and queue requirements.
   exportersWithoutExporterHelper: {}
-  # Exporter names appended in order to the traces pipeline. Each name must
-  # identify an exporter configured above or in extraExporters.
+  # Exporter names for the unfiltered traces pipeline, in order, after debug
+  # when that exporter is enabled. The pipeline renders only when this list is
+  # non-empty or debugExporter is enabled. It does not export to Langfuse and
+  # does not run filter/langfuse_platform_noise. Each name must identify an
+  # exporter configured above or in extraExporters.
   extraPipelineExporters: []
   # Signal-specific exporter lists for the logs and metrics pipelines. Until
   # #1765 supplies their production backends, these pipelines retain nop
@@ -1290,18 +1330,61 @@ codeHostTrust:
     configMapRef:
       name: ""
       key: ca.crt
+# Personal Claude enrollment (#5377). Empty leaves the feature off: no RBAC,
+# no env, and the owner API answers 503 `custody_unconfigured`. Set it to the
+# name of a DEDICATED namespace you create yourself (the chart never creates
+# it). The API gets Secret create, get, list and delete there, and the worker
+# gets Secret get only, both through Roles in that namespace. The namespace must
+# be dedicated because Secret get and list cannot be scoped by label. It must
+# differ from the release namespace (the chart refuses an equal value), and
+# changing it requires every user to reconnect. See docs/operations.md,
+# "Personal Claude enrollment".
+personalClaude:
+  grantNamespace: ""
+# Console origin for the rejected Claude plan direct message (#5720). Empty
+# omits the reconnect button. Set it to the console's absolute http(s) origin;
+# the button goes to <origin>/settings/claude-plan.
+console:
+  origin: ""
 # ---------------------------------------------------------------------------
 # The factory (#4397) as CURIE_FORGES; `curie cluster factory` writes it.
 # A credential names its Secret: existingSecret, existingSecretKey.
 factory:
   enabled: false
+  maintenanceRepairEnabled: false
+  # Mount ggml-base.en.bin for the API recognizer. Message intake requires a source adapter.
+  voiceModelClaim: ""
+  githubAppClientId: ""
+  githubAppClientSecretExistingSecret: ""
+  githubAppClientSecretExistingSecretKey: clientSecret
   intake: poll  # or webhook
+  # Model auth mode for the whole installation (ADR 0268): service (the
+  # default) admits new WorkItems on the installation's model credential;
+  # personal admits each new one on its owner's enrolled personal Claude
+  # subscription and needs the Kubernetes sandbox substrate. An execution
+  # request already created keeps the mode it recorded. Rendered as FACTORY_MODEL_AUTH_MODE
+  # into both the api and the worker, which must agree; set it here (or with
+  # `curie cluster factory --model-auth-mode`), never through extraEnv.
+  modelAuthMode: service
+  baseLabelSettleSeconds: 60
+  # Requester coding instructions (ADR 0278): admission pins each requester's
+  # stored document and the worker delivers it to the implementer. false makes
+  # new WorkItems record explicit absence; a pinned WorkItem keeps its pin.
+  requesterCodingInstructions:
+    apply: true
   cardBaseUrl: ""
   ciWaitSeconds: 3600
   codeHosts: []
   trackers: []
   bindings: []
   sandboxEgress: {}
+  # Minimum remaining model credit, in USD, for a sufficient model credit fact.
+  # The worker reads the provider with its own credential and records only the
+  # comparison. Zero still reads the provider and treats an accepted key as
+  # sufficient. A negative value is refused.
+  # A labeled GitHub ticket waits while the current fact is insufficient.
+  admission:
+    minModelCreditUsd: 10
   # Per-run Docker daemons (ADR 0217). Read only when a bindings[].repos[]
   # entry with a runner block sets docker.enabled: true and worker.deploy is
   # true; otherwise templates/docker-daemon.yaml renders nothing. See the
@@ -1358,6 +1441,45 @@ factory:
 # ---------------------------------------------------------------------------
 api:
   deploy: true
+  # ADR 0297 connector proof signing keys. Each purpose uses a dedicated
+  # Secret in the release namespace, mounted read-only by the API container.
+  # With no existingSecret, Helm generates a key and preserves it on upgrade.
+  # Helm includes chart-generated private key bytes in its release record.
+  # Supply both existing Secrets from the first install to keep private key
+  # bytes out of that record. Earlier Helm revisions retain generated keys.
+  # Each referenced entry is a JSON object with active_private_key_pem
+  # (an Ed25519 PKCS#8 PEM) and overlap_public_keys (an array of unpadded
+  # base64url Ed25519 public keys, empty at first install).
+  # For rotation, add the next public key to the overlap array first. Update
+  # every pinned receiver and wait a full 60-second cache interval after
+  # every API replica serves both keys. Switch the active PEM and keep the
+  # old public key in the overlap array for 305 seconds (workload) or 65
+  # seconds (approval) after all replicas stop signing with it.
+  # Publish each key once and keep the two purposes disjoint. A duplicate
+  # key ID in either keyset or across purposes disables both JWKS endpoints
+  # and both signers until the duplicate is removed. Requests receive 503.
+  # With worker.connectorReconciler.enabled, a compromised worker can read
+  # these keys via its namespace-wide Secret and Deployment privileges.
+  # Worker isolation is a follow-up. Connector proofs defend against direct
+  # callers and compromised sandboxes or connector implementations.
+  connectorProofKeys:
+    workload:
+      existingSecret: ""
+      existingSecretKey: keyset.json
+    approval:
+      existingSecret: ""
+      existingSecretKey: keyset.json
+  # Internal HTTPS listener serving the connector proof JWKS and exchange
+  # endpoints (ADR 0297 Run 2a). By default the chart generates a self-signed
+  # CA + API server cert in `<fullname>-api-connector-proof-tls` (mounted ONLY
+  # in the API) and publishes only `ca.crt` in `<fullname>-connector-proof-ca`
+  # (mounted in hosted connector pods). Supplying `existingSecret` requires
+  # `caConfigMapName` so connector pods never mount the private TLS key.
+  connectorProofTls:
+    port: 8443
+    existingSecret: ""
+    caConfigMapName: ""
+    caConfigMapKey: ca.crt
   # Runner sandbox egress to an external API endpoint (#2317, #2367). Rail 1
   # is fail-closed. The in-chart runner-allow-api policy selects this
   # release's api pod, so it does not cover a host the runner actually dials.
@@ -1439,10 +1561,27 @@ api:
   # values-dev.yaml keeps the published deterministic default. Read it back with
   # kubectl get secret <release>-secrets -o jsonpath='{.data.remediationAuthorityKey}'.
   remediationAuthorityKey: curie-dev-remediation-authority
+  # HTTP identity operator file (HTTP-INVOCATION-EXECUTION-20), off by default.
+  # existingSecret names an operator-created Secret whose api-runtime.json key
+  # holds the provider bearers, receiver registrations and keys, and the core
+  # context sealing keys. It is mounted read-only at 0440 into the API
+  # container alone and read once at startup; the chart never creates, reads or
+  # checksums it, so roll the API after changing it. No chart NetworkPolicy
+  # restricts API egress, so the provider lookup needs no extra rule (api.egress
+  # is the runner's route and does not apply). Rendering this is wiring, not
+  # activation: see charts/curie/README.md. providerCaBundle: true also mounts
+  # that Secret's provider-ca.pem key, the private CA bundle that then becomes
+  # the only trust anchor for provider lookups (hostnames are still verified).
+  httpIdentity:
+    existingSecret: ""
+    providerCaBundle: false
   # Probe cadences. Database aware /ready keeps the API out of the Service until
-  # Postgres responds, while process local /health keeps the process alive.
+  # Postgres responds and while its main database pool hands out nothing. /health
+  # makes no database call: it fails only when the in-process pool watch has seen
+  # that pool wedged while Postgres still answers, so an outage never restarts
+  # the API (docs/operations.md, "API database pool bounds").
   # Liveness must outlast readiness. Cutoffs: readiness 120s, liveness 195s.
-  # Formula/rationale: ci/probe-window-assertions.sh header.
+  # Formula/rationale: ci/policy/engine.py (P3).
   # Kubelet withdrawal of a bounce shorter than the 120s readiness cutoff is
   # out of scope; the longer-outage proof covers endpoints.
   readinessProbe:
@@ -1486,6 +1625,12 @@ api:
   # reach. Each entry is owner/repository or owner/*; an empty list allows no
   # opening-message repository selections.
   githubRepoAllowlist: []
+  # Operator-controlled GitHub labels by exact owner/repository; agents cannot
+  # choose labels. No wildcards; at most 10 label names of 1 to 50 characters.
+  # Repository keys match case-insensitively.
+  # Applied once per publication revision using a 30-day Valkey success marker.
+  # Best effort: forge or Valkey errors preserve the publication.
+  factoryPublicationLabels: {}
   # BYO secret (issue #1759, the same idiom githubAppExistingSecret below
   # uses). Wins over githubToken when set. A plain `curie cluster up`
   # preserves the reference and key; an explicit inline replacement or
@@ -1693,6 +1838,64 @@ api:
     seccompProfile:
       type: RuntimeDefault
 
+channelGateway:
+  # Retained-value upgrades use the same defaults in files/channel-gateway-defaults.yaml.
+  # null deploys automatically when Slack is configured and url is empty.
+  # false requires an external url; true deploys even without Slack.
+  deploy: null
+  replayStorageSize: 1Gi
+  replayStorageClass: ""
+  port: 8081
+  url: ""
+  allowInsecure: false
+  # Optional Secret with ca.crt, tls.crt and tls.key. Otherwise Helm provisions
+  # and preserves a certificate across upgrades using lookup.
+  tlsSecret: ""
+  apiToken: null
+  workerToken: null
+  groupCacheTtlSeconds: 60
+  # Optional Slack user email lookup for an external HTTP identity provider, so
+  # the provider can map Slack senders to directory accounts without its own
+  # Slack token. existingSecret names an operator-supplied Secret whose tokenKey
+  # holds the identity caller credential; give the provider the same value as
+  # CURIE_CHANNEL_GATEWAY_IDENTITY_TOKEN. Empty (the default) leaves the lookup
+  # off. timeoutSeconds bounds each Slack users.info call. Restart the gateway
+  # after rotating the Secret.
+  identityLookup:
+    existingSecret: ""
+    tokenKey: token
+    timeoutSeconds: 5
+  # Optional lookup identities: provider credentials the gateway uses for
+  # directory reads alone (today the Slack user email lookup above), so no
+  # agent's app needs a directory scope. Each entry is {name, kind,
+  # existingSecret, key}: name follows the Slack identity name pattern and must
+  # not be default or a declared Slack identity; kind is the provider, and slack
+  # (a bot-token-only app with users:read and users:read.email, no Socket Mode,
+  # no events) is the only one; existingSecret names an operator-supplied
+  # Secret whose key (default token) holds the credential. An identity provider
+  # then sets CURIE_CHANNEL_GATEWAY_SLACK_IDENTITY to that name. Only the
+  # gateway receives these credentials, and only its directory reads use them;
+  # replies, other reads, the dispatcher, API and worker never do. Empty (the
+  # default) changes nothing. Restart the gateway after rotating a Secret.
+  #   lookupIdentities:
+  #     - name: directory
+  #       kind: slack
+  #       existingSecret: directory-lookup-app
+  lookupIdentities: []
+  readinessProbe:
+    initialDelaySeconds: 1
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 3
+  livenessProbe:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {cpu: 1000m, memory: 512Mi}
+
 dispatcher:
   deploy: true
   # The dispatcher is not a rolling workload. It deploys with strategy Recreate
@@ -1702,7 +1905,8 @@ dispatcher:
   # every rollout, from the old pod exiting until the new pod reconnects, in
   # which Slack retries events it could not deliver instead of splitting them.
   # For the same reason keep replicas at 1: each extra replica is another
-  # client on the same tokens.
+  # client on the same tokens. The chart refuses any value above 1 while the
+  # dispatcher is deployed.
   replicas: 1
   # Optional PodDisruptionBudget (#1574), off by default. The dispatcher is
   # one replica with strategy Recreate by design (see replicas above), so a
@@ -1731,6 +1935,14 @@ dispatcher:
   # first deadline; the startup probe below outlasts both phases plus the final
   # bounded two-second Slack call.
   apiPreflightTimeoutSeconds: 120
+  # Selected HTTP receivers (HTTP-INVOCATION-EXECUTION-20), off by default.
+  # existingSecret names an operator-created Secret whose receivers.json key
+  # holds each selected identity's receiver scope, bindings with their pinned
+  # channel credentials, and that receiver's key; never a core context key. It
+  # is mounted read-only at 0440 into the dispatcher container alone. Selecting
+  # a receiver requires api.httpIdentity.existingSecret.
+  httpIdentity:
+    existingSecret: ""
   # Startup uses the same heartbeat freshness check as readiness/liveness. The
   # kubelet can count its first failure at t=0, so 27 samples every 10 seconds
   # make the earliest fast-failure 260s -- strictly after the maximum 242s
@@ -1751,9 +1963,9 @@ dispatcher:
   # Slack credentials. Socket Mode means the process dials out (no ingress), so
   # there is no Service. Left empty the supervisor just backs off and retries, so
   # the pod stays up without them; fill them (or an existingSecret) to connect.
-  # slackBotToken is shared with the worker (it edits the Slack placeholder) and,
-  # when set, with the API, whose approval user-group authorizers look up
-  # usergroup membership themselves (#420, ADR-0034). That lookup needs the
+  # slackBotToken belongs to dispatcher and gateway. The gateway performs
+  # provider reads and worker replies; API and worker hold only caller tokens.
+  # User-group membership lookup needs the
   # `usergroups:read` bot scope, which existing Slack apps get only by
   # reinstalling the app to the workspace. Changing this token requires a pod
   # rollout of the consumers, not just a `helm upgrade`: a secretKeyRef env
@@ -1795,7 +2007,7 @@ dispatcher:
     # entry named `default` with the block's token fields left empty. A list
     # that ends up with no `default` fails the render, because a Slack route
     # that names no identity means `default`. A list entry's tokens render as
-    # CURIE_SLACK_BOT_TOKEN__<n> (worker, API, dispatcher) and
+    # CURIE_SLACK_BOT_TOKEN__<n> (gateway, dispatcher) and
     # CURIE_SLACK_APP_TOKEN__<n> / CURIE_SLACK_SIGNING_SECRET__<n> (dispatcher),
     # where <n> is the entry's position, and CURIE_SLACK_IDENTITIES tells all
     # three which name reads which variable. That declaration is what the API
@@ -1843,6 +2055,13 @@ dispatcher:
   #
   # Declare this value in curie.yaml so a plain `curie cluster up` keeps it.
   threadedBotAllowlist: []
+  # App-authored Slack mentions admitted by a selected HTTP receiver. Each
+  # entry trusts one app's user attribution for one receiving installation.
+  # Set provider_installation_id to the UUID in that receiver's scope.
+  #   appMentionAllowlist:
+  #     - provider_installation_id: 22222222-2222-4222-8222-222222222222
+  #       app_id: A0EXAMPLEAPP
+  appMentionAllowlist: []
   # Extra env for the dispatcher container. Full Kubernetes EnvVar entries are
   # accepted, including valueFrom. For CURIE_SLACK_THREADED_BOT_ALLOWLIST prefer
   # the first-class threadedBotAllowlist above; use extraEnv for any other
@@ -1897,6 +2116,19 @@ mailAdapter:
   otelEgress:
     httpsCidrs: []
     port: ""
+  # Email receiver proof (ADR 0260). The receiver key is held only by the API
+  # and this adapter, and is distinct from the platform key and the channel
+  # token. Set receiverId and keyExistingSecret together to make the adapter
+  # sign every turn; the key is read by reference only from that Secret.
+  # generation is the registration's positive integer generation. An empty
+  # receiverId renders none of CURIE_MAIL_RECEIVER_ID, _GENERATION and _KEY, so
+  # legacy bindings are unchanged; setting only one of receiverId and
+  # keyExistingSecret fails the render.
+  emailReceiver:
+    receiverId: ""
+    generation: 1
+    keyExistingSecret: ""
+    keyExistingSecretKey: emailReceiverKey
   image:
     repository: ghcr.io/curie-eng/curie-mail-adapter
     # Empty -> chart appVersion (immutable). Set to pin an explicit version tag.
@@ -2124,6 +2356,20 @@ worker:
     bucket: curie-workspaces
     cloneVolumeSize: 4Gi
     mountPath: /var/lib/curie/workspaces
+    # Workspace recovery capture (ADR 0251). Off by default. Enabling it keeps
+    # a checkpoint of a terminated turn's workspace for 24 hours and requires
+    # maxBytes, a positive installation-wide cap that counts every recovery
+    # byte; the render fails without it. The API also receives
+    # maxArchiveBytes above so its ledger matches the worker's limit.
+    recovery:
+      enabled: false
+      maxBytes: null
+    # Publication candidates (#5428). On by default. The render turns this off
+    # when agentSandbox.runner.workspace.enabled is false. maxBytes caps all
+    # candidate bytes. Set enabled to false to turn retention off.
+    publicationCandidates:
+      enabled: true
+      maxBytes: 1073741824
   # Inbound channel attachments (#2567). The worker downloads a referenced file
   # with the channel bot token (Slack) or from the adapter that sent it, with
   # that adapter's adapterCredentials secret (any other kind, ADR-0153), parks
@@ -2298,6 +2544,13 @@ worker:
   # bounds an unconfigured agent. Raising these defaults raises rendered
   # termination grace to budget + reserve (10860) for every install.
   deliveryBudgetSeconds: 10800
+  # Optional cron claim lease, rendered as CURIE_HOOK_CLAIM_LEASE_S on the API
+  # and the worker from this one value. Null or omitted leaves the variable
+  # unset, so each process uses its delivery budget. A positive number with no
+  # chart maximum, matching the released worker. The process refuses a lease
+  # shorter than the delivery budget at boot. There is no cross-field check
+  # in the schema.
+  hookClaimLeaseSeconds: null
   # Positive per-request ceiling for runner work within the overall delivery
   # budget. Must be at most 10800 seconds and no greater than
   # deliveryBudgetSeconds; fractional seconds are supported. values.schema.json
@@ -2417,15 +2670,14 @@ worker:
   # these three values only, because the worker refuses any other at startup.
   turnReceipt: "off"
   # No-Slack egress routing. When non-empty, renders SLACK_API_BASE_URL on the
-  # worker Deployment so its Slack sink uses that global base URL instead of real
-  # Slack. Empty (the default) leaves the worker on real Slack. `curie cluster
+  # gateway Deployment as its default provider endpoint. Empty uses real Slack. `curie cluster
   # message` does not change this value: its synthetic turn carries a per-turn
   # reply endpoint for the command's local Slack Web API stub.
   slackApiBaseUrl: ""
   # ADDITIONAL Slack origins a per-turn reply endpoint may name (ADR-0096
   # D4.4), comma-separated `scheme://host[:port]`. EMPTY (the default) is the
   # production posture: the configured Slack origin (slackApiBaseUrl, or real
-  # Slack) is the only endpoint the worker will send the bot token to, and every
+  # Slack) is the only endpoint the gateway will send the bot token to, and every
   # cross-origin endpoint a turn names is refused before any request.
   #
   # DEV ONLY. `curie cluster message` temporarily adds the exact advertised stub
@@ -2741,10 +2993,16 @@ agentSandbox:
   # volume ceilings (15 + 15 + 4 = 34Gi of upper bounds, not reservations); the
   # 20Gi ephemeral-storage limit is an additional shared bound on all of them,
   # and the scheduler reserves only the 10Gi request. The 8Gi memory request
-  # equals resourceQuota.hard.requestsMemory, so the default quota admits one
-  # factory sandbox at a time and a node needs 8Gi of unrequested memory to
-  # schedule it. Raise resourceQuota.hard.requestsMemory / limitsMemory per
-  # extra concurrent factory sandbox. Existing pods keep their envelope; a new
+  # is under resourceQuota.hard.requestsMemory (10Gi), so the default quota
+  # still admits one factory sandbox (10Gi / 8Gi = 1). Beside that one factory
+  # sandbox, six standard sandboxes fit and a seventh is refused. limits.cpu
+  # binds before requests.memory: limitsCpu stays 8, the factory profile limits
+  # CPU at 2, and the standard profile limits CPU at 1. requests.memory would
+  # allow ten standard sandboxes at 192Mi in the 2Gi remainder. A second
+  # factory sandbox requests 16Gi and is refused by that request quota. A node
+  # still needs 8Gi of unrequested memory to schedule the factory sandbox.
+  # Raise resourceQuota.hard.requestsMemory for another concurrent factory
+  # sandbox. limitsMemory stays 16Gi. Existing pods keep their envelope; a new
   # sandbox picks up a change.
   #
   # apiMemoryLimit is install-wide, not per agent: it is the API container's
@@ -2753,6 +3011,12 @@ agentSandbox:
   # `standard`. The factory 2Gi is a headroom choice, not a measured need:
   # after #4895 the factory publication listing over 231 pages peaked near
   # 170 MB under both 512Mi and 2Gi limits.
+  #
+  # scratchVolume.type is emptyDir (the default) or ephemeral. emptyDir keeps
+  # today's sizeLimit. ephemeral uses that same size as requests.storage on
+  # workspace and the home writable volume only. /tmp and every other writable
+  # path stay emptyDir. Leave storageClassName unset so the cluster default
+  # class is used; an empty class is omitted rather than rendered as "".
   resourceProfiles:
     standard:
       resources:
@@ -2762,6 +3026,8 @@ agentSandbox:
       homeSizeLimit: 512Mi
       tmpSizeLimit: 512Mi
       writablePathSizeLimit: 512Mi
+      scratchVolume:
+        type: emptyDir
       apiMemoryLimit: 512Mi
     factory:
       resources:
@@ -2771,6 +3037,8 @@ agentSandbox:
       homeSizeLimit: 15Gi
       tmpSizeLimit: 4Gi
       writablePathSizeLimit: 512Mi
+      scratchVolume:
+        type: emptyDir
       apiMemoryLimit: 2Gi
   # Agents that get a labeled sandbox template and warm pool so connector
   # ingress can select curietech.ai/agent=<name>. A list of agent name strings.
@@ -3316,8 +3584,14 @@ resourceQuota:
   #   unless agentSandbox.runner.resources sets the pair. NOTES also reports
   #   each agent whose profile differs (a factory sandbox requests 8Gi).
   #   (a term whose per-sandbox value is unset or 0 is skipped). With the
-  #   shipped defaults: min(50, 4/50m=80, 8Gi/192Mi=42, 8/1=8, 16Gi/768Mi=21)
-  #   = 8, so limitsCpu is the binding term.
+  #   shipped defaults: min(50, 4/50m=80, 10Gi/192Mi=53, 8/1=8, 16Gi/768Mi=21)
+  #   = 8, so limitsCpu is still the binding term for the standard profile.
+  #   Beside one factory sandbox, six standard sandboxes fit and a seventh is
+  #   refused. limits.cpu binds before requests.memory: the factory profile
+  #   uses 2 of limitsCpu 8 and each standard sandbox uses 1. requests.memory
+  #   10Gi would leave room for ten 192Mi standard sandboxes in the 2Gi
+  #   remainder. limitsMemory stays 16Gi. The second factory sandbox is refused
+  #   by the 10Gi request quota (16Gi requested).
   #   what fits     = sum over schedulable nodes of
   #                   floor((allocatable - non-sandbox pod requests) / per-sandbox request),
   #                   taking the smaller of the cpu and memory counts per node
@@ -3344,7 +3618,7 @@ resourceQuota:
   capacityReport: true
   hard:
     requestsCpu: "4"
-    requestsMemory: 8Gi
+    requestsMemory: 10Gi
     limitsCpu: "8"
     limitsMemory: 16Gi
     # Aggregate sandbox pod count, scoped by the same scopeSelector -- closes

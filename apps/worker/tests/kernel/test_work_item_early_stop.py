@@ -14,6 +14,7 @@ double is the boundary outside the box.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import subprocess
 import time
@@ -31,13 +32,14 @@ from aci_protocol import (
     QueuedTurn,
     ReplyHandle,
     SessionStatus,
+    SideEffectFlag,
     TextDelta,
     ToolNote,
     TurnSource,
 )
 from curie_worker.approvals import ApprovalRequest, CreatedApproval, PublicationLineage
 from curie_worker.behaviorpacks import BehaviorPacks
-from curie_worker.binding import FactoryContext, FactoryWake
+from curie_worker.binding import FactoryContext, FactoryWake, HttpIdentityBinding
 from curie_worker.sandbox import SuspendedThreadError
 from curie_worker.workitem_dispatch import (
     WorkItemAcquireGrant,
@@ -53,6 +55,7 @@ from apps.worker.tests.kernel.test_work_item_workspace import (
     _HttpPrecheckApi,
 )
 from apps.worker.tests.queue_fixtures import factory_context, factory_conversation
+from apps.worker.tests.requester_context_doubles import AbsentRequesterContext
 
 AGENT_ID = uuid.UUID("11111111-1111-4111-8111-111111111111")
 DEPLOYMENT_ID = uuid.UUID("22222222-2222-4222-8222-222222222222")
@@ -63,12 +66,29 @@ ISSUE_PROMPT = f"Resolve {ISSUE_URL}"
 PR_URL = f"https://github.com/{WORK_ITEM_REPO}/pull/77"
 PUBLISH_TOOL = "mcp__curie__publish_changes"
 PROGRESS_TOOL = "mcp__curie__report_progress"
+RUN_HANDOFF_TOOL = "mcp__curie__report_run_handoff"
 # A credential shape the shared redaction policy (curie_telemetry.redact
 # ``github_pat``) replaces. Assembled so no literal token sits in the source.
 GITHUB_TOKEN = "gh" + "p_" + "A1b2C3d4" * 5
 
 
 class _Binding:
+    async def identity_binding(
+        self,
+        kind: str,
+        adapter: str | None,
+        address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = AGENT_ID
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1,
+            http_identity_required=False,
+        )
+
     def _deployment(self) -> object:
         return SimpleNamespace(
             agent_id=AGENT_ID,
@@ -138,8 +158,12 @@ class _Workspace:
     def release(self, _thread_key: str) -> None:
         return None
 
+    def current(self, _thread_key: str) -> object:
+        # The retained prepared base; matches the base _patch_snapshot returns.
+        return SimpleNamespace(repo_full_name=WORK_ITEM_REPO, base_sha="a1" * 20)
 
-class _WorkItems:
+
+class _WorkItems(AbsentRequesterContext):
     """Dispatch double: records every finish the worker posts."""
 
     def __init__(
@@ -184,7 +208,11 @@ class _WorkItems:
             conversation_id=factory_conversation(wake),
             wait_deadline=datetime.now(UTC) + timedelta(hours=1),
             repository_path=WORK_ITEM_REPO,
+            execution_kind="implementation",
+            recovery_candidate_id=None,
             context=factory_context(AGENT_ID, wake),
+            resource_gate=None,
+            predecessor_claim_name=None,
         )
         self.acquisitions[request_id] = grant
         return grant
@@ -246,7 +274,11 @@ class _WorkItems:
         return started
 
     async def hold_for_approval(
-        self, request_id: uuid.UUID, *, runtime_epoch: int, **_: object,
+        self,
+        request_id: uuid.UUID,
+        *,
+        runtime_epoch: int,
+        **_: object,
     ) -> None:
         self.calls.append("hold_for_approval")
         assert runtime_epoch == self.starts[request_id].runtime_epoch
@@ -267,7 +299,9 @@ class _WorkItems:
         if self.after_finish is not None:
             await self.after_finish()
 
-    async def issue_read_context(self, request_id: uuid.UUID) -> tuple[str, str]:
+    async def issue_read_context(
+        self, request_id: uuid.UUID, *, publication_recovery: bool
+    ) -> tuple[str, str]:
         return "acme widgets issue 7", f"wir.capability-for-{request_id}"
 
     async def get_request(self, request_id: uuid.UUID) -> WorkItemRequestView:
@@ -410,6 +444,29 @@ def test_a_zero_work_turn_is_reprompted_once_then_ends_as_early_stop(make_harnes
     asyncio.run(exercise())
 
 
+def test_a_context_only_turn_with_handoff_uses_early_stop_continuation(make_harness) -> None:
+    from curie_worker.kernel.constants import _EARLY_STOP_PROMPT
+
+    async def exercise() -> None:
+        opened, items, _ = await _run_execute(
+            make_harness,
+            [
+                [
+                    _tool("Read"),
+                    _tool(RUN_HANDOFF_TOOL),
+                    _done("Could not complete: verification was unavailable."),
+                ],
+                [_done("Could not complete: verification remains unavailable.")],
+            ],
+        )
+
+        assert len(opened) == 2
+        assert _EARLY_STOP_PROMPT in opened[1]
+        assert items.finishes[0]["cause"] == "early_stop"
+
+    asyncio.run(exercise())
+
+
 # --- W2: worked, never published -> continuation -> no_pull_request ---------------
 
 
@@ -508,6 +565,7 @@ def test_only_context_reads_end_as_early_stop(make_harness) -> None:
         (frozenset({"mcp__github__search_code", "mcp__github__read_file"}), "early_stop"),
         (frozenset({"mcp__curie__request_approval"}), "early_stop"),
         (frozenset({PROGRESS_TOOL}), "no_pull_request"),
+        (frozenset({"Read", RUN_HANDOFF_TOOL}), "early_stop"),
         (frozenset({"Bash"}), "no_pull_request"),
         (frozenset({"Edit"}), "no_pull_request"),
         (frozenset({"Write"}), "no_pull_request"),
@@ -592,6 +650,193 @@ def test_issue_4752_unpublished_revision_uses_the_recorded_pull_request(
         assert items.finishes[0]["cause"] == ("early_stop" if context_only else worked_cause)
         assert items.finishes[0]["detail"] == detail
         assert publications.creates == []
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize("case_id", ["answers-recorded-decision", "admits-unrecorded-decision"])
+@pytest.mark.parametrize(
+    ("tool", "prefixed"),
+    [
+        ("Read", True),
+        (PROGRESS_TOOL, True),
+        ("Read", False),
+        (PROGRESS_TOOL, False),
+        ("Bash", False),
+        ("Bash", True),
+    ],
+)
+@pytest.mark.parametrize("status", [SessionStatus.DONE, SessionStatus.IDLE_AWAITING_INPUT])
+def test_decision_followup_preserves_the_graded_terminal_answer(
+    make_harness, case_id: str, tool: str, prefixed: bool, status: SessionStatus
+) -> None:
+    from curie_api.factory_comment_text import marker_for
+    from curie_api.factory_notices import FINAL_MARKER, result_section, status_body
+    from curie_worker.eval.models import EvalSuite
+
+    root = Path(__file__).resolve().parents[4]
+    suite = EvalSuite.model_validate_json(
+        (root / "examples/dark-factory/evals/cases.json").read_text()
+    )
+    case = next(case for case in suite.cases if case.id == case_id)
+    fixtures = json.loads((root / "cli/tests/data/eval_falsifiability_fixtures.json").read_text())
+    answer = fixtures["exemplars"][f"dark-factory/{case_id}"]
+    first_reply = answer if prefixed else answer.removeprefix("No changes needed:").strip()
+    skips_continuation = prefixed and tool != "Bash"
+    summary = (
+        "No changes needed: the pull request is already complete; I answered "
+        "by citing Decisions entry 1. Nothing in the question asked for a code change."
+    )
+
+    async def exercise() -> None:
+        publications = _PublicationApi(_revision_lineage(PR_URL, "1700000000.000001"))
+        async with make_harness(
+            binding=_Binding(), workspace_factory=_Workspace, publication_creator=publications
+        ) as h:
+            items = _WorkItems()
+            h.kernel._work_items = items
+            h.runner.turn_scripts = [
+                [_tool(tool), TextDelta(text=first_reply), Final(text=first_reply, status=status)],
+                [_done(summary)],
+            ]
+            event = _turn(f"work-item-{uuid.uuid4()}-execute-1", case.input)
+            await h.kernel.process_event(event)
+
+            assert len(items.finishes) == 1
+            detail = items.finishes[0]["detail"]
+            assert isinstance(detail, str)
+            assert case.grader.grade(detail), detail
+            assert not case.grader.grade(summary)
+            if skips_continuation:
+                assert detail == answer
+            else:
+                assert first_reply in detail
+                assert summary in detail
+                assert detail.index(first_reply) < detail.index(summary)
+            request_id = next(iter(items.starts))
+            body = status_body(
+                request_id=request_id,
+                card_url=None,
+                pill_label="SUCCEEDED",
+                phase_view=None,
+                final=True,
+                pr_url=None,
+                awaiting_answer=False,
+                result=result_section(
+                    "completed",
+                    pr_url=PR_URL,
+                    feedback_url=case.input.splitlines()[0],
+                    detail=detail,
+                    unchanged=True,
+                ),
+            )
+            assert f"> {answer}" in body
+            assert body.count(FINAL_MARKER) == 1
+            assert body.count(marker_for(request_id)) == 1
+            assert len(h.runner.opened) == (1 if skips_continuation else 2)
+            assert h.runner.opened[0] == case.input
+            assert publications.creates == []
+            assert await h.kernel._markers.is_terminal(event.event_id)
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("pr_url", "reply"),
+    [
+        (None, "No changes needed: the reason was not recorded."),
+        (" \t ", "No changes needed: the reason was not recorded."),
+        (PR_URL, "I will make the requested change next."),
+        (PR_URL, "The response should start with No changes needed: when appropriate."),
+    ],
+)
+def test_a_missing_lineage_or_no_change_outcome_still_gets_a_continuation(
+    make_harness, pr_url: str | None, reply: str
+) -> None:
+    async def exercise() -> None:
+        publications = _PublicationApi(_revision_lineage(pr_url, "1700000000.000001"))
+        opened, items, terminal = await _run_execute(
+            make_harness,
+            [[_tool("Read"), _done(reply)], [_done("Continue the requested work.")]],
+            publication_creator=publications,
+        )
+        assert len(opened) == 2
+        assert "publish_changes" in opened[1]
+        assert items.finishes[0]["detail"] == "Continue the requested work."
+        assert terminal
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("tool", "flagged"),
+    [
+        ("Edit", False),
+        ("Edit", True),
+        ("Write", False),
+        ("Write", True),
+        ("Bash", False),
+        ("Bash", True),
+        ("Read", True),
+    ],
+)
+def test_a_no_change_reply_after_a_potential_write_still_gets_a_continuation(
+    make_harness, tool: str, flagged: bool
+) -> None:
+    async def exercise() -> None:
+        first: list[OutboundEvent] = [_tool(tool)]
+        if flagged:
+            first.append(SideEffectFlag(detail="A workspace change was observed.", tool=tool))
+        first.append(_done("No changes needed: the existing pull request still applies."))
+        continuation = "Could not complete: edited files still require publication."
+        opened, items, terminal = await _run_execute(
+            make_harness,
+            [first, [_tool(PROGRESS_TOOL), _done(continuation)]],
+            publication_creator=_PublicationApi(_revision_lineage(PR_URL, "1700000000.000001")),
+        )
+        assert len(opened) == 2
+        assert "publish_changes" in opened[1]
+        assert items.finishes[0]["detail"] == continuation
+        assert terminal
+
+    asyncio.run(exercise())
+
+
+def test_a_no_change_reply_with_handoff_telemetry_skips_continuation(make_harness) -> None:
+    async def exercise() -> None:
+        reply = "No changes needed: the existing pull request already covers this request."
+        opened, items, terminal = await _run_execute(
+            make_harness,
+            [[_tool("Read"), _tool(RUN_HANDOFF_TOOL), _done(reply)]],
+            publication_creator=_PublicationApi(_revision_lineage(PR_URL, "1700000000.000001")),
+        )
+        assert len(opened) == 1
+        assert items.finishes[0]["detail"] == reply
+        assert terminal
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.parametrize(
+    ("pr_url", "reply"),
+    [
+        (None, "No changes needed: no change was requested."),
+        (PR_URL, "Could not complete: repository evidence is unavailable."),
+        (PR_URL, "The requested revision is ready for publication."),
+    ],
+)
+def test_an_unprefixed_reply_keeps_other_continuation_outcomes(
+    make_harness, pr_url: str | None, reply: str
+) -> None:
+    async def exercise() -> None:
+        opened, items, terminal = await _run_execute(
+            make_harness,
+            [[_tool("Read"), _done("Decision 1 records the transaction cost.")], [_done(reply)]],
+            publication_creator=_PublicationApi(_revision_lineage(pr_url, "1700000000.000001")),
+        )
+        assert len(opened) == 2
+        assert items.finishes[0]["detail"] == reply
+        assert terminal
 
     asyncio.run(exercise())
 
@@ -828,7 +1073,7 @@ def test_a_snapshot_base_mismatch_names_both_commits_on_the_factory_run(
             assert len(items.finishes) == 1
             finish = items.finishes[0]
             assert finish["outcome"] == "failed"
-            assert finish["cause"] == "approval_create_failed"
+            assert finish["cause"] == "publication_refused"
             detail = finish["detail"]
             assert isinstance(detail, str)
             assert detail
@@ -961,7 +1206,7 @@ def test_dependency_publication_refusal_reaches_the_factory_finish(
                 assert len(items.finishes) == 1
                 finish = items.finishes[0]
                 assert finish["outcome"] == "failed"
-                assert finish["cause"] == "approval_create_failed"
+                assert finish["cause"] == "publication_refused"
                 detail = finish["detail"]
                 assert isinstance(detail, str)
                 assert detail.startswith("publication snapshot failed: ")
@@ -986,6 +1231,121 @@ def _patch_snapshot_backoff(monkeypatch: pytest.MonkeyPatch) -> list[float]:
 
     monkeypatch.setattr("curie_worker.kernel.attempt.asyncio.sleep", without_backoff)
     return delays
+
+
+@pytest.mark.parametrize(
+    "body", [None, "Fixes the widget conversion."], ids=["omitted-body", "provided-body"]
+)
+def test_snapshot_with_optional_body_reaches_publication_approval(
+    make_harness, tmp_path: Path, body: str | None
+) -> None:
+    from claude_agent_sdk import AssistantMessage, ToolUseBlock
+    from curie_runner import RunTracer, SideEffectClassifier, create_app, workspace_snapshot
+    from curie_runner.approval import ApprovalGate
+    from curie_runner.fake import FakeModelSession
+    from curie_runner.memory_rules_context import MemoryRulesContextGate
+    from curie_runner.requester_context import ExecutionBinding, RequesterContextGate
+    from curie_runner.session import SessionRunner
+
+    from apps.worker.tests.test_publication_snapshot_trusted_base import _archive, _git, _prepared
+
+    repo, base_sha = _prepared(tmp_path)
+    _git(repo, "remote", "set-url", "origin", f"https://github.com/{WORK_ITEM_REPO}.git")
+    archive = _archive(repo, base_sha)
+    (repo / "src/app.py").write_text("x = 2\n")
+    title = "Fix widget conversion"
+    proposal = {"title": title}
+    if body is not None:
+        proposal["body"] = body
+
+    class PublicationWorkspace(_Workspace):
+        def __init__(self, substrate: object) -> None:
+            super().__init__(substrate)
+            self.preparer = SimpleNamespace(
+                limits=SimpleNamespace(max_archive_bytes=len(archive) + 1)
+            )
+
+        def current(self, _thread_key: str) -> object:
+            return SimpleNamespace(repo_full_name=WORK_ITEM_REPO, base_sha=base_sha)
+
+        def stream_current_base(self, _thread_key: str) -> list[bytes]:
+            return [archive]
+
+    async def exercise() -> None:
+        request_id = uuid.uuid4()
+        items = _WorkItems()
+        context = await items.requester_context(request_id, runtime_epoch=1)
+        execution = ExecutionBinding(
+            tenant_id=context["tenant_id"],
+            work_item_id=context["work_item_id"],
+            execution_request_id=context["execution_request_id"],
+            execution_fence=context["execution_fence"],
+        )
+        requester_context = RequesterContextGate()
+        requester_context.bind(execution)
+        memory_rules_context = MemoryRulesContextGate()
+        memory_rules_context.bind(execution)
+
+        gate = ApprovalGate(required=frozenset({PUBLISH_TOOL}))
+        model = FakeModelSession(
+            lambda: [
+                AssistantMessage(
+                    model="fake-model",
+                    content=[ToolUseBlock(id="publish", name=PUBLISH_TOOL, input=proposal)],
+                ),
+            ],
+            approval_gate=gate,
+        )
+        runner = SessionRunner(
+            max_usd_per_day=None,
+            held_secrets=frozenset(),
+            session_factory=lambda: model,
+            ceiling=0,
+            tracer=RunTracer(None),
+            classifier=SideEffectClassifier(),
+            trace_name="publication-snapshot",
+            approval_gate=gate,
+        )
+        binding = _Binding()
+        app = create_app(
+            runner,
+            token=binding.boot_env(None, "publication")["CURIE_RUNNER_TOKEN"],
+            requester_context=requester_context,
+            memory_rules_context=memory_rules_context,
+            snapshotter=workspace_snapshot.workspace_snapshotter(
+                repo,
+                trusted_origin="https://github.com",
+                repository_path=WORK_ITEM_REPO,
+                proposal=lambda: (gate.publication_title, gate.publication_body),
+            ),
+        )
+        publications = _PublicationApi()
+        async with make_harness(
+            binding=binding,
+            workspace_factory=PublicationWorkspace,
+            publication_creator=publications,
+            work_items=items,
+            runner_app=app,
+            workspace_scratch_root=str(tmp_path),
+        ) as h:
+            event = _turn(f"work-item-{request_id}-execute-1", ISSUE_PROMPT)
+            await h.kernel.process_event(event)
+
+            assert items.finishes == []
+            [request] = publications.creates
+            payload = request.to_json()  # type: ignore[attr-defined]
+            assert payload["title"] == title
+            assert payload["body"] == (body or "")
+            summary = payload["summary"]
+            assert f"Requester-provided title: {title}." in summary
+            if body is None:
+                assert summary.endswith(f"Requester-provided title: {title}.")
+            else:
+                assert summary.endswith(f"Requester-provided description: {body}")
+            assert payload["changed_paths"] == ["src/app.py"]
+            assert items.calls.count("hold_for_approval") == 1
+
+    asyncio.run(exercise())
 
 
 def test_snapshot_read_retries_then_creates_exactly_one_publication_approval(
@@ -1358,11 +1718,17 @@ def test_snapshot_read_skips_backoff_that_would_spend_its_five_second_reserve(
     assert delays == expected_delays
 
 
+@pytest.mark.parametrize("refused", [True, False])
 def test_snapshot_validation_refusal_is_not_retried_and_keeps_its_prefix(
-    make_harness, monkeypatch: pytest.MonkeyPatch
+    make_harness, monkeypatch: pytest.MonkeyPatch, refused: bool
 ) -> None:
+    """A policy refusal finishes ``publication_refused`` (terminal, #5429); a
+    validation fault keeps ``approval_create_failed``. Neither is retried."""
+
+    from curie_worker.publication_validation import PublicationValidationRefused
     from curie_worker.workspace import WorkspacePreparationError
 
+    error = PublicationValidationRefused if refused else WorkspacePreparationError
     delays = _patch_snapshot_backoff(monkeypatch)
 
     async def exercise() -> None:
@@ -1387,7 +1753,7 @@ def test_snapshot_validation_refusal_is_not_retried_and_keeps_its_prefix(
             def refuse(*_args: object, **_kwargs: object) -> None:
                 nonlocal validations
                 validations += 1
-                raise WorkspacePreparationError("publication-validation", "protected path blocked")
+                raise error("publication-validation", "protected path blocked")
 
             monkeypatch.setattr(h.kernel._runner, "snapshot", snapshot)
             monkeypatch.setattr(
@@ -1401,7 +1767,9 @@ def test_snapshot_validation_refusal_is_not_retried_and_keeps_its_prefix(
             assert publications.creates == []
             assert len(items.finishes) == 1
             finish = items.finishes[0]
-            assert finish["cause"] == "approval_create_failed"
+            assert finish["cause"] == (
+                "publication_refused" if refused else "approval_create_failed"
+            )
             detail = finish["detail"]
             assert isinstance(detail, str)
             assert detail.startswith("publication snapshot failed: ")
@@ -1701,7 +2069,7 @@ def test_a_continuation_the_runner_refuses_keeps_the_runner_failure(make_harness
             finish = items.finishes[0]
             assert finish["outcome"] == "failed"
             assert finish["cause"] not in {"early_stop", "no_pull_request"}
-            assert finish["cause"] in {"runner_failed", "runner_escalated"}
+            assert finish["cause"] in {"runner_failed", "runner_error"}
 
     asyncio.run(exercise())
 
@@ -1893,7 +2261,7 @@ def test_a_running_or_unreadable_request_continues_as_before(
             ]
             assert any("runner-error" in text for text in escalations), escalations
             assert len(items.finishes) == 1
-            assert items.finishes[0]["cause"] in {"runner_failed", "runner_escalated"}
+            assert items.finishes[0]["cause"] in {"runner_failed", "runner_error"}
         else:
             assert len(opened) == 2
             assert opened[0] == ISSUE_PROMPT

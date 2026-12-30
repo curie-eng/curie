@@ -488,8 +488,7 @@ case "$verb $object" in
         unexpected
     fi
     case "$all" in
-        '-n parity rollout restart deployment/parity-curie-worker'|\
-        '-n parity rollout restart deployment/parity-curie-api'|\
+        '-n parity rollout restart deployment/parity-curie-channel-gateway'|\
         '-n parity rollout restart deployment/parity-curie-dispatcher') : ;;
         *) unexpected ;;
     esac
@@ -499,8 +498,7 @@ case "$verb $object" in
         unexpected
     fi
     case "$all" in
-        '-n parity rollout status deployment/parity-curie-worker --timeout=120s'|\
-        '-n parity rollout status deployment/parity-curie-api --timeout=120s'|\
+        '-n parity rollout status deployment/parity-curie-channel-gateway --timeout=120s'|\
         '-n parity rollout status deployment/parity-curie-dispatcher --timeout=120s') : ;;
         *) unexpected ;;
     esac
@@ -1085,6 +1083,7 @@ fn install_factory_revision_reads(fixture: &HelmFixture, legacy: bool) {
         user["api"]["githubFactoryIngressEnabled"] = json!(false);
     }
     let mut computed = user.clone();
+    computed["agentSandbox"]["deploy"] = json!(false);
     computed["api"]["githubFactoryIngressEnabled"] = json!(false);
     computed["api"]["githubFactoryIntake"] = json!("poll");
     computed["api"]["githubFactoryPollIntervalSeconds"] = json!(45);
@@ -1118,26 +1117,52 @@ fn install_factory_revision_reads(fixture: &HelmFixture, legacy: bool) {
     let helm = fs::canonicalize(helm.trim()).expect("real Helm executable");
     let helm = serde_json::to_string(helm.to_str().expect("UTF-8 Helm path")).unwrap();
     let wrapper = format!(
-        r#"#!/usr/bin/python3
+        r#"#!/usr/bin/env python3
 import os
 import sys
 if sys.argv[1:3] == ['template', 'curie-values-lint']:
     os.execv({helm}, [{helm}, *sys.argv[1:]])
 {}"#,
         super::cluster_upgrade::FACTORY_READ_WRAPPER
-            .strip_prefix("#!/usr/bin/python3\n")
+            .strip_prefix("#!/usr/bin/env python3\n")
             .expect("Python factory wrapper")
     );
     test_executable::install(&bin_dir.join("helm"), &wrapper);
 }
 
+/// The Helm reads a surface makes to plan its values, up to the Helm upgrade.
+///
+/// Directly ahead of that upgrade, `up` and `apply` prepare the deployed runner
+/// templates, which reads the serving revision: its history, then that
+/// revision's computed values. Those two reads plan nothing and are left out.
 fn factory_revision_calls(fixture: &HelmFixture) -> Vec<Vec<String>> {
-    fixture
+    let mut calls: Vec<Vec<String>> = fixture
         .calls()
         .lines()
+        .take_while(|line| {
+            line.strip_prefix("FACTORY_VALUES: ").is_none_or(|payload| {
+                serde_json::from_str::<Value>(payload).unwrap()["argv"][0] != "upgrade"
+            })
+        })
         .filter_map(|line| line.strip_prefix("FACTORY_CALL: "))
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    let is = |call: &Vec<String>, verb: &[&str]| {
+        call.iter()
+            .skip(1)
+            .map(String::as_str)
+            .take(verb.len())
+            .eq(verb.iter().copied())
+    };
+    if let [.., history, values] = calls.as_slice() {
+        if is(history, &["history"])
+            && is(values, &["get", "values"])
+            && values.iter().any(|arg| arg == "--all")
+        {
+            calls.truncate(calls.len() - 2);
+        }
+    }
+    calls
 }
 
 fn factory_consumed_values(fixture: &HelmFixture) -> Vec<Value> {
@@ -2452,7 +2477,7 @@ fn declarative_comms_replaces_byo_sources_in_diff_and_apply_but_omission_preserv
             "the follow-up comms upgrade must consume the declared Slack replacement"
         );
     }
-    for component in ["worker", "api", "dispatcher"] {
+    for component in ["channel-gateway", "dispatcher"] {
         for (action, suffix) in [("restart", ""), ("status", " --timeout=120s")] {
             let expected = format!(
                 "KUBECTL_CALL: -n parity rollout {action} deployment/parity-curie-{component}{suffix}"
@@ -2462,6 +2487,11 @@ fn declarative_comms_replaces_byo_sources_in_diff_and_apply_but_omission_preserv
                 "the follow-up comms apply must {action} the {component} deployment:\n{calls}"
             );
         }
+    }
+    for component in ["worker", "api"] {
+        assert!(!calls.contains(&format!(
+            "rollout restart deployment/parity-curie-{component}"
+        )));
     }
 
     let retained = HelmFixture::new(
@@ -4802,6 +4832,61 @@ fn migrate_store_import_exits_nonzero_when_the_target_listing_fails() {
         fixture.migration_source().as_deref(),
         Some("100 bundle.tar\n"),
         "failed target verification must retain the source proof"
+    );
+}
+
+#[test]
+fn migrate_store_import_refuses_an_empty_persisted_source() {
+    let fixture = HelmFixture::new(
+        installation_for_the_stateful_guard(),
+        HelmValuesResponse::Absent,
+    );
+    // The planned target is persisted and the live store matches it, and the
+    // staging pod holds objects, so only the empty source proof can fail.
+    fixture.seed_migration_evidence("rustfs", "");
+    let live = live_rustfs_statefulset();
+
+    let output = fixture.run(
+        &[
+            "cluster",
+            "migrate-store",
+            "--phase",
+            "import",
+            "--namespace",
+            "parity",
+            "--release",
+            "parity",
+        ],
+        &[
+            ("CURIE_TEST_KUBECTL_STS", live.as_str()),
+            ("CURIE_TEST_STAGED_LIST", STAGED_OBJECT),
+            ("CURIE_TEST_TARGET_LIST", STAGED_OBJECT),
+        ],
+    );
+
+    let calls = fixture.calls();
+    assert!(
+        calls.contains("/migration/source.list"),
+        "the import must read the persisted source inventory:\n{calls}"
+    );
+    assert!(
+        !output.status.success(),
+        "an empty persisted source inventory must refuse the import; stdout:\n{}\nstderr:\n{}\ncalls:\n{calls}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reported = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        reported.contains("the final source inventory in the staging pod is empty"),
+        "the refusal must name the empty source inventory:\n{reported}"
+    );
+    assert!(
+        !calls.contains("KUBECTL_CALL: delete pod"),
+        "an empty source inventory must retain the staged copy:\n{calls}"
     );
 }
 

@@ -21,7 +21,7 @@ from curie_api.crud import agents as crud_agents
 from curie_api.gitflow import target_agent_name
 from curie_api.schemas.deployments import RoutingCheck, RoutingCheckProblem, RoutingCheckRequest
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_api_key
 from ..config import get_settings
 from ..deploy_target_parsing import parse_deploy_targets
 from ..deps import SessionDep
@@ -61,7 +61,11 @@ def _reachable_environments() -> list[Environment]:
 
 
 @router.post("/git-flow/routing-check", response_model=RoutingCheck)
-async def check_git_flow_routing(body: RoutingCheckRequest, session: SessionDep) -> RoutingCheck:
+async def check_git_flow_routing(
+    body: RoutingCheckRequest,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+) -> RoutingCheck:
     """Report whether pushes to this repository still resolve to an agent.
 
     The arguments handed to the resolver are built exactly the way
@@ -77,7 +81,9 @@ async def check_git_flow_routing(body: RoutingCheckRequest, session: SessionDep)
     on exactly the shape the ADR asks operators to adopt.
     """
 
-    repo_agents = await crud_agents.get_agents_by_repo(session, body.repo_full_name)
+    repo_agents = await crud_agents.get_agents_by_repo(
+        session, body.repo_full_name, tenant_id=tenant_id
+    )
 
     # Parsing happens before the empty-repo_agents short-circuit below,
     # deliberately: whether the body is well-formed is request validation, and
@@ -106,7 +112,7 @@ async def check_git_flow_routing(body: RoutingCheckRequest, session: SessionDep)
     for environment in _reachable_environments():
         named = target_agent_name(targets, environment)
         named_elsewhere = (
-            await crud_agents.get_agent_by_name(session, named)
+            await crud_agents.get_agent_by_name(session, named, tenant_id=tenant_id)
             if named and not any(a.name == named for a in repo_agents)
             else None
         )

@@ -8,15 +8,22 @@ import aiohttp
 from aci_protocol import (
     QueuedTurn,
     SessionStatus,
+    TurnSource,
 )
 from channel_protocol.reply import (
     ReplyAck,
 )
 
+from ..capacity_wait import (
+    WAIT_REASON_ADMISSION,
+    WAIT_REASON_DEPENDENCY,
+    current_wait,
+    durable_wait_notice,
+)
 from ..delivery_lease import DeliveryLease
 from ..sandbox.types import (
+    CapacityRejection,
     PressureCandidate,
-    QuotaRejection,
     RouteRecord,
     RouteState,
 )
@@ -35,7 +42,41 @@ class _PressureResult:
     outcome: str
 
 
-async def notify_capacity_queued(self: Kernel, qevent: QueuedTurn) -> ReplyAck:
+def can_park(self: Kernel, qevent: QueuedTurn) -> bool:
+    return (
+        self._markers.supports_answer_outbox
+        and qevent.source is TurnSource.SLACK
+        and qevent.reply_handle is not None
+        and not self._is_approval_resume(qevent.event_id)
+        and not self._is_factory_work_item_turn(qevent.event_id)
+    )
+
+
+def _capacity_expiry_reply(approval_resume: bool, cause: str) -> str:
+    if approval_resume:
+        return (
+            constants._APPROVAL_CAPACITY_FAILED_REPLY
+            if cause == "delivery_exhausted"
+            else constants._APPROVAL_CAPACITY_UNKNOWN_REPLY
+            if cause == "grant_unknown"
+            else constants._APPROVAL_CAPACITY_EXPIRED_REPLY
+        )
+    return (
+        constants._CAPACITY_FAILED_REPLY
+        if cause == "delivery_exhausted"
+        else constants._CAPACITY_UNKNOWN_REPLY
+        if cause == "grant_unknown"
+        else constants._CAPACITY_EXPIRED_REPLY
+    )
+
+
+async def notify_capacity_queued(
+    self: Kernel,
+    qevent: QueuedTurn,
+    *,
+    wait_reply_ref: str | None,
+    wait_reason: str = WAIT_REASON_ADMISSION,
+) -> ReplyAck:
     # A queued edit that starts after the answer must not replace it. An
     # edit already inside the sink is a different window: the notice lock
     # holds the wake until that send finishes. An unreadable terminality
@@ -49,15 +90,105 @@ async def notify_capacity_queued(self: Kernel, qevent: QueuedTurn) -> ReplyAck:
         raise
     if terminal:
         return ReplyAck()
+    if self._is_approval_resume(qevent.event_id):
+        qevent = await self._place_the_resumed_reply(qevent, wait_reply_ref=wait_reply_ref)
     try:
         return await self._reply_for(
             qevent,
             routing._route_from_handle(qevent),
-            "The agent is busy. Your request is queued and will start when space opens.",
+            durable_wait_notice(wait_reason),
             terminal=False,
         )
     finally:
         self._minted_refs.pop(qevent.event_id, None)
+
+
+async def refresh_dependency_wait_notice(self: Kernel, qevent: QueuedTurn) -> None:
+    """Edit an existing durable notice when recovery is the current cause.
+
+    Dependency recovery stays inside the parked deadline. It does not park
+    again, so the deadline, deferral count and retry policy stay as they are.
+    """
+    scope = current_wait()
+    if scope is None:
+        return
+    store, event_id, generation, _lease = scope
+    if event_id != qevent.event_id:
+        return
+    try:
+        record = await store.get(event_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - a failed lookup must not abort recovery
+        logger.warning(
+            "dependency wait notice lookup failed for event %s",
+            qevent.event_id,
+            exc_info=True,
+        )
+        return
+    if (
+        record is None
+        or record.wait_reason == WAIT_REASON_DEPENDENCY
+        or record.state not in {"waiting", "woken", "active"}
+    ):
+        return
+    if await _wait_is_terminal(self, qevent):
+        return
+    notice_event = qevent
+    if record.reply_ref is not None and qevent.reply_handle is not None:
+        notice_event = qevent.model_copy(
+            update={
+                "reply_handle": qevent.reply_handle.model_copy(
+                    update={"placeholder": record.reply_ref}
+                )
+            }
+        )
+    try:
+        ack = await self.notify_capacity_queued(
+            notice_event,
+            wait_reply_ref=record.reply_ref,
+            wait_reason=WAIT_REASON_DEPENDENCY,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - a failed notice must not abort recovery
+        logger.warning(
+            "dependency wait notice failed for event %s",
+            qevent.event_id,
+            exc_info=True,
+        )
+        return
+    self._adopt_ref(qevent, ack)
+    if await _wait_is_terminal(self, qevent):
+        return
+    try:
+        await store.remember_wait_reason(
+            event_id, generation, WAIT_REASON_DEPENDENCY, reply_ref=ack.ref
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - a failed remember retries on the next loop
+        logger.warning(
+            "dependency wait reason was not stored for event %s",
+            qevent.event_id,
+            exc_info=True,
+        )
+
+
+async def _wait_is_terminal(self: Kernel, qevent: QueuedTurn) -> bool:
+    if qevent.event_id in self._terminal_reply_attempted:
+        return True
+    try:
+        return await self._markers.is_terminal(qevent.event_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 - an unreadable terminal check skips the edit
+        logger.warning(
+            "dependency wait notice terminal check failed for event %s",
+            qevent.event_id,
+            exc_info=True,
+        )
+        return True
 
 
 async def expire_capacity_wait(
@@ -67,6 +198,8 @@ async def expire_capacity_wait(
     lease: DeliveryLease,
     cause: str,
     grant_epoch: str | None,
+    wait_reply_ref: str | None,
+    send_notice: bool = True,
 ) -> tuple[bool, str | None]:
     lease.raise_if_lost()
     # A wait without a recorded grant never started work. A later message
@@ -74,18 +207,20 @@ async def expire_capacity_wait(
     if grant_epoch is not None:
         await self._quiesce_capacity_epoch(routing._thread_key_for(qevent), grant_epoch)
     lease.raise_if_lost()
+    if not send_notice:
+        # @spec HTTP-INVOCATION-EXECUTION-18: settle without unverified reply/outbox writes.
+        await self._markers.mark_done(qevent.event_id, marker_value="1")
+        self._minted_refs.pop(qevent.event_id, None)
+        self._terminal_reply_attempted.discard(qevent.event_id)
+        return False, None
+    if self._is_approval_resume(qevent.event_id):
+        qevent = await self._place_the_resumed_reply(qevent, wait_reply_ref=wait_reply_ref)
     route = routing._route_from_handle(qevent)
     delivered = False
     reply_ref: str | None = None
     try:
         try:
-            text = (
-                constants._CAPACITY_FAILED_REPLY
-                if cause == "delivery_exhausted"
-                else constants._CAPACITY_UNKNOWN_REPLY
-                if cause == "grant_unknown"
-                else constants._CAPACITY_EXPIRED_REPLY
-            )
+            text = _capacity_expiry_reply(self._is_approval_resume(qevent.event_id), cause)
             ack = await self._reply_for(qevent, route, text)
             reply_ref = ack.ref
             delivered = True
@@ -116,15 +251,13 @@ async def resolve_capacity_grant(self: Kernel, qevent: QueuedTurn, epoch: str) -
     return await self._quiesce_capacity_epoch(routing._thread_key_for(qevent), epoch)
 
 
-async def notify_capacity_expired(self: Kernel, qevent: QueuedTurn, *, cause: str) -> ReplyAck:
+async def notify_capacity_expired(
+    self: Kernel, qevent: QueuedTurn, *, cause: str, wait_reply_ref: str | None
+) -> ReplyAck:
     try:
-        text = (
-            constants._CAPACITY_FAILED_REPLY
-            if cause == "delivery_exhausted"
-            else constants._CAPACITY_UNKNOWN_REPLY
-            if cause == "grant_unknown"
-            else constants._CAPACITY_EXPIRED_REPLY
-        )
+        if self._is_approval_resume(qevent.event_id):
+            qevent = await self._place_the_resumed_reply(qevent, wait_reply_ref=wait_reply_ref)
+        text = _capacity_expiry_reply(self._is_approval_resume(qevent.event_id), cause)
         return await self._reply_for(qevent, routing._route_from_handle(qevent), text)
     finally:
         self._minted_refs.pop(qevent.event_id, None)
@@ -182,7 +315,7 @@ def _pressure_status_is_safe(status: dict[str, object]) -> bool:
 async def _reclaim_idle_route(
     self: Kernel,
     requesting_thread_key: str,
-    rejection: QuotaRejection,
+    rejection: CapacityRejection,
     *,
     remaining_s: float,
 ) -> _PressureResult:
@@ -203,7 +336,7 @@ async def _reclaim_idle_route(
 async def _reclaim_idle_route_before_deadline(
     self: Kernel,
     requesting_thread_key: str,
-    rejection: QuotaRejection,
+    rejection: CapacityRejection,
     *,
     pressure_deadline: float,
 ) -> _PressureResult:

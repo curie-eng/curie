@@ -6,27 +6,35 @@
 ``extensions.agents.x-k8s.io`` for ``SandboxClaim``) via the official client's
 CustomObjectsApi. Unit tests use an in-memory fake of the protocol (the K8s
 control plane is an external service); the real implementation is exercised by
-the k8scratch e2e test.
+the env-gated cluster e2e tests.
 """
 
 from __future__ import annotations
 
+import contextvars
+import copy
+import json
 import logging
 import re
 import socket
 import threading
 import time
-from collections.abc import Iterator, Mapping
+import weakref
+from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from decimal import Decimal
+from typing import Any, cast
 
 from aci_protocol import BootEnv
 from kubernetes import client as k8s_client
 from kubernetes import config as k8s_config
 from kubernetes.stream import portforward
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.exceptions import MaxRetryError
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from ..attachments import ATTACHMENTS_REF_ENV
 from ..workspace import (
@@ -37,32 +45,69 @@ from ..workspace import (
 )
 from .claim_tokens import (
     CLAIM_LABEL,
+    MODEL_AUTH_MODE_ENV,
     ClaimObjectNames,
     claim_object_names,
     claim_template_spec,
     executor_withheld_names,
+    personal_withheld_names,
     split_claim_tokens,
 )
-from .quota import quota_has_live_headroom, quota_rejection_is_valid
-from .resources import prepare_resources_claim
+from .quota import (
+    ADMISSION_DIMENSIONS,
+    quantity_bytes,
+    quota_has_live_headroom,
+    quota_rejection_is_valid,
+)
+from .resources import (
+    RUNNER_CONTAINER,
+    claim_resources_spec,
+    emptydir_size_limits,
+    pod_ephemeral_storage_limit,
+    pod_resources,
+    prepare_resources_claim,
+    runner_ephemeral_storage_limit,
+    runner_memory_limit,
+    spec_limits,
+)
+from .tool_probe import (
+    PROBE_PREFIX,
+    ProbeResult,
+    ProbeSelection,
+    parse_probe,
+    probe_template,
+    reported_digest,
+)
+from .tool_probe import (
+    digest as probe_digest,
+)
 from .types import (
     MANAGED_BY_LABEL,
     MANAGED_BY_VALUE,
+    MODEL_AUTH_MODE_LABEL,
+    CapacityInventory,
+    CapacityPod,
     ClaimNameConflict,
     ClaimTimeoutError,
     ClaimView,
     DaemonObjectKind,
     DaemonObjectView,
+    DeliveredLimits,
     KubeTransientError,
     ListableDaemonKind,
     OperatingMode,
     QuotaRejection,
+    QuotaStatus,
+    RecordedPod,
+    ResourceExhaustion,
     SandboxError,
     SandboxTermination,
     SandboxView,
     ToolDaemonMount,
     filter_agent_child_env,
 )
+
+ADMISSION_CLAIM_LABEL = "sandbox.users.io/curie-admission-claim"
 
 logger = logging.getLogger(__name__)
 
@@ -128,6 +173,19 @@ CONNECTOR_SECRET_KEYS_ENV = BootEnv.env_key("connector_secret_keys")
 # under REAP_GRACE_MARGIN_SECONDS (30 s); a stalled call fails the claim instead.
 _CLAIM_PREPARATION_TIMEOUT_S = 5.0
 
+# Short TTL for read-only RuntimeClass podFixed overhead lookups. RuntimeClass
+# objects are cluster-level config that rarely changes, while admission checks
+# run on every claim; errors are never cached so recovery is immediate.
+_RUNTIME_CLASS_OVERHEAD_TTL_S = 60.0
+
+# Short TTLs for read-only SandboxWarmPool existence probes. Pools are chart-
+# managed cluster config that rarely change, while every claim probes agent and
+# repository pools. Positive results cache longer; 404 misses use a shorter TTL
+# so newly rolled-out pools become visible promptly. Non-404 API errors are
+# never cached so recovery is immediate.
+_WARM_POOL_EXISTS_TTL_S = 30.0
+_WARM_POOL_MISSING_TTL_S = 5.0
+
 
 def _conditions_ready(status: dict[str, Any]) -> bool:
     for cond in status.get("conditions") or []:
@@ -167,6 +225,28 @@ def _resource_map(raw: str) -> dict[str, str] | None:
             return None
         values[key] = value
     return values or None
+
+
+def _transient_read[T](plural: str, name: str, read: Callable[[], T]) -> T:
+    """A typed single-object read with ``_get``'s transient classification.
+
+    The runtime-class and quota reads sit on the same footprint observation
+    path as ``_get`` but call the typed APIs directly (#5406), so they share
+    its classification instead of letting a 5xx or transport fault escape as
+    ``ApiException``/``MaxRetryError`` past the admission-wait handler. A
+    ``MaxRetryError`` is a urllib3 ``HTTPError``, so the transport branch also
+    covers it when its reason is not a timeout. 403/404 stay ``ApiException``.
+    """
+    try:
+        return read()
+    except k8s_client.ApiException as exc:
+        if exc.status in _TRANSIENT_STATUSES:
+            raise KubeTransientError(f"kube API {exc.status} reading {plural}/{name}") from exc
+        raise
+    except Urllib3HTTPError as exc:
+        raise KubeTransientError(
+            f"kube API transport error reading {plural}/{name}: {type(exc).__name__}"
+        ) from exc
 
 
 def _quota_rejection(status: dict[str, Any]) -> QuotaRejection | None:
@@ -278,6 +358,8 @@ def _sandbox_view(obj: dict[str, Any]) -> SandboxView:
         ready=_conditions_ready(status),
         service_fqdn=status.get("serviceFQDN") or None,
         operating_mode=str((obj.get("spec") or {}).get("operatingMode", "Running")),
+        # The in-cluster headless Service: plain HTTP at the root.
+        transport="http",
     )
 
 
@@ -289,7 +371,99 @@ def _safe_termination_reason(raw: object, *, fallback: str = "Terminated") -> st
     return fallback
 
 
-def _safe_pod_message(raw: object) -> str | None:
+_SCRATCH_SIZE_KEYS = "curie.ai/sandbox-scratch-size-keys"
+_SCRATCH_KEY_MAX_LEN = 120
+# Agent names follow the chart's DNS slug, at most 40 characters. Profile
+# names are catalog keys: the chart accepts any nonempty key, including
+# factory_large. The segment stays one values-path field, at most 63
+# characters, so a dot cannot add another path component.
+_AGENT_SLUG = r"[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?"
+_PROFILE_SLUG = r"[A-Za-z0-9_-]{1,63}"
+_SCRATCH_VALUE_KEY = re.compile(
+    rf"(?:agentSandbox\.workspaceSizeLimits\.{_AGENT_SLUG}"
+    rf"|agentSandbox\.runner\.workspace\.sizeLimit"
+    rf"|agentSandbox\.runner\.hardening\.writablePathSizeLimit"
+    rf"|agentSandbox\.resourceProfiles\.{_PROFILE_SLUG}"
+    rf"\.(?:workspaceSizeLimit|homeSizeLimit|tmpSizeLimit|writablePathSizeLimit))"
+)
+
+
+def _scratch_mount_path(pod: Any, volume: str) -> str | None:
+    """Mount path of ``volume`` when the pod spec also declares that volume.
+
+    Missing attributes stay unmatched. The live client and the tests both use
+    attribute access, and pods from older tests omit ``spec``.
+    """
+
+    spec = getattr(pod, "spec", None)
+    volumes = getattr(spec, "volumes", None)
+    if not isinstance(volumes, list) or not any(
+        getattr(item, "name", None) == volume for item in volumes
+    ):
+        return None
+    containers = getattr(spec, "containers", None)
+    if not isinstance(containers, list):
+        return None
+    for container in containers:
+        mounts = getattr(container, "volume_mounts", None)
+        if not isinstance(mounts, list):
+            continue
+        for mount in mounts:
+            if getattr(mount, "name", None) != volume:
+                continue
+            path = getattr(mount, "mount_path", None)
+            if isinstance(path, str) and path:
+                return path
+    return None
+
+
+def _scratch_stamp_entry(pod: Any, volume: str) -> dict[str, Any] | None:
+    metadata = getattr(pod, "metadata", None)
+    annotations = getattr(metadata, "annotations", None)
+    if not isinstance(annotations, dict):
+        return None
+    raw = annotations.get(_SCRATCH_SIZE_KEYS)
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    entry = parsed.get(volume)
+    return entry if isinstance(entry, dict) else None
+
+
+def _scratch_eviction_detail(pod: Any, volume: str, limit: str) -> str | None:
+    """Name the mount and the stamped values key, or None to keep the allowlist.
+
+    The volume name and the limit come from the kubelet allowlist match. The
+    key comes from the pod annotation and must be one of the envelope paths.
+    A rejected key is not copied into the detail. ``ephemeral`` appends the
+    type remedy only when it is JSON true; JSON false still names the key.
+    """
+
+    mount_path = _scratch_mount_path(pod, volume)
+    entry = _scratch_stamp_entry(pod, volume)
+    if mount_path is None or entry is None:
+        return None
+    key = entry.get("key")
+    ephemeral = entry.get("ephemeral")
+    if (
+        not isinstance(key, str)
+        or len(key) > _SCRATCH_KEY_MAX_LEN
+        or _SCRATCH_VALUE_KEY.fullmatch(key) is None
+        or not isinstance(ephemeral, bool)
+    ):
+        return None
+    detail = f"sandbox scratch {mount_path} ({volume}) exceeded {limit}; raise {key}"
+    if ephemeral:
+        detail += " or set scratchVolume.type=ephemeral"
+    return detail
+
+
+def _safe_pod_message(raw: object, pod: Any = None) -> str | None:
     if not isinstance(raw, str):
         return None
     # Kubernetes messages are untrusted free text. Extract only the shape
@@ -303,6 +477,9 @@ def _safe_pod_message(raw: object) -> str | None:
     if match is None:
         return None
     volume, limit = match.groups()
+    mapped = _scratch_eviction_detail(pod, volume, limit)
+    if mapped is not None:
+        return mapped
     return f'Usage of EmptyDir volume "{volume}" exceeds the limit "{limit}"'
 
 
@@ -335,7 +512,7 @@ def _pod_termination(pod: Any, *, since: datetime) -> SandboxTermination | None:
     if phase == "Failed" and reason == "Evicted":
         return SandboxTermination(
             "Evicted",
-            _safe_pod_message(getattr(status, "message", None)),
+            _safe_pod_message(getattr(status, "message", None), pod),
             _runner_exit_code(status),
         )
 
@@ -388,8 +565,185 @@ def _pod_termination(pod: Any, *, since: datetime) -> SandboxTermination | None:
     return None
 
 
+# The kubelet's own eviction sentences (pkg/kubelet/eviction), matched whole.
+# Anything else, including node pressure, names no exhausted limit.
+_QUANTITY_TEXT = r"[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+|[KMGTPE]i|[numkMGTPE])?"
+_EMPTYDIR_EVICTION = re.compile(
+    rf'Usage of EmptyDir volume "([a-z0-9](?:[a-z0-9.-]{{0,61}}[a-z0-9])?)" '
+    rf'exceeds the limit "({_QUANTITY_TEXT})"\. ?'
+)
+_POD_STORAGE_EVICTION = re.compile(
+    rf"Pod ephemeral local storage usage exceeds the total limit of containers "
+    rf"({_QUANTITY_TEXT})\. ?"
+)
+_CONTAINER_STORAGE_EVICTION = re.compile(
+    rf"Container ([a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?) exceeded its local ephemeral "
+    rf'storage limit "({_QUANTITY_TEXT})"\. ?'
+)
+# DisruptionTarget reasons that name a disruption outside the sandbox: the
+# taint manager, pod garbage collection and an Eviction API call (a node
+# drain). Neither this worker nor the chart evicts sandbox pods through the
+# Eviction API; pressure retirement deletes the claim. TerminationByKubelet
+# (node pressure) and PreemptionByScheduler are deliberately absent.
+_EXTERNAL_DISRUPTION_REASONS = frozenset(
+    {"DeletionByTaintManager", "DeletionByPodGC", "EvictionByEvictionAPI"}
+)
+
+
+def _wire(value: Any) -> Any:
+    """A Kubernetes client model as its camelCase wire dict.
+
+    Raises TypeError for anything that is not a client model, plain JSON data
+    or a list or dict of those, so an unknown object never reads as a spec.
+    """
+
+    if value is None or isinstance(value, str | int | float):
+        return value
+    if isinstance(value, list):
+        return [_wire(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _wire(item) for key, item in value.items()}
+    attribute_map = getattr(value, "attribute_map", None)
+    openapi_types = getattr(value, "openapi_types", None)
+    if not isinstance(attribute_map, dict) or not isinstance(openapi_types, dict):
+        raise TypeError(f"{type(value).__name__} is not a Kubernetes model")
+    return {
+        attribute_map[name]: _wire(getattr(value, name))
+        for name in openapi_types
+        if getattr(value, name) is not None
+    }
+
+
+def _pod_spec(pod: Any) -> dict[str, Any] | None:
+    """The wire spec of a pod read from the API, or None when it has none."""
+
+    try:
+        spec = _wire(getattr(pod, "spec", None))
+    except (TypeError, KeyError):
+        return None
+    return spec if isinstance(spec, dict) else None
+
+
+def _storage_exhaustion(spec: dict[str, Any], message: object) -> ResourceExhaustion | None:
+    """The storage limit an Evicted pod's own status message names, checked against its spec.
+
+    The message limit must equal the spec limit as a quantity, so a message
+    for another limit, a volume the spec does not declare, or a total that
+    differs from the containers' sum names nothing.
+    """
+
+    if not isinstance(message, str):
+        return None
+    scratch = _EMPTYDIR_EVICTION.fullmatch(message)
+    if scratch is not None:
+        volume, text = scratch.groups()
+        declared = emptydir_size_limits(spec).get(volume)
+        stated = quantity_bytes(text)
+        if declared is None or stated != declared:
+            return None
+        return ResourceExhaustion("scratch", volume, declared)
+    total = pod_ephemeral_storage_limit(spec)
+    if total is None:
+        return None
+    pod_level = _POD_STORAGE_EVICTION.fullmatch(message)
+    if pod_level is not None:
+        if quantity_bytes(pod_level.group(1)) != total:
+            return None
+        return ResourceExhaustion("ephemeral_storage", None, total)
+    container_level = _CONTAINER_STORAGE_EVICTION.fullmatch(message)
+    if container_level is not None:
+        container, text = container_level.groups()
+        own = runner_ephemeral_storage_limit(spec)
+        if container != RUNNER_CONTAINER or own is None or quantity_bytes(text) != own:
+            return None
+        return ResourceExhaustion("ephemeral_storage", None, total)
+    return None
+
+
+def _pod_exhaustion(pod: Any, reason: str) -> ResourceExhaustion | None:
+    """Positive identification of what ended the runner, from one readable pod.
+
+    ``reason`` is that same pod's status termination reason. OOMKilled comes
+    only from the runner container's own terminated state, Evicted only from
+    the pod's own status message, and a node disruption only from an
+    allowlisted DisruptionTarget condition. Events never identify anything.
+    """
+
+    spec = _pod_spec(pod)
+    if spec is None:
+        return None
+    status = getattr(pod, "status", None)
+    if reason == "OOMKilled":
+        limit = runner_memory_limit(spec)
+        return None if limit is None else ResourceExhaustion("memory", None, limit)
+    if reason == "Evicted":
+        return _storage_exhaustion(spec, getattr(status, "message", None))
+    for condition in getattr(status, "conditions", None) or []:
+        if (
+            getattr(condition, "type", None) == "DisruptionTarget"
+            and getattr(condition, "status", None) == "True"
+            and getattr(condition, "reason", None) in _EXTERNAL_DISRUPTION_REASONS
+        ):
+            return ResourceExhaustion("node_disruption", None, None)
+    return None
+
+
+def _event_time(event: Any) -> object:
+    return (
+        getattr(getattr(event, "series", None), "last_observed_time", None)
+        or getattr(event, "last_timestamp", None)
+        or getattr(event, "event_time", None)
+        or getattr(getattr(event, "metadata", None), "creation_timestamp", None)
+    )
+
+
+def _bound_storage_eviction(
+    events: Any,
+    *,
+    pod_name: str,
+    recorded: RecordedPod | None,
+    since: datetime,
+    pod: Any = None,
+) -> SandboxTermination | None:
+    """A storage eviction named by the kubelet's own event for the recorded pod.
+
+    The sandbox controller replaces an evicted pod within seconds, so its own
+    status is often gone by the time a dropped stream is diagnosed. The event
+    is accepted only because it is bound to the UID and the limit this worker
+    recorded at start: the reason is exactly Evicted, the involved object is
+    the recorded pod, and the message is the kubelet's sentence in full,
+    stating the limit the recorded spec declares. Anything else names nothing.
+    """
+
+    if recorded is None or not isinstance(recorded.uid, str) or not recorded.uid:
+        return None
+    spec = dict(recorded.spec)
+    for event in getattr(events, "items", None) or []:
+        involved = getattr(event, "involved_object", None)
+        if (
+            getattr(event, "reason", None) != "Evicted"
+            or getattr(involved, "kind", None) != "Pod"
+            or getattr(involved, "name", None) != pod_name
+            or getattr(involved, "uid", None) != recorded.uid
+            or not _recent(_event_time(event), since=since)
+        ):
+            continue
+        message = getattr(event, "message", None)
+        exhaustion = _storage_exhaustion(spec, message)
+        if exhaustion is not None:
+            return SandboxTermination(
+                "Evicted", _safe_pod_message(message, pod), exhaustion=exhaustion
+            )
+    return None
+
+
 def _event_termination(
-    events: Any, *, pod_name: str, pod_uid: str | None, since: datetime
+    events: Any,
+    *,
+    pod_name: str,
+    pod_uid: str | None,
+    since: datetime,
+    pod: Any = None,
 ) -> SandboxTermination | None:
     # Event lists are name filtered at the API, then checked here as well.
     # A readable pod's UID prevents an old event for a reused name from being
@@ -403,20 +757,14 @@ def _event_termination(
             or (pod_uid is not None and getattr(involved, "uid", None) != pod_uid)
         ):
             continue
-        event_time = (
-            getattr(getattr(event, "series", None), "last_observed_time", None)
-            or getattr(event, "last_timestamp", None)
-            or getattr(event, "event_time", None)
-            or getattr(getattr(event, "metadata", None), "creation_timestamp", None)
-        )
-        if not _recent(event_time, since=since):
+        if not _recent(_event_time(event), since=since):
             continue
         reason = getattr(event, "reason", None)
         if reason in {"Evicted", "OOMKilled", "OOMKilling"}:
             matches.append(
                 SandboxTermination(
                     _safe_termination_reason(reason),
-                    _safe_pod_message(getattr(event, "message", None)),
+                    _safe_pod_message(getattr(event, "message", None), pod),
                 )
             )
     for preferred in ("Evicted", "OOMKilled", "OOMKilling"):
@@ -485,6 +833,43 @@ def _daemon_view(kind: DaemonObjectKind, obj: Any) -> DaemonObjectView:
 # threads behind repeated pings (each one fails closed instead).
 _PORT_FORWARDS = threading.BoundedSemaphore(8)
 
+# The capacity inventory's three LISTs run here (#5630): three for each of up to
+# 16 inventories in flight at once, the default per-worker turn concurrency
+# (CURIE_WORKER_MAX_CONCURRENCY). One bounded pool for the process, not one per
+# call: threads start lazily and are reused, so ticks do not grow them. A LIST
+# still queued when its call ends is cancelled and never issues a request. A
+# LIST already reading cannot be interrupted; it finishes in the background on
+# its pool thread within the SDK's own timeouts, its result or error is
+# discarded, and nothing retries it.
+_INVENTORY_LIST_THREADS = 48
+_INVENTORY_THREAD_POOL_MAXSIZE = 2
+_INVENTORY_POOL = ThreadPoolExecutor(
+    max_workers=_INVENTORY_LIST_THREADS, thread_name_prefix="capacity-inventory"
+)
+
+
+def _close_api_clients(clients: list[k8s_client.ApiClient], lock: threading.Lock) -> None:
+    with lock:
+        pending = list(clients)
+        clients.clear()
+    for api_client in pending:
+        try:
+            api_client.close()  # type: ignore[no-untyped-call]
+        except Exception:  # noqa: BLE001 - best-effort socket teardown
+            pass
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Whether ``exc`` represents a client-side or transport timeout."""
+
+    if isinstance(exc, (TimeoutError, Urllib3TimeoutError)):
+        return True
+    if isinstance(exc, MaxRetryError) and isinstance(exc.reason, Urllib3TimeoutError):
+        return True
+    if isinstance(exc, KubeTransientError) and exc.__cause__ is not None:
+        return _is_timeout_error(exc.__cause__)
+    return False
+
 
 def _owner_ref(api_version: str, kind: str, name: str, uid: str) -> dict[str, str]:
     """An ownerReference with no ``controller`` or ``blockOwnerDeletion``."""
@@ -500,22 +885,286 @@ class KubernetesSandboxClient:
         namespace: str,
         *,
         kubeconfig: str | None = None,
+        configuration: k8s_client.Configuration | None = None,
+        api: Any = None,
+        core_api: Any = None,
+        networking_api: Any = None,
+        node_api: Any = None,
+        inventory_api_factory: Callable[[], tuple[Any, Any]] | None = None,
     ) -> None:
-        try:
-            k8s_config.load_incluster_config()
-        except k8s_config.ConfigException:
-            k8s_config.load_kube_config(config_file=kubeconfig)
-        configuration = k8s_client.Configuration.get_default_copy()
-        # The installed client otherwise inherits urllib3's three retry
-        # default. That would multiply every explicit request timeout by four
-        # and make the pressure deletion envelope false.
-        configuration.retries = 0
-        api_client = k8s_client.ApiClient(configuration=configuration)
-        self._configuration = configuration
-        self._api = k8s_client.CustomObjectsApi(api_client)
-        self._core_api = k8s_client.CoreV1Api(api_client)
-        self._networking_api = k8s_client.NetworkingV1Api(api_client)
+        injected_apis = any(
+            double is not None for double in (api, core_api, networking_api, node_api)
+        )
+        self._configuration: k8s_client.Configuration | None
+        self._api_client: k8s_client.ApiClient | None
+        self._api: k8s_client.CustomObjectsApi
+        self._core_api: k8s_client.CoreV1Api
+        self._networking_api: k8s_client.NetworkingV1Api
+        self._node_api: k8s_client.NodeV1Api
+        if injected_apis:
+            self._configuration = configuration
+            self._api_client = None
+            self._api = api
+            self._core_api = core_api
+            self._networking_api = networking_api
+            self._node_api = node_api
+        else:
+            if configuration is None:
+                try:
+                    k8s_config.load_incluster_config()  # type: ignore[no-untyped-call]
+                except k8s_config.ConfigException:
+                    k8s_config.load_kube_config(config_file=kubeconfig)  # type: ignore[no-untyped-call]
+                configuration = k8s_client.Configuration.get_default_copy()
+            # The installed client otherwise inherits urllib3's three retry
+            # default. That would multiply every explicit request timeout by four
+            # and make the pressure deletion envelope false.
+            configuration.retries = 0
+            api_client = k8s_client.ApiClient(configuration=configuration)
+            self._configuration = configuration
+            self._api_client = api_client
+            self._api = k8s_client.CustomObjectsApi(api_client)
+            self._core_api = k8s_client.CoreV1Api(api_client)
+            self._networking_api = k8s_client.NetworkingV1Api(api_client)
+            self._node_api = k8s_client.NodeV1Api(api_client)
         self._namespace = namespace
+        self._tool_probe_sandboxes: dict[str, str] = {}
+        self._runtime_class_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._runtime_class_cache_lock = threading.Lock()
+        self._warm_pool_cache: dict[str, tuple[float, bool]] = {}
+        self._warm_pool_cache_lock = threading.Lock()
+        self._inventory_thread_local = threading.local()
+        self._inventory_clients: list[k8s_client.ApiClient] = []
+        self._inventory_clients_lock = threading.Lock()
+        self._inventory_finalizer = weakref.finalize(
+            self, _close_api_clients, self._inventory_clients, self._inventory_clients_lock
+        )
+        self._inventory_api_factory: (
+            Callable[[], tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]] | None
+        )
+        if inventory_api_factory is not None:
+            self._inventory_api_factory = inventory_api_factory
+        elif not injected_apis:
+            self._inventory_api_factory = self._build_thread_inventory_apis
+        else:
+            self._inventory_api_factory = None
+
+    def close(self) -> None:
+        """Close per-thread inventory clients and the main ApiClient, if owned."""
+
+        _close_api_clients(self._inventory_clients, self._inventory_clients_lock)
+        self._inventory_thread_local = threading.local()
+        if self._api_client is not None:
+            self._api_client.close()  # type: ignore[no-untyped-call]
+
+    def _build_thread_inventory_apis(
+        self,
+    ) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
+        """Build a private (CustomObjectsApi, CoreV1Api) for one inventory pool thread.
+
+        Sharing one ``ApiClient`` across the 48-thread ``_INVENTORY_POOL`` causes
+        urllib3 connection churn beyond the default ``cpu_count * 5`` pool size
+        and concurrent token-refresh mutations on ``Configuration.api_key``.
+        Cloning ``self._configuration`` per pool thread lets each worker reuse
+        its own keep-alive connections across ticks.
+        """
+
+        assert self._configuration is not None
+        thread_config = copy.copy(self._configuration)
+        if isinstance(self._configuration.api_key, dict):
+            thread_config.api_key = dict(self._configuration.api_key)
+        if isinstance(self._configuration.api_key_prefix, dict):
+            thread_config.api_key_prefix = dict(self._configuration.api_key_prefix)
+        thread_config.connection_pool_maxsize = _INVENTORY_THREAD_POOL_MAXSIZE
+        api_client = k8s_client.ApiClient(configuration=thread_config)
+        with self._inventory_clients_lock:
+            self._inventory_clients.append(api_client)
+        return (
+            k8s_client.CustomObjectsApi(api_client),
+            k8s_client.CoreV1Api(api_client),
+        )
+
+    def _inventory_apis(self) -> tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api]:
+        """Return this inventory pool thread's private (CustomObjectsApi, CoreV1Api)."""
+
+        pair: tuple[k8s_client.CustomObjectsApi, k8s_client.CoreV1Api] | None = getattr(
+            self._inventory_thread_local, "apis", None
+        )
+        if pair is None:
+            if self._inventory_api_factory is None:
+                raise RuntimeError(
+                    "inventory_api_factory is required for capacity_inventory with injected APIs"
+                )
+            pair = self._inventory_api_factory()
+            self._inventory_thread_local.apis = pair
+        return pair
+
+    def inspect_tool_probe(self, pool: str, *, deadline: float) -> ProbeSelection:
+        template = self._pool_template_name(pool, request_timeout_seconds=_claim_timeout(deadline))
+        spec = self._source_template_spec(
+            template, request_timeout_seconds=_claim_timeout(deadline)
+        )
+        return ProbeSelection(
+            pool, template, spec, probe_digest([pool, template, spec]), frozenset()
+        )
+
+    def create_tool_probe(self, name: str, selection: ProbeSelection, *, deadline: float) -> None:
+        """Create a cold claim from the selected image, with no runtime credentials."""
+        spec = probe_template(selection, name)
+        names = claim_object_names(name)
+        labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE, CLAIM_LABEL: name}
+        created = cast(
+            dict[str, Any],
+            self._api.create_namespaced_custom_object(
+                EXT_GROUP,
+                EXT_VERSION,
+                self._namespace,
+                "sandboxtemplates",
+                _extension_body(
+                    "SandboxTemplate", {"name": names.template, "labels": labels}, spec
+                ),
+                _request_timeout=_claim_timeout(deadline),
+            ),
+        )
+        owner = _owner_ref(
+            f"{EXT_GROUP}/{EXT_VERSION}",
+            "SandboxTemplate",
+            names.template,
+            created["metadata"]["uid"],
+        )
+        self._api.create_namespaced_custom_object(
+            EXT_GROUP,
+            EXT_VERSION,
+            self._namespace,
+            "sandboxwarmpools",
+            _extension_body(
+                "SandboxWarmPool",
+                {"name": names.pool, "labels": labels, "ownerReferences": [owner]},
+                {"replicas": 0, "sandboxTemplateRef": {"name": names.template}},
+            ),
+            _request_timeout=_claim_timeout(deadline),
+        )
+        self.create_claim(name, pool=names.pool, env={}, labels=labels, deadline=deadline)
+        claim = self._get(
+            EXT_GROUP,
+            EXT_VERSION,
+            "sandboxclaims",
+            name,
+            request_timeout_seconds=_claim_timeout(deadline),
+        )
+        if claim is None:
+            raise ValueError("observation claim disappeared")
+        self._api.patch_namespaced_custom_object(
+            EXT_GROUP,
+            EXT_VERSION,
+            self._namespace,
+            "sandboxtemplates",
+            names.template,
+            {
+                "metadata": {
+                    "ownerReferences": [
+                        _owner_ref(
+                            f"{EXT_GROUP}/{EXT_VERSION}",
+                            "SandboxClaim",
+                            name,
+                            claim["metadata"]["uid"],
+                        )
+                    ]
+                }
+            },
+            _request_timeout=_claim_timeout(deadline),
+        )
+
+    def read_tool_probe(self, sandbox: str, *, deadline: float) -> ProbeResult | None:
+        """Read only the fixed result and the cluster-reported container identity."""
+        pod = self._core_api.read_namespaced_pod(
+            sandbox, self._namespace, _request_timeout=_claim_timeout(deadline)
+        )
+        status, spec = pod.status, pod.spec
+        if status is None or spec is None:
+            return None
+        container = next((c for c in status.container_statuses or [] if c.name == "runner"), None)
+        if container is None or container.state is None or container.state.terminated is None:
+            return None
+        if container.state.terminated.exit_code != 0:
+            raise ValueError("tool observation failed")
+        runner = next(c for c in spec.containers if c.name == "runner")
+        security = runner.security_context
+        user_id = None if security is None else security.run_as_user
+        if user_id is None and spec.security_context is not None:
+            user_id = spec.security_context.run_as_user
+        if type(user_id) is not int:
+            raise ValueError("sandbox user identity unavailable")
+        output = self._core_api.read_namespaced_pod_log(
+            sandbox,
+            self._namespace,
+            container="runner",
+            limit_bytes=4096,
+            _request_timeout=_claim_timeout(deadline),
+        )
+        if not isinstance(container.image_id, str):
+            raise ValueError("runner image identity unavailable")
+        present, platform = parse_probe(output)
+        return ProbeResult(present, reported_digest(container.image_id), platform, user_id)
+
+    def delete_tool_probe(self, name: str, *, deadline: float) -> bool:
+        if not name.startswith(PROBE_PREFIX):
+            raise ValueError("invalid observation claim")
+        claim = self.get_claim(name, request_timeout_seconds=_claim_timeout(deadline))
+        if claim is not None and claim.sandbox_name is not None:
+            self._tool_probe_sandboxes[name] = claim.sandbox_name
+        sandbox = self._tool_probe_sandboxes.get(name)
+        try:
+            self._api.delete_namespaced_custom_object(
+                EXT_GROUP,
+                EXT_VERSION,
+                self._namespace,
+                "sandboxclaims",
+                name,
+                body=k8s_client.V1DeleteOptions(propagation_policy="Foreground"),
+                _request_timeout=_claim_timeout(deadline),
+            )
+        except k8s_client.ApiException as exc:
+            if exc.status != 404:
+                raise
+        self._rollback_delete("sandboxtemplates", claim_object_names(name).template)
+        while True:
+            claim = self.get_claim(name, request_timeout_seconds=_claim_timeout(deadline))
+            pod: Any = None
+            if sandbox is not None:
+                pod = self._get(
+                    CORE_GROUP,
+                    CORE_VERSION,
+                    "sandboxes",
+                    sandbox,
+                    request_timeout_seconds=_claim_timeout(deadline),
+                )
+                if pod is None:
+                    try:
+                        pod = self._core_api.read_namespaced_pod(
+                            sandbox, self._namespace, _request_timeout=_claim_timeout(deadline)
+                        )
+                    except k8s_client.ApiException as exc:
+                        if exc.status != 404:
+                            raise
+            names = claim_object_names(name)
+            template = self._get(
+                EXT_GROUP,
+                EXT_VERSION,
+                "sandboxtemplates",
+                names.template,
+                request_timeout_seconds=_claim_timeout(deadline),
+            )
+            pool = self._get(
+                EXT_GROUP,
+                EXT_VERSION,
+                "sandboxwarmpools",
+                names.pool,
+                request_timeout_seconds=_claim_timeout(deadline),
+            )
+            if claim is None and pod is None and template is None and pool is None:
+                self._tool_probe_sandboxes.pop(name, None)
+                return True
+            time.sleep(min(0.2, _claim_timeout(deadline)))
 
     def _resources_pool(
         self,
@@ -533,20 +1182,11 @@ class KubernetesSandboxClient:
         if not agent_name:
             raise ValueError("runner resources require an agent name")
         source_name = pool[: -len("-pool")] if pool.endswith("-pool") else pool
-        try:
-            source = self._api.get_namespaced_custom_object(
-                EXT_GROUP,
-                EXT_VERSION,
-                self._namespace,
-                "sandboxtemplates",
-                source_name,
-                _request_timeout=_claim_timeout(deadline),
-            )
-        except k8s_client.ApiException as exc:
-            if exc.status == 404:
-                raise ValueError(f"source template {source_name} is missing") from exc
-            raise
-        templates = {source_name: source.get("spec") or {}}
+        source = self._source_template_spec(
+            self._pool_template_name(pool, request_timeout_seconds=_claim_timeout(deadline)),
+            request_timeout_seconds=_claim_timeout(deadline),
+        )
+        templates = {source_name: source}
         warm_pools: dict[str, Any] = {}
         owned_pool = prepare_resources_claim(
             pool, agent_name, runner_resources, templates, warm_pools
@@ -592,6 +1232,8 @@ class KubernetesSandboxClient:
                 body,
                 _request_timeout=_claim_timeout(deadline),
             )
+            if plural == "sandboxwarmpools":
+                self._invalidate_warm_pool_cache(name)
             return
         self._api.patch_namespaced_custom_object(
             EXT_GROUP,
@@ -602,6 +1244,16 @@ class KubernetesSandboxClient:
             body,
             _request_timeout=_claim_timeout(deadline),
         )
+        if plural == "sandboxwarmpools":
+            self._invalidate_warm_pool_cache(name)
+
+    def _invalidate_warm_pool_cache(self, name: str) -> None:
+        cache: dict[str, tuple[float, bool]] | None = self.__dict__.get("_warm_pool_cache")
+        lock: threading.Lock | None = self.__dict__.get("_warm_pool_cache_lock")
+        if cache is None or lock is None:
+            return
+        with lock:
+            cache.pop(name, None)
 
     def _claim_scoped_pool(
         self,
@@ -613,8 +1265,9 @@ class KubernetesSandboxClient:
         executor_secret_names: frozenset[str] | None = None,
         executor_withheld: frozenset[str] = frozenset(),
         tool_daemon: ToolDaemonMount | None = None,
-    ) -> ClaimObjectNames:
-        """Write the per-claim template, token Secret and pool; return their names.
+        personal_mode: bool = False,
+    ) -> tuple[ClaimObjectNames, frozenset[str]]:
+        """Write the claim objects; return names and personal credential names.
 
         The source template is the one ``pool``'s ``sandboxTemplateRef`` names,
         so per-agent connector ``secretKeyRef`` entries (#1488) survive the copy.
@@ -625,9 +1278,14 @@ class KubernetesSandboxClient:
         """
 
         names = claim_object_names(claim)
-        source_name = self._pool_template_name(pool, deadline)
+        source_name = self._pool_template_name(
+            pool, request_timeout_seconds=_claim_timeout(deadline)
+        )
         source_spec = self._source_template_spec(
             source_name, request_timeout_seconds=_claim_timeout(deadline)
+        )
+        personal_withheld = (
+            personal_withheld_names(source_spec) if personal_mode else frozenset()
         )
         spec = claim_template_spec(
             source_spec,
@@ -638,18 +1296,22 @@ class KubernetesSandboxClient:
             executor_secret_names=executor_secret_names,
             executor_withheld=executor_withheld,
             tool_daemon=tool_daemon,
+            personal_mode=personal_mode,
         )
         labels = {MANAGED_BY_LABEL: MANAGED_BY_VALUE, CLAIM_LABEL: claim}
         try:
-            created = self._api.create_namespaced_custom_object(
-                EXT_GROUP,
-                EXT_VERSION,
-                self._namespace,
-                "sandboxtemplates",
-                _extension_body(
-                    "SandboxTemplate", {"name": names.template, "labels": labels}, spec
+            created = cast(
+                dict[str, Any],
+                self._api.create_namespaced_custom_object(
+                    EXT_GROUP,
+                    EXT_VERSION,
+                    self._namespace,
+                    "sandboxtemplates",
+                    _extension_body(
+                        "SandboxTemplate", {"name": names.template, "labels": labels}, spec
+                    ),
+                    _request_timeout=_claim_timeout(deadline),
                 ),
-                _request_timeout=_claim_timeout(deadline),
             )
         except k8s_client.ApiException as exc:
             # Raised with no rollback: a template already at this name is not ours.
@@ -670,13 +1332,16 @@ class KubernetesSandboxClient:
             files = {} if tool_daemon is None else dict(tool_daemon.files)
             self._core_api.create_namespaced_secret(
                 self._namespace,
-                {
-                    "apiVersion": "v1",
-                    "kind": "Secret",
-                    "type": "Opaque",
-                    "metadata": metadata,
-                    "stringData": {**tokens, **files},
-                },
+                cast(
+                    k8s_client.V1Secret,
+                    {
+                        "apiVersion": "v1",
+                        "kind": "Secret",
+                        "type": "Opaque",
+                        "metadata": metadata,
+                        "stringData": {**tokens, **files},
+                    },
+                ),
                 _request_timeout=_claim_timeout(deadline),
             )
             self._api.create_namespaced_custom_object(
@@ -694,9 +1359,9 @@ class KubernetesSandboxClient:
         except Exception:
             self._rollback_delete("sandboxtemplates", names.template)
             raise
-        return names
+        return names, personal_withheld
 
-    def _pool_template_name(self, pool: str, deadline: float) -> str:
+    def _pool_template_name(self, pool: str, *, request_timeout_seconds: float) -> str:
         """The template ``pool``'s ``sandboxTemplateRef`` names; a missing pool refuses."""
 
         obj = self._get(
@@ -704,7 +1369,7 @@ class KubernetesSandboxClient:
             EXT_VERSION,
             "sandboxwarmpools",
             pool,
-            request_timeout_seconds=_claim_timeout(deadline),
+            request_timeout_seconds=request_timeout_seconds,
         )
         if obj is None:
             raise ValueError(f"source pool {pool} is missing")
@@ -728,6 +1393,384 @@ class KubernetesSandboxClient:
             raise ValueError(f"source template {name} is missing")
         spec: dict[str, Any] = obj.get("spec") or {}
         return spec
+
+    def _runtime_class_overhead(
+        self, runtime_class: str, *, request_timeout_seconds: float
+    ) -> dict[str, str]:
+        """Read-only RuntimeClass podFixed overhead with a short TTL cache.
+
+        Cache attributes are lazily initialized via ``__dict__.setdefault`` so
+        test harnesses constructed with ``__new__`` work identically. Only
+        successful lookups are cached; errors always retry on the next call.
+        """
+        cache: dict[str, tuple[float, dict[str, str]]] = self.__dict__.setdefault(
+            "_runtime_class_cache", {}
+        )
+        lock: threading.Lock = self.__dict__.setdefault(
+            "_runtime_class_cache_lock", threading.Lock()
+        )
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(runtime_class)
+            if entry is not None and entry[0] > now:
+                return dict(entry[1])
+        runtime = _transient_read(
+            "runtimeclasses",
+            runtime_class,
+            lambda: self._node_api.read_runtime_class(
+                runtime_class, _request_timeout=request_timeout_seconds
+            ),
+        )
+        overhead = getattr(runtime, "overhead", None)
+        pod_fixed = dict(getattr(overhead, "pod_fixed", None) or {})
+        with lock:
+            cache[runtime_class] = (time.monotonic() + _RUNTIME_CLASS_OVERHEAD_TTL_S, pod_fixed)
+        return dict(pod_fixed)
+
+    def _capacity_pod_spec(
+        self,
+        spec: dict[str, Any],
+        *,
+        runtime_class_overheads: dict[str, dict[str, str]],
+        request_timeout_seconds: float,
+    ) -> dict[str, Any]:
+        pod = copy.deepcopy(spec)
+        runtime_class = pod.get("runtimeClassName")
+        if runtime_class and not pod.get("overhead"):
+            if runtime_class not in runtime_class_overheads:
+                runtime_class_overheads[runtime_class] = self._runtime_class_overhead(
+                    runtime_class, request_timeout_seconds=request_timeout_seconds
+                )
+            pod["overhead"] = dict(runtime_class_overheads[runtime_class])
+        return pod
+
+    def _claim_pod_spec(
+        self,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+        *,
+        request_timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """The pod spec the next claim from ``pool`` would run, read only.
+
+        The source template ``pool`` names plus the override, as the claim
+        resolves it. Raises when the template does not resolve.
+        """
+
+        source = self._source_template_spec(
+            self._pool_template_name(pool, request_timeout_seconds=request_timeout_seconds),
+            request_timeout_seconds=request_timeout_seconds,
+        )
+        if runner_resources is not None:
+            if not agent_name:
+                raise ValueError("runner resources require an agent name")
+            source = claim_resources_spec(source, runner_resources)
+        spec: dict[str, Any] = source["podTemplate"]["spec"]
+        return spec
+
+    def claim_resources(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+        executor_secret_names: frozenset[str] | None,
+    ) -> dict[str, str]:
+        del executor_secret_names
+        timeout = 1.0
+        return pod_resources(
+            self._capacity_pod_spec(
+                self._claim_pod_spec(
+                    pool, runner_resources, agent_name, request_timeout_seconds=timeout
+                ),
+                runtime_class_overheads={},
+                request_timeout_seconds=timeout,
+            )
+        )
+
+    def claim_limits(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+    ) -> DeliveredLimits:
+        return spec_limits(
+            self._claim_pod_spec(pool, runner_resources, agent_name, request_timeout_seconds=1.0)
+        )
+
+    def pod_limits(self, name: str, *, request_timeout_seconds: float) -> DeliveredLimits | None:
+        """The limits in the pod's own spec, which a warm pod may hold apart from its template."""
+
+        try:
+            pod = self._core_api.read_namespaced_pod(
+                name,
+                self._namespace,
+                _request_timeout=request_timeout_seconds,
+            )
+        except Exception:  # noqa: BLE001 - an unread pod is an unobserved limit
+            return None
+        spec = _pod_spec(pod)
+        if spec is None:
+            return None
+        limits = spec_limits(spec)
+        uid = getattr(getattr(pod, "metadata", None), "uid", None)
+        if isinstance(uid, str) and uid:
+            limits = replace(limits, recorded=RecordedPod(uid=uid, spec=spec))
+        return limits
+
+    def capacity_inventory(
+        self,
+        *,
+        priority_class: str,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        request_timeout_seconds: float,
+    ) -> CapacityInventory:
+        started_at = time.monotonic()
+        try:
+            return self._read_capacity_inventory(
+                priority_class=priority_class,
+                known_claim_resources=known_claim_resources,
+                request_timeout_seconds=request_timeout_seconds,
+                started_at=started_at,
+            )
+        except Exception as exc:
+            if _is_timeout_error(exc):
+                elapsed = max(0.0, time.monotonic() - started_at)
+                logger.warning(
+                    "sandbox capacity inventory timed out after %.3fs "
+                    "(configured timeout %.3fs, error=%s)",
+                    elapsed,
+                    request_timeout_seconds,
+                    type(exc).__name__,
+                )
+            raise
+
+    def _read_capacity_inventory(
+        self,
+        *,
+        priority_class: str,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        request_timeout_seconds: float,
+        started_at: float,
+    ) -> CapacityInventory:
+        observed_at = time.time()
+        deadline = started_at + request_timeout_seconds
+
+        def budget() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("sandbox capacity inventory deadline expired")
+            return remaining
+
+        def list_claims() -> list[dict[str, Any]]:
+            custom_api, _ = self._inventory_apis()
+            return cast(
+                dict[str, list[dict[str, Any]]],
+                custom_api.list_namespaced_custom_object(
+                    EXT_GROUP, EXT_VERSION, self._namespace, "sandboxclaims",
+                    _request_timeout=budget(),
+                ),
+            )["items"]
+
+        def list_sandboxes() -> list[dict[str, Any]]:
+            custom_api, _ = self._inventory_apis()
+            return cast(
+                dict[str, list[dict[str, Any]]],
+                custom_api.list_namespaced_custom_object(
+                    CORE_GROUP, CORE_VERSION, self._namespace, "sandboxes",
+                    _request_timeout=budget(),
+                ),
+            )["items"]
+
+        def list_pods() -> list[k8s_client.V1Pod]:
+            _, core_api = self._inventory_apis()
+            try:
+                return core_api.list_namespaced_pod(
+                    self._namespace, _request_timeout=budget()
+                ).items
+            except k8s_client.ApiException as exc:
+                if exc.status in _TRANSIENT_STATUSES:
+                    raise KubeTransientError(f"kube API {exc.status} listing pods") from exc
+                raise
+
+        # The three LISTs run concurrently (#5630): issued one after another,
+        # three healthy reads were summed against the one total budget, so
+        # ordinary API latency failed admission and maintenance. The bound is
+        # unchanged (#5296 Decision 3): each LIST still gets the budget
+        # remaining when it is issued, and an expired budget raises before any
+        # request. The call returns or raises at the first deciding outcome or
+        # the deadline, whichever comes first, never later than the sequential
+        # code would for the same fault. Results are taken in the fixed order
+        # claims, sandboxes, Pods: the first failure whose earlier siblings all
+        # succeeded is raised as-is, and a later LIST's failure never preempts
+        # an earlier one still in flight. Past the deadline the call raises the
+        # same TimeoutError an exhausted budget always has. There is no partial
+        # inventory and no retry. On the way out every LIST is cancelled, so
+        # one still queued never issues a request; one already reading cannot
+        # be interrupted, finishes in the background on its pool thread within
+        # the SDK's own timeouts, and its result or error is discarded. Each
+        # LIST runs in its own copy of the caller's context, as
+        # ``asyncio.to_thread`` would, so context variables set by the caller
+        # (the delivery lease, the active span) stay visible to it.
+        claims_listed = _INVENTORY_POOL.submit(contextvars.copy_context().run, list_claims)
+        sandboxes_listed = _INVENTORY_POOL.submit(
+            contextvars.copy_context().run, list_sandboxes
+        )
+        pods_listed = _INVENTORY_POOL.submit(contextvars.copy_context().run, list_pods)
+        listed: tuple[Future[Any], ...] = (claims_listed, sandboxes_listed, pods_listed)
+        try:
+            while True:
+                for future in listed:
+                    if not future.done():
+                        break
+                    future.result()
+                else:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("sandbox capacity inventory deadline expired")
+                wait(
+                    [future for future in listed if not future.done()],
+                    timeout=remaining,
+                    return_when=FIRST_COMPLETED,
+                )
+        finally:
+            for future in listed:
+                future.cancel()
+        claims = claims_listed.result()
+        sandboxes = sandboxes_listed.result()
+        pods = pods_listed.result()
+        footprints: dict[str, dict[str, str]] = {}
+        claim_names: set[str] = set()
+        runtime_class_overheads: dict[str, dict[str, str]] = {}
+
+        def record_footprint(identity: str, footprint: dict[str, str]) -> None:
+            previous = footprints.get(identity, {})
+            footprints[identity] = {
+                key: format(max(Decimal(value), Decimal(previous.get(key, "0"))), "f")
+                for key, value in footprint.items()
+            }
+
+        owners: dict[str, str | None] = {}
+        owners_by_uid: dict[str, str | None] = {}
+        owner_modes: dict[str, list[str | None]] = {}
+        for sandbox in sandboxes:
+            metadata = sandbox["metadata"]
+            spec = sandbox.get("spec") or {}
+            pod_spec = (spec.get("podTemplate") or {}).get("spec")
+            if pod_spec and pod_spec.get("priorityClassName", priority_class) != priority_class:
+                continue
+            owner = next((
+                ref["name"] for ref in metadata.get("ownerReferences", [])
+                if ref.get("kind") == "SandboxClaim" and ref.get("uid")
+            ), None)
+            if owner is None:
+                owner = (metadata.get("labels") or {}).get(ADMISSION_CLAIM_LABEL)
+            owners[metadata["name"]] = owner
+            owners_by_uid[metadata["uid"]] = owner
+            if pod_spec:
+                footprint = pod_resources(self._capacity_pod_spec(
+                    pod_spec, runtime_class_overheads=runtime_class_overheads,
+                    request_timeout_seconds=budget(),
+                ))
+                identity = owner or f"sandbox:{metadata['name']}"
+                record_footprint(identity, footprint)
+            if owner:
+                owner_modes.setdefault(owner, []).append(spec.get("operatingMode"))
+        chargeable: dict[str, CapacityPod] = {}
+        now = datetime.now(UTC)
+        for pod in pods:
+            spec = cast(k8s_client.V1PodSpec, pod.spec)
+            status = cast(k8s_client.V1PodStatus, pod.status)
+            if spec.priority_class_name != priority_class or (
+                status.phase == "Succeeded" or status.phase == "Failed"
+            ):
+                continue
+            metadata = cast(k8s_client.V1ObjectMeta, pod.metadata)
+            if metadata.deletion_timestamp is not None:
+                grace = metadata.deletion_grace_period_seconds
+                elapsed = (now - metadata.deletion_timestamp).total_seconds()
+                if grace is not None and elapsed > grace:
+                    continue
+            owner = None
+            for ref in metadata.owner_references or []:
+                if ref.kind == "Sandbox" and ref.uid in owners_by_uid:
+                    owner = owners_by_uid[ref.uid]
+                    if owner is None:
+                        footprints[f"sandbox:{ref.name}"] = dict.fromkeys(
+                            ADMISSION_DIMENSIONS, "0"
+                        )
+                    break
+            if owner is None:
+                owner = (metadata.labels or {}).get(ADMISSION_CLAIM_LABEL)
+            if not metadata.uid:
+                raise ValueError("sandbox capacity Pod has no UID")
+            footprint = pod_resources(spec.to_dict())
+            chargeable[metadata.uid] = CapacityPod(
+                claim_name=owner,
+                resources=footprint,
+            )
+            if owner is not None:
+                record_footprint(owner, footprint)
+        pool_templates: dict[str, str] = {}
+        template_specs: dict[str, dict[str, Any]] = {}
+        for claim in claims:
+            name = claim["metadata"]["name"]
+            if name not in footprints:
+                if name in known_claim_resources:
+                    footprints[name] = dict(known_claim_resources[name])
+                else:
+                    pool = claim["spec"]["warmPoolRef"]["name"]
+                    if pool not in pool_templates:
+                        pool_templates[pool] = self._pool_template_name(
+                            pool, request_timeout_seconds=budget()
+                        )
+                    template = pool_templates[pool]
+                    if template not in template_specs:
+                        template_specs[template] = self._source_template_spec(
+                            template, request_timeout_seconds=budget()
+                        )["podTemplate"]["spec"]
+                    spec = template_specs[template]
+                    if spec.get("priorityClassName", priority_class) != priority_class:
+                        continue
+                    footprints[name] = pod_resources(self._capacity_pod_spec(
+                        spec, runtime_class_overheads=runtime_class_overheads,
+                        request_timeout_seconds=budget(),
+                    ))
+            claim_names.add(name)
+        budget()
+        return CapacityInventory(
+            claims=frozenset(claim_names), sandboxes=owners, pods=chargeable,
+            claim_resources=footprints,
+            suspended_claims=frozenset(
+                owner for owner, modes in owner_modes.items()
+                if all(mode == "Suspended" for mode in modes)
+            ),
+            observed_at=observed_at,
+        )
+
+    def read_quota(
+        self, quota_name: str, *, request_timeout_seconds: float
+    ) -> QuotaStatus:
+        quota = _transient_read(
+            "resourcequotas",
+            quota_name,
+            lambda: self._core_api.read_namespaced_resource_quota(
+                quota_name, self._namespace, _request_timeout=request_timeout_seconds
+            ),
+        )
+        metadata = cast(k8s_client.V1ObjectMeta, quota.metadata)
+        spec = cast(k8s_client.V1ResourceQuotaSpec, quota.spec)
+        status = cast(k8s_client.V1ResourceQuotaStatus, quota.status)
+        return QuotaStatus(
+            name=cast(str, metadata.name),
+            namespace=cast(str, metadata.namespace),
+            spec_hard=cast(Mapping[str, str], spec.hard),
+            status_hard=cast(Mapping[str, str], status.hard),
+            status_used=cast(Mapping[str, str], status.used),
+        )
 
     def _rollback_delete(self, plural: str, name: str) -> None:
         """Delete one object a failed claim created; never mask the original error.
@@ -771,25 +1814,37 @@ class KubernetesSandboxClient:
         _claim_timeout(deadline)  # a spent deadline refuses before any write
         env = filter_agent_child_env(env)
         executor = executor_secret_names is not None
+        personal_mode = not executor and env.get(MODEL_AUTH_MODE_ENV) == "personal"
+        if (labels or {}).get(MODEL_AUTH_MODE_LABEL) == "personal" and not personal_mode:
+            # #5378: a claim recorded as one owner's personal runtime boots only
+            # from the stripped personal template, never the service pool's.
+            raise ValueError("a personal-provenance claim must carry the personal mode env")
         withheld: frozenset[str] = frozenset()
+        if executor or personal_mode:
+            withheld = executor_withheld_names(env)
+        tokens, env = split_claim_tokens(env)
         if executor:
+            tokens = {k: v for k, v in tokens.items() if k not in withheld}
+        if executor or personal_mode:
             # @spec ACTION-EXECUTOR-5: no model credential, its env-key
             # declaration, or a name that declaration points at reaches an
             # executor runner, by claim or template.
-            withheld = executor_withheld_names(env)
             env = {k: v for k, v in env.items() if k not in withheld}
+        if personal_mode:
+            env.pop(MODEL_AUTH_MODE_ENV, None)
         # Scoped tokens never ride the value-only claim (#3842): they go to a
         # per-claim Secret read by a per-claim template copy, which also
         # carries any runner resources override. A token-free claim keeps the
         # chart pool or the per-agent resources pool. An executor claim always
         # takes the per-claim path: claim env cannot remove what the pool
         # template carries, so only its own stripped copy can (ACTION-EXECUTOR-5).
+        # Personal mode always takes a stripped copy, even without a grant, so
+        # the runner cannot inherit the installation's model credential.
         # A Docker-enabled claim takes it too: its daemon client files ride the
         # per-claim Secret, mounted read-only on the runner (ADR 0217).
-        tokens, env = split_claim_tokens(env)
         claim_template: str | None = None
-        if tokens or executor or tool_daemon is not None:
-            claim_names = self._claim_scoped_pool(
+        if tokens or executor or personal_mode or tool_daemon is not None:
+            claim_names, personal_withheld = self._claim_scoped_pool(
                 name,
                 pool,
                 tokens,
@@ -798,7 +1853,10 @@ class KubernetesSandboxClient:
                 executor_secret_names,
                 withheld,
                 tool_daemon,
+                personal_mode=personal_mode,
             )
+            if personal_mode:
+                env = {k: v for k, v in env.items() if k not in personal_withheld}
             pool = claim_names.pool
             claim_template = claim_names.template
         elif runner_resources is not None:
@@ -810,7 +1868,10 @@ class KubernetesSandboxClient:
                 "name": name,
                 "labels": {MANAGED_BY_LABEL: MANAGED_BY_VALUE, **(labels or {})},
             },
-            "spec": {"warmPoolRef": {"name": pool}},
+            "spec": {
+                "warmPoolRef": {"name": pool},
+                "additionalPodMetadata": {"labels": {ADMISSION_CLAIM_LABEL: name}},
+            },
         }
         if env:
             # Unnamed entries land on the first main container (the runner). The
@@ -890,13 +1951,16 @@ class KubernetesSandboxClient:
             return
         claim_created = False
         try:
-            created = self._api.create_namespaced_custom_object(
-                EXT_GROUP,
-                EXT_VERSION,
-                self._namespace,
-                "sandboxclaims",
-                body,
-                _request_timeout=_claim_timeout(deadline),
+            created = cast(
+                dict[str, Any],
+                self._api.create_namespaced_custom_object(
+                    EXT_GROUP,
+                    EXT_VERSION,
+                    self._namespace,
+                    "sandboxclaims",
+                    body,
+                    _request_timeout=_claim_timeout(deadline),
+                ),
             )
             claim_created = True
             # Hand the template (and through it the Secret and pool) to the
@@ -947,13 +2011,22 @@ class KubernetesSandboxClient:
             if exc.status != 404:
                 raise
 
-    def list_claims(self, *, label_selector: str) -> list[ClaimView]:
-        result = self._api.list_namespaced_custom_object(
-            EXT_GROUP,
-            EXT_VERSION,
-            self._namespace,
-            "sandboxclaims",
-            label_selector=label_selector,
+    def list_claims(
+        self, *, label_selector: str, request_timeout_seconds: float | None = None
+    ) -> list[ClaimView]:
+        bound: dict[str, Any] = (
+            {} if request_timeout_seconds is None else {"_request_timeout": request_timeout_seconds}
+        )
+        result = cast(
+            dict[str, Any],
+            self._api.list_namespaced_custom_object(
+                EXT_GROUP,
+                EXT_VERSION,
+                self._namespace,
+                "sandboxclaims",
+                label_selector=label_selector,
+                **bound,
+            ),
         )
         return [_claim_view(item) for item in result.get("items", [])]
 
@@ -968,12 +2041,15 @@ class KubernetesSandboxClient:
         there first and counts as deleted.
         """
 
-        result = self._api.list_namespaced_custom_object(
-            EXT_GROUP,
-            EXT_VERSION,
-            self._namespace,
-            "sandboxtemplates",
-            label_selector=f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE},{CLAIM_LABEL}",
+        result = cast(
+            dict[str, Any],
+            self._api.list_namespaced_custom_object(
+                EXT_GROUP,
+                EXT_VERSION,
+                self._namespace,
+                "sandboxtemplates",
+                label_selector=f"{MANAGED_BY_LABEL}={MANAGED_BY_VALUE},{CLAIM_LABEL}",
+            ),
         )
         deleted: list[str] = []
         for item in result.get("items", []):
@@ -1024,9 +2100,22 @@ class KubernetesSandboxClient:
         """Whether this namespace already has the named SandboxWarmPool.
 
         A missing pool is false. Any other API error propagates so the caller
-        can keep today's pool choice instead of failing the claim.
+        can keep today's pool choice instead of failing the claim. Successful
+        reads (both present and 404-missing) are cached for a short TTL; API
+        errors are never cached so recovery is immediate.
         """
 
+        cache: dict[str, tuple[float, bool]] = self.__dict__.setdefault(
+            "_warm_pool_cache", {}
+        )
+        lock: threading.Lock = self.__dict__.setdefault(
+            "_warm_pool_cache_lock", threading.Lock()
+        )
+        now = time.monotonic()
+        with lock:
+            entry = cache.get(name)
+            if entry is not None and entry[0] > now:
+                return entry[1]
         try:
             self._api.get_namespaced_custom_object(
                 EXT_GROUP,
@@ -1038,8 +2127,12 @@ class KubernetesSandboxClient:
             )
         except k8s_client.ApiException as exc:
             if exc.status == 404:
+                with lock:
+                    cache[name] = (time.monotonic() + _WARM_POOL_MISSING_TTL_S, False)
                 return False
             raise
+        with lock:
+            cache[name] = (time.monotonic() + _WARM_POOL_EXISTS_TTL_S, True)
         return True
 
     def get_sandbox(self, name: str, *, request_timeout_seconds: float) -> SandboxView | None:
@@ -1145,7 +2238,12 @@ class KubernetesSandboxClient:
         return None
 
     def pod_termination(
-        self, name: str, *, since: datetime, request_timeout_seconds: float
+        self,
+        name: str,
+        *,
+        since: datetime,
+        request_timeout_seconds: float,
+        recorded: RecordedPod | None = None,
     ) -> SandboxTermination | None:
         """Read exact pod state and a bounded set of its events within one budget."""
 
@@ -1164,16 +2262,26 @@ class KubernetesSandboxClient:
             pod_missing = exc.status == 404
         except Exception:  # noqa: BLE001 - diagnosis is best effort
             pass
-        # since is taken after the original pod was serving, and creation
-        # timestamps truncate to the second, so a pod created at or after it is
-        # a controller replacement. Its status and events describe another pod.
-        if pod is not None and _recent(
-            getattr(getattr(pod, "metadata", None), "creation_timestamp", None), since=since
-        ):
-            return SandboxTermination("Deleted", "replaced by a new pod with the same name")
-        status_termination = _pod_termination(pod, since=since) if pod is not None else None
-        pod_uid = getattr(getattr(pod, "metadata", None), "uid", None)
-        event_termination: SandboxTermination | None = None
+        # The recorded pod's own Evicted events, read first: once the pod is
+        # gone or replaced they are the only evidence that names a limit.
+        evictions: Any = None
+        if recorded is not None and recorded.uid and time.monotonic() < deadline:
+            # A name's events list oldest first and a replacement shares the
+            # name, so the kubelet's Evicted event can sit past any first page
+            # of the generic list below. This list holds only that event.
+            try:
+                evictions = self._core_api.list_namespaced_event(
+                    self._namespace,
+                    field_selector=(
+                        f"involvedObject.kind=Pod,involvedObject.name={name},"
+                        f"involvedObject.uid={recorded.uid},reason=Evicted"
+                    ),
+                    limit=10,
+                    _request_timeout=max(0.001, deadline - time.monotonic()),
+                )
+            except Exception:  # noqa: BLE001 - an unread event is no evidence
+                evictions = None
+        events: Any = None
         if time.monotonic() < deadline:
             try:
                 events = self._core_api.list_namespaced_event(
@@ -1182,11 +2290,63 @@ class KubernetesSandboxClient:
                     limit=20,
                     _request_timeout=max(0.001, deadline - time.monotonic()),
                 )
-                event_termination = _event_termination(
-                    events, pod_name=name, pod_uid=pod_uid, since=since
-                )
             except Exception:  # noqa: BLE001 - pod state still provides evidence
-                pass
+                events = None
+        # since is taken after the original pod was serving, and creation
+        # timestamps truncate to the second, so a pod created at or after it is
+        # a controller replacement. Its status and events describe another pod;
+        # only an eviction event bound to the recorded pod still names a limit.
+        if pod is not None and _recent(
+            getattr(getattr(pod, "metadata", None), "creation_timestamp", None), since=since
+        ):
+            bound = _bound_storage_eviction(
+                evictions, pod_name=name, recorded=recorded, since=since
+            )
+            if bound is not None:
+                return bound
+            return SandboxTermination("Deleted", "replaced by a new pod with the same name")
+        result = self._status_or_event_termination(
+            pod, events, name=name, since=since, pod_missing=pod_missing
+        )
+        # A pod status that itself identified something always wins. Otherwise
+        # an Evicted event bound to the UID and limit this worker recorded at
+        # start identifies the storage exhaustion the vanished, unreadable or
+        # not yet terminal pod no longer shows.
+        if result is None or (
+            result.reason in {"Evicted", "Deleted"} and result.exhaustion is None
+        ):
+            pod_uid = getattr(getattr(pod, "metadata", None), "uid", None)
+            bound = _bound_storage_eviction(
+                evictions,
+                pod_name=name,
+                recorded=recorded,
+                since=since,
+                pod=pod if recorded is not None and pod_uid == recorded.uid else None,
+            )
+            if bound is not None:
+                if result is not None and result.exit_code is not None:
+                    return replace(bound, exit_code=result.exit_code)
+                return bound
+        return result
+
+    @staticmethod
+    def _status_or_event_termination(
+        pod: Any, events: Any, *, name: str, since: datetime, pod_missing: bool
+    ) -> SandboxTermination | None:
+        """The pod's own status, with its events supplying only a reason and text."""
+
+        status_termination = _pod_termination(pod, since=since) if pod is not None else None
+        if status_termination is not None:
+            status_termination = replace(
+                status_termination,
+                exhaustion=_pod_exhaustion(pod, status_termination.reason),
+            )
+        pod_uid = getattr(getattr(pod, "metadata", None), "uid", None)
+        event_termination = (
+            None
+            if events is None
+            else _event_termination(events, pod_name=name, pod_uid=pod_uid, since=since, pod=pod)
+        )
         if status_termination is not None and status_termination.reason not in {
             "Failed",
             "Terminated",
@@ -1197,7 +2357,15 @@ class KubernetesSandboxClient:
             event_termination.reason == "Evicted" or pod is None or status_termination is not None
         ):
             if status_termination is not None and status_termination.exit_code is not None:
-                return replace(event_termination, exit_code=status_termination.exit_code)
+                # Only the pod's own status identifies an exhaustion; the
+                # event chosen for its text never does.
+                return replace(
+                    event_termination,
+                    exit_code=status_termination.exit_code,
+                    exhaustion=status_termination.exhaustion,
+                )
+            if status_termination is not None:
+                return replace(event_termination, exhaustion=status_termination.exhaustion)
             return event_termination
         if pod_missing:
             return SandboxTermination("Deleted")
@@ -1324,7 +2492,7 @@ class KubernetesSandboxClient:
             if abandoned:
                 if forward is not None:
                     forward.close()
-                api_client.close()
+                api_client.close()  # type: ignore[no-untyped-call]
 
         threading.Thread(target=connect, name=f"daemon-portforward-{pod}", daemon=True).start()
         done.wait(timeout_seconds)
@@ -1335,7 +2503,7 @@ class KubernetesSandboxClient:
             raise SandboxError(f"port-forward to {pod} did not connect within {timeout_seconds}s")
         forward = state["forward"]
         if forward is None:
-            api_client.close()
+            api_client.close()  # type: ignore[no-untyped-call]
             error = state["error"]
             raise SandboxError(f"port-forward to {pod} failed ({type(error).__name__})") from error
         sock: socket.socket | None = None
@@ -1347,7 +2515,7 @@ class KubernetesSandboxClient:
             if sock is not None:
                 sock.close()
             forward.close()
-            api_client.close()
+            api_client.close()  # type: ignore[no-untyped-call]
 
     # -- helpers --------------------------------------------------------------
 
@@ -1381,4 +2549,4 @@ class KubernetesSandboxClient:
             raise KubeTransientError(
                 f"kube API transport error reading {plural}/{name}: {type(exc).__name__}"
             ) from exc
-        return dict(obj)
+        return dict(cast(dict[str, Any], obj))

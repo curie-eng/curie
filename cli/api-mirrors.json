@@ -4,6 +4,11 @@
   "source": "cli/src/api.rs",
   "mirrors": [
     {
+      "struct": "CoworkerTeamBackfillOut",
+      "schema": "CoworkerTeamBackfillOut",
+      "omissions": []
+    },
+    {
       "struct": "ClusterMessageReplyPage",
       "schema": "ClusterMessageReplyPage",
       "omissions": []
@@ -54,9 +59,18 @@
       "omissions": []
     },
     {
+      "struct": "WorkItemRetry",
+      "schema": "WorkItemRetryOut",
+      "omissions": []
+    },
+    {
       "struct": "WorkItemOutcome",
       "schema": "WorkItemOutcomeOut",
       "omissions": [
+        {
+          "field": "decision",
+          "why": "The console Factory view and the GitHub and Slack surfaces render and answer an outstanding work-item decision (ADR 0299); the work-items verbs render state, cause and PR only, and their --json output is unchanged."
+        },
         {
           "field": "progress",
           "why": "The console Factory view reads the stage progress; the work-items verbs render state, cause and PR only, and #4102 keeps their --json output unchanged."
@@ -64,8 +78,45 @@
         {
           "field": "title",
           "why": "The console Factory view reads the issue title; the work-items verbs identify an item by repo and issue number, and #4102 keeps their --json output unchanged."
+        },
+        {
+          "field": "coding_instructions",
+          "why": "cli/src/commands/work.rs renders lifecycle state, cause and publication. Admission selection metadata is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "requester_principal_id",
+          "why": "cli/src/commands/work.rs reads requester display text and execution ownership. It does not consume the admission requester reference exposed by the API."
+        },
+        {
+          "field": "automatic_retries_used",
+          "why": "cli/src/commands/work.rs renders state, cause and publication. The WorkItem's used automatic retry allowance (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "automatic_retry_limit",
+          "why": "cli/src/commands/work.rs renders state, cause and publication. The automatic retry limit (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "waiting_on_people",
+          "why": "The console Work view reads waiting_on_people; cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "team_id",
+          "why": "The console Work view reads the co-worker team stamp (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "work_type",
+          "why": "The console Work view reads the stamped work type (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
+        },
+        {
+          "field": "autonomy_level_at_intake",
+          "why": "The console Work view reads the autonomy level stamped at intake (ADR 0307); cli/src/commands/work.rs renders state, cause and publication only, and its --json output is unchanged."
         }
       ]
+    },
+    {
+      "struct": "WorkItemMemoryRules",
+      "schema": "MemoryRulesMetadata",
+      "omissions": []
     },
     {
       "struct": "WorkItemTracker",
@@ -98,12 +149,58 @@
       "omissions": []
     },
     {
+      "struct": "WorkItemCiObservation",
+      "schema": "WorkItemCiObservationOut",
+      "omissions": []
+    },
+    {
+      "struct": "WorkItemMaintenanceEvent",
+      "schema": "WorkItemMaintenanceEventOut",
+      "omissions": []
+    },
+    {
       "struct": "WorkItemRequest",
       "schema": "WorkItemRequestOut",
       "omissions": [
         {
           "field": "last_start_failure_detail",
           "why": "The CLI renders the previous start failure through the item's actionable_cause; no CLI path reads the raw request field."
+        },
+        {
+          "field": "coding_instructions_selection_id",
+          "why": "cli/src/commands/work.rs reports request lifecycle and deferral facts. The admission selection reference is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "coding_instructions_evidence",
+          "why": "cli/src/commands/work.rs does not apply or acknowledge coding instructions. Per-request selection evidence is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "memory_rules_evidence",
+          "why": "cli/src/commands/work.rs does not apply or acknowledge learned rules. Per-request learned rules evidence (#5798) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "retry_of_request_id",
+          "why": "cli/src/commands/work.rs renders request lifecycle and deferral facts. Automatic retry lineage (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "retry_kind",
+          "why": "cli/src/commands/work.rs renders the item's actionable_cause, which already says when a request is an automatic retry. The retry kind (ADR 0269) is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "dispatch_not_before",
+          "why": "The CLI renders a scheduled or blocked retry through the item's actionable_cause; no CLI path reads the raw dispatch time."
+        },
+        {
+          "field": "blocked_on",
+          "why": "The CLI renders a blocked retry's named condition through the item's actionable_cause; no CLI path reads the raw condition field."
+        },
+        {
+          "field": "retry_safety",
+          "why": "cli/src/commands/work.rs does not decide retries. The worker's side effect fact (ADR 0269) is exposed by the API and is outside the versioned work-items/v2.5 JSON projection."
+        },
+        {
+          "field": "resource_gate",
+          "why": "The CLI renders a blocked retry's named condition through the item's actionable_cause; the raised limit a resource gated retry waits for (#5427) is outside the versioned work-items/v2.5 JSON projection."
         }
       ]
     },
@@ -152,11 +249,76 @@
     {
       "struct": "ChannelBinding",
       "schema": "ChannelBindingOut",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "reply_wire_version",
+          "why": "The reply wire 1.5 and 1.6 opt-ins are set on the binding API. The CLI does not display or send them yet."
+        }
+      ]
     },
     {
       "struct": "ApprovalRouteBindingResponse",
       "schema": "ApprovalRouteBindingOut",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverTicketResponse",
+      "schema": "ApproverTicketOut",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverCeilingResponse",
+      "schema": "ApproverTicketCeilingOut",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverUserResponse",
+      "schema": "ApproverTicketCeilingUserOut",
+      "omissions": []
+    },
+    {
+      "struct": "ApprovalSeparationResponse",
+      "schema": "ApprovalSeparationOut",
+      "omissions": []
+    },
+    {
+      "struct": "ExemptGroupResponse",
+      "schema": "ApprovalExemptGroupOut",
+      "omissions": []
+    },
+    {
+      "struct": "SourceTicketSignerResponse",
+      "schema": "SourceTicketSignerOut",
+      "omissions": []
+    },
+    {
+      "struct": "SourceTicketSignerWrite",
+      "schema": "SourceTicketSignerRegistration",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverTicketWrite",
+      "schema": "ApproverTicketRegistration",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverCeilingWrite",
+      "schema": "ApproverTicketCeiling",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverUserWrite",
+      "schema": "ApproverTicketCeilingUser",
+      "omissions": []
+    },
+    {
+      "struct": "ApprovalSeparationWrite",
+      "schema": "ApprovalSeparation",
+      "omissions": []
+    },
+    {
+      "struct": "ExemptGroupWrite",
+      "schema": "ApprovalExemptGroup",
       "omissions": []
     },
     {
@@ -167,6 +329,11 @@
     {
       "struct": "RequestingSurfaceTargetResponse",
       "schema": "ApprovalRequestingSurfaceTargetOut",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverDmTargetResponse",
+      "schema": "ApprovalApproverDmTargetOut",
       "omissions": []
     },
     {
@@ -192,6 +359,11 @@
     {
       "struct": "RequestingSurfaceTargetWrite",
       "schema": "ApprovalRequestingSurfaceTarget",
+      "omissions": []
+    },
+    {
+      "struct": "ApproverDmTargetWrite",
+      "schema": "ApprovalApproverDmTarget",
       "omissions": []
     },
     {
@@ -265,6 +437,31 @@
     {
       "struct": "MemoryGuidance",
       "schema": "MemoryGuidanceOut",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRuleDecider",
+      "schema": "MemoryRuleDecider",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRule",
+      "schema": "MemoryRuleOut",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRuleScope",
+      "schema": "MemoryRuleScopeOut",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRules",
+      "schema": "MemoryRulesOut",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRuleChange",
+      "schema": "MemoryRuleDecisionOut",
       "omissions": []
     },
     {
@@ -370,6 +567,11 @@
     {
       "struct": "ResolvedTarget",
       "schema": "ResolvedTarget",
+      "omissions": []
+    },
+    {
+      "struct": "ConnectorProxyIdentitySpec",
+      "schema": "ConnectorProxyIdentitySpec",
       "omissions": []
     },
     {
@@ -524,6 +726,31 @@
       "struct": "RemediationVerifierRunOut",
       "schema": "RemediationVerifierRunOut",
       "omissions": []
+    },
+    {
+      "struct": "HookWakeSecret",
+      "schema": "HookWakeSecretOut",
+      "omissions": []
+    },
+    {
+      "struct": "HookWakeRotation",
+      "schema": "HookWakeRotationOut",
+      "omissions": []
+    },
+    {
+      "struct": "PersonalEnrollmentStatus",
+      "schema": "PersonalEnrollmentOut",
+      "omissions": []
+    },
+    {
+      "struct": "PersonalEnrollmentTeardown",
+      "schema": "PersonalEnrollmentTeardownOut",
+      "omissions": []
+    },
+    {
+      "struct": "CodingInstructionsStatus",
+      "schema": "CodingInstructionsOut",
+      "omissions": []
     }
   ],
   "non_mirrors": [
@@ -546,6 +773,11 @@
   ],
   "_requests_comment": "Typed request bodies (#3834). Every platform JSON send in cli/src/api.rs is a .json::<T>(..) call on self.http.<method>(format!(\"{}<path>\", self.base_url, ..)). request_mirrors maps each body struct (cli/src/api_requests.rs, or a shared Serialize DTO in cli/src/api.rs) to its OpenAPI request schema, with justified omissions just like mirrors. requests binds each sending fn to the struct, method and OpenAPI path it sends; the gate checks the method and path against the source and the operation's requestBody schema against the mirror. Check with: curie dev field-parity",
   "request_mirrors": [
+    {
+      "struct": "WorkItemRetryRequest",
+      "schema": "WorkItemRetryIn",
+      "omissions": []
+    },
     {
       "struct": "AgentCreate",
       "schema": "AgentCreate",
@@ -611,7 +843,12 @@
     {
       "struct": "ChannelBindingWrite",
       "schema": "ChannelBindingWrite",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "reply_wire_version",
+          "why": "The reply wire 1.5 and 1.6 opt-ins are set on the binding API. No CLI verb sends them yet."
+        }
+      ]
     },
     {
       "struct": "AgentUpdate",
@@ -690,7 +927,12 @@
     {
       "struct": "ApprovalResolve",
       "schema": "ApprovalResolve",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "source_revision_sha256",
+          "why": "The Slack acknowledgement control's digest form (ADR 0297); the CLI acknowledges with the revision text through --source-revision."
+        }
+      ]
     },
     {
       "struct": "ApprovalRecover",
@@ -770,9 +1012,66 @@
       "struct": "DirectoryTeamIn",
       "schema": "DirectoryTeamIn",
       "omissions": []
+    },
+    {
+      "struct": "AuthoritySelectionMutation",
+      "schema": "AuthoritySelectionMutation"
+    },
+    {
+      "struct": "AuthorityMutation",
+      "schema": "AuthorityMutation"
+    },
+    {
+      "struct": "OperatorMutation",
+      "schema": "OperatorMutation"
+    },
+    {
+      "struct": "GroupFilterMutation",
+      "schema": "GroupFilterMutation"
+    },
+    {
+      "struct": "HttpSelectionV1",
+      "schema": "HttpSelectionV1",
+      "omissions": []
+    },
+    {
+      "struct": "CredentialReferenceV1",
+      "schema": "CredentialReferenceV1",
+      "omissions": []
+    },
+    {
+      "struct": "GroupV1",
+      "schema": "GroupV1",
+      "omissions": []
+    },
+    {
+      "struct": "PersonalEnrollmentWrite",
+      "schema": "PersonalEnrollmentWrite",
+      "omissions": []
+    },
+    {
+      "struct": "CodingInstructionsWrite",
+      "schema": "CodingInstructionsWrite",
+      "omissions": []
+    },
+    {
+      "struct": "MemoryRuleDecision",
+      "schema": "MemoryRuleDecision",
+      "omissions": []
+    },
+    {
+      "struct": "CoworkerTeamBackfillIn",
+      "schema": "CoworkerTeamBackfillIn",
+      "omissions": []
     }
   ],
   "requests": [
+    {
+      "function": "retry_work_item",
+      "struct": "WorkItemRetryRequest",
+      "method": "post",
+      "path": "/work-items/{work_item_id}/retry"
+    },
     {
       "function": "create_agent",
       "struct": "AgentCreate",
@@ -781,6 +1080,12 @@
     },
     {
       "function": "update_agent",
+      "struct": "AgentUpdate",
+      "method": "patch",
+      "path": "/agents/{agent_id}"
+    },
+    {
+      "function": "update_agent_factory_slack_channel",
       "struct": "AgentUpdate",
       "method": "patch",
       "path": "/agents/{agent_id}"
@@ -906,6 +1211,12 @@
       "path": "/agents/{agent_id}"
     },
     {
+      "function": "set_connector_requester_identity",
+      "struct": "AgentUpdate",
+      "method": "patch",
+      "path": "/agents/{agent_id}"
+    },
+    {
       "function": "trigger_eval",
       "struct": "EvalTriggerRequest",
       "method": "post",
@@ -970,6 +1281,72 @@
       "struct": "DirectoryTeamIn",
       "method": "post",
       "path": "/directory/teams"
+    },
+    {
+      "function": "adopt_http_authority",
+      "struct": "AuthoritySelectionMutation",
+      "method": "put",
+      "path": "/identity/authorities/{tenant_id}"
+    },
+    {
+      "function": "replace_http_authority",
+      "struct": "AuthoritySelectionMutation",
+      "method": "post",
+      "path": "/identity/authorities/{tenant_id}/replace"
+    },
+    {
+      "function": "retire_http_authority",
+      "struct": "AuthorityMutation",
+      "method": "post",
+      "path": "/identity/authorities/{tenant_id}/retire"
+    },
+    {
+      "function": "set_http_role_filter",
+      "struct": "GroupFilterMutation",
+      "method": "put",
+      "path": "/identity/roles/{tenant_id}/{agent_id}/{role}"
+    },
+    {
+      "function": "remove_http_role_filter",
+      "struct": "OperatorMutation",
+      "method": "delete",
+      "path": "/identity/roles/{tenant_id}/{agent_id}/{role}"
+    },
+    {
+      "function": "put_personal_enrollment",
+      "struct": "PersonalEnrollmentWrite",
+      "method": "put",
+      "path": "/personal-claude/enrollment"
+    },
+    {
+      "function": "put_coding_instructions",
+      "struct": "CodingInstructionsWrite",
+      "method": "put",
+      "path": "/coding-instructions"
+    },
+    {
+      "function": "accept_memory_rule",
+      "struct": "MemoryRuleDecision",
+      "method": "post",
+      "path": "/agents/{agent_id}/memory/rules/{rule_id}/accept"
+    },
+    {
+      "function": "reject_memory_rule",
+      "struct": "MemoryRuleDecision",
+      "method": "post",
+      "path": "/agents/{agent_id}/memory/rules/{rule_id}/reject"
+    },
+    {
+      "function": "remove_memory_rule",
+      "struct": "MemoryRuleDecision",
+      "method": "post",
+      "path": "/agents/{agent_id}/memory/rules/{rule_id}/remove"
+    },
+    {
+      "function": "backfill_coworker_teams",
+      "struct": "CoworkerTeamBackfillIn",
+      "method": "post",
+      "path": "/coworker-teams/backfill"
     }
   ],
   "_emits_comment": "The second, emit-hop gate (#699): a CliOutput::to_json can hand-project one of the mirror structs above into a serde_json::json! literal and drop a field the struct-level gate already proved it carries (the named drift was VersionsOutput dropping Version.id, fixed in #691). Each entry below declares that a specific `output` type's to_json projects a specific mirror `struct`, and every allowlisted omission needs a consumer-derived justification just like the mirrors list above. Check with: curie dev emit-parity. This is a narrower gate than the struct-level one: it verifies every DECLARED (output, struct) pair stays honest, but (unlike mirrors' UndeclaredStruct check) it cannot discover a NEW projection on its own -- see cli/tests/support/emit_parity.rs's module doc for why that reach is out of scope for a syntax-only check.",
@@ -995,10 +1372,15 @@
         {"field": "runner_resources", "why": "Runner resources belong to the overrides command."},
         {"field": "memory", "why": "The shared memory setting is unrelated to hook configuration."},
         {"field": "memory_writes", "why": "The memory tools switch belongs to the overrides command."},
+        {"field": "memory_rule_proposals", "why": "The memory rule proposal switch belongs to the overrides command."},
         {"field": "publication_policy", "why": "Publication policy has its own operator command."},
         {"field": "publication_policy_version", "why": "Publication policy has its own operator command."},
         {"field": "publication_draft", "why": "Publication policy has its own operator command."},
-        {"field": "publication_branch_prefix", "why": "Publication policy has its own operator command."}
+        {"field": "publication_branch_prefix", "why": "Publication policy has its own operator command."},
+        {"field": "factory_public_slack_channel", "why": "The public run channel belongs to factory-progress."},
+        {"field": "factory_slack_channel", "why": "The factory Slack progress channel has its own operator command, factory-progress."},
+        {"field": "connector_requester_identity", "why": "The connector requester identity flag belongs to approvals --requester-identity."},
+        {"field": "connector_requester_identity_version", "why": "The connector requester identity flag belongs to approvals --requester-identity."}
       ]
     },
     {
@@ -1013,6 +1395,7 @@
       "output": "CallersOutput",
       "struct": "ChannelBinding",
       "omissions": [
+        {"field": "allowed_approvers", "why": "The callers command reports invocation access only. The channel approvers report covers HTTP answer restrictions separately under ADR 0306."},
         {"field": "trigger_label", "why": "The callers verb reports who may start a turn through one surface; its trigger label is shown by the surfaces verb."}
       ]
     },
@@ -1104,12 +1487,28 @@
           "why": "Publication policy has its own verb. Emitting it from overrides would imply that verb can change it."
         },
         {
+          "field": "factory_public_slack_channel",
+          "why": "The public run channel belongs to factory-progress."
+        },
+        {
+          "field": "factory_slack_channel",
+          "why": "The factory Slack progress channel has its own verb, factory-progress. Emitting it from overrides would imply that verb can change it."
+        },
+        {
           "field": "hook_partitions",
           "why": "Hook configuration has its own operator command. The overrides command changes model behavior only."
         },
         {
           "field": "source_bindings",
           "why": "Hook configuration has its own operator command. The overrides command changes model behavior only."
+        },
+        {
+          "field": "connector_requester_identity",
+          "why": "The connector requester identity flag has its own verb, approvals --requester-identity (ADR 0270 decision 1). Emitting it from overrides would imply that verb can change it."
+        },
+        {
+          "field": "connector_requester_identity_version",
+          "why": "The connector requester identity flag has its own verb, approvals --requester-identity (ADR 0270 decision 1). Emitting it from overrides would imply that verb can change it."
         }
       ]
     },

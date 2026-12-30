@@ -17,6 +17,7 @@ import contextlib
 import os
 import socket
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -54,7 +55,7 @@ from curie_worker.approval_cards import ApprovalCardStore
 from curie_worker.config import WorkerConfig
 from curie_worker.kernel.core import Kernel
 from curie_worker.markers import Markers
-from curie_worker.reply_sink import TargetRoute
+from curie_worker.reply_sink import CLUSTER_MESSAGE_ADAPTER, TargetRoute
 from curie_worker.run import _substrate_config
 from curie_worker.runner_client import RunnerClient
 from curie_worker.sandbox import (
@@ -62,7 +63,13 @@ from curie_worker.sandbox import (
     QuotaRejection,
     SandboxSubstrate,
 )
-from curie_worker.sandbox.types import ClaimView, SandboxView
+from curie_worker.sandbox.types import (
+    ClaimView,
+    DeliveredLimits,
+    RecordedPod,
+    SandboxClient,
+    SandboxView,
+)
 from curie_worker.threadlock import ThreadLock
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.retry import Retry as AsyncRetry
@@ -138,7 +145,9 @@ def make_hook_run() -> Callable[..., contextlib.AbstractAsyncContextManager[Hook
     """Seed one migrated hook run and clean only rows owned by that seed."""
 
     @contextlib.asynccontextmanager
-    async def seed(*, outcome: str | None = None) -> AsyncIterator[HookRunSeed]:
+    async def seed(
+        *, outcome: str | None = None, source: str = "schedule"
+    ) -> AsyncIterator[HookRunSeed]:
         engine = create_async_engine(_DB_URL)
         token = uuid.uuid4().hex
         agent_id = uuid.uuid4()
@@ -173,9 +182,9 @@ def make_hook_run() -> Callable[..., contextlib.AbstractAsyncContextManager[Hook
                     text(
                         "INSERT INTO curie.hook_runs "
                         "(id, agent_id, name, slot_utc, version_id, outcome, "
-                        "started_at, ended_at) VALUES "
+                        "source, started_at, ended_at) VALUES "
                         "(:id, :agent_id, :name, :slot_utc, :version_id, :outcome, "
-                        "now(), :ended_at)"
+                        ":source, now(), :ended_at)"
                     ),
                     {
                         "id": run_id,
@@ -184,6 +193,7 @@ def make_hook_run() -> Callable[..., contextlib.AbstractAsyncContextManager[Hook
                         "slot_utc": slot,
                         "version_id": version_id,
                         "outcome": outcome,
+                        "source": source,
                         "ended_at": datetime.now(UTC) if outcome is not None else None,
                     },
                 )
@@ -278,7 +288,10 @@ class FakeSink:
     ``events`` is the neutral log for tests that assert on the wire itself.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, reply_wire_version: str = "1.5") -> None:
+        # 1.5 declares that this adapter models pending_approval_id. 1.4 is the
+        # previous closed reply wire and must not receive the field.
+        self.reply_wire_version = reply_wire_version
         # The neutral log: (event, route, best_effort_unreachable) per emit, in
         # emission order. This is the source of truth; everything below is a
         # projection of it.
@@ -342,6 +355,23 @@ class FakeSink:
         self.dead_endpoints: set[str] = set()
         # Reply deliveries that were swallowed best-effort (channel, ts, text).
         self.swallowed: list[tuple[str, str, str]] = []
+
+    def accepts_pending_approval_id(self, kind: str, route: TargetRoute) -> bool:
+        """Test doubles declare 1.5 unless a case pins the previous wire."""
+
+        del kind, route
+        return self.reply_wire_version in ("1.5", "1.6")
+
+    def accepts_approval_status(self, kind: str, route: TargetRoute) -> bool:
+        """Only a double pinned to reply wire 1.6 models approval_status."""
+
+        del kind, route
+        return self.reply_wire_version == "1.6"
+
+    def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
+        """Slack edits in place; HTTP and relay adapters buffer per delivery."""
+
+        return kind == "slack" and route.adapter != CLUSTER_MESSAGE_ADAPTER
 
     async def emit(
         self,
@@ -487,6 +517,15 @@ class FakeK8s:
     unschedulable_message: str | None = None
     termination: Any | None = None
     termination_queries: list[str] = field(default_factory=list)
+    # ADR 0269 (#5427): what pod_limits and claim_limits answer. Unobserved
+    # by default, which never releases a resource gate.
+    delivered: DeliveredLimits | None = None
+    template_limits: DeliveredLimits = field(
+        default_factory=lambda: DeliveredLimits(
+            memory_bytes=None, ephemeral_storage_bytes=None, scratch_bytes={}, max_turns=None
+        )
+    )
+    pod_limit_reads: list[str] = field(default_factory=list)
     template_reaps: list[tuple[set[str], datetime]] = field(default_factory=list)
     # OPT-IN per-sandbox runner ports, pre-started by the harness fixture (see
     # ``per_sandbox_runners``). Empty (the default) is the shared-runner world
@@ -534,6 +573,7 @@ class FakeK8s:
         runner_resources: dict[str, object] | None = None,
         agent_name: str | None = None,
         tool_daemon: ToolDaemonMount | None = None,
+        executor_secret_names: frozenset[str] | None = None,
     ) -> None:
         assert deadline > 0 and tool_daemon is None
         self.claim_envs.append(env)
@@ -556,6 +596,77 @@ class FakeK8s:
         )
         self.sandboxes[sandbox_name] = _FakeSandbox(
             name=sandbox_name, port=self._take_port(sandbox_name)
+        )
+
+    def claim_resources(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+        executor_secret_names: frozenset[str] | None,
+    ) -> dict[str, str]:
+        return {
+            "pods": "1",
+            "requests.cpu": "250m",
+            "requests.memory": "256Mi",
+            "limits.cpu": "1",
+            "limits.memory": "1Gi",
+        }
+
+    def capacity_inventory(
+        self,
+        *,
+        priority_class: str,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        request_timeout_seconds: float,
+    ) -> Any:
+        from curie_worker.sandbox.types import CapacityInventory, CapacityPod
+
+        del known_claim_resources
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
+        resources = self.claim_resources(
+            pool="test-pool", runner_resources=None, agent_name=None, executor_secret_names=None
+        )
+        owners = {claim.sandbox_name: claim.name for claim in self.claims.values()}
+        suspended = frozenset(
+            owners[sandbox.name]
+            for sandbox in self.sandboxes.values()
+            if sandbox.operating_mode == "Suspended"
+        )
+        return CapacityInventory(
+            claims=frozenset(self.claims),
+            sandboxes={
+                sandbox.name: owners.get(sandbox.name) for sandbox in self.sandboxes.values()
+            },
+            pods={
+                sandbox.name: CapacityPod(claim_name=owners[sandbox.name], resources=resources)
+                for sandbox in self.sandboxes.values()
+                if owners[sandbox.name] not in suspended
+            },
+            claim_resources=dict.fromkeys(self.claims, resources),
+            suspended_claims=suspended,
+            observed_at=time.time(),
+        )
+
+    def read_quota(self, quota_name: str, *, request_timeout_seconds: float) -> Any:
+        from curie_worker.sandbox.types import QuotaStatus
+
+        assert 0 < request_timeout_seconds <= 1.0
+        hard = {
+            "pods": "2",
+            "requests.cpu": "500m",
+            "requests.memory": "512Mi",
+            "limits.cpu": "2",
+            "limits.memory": "2Gi",
+        }
+        return QuotaStatus(
+            name=quota_name,
+            namespace=self.namespace,
+            spec_hard=hard,
+            status_hard=hard,
+            status_used=dict.fromkeys(hard, "0"),
         )
 
     def get_claim(self, name: str, *, request_timeout_seconds: float) -> ClaimView | None:
@@ -581,7 +692,11 @@ class FakeK8s:
             self.deleted_claims.append(name)
             self.sandboxes.pop(claim.sandbox_name, None)
 
-    def list_claims(self, *, label_selector: str) -> list[ClaimView]:
+    def list_claims(
+        self, *, label_selector: str, request_timeout_seconds: float | None = None
+    ) -> list[ClaimView]:
+        # The owner inventory (#5378) bounds its read; any other caller omits it.
+        assert request_timeout_seconds is None or request_timeout_seconds > 0
         key, _, value = label_selector.partition("=")
         out = []
         for claim in self.claims.values():
@@ -635,12 +750,32 @@ class FakeK8s:
         return self.unschedulable_message
 
     def pod_termination(
-        self, name: str, *, request_timeout_seconds: float, since: datetime
+        self,
+        name: str,
+        *,
+        request_timeout_seconds: float,
+        since: datetime,
+        recorded: RecordedPod | None = None,
     ) -> Any | None:
         assert request_timeout_seconds > 0
         assert since.tzinfo is not None
+        del recorded
         self.termination_queries.append(name)
         return self.termination
+
+    def pod_limits(self, name: str, *, request_timeout_seconds: float) -> DeliveredLimits | None:
+        assert request_timeout_seconds > 0
+        self.pod_limit_reads.append(name)
+        return self.delivered
+
+    def claim_limits(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+    ) -> DeliveredLimits:
+        return self.template_limits
 
     # No Docker repository pool is configured in this suite, so the substrate
     # never reaches the tool-daemon seam (ADR 0217); any call is a test bug.
@@ -691,8 +826,21 @@ class FakeRunner:
                 web.post("/v1/steer", self._steer),
                 web.post("/v1/interrupt", self._interrupt),
                 web.post("/v1/timeout", self._timeout),
+                web.post("/v1/requester-context", self._requester_context),
+                web.post("/v1/memory-rules-context", self._memory_rules_context),
             ]
         )
+        # Envelopes posted before a first turn (ADR 0278), in order.
+        self.requester_contexts: list[dict[str, Any]] = []
+        # When set, the requester context route answers this status and body
+        # instead of acknowledging, as a refusing or older runner would.
+        self.requester_context_answer: tuple[int, dict[str, Any]] | None = None
+        # Learned rules envelopes posted before a first turn (#5798), in order.
+        self.memory_rules_contexts: list[dict[str, Any]] = []
+        # When set, the learned rules route answers this status and body.
+        self.memory_rules_context_answer: tuple[int, dict[str, Any]] | None = None
+        # Each context post in arrival order, with how many turns had opened.
+        self.context_posts: list[tuple[str, int]] = []
         self.turn_active = False
         self.turn_epoch: str | None = None
         self._turn_lock = asyncio.Lock()
@@ -703,6 +851,7 @@ class FakeRunner:
         self.turn_ready = False
         self.admission_timeout_s = 5.0
         self.history_durable = True
+        self.side_effect_emitted = False
         self.session_status = "idle-awaiting-input"
         # When set, /status answers 500 so a test can drive the fail-closed
         # liveness read (an unreadable session must count as busy).
@@ -754,6 +903,42 @@ class FakeRunner:
         self.timeout_headers: list[dict[str, str]] = []
         self.status_headers: list[dict[str, str]] = []
 
+    async def _requester_context(self, request: web.Request) -> web.Response:
+        """Acknowledge like the real runner: the selection's digest, or none."""
+
+        envelope = await request.json()
+        self.requester_contexts.append(envelope)
+        self.context_posts.append(("requester", len(self.opened)))
+        if self.requester_context_answer is not None:
+            status, body = self.requester_context_answer
+            return web.json_response(body, status=status)
+        return self._acknowledge(envelope)
+
+    async def _memory_rules_context(self, request: web.Request) -> web.Response:
+        """Acknowledge the learned rules like the real runner (#5798)."""
+
+        envelope = await request.json()
+        self.memory_rules_contexts.append(envelope)
+        self.context_posts.append(("memory_rules", len(self.opened)))
+        if self.memory_rules_context_answer is not None:
+            status, body = self.memory_rules_context_answer
+            return web.json_response(body, status=status)
+        return self._acknowledge(envelope)
+
+    @staticmethod
+    def _acknowledge(envelope: dict[str, Any]) -> web.Response:
+        selection = envelope.get("selection") or {}
+        ack: dict[str, Any] = {
+            "envelope_version": 1,
+            "work_item_id": envelope["work_item_id"],
+            "execution_request_id": envelope["execution_request_id"],
+            "execution_fence": envelope["execution_fence"],
+            "outcome": "applied" if selection.get("kind") == "selected" else "none",
+        }
+        if selection.get("kind") == "selected":
+            ack["sha256"] = selection["sha256"]
+        return web.json_response({"acknowledgment": ack})
+
     async def _status(self, request: web.Request) -> web.Response:
         self.status_headers.append(dict(request.headers))
         if self.status_delay_seconds > 0:
@@ -768,6 +953,7 @@ class FakeRunner:
             "status": self.session_status,
             "turn_active": self.turn_active,
             "history_durable": self.history_durable,
+            "side_effect_emitted": self.side_effect_emitted,
         }
         if self.tool_access_enforced is not None:
             body["tool_access"] = list(self.tool_access_enforced)
@@ -1083,19 +1269,26 @@ async def kernel_harness(
     actions: object | None = None,
     publication_creator: object | None = None,
     workspace_factory: Callable[[SandboxSubstrate], object] | None = None,
+    work_items: object | None = None,
     sink: object | None = None,
     runner_app: web.Application | None = None,
     claim_timeout_seconds: float = 3.0,
     substrate_env: Mapping[str, str] | None = None,
+    sandbox_client: SandboxClient | None = None,
     per_sandbox_runners: int = 0,
     hook_runs: object | None = None,
     sibling_limit_factory: Callable[[AsyncRedis, WorkerConfig], object] | None = None,
     progress_factory: Callable[[AsyncRedis, WorkerConfig], object] | None = None,
     sweep_factory: Callable[[AsyncRedis, WorkerConfig], object] | None = None,
+    identity_authority: object | None = None,
     pod_termination_wait_s: float = 0.0,
+    attachment_access: object | None = None,
+    recovery_factory: Callable[[object | None], object] | None = None,
+    factory_steering: object | None = None,
+    personal_execution_factory: Callable[[AsyncRedis, WorkerConfig], object] | None = None,
     **config_overrides: object,
 ) -> AsyncIterator[Harness]:
-    """Assemble a live kernel wired to a fake runner and real Valkey."""
+    """Assemble a live kernel. @spec HTTP-INVOCATION-EXECUTION-18."""
     config = make_config(names, **config_overrides)
     if binding_factory is not None:
         assert binding is None
@@ -1145,7 +1338,7 @@ async def kernel_harness(
         maint_notifications_config=MaintNotificationsConfig(enabled=False),
     )
     substrate = SandboxSubstrate(
-        fake_k8s,  # type: ignore[arg-type]
+        sandbox_client if sandbox_client is not None else fake_k8s,  # type: ignore[arg-type]
         AffinityStore(
             sync_redis,
             pressure_client=pressure_async_redis,
@@ -1174,6 +1367,7 @@ async def kernel_harness(
     # delivery_budget_s`` validator, which now couples the two.
     runner_client = RunnerClient(total_timeout_s=config.runner_total_timeout_s)
     card_store = ApprovalCardStore(async_redis, config)
+    workspace = workspace_factory(substrate) if workspace_factory else None
     kernel = Kernel(
         substrate=substrate,
         runner=runner_client,
@@ -1194,11 +1388,13 @@ async def kernel_harness(
         markers=Markers(async_redis, config),
         config=config,
         binding=binding,  # type: ignore[arg-type]
+        attachment_access=attachment_access,  # type: ignore[arg-type]
         approvals=approvals,  # type: ignore[arg-type]
         approval_reader=approval_reader,  # type: ignore[arg-type]
         actions=actions,  # type: ignore[arg-type]
         publication_creator=publication_creator,  # type: ignore[arg-type]
-        workspace=(workspace_factory(substrate) if workspace_factory else None),  # type: ignore[arg-type]
+        workspace=workspace,  # type: ignore[arg-type]
+        work_items=work_items,  # type: ignore[arg-type]
         card_store=card_store,
         route_ttl_seconds=substrate._config.route_ttl_seconds,
         suspended_route_ttl_seconds=substrate._config.suspended_route_ttl_seconds,
@@ -1214,6 +1410,20 @@ async def kernel_harness(
             else {}
         ),
         **({"sweep": sweep_factory(async_redis, config)} if sweep_factory is not None else {}),
+        **({"identity_authority": identity_authority} if identity_authority is not None else {}),
+        # The terminal recovery capture (#5143) is built over the same workspace
+        # coordinator the kernel releases through; omitted, the kernel has none.
+        **({"recovery": recovery_factory(workspace)} if recovery_factory is not None else {}),
+        # The factory Slack steering diversion (#5414); omitted, the kernel has
+        # none and every Slack turn takes the ordinary path.
+        **({"factory_steering": factory_steering} if factory_steering is not None else {}),
+        # The personal execution authority (#5378), built from the harness's own
+        # Valkey client and config; omitted, the kernel enforces nothing.
+        **(
+            {"personal_execution": personal_execution_factory(async_redis, config)}
+            if personal_execution_factory is not None
+            else {}
+        ),
     )
     killswitch = None
     if with_killswitch:

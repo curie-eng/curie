@@ -51,6 +51,7 @@ from curie_runner.usage_report import UsageReporter
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from curie_api import factory_usage
 from curie_api.config import get_settings
 from curie_api.factory_notices import FINAL_MARKER
 from curie_api.factory_usage import OpenRouterPriceBook, Price, get_price_book, match_price
@@ -282,7 +283,7 @@ def test_usage_sums_across_rounds_of_one_work_item_only(priced: Any) -> None:
     client, github, sink, _book = priced
     first = _admit(client, github, sink, 9607)
     work_item_id = _request(9607)["work_item_id"]
-    epoch = _start_running(first)
+    epoch = _start_running(client, first)
     assert _usage(client, first, STANDARD).status_code == 201
     _finish_failed(client, first, epoch, "ci_failed")
     second = _second_request(work_item_id, first)
@@ -330,7 +331,7 @@ def test_a_zero_token_row_for_an_unpriced_model_is_stored_unpriced_and_costs_zer
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9640)
     work_item_id = _request(9640)["work_item_id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
 
     response = _usage(client, request_id, [_entry(UNPRICED, 0, 0)], primary=UNPRICED)
 
@@ -355,7 +356,7 @@ def test_a_nonzero_unpriced_row_stays_incomplete_beside_a_zero_unpriced_row(
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9641)
     work_item_id = _request(9641)["work_item_id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     assert _usage(client, request_id, [_entry(UNPRICED, 0, 0)], primary=UNPRICED).status_code == 201
     assert (
         _usage(
@@ -380,14 +381,15 @@ def test_the_blocked_run_comment_shows_the_explanation_and_a_complete_zero_usage
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9642)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     assert _usage(client, request_id, [_entry(UNPRICED, 0, 0)], primary=UNPRICED).status_code == 201
     _finish_failed(client, request_id, epoch, "early_stop", detail=explanation)
     _reconcile()
 
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert explanation in body
+    assert "**Agent-reported reason:** in-sandbox verification is unavailable" in body
+    assert "Agent's last message:" not in body
     assert "Cause: early_stop" in body
     lines = body.splitlines()
     assert "Usage: implementer 0 tokens ($0.00), total $0.00" in lines
@@ -413,7 +415,7 @@ def test_the_terminal_comment_states_the_split_above_the_final_marker(priced: An
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9611)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     assert _usage(client, request_id, STANDARD).status_code == 201
     _finish_failed(client, request_id, epoch, "runner_escalated")
     _reconcile()
@@ -427,11 +429,59 @@ def test_the_terminal_comment_states_the_split_above_the_final_marker(priced: An
     assert cause == ["Cause: runner_escalated"]
 
 
+def test_terminal_comments_report_only_their_execution_request_usage(priced: Any) -> None:
+    client, github, sink, _book = priced
+    first = _admit(client, github, sink, 9639)
+    work_item_id = _request(9639)["work_item_id"]
+    _reconcile()
+    first_epoch = _start_running(client, first)
+    assert _usage(client, first, STANDARD).status_code == 201
+    _finish_failed(client, first, first_epoch, "ci_failed")
+    _reconcile()
+
+    (first_comment,) = _marked(sink, first)
+    assert [line for line in first_comment["body"].splitlines() if line.startswith("Usage:")] == [
+        USAGE_LINE
+    ]
+
+    second = _second_request(work_item_id, first)
+    second_epoch = _start_running(client, second)
+    assert _usage(client, second, [_entry(IMPLEMENTER, 20_000, 5_000)]).status_code == 201
+    _finish_failed(client, second, second_epoch, "runner_escalated")
+    _reconcile()
+
+    (second_comment,) = _marked(sink, second)
+    (usage,) = [line for line in second_comment["body"].splitlines() if line.startswith("Usage:")]
+    assert usage == (
+        "Usage: implementer 25,000 tokens ($0.03), "
+        f"total $0.03 (estimated from {SOURCE} prices as of 2026-09-01)"
+    )
+
+    async def check_first_request_usage() -> None:
+        async with client.app.state.sessionmaker() as session:
+            first_usage = await factory_usage.request_usage(session, first)
+        assert {name: role.tokens for name, role in first_usage.roles.items()} == {
+            "implementer": 1_500_000,
+            "reviewer": 300_000,
+        }
+
+    client.portal.call(check_first_request_usage)
+
+    headers = {"X-API-Key": get_settings().api_key}
+    response = client.get(f"/work-items/{work_item_id}/usage", headers=headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total_tokens"] == 1_825_000
+    assert body["roles"]["implementer"]["tokens"] == 1_525_000
+    assert body["roles"]["reviewer"]["tokens"] == 300_000
+    assert _money(body["estimated_cost_usd"]) == Decimal("2.43")
+
+
 def test_an_unpriced_role_says_cost_unknown(priced: Any) -> None:
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9612)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _usage(client, request_id, [_entry(IMPLEMENTER, 1_000_000, 500_000), _entry(UNPRICED, 5, 5)])
     _finish_failed(client, request_id, epoch, "runner_escalated")
     _reconcile()
@@ -446,7 +496,7 @@ def test_a_run_with_no_usage_says_so(priced: Any) -> None:
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9613)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(client, request_id, epoch, "runner_escalated")
     _reconcile()
 
@@ -494,7 +544,7 @@ def test_one_model_in_two_roles_is_stored_twice_and_aggregated_by_role(priced: A
     request_id = _admit(client, github, sink, 9622)
     work_item_id = _request(9622)["work_item_id"]
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     models = [
         _roled(IMPLEMENTER, "implementer", 1_000_000, 500_000),
         _roled(IMPLEMENTER, "reviewer", 200_000, 100_000),
@@ -522,18 +572,15 @@ def test_one_model_in_two_roles_is_stored_twice_and_aggregated_by_role(priced: A
 #
 # Pinned: GET /work-items/{id}/usage returns ``requests_without_usage``, the count
 # of the work item's requests with ``started_at`` set and no usage rows;
-# ``cost_complete`` is false when it is > 0. The terminal Usage line then ends
-# with ", usage not reported for N run" (N == 1) / "runs" (N > 1), placed after
-# the price source parenthetical.
-
-MISSING_SUFFIX = ", usage not reported for 1 run"
+# ``cost_complete`` is false when it is > 0. Each terminal Usage line counts
+# only its own request.
 
 
 def test_a_started_request_with_no_usage_is_not_a_complete_zero(priced: Any) -> None:
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9623)
     work_item_id = _request(9623)["work_item_id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     headers = {"X-API-Key": get_settings().api_key}
     body = client.get(f"/work-items/{work_item_id}/usage", headers=headers).json()
     assert body["total_tokens"] == 0
@@ -556,10 +603,10 @@ def test_the_terminal_line_names_runs_that_reported_no_usage(priced: Any) -> Non
     first = _admit(client, github, sink, 9625)
     work_item_id = _request(9625)["work_item_id"]
     _reconcile()
-    epoch = _start_running(first)
+    epoch = _start_running(client, first)
     _finish_failed(client, first, epoch, "ci_failed")
     second = _second_request(work_item_id, first)
-    epoch2 = _start_running(second)
+    epoch2 = _start_running(client, second)
     assert _usage(client, second, STANDARD).status_code == 201
 
     headers = {"X-API-Key": get_settings().api_key}
@@ -569,10 +616,11 @@ def test_the_terminal_line_names_runs_that_reported_no_usage(priced: Any) -> Non
 
     _finish_failed(client, second, epoch2, "runner_escalated")
     _reconcile()
+    (first_comment,) = _marked(sink, first)
+    assert "Usage: not reported for 1 run" in first_comment["body"].splitlines()
     (comment,) = _marked(sink, second)
     (usage,) = [line for line in comment["body"].splitlines() if line.startswith("Usage:")]
-    assert usage.endswith(MISSING_SUFFIX), usage
-    assert "total at least $2.40" in usage
+    assert usage == USAGE_LINE
 
 
 @pytest.mark.parametrize("include_reviewer_totals", [True, False])
@@ -678,7 +726,7 @@ def test_a_follow_up_turn_stores_only_its_increment_and_keeps_the_reviewer_role(
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9630)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     for body in captured:
         response = client.post(
             f"/v1/work-item-progress/{request_id}/usage",
@@ -838,7 +886,7 @@ def test_a_suffixed_opus_run_is_priced_in_full_and_counted_once(recorded_prices:
     request_id = _admit(client, github, sink, 9650)
     work_item_id = _request(9650)["work_item_id"]
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     response = client.post(
         f"/v1/work-item-progress/{request_id}/usage",
         headers={"X-API-Key": _token(request_id)},

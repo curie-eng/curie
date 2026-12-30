@@ -4,7 +4,7 @@ ADR-0130 section 4 adds reply wire 1.1 and requires regenerated compatibility
 fixtures with it. ``schema/reply-wire.corpus.json`` is those fixtures, and this
 file reads them through ``TypeAdapter(ReplyEvent)``, the same decoder the
 Discord adapter (``adapters/discord/src/curie_discord_adapter/http.py``) and
-the mail adapter (``apps/mail-adapter/src/curie_mail_adapter/egress.py``) run.
+the mail adapter (``packages/channel-gateway/src/curie_channel_gateway/mail/egress.py``) run.
 
 The mail adapter enters the same adapter through ``validate_python`` on the
 parsed body, so accepted bodies are decoded that way too.
@@ -104,7 +104,37 @@ def test_every_refusal_encodes_as_json(case: dict[str, Any]) -> None:
     json.dumps(caught.value.errors())
 
 
-@pytest.mark.parametrize("case", _cases("v1_0") + _cases("v1_1"))
+@pytest.mark.parametrize("case", _cases("v1_3"))
+def test_every_1_3_body_decodes_and_reserializes_to_the_same_bytes(
+    case: dict[str, Any],
+) -> None:
+    wire = _wire_bytes(case["body"])
+    event = _EVENTS.validate_json(wire)
+    assert event.version == "1.3"
+    assert event.event == case["body"]["event"]
+    assert event.model_dump_json() == wire
+
+
+@pytest.mark.parametrize("case", _cases("v1_6"))
+def test_every_1_6_body_decodes_and_reserializes_to_the_same_bytes(
+    case: dict[str, Any],
+) -> None:
+    wire = _wire_bytes(case["body"])
+    event = _EVENTS.validate_json(wire)
+    assert event.version == "1.6"
+    assert event.event == "reply.update"
+    assert event.model_dump_json() == wire
+
+
+@pytest.mark.parametrize("case", _cases("v1_0") + _cases("v1_1") + _cases("v1_3"))
+def test_no_pre_1_6_body_carries_approval_status(case: dict[str, Any]) -> None:
+    # A 1.0 through 1.5 adapter's closed model refuses the key even as null.
+    assert "approval_status" not in case["body"]
+
+
+@pytest.mark.parametrize(
+    "case", _cases("v1_0") + _cases("v1_1") + _cases("v1_3") + _cases("v1_6")
+)
 def test_every_accepted_body_also_decodes_from_python_objects(case: dict[str, Any]) -> None:
     # The mail adapter's egress parses the body with json.loads and then calls
     # validate_python, not validate_json, so the corpus is held to that path too.
@@ -133,3 +163,17 @@ def test_the_corpus_covers_every_event_and_every_progress_form() -> None:
         if case["body"].get("progress", {}).get("kind") == "milestone"
     }
     assert milestone_classes == {"evidence", "scope", "verification"}
+    v1_3 = _CORPUS["v1_3"]
+    assert {case["body"]["event"] for case in v1_3} == {"reply.update", "reply.post"}
+    assert any(case["body"].get("message_mode") == "replace" for case in v1_3)
+    assert any(case["body"].get("audience_user") for case in v1_3)
+    v1_6 = _CORPUS["v1_6"]
+    pause = [case for case in v1_6 if "delivery_id" not in case["body"]]
+    status_only = [case for case in v1_6 if "delivery_id" in case["body"]]
+    assert {case["body"]["approval_status"]["approval_state"] for case in pause} == {"pending"}
+    assert any(case["body"].get("text_mode") == "plain" for case in pause)
+    assert {
+        case["body"]["approval_status"]["approval_state"] for case in status_only
+    } >= {"approved", "rejected", "expired"}
+    refusals = {case["error"]["type"] for case in _CORPUS["refused"]}
+    assert {"approval_status_shape", "approval_status_not_an_answer"} <= refusals

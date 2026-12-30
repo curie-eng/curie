@@ -30,6 +30,35 @@ pub(crate) enum ClusterHookAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read or rotate the targetless wake key for one named webhook.
+    #[command(
+        subcommand_precedence_over_arg = true,
+        subcommand_negates_reqs = true,
+        override_usage = "curie cluster hook wake-key [OPTIONS] <AGENT> <NAME>\n       curie cluster hook wake-key rotate [OPTIONS] <AGENT> <NAME>"
+    )]
+    WakeKey {
+        #[command(subcommand)]
+        command: Option<ClusterWakeKeyCommand>,
+        /// Agent name or id.
+        agent: Option<String>,
+        /// Trigger name on the in-force bundle.
+        name: Option<String>,
+        /// Print the route and the word redacted, and exit without making a request.
+        #[arg(long, global = true)]
+        dry_run: bool,
+    },
+}
+
+/// `cluster hook wake-key rotate`.
+#[derive(Subcommand)]
+pub(crate) enum ClusterWakeKeyCommand {
+    /// Rotate the wake key. The new secret is not printed.
+    Rotate {
+        /// Agent name or id.
+        agent: String,
+        /// Trigger name on the in-force bundle.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -54,12 +83,346 @@ pub(crate) enum ClusterConsoleAction {
     },
 }
 
+/// The connection and session flags every `cluster subscription` verb shares.
+/// The caller's Console session cookie is the only credential: there is no
+/// `--api-key`, and the release's platform key is never read.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct SubscriptionSession {
+    /// Private file (mode 0600 or stricter) holding only the value of your
+    /// Console session cookie, __Host-curie_console_session.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) session_file: PathBuf,
+    /// Platform API base URL. Omit to reach the release API over loopback. A
+    /// direct URL must use HTTPS unless it is loopback.
+    #[arg(long, env = "CURIE_API_URL")]
+    pub(crate) api_url: Option<String>,
+    /// Kubernetes namespace of the release. Default: curie.
+    #[arg(long, default_value = "curie", env = "CURIE_NAMESPACE")]
+    pub(crate) namespace: String,
+    /// Helm release name. Default: curie.
+    #[arg(long, default_value = "curie")]
+    pub(crate) release: String,
+    /// Validate the files and print the request plan without making a request.
+    #[arg(long)]
+    pub(crate) dry_run: bool,
+}
+
+/// The flags of `<tier> factory-autonomy`, shared by both tiers.
+///
+/// Exactly one change per invocation: `--default`, `--override` or
+/// `--enroll`, or none to read. The workflow and repository flags name the
+/// workflow `--override` changes or `--enroll` enrolls, and are refused on
+/// their own.
+#[derive(Args, Debug, Clone)]
+#[group(skip)]
+pub(crate) struct FactoryAutonomyArgs {
+    /// Factory agent id. A name is also accepted and resolved through the
+    /// agent list.
+    #[arg(long, value_name = "AGENT")]
+    pub(crate) agent: String,
+    /// Set the factory default level: off, supervised, guided, trusted,
+    /// autonomous, or 0 to 4.
+    #[arg(
+        long = "default",
+        value_name = "LEVEL",
+        value_parser = commands::parse_autonomy_level,
+        groups = ["factory_autonomy_change", "factory_autonomy_versioned"]
+    )]
+    pub(crate) default_level: Option<u8>,
+    /// Set one enrolled workflow's override: inherit (follow the factory
+    /// default), off, supervised, guided, trusted, autonomous, or 0 to 4.
+    /// Needs --workflow-id and the repository identity flags.
+    #[arg(
+        long = "override",
+        value_name = "LEVEL",
+        value_parser = commands::parse_autonomy_override,
+        groups = [
+            "factory_autonomy_change",
+            "factory_autonomy_versioned",
+            "factory_autonomy_workflow",
+        ],
+        requires_all = ["workflow_id", "repository_kind", "repository_host", "repository_id"]
+    )]
+    pub(crate) override_level: Option<commands::AutonomyOverride>,
+    /// Enroll the factory's one pilot CI workflow; it starts at the pilot
+    /// override. Needs --workflow-id, the repository identity flags and
+    /// --repository-path.
+    #[arg(
+        long,
+        groups = ["factory_autonomy_change", "factory_autonomy_workflow"],
+        requires_all = [
+            "workflow_id",
+            "repository_kind",
+            "repository_host",
+            "repository_id",
+            "repository_path",
+        ]
+    )]
+    pub(crate) enroll: bool,
+    /// The CI workflow's numeric id.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(i64).range(1..=9_007_199_254_740_991),
+        requires = "factory_autonomy_workflow"
+    )]
+    pub(crate) workflow_id: Option<i64>,
+    /// Repository forge kind, as the forges config names it (e.g. github).
+    #[arg(long, value_name = "KIND", requires = "factory_autonomy_workflow")]
+    pub(crate) repository_kind: Option<String>,
+    /// Repository forge host (e.g. github.com).
+    #[arg(long, value_name = "HOST", requires = "factory_autonomy_workflow")]
+    pub(crate) repository_host: Option<String>,
+    /// Repository project id on the forge: its immutable identity.
+    #[arg(
+        long,
+        value_name = "PROJECT_ID",
+        requires = "factory_autonomy_workflow"
+    )]
+    pub(crate) repository_id: Option<String>,
+    /// Repository path for display, OWNER/NAME (--enroll only; never identity).
+    #[arg(long, value_name = "OWNER/NAME", requires = "enroll")]
+    pub(crate) repository_path: Option<String>,
+    /// The policy version this change is based on. Omit to read the policy
+    /// first and send the version read; the API refuses either when the
+    /// policy has moved since.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(i64).range(0..=2_147_483_647),
+        requires = "factory_autonomy_versioned"
+    )]
+    pub(crate) expected_version: Option<i64>,
+}
+
+impl FactoryAutonomyArgs {
+    /// Split into the agent and the change flags the handler resolves.
+    pub(crate) fn into_parts(self) -> (String, commands::FactoryAutonomyFlags) {
+        (
+            self.agent,
+            commands::FactoryAutonomyFlags {
+                default_level: self.default_level,
+                override_level: self.override_level,
+                enroll: self.enroll,
+                workflow_id: self.workflow_id,
+                repository_kind: self.repository_kind,
+                repository_host: self.repository_host,
+                repository_id: self.repository_id,
+                repository_path: self.repository_path,
+                expected_version: self.expected_version,
+            },
+        )
+    }
+}
+
+/// The learned rule flags of `cluster memory`. `--rules` lists; `--accept`,
+/// `--reject` and `--remove` act as the signed-in person, so they read a
+/// private session file and never the platform key.
+#[derive(Args, Debug, Default, Clone)]
+#[group(skip)]
+#[command(group(clap::ArgGroup::new("rule_surface").multiple(true)))]
+pub(crate) struct MemoryRuleArgs {
+    /// List learned rules (`GET /agents/{id}/memory/rules`).
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "add", "delete", "guidance", "guidance_from", "reset_guidance",
+        ],
+        group = "rule_surface"
+    )]
+    pub(crate) rules: bool,
+    /// With --rules, show only rules in this state: proposed, accepted,
+    /// rejected or removed.
+    #[arg(long, value_name = "STATE", requires = "rules")]
+    pub(crate) rule_state: Option<String>,
+    /// With --rules, show only rules of this exact scope key.
+    #[arg(
+        long,
+        value_name = "KEY",
+        requires = "rules",
+        conflicts_with = "channel"
+    )]
+    pub(crate) scope_key: Option<String>,
+    /// With --rules, show only the agent scope rules (not a channel's or a
+    /// repository's). `--channel KIND=ADDRESS` with --rules selects one
+    /// bound channel instead.
+    #[arg(
+        long,
+        requires = "rule_surface",
+        conflicts_with_all = ["channel", "scope_key"]
+    )]
+    pub(crate) agent_scope: bool,
+    /// Accept this proposed rule. With --channel KIND=ADDRESS or --agent-scope
+    /// the rule must be in that scope or nothing is sent. Needs --expected-version and --session-file.
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        groups = ["rule_action", "rule_verb", "rule_surface"],
+        requires_all = ["expected_version", "session_file"],
+        conflicts_with_all = [
+            "add", "delete", "guidance", "guidance_from", "reset_guidance",
+            "reject", "remove",
+        ]
+    )]
+    pub(crate) accept: Option<String>,
+    /// Reject this proposed rule. Needs --expected-version and --session-file.
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        groups = ["rule_action", "rule_verb", "rule_surface"],
+        requires_all = ["expected_version", "session_file"],
+        conflicts_with_all = [
+            "add", "delete", "guidance", "guidance_from", "reset_guidance",
+            "accept", "remove",
+        ]
+    )]
+    pub(crate) reject: Option<String>,
+    /// Remove this accepted rule. Needs --expected-version and --session-file.
+    #[arg(
+        long,
+        value_name = "RULE_ID",
+        groups = ["rule_action", "rule_verb", "rule_surface"],
+        requires_all = ["expected_version", "session_file"],
+        conflicts_with_all = [
+            "add", "delete", "guidance", "guidance_from", "reset_guidance",
+            "accept", "reject",
+        ]
+    )]
+    pub(crate) remove: Option<String>,
+    /// Version of the rule to change, as `--rules` reports it.
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(i64).range(1..),
+        requires = "rule_action"
+    )]
+    pub(crate) expected_version: Option<i64>,
+    /// Private file (mode 0600 or stricter) holding only the value of your
+    /// Console session cookie, __Host-curie_console_session. Used by --accept,
+    /// --reject and --remove, which never send the platform key. With --rules
+    /// it lists with the session instead of the platform key.
+    #[arg(long, value_name = "PATH", requires = "rule_surface")]
+    pub(crate) session_file: Option<PathBuf>,
+}
+
+impl MemoryRuleArgs {
+    /// The one rule change asked for, with the rule id.
+    pub(crate) fn action(&self) -> Option<(commands::MemoryRuleVerb, String)> {
+        use commands::MemoryRuleVerb as Verb;
+        [
+            (Verb::Accept, &self.accept),
+            (Verb::Reject, &self.reject),
+            (Verb::Remove, &self.remove),
+        ]
+        .into_iter()
+        .find_map(|(verb, id)| id.clone().map(|id| (verb, id)))
+    }
+}
+
+/// The grant file an enroll, replace or reconnect sends.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct SubscriptionTokenFile {
+    /// Private file (mode 0600 or stricter) holding only the token printed by
+    /// `claude setup-token`. One trailing newline is ignored.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) token_file: PathBuf,
+}
+
+/// The compare-and-set version a replace, reconnect or disconnect writes at.
+#[derive(Args, Debug, Clone)]
+pub(crate) struct SubscriptionExpectedVersion {
+    /// Enrollment version to change, as `status` reports it. Omit to read the
+    /// current version first.
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(1..))]
+    pub(crate) expected_version: Option<i64>,
+}
+
+/// Subcommands of `curie cluster subscription`.
+#[derive(Subcommand, Debug, Clone)]
+pub(crate) enum ClusterSubscriptionAction {
+    /// Show your personal Claude enrollment: state, generation, version and
+    /// pending teardown.
+    Status {
+        #[command(flatten)]
+        session: SubscriptionSession,
+    },
+    /// Enroll a personal Claude grant for the first time (generation 1).
+    Enroll {
+        #[command(flatten)]
+        session: SubscriptionSession,
+        #[command(flatten)]
+        token: SubscriptionTokenFile,
+    },
+    /// Replace the active grant. Runtimes using the old grant are stopped.
+    Replace {
+        #[command(flatten)]
+        session: SubscriptionSession,
+        #[command(flatten)]
+        token: SubscriptionTokenFile,
+        #[command(flatten)]
+        expected: SubscriptionExpectedVersion,
+    },
+    /// Reconnect a disconnected enrollment with a new grant.
+    Reconnect {
+        #[command(flatten)]
+        session: SubscriptionSession,
+        #[command(flatten)]
+        token: SubscriptionTokenFile,
+        #[command(flatten)]
+        expected: SubscriptionExpectedVersion,
+    },
+    /// Disconnect the active grant and stop its runtimes. This does not revoke
+    /// the grant at the provider.
+    Disconnect {
+        #[command(flatten)]
+        session: SubscriptionSession,
+        #[command(flatten)]
+        expected: SubscriptionExpectedVersion,
+    },
+}
+
+impl ClusterSubscriptionAction {
+    pub(crate) fn session(&self) -> &SubscriptionSession {
+        match self {
+            Self::Status { session }
+            | Self::Enroll { session, .. }
+            | Self::Replace { session, .. }
+            | Self::Reconnect { session, .. }
+            | Self::Disconnect { session, .. } => session,
+        }
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut SubscriptionSession {
+        match self {
+            Self::Status { session }
+            | Self::Enroll { session, .. }
+            | Self::Replace { session, .. }
+            | Self::Reconnect { session, .. }
+            | Self::Disconnect { session, .. } => session,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub(crate) enum ClusterAction {
     /// Bootstrap access to the Curie Console.
     Console {
         #[command(subcommand)]
         action: ClusterConsoleAction,
+    },
+    /// Enroll, replace, reconnect or disconnect your own personal Claude grant,
+    /// authenticated by your Console session. The token is read from a private
+    /// file and is never printed.
+    Subscription {
+        #[command(subcommand)]
+        action: ClusterSubscriptionAction,
+    },
+    /// Manage your own coding instructions using a Console principal session.
+    /// The content reaches the model provider and must not contain credentials.
+    /// The response reports whether this deployment applies them to factory runs.
+    CodingInstructions {
+        #[command(subcommand)]
+        action: ClusterCodingInstructionsAction,
     },
     /// Report value paths that differ between a release and pending Helm files.
     /// A nonempty report is advisory and exits successfully.
@@ -108,6 +471,10 @@ pub(crate) enum ClusterAction {
         /// Keep the UI and Langfuse services ClusterIP instead of NodePort.
         #[arg(long)]
         no_expose: bool,
+        /// Skip deploying the observability stack (Langfuse, ClickHouse, and
+        /// the OpenTelemetry Collector) for a lighter cluster footprint.
+        #[arg(long)]
+        no_observability: bool,
         /// Adopt a pre-existing namespace that already has its own labels or
         /// objects. Without this, such a namespace is refused. The adoption is
         /// recorded on the namespace (curietech.ai/adopted-by, adopted-in, and
@@ -208,8 +575,10 @@ pub(crate) enum ClusterAction {
     /// release name and install namespace, so another release's namespaces
     /// on the same cluster are never touched. Pre-existing namespaces and
     /// the agents.x-k8s.io CRDs are left in place. The sweep waits at most
-    /// 300s. If owned namespaces remain, the command exits 3 and does not
-    /// remove finalizers.
+    /// 300s, plus up to 300s more while only namespace-controller objects
+    /// (events, endpoints, endpoint slices, kube-root-ca.crt) remain. If
+    /// owned namespaces remain, the command exits 3 and does not remove
+    /// finalizers.
     Down {
         /// Kubernetes namespace.
         #[arg(long, default_value = "curie", env = "CURIE_NAMESPACE")]
@@ -389,6 +758,29 @@ pub(crate) enum ClusterAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Open loopback port-forwards to the Console and Langfuse of a release
+    /// whose services are ClusterIP (`cluster up --no-expose`, and what
+    /// `factory quickstart` installs). Runs in the foreground; the
+    /// forwards exist only while it runs. Press Ctrl-C to stop them.
+    Access {
+        /// Kubernetes namespace.
+        #[arg(long, default_value = "curie", env = "CURIE_NAMESPACE")]
+        namespace: String,
+        /// Helm release name.
+        #[arg(long, default_value = "curie")]
+        release: String,
+        /// Local port for the Console. Default: derived from the service port
+        /// the way `cluster status` names it (18080 for the default UI port).
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        ui_port: Option<u16>,
+        /// Local port for Langfuse. Default: 23000, the port the chart's
+        /// Langfuse sign-in URL (`langfuse.nextauthUrl`) names.
+        #[arg(long, value_name = "PORT", value_parser = clap::value_parser!(u16).range(1..))]
+        langfuse_port: Option<u16>,
+        /// Print the commands that would run and exit without executing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Show the release's observability surfaces (Curie Console + Langfuse traces/cost + API base).
     Observability {
         /// Query platform observability data through the Curie API. Omit to
@@ -490,6 +882,12 @@ pub(crate) enum ClusterAction {
         /// Select polling or webhook intake. Omit to keep the recorded mode.
         #[arg(long, value_parser = ["poll", "webhook"])]
         intake: Option<String>,
+        /// Select the installation's model auth mode (factory.modelAuthMode):
+        /// service or personal. Personal needs the Kubernetes sandbox
+        /// substrate. Given alone, it writes only the mode and leaves intake
+        /// as recorded. Omit to keep the recorded mode.
+        #[arg(long, value_parser = ["service", "personal"], conflicts_with_all = ["disable", "repo_runners", "repo_docker"])]
+        model_auth_mode: Option<String>,
         /// Allow this GitHub repository (`owner/repo` or `owner/*`). Repeatable.
         /// Sets `api.githubRepoAllowlist`. With --app-id, pass at least one
         /// --repo or use --all-installed-repos to allow the whole installation.
@@ -902,7 +1300,7 @@ pub(crate) enum ClusterAction {
         /// Clear the thinking override back to the platform default.
         #[arg(long)]
         clear_thinking: bool,
-        /// Pin this agent's run deadline in seconds (60-10800; platform
+        /// Pin this agent's run deadline in seconds (60-43200; platform
         /// default is 1800s).
         #[arg(long)]
         execution_deadline: Option<String>,
@@ -921,6 +1319,14 @@ pub(crate) enum ClusterAction {
         /// channel memory stays readable. Takes effect at the next sandbox boot.
         #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
         memory_writes: Option<String>,
+        /// Let the agent propose memory rules on or off
+        /// (`memory_rule_proposals`, #5796, #5801). A factory run reads it at
+        /// its next request's completion contract; any other agent at its next
+        /// session in a channel, where it also needs --memory-writes on. A
+        /// person still accepts any proposed rule; the agent never activates
+        /// one itself.
+        #[arg(long, value_name = "on|off", value_parser = ["on", "off"])]
+        memory_rule_proposals: Option<String>,
         #[command(flatten)]
         conn: ClusterConn,
         /// Print what would be done and exit without making a request.
@@ -955,6 +1361,75 @@ pub(crate) enum ClusterAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read or set the Slack channel one agent's factory runs post progress to
+    /// (`PATCH /agents/{id}`, `factory_slack_channel`).
+    ///
+    /// This is its own verb, not a flag on `curie cluster factory`: that
+    /// command configures release-wide Helm intake, has no API connection and
+    /// no agent argument, so a per-agent setting there would be ambiguous.
+    ///
+    /// With no destination flag this inspects. The agent must already hold exactly
+    /// one Slack binding with an identity for the channel; add it first with
+    /// `curie cluster surfaces <agent> --add slack=<CHANNEL_ID>` (when another
+    /// agent already holds the default Slack identity on that channel, add it
+    /// under a free declared identity with `--adapter <identity>`), or, when
+    /// the channel is bound under several identities, remove the extra with
+    /// `curie cluster surfaces <agent> --remove slack=<CHANNEL_ID> --adapter
+    /// <identity>`. Binding it is a separate decision because it also makes
+    /// the agent answer there.
+    ///
+    /// `--no-slack-channel` clears the configured progress channel: the
+    /// progress lane stops rooting runs there and stops replying and editing
+    /// cards in the threads it already rooted. A thread that a Slack kickoff
+    /// started keeps its own progress either way.
+    FactoryProgress {
+        /// Agent name or id.
+        agent: String,
+        /// Post progress to this Slack channel id (public C..., private G...).
+        #[arg(
+            long,
+            value_name = "CHANNEL_ID",
+            group = "factory_progress_destination"
+        )]
+        slack_channel: Option<String>,
+        /// Clear the configured progress channel.
+        #[arg(long, group = "factory_progress_destination")]
+        no_slack_channel: bool,
+        /// Use this workspace-public Slack channel for run progress and steering. This clears the previous progress channel.
+        #[arg(
+            long,
+            value_name = "CHANNEL_ID",
+            group = "factory_progress_destination"
+        )]
+        public_slack_channel: Option<String>,
+        /// Clear the workspace-public run channel.
+        #[arg(long, group = "factory_progress_destination")]
+        no_public_slack_channel: bool,
+        #[command(flatten)]
+        conn: ClusterConn,
+        /// Print what would be done and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read or change one factory's autonomy policy
+    /// (`/agents/{id}/factory-autonomy`, ADR 0299).
+    ///
+    /// With no change flag this reads: the factory default, each enrolled CI
+    /// workflow with its effective level and whether it is inherited or an
+    /// explicit override, who changed each and when, and what every level
+    /// means. Each write is a compare-and-set on the policy version; a stale
+    /// write changes nothing, prints the current version and value and the
+    /// command to retry, and exits 5. `--dry-run` reads the policy and prints
+    /// the request it would send without writing.
+    FactoryAutonomy {
+        #[command(flatten)]
+        change: FactoryAutonomyArgs,
+        #[command(flatten)]
+        conn: ClusterConn,
+        /// Read the policy and print the request without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List, add, or remove an agent's surfaces
     /// (`/agents/{id}/channels`).
     ///
@@ -976,7 +1451,7 @@ pub(crate) enum ClusterAction {
         #[arg(long)]
         adapter: Option<String>,
         /// The label that starts factory work through the added tracker
-        /// surface (github, gitlab or jira), so two agents can share one
+        /// surface (github, gitlab, jira or linear), so two agents can share one
         /// location. Without it the surface serves the configured tracker
         /// label. Set only when a surface is added.
         #[arg(long, value_name = "LABEL", requires = "add")]
@@ -1054,6 +1529,45 @@ pub(crate) enum ClusterAction {
         #[command(flatten)]
         conn: ClusterConn,
         /// Print what would be done and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Adopt, inspect, replace or retire a tenant HTTP identity authority.
+    IdentityAuthority {
+        #[arg(value_parser = ["list", "get", "adopt", "replace", "retire"])]
+        action: String,
+        #[arg(long, value_name = "UUID", required_if_eq_any = [
+            ("action", "get"), ("action", "adopt"), ("action", "replace"), ("action", "retire")
+        ])]
+        tenant: Option<uuid::Uuid>,
+        /// Mutation JSON with request_id and expected versions. Never a literal bearer.
+        #[arg(long, required_if_eq_any = [
+            ("action", "adopt"), ("action", "replace"), ("action", "retire")
+        ])]
+        apply: Option<std::path::PathBuf>,
+        #[arg(long)]
+        after: Option<uuid::Uuid>,
+        #[command(flatten)]
+        conn: ClusterConn,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Set, inspect or remove issuer group filters for an agent role.
+    RoleFilter {
+        #[arg(value_parser = ["list", "set", "remove"])]
+        action: String,
+        #[arg(long)]
+        tenant: uuid::Uuid,
+        #[arg(long)]
+        agent: uuid::Uuid,
+        #[arg(long, value_parser = ["invocation", "approver"],
+            required_if_eq_any = [("action", "set"), ("action", "remove")])]
+        role: Option<String>,
+        /// Mutation JSON with request_id, expected_version and groups for set.
+        #[arg(long, required_if_eq_any = [("action", "set"), ("action", "remove")])]
+        apply: Option<std::path::PathBuf>,
+        #[command(flatten)]
+        conn: ClusterConn,
         #[arg(long)]
         dry_run: bool,
     },
@@ -1163,11 +1677,35 @@ pub(crate) enum ClusterAction {
         #[arg(value_name = "ID")]
         id: Option<String>,
         /// Scope to one agent (name or id).
-        #[arg(long, value_name = "NAME_OR_ID")]
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with = "rerun")]
         agent: Option<String>,
+        /// Operator retry of the work item's failed request
+        /// (`POST /work-items/{id}/retry`). Requires the ID, --request-id,
+        /// --expected-version and --reason, and --yes for a real call.
+        #[arg(long)]
+        rerun: bool,
+        /// Idempotency key (a UUID) for --rerun; replaying it returns the
+        /// stored result.
+        #[arg(long, value_name = "UUID", requires = "rerun")]
+        request_id: Option<String>,
+        /// The work item version you read (--rerun refuses when it moved).
+        #[arg(
+            long,
+            value_name = "N",
+            requires = "rerun",
+            value_parser = clap::value_parser!(u64).range(1..)
+        )]
+        expected_version: Option<u64>,
+        /// Why the operator reruns it, 1 to 500 characters (--rerun).
+        #[arg(long, value_name = "TEXT", requires = "rerun")]
+        reason: Option<String>,
         #[command(flatten)]
         conn: ClusterConn,
+        /// Confirm a real --rerun; without it the call is refused.
+        #[arg(long, requires = "rerun")]
+        yes: bool,
         /// Print what would be requested and exit without making a request.
+        /// With --rerun, ask the API for the exact plan and write nothing.
         #[arg(long)]
         dry_run: bool,
     },
@@ -1236,6 +1774,8 @@ pub(crate) enum ClusterAction {
         channel: Option<String>,
         #[command(flatten)]
         guidance: MemoryGuidanceArgs,
+        #[command(flatten)]
+        rules: MemoryRuleArgs,
     },
     /// The action ledger and its undo: list and read an agent's recorded
     /// actions, ask for an undo, and read an execution's receipt.
@@ -1264,6 +1804,11 @@ pub(crate) enum ClusterAction {
         #[command(subcommand)]
         verb: RemediationQualificationCommand<ClusterConn>,
     },
+    /// Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307).
+    CoworkerTeams {
+        #[command(subcommand)]
+        verb: CoworkerTeamsCommand<ClusterConn>,
+    },
     /// The human-in-the-loop plane: list and resolve pending approval records,
     /// and view or set the tools whose calls require approval. Which channel an
     /// approval posts to, and who may resolve it, come from the agent's approval
@@ -1290,6 +1835,11 @@ pub(crate) enum ClusterAction {
         /// Optional note recorded with the resolution (with --resolve).
         #[arg(long)]
         note: Option<String>,
+        /// The source revision you verified against the source document (with
+        /// --resolve). Required to approve an approval whose signed preparation
+        /// flags AI-transcribed content; it must equal the revision shown by --list.
+        #[arg(long, value_name = "REVISION")]
+        source_revision: Option<String>,
         /// Administratively mint a reusable, subject-bound operator principal.
         /// The token is delivered once; export it as
         /// CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving.
@@ -1329,5 +1879,9 @@ pub(crate) enum ClusterAction {
         clear_routes: bool,
         #[command(flatten)]
         recovery: ApprovalRecoveryArgs,
+        #[command(flatten)]
+        routes_version: ApprovalRoutesVersionArgs,
+        #[command(flatten)]
+        requester: RequesterIdentityArgs,
     },
 }

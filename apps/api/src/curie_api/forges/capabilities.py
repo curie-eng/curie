@@ -39,14 +39,18 @@ class Operation(enum.StrEnum):
     GROUP_MEMBERSHIP = "tracker.group_membership"
     TICKET_LABELS = "tracker.ticket_labels"
     PUBLICATION_REFERENCES = "tracker.publication_references"
+    FACTS_EXCHANGE = "tracker.facts_exchange"
     # CodeHost
     RESOLVE_REPOSITORY = "code_host.resolve_repository"
     CREDENTIAL = "code_host.credential"
+    CURRENT_INSTALLATION_CREDENTIAL = "code_host.current_installation_credential"
     BRANCH_HEAD = "code_host.branch_head"
     READ_COMMIT = "code_host.read_commit"
+    IS_ANCESTOR = "code_host.is_ancestor"
     FIND_PULL_REQUEST = "code_host.find_pull_request"
     OPEN_PULL_REQUEST = "code_host.open_pull_request"
     UPDATE_PULL_REQUEST = "code_host.update_pull_request"
+    RETARGET_PULL_REQUEST = "code_host.retarget_pull_request"
     READ_PULL_REQUEST = "code_host.read_pull_request"
     OBSERVE_CI = "code_host.observe_ci"
     LIST_REVIEW_FEEDBACK = "code_host.list_review_feedback"
@@ -54,8 +58,11 @@ class Operation(enum.StrEnum):
     CI_DIAGNOSTICS = "code_host.ci_diagnostics"
     RERUN_FAILED = "code_host.rerun_failed"
     USER_CAN_WRITE = "code_host.user_can_write"
+    ACCOUNT_LOGIN = "code_host.account_login"
     LIST_FACTORY_PUBLICATIONS = "code_host.list_factory_publications"
     REQUIRED_CHECKS = "code_host.required_checks"
+    STORE_EVIDENCE = "code_host.store_evidence"
+    DELETE_EVIDENCE = "code_host.delete_evidence"
     # MarkedComments, exposed by both ports
     FIND_MARKED = "marked_comments.find_marked"
     UPSERT_MARKED = "marked_comments.upsert_marked"
@@ -81,10 +88,15 @@ OPTIONAL_OPERATIONS: frozenset[Operation] = frozenset(
         Operation.LINK_PULL_REQUEST,
         Operation.DEPENDENCIES,
         Operation.GROUP_MEMBERSHIP,
+        Operation.FACTS_EXCHANGE,
+        Operation.CURRENT_INSTALLATION_CREDENTIAL,
         Operation.CI_DIAGNOSTICS,
         Operation.RERUN_FAILED,
         Operation.USER_CAN_WRITE,
+        Operation.ACCOUNT_LOGIN,
         Operation.REQUIRED_CHECKS,
+        Operation.STORE_EVIDENCE,
+        Operation.DELETE_EVIDENCE,
     }
 )
 
@@ -107,7 +119,9 @@ def tier(operation: Operation) -> CapabilityTier:
 # its write check says nothing about a repository on another forge.
 NATIVE_FORGES: frozenset[str] = frozenset({types.GITHUB, types.GITLAB, types.MEMORY})
 # A tracker-only kind pairs with any code host and authorizes from its binding.
-TRACKER_ONLY: frozenset[str] = frozenset({types.JIRA_CLOUD, types.MEMORY_TRACKER_ONLY})
+TRACKER_ONLY: frozenset[str] = frozenset(
+    {types.JIRA_CLOUD, types.LINEAR, types.MEMORY_TRACKER_ONLY}
+)
 CODE_HOST_ONLY: frozenset[str] = frozenset({types.BITBUCKET_CLOUD, types.BITBUCKET_DC})
 
 

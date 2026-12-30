@@ -1,0 +1,352 @@
+{
+  "kind": "fixture_run",
+  "source": {
+    "workflow_id": 439970866,
+    "cron": "7,22,37,52 * * * *",
+    "target_ref": "main",
+    "child_workflow_id": 439970869,
+    "job": "UI (lint + vitest + build + Playwright)",
+    "test_step": "Unit tests (vitest)"
+  },
+  "repository": {
+    "kind": "github",
+    "host": "github.com",
+    "project_id": "701",
+    "path": "acme-corp/acme-fixture"
+  },
+  "exchanges": [
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47345520901",
+      "json": {
+        "id": 47345520901,
+        "workflow_id": 439970866,
+        "event": "workflow_dispatch",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+        "head_branch": "main",
+        "created_at": "2026-12-04T13:37:03Z",
+        "repository": {
+          "id": 701
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47345520901/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 3,
+        "jobs": [
+          {
+            "id": 145084072647,
+            "name": "Check the schedule window"
+          },
+          {
+            "id": 145084140941,
+            "name": "Dispatch scheduled kind CI",
+            "run_id": 47345520901,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+            "started_at": "2026-12-04T13:37:15Z",
+            "completed_at": "2026-12-04T13:37:22Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Select the target ref",
+                "conclusion": "success"
+              },
+              {
+                "number": 3,
+                "name": "Dispatch the CI workflow",
+                "conclusion": "success"
+              },
+              {
+                "number": 4,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          },
+          {
+            "id": 145084237547,
+            "name": "Verify scheduled kind CI",
+            "run_id": 47345520901,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+            "started_at": "2026-12-04T13:37:25Z",
+            "completed_at": "2026-12-04T13:39:32Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Wait for the dispatched CI result",
+                "conclusion": "failure"
+              },
+              {
+                "number": 3,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/145084140941/logs",
+      "headers": {
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084140941/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084140941/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "text": "\ufeff2026-12-04T13:37:16.2934271Z ##[group]Run set -euo pipefail\n2026-12-04T13:37:16.2935696Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T13:37:16.3849721Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:16.3851256Z env:\n2026-12-04T13:37:16.3859855Z   GH_TOKEN: ***\n2026-12-04T13:37:16.3861039Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:16.3862540Z   EVENT_NAME: workflow_dispatch\n2026-12-04T13:37:16.3863566Z   SCHEDULE: \n2026-12-04T13:37:16.3864740Z   INPUT_REF: main\n2026-12-04T13:37:16.3865855Z   INPUT_NIGHTLY: true\n2026-12-04T13:37:16.3867125Z ##[endgroup]\n2026-12-04T13:37:16.4300406Z ##[group]Run set -euo pipefail\n2026-12-04T13:37:16.4301029Z \u001b[36;1mset -euo pipefail\u001b[0m\n2026-12-04T13:37:16.4353148Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:16.4353887Z env:\n2026-12-04T13:37:16.4357879Z   GH_TOKEN: ***\n2026-12-04T13:37:16.4358460Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:16.4359117Z   TARGET_REF: main\n2026-12-04T13:37:16.4359564Z   NIGHTLY: true\n2026-12-04T13:37:16.4359998Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 302,
+      "url": "/actions/jobs/145084237547/logs",
+      "headers": {
+        "location": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084237547/logs/job/job-logs.txt?sv=recorded&sig=redacted"
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "https://recorded.blob.core.windows.net/actions-results/recorded/job-145084237547/logs/job/job-logs.txt?sv=recorded&sig=redacted",
+      "text": "\ufeff2026-12-04T13:37:25.9314523Z ##[group]Run python3 - <<'PY'\n2026-12-04T13:37:25.9315213Z \u001b[36;1mpython3 - <<'PY'\u001b[0m\n2026-12-04T13:37:28.2416897Z shell: /usr/bin/bash -e {0}\n2026-12-04T13:37:28.2417718Z env:\n2026-12-04T13:37:28.2419750Z   GH_TOKEN: ***\n2026-12-04T13:37:28.2420093Z   GH_REPO: acme-corp/acme-fixture\n2026-12-04T13:37:28.2420462Z   CI_RUN_ID: 47345566295\n2026-12-04T13:37:28.2420743Z ##[endgroup]\n"
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47345566295",
+      "json": {
+        "id": 47345566295,
+        "workflow_id": 439970869,
+        "event": "workflow_dispatch",
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "failure",
+        "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+        "head_branch": "main",
+        "created_at": "2026-12-04T13:37:19Z",
+        "repository": {
+          "id": 701
+        },
+        "actor": {
+          "login": "github-actions[bot]",
+          "type": "Bot"
+        }
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/runs/47345566295/attempts/1/jobs?per_page=30&page=1",
+      "json": {
+        "total_count": 1,
+        "jobs": [
+          {
+            "id": 145084226981,
+            "name": "UI (lint + vitest + build + Playwright)",
+            "run_id": 47345566295,
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+            "started_at": "2026-12-04T13:37:24Z",
+            "completed_at": "2026-12-04T13:37:33Z",
+            "steps": [
+              {
+                "number": 1,
+                "name": "Set up job",
+                "conclusion": "success"
+              },
+              {
+                "number": 2,
+                "name": "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "conclusion": "success"
+              },
+              {
+                "number": 3,
+                "name": "Install dependencies",
+                "conclusion": "success"
+              },
+              {
+                "number": 4,
+                "name": "Lint",
+                "conclusion": "success"
+              },
+              {
+                "number": 5,
+                "name": "Unit tests (vitest)",
+                "conclusion": "failure"
+              },
+              {
+                "number": 6,
+                "name": "Build",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 7,
+                "name": "E2E (Playwright, stackless)",
+                "conclusion": "skipped"
+              },
+              {
+                "number": 14,
+                "name": "Post Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+                "conclusion": "success"
+              },
+              {
+                "number": 15,
+                "name": "Complete job",
+                "conclusion": "success"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/check-runs/145084226981/annotations?per_page=100&page=1",
+      "json": [
+        {
+          "annotation_level": "failure",
+          "title": "",
+          "message": "Process completed with exit code 1.",
+          "path": ".github"
+        },
+        {
+          "annotation_level": "failure",
+          "title": "tests/conversion.test.js > the shared meter symbol is m",
+          "message": "AssertionError: expected '1 cm' to be '1 m' // Object.is equality\n\nExpected: \"1 m\"\nReceived: \"1 cm\"\n\n \u276f tests/conversion.test.js:9:29\n\n",
+          "path": "tests/conversion.test.js"
+        },
+        {
+          "annotation_level": "failure",
+          "title": "tests/conversion.test.js > one hundred centimeters is one meter",
+          "message": "AssertionError: expected 10 to be 1 // Object.is equality\n\n- Expected\n+ Received\n\n- 1\n+ 10\n\n \u276f tests/conversion.test.js:5:43\n\n",
+          "path": "tests/conversion.test.js"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "status": 200,
+      "url": "/actions/workflows/439970869/runs?branch=main&status=completed&per_page=20",
+      "json": {
+        "total_count": 4,
+        "workflow_runs": [
+          {
+            "id": 47346684335,
+            "workflow_id": 439970869,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+            "head_branch": "main",
+            "created_at": "2026-12-04T13:44:12Z",
+            "repository": {
+              "id": 701
+            },
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            }
+          },
+          {
+            "id": 47345566295,
+            "workflow_id": 439970869,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+            "head_branch": "main",
+            "created_at": "2026-12-04T13:37:19Z",
+            "repository": {
+              "id": 701
+            },
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            }
+          },
+          {
+            "id": 47258609057,
+            "workflow_id": 439970869,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "490e18da9f710a9250adeef93649a88495ff8068",
+            "head_branch": "main",
+            "created_at": "2026-12-04T03:21:50Z",
+            "repository": {
+              "id": 701
+            },
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            }
+          },
+          {
+            "id": 47171648920,
+            "workflow_id": 439970869,
+            "event": "workflow_dispatch",
+            "run_attempt": 1,
+            "status": "completed",
+            "conclusion": "failure",
+            "head_sha": "f9885a6730b46d758f23d604370be4c3d4e81245",
+            "head_branch": "main",
+            "created_at": "2026-12-03T18:15:06Z",
+            "repository": {
+              "id": 701
+            },
+            "actor": {
+              "login": "github-actions[bot]",
+              "type": "Bot"
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "target": {
+    "repository": "acme-corp/acme-fixture",
+    "repository_id": 701,
+    "ref": "main",
+    "head_sha": "55311348fcad93f98c01ca025f56a4c4e26dae28",
+    "wrapper_workflow_id": 439970866,
+    "child_workflow_id": 439970869,
+    "cron": "7,22,37,52 * * * *",
+    "job": "UI (lint + vitest + build + Playwright)",
+    "test_step": "Unit tests (vitest)",
+    "assertion": "tests/conversion.test.js > one hundred centimeters is one meter",
+    "wrapper_run_id": 47345520901
+  }
+}

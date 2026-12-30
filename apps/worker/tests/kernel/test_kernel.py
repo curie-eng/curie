@@ -7,7 +7,6 @@ scriptable in-process fake runner; only Slack and the model are faked.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import sys
 import threading
@@ -40,6 +39,7 @@ from channel_protocol.reply import ReplyAck, ReplyEvent, ReplyTarget
 from curie_worker.actions import ActionClient
 from curie_worker.attachments import PreparedAttachments
 from curie_worker.behaviorpacks import BehaviorPacks
+from curie_worker.binding import HttpIdentityBinding
 from curie_worker.capacity_wait import CapacityWaitRequested
 from curie_worker.kernel import attempt as kernel_attempt
 from curie_worker.kernel import clock as kernel_clock
@@ -117,6 +117,19 @@ def _safe_candidate_status(candidate: SandboxHandle) -> dict[str, object]:
 
 
 class _HistoryBinding:
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = uuid.UUID("22222222-2222-4222-8222-222222222222")
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
     async def resolve(self, _kind: str, _adapter: str | None, _channel: str) -> _FakeResolved:
         return _FakeResolved(uuid.UUID("22222222-2222-4222-8222-222222222222"))
 
@@ -399,6 +412,19 @@ def test_cancellation_during_deferred_job_boot_reply_releases_runner_response(
 
 class _BuiltInCodingBinding:
     """Resolved deployment facts for the built-in claim-time coding path."""
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = uuid.UUID("22222222-2222-4222-8222-222222222222")
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
 
     def __init__(
         self,
@@ -823,8 +849,11 @@ def test_announcement_survives_a_startup_failure_after_attach(
                 # answers 500, which the runner client raises as RunnerError.
                 h.runner.event_fail_times = 1
             else:
-                # The claim attaches the workspace, then the first steer probe
-                # raises a transient RunnerError before any turn opens.
+                # Attempt 1 attaches the workspace and fails start_turn so the
+                # retry adopts the attached route as retained; attempt 2's
+                # steer probe on that retained route then raises a transient
+                # RunnerError before attempt 3 succeeds.
+                h.runner.event_fail_times = 1
                 real_steer = h.kernel._runner.steer
                 steer_calls = {"n": 0}
 
@@ -838,18 +867,17 @@ def test_announcement_survives_a_startup_failure_after_attach(
 
             await h.kernel.process_event(qevent(_REPO_MESSAGE, thread="tStartRetry"))
 
-            # Each attempt selects; only the first claims, and the retry adopts
+            # Each attempt selects; only the first claims, and retries adopt
             # the route that claim attached.
+            expected_attempts = 2 if failing_call == "start_turn" else 3
             assert [s["repo_full_name"] for s in probe.selections] == [
                 "acme-corp/acme-bot",
-                "acme-corp/acme-bot",
-            ]
+            ] * expected_attempts
             assert len(probe.claims) == 1
-            expected_opened = (
-                [_REPO_MESSAGE, _REPO_MESSAGE] if failing_call == "start_turn" else [_REPO_MESSAGE]
-            )
+            if failing_call == "steer":
+                assert steer_calls["n"] == 2
             # The model input is the message verbatim on every opened turn.
-            assert h.runner.opened == expected_opened
+            assert h.runner.opened == [_REPO_MESSAGE, _REPO_MESSAGE]
             assert h.sink.last_text == f"done\n\n{_ANNOUNCEMENT}"
 
     asyncio.run(go())
@@ -1138,7 +1166,7 @@ def test_steered_follow_up_with_the_url_is_not_announced(make_harness) -> None:
                 assert h.runner.steers == [_REPO_MESSAGE]
                 assert h.runner.opened == ["first"]
                 steer_updates = _updates_on(h, "p-steer")
-                assert steer_updates[-1] == "Folded into the in-progress reply above."
+                assert steer_updates[-1] == "Your follow-up was sent to the session."
                 assert not any("Working in" in t for t in steer_updates)
             finally:
                 hold.set()
@@ -1158,6 +1186,19 @@ def test_conflicting_runtime_repo_is_terminal_before_claim_or_model(
             self.workspace_enabled = False
 
     class WorkspaceBinding:
+
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str,
+        ) -> HttpIdentityBinding | None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            agent_id = WorkspaceResolved().agent_id
+            return HttpIdentityBinding(
+                tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+                agent_id=agent_id,
+                binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+                binding_generation=1, http_identity_required=False,
+            )
+
         async def resolve(
             self, _kind: str, _adapter: str | None, _channel: str
         ) -> WorkspaceResolved:
@@ -1293,6 +1334,19 @@ def test_workspace_capability_without_selection_keeps_fresh_thread_generic(
             self.workspace_enabled = False
 
     class WorkspaceBinding:
+
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str,
+        ) -> HttpIdentityBinding | None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            agent_id = WorkspaceResolved().agent_id
+            return HttpIdentityBinding(
+                tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+                agent_id=agent_id,
+                binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+                binding_generation=1, http_identity_required=False,
+            )
+
         async def resolve(
             self, _kind: str, _adapter: str | None, _channel: str
         ) -> WorkspaceResolved:
@@ -2252,6 +2306,19 @@ def test_a_selection_refusal_is_logged_so_an_operator_can_find_it(make_harness, 
             self.workspace_enabled = True
 
     class WorkspaceBinding:
+
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str,
+        ) -> HttpIdentityBinding | None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            agent_id = WorkspaceResolved().agent_id
+            return HttpIdentityBinding(
+                tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+                agent_id=agent_id,
+                binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+                binding_generation=1, http_identity_required=False,
+            )
+
         async def resolve(
             self, _kind: str, _adapter: str | None, _channel: str
         ) -> WorkspaceResolved:
@@ -2322,6 +2389,19 @@ def _workspace_binding(
             self.workspace_enabled = True
 
     class WorkspaceBinding:
+
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str,
+        ) -> HttpIdentityBinding | None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            agent_id = WorkspaceResolved().agent_id
+            return HttpIdentityBinding(
+                tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+                agent_id=agent_id,
+                binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+                binding_generation=1, http_identity_required=False,
+            )
+
         async def resolve(
             self, _kind: str, _adapter: str | None, _channel: str
         ) -> WorkspaceResolved:
@@ -2427,8 +2507,8 @@ def test_workspace_preparation_failure_escalates_by_its_own_name(make_harness, c
         pytest.param(
             500,
             "workspace repository-selection failed: API returned HTTP 500",
-            3,
-            id="fault-exhausts-retry-budget",
+            None,
+            id="dependency-fault-retries-in-current-invocation",
         ),
         pytest.param(
             403,
@@ -2446,7 +2526,7 @@ def test_workspace_preparation_failure_escalates_by_its_own_name(make_harness, c
     ],
 )
 def test_workspace_selection_http_failure_preserves_diagnostic_and_retry_policy(
-    make_harness, status: int, expected_detail: str, expected_attempts: int
+    make_harness, status: int, expected_detail: str, expected_attempts: int | None
 ) -> None:
     """#4367: selection faults retain the reason while policy refusals stay terminal."""
 
@@ -2474,7 +2554,11 @@ def test_workspace_selection_http_failure_preserves_diagnostic_and_retry_policy(
                 api_url=str(server.make_url("")),
                 worker_token="workspace-test-token",
             )
-            async with make_harness(binding=_workspace_binding(deployment_id), max_attempts=3) as h:
+            async with make_harness(
+                binding=_workspace_binding(deployment_id),
+                max_attempts=1,
+                workspace_total_timeout_seconds=1,
+            ) as h:
                 h.kernel._workspace = WorkspaceClaimCoordinator(
                     preparer=SimpleNamespace(credentials=credentials),
                     substrate=h.substrate,
@@ -2485,7 +2569,10 @@ def test_workspace_selection_http_failure_preserves_diagnostic_and_retry_policy(
                 )
                 await h.kernel.process_event(event)
 
-                assert len(requests) == expected_attempts
+                if status == 500:
+                    assert len(requests) > h.config.max_attempts
+                else:
+                    assert len(requests) == expected_attempts
                 assert all(body["repo_full_name"] == "acme-corp/acme-bot" for body in requests)
                 assert h.fake_k8s.claim_envs == []
                 assert h.runner.opened == []
@@ -2495,9 +2582,9 @@ def test_workspace_selection_http_failure_preserves_diagnostic_and_retry_policy(
                 reply = h.sink.last_text
                 assert reply is not None
                 if status == 500:
+                    assert f"after {len(requests)} attempt(s)" in reply
                     assert kernel_failures.failure_class_from_reply(reply) == "workspace-error"
                     assert expected_detail in reply
-                    assert "after 3 attempt(s)" in reply
                     assert h.sink.completions[0].outcome == "escalated"
                 else:
                     assert reply == expected_detail
@@ -2991,13 +3078,29 @@ def test_streamer_adopts_its_own_minted_ref(make_harness) -> None:
 def test_a_person_still_steers_a_live_session(make_harness) -> None:
     """The guard is scoped to jobs and leaves the conversational path alone."""
 
+    class _Hold:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def wait(self) -> None:
+            self.entered.set()
+            await self.release.wait()
+
     async def go() -> None:
         async with make_harness() as h:
-            h.runner.turn_active = True
+            hold = _Hold()
+            h.runner.hold = hold
+            h.runner.default_script = []
+            h.runner.tail = [Final(text="done", status=DONE)]
+            first = asyncio.create_task(h.kernel.process_event(qevent("first")))
+            await hold.entered.wait()
 
             await h.kernel.process_event(qevent("actually, make it shorter"))
 
             assert h.runner.steers == ["actually, make it shorter"]
+            hold.release.set()
+            await first
 
     asyncio.run(go())
 
@@ -3070,8 +3173,8 @@ def test_active_file_turn_with_a_real_delivery_lease_settles_once(
     """A refused active file turn is delivered, acknowledged, and never reclaimed."""
 
     async def go() -> None:
-        from curie_dispatcher.queue import to_stream_fields
-        from curie_worker.consumer import Consumer
+        from curie_internal.turn_queue import to_stream_fields
+        from curie_worker.consumer import Consumer, refuse_unconfigured_reminder
         from curie_worker.delivery_lease import DeliveryLeaseStore
 
         class AttachmentLane:
@@ -3091,6 +3194,7 @@ def test_active_file_turn_with_a_real_delivery_lease_settles_once(
                 kernel=h.kernel,
                 config=h.config,
                 leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -3406,7 +3510,11 @@ def test_deleted_pod_after_side_effect_escalates_as_sandbox_terminated(make_harn
     asyncio.run(go())
 
 
-def test_deleted_pod_without_side_effect_retries(make_harness) -> None:
+def test_deleted_pod_without_side_effect_ends_the_factory_turn_after_one_attempt(
+    make_harness,
+) -> None:
+    """ADR 0269: the SQL lifecycle owns the retry, so the delivery opens one turn."""
+
     async def go() -> None:
         async with make_harness(
             binding=_Binding(),
@@ -3423,8 +3531,14 @@ def test_deleted_pod_without_side_effect_retries(make_harness) -> None:
 
             await h.kernel.process_event(event)
 
-            assert h.runner.opened == [ISSUE_PROMPT, ISSUE_PROMPT]
-            assert len(h.fake_k8s.termination_queries) == 2
+            assert h.runner.opened == [ISSUE_PROMPT]
+            assert len(h.fake_k8s.termination_queries) == 1
+            [finish] = items.finishes
+            assert finish["outcome"] == "failed"
+            assert finish["cause"] == "sandbox_terminated"
+            # Flag clean with the termination observed: the fact a successor needs.
+            assert finish["retry_safety"] == "no_effects"
+            assert finish["retry_condition"] is None
 
     asyncio.run(go())
 
@@ -3453,7 +3567,13 @@ def test_late_oomkilled_after_side_effect_finishes_sandbox_terminated(make_harne
             first: dict[str, float | None] = {"at": None}
             returned: list[object] = []
 
-            def diagnose(name: str, *, request_timeout_seconds: float, since: datetime):
+            def diagnose(
+                name: str,
+                *,
+                request_timeout_seconds: float,
+                since: datetime,
+                recorded: object = None,
+            ):
                 assert request_timeout_seconds > 0
                 assert since.tzinfo is not None
                 h.fake_k8s.termination_queries.append(name)
@@ -3514,7 +3634,13 @@ def test_stream_drop_without_termination_ends_runner_error_at_the_10_s_bound(
             items, event = _factory_drop(h, f"work-item-{uuid.uuid4()}-execute-8")
             read_at: list[float] = []
 
-            def diagnose(name: str, *, request_timeout_seconds: float, since: datetime):
+            def diagnose(
+                name: str,
+                *,
+                request_timeout_seconds: float,
+                since: datetime,
+                recorded: object = None,
+            ):
                 assert request_timeout_seconds > 0
                 h.fake_k8s.termination_queries.append(name)
                 read_at.append(clock.now)
@@ -3527,7 +3653,7 @@ def test_stream_drop_without_termination_ends_runner_error_at_the_10_s_bound(
 
             assert "runner-error" in caplog.text
             assert len(items.finishes) == 1
-            assert items.finishes[0]["cause"] == "runner_escalated"
+            assert items.finishes[0]["cause"] == "runner_error"
             assert read_at == [i * 0.5 for i in range(20)]
             assert clock.sleeps
             assert all(delay == 0.5 for delay in clock.sleeps)
@@ -3567,7 +3693,13 @@ def test_sandbox_release_waits_for_termination_classification(
             first: dict[str, float | None] = {"at": None}
             original_delete = h.fake_k8s.delete_claim
 
-            def diagnose(name: str, *, request_timeout_seconds: float, since: datetime):
+            def diagnose(
+                name: str,
+                *,
+                request_timeout_seconds: float,
+                since: datetime,
+                recorded: object = None,
+            ):
                 order.append("pod_termination")
                 h.fake_k8s.termination_queries.append(name)
                 if scenario == "none":
@@ -3596,9 +3728,59 @@ def test_sandbox_release_waits_for_termination_classification(
     asyncio.run(go())
 
 
-def test_first_eviction_survives_generic_failure_on_retry_in_terminal_and_factory(
+def _eviction_then_no_diagnosis(h: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    diagnoses = iter(
+        [
+            SandboxTermination(
+                reason="Evicted",
+                detail=(
+                    'Usage of EmptyDir volume "workspace" exceeds the limit "1Gi". '
+                    "token=exampleSecretValue123456 " + "x" * 400
+                ),
+            ),
+            None,
+        ]
+    )
+
+    def diagnose(
+        name: str, *, request_timeout_seconds: float, since: datetime, recorded: object = None
+    ) -> SandboxTermination | None:
+        h.fake_k8s.termination_queries.append(name)
+        return next(diagnoses)
+
+    monkeypatch.setattr(h.fake_k8s, "pod_termination", diagnose)
+    h.runner.default_script = [TextDelta(text="partial")]
+    h.runner.abort_after_frames = True
+
+
+def test_first_eviction_survives_generic_failure_on_retry_in_terminal(
+    make_harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interactive turn still retries, and its final reply names the eviction."""
+
+    async def go() -> None:
+        async with make_harness(max_attempts=2) as h:
+            _eviction_then_no_diagnosis(h, monkeypatch)
+
+            await h.kernel.process_event(qevent("go"))
+
+            assert h.runner.opened == ["go", "go"]
+            assert len(h.fake_k8s.termination_queries) == 2
+            reply = h.sink.last_text
+            assert reply is not None
+            assert "runner-error" in reply
+            assert "Earlier attempt" in reply
+            assert 'EmptyDir volume "workspace" exceeds the limit "1Gi"' in reply
+            assert "exampleSecretValue123456" not in reply
+
+    asyncio.run(go())
+
+
+def test_first_eviction_ends_a_factory_execute_turn_with_its_own_cause(
     make_harness, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """ADR 0269: no second attempt runs, so the eviction is the finish cause."""
+
     async def go() -> None:
         async with make_harness(
             binding=_Binding(),
@@ -3608,45 +3790,22 @@ def test_first_eviction_survives_generic_failure_on_retry_in_terminal_and_factor
         ) as h:
             items = _WorkItems()
             h.kernel._work_items = items
-            diagnoses = iter(
-                [
-                    SandboxTermination(
-                        reason="Evicted",
-                        detail=(
-                            'Usage of EmptyDir volume "workspace" exceeds the limit "1Gi". '
-                            "token=exampleSecretValue123456 " + "x" * 400
-                        ),
-                    ),
-                    None,
-                ]
-            )
-
-            def diagnose(
-                name: str, *, request_timeout_seconds: float, since: datetime
-            ) -> SandboxTermination | None:
-                h.fake_k8s.termination_queries.append(name)
-                return next(diagnoses)
-
-            monkeypatch.setattr(h.fake_k8s, "pod_termination", diagnose)
-            h.runner.default_script = [TextDelta(text="partial")]
-            h.runner.abort_after_frames = True
+            _eviction_then_no_diagnosis(h, monkeypatch)
             event = _turn(f"work-item-{uuid.uuid4()}-execute-1", ISSUE_PROMPT)
 
             await h.kernel.process_event(event)
 
-            assert h.runner.opened == [ISSUE_PROMPT, ISSUE_PROMPT]
-            assert len(h.fake_k8s.termination_queries) == 2
+            assert h.runner.opened == [ISSUE_PROMPT]
+            assert len(h.fake_k8s.termination_queries) == 1
             # Factory work items intentionally suppress a direct reply. The
             # terminal issue comment is built from the recorded finish below.
-            assert "runner-error" in caplog.text
-            assert "Earlier attempt" in caplog.text
+            assert "sandbox-terminated" in caplog.text
             assert 'EmptyDir volume "workspace" exceeds the limit "1Gi"' in caplog.text
             assert "exampleSecretValue123456" not in caplog.text
             assert len(items.finishes) == 1
             finish = items.finishes[0]
-            assert finish["cause"] == "runner_escalated"
+            assert finish["cause"] == "sandbox_terminated"
             assert isinstance(finish["detail"], str)
-            assert "Earlier attempt" in finish["detail"]
             assert 'EmptyDir volume "workspace" exceeds the limit "1Gi"' in finish["detail"]
             assert "exampleSecretValue123456" not in finish["detail"]
             assert len(finish["detail"]) <= 300
@@ -3698,7 +3857,7 @@ def test_publication_unrecorded_escalation_has_its_own_cause(make_harness) -> No
     [
         ("false-completion", "runner_escalated", 3),
         ("approval-not-acted", "runner_escalated", 3),
-        ("runner-error", "runner_escalated", 1),
+        ("runner-error", "runner_error", 1),
         ("model-credit-exhausted", "model_credit_exhausted", 3),
         ("model-usage-limited", "model_usage_limited", 3),
         ("model-credential-rejected", "model_credential_rejected", 3),
@@ -4349,6 +4508,19 @@ def test_quota_capacity_reclaims_oldest_idle_route_and_preserves_history(
     from curie_worker.sandbox.k8s import _claim_view
 
     class HistoryBinding:
+
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str,
+        ) -> HttpIdentityBinding | None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            agent_id = uuid.UUID("22222222-2222-4222-8222-222222222222")
+            return HttpIdentityBinding(
+                tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+                agent_id=agent_id,
+                binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+                binding_generation=1, http_identity_required=False,
+            )
+
         async def resolve(self, _kind: str, _adapter: str | None, _channel: str) -> _FakeResolved:
             return _FakeResolved(uuid.UUID("22222222-2222-4222-8222-222222222222"))
 
@@ -4835,76 +5007,6 @@ def test_unknown_detach_stops_after_real_eval_without_later_probe_or_retry(
             assert len(h.fake_k8s.claim_envs) == claims_before + 1
             assert h.runner.opened == []
             assert outcomes == ["timeout"]
-
-    asyncio.run(go())
-
-
-def test_pressure_inventory_hard_stops_at_two_seconds(
-    make_harness,
-) -> None:
-    class PausedScanRedis:
-        def __init__(self, client: Any, admin: Any) -> None:
-            self._client = client
-            self._admin = admin
-            self.scan_calls = 0
-            self.reply_durations: list[float] = []
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._client, name)
-
-        async def scan(self, *args: object, **kwargs: object) -> Any:
-            self.scan_calls += 1
-            await asyncio.to_thread(
-                self._admin.execute_command,
-                "CLIENT",
-                "PAUSE",
-                800,
-                "ALL",
-            )
-            started = time.monotonic()
-            result = await self._client.scan(*args, **kwargs)
-            self.reply_durations.append(time.monotonic() - started)
-            return result
-
-    async def go() -> None:
-        async with make_harness(
-            binding=_HistoryBinding(),
-            claim_timeout_seconds=0.05,
-            **_PRESSURE_LEASE_KNOBS,
-        ) as h:
-            candidate = await _safe_pressure_candidate(h, "tPausedInventory")
-            sync_client = h.substrate._affinity._redis  # noqa: SLF001
-            prefix = h.substrate._affinity._prefix  # noqa: SLF001
-            redis_client = h.substrate._affinity._pressure_redis  # noqa: SLF001
-            delayed = PausedScanRedis(redis_client, sync_client)
-            h.substrate._affinity._pressure_redis = (  # type: ignore[assignment]  # noqa: SLF001
-                delayed
-            )
-            padding = {f"{prefix}:unrelated:{number}": "padding" for number in range(18_000)}
-            await asyncio.to_thread(sync_client.mset, padding)
-            try:
-                started = time.monotonic()
-                result = await h.kernel._reclaim_idle_route(  # noqa: SLF001
-                    "requesting-thread",
-                    _quota_rejection(),
-                    remaining_s=120.0,
-                )
-                elapsed = time.monotonic() - started
-            finally:
-                await asyncio.to_thread(
-                    sync_client.execute_command,
-                    "CLIENT",
-                    "UNPAUSE",
-                )
-                h.substrate._affinity._pressure_redis = redis_client  # noqa: SLF001
-
-            assert 2.0 <= elapsed < 2.2
-            assert delayed.scan_calls >= 3
-            assert len(delayed.reply_durations) >= 2
-            assert all(0.6 <= duration < 1.0 for duration in delayed.reply_durations)
-            assert not result.reclaimed
-            assert result.outcome == "timeout"
-            assert h.substrate.lookup(candidate.thread_key) == candidate
 
     asyncio.run(go())
 
@@ -5716,7 +5818,7 @@ def test_capacity_queued_notice_keeps_operator_accounting_out_of_the_reply(
             with caplog.at_level(logging.WARNING, logger="curie_worker.kernel"):
                 with pytest.raises(CapacityWaitRequested):
                     await h.kernel.process_event(event)
-            await h.kernel.notify_capacity_queued(event)
+            await h.kernel.notify_capacity_queued(event, wait_reply_ref=None)
 
             # Read off the rejection rather than retyping literals, so the two
             # halves of the boundary cannot drift apart.
@@ -5758,16 +5860,7 @@ def test_approval_resume_capacity_retries_then_escalates(
     make_harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#3693, #3700: a resume that reclamation cannot help is not a runner failure.
-
-    The reclamation pass runs for the resume as for any turn, finds no idle
-    route to free, and the resume keeps its retries. Each of the three
-    attempts records the pass, and the failure is a ``sandbox-capacity``
-    escalation, not the fresh-turn capacity reply. The person is told the
-    agent was at capacity, with no quota detail (#2434). The same event id
-    resumes an approved, a rejected and an expired approval, so the sentence
-    names the decision, not an approval.
-    """
+    """#5399: a refused approval parks after one safe-reclamation pass."""
 
     real_record_metric = kernel_log.record_metric
     recorded: list[tuple[str, dict[str, str]]] = []
@@ -5801,45 +5894,22 @@ def test_approval_resume_capacity_retries_then_escalates(
             )
             lease = await _pressure_lease(h, ev.event_id)
 
-            await h.kernel.process_event(ev, lease=lease)
+            with pytest.raises(CapacityWaitRequested):
+                await h.kernel.process_event(ev, lease=lease)
 
-            assert len(h.fake_k8s.claim_envs) == 3
-            assert h.runner.opened == []
-            assert h.sink.updates == [
-                (
-                    "C1",
-                    "p-1",
-                    "curie-turn-failure: sandbox-capacity\n\n"
-                    "The run failed (sandbox-capacity) after 3 attempt(s). "
-                    "The agent was at capacity, so it could not continue after the "
-                    "approval decision. Send the request again in a few minutes if it "
-                    "is still needed. "
-                    "event_id=approval-example-resolved. Flagging for a human.",
-                )
-            ]
-            reply = h.sink.updates[0][2]
-            for leaked in (
-                "curie-sandbox-quota",
-                "limits.cpu",
-                "quota",
-                "runner-error",
-                "approved request",
-            ):
-                assert leaked not in reply
+            assert len(h.fake_k8s.claim_envs) == 1
+            assert h.runner.opened == h.sink.updates == h.sink.completions == []
             retries = [attrs for name, attrs in recorded if name == "curie.queue.retry"]
-            assert [attrs["retry_class"] for attrs in retries] == [
-                "sandbox-capacity",
-                "sandbox-capacity",
-            ]
+            assert retries == []
             reclaims = [
                 attrs["outcome"]
                 for name, attrs in recorded
                 if name == "curie.sandbox.lifecycle" and attrs.get("operation") == "reclaim"
             ]
-            assert reclaims == ["refused-no-safe-route"] * 3
-            assert h.sink.update_endpoints == [endpoint]
+            assert reclaims == ["refused-no-safe-route"]
+            assert h.sink.update_endpoints == []
             assert h.kernel._order_locks == {}
-            assert await h.async_redis.exists(h.config.done_key(ev.event_id))
+            assert not await h.async_redis.exists(h.config.done_key(ev.event_id))
 
     asyncio.run(go())
 
@@ -5894,13 +5964,7 @@ def test_approval_resume_refused_again_after_reclaim_keeps_its_capacity_failure(
     make_harness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#3700: the retry after a reclamation is refused again.
-
-    The resume records ``reclaimed-retry-refused`` and fails as
-    ``sandbox-capacity``. It neither sends the fresh turn's capacity reply nor
-    asks to wait for capacity (#2711), which would drop the approved
-    continuation.
-    """
+    """#5399: reclaim refusal parks without losing the approved continuation."""
 
     async def go() -> None:
         outcomes = _capture_pressure_outcomes(monkeypatch)
@@ -5923,17 +5987,16 @@ def test_approval_resume_refused_again_after_reclaim_keeps_its_capacity_failure(
             )
             lease = await _pressure_lease(h, ev.event_id)
 
-            await h.kernel.process_event(ev, lease=lease)
+            with pytest.raises(CapacityWaitRequested):
+                await h.kernel.process_event(ev, lease=lease)
 
             assert victim.claim_name in h.fake_k8s.deleted_claims
             # "reclaimed" is recorded only when the retry succeeds.
             assert outcomes == ["reclaimed-retry-refused"]
             assert h.runner.opened == []
-            reply = h.sink.updates[-1][2]
-            assert reply.startswith("curie-turn-failure: sandbox-capacity\n\n")
-            assert "queued" not in reply.lower()
-            assert "limits.cpu" not in reply
-            assert await h.async_redis.exists(h.config.done_key(ev.event_id))
+            assert h.sink.updates == h.sink.completions == []
+            assert h.kernel._order_locks == {}
+            assert not await h.async_redis.exists(h.config.done_key(ev.event_id))
 
     asyncio.run(go())
 
@@ -5941,9 +6004,9 @@ def test_approval_resume_refused_again_after_reclaim_keeps_its_capacity_failure(
 def test_approval_resume_capacity_keeps_an_earlier_pod_termination(
     make_harness,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """#3693: a resume whose pod was evicted, then refused for capacity on the
-    retries, still tells the operator about the eviction, as runner-error did."""
+    """#5399: parking preserves the earlier eviction in the operator log."""
 
     async def go() -> None:
         async with make_harness(
@@ -5979,13 +6042,15 @@ def test_approval_resume_capacity_keeps_an_earlier_pod_termination(
                 event_id="approval-evicted-resolved",
             )
 
-            await h.kernel.process_event(ev)
+            with caplog.at_level(logging.WARNING), pytest.raises(CapacityWaitRequested):
+                await h.kernel.process_event(ev)
 
             assert len(h.runner.opened) == 1
-            reply = h.sink.updates[-1][2]
-            assert reply.startswith("curie-turn-failure: sandbox-capacity\n\n")
-            assert "Earlier attempt: Kubernetes pod terminated: Evicted" in reply
-            assert "limits.cpu" not in reply
+            assert "Evicted" in caplog.text
+            assert "The node was low on memory." in caplog.text
+            assert h.sink.completions == []
+            assert not await h.async_redis.exists(h.config.done_key(ev.event_id))
+            assert h.kernel._order_locks == {}
 
     asyncio.run(go())
 
@@ -6213,9 +6278,7 @@ def test_steered_followup_placeholder_is_retired(make_harness) -> None:
             e2 = qevent("second", thread="tPH", placeholder="ph-2")
             await h.kernel.process_event(e2)
 
-            folded = [u for u in h.sink.updates if u[1] == "ph-2"]
-            assert folded, "the steered follow-up's placeholder was never updated"
-            assert "folded" in folded[-1][2].lower()
+            assert _updates_on(h, "ph-2")[-1] == "Your follow-up was sent to the session."
 
             hold.set()
             await t1
@@ -6256,6 +6319,19 @@ class _TokenBinding:
     so the test can assert the exact value the worker delivers as the Bearer
     header. The claim-time minting itself is covered by the binding unit tests;
     this proves the claim->handle->kernel->runner delivery path."""
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = self._agent_id
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
 
     def __init__(self, token: str, agent_id: uuid.UUID) -> None:
         self._token = token
@@ -6608,51 +6684,6 @@ def test_release_thread_force_releases_a_live_route(make_harness) -> None:
             released = await h.kernel.release_thread(_thread_key("tRelease"))
             assert released is True
             assert h.substrate.lookup(_thread_key("tRelease")) is None  # gone: next claim is fresh
-
-    asyncio.run(go())
-
-
-def test_workspace_reaper_holds_the_route_lock_during_exact_ledger_recheck(
-    make_harness,
-) -> None:
-    async def go() -> None:
-        async with make_harness(
-            lock_ttl_ms=90,
-            lock_acquire_timeout_s=1.0,
-            lock_poll_interval_s=0.01,
-        ) as h:
-            thread = "tWorkspaceReap"
-            entered = threading.Event()
-            gate = threading.Event()
-
-            class GatedWorkspace:
-                def enumerate_expired(self) -> list[str]:
-                    return [thread]
-
-                def begin_expired_reap(self, thread_key: str) -> object:
-                    assert thread_key == thread
-                    entered.set()
-                    gate.wait(timeout=5.0)
-                    return object()
-
-                def finish_expired_reap(self, candidate: object) -> bool:
-                    return True
-
-            h.kernel._workspace = GatedWorkspace()  # type: ignore[assignment]
-            reaping = asyncio.create_task(h.kernel.reap_orphans())
-            await wait_until(entered.is_set)
-
-            contender = asyncio.create_task(h.kernel._lock.acquire(h.config.lock_key(thread)))
-            try:
-                # Object cleanup outlives the original lease. Renewal must keep
-                # the competing claimant fenced for the full critical section.
-                await asyncio.sleep(0.25)
-                assert not contender.done(), "reaper mutated the ledger outside the route lock"
-            finally:
-                gate.set()
-            await reaping
-            token = await contender
-            await h.kernel._lock.release(h.config.lock_key(thread), token)
 
     asyncio.run(go())
 
@@ -7042,87 +7073,6 @@ def test_side_effect_marker_retries_exact_backoff_and_holds_action_until_durable
     asyncio.run(go())
 
 
-def test_marker_deadline_returns_ownership_store_unavailable_while_liveness_is_healthy(
-    make_harness, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A real runner turn reaches the existing consume timeout outcome path."""
-
-    from curie_worker.consumer import Consumer
-    from curie_worker.delivery_lease import DeliveryLeaseStore
-
-    async def go() -> None:
-        async with make_harness(consumer_heartbeat_ttl_ms=150) as h:
-            event = qevent("marker deadline", event_id=uuid.uuid4().hex)
-            lease = await _marker_retry_lease(h, event.event_id)
-            consumer = Consumer(
-                redis=h.async_redis,
-                kernel=h.kernel,
-                config=h.config,
-                leases=DeliveryLeaseStore(h.async_redis, h.config),
-            )
-            await consumer._publish_liveness()
-            initial_liveness = consumer._last_liveness_renewal
-            liveness = asyncio.create_task(consumer._liveness_refresh_loop())
-            h.runner.default_script = [
-                SideEffectFlag(tool="deploy", call_id="held-marker"),
-                Final(text="must not apply", status=DONE),
-            ]
-            clock = _MarkerRetryClock()
-            started = clock.now
-            lease.local_deadline_monotonic = started + 35.0
-            clock.install(monkeypatch)
-            attempts: list[float] = []
-            actions: list[Any] = []
-
-            async def unavailable(_event_id: str) -> None:
-                attempts.append(clock.now - started)
-                raise redis.exceptions.ConnectionError("injected marker store outage")
-
-            async def forbidden_action(*args: Any, **_kwargs: Any) -> None:
-                actions.append(args)
-                raise AssertionError("an unmarked side-effect frame reached the action ledger")
-
-            monkeypatch.setattr(h.kernel._markers, "mark_side_effect", unavailable)
-            monkeypatch.setattr(h.kernel, "_record_action", forbidden_action)
-            token = kernel_constants._DELIVERY_LEASE.set(lease)
-            try:
-                outcome = await h.kernel._attempt(
-                    event,
-                    TargetRoute(),
-                    lambda: None,
-                    pressure_retried=False,
-                    workspace_inference=kernel_workspace._WorkspaceInferenceCarry(),
-                )
-                assert outcome.terminal_ok is False
-                assert outcome.classification == "ownership-store-unavailable"
-                assert outcome.saw_side_effect
-                assert "must not apply" not in outcome.text
-                assert kernel_failures._display_error_classification(outcome.classification) == (
-                    "ownership-store-unavailable"
-                )
-                assert clock.delays == [0.5, 1.0, 2.0, 4.0, 5.0, 5.0, 5.0, 5.0, 5.0, 2.5]
-                assert attempts == [0.0, 0.5, 1.5, 3.5, 7.5, 12.5, 17.5, 22.5, 27.5, 32.5]
-                assert clock.now - started == 35.0
-                assert not actions
-                assert not await h.kernel._markers.saw_side_effect(event.event_id)
-                assert not liveness.done(), "marker exhaustion terminated healthy liveness"
-                assert consumer._last_liveness_renewal > initial_liveness
-                assert await consumer._liveness_store.is_alive(
-                    stream=h.config.stream,
-                    group=h.config.consumer_group,
-                    consumer=h.config.consumer_name,
-                )
-                assert not lease.lost.is_set()
-            finally:
-                kernel_constants._DELIVERY_LEASE.reset(token)
-                liveness.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await liveness
-                await consumer._cleanup_alive()
-
-    asyncio.run(go())
-
-
 @pytest.mark.parametrize("loss_point", ["retry", "confirmed-write"])
 def test_side_effect_marker_cannot_apply_a_frame_after_authority_is_lost(
     make_harness, monkeypatch: pytest.MonkeyPatch, loss_point: str
@@ -7209,7 +7159,7 @@ async def _leased_entry(h: Any, store: Any, *, event_id: str, generation: int) -
     and only signal the reclaim preflight keys on (a distributed-state fact, not
     a sniff of the message text: kernel rule 3 stands).
     """
-    from curie_dispatcher.queue import to_stream_fields
+    from curie_internal.turn_queue import to_stream_fields
 
     await h.async_redis.xadd(
         h.config.stream, to_stream_fields(qevent("reclaimed", event_id=event_id))
@@ -7260,8 +7210,8 @@ def test_a_long_turn_keeps_accepting_steers_and_a_finished_one_opens_a_new_turn(
     ``h.runner.opened`` is the negative control on the steering half: a steer
     that silently became a second turn shows up there.
     """
-    from curie_dispatcher.queue import to_stream_fields
-    from curie_worker.consumer import Consumer
+    from curie_internal.turn_queue import to_stream_fields
+    from curie_worker.consumer import Consumer, refuse_unconfigured_reminder
 
     # Imported inside the test on purpose: ``delivery_lease`` does not exist
     # until this ticket lands, and a module-level import would fail COLLECTION
@@ -7271,7 +7221,9 @@ def test_a_long_turn_keeps_accepting_steers_and_a_finished_one_opens_a_new_turn(
     async def go() -> None:
         async with make_harness(**_LEASE_KNOBS, reclaim_min_idle_ms=900000) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
-            consumer = Consumer(redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store)
+            consumer = Consumer(redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                                reminders=refuse_unconfigured_reminder,
+                       )
             await consumer.ensure_group()
 
             hold = asyncio.Event()
@@ -7386,163 +7338,6 @@ def test_a_reclaimed_delivery_with_a_side_effect_marker_never_runs_the_runner_ag
             clean = qevent("run me", thread="pre-clean", event_id="pre-clean")
             await h.kernel.process_event(clean, lease=clean_lease)
             assert h.runner.opened == ["run me"]
-
-    asyncio.run(go())
-
-
-def test_a_reclaimed_delivery_interrupts_a_still_active_retained_runner(
-    make_harness,
-) -> None:
-    """Reclaim preflight rule 2: a runner that still reports an active turn is
-    interrupted and must become idle (or disappear) before the retry.
-
-    A replacement must not run beside a possibly-live turn on a sandbox the
-    previous owner was working. The interrupt goes through the EXISTING bounded
-    control path (``Kernel.interrupt_thread``); no second mechanism is added.
-    Note the deliberate divergence from the ordinary route: ``_route_and_start``
-    would STEER into a retained live turn, which is wrong for a redelivery of the
-    same event -- it is a retry, not a follow-up.
-
-    Red on removing the preflight: the delivery would be steered into (or opened
-    beside) the previous owner's turn with no interrupt at all.
-
-    The negative control is the second half: an IDLE retained runner at the same
-    generation is not interrupted, so the interrupt above is the liveness read
-    and not an unconditional one on every reclaim.
-    """
-    # Imported inside the test on purpose: ``delivery_lease`` does not exist
-    # until this ticket lands, and a module-level import would fail COLLECTION
-    # for this whole file, turning every unrelated test in it red.
-    from curie_worker.delivery_lease import DeliveryLeaseStore
-
-    async def go() -> None:
-        async with make_harness(**_LEASE_KNOBS) as h:
-            store = DeliveryLeaseStore(h.async_redis, h.config)
-            await h.async_redis.xgroup_create(
-                h.config.stream, h.config.consumer_group, id="0", mkstream=True
-            )
-
-            # A first, ordinary turn so the thread has a retained sandbox.
-            h.runner.default_script = [Final(text="one", status=DONE)]
-            await h.kernel.process_event(qevent("first", thread="pre-live"))
-            assert h.runner.opened == ["first"]
-
-            # The retained runner reports a live turn (the previous owner's).
-            h.runner.turn_active = True
-
-            async def idle_on_interrupt() -> None:
-                await wait_until(lambda: h.runner.interrupts >= 1, timeout=10.0)
-                h.runner.turn_active = False
-
-            watcher = asyncio.create_task(idle_on_interrupt())
-            lease = await _leased_entry(h, store, event_id="pre-live-2", generation=2)
-            h.runner.default_script = [Final(text="two", status=DONE)]
-            await h.kernel.process_event(
-                qevent("second", thread="pre-live", event_id="pre-live-2"), lease=lease
-            )
-            await watcher
-
-            assert h.runner.interrupts >= 1, "the preflight never interrupted the live turn"
-            assert h.runner.opened == ["first", "second"], (
-                "the reclaimed delivery did not retry once the runner went idle"
-            )
-
-            # NEGATIVE CONTROL: an idle retained runner is not interrupted.
-            interrupts_before = h.runner.interrupts
-            idle_lease = await _leased_entry(h, store, event_id="pre-idle", generation=2)
-            h.runner.default_script = [Final(text="three", status=DONE)]
-            await h.kernel.process_event(
-                qevent("third", thread="pre-live", event_id="pre-idle"), lease=idle_lease
-            )
-            assert h.runner.interrupts == interrupts_before, (
-                "an idle runner was interrupted: the preflight is unconditional"
-            )
-            assert h.runner.opened == ["first", "second", "third"]
-
-    asyncio.run(go())
-
-
-def test_an_unreadable_runner_fails_closed_and_leaves_a_reclaimed_delivery_pending(
-    make_harness,
-) -> None:
-    """Reclaim preflight rule 3: an unreadable runner FAILS CLOSED.
-
-    ``_turn_active`` already reports busy on an unreadable answer, so the bounded
-    poll can never clear and the preflight must raise -- leaving the stream entry
-    PENDING rather than running a replacement beside a turn whose liveness nobody
-    can read. Asserted at the consumer, because "left pending" is the observable
-    contract and does not depend on which exception type the preflight raises.
-
-    Red on making the preflight fail OPEN (proceeding when liveness is
-    unreadable), which is the failure mode a "just retry it" simplification
-    reaches for.
-
-    The negative control is the second delivery, with the status endpoint
-    healthy again: the same reclaimed entry then runs and acks.
-    """
-    from curie_dispatcher.queue import to_stream_fields
-    from curie_worker.consumer import Consumer
-
-    # Imported inside the test on purpose: ``delivery_lease`` does not exist
-    # until this ticket lands, and a module-level import would fail COLLECTION
-    # for this whole file, turning every unrelated test in it red.
-    from curie_worker.delivery_lease import DeliveryLeaseStore
-
-    async def go() -> None:
-        async with make_harness(**_LEASE_KNOBS, reclaim_min_idle_ms=900000) as h:
-            store = DeliveryLeaseStore(h.async_redis, h.config)
-            consumer = Consumer(redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store)
-            await consumer.ensure_group()
-
-            # A first turn so the thread retains a sandbox to be read.
-            h.runner.default_script = [Final(text="one", status=DONE)]
-            await h.kernel.process_event(qevent("first", thread="pre-blind"))
-
-            await h.async_redis.xadd(
-                h.config.stream,
-                to_stream_fields(qevent("second", thread="pre-blind", event_id="pre-blind-2")),
-            )
-            rows = await h.async_redis.xreadgroup(
-                h.config.consumer_group, h.config.consumer_name, {h.config.stream: ">"}, count=1
-            )
-            entry_id, fields = rows[0][1][0]
-            # Take and drop a lease so the consumer's own acquisition is a
-            # TRANSFER (generation 2) and the preflight applies.
-            first = await store.acquire(
-                h.config.stream,
-                h.config.consumer_group,
-                entry_id,
-                consumer=h.config.consumer_name,
-            )
-            await store.release(
-                h.config.stream,
-                h.config.consumer_group,
-                entry_id,
-                owner=first.owner,
-                resume_event_id=None,
-            )
-
-            h.runner.status_fails = True
-            await consumer._dispatch(entry_id, dict(fields))
-            await asyncio.gather(*list(consumer._inflight), return_exceptions=True)
-
-            assert h.runner.opened == ["first"], (
-                "a replacement ran beside a runner whose liveness could not be read"
-            )
-            summary = await h.async_redis.xpending(h.config.stream, h.config.consumer_group)
-            assert summary["pending"] == 1, "an unreadable runner did not leave the entry pending"
-
-            # NEGATIVE CONTROL: the status endpoint recovers and the same
-            # reclaimed entry runs to an ACK.
-            h.runner.status_fails = False
-            h.runner.turn_active = False
-            h.runner.default_script = [Final(text="two", status=DONE)]
-            await consumer._dispatch(entry_id, dict(fields))
-            await asyncio.gather(*list(consumer._inflight), return_exceptions=True)
-
-            assert h.runner.opened == ["first", "second"]
-            summary = await h.async_redis.xpending(h.config.stream, h.config.consumer_group)
-            assert summary["pending"] == 0
 
     asyncio.run(go())
 

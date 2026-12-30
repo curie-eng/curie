@@ -225,7 +225,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -237,7 +237,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -340,7 +340,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -352,7 +352,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -392,12 +392,17 @@ jobs:
       # and the chart job verifies the signature against this workflow before it
       # pins the digest. Runs on every main/next push and every tag, so the
       # signing path is exercised continuously, not first at release time.
-      # Signing and attesting are not acquisition steps, so neither is retried
-      # (retry eligibility rule in the build job).
+      # The sign step retries inside release/cosign_sign.py. Each attempt is a
+      # new process, so a Rekor duplicate of the same ephemeral key does not
+      # fail the job (#5121). Attestation stays one attempt. It is not an
+      # acquisition step (retry eligibility rule in the build job).
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Sign the image
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-${{ matrix.name }}@${{ steps.index.outputs.digest }}"
+        run: python3 release/cosign_sign.py -- cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-${{ matrix.name }}@${{ steps.index.outputs.digest }}"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -470,7 +475,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -482,7 +487,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -569,7 +574,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -581,7 +586,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -619,9 +624,12 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
       # Keyless signing and a pushed build provenance attestation, as in merge.
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Sign the image
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-worker-local@${{ steps.index.outputs.digest }}"
+        run: python3 release/cosign_sign.py -- cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-worker-local@${{ steps.index.outputs.digest }}"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -685,7 +693,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -697,7 +705,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -789,7 +797,7 @@ jobs:
       - name: Log in to GHCR
         id: ghcr_login
         continue-on-error: true
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -801,7 +809,7 @@ jobs:
           sleep 15
       - name: Log in to GHCR (retry)
         if: steps.ghcr_login.outcome == 'failure'
-        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -841,9 +849,12 @@ jobs:
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
       # Keyless signing and a pushed build provenance attestation, as in merge.
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Sign the image
-        run: cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-dark-factory-runner@${{ steps.index.outputs.digest }}"
+        run: python3 release/cosign_sign.py -- cosign sign --yes "ghcr.io/${{ github.repository_owner }}/curie-dark-factory-runner@${{ steps.index.outputs.digest }}"
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -980,7 +991,7 @@ jobs:
       # a binary scan would need. Scanning the cli/ tree instead would also drag in
       # cli/target/, which the build step above has just filled with rlibs (#629).
       - name: Generate the CLI SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           file: cli/Cargo.lock
           format: spdx-json
@@ -1010,12 +1021,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Set up Helm
-        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
       - name: Resolve version
         id: ver
         run: echo "v=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # The released chart pins every first-party image by the digest this run
       # built and signed, so it deploys exactly those bytes rather than whatever
       # a mutable tag points at later. Each signature is verified against this
@@ -1054,7 +1065,7 @@ jobs:
       # signature, and a GitHub build provenance attestation (see
       # docs/release-verification.md).
       - name: Generate the chart SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           file: dist/curie-${{ steps.ver.outputs.v }}.tgz
           format: spdx-json
@@ -1062,7 +1073,7 @@ jobs:
           upload-artifact: false
           upload-release-assets: false
       - name: Generate the compose SBOM
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           file: dist/compose.release.yaml
           format: spdx-json
@@ -1086,10 +1097,44 @@ jobs:
             dist/compose.release.yaml.spdx.json
           if-no-files-found: error
 
+  connector-wheel:
+    name: Build the connector verifier wheel
+    needs: [authorize-release]
+    if: startsWith(github.ref, 'refs/tags/v') && needs.authorize-release.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+      - name: Build the versioned connector wheel
+        id: wheel
+        run: |
+          wheel="$(python3 release/build_connector_wheel.py --version "${GITHUB_REF_NAME#v}" --dist dist)"
+          echo "filename=$wheel" >> "$GITHUB_OUTPUT"
+      - name: Generate the connector wheel SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          file: dist/${{ steps.wheel.outputs.filename }}
+          format: spdx-json
+          output-file: dist/${{ steps.wheel.outputs.filename }}.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+      - name: Upload connector wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-asset-connector-wheel
+          path: |
+            dist/${{ steps.wheel.outputs.filename }}
+            dist/${{ steps.wheel.outputs.filename }}.spdx.json
+          if-no-files-found: error
+
   release:
     name: Attach binaries to the GitHub Release
     if: startsWith(github.ref, 'refs/tags/v') && needs.release-kind-tier.result == 'success'
-    needs: [release-kind-tier, merge, cli-binaries, chart, worker-local-merge, dark-factory-runner-merge]
+    needs: [release-kind-tier, merge, cli-binaries, chart, connector-wheel, worker-local-merge, dark-factory-runner-merge]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -1141,10 +1186,10 @@ jobs:
       - name: Gate the asset set and build the checksum manifest
         run: python3 release/integrity.py manifest --dist dist --version "${{ steps.ver.outputs.v }}"
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       - name: Sign the checksum manifest
         run: |
-          cosign sign-blob --yes \
+          python3 release/cosign_sign.py -- cosign sign-blob --yes \
             --bundle dist/checksums.txt.sigstore.json \
             dist/checksums.txt
       # One attestation covering every file in dist, the manifest included, so each
@@ -1189,7 +1234,7 @@ jobs:
       # after would mean an unverifiable release is already installed by the time
       # the workflow goes red (#629).
       - name: Create draft release with generated notes
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           # Everything staged in dist is published: assets, their SBOMs, the
           # checksum manifest, and its signature.
@@ -1226,7 +1271,7 @@ jobs:
       - name: Every asset is checksummed and carries an SBOM
         run: python3 release/integrity.py verify --dist dist --version "${{ steps.ver.outputs.v }}"
       - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
       # GITHUB_WORKFLOW_REF *is* the certificate's SAN suffix, so it cannot drift
       # from the identity cosign actually minted if this file is ever renamed.
       - name: The checksum manifest signature is this workflow's

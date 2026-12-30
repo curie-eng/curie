@@ -1,7 +1,7 @@
 ---
 seam: Forge tracker and code host
 kind: CLEAN
-impls: GitHub and GitLab pairs, Jira tracker, Bitbucket Cloud and Data Center code hosts, and in-memory pairs
+impls: GitHub and GitLab pairs, Jira and Linear trackers, Bitbucket Cloud and Data Center code hosts, and in-memory pairs
 grade: not separately graded
 vision_row: null
 epics: ["#3831"]
@@ -13,7 +13,7 @@ order: 26
 > Part of the Curie swappable seam catalog. See the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** GitHub and GitLab pairs, Jira tracker, Bitbucket Cloud and Data Center code hosts, and in-memory pairs &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** GitHub and GitLab pairs, Jira and Linear trackers, Bitbucket Cloud and Data Center code hosts, and in-memory pairs &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol` or typed port class. SOFT = swap through config or wire without a code interface. NONE = not built yet.
@@ -42,40 +42,97 @@ allowlist below records those remaining callers.
 marked and described:
 
 1. `poll_marked` returns every marking since a cursor as `MarkedNotice` values
-   (admit, cancel or mention) plus the next cursor, and re-reads the WorkItems
-   already running so a marker removed before the cursor still cancels. A
-   listing that cannot be read to its end raises `Unavailable` and yields no
-   cursor. Events by the adapter's own identity are never notices. Each notice
-   carries `occurred_at`, the event time the tracker reported, or None when it
+   (admit, cancel, mention or answer) plus the next cursor, and re-reads the
+   WorkItems already running so a marker removed before the cursor still
+   cancels. Its required `answering` argument names the issues whose WorkItem
+   has a factory question round open; on those, every new comment by a person,
+   with or without a mention, is an answer notice, including on a first poll.
+   A first poll also delivers a running issue's mentions made since its label
+   was last added, because a label whose first page held an issue polls as a
+   first poll again. The shared intake decides each mention again under the
+   WorkItem lock: any mention acts only while the issue is open and keeps the
+   WorkItem's trigger label, one on an issue whose round opened after the
+   poll began is admitted as an answer, and a comment already decided as an
+   answer starts nothing. An
+   answer that arrives while the question is still posting, or after its round
+   ended since the poll began, is held with the issue's later notices and the
+   cursor stays unsaved until a later poll can settle it; on that later poll a
+   comment on an ended round is a mention or nothing. A listing that cannot be
+   read to its end raises `Unavailable` and yields no cursor. Events by the
+   adapter's own identity are never notices. Each notice carries
+   `occurred_at`, the event time the tracker reported, or None when it
    reported none; admission treats None as unknown.
-2. `verify_current` says whether a notice still describes the issue.
+2. `verify_current` says whether a notice still describes the issue. An
+   answer is current only while the issue keeps the trigger label, is open,
+   and the comment still stands.
 3. `marking_actor` names who applied the marker that is on the issue now.
 4. `may_start` decides whether that actor may start a run. A native tracker
    checks write access to its own repository. A tracker-only kind checks the
    binding's allowlist or group.
 5. `read_ticket` returns the ticket as markdown for the sandbox. Nothing is
-   stored.
+   stored. The Jira, Linear and GitLab trackers cap the comments they read and keep
+   the newest ones, rendered oldest first after a line saying earlier comments
+   were not read, so a recent answer to the factory's questions is read.
 6. `ticket_labels` returns the issue's current labels and component names,
-   which admission reads for `base:` and `repo:` labels and label conflicts.
-   Nothing is stored.
+   which admission reads for repository routing and label conflicts. Sandbox
+   acquisition and base reconciliation read them again for the current `base:`
+   choice. The adapter stores nothing.
 7. `set_state_label` applies the factory state label and drops others.
 8. `closing_reference` produces the text a pull request body carries.
 9. `publication_references` returns every scope-qualified text by which an
    earlier factory publication body in a repository names exactly this issue:
    GitHub's closing reference, GitLab's `Closes #<iid>` only in the issue's own
-   project, and Jira's reference for the current key and every key the issue
-   held before a move. An unreadable answer raises `Unavailable`.
-10. Optional: `link_pull_request` and `dependencies`.
+   project, and the Jira and Linear references for the current key and every
+   key the issue held before a move. An unreadable answer raises `Unavailable`.
+10. `issue_url` gives the issue's web URL, which work item links come from.
+    It makes no request and raises `NotFound` for an issue outside the tracker.
+11. Optional: `link_pull_request`, `dependencies` and `in_group` (group start
+    authority).
 
 ### CodeHost
 
 `CodeHost` (`apps/api/src/curie_api/forges/ports.py::CodeHost`) is where code,
 pull requests, CI and review live: `resolve_repository` from an immutable id;
-`credential` for clone or push scope; `branch_head` and `read_commit`;
-`find_pull_request`, `open_pull_request`, `update_pull_request` and
-`read_pull_request`; `list_factory_publications`; `observe_ci` on an exact
-head; `list_review_feedback` since a cursor and `verify_feedback`. Optional:
-`ci_diagnostics`, `rerun_failed` and `user_can_write`.
+`credential` for clone or push scope; `branch_head` and `read_commit` (whose
+`Commit.tree` is the commit's tree id where the host reports one: the GitHub
+adapter fills it, every other adapter leaves it None);
+`is_ancestor`, one forge request asking whether a commit is another's ancestor;
+`find_pull_request`, `open_pull_request`, `update_pull_request`,
+`retarget_pull_request` and `read_pull_request`; `list_factory_publications`;
+`observe_ci` on an exact head; `list_review_feedback` since a cursor and
+`verify_feedback`. Optional:
+`ci_diagnostics`, `rerun_failed`, `user_can_write`, `account_login`,
+`required_checks`, `store_evidence` and `delete_evidence` (GitHub only among
+the shipped code hosts; GitLab and both Bitbucket adapters raise
+`Unsupported`). `account_login(repository, account_id)` returns the account's
+current login for a numeric id, which factory Slack steering uses to apply pull
+request write authority.
+
+UI evidence. `store_evidence(repository, *, key, files, message, stamp)` hosts
+image files (`EvidenceFile`: a path, its bytes and their sha256) outside every
+branch under one ref named by `key`, creating or replacing it, and returns a
+`StoredEvidence` with the ref, the commit and each path's image URL pinned to
+that commit. The same inputs give the same commit, so a replay moves nothing.
+`delete_evidence(repository, *, key)` removes the ref and answers whether one
+existed. The GitHub adapter uses the Git Data API with the installation token
+every other write carries: blobs, one tree, a parentless commit dated `stamp`
+with a fixed author, then `refs/curie/ui-evidence/<key>` created or force
+moved. The core (`apps/api/src/curie_api/ui_evidence_reconciler.py`) keys the
+ref by lineage, publishes only after the code publication is recorded, and
+shows an `after` image only when `read_commit` of the pull request head reports
+the captured candidate tree. A host that declares the operations unsupported
+gets a comment saying it cannot show evidence. A GitHub install with no
+configured App id cannot tell its own comment apart, so the core writes
+nothing for it: no ref and no comment.
+
+`retarget_pull_request(ref, *, base_ref, expected_head_sha)` is the mandatory
+operation for changing only an open pull request's base. `update_pull_request`
+continues to change only its title and body. Retargeting verifies the identity,
+unchanged source branch and expected head before and after the update, and
+confirms the new target; an already matching target makes no write. Provider
+read/write/read checks are optimistic. The API's durable base operation uses
+Git `--force-with-lease` with the exact branch and expected head to fence branch
+updates.
 
 `list_factory_publications` returns, as `FactoryPublication` values, every pull
 request in any state that the adapter's own identity opened in the repository
@@ -132,7 +189,7 @@ binding that does not meet it. The rules:
 1. GitHub and GitLab are native forges. A native tracker pairs only with its
    own forge, because its write check says nothing about a repository on
    another forge.
-2. Jira is a tracker-only kind and pairs with any code host.
+2. Jira and Linear are tracker-only kinds and pair with any code host.
 3. Bitbucket Cloud and Bitbucket Data Center are code-host-only kinds.
 4. On a native pairing the code host must support `user_can_write`, since
    the native tracker admits on that same forge's write check.
@@ -147,9 +204,11 @@ write access, it decides alone and the allowlist is not consulted.
 A tracker issue is a `TrackerIssueRef`
 (`apps/api/src/curie_api/forges/types.py::TrackerIssueRef`) keyed by tracker
 kind, host, scope id and issue id. The scope is the repository id on GitHub,
-the project id on GitLab and the site on Jira. A Jira key is carried as
-`display_key` and takes no part in equality, because it changes when the
-issue moves. A repository is a `RepositoryRef`
+the project id on GitLab, the site on Jira and the workspace (organization)
+id on Linear. A Jira key or a Linear identifier such as `ENG-123` is carried
+as `display_key` and takes no part in equality, because it changes when the
+issue moves; tracker intake refreshes the stored key when a replayed notice
+reports a new one. A repository is a `RepositoryRef`
 (`apps/api/src/curie_api/forges/types.py::RepositoryRef`) keyed by kind, host
 and immutable project id; its path is for display.
 
@@ -196,6 +255,12 @@ comments, injects a page failure and counts writes. One module per behavior:
    is ignored, and an upsert edits only our own.
 9. `test_capabilities.py`: a no-op writes nothing, an unsupported operation
    raises `Unsupported`, and the allowlist fallback answers.
+10. `test_issue_url.py`: an issue link names the issue on the tracker host,
+    writes nothing, and an issue in another scope has no link.
+11. `test_ui_evidence_hosting.py`: storing the same evidence twice gives the
+    same commit and URLs, different evidence moves the one ref, a delete
+    answers True then False, an unsupported host raises and writes nothing, and
+    `read_commit` reports the tree where the host carries one.
 
 The GitHub identity golden test is
 `apps/api/tests/forges/test_identity_golden.py`.
@@ -209,8 +274,10 @@ and one entry in `HARNESSES` in
 for an adapter. The Jira Cloud tracker registered this way as the
 `jira-github` harness
 (`apps/api/tests/forge_fakes/contract_harness.py::JiraGitHubHarness`), paired
-with the GitHub code host. Its kind must already be named in the pairing
-rules; GitLab, Jira and both Bitbucket kinds are.
+with the GitHub code host, and the Linear tracker as the `linear-github`
+harness (`apps/api/tests/forge_fakes/contract_harness.py::LinearGitHubHarness`).
+Its kind must already be named in the pairing rules; GitLab, Jira, Linear and
+both Bitbucket kinds are.
 
 ## Implementations today
 
@@ -218,8 +285,8 @@ rules; GitLab, Jira and both Bitbucket kinds are.
    `InMemoryMarkedComments` in `apps/api/src/curie_api/forges/memory.py`, real
    implementations over dict state. The suite runs them as two pairs: a
    native pair with every operation supported, and a tracker-only pair that
-   declares the optional operations no-op or unsupported, the shape a Jira and
-   Bitbucket binding has.
+   declares the optional operations no-op or unsupported, the shape a Jira,
+   Linear and Bitbucket binding has.
 2. **GitHub:** `GitHubTracker`
    (`apps/api/src/curie_api/forges/github/tracker.py::GitHubTracker`) and
    `GitHubCodeHost`
@@ -251,6 +318,19 @@ rules; GitLab, Jira and both Bitbucket kinds are.
    and `write_repository` scopes held only by the API, polls issues, keeps
    marked comments in issue and merge request notes, and supports
    `ci_diagnostics` and `rerun_failed`.
+7. **Linear:** `LinearTracker`
+   (`apps/api/src/curie_api/forges/linear/tracker.py::LinearTracker`) in
+   `apps/api/src/curie_api/forges/linear/`, a tracker-only kind paired with a
+   separately configured code host. It reaches Linear's GraphQL API with a
+   personal API key held only by the API and sent as the raw `Authorization`
+   header, checks once per key that the key's user is the configured mention
+   and its organization the binding's scope, and attributes a selection to
+   the user who added the trigger label in the issue's history, following
+   every page and failing closed on missing or ambiguous evidence. Its status
+   comment ends with a code span carrying the marker and a digest of the
+   body, and only comments by the factory user count. Each pull request is
+   linked back with an attachment. `dependencies` and `in_group` are
+   unsupported. Live qualification against a real workspace is pending.
 
 ## Known leakage
 
@@ -272,4 +352,4 @@ rules; GitLab, Jira and both Bitbucket kinds are.
 ## Cross-links
 
 1. **Related seam:** [publication-lineage-authority](../publication-lineage-authority/INTERFACE.md). The worker's publication path reaches CodeHost through internal API endpoints, with a separate GitHub authority branch.
-2. **Related seam:** [channel-ingress](../channel-ingress/INTERFACE.md). Acknowledge-only GitHub, GitLab and Jira reply adapters sit there; factory status comments go through `MarkedComments`.
+2. **Related seam:** [channel-ingress](../channel-ingress/INTERFACE.md). Acknowledge-only GitHub, GitLab, Jira and Linear reply adapters sit there; factory status comments go through `MarkedComments`.

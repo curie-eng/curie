@@ -103,7 +103,7 @@ fn pods_cmd(o: &CommonOpts) -> OpsCommand {
 /// `{{ include "curie.fullname" . }}-<component>`, which equals
 /// `<release>-<component>` only when the release name happens to contain the
 /// chart name (#1533).
-fn svc_cmd(o: &CommonOpts, fullname: &ReleaseFullname, suffix: &str) -> OpsCommand {
+pub(super) fn svc_cmd(o: &CommonOpts, fullname: &ReleaseFullname, suffix: &str) -> OpsCommand {
     OpsCommand::new(
         "kubectl",
         vec![
@@ -563,11 +563,23 @@ pub(super) struct OwnedNamespaceWait {
     pub phase: String,
     pub conditions: String,
     pub objects: String,
+    /// True only when this namespace is Terminating, no condition status is
+    /// True, the inventory was readable, and every remaining object is one
+    /// the namespace controller removes itself.
+    controller_owned: bool,
 }
 
 /// Operator text for a sweep wait that expired. Names each remaining namespace.
 /// It does not say that any finalizer was cleared.
 pub(super) fn format_owned_namespace_wait(rows: &[OwnedNamespaceWait], resume: &str) -> String {
+    format_owned_namespace_wait_after(rows, resume, OWNED_NAMESPACE_SWEEP_TIMEOUT)
+}
+
+fn format_owned_namespace_wait_after(
+    rows: &[OwnedNamespaceWait],
+    resume: &str,
+    waited: &str,
+) -> String {
     let listed = rows
         .iter()
         .map(|row| {
@@ -579,8 +591,87 @@ pub(super) fn format_owned_namespace_wait(rows: &[OwnedNamespaceWait], resume: &
         .collect::<Vec<_>>()
         .join("; ");
     format!(
-        "owned namespace sweep waited {OWNED_NAMESPACE_SWEEP_TIMEOUT} and these namespaces are still present: {listed}. Resume with: {resume}"
+        "owned namespace sweep waited {waited} and these namespaces are still present: {listed}. Resume with: {resume}"
     )
+}
+
+/// Production extension cadence and deadline. The deadline starts before the
+/// first post-timeout read and bounds every diagnosis subprocess, every later
+/// namespace-list poll, and the bounded process-group reap. Reported copy stays
+/// `300s` and `600s` even when a test injects a shorter pair.
+const OWNED_NAMESPACE_EXTENSION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+const OWNED_NAMESPACE_EXTENSION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(300);
+const OWNED_NAMESPACE_EXTENDED_WAIT: &str = "600s";
+/// Reap budget reserved inside the post-timeout deadline. A timed-out child is
+/// group-killed and then waited on only until this budget, or until the
+/// deadline, whichever is sooner.
+const POST_TIMEOUT_REAP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Test-only timing overrides. Integration tests keep the public `DownOpts`
+/// shape and set these under `ENV_LOCK`, so reversing the product still
+/// compiles and fails on the sweep outcome. Release builds ignore them and
+/// cannot be stretched past the production deadline.
+const EXTENSION_INTERVAL_ENV: &str = "CURIE_NAMESPACE_SWEEP_EXTENSION_INTERVAL_MS";
+const EXTENSION_DEADLINE_ENV: &str = "CURIE_NAMESPACE_SWEEP_EXTENSION_DEADLINE_MS";
+
+fn extension_bounds() -> (std::time::Duration, std::time::Duration) {
+    if !cfg!(debug_assertions) {
+        return (
+            OWNED_NAMESPACE_EXTENSION_INTERVAL,
+            OWNED_NAMESPACE_EXTENSION_DEADLINE,
+        );
+    }
+    let interval_ms = std::env::var(EXTENSION_INTERVAL_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(5_000)
+        .clamp(1, 5_000);
+    let deadline_ms = std::env::var(EXTENSION_DEADLINE_ENV)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(300_000)
+        .clamp(1, 300_000);
+    (
+        std::time::Duration::from_millis(interval_ms),
+        std::time::Duration::from_millis(deadline_ms),
+    )
+}
+
+/// True for the residue the namespace controller removes on its own.
+///
+/// `conditions` is the diagnosis rendering (`Type=Status` joined by commas),
+/// or `none` when the namespace has no deletion conditions. A condition status
+/// other than `False` or `Unknown`, any other kind, a ConfigMap other than
+/// `kube-root-ca.crt`, a phase other than `Terminating`, or an unreadable
+/// inventory refuses the extension. An empty object list qualifies.
+pub(super) fn controller_owned_residue_only(
+    phase: &str,
+    conditions: &str,
+    objects: &[(&str, &str)],
+    inventory_readable: bool,
+) -> bool {
+    if !inventory_readable || phase != "Terminating" || !extension_conditions_clear(conditions) {
+        return false;
+    }
+    objects.iter().all(|(kind, name)| match *kind {
+        "Event" | "Endpoints" | "EndpointSlice" => true,
+        "ConfigMap" => *name == "kube-root-ca.crt",
+        _ => false,
+    })
+}
+
+/// Kubernetes condition statuses are `True`, `False`, and `Unknown`. Only the
+/// latter two leave the extension eligible. `none` means the array was empty.
+fn extension_conditions_clear(conditions: &str) -> bool {
+    if conditions.is_empty() || conditions == "none" {
+        return true;
+    }
+    conditions.split(',').all(|part| {
+        matches!(
+            part.trim().rsplit_once('=').map(|(_, status)| status),
+            Some("False") | Some("Unknown")
+        )
+    })
 }
 
 fn owned_namespace_list_cmd(o: &CommonOpts) -> OpsCommand {
@@ -600,33 +691,84 @@ fn owned_namespace_list_cmd(o: &CommonOpts) -> OpsCommand {
     )
 }
 
-fn format_namespace_conditions(item: &serde_json::Value) -> String {
+fn format_namespace_conditions(item: &serde_json::Value) -> Result<String> {
     let Some(conditions) = item.pointer("/status/conditions") else {
-        return "none".to_string();
+        bail!("owned namespace is missing deletion conditions");
     };
     if conditions.is_null() {
-        return "none".to_string();
+        bail!("owned namespace is missing deletion conditions");
     }
     let Some(conditions) = conditions.as_array() else {
-        return "none".to_string();
+        bail!("owned namespace deletion conditions are not an array");
     };
-    let parts: Vec<String> = conditions
-        .iter()
-        .filter_map(|condition| {
-            let type_name = condition.get("type")?.as_str()?;
-            let status = condition.get("status")?.as_str()?;
-            if type_name.is_empty() || status.is_empty() {
-                None
-            } else {
-                Some(format!("{type_name}={status}"))
-            }
-        })
-        .collect();
-    if parts.is_empty() {
-        "none".to_string()
-    } else {
-        parts.join(", ")
+    if conditions.is_empty() {
+        return Ok("none".to_string());
     }
+    let mut parts = Vec::with_capacity(conditions.len());
+    for condition in conditions {
+        if !condition.is_object() {
+            bail!("owned namespace condition is not an object");
+        }
+        let type_name = condition
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|type_name| !type_name.is_empty())
+            .context("owned namespace condition is missing a type")?;
+        let status = condition
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .context("owned namespace condition is missing a status")?;
+        if !matches!(status, "True" | "False" | "Unknown") {
+            bail!("owned namespace condition status is not True, False, or Unknown");
+        }
+        parts.push(format!("{type_name}={status}"));
+    }
+    Ok(parts.join(", "))
+}
+
+/// A metav1 List. `kubectl -o json` uses `apiVersion: v1` and `kind: List`
+/// for every resource, including custom groups. Items must be objects.
+/// The callback borrows the items in place. Callers do not clone the array.
+fn with_kubernetes_list_items<T>(
+    output: &str,
+    what: &str,
+    body: impl FnOnce(&[serde_json::Value]) -> Result<T>,
+) -> Result<T> {
+    let document: serde_json::Value =
+        serde_json::from_str(output).with_context(|| format!("parsing {what}"))?;
+    if !document.is_object() {
+        bail!("{what} is not a JSON object");
+    }
+    if document
+        .get("apiVersion")
+        .and_then(serde_json::Value::as_str)
+        != Some("v1")
+    {
+        bail!("{what} is not a v1 List");
+    }
+    if document.get("kind").and_then(serde_json::Value::as_str) != Some("List") {
+        bail!("{what} is not a kind List");
+    }
+    let Some(items) = document.get("items").and_then(serde_json::Value::as_array) else {
+        bail!("{what} has no items array");
+    };
+    if items.iter().any(|item| !item.is_object()) {
+        bail!("{what} contains an item that is not an object");
+    }
+    body(items)
+}
+
+fn namespace_item_name(item: &serde_json::Value, what: &str) -> Result<String> {
+    if item.get("apiVersion").and_then(serde_json::Value::as_str) != Some("v1")
+        || item.get("kind").and_then(serde_json::Value::as_str) != Some("Namespace")
+    {
+        bail!("{what} contains an item that is not a v1 Namespace");
+    }
+    item.pointer("/metadata/name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .with_context(|| format!("{what} contains a Namespace without a name"))
 }
 
 struct OwnedNamespaceSnapshot {
@@ -635,68 +777,142 @@ struct OwnedNamespaceSnapshot {
     conditions: String,
 }
 
-/// A kind List whose items are Namespaces. Any other shape is an error so a
-/// diagnosis failure falls through to the existing sweep failure.
+/// Admission view of one owned-namespace list. Phase and deletion conditions
+/// are required here. A later poll does not use this parser.
 fn parse_owned_namespace_list(output: &str) -> Result<Vec<OwnedNamespaceSnapshot>> {
-    let document: serde_json::Value =
-        serde_json::from_str(output).context("parsing the owned namespace list")?;
-    if document.get("kind").and_then(serde_json::Value::as_str) != Some("List") {
-        bail!("owned namespace list is not a kind List");
-    }
-    let items = document
-        .get("items")
-        .and_then(serde_json::Value::as_array)
-        .context("owned namespace list has no items array")?;
-    let mut rows = Vec::new();
-    for item in items {
-        if item.get("kind").and_then(serde_json::Value::as_str) != Some("Namespace") {
-            bail!("owned namespace list contains an item that is not a Namespace");
+    with_kubernetes_list_items(output, "the owned namespace list", |items| {
+        let mut rows = Vec::new();
+        for item in items {
+            let name = namespace_item_name(item, "the owned namespace list")?;
+            if rows
+                .iter()
+                .any(|row: &OwnedNamespaceSnapshot| row.name == name)
+            {
+                bail!("the owned namespace list repeats {name}");
+            }
+            let phase = item
+                .pointer("/status/phase")
+                .and_then(serde_json::Value::as_str)
+                .filter(|phase| !phase.is_empty())
+                .context("owned namespace list contains a Namespace without a phase")?
+                .to_string();
+            rows.push(OwnedNamespaceSnapshot {
+                name,
+                phase,
+                conditions: format_namespace_conditions(item)?,
+            });
         }
-        let name = item
-            .pointer("/metadata/name")
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty())
-            .context("owned namespace list contains a Namespace without a name")?
-            .to_string();
-        let phase = item
-            .pointer("/status/phase")
-            .and_then(serde_json::Value::as_str)
-            .filter(|phase| !phase.is_empty())
-            .unwrap_or("Unknown")
-            .to_string();
-        rows.push(OwnedNamespaceSnapshot {
-            name,
-            phase,
-            conditions: format_namespace_conditions(item),
-        });
-    }
-    Ok(rows)
+        Ok(rows)
+    })
 }
 
-fn parse_remaining_objects(output: &str) -> Result<Vec<(String, String)>> {
-    let document: serde_json::Value =
-        serde_json::from_str(output).context("parsing a namespace object inventory")?;
-    let items = document
-        .get("items")
-        .and_then(serde_json::Value::as_array)
-        .context("namespace object inventory has no items array")?;
-    let mut found = Vec::new();
-    for item in items {
-        let Some(name) = item
-            .pointer("/metadata/name")
-            .and_then(serde_json::Value::as_str)
-            .filter(|name| !name.is_empty())
-        else {
-            continue;
-        };
-        let kind = item
-            .get("kind")
-            .and_then(serde_json::Value::as_str)
-            .filter(|kind| !kind.is_empty())
-            .unwrap_or("Unknown");
-        found.push((kind.to_string(), name.to_string()));
+/// Poll view of the same list. Membership is the Namespace name. Phase and
+/// deletion conditions are ignored, so a later status change still updates the
+/// set a failed read must not replace.
+fn parse_owned_namespace_membership(output: &str) -> Result<Vec<String>> {
+    with_kubernetes_list_items(output, "the owned namespace list", |items| {
+        let mut names = Vec::new();
+        for item in items {
+            let name = namespace_item_name(item, "the owned namespace list")?;
+            if names.iter().any(|seen| seen == &name) {
+                bail!("the owned namespace list repeats {name}");
+            }
+            names.push(name);
+        }
+        Ok(names)
+    })
+}
+
+/// Objects in one namespace. Built-in residue must carry the documented
+/// apiVersion and kind. Every item must live in `namespace`. A custom resource
+/// is returned as itself so the caller can refuse it. This does not decide
+/// whether the object is controller residue.
+fn parse_namespace_inventory(
+    output: &str,
+    namespace: &str,
+    resource: &str,
+) -> Result<Vec<(String, String)>> {
+    with_kubernetes_list_items(output, "namespace object inventory", |items| {
+        let expected = built_in_controller_identity(resource);
+        let mut found = Vec::new();
+        for item in items {
+            let api_version = item
+                .get("apiVersion")
+                .and_then(serde_json::Value::as_str)
+                .filter(|api_version| !api_version.is_empty())
+                .context("namespace object inventory contains an object without an apiVersion")?;
+            let kind = item
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .filter(|kind| !kind.is_empty())
+                .context("namespace object inventory contains an object without a kind")?;
+            let name = item
+                .pointer("/metadata/name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .context("namespace object inventory contains an object without a name")?;
+            let item_namespace = item
+                .pointer("/metadata/namespace")
+                .and_then(serde_json::Value::as_str)
+                .filter(|item_namespace| !item_namespace.is_empty())
+                .context("namespace object inventory contains an object without a namespace")?;
+            if item_namespace != namespace {
+                bail!(
+                "namespace object inventory contains an object from namespace {item_namespace}, not {namespace}"
+            );
+            }
+            if let Some((expected_version, expected_kind)) = expected {
+                if api_version != expected_version || kind != expected_kind {
+                    bail!(
+                    "namespace object inventory contains {resource} item {kind} {api_version}, not {expected_kind} {expected_version}"
+                );
+                }
+            }
+            found.push((kind.to_string(), name.to_string()));
+        }
+        Ok(found)
+    })
+}
+
+/// Documented built-in identity for residue the namespace controller removes
+/// itself: `(apiVersion, kind)`. `kubectl api-resources -o name` prints
+/// `plural` for the core group and `plural.group` otherwise. A custom group,
+/// including one whose kind string is Event or ConfigMap, is not in this set.
+fn built_in_controller_identity(resource: &str) -> Option<(&'static str, &'static str)> {
+    match resource {
+        "events" => Some(("v1", "Event")),
+        "events.events.k8s.io" => Some(("events.k8s.io/v1", "Event")),
+        "endpoints" => Some(("v1", "Endpoints")),
+        "endpointslices" | "endpointslices.discovery.k8s.io" => {
+            Some(("discovery.k8s.io/v1", "EndpointSlice"))
+        }
+        "configmaps" => Some(("v1", "ConfigMap")),
+        _ => None,
     }
-    Ok(found)
+}
+
+fn parse_namespaced_resources(output: &str) -> Result<Vec<String>> {
+    let mut resources = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !line
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '.' || ch == '-' || ch == '_')
+        {
+            bail!("namespaced API discovery returned an unreadable resource name");
+        }
+        if resources.iter().any(|seen| seen == line) {
+            continue;
+        }
+        resources.push(line.to_string());
+    }
+    if resources.is_empty() {
+        bail!("namespaced API discovery returned no resources");
+    }
+    Ok(resources)
 }
 
 fn format_remaining_objects(grouped: std::collections::BTreeMap<String, Vec<String>>) -> String {
@@ -713,115 +929,502 @@ fn format_remaining_objects(grouped: std::collections::BTreeMap<String, Vec<Stri
         .join("; ")
 }
 
-const OWNED_NAMESPACE_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const OWNED_NAMESPACE_INVENTORY_BUDGET: std::time::Duration = std::time::Duration::from_secs(15);
+enum Diagnosis {
+    Ready(Vec<OwnedNamespaceWait>),
+    Unreadable { rows: Vec<OwnedNamespaceWait> },
+}
 
-/// Namespaces still selected by this release's ownership pair, plus the objects
-/// left in each. One failed object list is recorded and does not abort the
-/// rest. The list and the inventory share a bounded budget so a stalled API
-/// cannot hold `cluster down` open after the sweep wait. Never finalizes,
-/// patches, or force-deletes.
-async fn diagnose_owned_namespace_wait(o: &CommonOpts) -> Result<Vec<OwnedNamespaceWait>> {
-    let listed = match tokio::time::timeout(
-        OWNED_NAMESPACE_LIST_TIMEOUT,
-        run_capture(&owned_namespace_list_cmd(o)),
+enum AdmittedPoll {
+    Removed { waited: std::time::Duration },
+    Expired { rows: Vec<OwnedNamespaceWait> },
+}
+
+/// The shared post-timeout deadline is open only before `deadline`. An equal
+/// instant has already expired, so evidence that arrives on that boundary is
+/// late.
+fn post_timeout_open(now: tokio::time::Instant, deadline: tokio::time::Instant) -> bool {
+    now < deadline
+}
+
+/// Admission's acceptance point. A `Ready` diagnosis that is late becomes
+/// unreadable, so an empty list cannot finish the sweep and a qualifying list
+/// cannot start the extension. Rows already accepted stay available for the
+/// 300s refusal. They are not a new success observation.
+fn finish_diagnosis(
+    diagnosis: Diagnosis,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+) -> Diagnosis {
+    if post_timeout_open(now, deadline) {
+        return diagnosis;
+    }
+    match diagnosis {
+        Diagnosis::Ready(rows) => Diagnosis::Unreadable { rows },
+        unreadable => unreadable,
+    }
+}
+
+/// What one poll does with a parsed membership. `None` is a failed read.
+enum PollStep {
+    Removed { waited: std::time::Duration },
+    Expired { rows: Vec<OwnedNamespaceWait> },
+    Continue { rows: Vec<OwnedNamespaceWait> },
+}
+
+/// Poll acceptance. A membership that is late, including a parsed empty list,
+/// does not succeed and does not replace the last in-deadline set.
+fn accept_poll_membership(
+    previous: Vec<OwnedNamespaceWait>,
+    membership: Option<Vec<String>>,
+    now: tokio::time::Instant,
+    deadline: tokio::time::Instant,
+    started: tokio::time::Instant,
+) -> PollStep {
+    if !post_timeout_open(now, deadline) {
+        return PollStep::Expired { rows: previous };
+    }
+    match membership {
+        Some(names) if names.is_empty() => PollStep::Removed {
+            waited: started.elapsed(),
+        },
+        Some(names) => PollStep::Continue {
+            rows: merge_observed_namespaces(&previous, &names),
+        },
+        None => PollStep::Continue { rows: previous },
+    }
+}
+
+fn unreadable_namespace(namespace: OwnedNamespaceSnapshot, objects: &str) -> OwnedNamespaceWait {
+    OwnedNamespaceWait {
+        name: namespace.name,
+        phase: namespace.phase,
+        conditions: namespace.conditions,
+        objects: objects.to_string(),
+        controller_owned: false,
+    }
+}
+
+/// The process group created for one post-timeout read. The numeric id stays
+/// armed only until this read signals the group or reaps the leader. Signaling
+/// after the leader is reaped can hit a recycled pid, including when
+/// `wait_with_output` would already have reaped the leader while a descendant
+/// still held a pipe.
+struct OwnedProcessGroup {
+    pid: Option<u32>,
+    armed: bool,
+}
+
+impl OwnedProcessGroup {
+    fn arm(pid: Option<u32>) -> Self {
+        Self { pid, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn signal(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.armed = false;
+        #[cfg(unix)]
+        if let Some(pgid) = self.pid.and_then(|pid| i32::try_from(pid).ok()) {
+            // SAFETY: `pgid` is the leader of the group created for this read
+            // with `process_group(0)`, and that leader has not been reaped, so
+            // the id is still this group.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for OwnedProcessGroup {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+async fn reap_post_timeout_child(
+    child: &mut tokio::process::Child,
+    deadline: tokio::time::Instant,
+) {
+    match tokio::time::timeout_at(deadline, child.wait()).await {
+        Ok(Ok(_status)) => {}
+        Ok(Err(_error)) => {}
+        Err(_elapsed) => {}
+    }
+}
+
+fn post_timeout_elapsed(what: &str) -> anyhow::Error {
+    anyhow::anyhow!("{what} timed out during the post-timeout namespace sweep")
+}
+
+/// One post-timeout kubectl read. The child gets its own process group so a
+/// timeout can stop the credential plugin it spawned. Pipes are read without
+/// reaping the leader, and the group is signaled only while that leader is
+/// still unreaped. The same `child_deadline` is checked after spawn, again
+/// before a result is decoded, and again after UTF-8 conversion. A converted
+/// result that crossed that deadline is not returned. The kill and reap finish
+/// by `deadline`. This is not the shared `run_capture` path.
+async fn run_post_timeout_read(
+    cmd: &OpsCommand,
+    deadline: tokio::time::Instant,
+    what: &str,
+) -> Result<(bool, String, String)> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining <= POST_TIMEOUT_REAP {
+        return Err(post_timeout_elapsed(what));
+    }
+    let child_deadline = deadline - POST_TIMEOUT_REAP;
+    let (cmd, _secret_files) = cmd.materialize_secret_files()?;
+    let mut command = cmd.tokio_command();
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // kubectl runs exec credential plugins, which may spawn descendants.
+        // Give this read its own group so a timeout can stop all of it.
+        command.as_std_mut().process_group(0);
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|error| command_io_error(&cmd.program, error))
+        .with_context(|| format!("running {what} after the namespace sweep timeout"))?;
+    let mut group = OwnedProcessGroup::arm(child.id());
+    if tokio::time::Instant::now() >= child_deadline {
+        group.signal();
+        reap_post_timeout_child(&mut child, deadline).await;
+        return Err(post_timeout_elapsed(what));
+    }
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    if stdout.is_none() || stderr.is_none() {
+        group.signal();
+        reap_post_timeout_child(&mut child, deadline).await;
+        bail!("running {what} after the namespace sweep timeout: output pipes were not available");
+    }
+    let read = async move {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdout = stdout.expect("stdout pipe checked");
+        let mut stderr = stderr.expect("stderr pipe checked");
+        let out_read = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut out);
+        let err_read = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut err);
+        let (out_result, err_result) = tokio::join!(out_read, err_read);
+        out_result?;
+        err_result?;
+        Ok::<_, std::io::Error>((out, err))
+    };
+    tokio::pin!(read);
+    match tokio::time::timeout_at(child_deadline, &mut read).await {
+        Ok(Ok((stdout, stderr))) => {
+            if tokio::time::Instant::now() >= child_deadline {
+                group.signal();
+                reap_post_timeout_child(&mut child, deadline).await;
+                return Err(post_timeout_elapsed(what));
+            }
+            let status = match tokio::time::timeout_at(child_deadline, child.wait()).await {
+                Ok(Ok(status)) => {
+                    group.disarm();
+                    status
+                }
+                Ok(Err(error)) => {
+                    group.signal();
+                    reap_post_timeout_child(&mut child, deadline).await;
+                    return Err(error).with_context(|| {
+                        format!("running {what} after the namespace sweep timeout")
+                    });
+                }
+                Err(_elapsed) => {
+                    group.signal();
+                    reap_post_timeout_child(&mut child, deadline).await;
+                    return Err(post_timeout_elapsed(what));
+                }
+            };
+            if tokio::time::Instant::now() >= child_deadline {
+                return Err(post_timeout_elapsed(what));
+            }
+            let stdout = String::from_utf8_lossy(&stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&stderr).into_owned();
+            // Decoding is part of the read. A result that crossed the child
+            // deadline while being converted is not consumed.
+            if tokio::time::Instant::now() >= child_deadline {
+                return Err(post_timeout_elapsed(what));
+            }
+            Ok((status.success(), stdout, stderr))
+        }
+        Ok(Err(error)) => {
+            group.signal();
+            reap_post_timeout_child(&mut child, deadline).await;
+            Err(error).with_context(|| format!("reading {what} after the namespace sweep timeout"))
+        }
+        Err(_elapsed) => {
+            // The leader may already be a zombie while a descendant holds the
+            // pipe. Signal before either is reaped, then finish the reads.
+            group.signal();
+            match tokio::time::timeout_at(deadline, &mut read).await {
+                Ok(Ok(_bytes)) => {}
+                Ok(Err(_error)) => {}
+                Err(_still_open) => {}
+            }
+            reap_post_timeout_child(&mut child, deadline).await;
+            Err(post_timeout_elapsed(what))
+        }
+    }
+}
+
+fn namespace_wait_row(
+    namespace: OwnedNamespaceSnapshot,
+    grouped: std::collections::BTreeMap<String, Vec<String>>,
+    object_pairs: &[(&str, &str)],
+    failures: &[String],
+    foreign_residue: bool,
+) -> OwnedNamespaceWait {
+    let inventory_readable = failures.is_empty();
+    // One classification. A custom resource is refused here, before the
+    // kind/name helper, so an Event-shaped custom object is not classified twice.
+    let controller_owned = !foreign_residue
+        && controller_owned_residue_only(
+            &namespace.phase,
+            &namespace.conditions,
+            object_pairs,
+            inventory_readable,
+        );
+    let mut objects = format_remaining_objects(grouped);
+    if !failures.is_empty() {
+        if objects == "none" {
+            objects = failures.join("; ");
+        } else {
+            objects.push_str("; ");
+            objects.push_str(&failures.join("; "));
+        }
+    }
+    OwnedNamespaceWait {
+        name: namespace.name,
+        phase: namespace.phase,
+        conditions: namespace.conditions,
+        objects,
+        controller_owned,
+    }
+}
+
+/// One admission pass: the ownership-scoped namespace list, namespaced
+/// discovery, and every discovered object list. A missing field, a custom
+/// resource that still has objects, or any unreadable list refuses admission.
+/// An empty namespace list is ready and empty. Never finalizes or force-deletes.
+async fn diagnose_owned_namespace_wait(
+    o: &CommonOpts,
+    deadline: tokio::time::Instant,
+) -> Diagnosis {
+    let listed = match run_post_timeout_read(
+        &owned_namespace_list_cmd(o),
+        deadline,
+        "kubectl get namespace",
     )
     .await
     {
-        Ok(captured) => captured?,
-        Err(_) => bail!("timed out listing owned namespaces after the sweep wait"),
+        Ok((true, output, _)) => output,
+        _ => return Diagnosis::Unreadable { rows: Vec::new() },
     };
-    let (ok, output, err) = listed;
+    let namespaces = match parse_owned_namespace_list(&listed) {
+        Ok(namespaces) if post_timeout_open(tokio::time::Instant::now(), deadline) => namespaces,
+        Ok(_) | Err(_) => return Diagnosis::Unreadable { rows: Vec::new() },
+    };
+    if namespaces.is_empty() {
+        return finish_diagnosis(
+            Diagnosis::Ready(Vec::new()),
+            tokio::time::Instant::now(),
+            deadline,
+        );
+    }
+    let discovered = match run_post_timeout_read(
+        &super::namespaced_resources_cmd(),
+        deadline,
+        "kubectl api-resources",
+    )
+    .await
+    {
+        Ok((true, discovered, _)) => discovered,
+        _ => {
+            return Diagnosis::Unreadable {
+                rows: namespaces
+                    .into_iter()
+                    .map(|namespace| unreadable_namespace(namespace, "inventory unreadable"))
+                    .collect(),
+            };
+        }
+    };
+    let resources = match parse_namespaced_resources(&discovered) {
+        Ok(resources) if post_timeout_open(tokio::time::Instant::now(), deadline) => resources,
+        Ok(_) | Err(_) => {
+            return Diagnosis::Unreadable {
+                rows: namespaces
+                    .into_iter()
+                    .map(|namespace| unreadable_namespace(namespace, "inventory unreadable"))
+                    .collect(),
+            };
+        }
+    };
+    let mut rows = Vec::with_capacity(namespaces.len());
+    let mut readable = true;
+    for namespace in namespaces {
+        if tokio::time::Instant::now() >= deadline {
+            readable = false;
+            rows.push(unreadable_namespace(namespace, "inventory unreadable"));
+            continue;
+        }
+        let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let mut object_refs: Vec<(String, String)> = Vec::new();
+        let mut failures = Vec::new();
+        let mut foreign_residue = false;
+        for resource in &resources {
+            if tokio::time::Instant::now() >= deadline {
+                failures.push("inventory unreadable".to_string());
+                break;
+            }
+            let captured = run_post_timeout_read(
+                &super::namespace_inventory_cmd(&namespace.name, resource),
+                deadline,
+                "kubectl get",
+            )
+            .await;
+            let inventory = match captured {
+                Ok((true, inventory, _)) => inventory,
+                _ => {
+                    failures.push(format!("{resource}: list unreadable"));
+                    continue;
+                }
+            };
+            match parse_namespace_inventory(&inventory, &namespace.name, resource) {
+                Ok(items) if post_timeout_open(tokio::time::Instant::now(), deadline) => {
+                    if built_in_controller_identity(resource).is_none() && !items.is_empty() {
+                        foreign_residue = true;
+                    }
+                    for (kind, name) in items {
+                        grouped.entry(kind.clone()).or_default().push(name.clone());
+                        object_refs.push((kind, name));
+                    }
+                }
+                Ok(_) => {
+                    failures.push("inventory unreadable".to_string());
+                    break;
+                }
+                Err(_) => failures.push(format!("{resource}: list unreadable")),
+            }
+        }
+        if !failures.is_empty() {
+            readable = false;
+        }
+        let object_pairs: Vec<(&str, &str)> = object_refs
+            .iter()
+            .map(|(kind, name)| (kind.as_str(), name.as_str()))
+            .collect();
+        rows.push(namespace_wait_row(
+            namespace,
+            grouped,
+            &object_pairs,
+            &failures,
+            foreign_residue,
+        ));
+    }
+    finish_diagnosis(
+        if readable {
+            Diagnosis::Ready(rows)
+        } else {
+            Diagnosis::Unreadable { rows }
+        },
+        tokio::time::Instant::now(),
+        deadline,
+    )
+}
+
+async fn read_owned_namespace_membership(
+    o: &CommonOpts,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<String>> {
+    let (ok, output, err) = run_post_timeout_read(
+        &owned_namespace_list_cmd(o),
+        deadline,
+        "kubectl get namespace",
+    )
+    .await?;
     if !ok {
         bail!(
             "could not list owned namespaces after the sweep wait: {}",
             failure_reason(&err)
         );
     }
-    let namespaces = parse_owned_namespace_list(&output)?;
-    if namespaces.is_empty() {
-        return Ok(Vec::new());
+    parse_owned_namespace_membership(&output)
+}
+
+fn merge_observed_namespaces(
+    previous: &[OwnedNamespaceWait],
+    names: &[String],
+) -> Vec<OwnedNamespaceWait> {
+    names
+        .iter()
+        .map(|name| {
+            if let Some(row) = previous.iter().find(|row| &row.name == name) {
+                return OwnedNamespaceWait {
+                    name: row.name.clone(),
+                    phase: row.phase.clone(),
+                    conditions: row.conditions.clone(),
+                    objects: row.objects.clone(),
+                    controller_owned: true,
+                };
+            }
+            OwnedNamespaceWait {
+                name: name.clone(),
+                phase: "unreadable".to_string(),
+                conditions: "unreadable".to_string(),
+                objects: "inventory unreadable".to_string(),
+                controller_owned: true,
+            }
+        })
+        .collect()
+}
+
+/// After admission, poll only the ownership-scoped namespace list. A parsed
+/// empty list is the extension's success observation. A failed or unreadable
+/// list keeps the last successful set and cannot count as empty.
+async fn poll_admitted_namespaces(
+    o: &CommonOpts,
+    interval: std::time::Duration,
+    deadline_at: tokio::time::Instant,
+    started: tokio::time::Instant,
+    admitted: Vec<OwnedNamespaceWait>,
+) -> AdmittedPoll {
+    let mut last = admitted;
+    loop {
+        let remaining = deadline_at.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return AdmittedPoll::Expired { rows: last };
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
+        let remaining = deadline_at.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return AdmittedPoll::Expired { rows: last };
+        }
+        let membership = read_owned_namespace_membership(o, deadline_at).await.ok();
+        // Acceptance is after conversion and parsing. A late list, including a
+        // parsed empty one, cannot succeed or replace `last`.
+        match accept_poll_membership(
+            last,
+            membership,
+            tokio::time::Instant::now(),
+            deadline_at,
+            started,
+        ) {
+            PollStep::Removed { waited } => return AdmittedPoll::Removed { waited },
+            PollStep::Expired { rows } => return AdmittedPoll::Expired { rows },
+            PollStep::Continue { rows } => last = rows,
+        }
     }
-    let discovered = match tokio::time::timeout(
-        OWNED_NAMESPACE_LIST_TIMEOUT,
-        run_capture(&super::namespaced_resources_cmd()),
-    )
-    .await
-    {
-        Ok(Ok((true, discovered, _err))) => discovered,
-        _ => {
-            return Ok(namespaces
-                .into_iter()
-                .map(|namespace| OwnedNamespaceWait {
-                    name: namespace.name,
-                    phase: namespace.phase,
-                    conditions: namespace.conditions,
-                    objects: "inventory timed out".to_string(),
-                })
-                .collect());
-        }
-    };
-    let resources: Vec<String> = discovered
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
-    let inventory_deadline = std::time::Instant::now() + OWNED_NAMESPACE_INVENTORY_BUDGET;
-    let mut rows = Vec::with_capacity(namespaces.len());
-    for namespace in namespaces {
-        let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
-            std::collections::BTreeMap::new();
-        let mut failures = Vec::new();
-        for resource in &resources {
-            let remaining = inventory_deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                failures.push("inventory timed out".to_string());
-                break;
-            }
-            let captured = match tokio::time::timeout(
-                remaining,
-                run_capture(&super::namespace_inventory_cmd(&namespace.name, resource)),
-            )
-            .await
-            {
-                Ok(Ok(captured)) => captured,
-                Ok(Err(_)) | Err(_) => {
-                    failures.push(format!("{resource}: list failed"));
-                    continue;
-                }
-            };
-            let (listed, inventory, _err) = captured;
-            if !listed {
-                failures.push(format!("{resource}: list failed"));
-                continue;
-            }
-            match parse_remaining_objects(&inventory) {
-                Ok(items) => {
-                    for (kind, name) in items {
-                        grouped.entry(kind).or_default().push(name);
-                    }
-                }
-                Err(_) => failures.push(format!("{resource}: list failed")),
-            }
-        }
-        let mut objects = format_remaining_objects(grouped);
-        if !failures.is_empty() {
-            if objects == "none" {
-                objects = failures.join("; ");
-            } else {
-                objects.push_str("; ");
-                objects.push_str(&failures.join("; "));
-            }
-        }
-        rows.push(OwnedNamespaceWait {
-            name: namespace.name,
-            phase: namespace.phase,
-            conditions: namespace.conditions,
-            objects,
-        });
-    }
-    Ok(rows)
 }
 
 /// #707 ownership stamp. Returns the single `kubectl label namespace` step that
@@ -959,6 +1562,53 @@ pub struct ClusterStatus {
     /// Each recorded forge credential's expiry (#4397), from the computed
     /// values; a warning is also in `warnings`.
     pub credentials: Vec<crate::forge_expiry::ExpiryLine>,
+    /// The installation's model auth mode read from the computed release
+    /// values by [`factory_model_auth_mode`]; `None` when it cannot be read.
+    pub factory_model_auth_mode: Option<String>,
+}
+
+/// The installation's model auth mode as the computed release values (`helm
+/// get values --all`) show it. `factory.modelAuthMode` when present. A release
+/// upgraded with `--reuse-values` from a chart that predates the key lacks it:
+/// then a raw `FACTORY_MODEL_AUTH_MODE` literal in the computed `api.extraEnv`
+/// or `worker.extraEnv` is what that release runs, and otherwise the chart
+/// renders `service`. The raw name matches in any case, as the API reads it.
+/// `None` when the computed values are unavailable, when the API's and the
+/// worker's retained literals disagree, or when a retained literal is other
+/// than `service` or `personal` (a value the services refuse at startup).
+pub fn factory_model_auth_mode(computed: Option<&serde_json::Value>) -> Option<String> {
+    let computed = computed?;
+    if let Some(mode) = computed
+        .pointer("/factory/modelAuthMode")
+        .and_then(serde_json::Value::as_str)
+    {
+        return Some(mode.to_string());
+    }
+    // The API's settings reader ignores case, so a retained entry counts
+    // under any case of the name. Each workload contributes its own literal.
+    let raw: Vec<Option<&str>> = ["/api/extraEnv", "/worker/extraEnv"]
+        .iter()
+        .filter_map(|pointer| {
+            computed
+                .pointer(pointer)?
+                .as_array()?
+                .iter()
+                .find(|entry| {
+                    entry
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|name| name.eq_ignore_ascii_case("FACTORY_MODEL_AUTH_MODE"))
+                })
+                .map(|entry| entry.get("value").and_then(serde_json::Value::as_str))
+        })
+        .collect();
+    match raw.as_slice() {
+        [] => Some("service".to_string()),
+        // The API and the worker disagree: no single mode runs.
+        [first, rest @ ..] if rest.iter().any(|other| other != first) => None,
+        [Some(mode @ ("service" | "personal")), ..] => Some((*mode).to_string()),
+        _ => None,
+    }
 }
 
 impl crate::ui::CliOutput for ClusterStatusOutput {
@@ -987,6 +1637,7 @@ impl crate::ui::CliOutput for ClusterStatusOutput {
                     "healthy": healthy,
                     "upgrade": s.upgrade.to_json(),
                     "credentials": serde_json::to_value(&s.credentials).expect("credentials serialize"),
+                    "factory_model_auth_mode": s.factory_model_auth_mode,
                 })
             }
         }
@@ -1016,6 +1667,9 @@ impl crate::ui::CliOutput for ClusterStatusOutput {
                 for line in &s.credentials {
                     ui.payload(&line.status_line());
                 }
+                ui.payload(&factory_model_auth_mode_line(
+                    s.factory_model_auth_mode.as_deref(),
+                ));
                 ui.payload(&format!(
                     "upgrade {} · phase {} · known-good {}",
                     s.upgrade.status,
@@ -1040,6 +1694,14 @@ impl crate::ui::CliOutput for ClusterStatusOutput {
             }
         }
     }
+}
+
+/// The human status line for the installation's model auth mode.
+pub fn factory_model_auth_mode_line(mode: Option<&str>) -> String {
+    format!(
+        "factory model auth mode: {}",
+        mode.unwrap_or("unknown (not readable from the computed release values)")
+    )
 }
 
 pub(crate) enum MailVerdict {
@@ -1283,15 +1945,16 @@ pub async fn status(opts: CommonOpts, context_resolved: bool) -> Result<ClusterS
 
     let (ok, out, _) = pods_read?;
     let mut warnings: Vec<String> = Vec::new();
-    let (mut pods, ready, total, mut unhealthy) = if ok {
+    let (mut pods, ready, total, mut unhealthy, sandbox_warnings) = if ok {
         let items: Vec<serde_json::Value> = serde_json::from_str::<serde_json::Value>(&out)
             .ok()
             .and_then(|v| v.get("items").and_then(|i| i.as_array()).cloned())
             .unwrap_or_default();
         collect_pod_summary(&items)
     } else {
-        (Vec::new(), 0, 0, Vec::new())
+        (Vec::new(), 0, 0, Vec::new(), Vec::new())
     };
+    warnings.extend(sandbox_warnings);
 
     if !mail_probe_is_gated_off(computed.as_ref().ok().and_then(Option::as_ref)) {
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&out) {
@@ -1330,6 +1993,8 @@ pub async fn status(opts: CommonOpts, context_resolved: bool) -> Result<ClusterS
         _ => Vec::new(),
     };
     let read_health = !credentials.is_empty() && helm_ok;
+    let factory_model_auth_mode =
+        factory_model_auth_mode(computed.as_ref().ok().and_then(Option::as_ref));
 
     let (ui_url, langfuse_url, worker_claims, delivery, health) = tokio::join!(
         resolve_service_url(&opts, &fullname, "ui", "UI", &host, true),
@@ -1418,6 +2083,7 @@ pub async fn status(opts: CommonOpts, context_resolved: bool) -> Result<ClusterS
         ok,
         &crate::kube_context::available_contexts(),
     );
+    let convergence_fix = status_convergence_fix(&unhealthy);
     let output = ClusterStatusOutput::Status(Box::new(ClusterStatus {
         namespace: opts.namespace.clone(),
         revision,
@@ -1434,6 +2100,7 @@ pub async fn status(opts: CommonOpts, context_resolved: bool) -> Result<ClusterS
         delivery,
         upgrade,
         credentials,
+        factory_model_auth_mode,
     }));
     let json = crate::ui::CliOutput::to_json(&output);
     if let Some(error) = context_error {
@@ -1444,10 +2111,17 @@ pub async fn status(opts: CommonOpts, context_resolved: bool) -> Result<ClusterS
             &output,
             crate::exit::CliError::failure(format!(
                 "target release has not converged: {}",
-                json["pods"]["unhealthy"].as_array().map(|reasons| reasons.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default()
+                json["pods"]["unhealthy"]
+                    .as_array()
+                    .map(|reasons| reasons
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("; "))
+                    .unwrap_or_default()
             ))
-                .with_fix("inspect the unhealthy rollout reasons, correct the target configuration and rerun `curie cluster up`")
-                .into(),
+            .with_fix(convergence_fix)
+            .into(),
         ));
     }
     Ok(output)
@@ -1642,49 +2316,80 @@ pub async fn down(opts: DownOpts) -> Result<ClusterDownOutput> {
     } else if sweep_wait_expired(&sweep_err) {
         // An immediate RBAC or validation failure is not a wait expiry, so it
         // keeps the permanent exit class from #767. Only kubectl's own
-        // "timed out waiting" wording opens this path.
-        match diagnose_owned_namespace_wait(&opts.common).await {
-            Ok(rows) if !owned_namespace_wait_expired(false, rows.len()) => {
+        // "timed out waiting" wording opens this path. The post-timeout
+        // deadline starts before the first diagnosis read.
+        let permanent = step_is_permanent(matches!(helm_outcome, HelmOutcome::Failed), &helm_err)
+            || step_is_permanent(matches!(hook_outcome, HookOutcome::Failed), &hook_err);
+        let (interval, deadline) = extension_bounds();
+        let started = tokio::time::Instant::now();
+        let deadline_at = started + deadline;
+        let resume_for = || {
+            resume_command(
+                &outstanding_steps(helm_outcome, hook_outcome, SweepOutcome::Failed),
+                &opts.common,
+            )
+        };
+        match diagnose_owned_namespace_wait(&opts.common, deadline_at).await {
+            Diagnosis::Ready(rows) if !owned_namespace_wait_expired(false, rows.len()) => {
                 // The namespace finished deleting between the sweep error and
                 // the follow-up list. That is a completed sweep, not a failure.
                 step.done("removed");
                 SweepOutcome::Removed
             }
-            Ok(rows)
-                if !step_is_permanent(matches!(helm_outcome, HelmOutcome::Failed), &helm_err)
-                    && !step_is_permanent(
-                        matches!(hook_outcome, HookOutcome::Failed),
-                        &hook_err,
-                    ) =>
-            {
+            Diagnosis::Ready(rows) if !permanent && rows.iter().all(|row| row.controller_owned) => {
+                match poll_admitted_namespaces(&opts.common, interval, deadline_at, started, rows)
+                    .await
+                {
+                    AdmittedPoll::Removed { waited } => {
+                        ui.plumbing(&format!(
+                            "namespace sweep extension waited {}ms",
+                            waited.as_millis()
+                        ));
+                        step.done("removed");
+                        SweepOutcome::Removed
+                    }
+                    AdmittedPoll::Expired { rows } => {
+                        step.fail("still present");
+                        for line in out.lines().chain(sweep_err.lines()) {
+                            ui.plumbing(line);
+                        }
+                        let resume = resume_for();
+                        return Err(crate::exit::CliError::transient(
+                            format_owned_namespace_wait_after(
+                                &rows,
+                                &resume,
+                                OWNED_NAMESPACE_EXTENDED_WAIT,
+                            ),
+                        )
+                        .with_fix(resume)
+                        .into());
+                    }
+                }
+            }
+            Diagnosis::Ready(rows) | Diagnosis::Unreadable { rows } if !permanent => {
                 step.fail("still present");
                 for line in out.lines().chain(sweep_err.lines()) {
                     ui.plumbing(line);
                 }
-                let resume = resume_command(
-                    &outstanding_steps(helm_outcome, hook_outcome, SweepOutcome::Failed),
-                    &opts.common,
-                );
+                let resume = resume_for();
                 return Err(
                     crate::exit::CliError::transient(format_owned_namespace_wait(&rows, &resume))
                         .with_fix(resume)
                         .into(),
                 );
             }
-            Ok(rows) => {
-                // A permanent helm or hook failure still decides the exit
-                // class. The sweep report carries the objects that remain.
-                step.fail("still present");
-                let resume = resume_command(
-                    &outstanding_steps(helm_outcome, hook_outcome, SweepOutcome::Failed),
-                    &opts.common,
-                );
-                sweep_report = format_owned_namespace_wait(&rows, &resume);
-                SweepOutcome::Failed
-            }
-            Err(_) => {
-                step.fail("failed");
-                SweepOutcome::Failed
+            Diagnosis::Ready(rows) | Diagnosis::Unreadable { rows } => {
+                if rows.is_empty() {
+                    step.fail("failed");
+                    SweepOutcome::Failed
+                } else {
+                    // A permanent helm or hook failure still decides the exit
+                    // class. The sweep report carries the objects that remain.
+                    step.fail("still present");
+                    let resume = resume_for();
+                    sweep_report = format_owned_namespace_wait(&rows, &resume);
+                    SweepOutcome::Failed
+                }
             }
         }
     } else {
@@ -2320,48 +3025,101 @@ fn retained_manifest_fix(common: &CommonOpts, revision: u32, published_head: &st
 
 /// After the catalog window refuses an unambiguous target, admit it only when
 /// its retained manifest carries the build's own ADR 0142 schema-compat
-/// metadata, that declared head is strictly later than the catalog head and no
-/// later than the next catalogued release's head, and the declared window
-/// contains the live revision. Requiring a later head keeps every published
-/// release judged by its catalog window. The upper bound admits only a build
-/// cut between its release and the next one, so a chart packaged from a newer
-/// tree under an older version keeps the catalog refusal. Any failure keeps
-/// the original refusal.
+/// metadata, that declared window passes
+/// [`crate::schema_window::declared_window_within_release`], and it contains
+/// the live revision. Any failure keeps the original refusal.
 async fn declared_window_admits_rollback(
     common: &CommonOpts,
     ui: &crate::ui::Ui,
     revision: u32,
     target_app: &str,
-    catalog_head: &str,
     live: &str,
-    history_apps: &[String],
 ) -> bool {
+    retained_declared_window(common, ui, revision, target_app)
+        .await
+        .is_some_and(|declared| {
+            crate::schema_window::declared_window_within_release(target_app, &declared)
+                && crate::schema_window::live_in_window(live, &declared)
+        })
+}
+
+/// The window a revision's retained manifest declares through the build's own
+/// ADR 0142 schema-compat metadata, or `None` on any read, identity or window
+/// failure, including a published artifact with no such metadata.
+async fn retained_declared_window(
+    common: &CommonOpts,
+    ui: &crate::ui::Ui,
+    revision: u32,
+    app_version: &str,
+) -> Option<crate::schema_window::Window> {
     let manifest_cmd = helm_retained_manifest_cmd(common, revision);
     ui.plumbing(&format!("+ {}", manifest_cmd.display()));
     let Ok((true, manifest_out, _)) = run_capture(&manifest_cmd).await else {
-        return false;
+        return None;
     };
     let Ok(crate::schema_compat::RetainedManifestIdentity::Candidate(metadata)) =
-        crate::schema_compat::classify_retained_manifest(&manifest_out, target_app)
+        crate::schema_compat::classify_retained_manifest(&manifest_out, app_version)
     else {
-        return false;
+        return None;
     };
-    let Ok(declared) =
-        crate::schema_window::candidate_window(&metadata.schema_min, &metadata.schema_head)
-    else {
-        return false;
-    };
-    // candidate_window refuses a min after its head, so this orders the heads.
-    let later_head = declared.schema_head != catalog_head
-        && crate::schema_window::candidate_window(catalog_head, &declared.schema_head).is_ok();
-    let before_next_release =
-        crate::schema_window::next_release_head(target_app).is_none_or(|next_head| {
-            crate::schema_window::candidate_window(&declared.schema_head, &next_head).is_ok()
+    crate::schema_window::candidate_window(&metadata.schema_min, &metadata.schema_head).ok()
+}
+
+/// History builds a refused rollback may name as its fail-forward target
+/// because their retained manifests declare a window that passes
+/// [`crate::schema_window::declared_window_within_release`] and contains
+/// `live`. Only rows that could change the answer are read: a deployed or
+/// superseded revision (one Helm never finished applying is no evidence its
+/// build ran), whose version is catalogued unambiguously, whose catalog window
+/// does not already contain `live`, and which outranks the best target found so
+/// far. Newest revisions are read first, so one build per version is kept, from
+/// its highest revision. Any failure skips the row: the hint falls back to the
+/// catalog text and never errors.
+async fn declared_fail_forward_builds(
+    common: &CommonOpts,
+    ui: &crate::ui::Ui,
+    history: &[HelmRevision],
+    live: &str,
+) -> Vec<crate::schema_window::DeclaredBuild> {
+    let history_apps = history_application_versions(history);
+    let mut best =
+        crate::schema_window::newest_fail_forward(history_apps.iter().map(String::as_str), live);
+    let mut rows: Vec<&HelmRevision> = history
+        .iter()
+        .filter(|row| is_eligible_rollback_status(&row.status))
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.revision));
+    let mut builds = Vec::new();
+    for row in rows {
+        let Some(app_version) = row.application_version() else {
+            continue;
+        };
+        let Some(catalog) = crate::schema_window::window_for(&app_version) else {
+            continue;
+        };
+        if catalog.artifact_identity_ambiguous
+            || crate::schema_window::live_in_window(live, &catalog)
+            || !crate::schema_window::version_outranks(&app_version, best.as_deref())
+        {
+            continue;
+        }
+        let Some(window) = retained_declared_window(common, ui, row.revision, &app_version).await
+        else {
+            continue;
+        };
+        if !crate::schema_window::declared_window_within_release(&app_version, &window)
+            || !crate::schema_window::live_in_window(live, &window)
+        {
+            continue;
+        }
+        best = Some(app_version.clone());
+        builds.push(crate::schema_window::DeclaredBuild {
+            app_version,
+            helm_revision: row.revision,
+            window,
         });
-    later_head
-        && before_next_release
-        && crate::schema_window::check_target_schema(target_app, &declared, live, history_apps)
-            .is_ok()
+    }
+    builds
 }
 
 async fn probe_live_schema_revision(common: &CommonOpts, ui: &crate::ui::Ui) -> Result<String> {
@@ -2439,7 +3197,8 @@ fn require_target_application_version(
 /// The offline half of the rollback schema gate, run by a dry run: the target
 /// has an application version and the embedded catalog declares its range. The
 /// live window stays real-run only, so a live revision here only names the
-/// fail-forward version in the refusal.
+/// fail-forward version in the refusal. The dry run names only catalogued
+/// versions because it reads no retained manifests.
 fn dry_run_schema_catalog_check(
     history: &[HelmRevision],
     to_revision: u32,
@@ -2457,6 +3216,7 @@ fn dry_run_schema_catalog_check(
             &target_app,
             &live,
             &history_application_versions(history),
+            &[],
         ),
         None => crate::schema_window::SchemaRefusal {
             message: crate::schema_window::missing_target_window_message(&target_app),
@@ -2554,15 +3314,16 @@ pub async fn rollback(opts: RollbackOpts) -> Result<ClusterRollbackOutput> {
         };
         let target_app = require_target_application_version(&history, choice.to_revision)?;
         let Some(catalog_window) = crate::schema_window::window_for(&target_app) else {
+            let declared = declared_fail_forward_builds(&opts.common, ui, &history, &live).await;
             let refusal = crate::schema_window::missing_target_window_refusal(
                 &target_app,
                 &live,
                 &history_apps,
+                &declared,
             );
             return Err(schema_gate_refusal(&refusal.message, &refusal.fix));
         };
         let catalog_ambiguous = catalog_window.artifact_identity_ambiguous;
-        let catalog_head = catalog_window.schema_head.clone();
         let (resolved_window, published_identity_fix) = if catalog_ambiguous {
             let manifest_cmd = helm_retained_manifest_cmd(&opts.common, choice.to_revision);
             ui.plumbing(&format!("+ {}", manifest_cmd.display()));
@@ -2622,24 +3383,27 @@ pub async fn rollback(opts: RollbackOpts) -> Result<ClusterRollbackOutput> {
         } else {
             (catalog_window, None)
         };
-        if let Err(refusal) = crate::schema_window::check_target_schema(
-            &target_app,
-            &resolved_window,
-            &live,
-            &history_apps,
-        ) {
-            let admitted = !catalog_ambiguous
+        let admitted = crate::schema_window::live_in_window(&live, &resolved_window)
+            || (!catalog_ambiguous
                 && declared_window_admits_rollback(
                     &opts.common,
                     ui,
                     choice.to_revision,
                     &target_app,
-                    &catalog_head,
                     &live,
-                    &history_apps,
                 )
-                .await;
-            if !admitted {
+                .await);
+        if !admitted {
+            // Only a refusal reads history manifests for the fail-forward hint,
+            // so an admitted rollback adds no Helm calls.
+            let declared = declared_fail_forward_builds(&opts.common, ui, &history, &live).await;
+            if let Err(refusal) = crate::schema_window::check_target_schema(
+                &target_app,
+                &resolved_window,
+                &live,
+                &history_apps,
+                &declared,
+            ) {
                 let fix = published_identity_fix
                     .map(|identity| format!("{}. {identity}", refusal.fix))
                     .unwrap_or(refusal.fix);
@@ -2704,6 +3468,8 @@ pub async fn rollback(opts: RollbackOpts) -> Result<ClusterRollbackOutput> {
         ))
         .into());
     }
+    super::runner_templates::reconcile(&opts.common).await?;
+    super::runner_templates::verify(&opts.common).await?;
     step.done("rolled back");
 
     Ok(ClusterRollbackOutput::RolledBack {
@@ -2780,15 +3546,76 @@ fn render_pod_table(ui: &crate::ui::Ui, pods: &[PodRow]) {
     ui.payload_plain(&crate::ui::table(&["pod", "ready", "status"], &rows, &[]));
 }
 
+/// The operator remedy for a status convergence failure. A rejected static
+/// token is repaired by the Secret merge patch. Any other remaining reason
+/// keeps the rollout sentence. When both are present, the token sentence
+/// comes first and the two sentences are joined with "; ".
+fn status_convergence_fix(unhealthy: &[String]) -> String {
+    const ROLLOUT_FIX: &str = "inspect the unhealthy rollout reasons, correct the target configuration and rerun `curie cluster up`";
+    const TOKEN_FIX: &str = "replace the rejected static token with the Secret merge patch in docs/guides/dark-factory-quickstart.md#replace-a-static-token, then rerun `curie cluster status`";
+    let token = unhealthy
+        .iter()
+        .any(|reason| reason.contains("authentication rejected"));
+    let rollout = unhealthy
+        .iter()
+        .any(|reason| !reason.contains("authentication rejected"));
+    match (token, rollout) {
+        (true, false) => TOKEN_FIX.to_string(),
+        (true, true) => format!("{TOKEN_FIX}; {ROLLOUT_FIX}"),
+        _ => ROLLOUT_FIX.to_string(),
+    }
+}
+
+/// The first container waiting reason on a pod. Init containers are checked
+/// first because they start first; a failing init is the reason a sandbox
+/// cannot start, ahead of a later app-container waiting reason.
+fn first_container_waiting_reason(pod: &serde_json::Value) -> Option<&str> {
+    let status = pod.get("status")?;
+    for field in ["initContainerStatuses", "containerStatuses"] {
+        let Some(containers) = status.get(field).and_then(|value| value.as_array()) else {
+            continue;
+        };
+        for container in containers {
+            if let Some(reason) = container
+                .get("state")
+                .and_then(|state| state.get("waiting"))
+                .and_then(|waiting| waiting.get("reason"))
+                .and_then(|reason| reason.as_str())
+                .filter(|reason| !reason.is_empty())
+            {
+                return Some(reason);
+            }
+        }
+    }
+    None
+}
+
+fn sandbox_not_ready_warning(name: &str, phase: &str, waiting: Option<&str>) -> String {
+    match waiting {
+        Some(waiting) => format!(
+            "{name} is a runtime sandbox that is not ready (phase {phase}, waiting {waiting})"
+        ),
+        None => format!("{name} is a runtime sandbox that is not ready (phase {phase})"),
+    }
+}
+
 /// Summarise `kubectl get pods` output into (rows, ready count, steady-state
-/// total, names of pods not Running) WITHOUT printing, so the caller can render
-/// or serialize it (#485). Terminal (`Succeeded`, `Failed`, `Completed`) and
-/// terminating pods stay in the rows but are excluded from the tally; a kubelet
-/// eviction leaves a `Failed` pod its ReplicaSet never deletes (#4496).
-fn collect_pod_summary(pods: &[serde_json::Value]) -> (Vec<PodRow>, usize, usize, Vec<String>) {
+/// total, names of pods not Running, runtime-sandbox warnings) WITHOUT
+/// printing, so the caller can render or serialize it (#485). Terminal
+/// (`Succeeded`, `Failed`, `Completed`) and terminating pods stay in the rows
+/// but are excluded from the tally; a kubelet eviction leaves a `Failed` pod
+/// its ReplicaSet never deletes (#4496). A `curie-thread-` pod is a runtime
+/// sandbox: it stays in the rows, and a not-ready one is warned with its phase
+/// and the first container waiting reason when one is present, but it is
+/// left out of the tally and the convergence list. That exclusion has no age
+/// bound, so a sandbox stuck not ready stays out of the exit code.
+fn collect_pod_summary(
+    pods: &[serde_json::Value],
+) -> (Vec<PodRow>, usize, usize, Vec<String>, Vec<String>) {
     let mut ready = 0usize;
     let mut total = 0usize;
     let mut unhealthy: Vec<String> = Vec::new();
+    let mut sandbox_warnings: Vec<String> = Vec::new();
     let mut table_rows: Vec<PodRow> = Vec::new();
     for pod in pods {
         let name = pod
@@ -2843,8 +3670,18 @@ fn collect_pod_summary(pods: &[serde_json::Value]) -> (Vec<PodRow>, usize, usize
         if phase == "Succeeded" || phase == "Failed" || reason == "Completed" || terminating {
             continue;
         }
-        total += 1;
         let all_ready = total_m > 0 && ready_n == total_m;
+        if name.starts_with("curie-thread-") {
+            if phase != "Running" || !all_ready {
+                sandbox_warnings.push(sandbox_not_ready_warning(
+                    &name,
+                    phase,
+                    first_container_waiting_reason(pod),
+                ));
+            }
+            continue;
+        }
+        total += 1;
         if all_ready {
             ready += 1;
         }
@@ -2852,7 +3689,7 @@ fn collect_pod_summary(pods: &[serde_json::Value]) -> (Vec<PodRow>, usize, usize
             unhealthy.push(name);
         }
     }
-    (table_rows, ready, total, unhealthy)
+    (table_rows, ready, total, unhealthy, sandbox_warnings)
 }
 
 /// Resolve a routable node host: kubeconfig cluster server hostname, falling
@@ -3869,7 +4706,7 @@ fn parse_slack_api_base(ok: bool, out: &str) -> SlackApiBase {
     SlackApiBase::Configured(value.to_string())
 }
 
-/// The Slack API base the release's own worker is configured with.
+/// The Slack API base the release's own channel gateway is configured with.
 ///
 /// Read from the SAME release the bot token is read from (#1030). The base used to
 /// come from `SLACK_API_BASE_URL` in the CLI's own process environment while the
@@ -3885,15 +4722,23 @@ pub async fn discover_slack_api_base_url(namespace: &str, release: &str) -> Slac
             plain("get"),
             plain("deployment"),
             plain("-l"),
-            plain(worker_deployment_selector(release)),
+            plain(component_selector(release, "channel-gateway")),
             plain("-o"),
             plain(
-                "jsonpath={range .items[*].spec.template.spec.containers[*]}                 {.env[?(@.name=='SLACK_API_BASE_URL')].value}{\"\\n\"}{end}",
+                "jsonpath={range .items[*]}gateway{\"\\n\"}{range .spec.template.spec.containers[*]}                 {.env[?(@.name=='SLACK_API_BASE_URL')].value}{\"\\n\"}{end}{end}",
             ),
         ],
     );
     match run_capture(&cmd).await {
-        Ok((ok, out, _)) => parse_slack_api_base(ok, &out),
+        Ok((ok, out, _)) => {
+            if !ok || out.lines().filter(|line| *line == "gateway").count() != 1 {
+                return SlackApiBase::Unknown;
+            }
+            match out.strip_prefix("gateway\n") {
+                Some(value) => parse_slack_api_base(true, value),
+                None => SlackApiBase::Unknown,
+            }
+        }
         Err(_) => SlackApiBase::Unknown,
     }
 }
@@ -4178,7 +5023,7 @@ pub(crate) fn release_fullname_from_values(release: &str, values: &serde_json::V
 /// discovered and [`chart_fullname`]'s no-override rule is the honest best
 /// guess. Every dry-run branch owes the reader the same caveat, so the note
 /// lives with the value rather than being restated at each verb.
-fn dry_run_fullname(release: &str) -> ReleaseFullname {
+pub(super) fn dry_run_fullname(release: &str) -> ReleaseFullname {
     let fullname = chart_fullname(release);
     crate::ui::ui().note(&format!(
         "dry run: service names assume the chart's default naming ({}); an install \
@@ -5439,7 +6284,7 @@ async fn resolve_service_url(
 }
 
 /// From `kubectl get svc -o json`, return (type, first nodePort, first port).
-fn parse_service(svc_json: &str) -> Option<(String, Option<u16>, u16)> {
+pub(super) fn parse_service(svc_json: &str) -> Option<(String, Option<u16>, u16)> {
     let v: serde_json::Value = serde_json::from_str(svc_json).ok()?;
     let spec = v.get("spec")?;
     let svc_type = spec.get("type").and_then(|t| t.as_str())?.to_string();
@@ -5481,8 +6326,19 @@ pub enum ServiceEndpoint {
     Unreadable,
 }
 
+/// The non-privileged local port a service port is forwarded to: ports below
+/// 1024 are offset by 18000, and an absent service port falls back to 8080.
+/// `cluster status` hints and `cluster access` forward to the same port.
+pub(super) fn forward_local_port(port: u16) -> u16 {
+    match port {
+        0 => 8080,
+        1..=1023 => port + 18000,
+        _ => port,
+    }
+}
+
 /// The path suffix that selects the console's API-backed view.
-fn api_suffix_path(api: bool) -> &'static str {
+pub(super) fn api_suffix_path(api: bool) -> &'static str {
     if api {
         "/?api=1"
     } else {
@@ -5501,11 +6357,7 @@ fn resolve_service_endpoint(svc_json: &str, host: &str, api: bool) -> ServiceEnd
             None => ServiceEndpoint::UnassignedNodePort,
         },
         Some((_, _, port)) => ServiceEndpoint::PortForwardHint {
-            local: match port {
-                0 => 8080,
-                1..=1023 => port + 18000,
-                _ => port,
-            },
+            local: forward_local_port(port),
             port,
         },
         None => ServiceEndpoint::Unreadable,
@@ -5637,7 +6489,11 @@ fn service_surface(
 }
 
 /// Fetch one release service's JSON, or None when kubectl cannot read it.
-async fn fetch_service(o: &CommonOpts, fullname: &ReleaseFullname, suffix: &str) -> Option<String> {
+pub(super) async fn fetch_service(
+    o: &CommonOpts,
+    fullname: &ReleaseFullname,
+    suffix: &str,
+) -> Option<String> {
     match run_capture(&svc_cmd(o, fullname, suffix)).await {
         Ok((true, out, _)) => Some(out),
         _ => None,
@@ -5899,6 +6755,7 @@ mod tests {
                 phase: "Terminating".into(),
                 conditions: "NamespaceFinalizersRemaining=True".into(),
                 objects: "ConfigMap (1): hold".into(),
+                controller_owned: false,
             }],
             resume,
         );
@@ -5912,6 +6769,343 @@ mod tests {
         assert!(message.contains("hold"), "{message}");
         assert!(message.contains("--timeout=300s"), "{message}");
         assert!(!message.contains("finalizer removed"), "{message}");
+    }
+
+    // #5735: the extension classifier accepts only the residue the namespace
+    // controller removes itself. Names are anonymized from the release-QA shape.
+    #[test]
+    fn controller_owned_residue_only_accepts_the_observed_shape_and_rejects_holds() {
+        let conditions = "NamespaceDeletionDiscoveryFailure=False, NamespaceDeletionGroupVersionParsingFailure=False, NamespaceDeletionContentFailure=False, NamespaceContentRemaining=False, NamespaceFinalizersRemaining=False";
+        let observed = [
+            ("ConfigMap", "kube-root-ca.crt"),
+            ("EndpointSlice", "svc-a"),
+            ("Endpoints", "svc-a"),
+            ("Event", "evt-a"),
+        ];
+        assert!(controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &observed,
+            true
+        ));
+        assert!(controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &[],
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &[("Pod", "web")],
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &[("PersistentVolumeClaim", "data")],
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &[("ConfigMap", "hold")],
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            "NamespaceDeletionContentFailure=True",
+            &observed,
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            "NamespaceFinalizersRemaining=True",
+            &observed,
+            true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Active", conditions, &observed, true
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            conditions,
+            &observed,
+            false
+        ));
+        assert!(!controller_owned_residue_only(
+            "Terminating",
+            "NamespaceFinalizersRemaining=Yes",
+            &observed,
+            true
+        ));
+        assert!(controller_owned_residue_only(
+            "Terminating",
+            "NamespaceFinalizersRemaining=Unknown",
+            &[],
+            true
+        ));
+    }
+
+    // #5735: admission matches built-in API identities and rejects inventory
+    // that omits a field, lies about its namespace, or uses a condition status
+    // outside the Kubernetes enum. A custom group cannot qualify by copying a
+    // built-in kind string. A poll reads membership without phase or conditions.
+    #[test]
+    fn controller_owned_residue_rejects_custom_groups_and_masked_fields() {
+        assert_eq!(
+            built_in_controller_identity("events"),
+            Some(("v1", "Event"))
+        );
+        assert_eq!(
+            built_in_controller_identity("events.events.k8s.io"),
+            Some(("events.k8s.io/v1", "Event"))
+        );
+        assert_eq!(
+            built_in_controller_identity("endpoints"),
+            Some(("v1", "Endpoints"))
+        );
+        assert_eq!(
+            built_in_controller_identity("endpointslices.discovery.k8s.io"),
+            Some(("discovery.k8s.io/v1", "EndpointSlice"))
+        );
+        assert_eq!(
+            built_in_controller_identity("configmaps"),
+            Some(("v1", "ConfigMap"))
+        );
+        assert_eq!(
+            built_in_controller_identity("endpointslices"),
+            Some(("discovery.k8s.io/v1", "EndpointSlice"))
+        );
+        assert_eq!(built_in_controller_identity("events.example.com"), None);
+        assert_eq!(built_in_controller_identity("widgets.example.com"), None);
+        assert_eq!(built_in_controller_identity("pods"), None);
+
+        let event = r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#;
+        assert_eq!(
+            parse_namespace_inventory(event, "agent-ns", "events").expect("core Event"),
+            vec![("Event".to_string(), "evt-a".to_string())]
+        );
+        assert!(parse_namespace_inventory(event, "other-ns", "events").is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"example.com/v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#,
+            "agent-ns",
+            "events",
+        )
+        .is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#,
+            "agent-ns",
+            "events",
+        )
+        .is_err());
+        assert_eq!(
+            parse_namespace_inventory(
+                r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#,
+                "agent-ns",
+                "events.events.k8s.io",
+            )
+            .expect("events.k8s.io Event"),
+            vec![("Event".to_string(), "evt-a".to_string())]
+        );
+        assert_eq!(
+            parse_namespace_inventory(
+                r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"discovery.k8s.io/v1","kind":"EndpointSlice","metadata":{"name":"svc-a","namespace":"agent-ns"}}]}"#,
+                "agent-ns",
+                "endpointslices",
+            )
+            .expect("EndpointSlice"),
+            vec![("EndpointSlice".to_string(), "svc-a".to_string())]
+        );
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"web","namespace":"agent-ns"}}]}"#,
+            "other-ns",
+            "pods",
+        )
+        .is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"kind":"Event","metadata":{"name":"evt-a","namespace":"agent-ns"}}]}"#,
+            "agent-ns",
+            "events",
+        )
+        .is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"kind":"List","items":[{"kind":"Event"}]}"#,
+            "agent-ns",
+            "events",
+        )
+        .is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"PodList","items":[]}"#,
+            "agent-ns",
+            "pods",
+        )
+        .is_err());
+        assert!(parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":["evt-a"]}"#,
+            "agent-ns",
+            "events",
+        )
+        .is_err());
+        let custom = parse_namespace_inventory(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"example.com/v1","kind":"Event","metadata":{"name":"custom-evt","namespace":"agent-ns"}}]}"#,
+            "agent-ns",
+            "widgets.example.com",
+        )
+        .expect("a custom object is still named");
+        assert_eq!(
+            custom,
+            vec![("Event".to_string(), "custom-evt".to_string())]
+        );
+        assert!(built_in_controller_identity("widgets.example.com").is_none());
+
+        assert!(parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns"},"status":{"conditions":[]}}]}"#
+        )
+        .is_err());
+        assert!(parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceFinalizersRemaining"}]}}]}"#
+        )
+        .is_err());
+        assert!(parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns"},"status":{"phase":"Terminating","conditions":[{"type":"NamespaceFinalizersRemaining","status":"Yes"}]}}]}"#
+        )
+        .is_err());
+        assert!(parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns"},"status":{"phase":"Terminating"}}]}"#
+        )
+        .is_err());
+        let empty_conditions = parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"agent-ns"},"status":{"phase":"Terminating","conditions":[]}}]}"#,
+        )
+        .expect("an empty condition array is readable");
+        assert_eq!(empty_conditions[0].conditions, "none");
+        let membership = parse_owned_namespace_membership(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"renamed-ns","phase":"Active"}}]}"#,
+        )
+        .expect("a poll does not need a phase or conditions");
+        assert_eq!(membership, vec!["renamed-ns".to_string()]);
+        assert!(parse_owned_namespace_list(
+            r#"{"apiVersion":"v1","kind":"List","items":[{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"renamed-ns"}}]}"#
+        )
+        .is_err());
+        assert!(parse_namespaced_resources("events\nwidgets.example.com\n").is_ok());
+        assert!(parse_namespaced_resources("not a resource\n").is_err());
+        assert!(parse_namespaced_resources("\n").is_err());
+    }
+
+    fn sample_namespace_wait(name: &str) -> OwnedNamespaceWait {
+        OwnedNamespaceWait {
+            name: name.to_string(),
+            phase: "Terminating".to_string(),
+            conditions: "none".to_string(),
+            objects: "Event (1): evt-a".to_string(),
+            controller_owned: true,
+        }
+    }
+
+    // The post-timeout deadline stays closed at an equal instant. A late empty
+    // admission is not Ready, and a late poll does not succeed or replace the
+    // set that was accepted while the deadline was open.
+    #[test]
+    fn late_namespace_evidence_does_not_admit_or_replace_the_set() {
+        let now = tokio::time::Instant::now();
+        let open = now + std::time::Duration::from_nanos(1);
+        assert!(!post_timeout_open(now, now));
+        assert!(post_timeout_open(now, open));
+
+        let late_empty = finish_diagnosis(Diagnosis::Ready(Vec::new()), now, now);
+        assert!(
+            matches!(late_empty, Diagnosis::Unreadable { rows } if rows.is_empty()),
+            "a late empty admission must not be Ready"
+        );
+        let open_empty = finish_diagnosis(Diagnosis::Ready(Vec::new()), now, open);
+        assert!(matches!(
+            open_empty,
+            Diagnosis::Ready(rows) if rows.is_empty()
+        ));
+
+        let late_ready = finish_diagnosis(
+            Diagnosis::Ready(vec![sample_namespace_wait("agent-ns")]),
+            now,
+            now,
+        );
+        match late_ready {
+            Diagnosis::Unreadable { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].name, "agent-ns");
+            }
+            Diagnosis::Ready(_) => panic!("a late qualifying admission must not stay Ready"),
+        }
+
+        let late_empty_poll = accept_poll_membership(
+            vec![sample_namespace_wait("agent-ns")],
+            Some(Vec::new()),
+            now,
+            now,
+            now,
+        );
+        match late_empty_poll {
+            PollStep::Expired { rows } => assert_eq!(rows[0].name, "agent-ns"),
+            PollStep::Removed { .. } => panic!("a late empty poll must not succeed"),
+            PollStep::Continue { .. } => panic!("a late empty poll must not be applied"),
+        }
+
+        let late_rename = accept_poll_membership(
+            vec![sample_namespace_wait("agent-ns")],
+            Some(vec!["renamed-ns".to_string()]),
+            now,
+            now,
+            now,
+        );
+        match late_rename {
+            PollStep::Expired { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].name, "agent-ns");
+            }
+            PollStep::Removed { .. } => panic!("a late membership must not succeed"),
+            PollStep::Continue { rows } => {
+                panic!("a late membership replaced the set with {}", rows[0].name)
+            }
+        }
+
+        let open_empty_poll = accept_poll_membership(
+            vec![sample_namespace_wait("agent-ns")],
+            Some(Vec::new()),
+            now,
+            open,
+            now,
+        );
+        assert!(matches!(open_empty_poll, PollStep::Removed { .. }));
+
+        let open_rename = accept_poll_membership(
+            vec![sample_namespace_wait("agent-ns")],
+            Some(vec!["renamed-ns".to_string()]),
+            now,
+            open,
+            now,
+        );
+        match open_rename {
+            PollStep::Continue { rows } => {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].name, "renamed-ns");
+            }
+            PollStep::Removed { .. } => panic!("an in-deadline rename is not removal"),
+            PollStep::Expired { .. } => panic!("an in-deadline rename is not expiry"),
+        }
+
+        let failed = accept_poll_membership(
+            vec![sample_namespace_wait("agent-ns")],
+            None,
+            now,
+            open,
+            now,
+        );
+        match failed {
+            PollStep::Continue { rows } => assert_eq!(rows[0].name, "agent-ns"),
+            PollStep::Removed { .. } => panic!("a failed read is not an empty sweep"),
+            PollStep::Expired { .. } => panic!("a failed read inside the deadline keeps polling"),
+        }
     }
 
     // #1654 cross-release teardown scope. Two independent Curie installs on one
@@ -6803,10 +7997,11 @@ mod tests {
     fn pod_summary_does_not_panic_on_empty() {
         // No items: empty items array.
         let items: Vec<serde_json::Value> = Vec::new();
-        let (rows, ready, total, unhealthy) = collect_pod_summary(&items);
+        let (rows, ready, total, unhealthy, warnings) = collect_pod_summary(&items);
         assert!(rows.is_empty());
         assert_eq!((ready, total), (0, 0));
         assert!(unhealthy.is_empty());
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -6829,7 +8024,7 @@ mod tests {
         ]"#;
 
         let items: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
-        let (_, ready, total, unhealthy) = collect_pod_summary(&items);
+        let (_, ready, total, unhealthy, _) = collect_pod_summary(&items);
         assert_eq!((ready, total, unhealthy), (10, 10, vec![]));
     }
 
@@ -6844,7 +8039,7 @@ mod tests {
         ]"#;
 
         let items: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
-        let (rows, ready, total, unhealthy) = collect_pod_summary(&items);
+        let (rows, ready, total, unhealthy, _) = collect_pod_summary(&items);
         assert_eq!((ready, total, unhealthy), (1, 1, vec![]));
         let listed: Vec<(&str, &str)> = rows
             .iter()
@@ -6869,10 +8064,186 @@ mod tests {
         ]"#;
 
         let items: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
-        let (_, ready, total, unhealthy) = collect_pod_summary(&items);
+        let (_, ready, total, unhealthy, _) = collect_pod_summary(&items);
         assert_eq!(
             (ready, total, unhealthy),
             (2, 3, vec!["dispatcher0".to_string()])
+        );
+    }
+
+    /// #4750: a starting factory sandbox stays visible and does not fail the release.
+    #[test]
+    fn starting_sandbox_is_not_release_failure() {
+        let release = r#"[{"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}]"#;
+        let with_sandbox = r#"[
+            {"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+            {"metadata":{"name":"curie-thread-example"},"status":{"phase":"Pending"}}
+        ]"#;
+        let release_items: Vec<serde_json::Value> = serde_json::from_str(release).unwrap();
+        let sandbox_items: Vec<serde_json::Value> = serde_json::from_str(with_sandbox).unwrap();
+        let (_, base_ready, base_total, base_unhealthy, _) = collect_pod_summary(&release_items);
+        let (rows, ready, total, unhealthy, warnings) = collect_pod_summary(&sandbox_items);
+        assert!(
+            rows.iter().any(|row| row.name == "curie-thread-example"),
+            "the sandbox stays in the status table"
+        );
+        assert_eq!(
+            (ready, total, &unhealthy),
+            (base_ready, base_total, &base_unhealthy),
+            "a starting sandbox does not change ready, total, or the convergence list"
+        );
+        assert_eq!(
+            warnings,
+            vec![
+                "curie-thread-example is a runtime sandbox that is not ready (phase Pending)"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            release_healthy(rows, ready, total, unhealthy, warnings),
+            serde_json::json!(true),
+            "a release whose only not-ready pod is a Pending curie-thread- sandbox is healthy"
+        );
+
+        let stuck = r#"[
+            {"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+            {"metadata":{"name":"curie-thread-stuck"},"status":{"phase":"Pending","initContainerStatuses":[{"name":"install","ready":false,"state":{"waiting":{"reason":"ImagePullBackOff"}}}],"containerStatuses":[{"name":"sandbox","ready":false,"state":{"waiting":{"reason":"PodInitializing"}}}]}}
+        ]"#;
+        let stuck_items: Vec<serde_json::Value> = serde_json::from_str(stuck).unwrap();
+        let (_, ready, total, unhealthy, warnings) = collect_pod_summary(&stuck_items);
+        assert_eq!(
+            (ready, total, &unhealthy),
+            (base_ready, base_total, &base_unhealthy),
+            "a sandbox that cannot start stays out of ready, total, and the convergence list"
+        );
+        assert_eq!(
+            warnings,
+            vec!["curie-thread-stuck is a runtime sandbox that is not ready (phase Pending, waiting ImagePullBackOff)".to_string()]
+        );
+
+        let crash = r#"[
+            {"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+            {"metadata":{"name":"curie-thread-crash"},"status":{"phase":"Running","containerStatuses":[{"name":"sandbox","ready":false,"state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}}
+        ]"#;
+        let crash_items: Vec<serde_json::Value> = serde_json::from_str(crash).unwrap();
+        let (_, ready, total, unhealthy, warnings) = collect_pod_summary(&crash_items);
+        assert_eq!(
+            (ready, total, &unhealthy),
+            (base_ready, base_total, &base_unhealthy)
+        );
+        assert_eq!(
+            warnings,
+            vec!["curie-thread-crash is a runtime sandbox that is not ready (phase Running, waiting CrashLoopBackOff)".to_string()]
+        );
+
+        let running_sandbox = r#"[
+            {"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+            {"metadata":{"name":"curie-thread-ready"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}}
+        ]"#;
+        let running_items: Vec<serde_json::Value> = serde_json::from_str(running_sandbox).unwrap();
+        let (_, ready, total, unhealthy, warnings) = collect_pod_summary(&running_items);
+        assert_eq!(
+            (ready, total, &unhealthy),
+            (base_ready, base_total, &base_unhealthy)
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains("curie-thread-ready")),
+            "a ready sandbox is not warned as not ready: {warnings:?}"
+        );
+
+        let pending_release = r#"[
+            {"metadata":{"name":"api0"},"status":{"phase":"Running","containerStatuses":[{"ready":true}]}},
+            {"metadata":{"name":"dispatcher0"},"status":{"phase":"Pending"}}
+        ]"#;
+        let items: Vec<serde_json::Value> = serde_json::from_str(pending_release).unwrap();
+        let (rows, ready, total, unhealthy, warnings) = collect_pod_summary(&items);
+        assert_eq!((ready, total), (1, 2));
+        assert_eq!(unhealthy, vec!["dispatcher0".to_string()]);
+        let fix = status_convergence_fix(&unhealthy);
+        assert!(
+            fix.contains("inspect the unhealthy rollout reasons"),
+            "{fix}"
+        );
+        assert!(fix.contains("curie cluster up"), "{fix}");
+        assert_eq!(
+            release_healthy(rows, ready, total, unhealthy, warnings),
+            serde_json::json!(false),
+            "a Pending release pod leaves healthy false"
+        );
+    }
+
+    /// Healthy is the value `status` reads at `ClusterStatusOutput::to_json`.
+    /// Delivery is not degraded, so the result is the tally alone.
+    fn release_healthy(
+        pods: Vec<PodRow>,
+        ready: usize,
+        total: usize,
+        unhealthy: Vec<String>,
+        warnings: Vec<String>,
+    ) -> serde_json::Value {
+        let output = ClusterStatusOutput::Status(Box::new(ClusterStatus {
+            namespace: "acme".to_string(),
+            revision: "1".to_string(),
+            release_state: "deployed".to_string(),
+            release_found: true,
+            release_missing_note: None,
+            pods,
+            ready,
+            total,
+            unhealthy,
+            warnings,
+            pods_listed: true,
+            urls: Vec::new(),
+            delivery: crate::completion_outbox::Report {
+                count: 0,
+                oldest_age_s: 0.0,
+                inflight: 0,
+                retry: 0,
+                terminal: 0,
+                state: crate::completion_outbox::State::Empty,
+                degraded: false,
+                detail: String::new(),
+            },
+            upgrade: crate::ops::upgrade::UpgradeStatusView::idle(None),
+            credentials: Vec::new(),
+            factory_model_auth_mode: None,
+        }));
+        crate::ui::CliOutput::to_json(&output)["healthy"].clone()
+    }
+
+    /// #4750: a rejected static token is repaired by the Secret merge patch.
+    #[test]
+    fn authentication_rejected_fix_is_the_token_patch() {
+        let reasons =
+            vec!["credential tracker example (static_token): authentication rejected".to_string()];
+        let fix = status_convergence_fix(&reasons);
+        assert!(
+            fix.contains("docs/guides/dark-factory-quickstart.md#replace-a-static-token"),
+            "{fix}"
+        );
+        assert!(fix.contains("curie cluster status"), "{fix}");
+        assert!(!fix.contains("curie cluster up"), "{fix}");
+
+        let rollout = status_convergence_fix(&["dispatcher0".to_string()]);
+        assert!(
+            rollout.contains("inspect the unhealthy rollout reasons"),
+            "{rollout}"
+        );
+        assert!(rollout.contains("curie cluster up"), "{rollout}");
+        assert!(!rollout.contains("replace-a-static-token"), "{rollout}");
+
+        let both = status_convergence_fix(&[
+            "credential tracker example (static_token): authentication rejected".to_string(),
+            "dispatcher0".to_string(),
+        ]);
+        let token_at = both.find("replace-a-static-token").expect(&both);
+        let rollout_at = both.find("curie cluster up").expect(&both);
+        assert!(token_at < rollout_at, "{both}");
+        assert!(
+            both.contains("`curie cluster status`; inspect the unhealthy rollout reasons"),
+            "{both}"
         );
     }
 
@@ -7520,5 +8891,156 @@ mod tests {
                 .any(|l| l.contains("get svc curie-langfuse-web")),
             "{lines:?}"
         );
+    }
+
+    fn model_auth_mode_status(mode: Option<String>) -> ClusterStatusOutput {
+        ClusterStatusOutput::Status(Box::new(ClusterStatus {
+            namespace: "acme".to_string(),
+            revision: "1".to_string(),
+            release_state: "deployed".to_string(),
+            release_found: true,
+            release_missing_note: None,
+            pods: Vec::new(),
+            ready: 0,
+            total: 0,
+            unhealthy: Vec::new(),
+            warnings: Vec::new(),
+            pods_listed: true,
+            urls: Vec::new(),
+            delivery: crate::completion_outbox::Report::unknown(),
+            upgrade: crate::ops::upgrade::UpgradeStatusView::idle(None),
+            credentials: Vec::new(),
+            factory_model_auth_mode: mode,
+        }))
+    }
+
+    #[test]
+    fn model_auth_mode_status_reads_the_computed_chart_value() {
+        for mode in ["service", "personal"] {
+            let computed = serde_json::json!({"factory": {"modelAuthMode": mode}});
+            let read = factory_model_auth_mode(Some(&computed));
+            assert_eq!(read.as_deref(), Some(mode));
+            let json = crate::ui::CliOutput::to_json(&model_auth_mode_status(read.clone()));
+            assert_eq!(json["factory_model_auth_mode"], mode, "{json}");
+            assert_eq!(
+                factory_model_auth_mode_line(read.as_deref()),
+                format!("factory model auth mode: {mode}")
+            );
+        }
+    }
+
+    #[test]
+    fn model_auth_mode_status_is_null_without_computed_values() {
+        let read = factory_model_auth_mode(None);
+        assert_eq!(read, None);
+        let json = crate::ui::CliOutput::to_json(&model_auth_mode_status(read.clone()));
+        assert!(
+            json.get("factory_model_auth_mode")
+                .is_some_and(serde_json::Value::is_null),
+            "{json}"
+        );
+        assert_eq!(
+            factory_model_auth_mode_line(read.as_deref()),
+            "factory model auth mode: unknown (not readable from the computed release values)"
+        );
+    }
+
+    /// A release upgraded with --reuse-values from a chart without the key
+    /// still runs whatever its retained raw extraEnv entry says.
+    #[test]
+    fn model_auth_mode_status_reads_a_retained_raw_entry_without_the_key() {
+        for (pointer, mode) in [
+            ("api", "personal"),
+            ("worker", "personal"),
+            ("worker", "service"),
+        ] {
+            let computed = serde_json::json!({
+                "factory": {"enabled": true},
+                pointer: {"extraEnv": [
+                    {"name": "ACME_EXTENSION", "value": "1"},
+                    {"name": "FACTORY_MODEL_AUTH_MODE", "value": mode},
+                ]},
+            });
+            let read = factory_model_auth_mode(Some(&computed));
+            assert_eq!(read.as_deref(), Some(mode), "{computed}");
+            let json = crate::ui::CliOutput::to_json(&model_auth_mode_status(read.clone()));
+            assert_eq!(json["factory_model_auth_mode"], mode, "{json}");
+            assert_eq!(
+                factory_model_auth_mode_line(read.as_deref()),
+                format!("factory model auth mode: {mode}")
+            );
+        }
+    }
+
+    /// Without the key or a raw entry, the chart template renders service.
+    #[test]
+    fn model_auth_mode_status_defaults_to_service_without_the_key() {
+        for computed in [
+            serde_json::json!({}),
+            serde_json::json!({"factory": {}}),
+            serde_json::json!({"api": {"extraEnv": [{"name": "ACME_EXTENSION", "value": "1"}]}}),
+        ] {
+            let read = factory_model_auth_mode(Some(&computed));
+            assert_eq!(read.as_deref(), Some("service"), "{computed}");
+            let json = crate::ui::CliOutput::to_json(&model_auth_mode_status(read.clone()));
+            assert_eq!(json["factory_model_auth_mode"], "service", "{json}");
+            assert_eq!(
+                factory_model_auth_mode_line(read.as_deref()),
+                "factory model auth mode: service"
+            );
+        }
+    }
+
+    /// The API reads its settings case-insensitively, so a retained entry
+    /// counts under any case of the name.
+    #[test]
+    fn model_auth_mode_status_reads_a_case_variant_raw_entry() {
+        let lower_case = serde_json::json!({
+            "api": {"extraEnv": [{"name": "factory_model_auth_mode", "value": "personal"}]},
+        });
+        assert_eq!(
+            factory_model_auth_mode(Some(&lower_case)).as_deref(),
+            Some("personal")
+        );
+        let agree = serde_json::json!({
+            "api": {"extraEnv": [{"name": "Factory_Model_Auth_Mode", "value": "personal"}]},
+            "worker": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "personal"}]},
+        });
+        assert_eq!(
+            factory_model_auth_mode(Some(&agree)).as_deref(),
+            Some("personal")
+        );
+    }
+
+    /// Retained API and worker literals that disagree mean no single mode runs.
+    #[test]
+    fn model_auth_mode_status_is_null_when_raw_entries_disagree() {
+        let disagree = serde_json::json!({
+            "api": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "personal"}]},
+            "worker": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "service"}]},
+        });
+        assert_eq!(factory_model_auth_mode(Some(&disagree)), None);
+        let reversed = serde_json::json!({
+            "api": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "service"}]},
+            "worker": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "personal"}]},
+        });
+        assert_eq!(factory_model_auth_mode(Some(&reversed)), None);
+    }
+
+    /// The chart value wins over a retained raw entry once both exist.
+    #[test]
+    fn model_auth_mode_status_prefers_the_chart_value_over_a_raw_entry() {
+        let computed = serde_json::json!({
+            "factory": {"modelAuthMode": "personal"},
+            "worker": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "service"}]},
+        });
+        assert_eq!(
+            factory_model_auth_mode(Some(&computed)).as_deref(),
+            Some("personal")
+        );
+        let unreadable = serde_json::json!({
+            "worker": {"extraEnv": [{"name": "FACTORY_MODEL_AUTH_MODE", "value": "Personal"}]},
+        });
+        assert_eq!(factory_model_auth_mode(Some(&unreadable)), None);
     }
 }

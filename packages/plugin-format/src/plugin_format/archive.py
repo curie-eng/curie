@@ -36,10 +36,16 @@ objects are built or the bomb's body is decompressed.
 """
 
 import io
+import os
+import shutil
 import stat
 import tarfile
+import tempfile
 import zipfile
+import zlib
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 
 from .manifest import resolve_manifest
 
@@ -285,20 +291,21 @@ def _prescan_zip(
     return total
 
 
-def _prescan_tar(
+def _iter_checked_tar_members(
     tf: tarfile.TarFile,
     *,
+    archive_bytes: int | None,
     max_uncompressed_bytes: int,
+    max_compression_ratio: float | None,
     max_members: int,
-) -> int:
-    """Reject unsafe entries; return the total declared uncompressed size.
+) -> Iterator[tarfile.TarInfo]:
+    """Yield tar members one header at a time after enforcing safety and size bounds.
 
-    Iterates the tar as a STREAM (``for m in tf``, one member header at a time)
-    rather than ``getmembers()``, which for a ``.tar.gz`` would decompress the
-    whole stream to walk every header up front. Combined with the incremental
-    member-count and size caps, a many-member archive stops at the cap and a
-    declared-huge member (a gzip decompression bomb) trips the size cap BEFORE
-    the pre-scan advances past its header and decompresses its body (#815)."""
+    Iterates the tar as a stream (``for m in tf``) rather than calling
+    ``getmembers()`` so a many-member archive stops at the cap and a declared
+    huge or bomb-shaped member trips the size or ratio check before its body is
+    decompressed (#815).
+    """
     total = 0
     count = 0
     for m in tf:
@@ -311,7 +318,66 @@ def _prescan_tar(
             raise UnsupportedArchive(f"special entry not allowed in archive: {m.name}")
         total += m.size
         _reject_over_size(total, max_uncompressed_bytes)
+        if archive_bytes is not None and max_compression_ratio is not None:
+            _check_bounds(total, archive_bytes, max_uncompressed_bytes, max_compression_ratio)
+        yield m
+    if archive_bytes is not None and max_compression_ratio is not None:
+        _check_bounds(total, archive_bytes, max_uncompressed_bytes, max_compression_ratio)
+
+
+def _prescan_tar(
+    tf: tarfile.TarFile,
+    *,
+    max_uncompressed_bytes: int,
+    max_members: int,
+) -> int:
+    """Reject unsafe entries; return the total declared uncompressed size."""
+    total = 0
+    for m in _iter_checked_tar_members(
+        tf,
+        archive_bytes=None,
+        max_uncompressed_bytes=max_uncompressed_bytes,
+        max_compression_ratio=None,
+        max_members=max_members,
+    ):
+        total += m.size
     return total
+
+
+def _rmtree_force(path: Path) -> None:
+    if not path.exists():
+        return
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+
+    def _on_exc(func: Callable[..., Any], target: str, _exc: BaseException) -> None:
+        parent = os.path.dirname(target)
+        for p in (parent, target):
+            try:
+                os.chmod(p, 0o700)
+            except OSError:
+                pass
+        func(target)
+
+    shutil.rmtree(path, onexc=_on_exc)
+
+
+def _move_entry(src: Path, dst: Path) -> None:
+    if not dst.exists() and not dst.is_symlink():
+        os.rename(src, dst)
+        return
+    if src.is_dir() and not src.is_symlink() and dst.is_dir() and not dst.is_symlink():
+        try:
+            os.chmod(src, src.stat().st_mode | 0o700)
+        except OSError:
+            pass
+        for child in list(src.iterdir()):
+            _move_entry(child, dst / child.name)
+        src.rmdir()
+        return
+    os.replace(src, dst)
 
 
 def _extract_zip(
@@ -340,11 +406,50 @@ def _extract_tar(
     max_compression_ratio: float,
     max_members: int,
 ) -> None:
-    total = _prescan_tar(tf, max_uncompressed_bytes=max_uncompressed_bytes, max_members=max_members)
-    _check_bounds(total, archive_bytes, max_uncompressed_bytes, max_compression_ratio)
-    # filter="data" (py3.12+) is the traversal/special-file backstop; the
-    # pre-scan above is the primary gate and makes "no links at all" explicit.
-    tf.extractall(dest, filter="data")
+    # Stage extraction in a temporary directory on the same filesystem so any
+    # failure leaves dest untouched while still decompressing the tar stream in
+    # a single forward pass.
+    dest_existed = dest.exists()
+    if dest_existed:
+        staging = Path(tempfile.mkdtemp(prefix=".curie-extract-", dir=dest))
+    elif dest.parent.is_dir():
+        staging = Path(tempfile.mkdtemp(prefix=f".{dest.name}.extract-", dir=dest.parent))
+    else:
+        staging = Path(tempfile.mkdtemp(prefix="curie-extract-"))
+
+    try:
+        # filter="data" (py3.12+) is the traversal/special-file backstop; the
+        # streaming member gate makes "no links at all" explicit and enforces
+        # size, ratio, and member-count caps before each member body is read.
+        tf.extractall(
+            staging,
+            members=_iter_checked_tar_members(
+                tf,
+                archive_bytes=archive_bytes,
+                max_uncompressed_bytes=max_uncompressed_bytes,
+                max_compression_ratio=max_compression_ratio,
+                max_members=max_members,
+            ),
+            filter="data",
+        )
+        if dest_existed:
+            # Ensure staging is writable before moving its entries out in case
+            # the archive carried a read-only `.` directory entry.
+            try:
+                os.chmod(staging, staging.stat().st_mode | 0o700)
+            except OSError:
+                pass
+            for entry in list(staging.iterdir()):
+                _move_entry(entry, dest / entry.name)
+            staging.rmdir()
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(staging, dest)
+            except OSError:
+                shutil.move(str(staging), str(dest))
+    finally:
+        _rmtree_force(staging)
 
 
 def safe_extract(
@@ -382,7 +487,7 @@ def safe_extract(
                     max_members,
                 )
             return
-        except tarfile.TarError:
+        except (tarfile.TarError, EOFError, zlib.error):
             continue
     raise UnsupportedArchive("data is not a recognized zip or tar(.gz) archive")
 
@@ -431,7 +536,7 @@ def check_archive_bounds(
                 )
             _check_bounds(total, len(data), max_uncompressed_bytes, max_compression_ratio)
             return
-        except tarfile.TarError:
+        except (tarfile.TarError, EOFError, zlib.error):
             continue
     raise UnsupportedArchive("data is not a recognized zip or tar(.gz) archive")
 

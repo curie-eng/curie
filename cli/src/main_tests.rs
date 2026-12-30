@@ -983,25 +983,47 @@ fn dev_subcommands_parse() {
             _ => panic!("dev oidc-e2e parsed as another command"),
         }
     }
-    let cli = try_parse_from(["curie", "dev", "chart-runtime-e2e"])
-        .expect("dev chart-runtime-e2e should parse");
-    assert!(matches!(
-        cli.command,
+    let cli = try_parse_from([
+        "curie",
+        "dev",
+        "identity-e2e",
+        "--",
+        "observe",
+        "--context",
+        "kind-x",
+        "--agent",
+        "a",
+    ])
+    .expect("dev identity-e2e should pass its action and flags through");
+    match cli.command {
         Some(Command::Dev {
-            action: DevAction::ChartRuntimeE2e { force: false }
-        })
-    ));
-    // The script's context guard names `--force` as its only override, so the
-    // flag has to survive the `curie dev` hop or the guard is unoverridable
-    // through the documented entry point.
-    let cli = try_parse_from(["curie", "dev", "chart-runtime-e2e", "--force"])
-        .expect("dev chart-runtime-e2e --force should parse");
-    assert!(matches!(
-        cli.command,
-        Some(Command::Dev {
-            action: DevAction::ChartRuntimeE2e { force: true }
-        })
-    ));
+            action: DevAction::IdentityE2e { args },
+        }) => assert_eq!(args, ["observe", "--context", "kind-x", "--agent", "a"]),
+        _ => panic!("dev identity-e2e parsed as another command"),
+    }
+    assert!(try_parse_from(["curie", "dev", "identity-e2e"]).is_err());
+    let context = "scratch-cluster";
+    assert!(try_parse_from(["curie", "dev", "chart-runtime-e2e"]).is_err());
+    for force in [false, true] {
+        let mut args = vec!["curie", "dev", "chart-runtime-e2e", "--context", context];
+        if force {
+            args.push("--force");
+        }
+        let cli = try_parse_from(args).expect("explicit chart context should parse");
+        match cli.command {
+            Some(Command::Dev {
+                action:
+                    DevAction::ChartRuntimeE2e {
+                        context: parsed,
+                        force: parsed_force,
+                    },
+            }) => {
+                assert_eq!(parsed, context);
+                assert_eq!(parsed_force, force);
+            }
+            _ => panic!("expected chart-runtime-e2e"),
+        }
+    }
     let cli =
         try_parse_from(["curie", "dev", "restore-drill"]).expect("dev restore-drill should parse");
     assert!(matches!(
@@ -1054,6 +1076,8 @@ fn dev_subcommands_parse() {
         "worker-death",
         "--bound-seconds",
         "120",
+        "--context",
+        context,
         "--force",
     ])
     .expect("dev recovery-drill flags should parse");
@@ -1064,12 +1088,14 @@ fn dev_subcommands_parse() {
                     surface,
                     scenario,
                     bound_seconds,
+                    context: parsed_context,
                     force,
                 },
         }) => {
             assert_eq!(surface, "cluster");
             assert_eq!(scenario, "worker-death");
             assert_eq!(bound_seconds, 120);
+            assert_eq!(parsed_context.as_deref(), Some(context));
             assert!(force);
         }
         _ => panic!("expected recovery-drill"),
@@ -1763,6 +1789,38 @@ fn local_up_parses_minimal_flag() {
         Some(Command::Local {
             action: LocalAction::Up { minimal, .. },
         }) => assert!(minimal),
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
+fn local_up_parses_observability_flag() {
+    let cli = try_parse_from(["curie", "local", "up", "--observability"])
+        .expect("local up --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action: LocalAction::Up { observability, .. },
+        }) => assert!(observability),
+        _ => panic!("expected local up command"),
+    }
+}
+
+#[test]
+fn local_up_allows_minimal_with_observability() {
+    let cli = try_parse_from(["curie", "local", "up", "--minimal", "--observability"])
+        .expect("local up --minimal --observability should parse");
+    match cli.command {
+        Some(Command::Local {
+            action:
+                LocalAction::Up {
+                    minimal,
+                    observability,
+                    ..
+                },
+        }) => {
+            assert!(minimal);
+            assert!(observability);
+        }
         _ => panic!("expected local up command"),
     }
 }
@@ -2544,7 +2602,12 @@ fn quickstart_multi_repo_clap_splits_a_comma_list() {
         repos(&["curie", "factory", "quickstart", "--repo", "a/x"]),
         vec!["a/x".to_string()]
     );
+    assert_eq!(
+        repos(&["curie", "software", "quickstart", "--repo", "a/x"]),
+        vec!["a/x".to_string()]
+    );
     assert!(try_parse_from(["curie", "factory", "quickstart"]).is_err());
+    assert!(try_parse_from(["curie", "software", "quickstart"]).is_err());
 }
 
 #[test]
@@ -2659,4 +2722,175 @@ fn build_plugin_dir_registry_still_parses() {
         try_parse_from(["curie", "build", "--registry", "r"]).is_err(),
         "--registry alone still needs a build input"
     );
+}
+
+#[test]
+fn cluster_factory_model_auth_mode_takes_service_or_personal_only() {
+    for mode in ["service", "personal"] {
+        assert!(
+            try_parse_from([
+                "curie",
+                "cluster",
+                "factory",
+                "--model-auth-mode",
+                mode,
+                "--dry-run"
+            ])
+            .is_ok(),
+            "{mode}"
+        );
+    }
+    let error = try_parse_from([
+        "curie",
+        "cluster",
+        "factory",
+        "--model-auth-mode",
+        "shared",
+        "--dry-run",
+    ])
+    .err()
+    .expect("an unknown mode must not parse");
+    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+}
+
+#[test]
+fn cluster_factory_model_auth_mode_conflicts_with_disable_and_repository_updates() {
+    for extra in [
+        vec!["--disable"],
+        vec!["--repo-docker", "acme/bot"],
+        vec![
+            "--repo-runner",
+            "acme/bot=bot.yaml",
+            "--registry",
+            "ghcr.io/acme",
+        ],
+    ] {
+        let mut argv = vec![
+            "curie",
+            "cluster",
+            "factory",
+            "--model-auth-mode",
+            "personal",
+            "--dry-run",
+        ];
+        argv.extend(extra.iter().copied());
+        let error = try_parse_from(argv.clone())
+            .err()
+            .unwrap_or_else(|| panic!("{argv:?} must not parse"));
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{argv:?}"
+        );
+    }
+}
+
+#[test]
+fn cluster_up_no_observability_flag_parses_and_defaults_false() {
+    let default_cli =
+        try_parse_from(["curie", "cluster", "up"]).expect("cluster up without flags should parse");
+    match default_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(!no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+
+    let lite_cli = try_parse_from(["curie", "cluster", "up", "--no-observability"])
+        .expect("cluster up --no-observability should parse");
+    match lite_cli.command {
+        Some(Command::Cluster {
+            action: ClusterAction::Up {
+                no_observability, ..
+            },
+            ..
+        }) => assert!(no_observability),
+        _ => panic!("expected ClusterAction::Up"),
+    }
+}
+
+#[test]
+fn cluster_up_no_observability_sets_cover_full_observability_stack() {
+    assert_eq!(
+        crate::dispatch::NO_OBSERVABILITY_SETS,
+        [
+            "langfuse.deploy=false",
+            "langfuse.disabled=true",
+            "clickhouse.deploy=false",
+            "otelCollector.deploy=false",
+            "otelCollector.telemetryDisabled=true",
+        ]
+    );
+}
+
+#[test]
+fn factory_quickstart_cluster_provider_flag_parses_and_defaults_none() {
+    use curie::factory_quickstart::ClusterProvider;
+
+    let parse = |argv: &[&str]| {
+        let owned: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        match try_parse_from(owned).expect("should parse").command {
+            Some(Command::Factory {
+                action:
+                    FactoryAction::Quickstart {
+                        cluster_provider, ..
+                    },
+            }) => cluster_provider,
+            _ => panic!("expected FactoryAction::Quickstart"),
+        }
+    };
+
+    assert_eq!(
+        parse(&["curie", "factory", "quickstart", "--repo", "acme/widgets"]),
+        None
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "k3s",
+        ]),
+        Some(ClusterProvider::K3s)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "k3d",
+        ]),
+        Some(ClusterProvider::K3d)
+    );
+    assert_eq!(
+        parse(&[
+            "curie",
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "kind",
+        ]),
+        Some(ClusterProvider::Kind)
+    );
+    assert!(try_parse_from([
+        "curie",
+        "factory",
+        "quickstart",
+        "--repo",
+        "acme/widgets",
+        "--cluster-provider",
+        "minikube",
+    ])
+    .is_err());
 }

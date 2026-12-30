@@ -424,7 +424,11 @@ pub struct FakeUpgradeHost {
     runner_layers: RunnerLayerPlan,
     template_images: Option<ObservedTemplates>,
     apply_error: Option<String>,
+    prepare_templates_error: Option<String>,
+    reconcile_templates_error: Option<String>,
     applied: bool,
+    /// The cluster-changing steps Apply reached, in the order it ran them.
+    pub apply_steps: Vec<&'static str>,
     /// Agents whose claims Apply retired (#3422), in retirement order.
     pub retired_claims: Vec<String>,
     pub drain_calls: u32,
@@ -451,7 +455,10 @@ impl FakeUpgradeHost {
             runner_layers: RunnerLayerPlan::default(),
             template_images: None,
             apply_error: None,
+            prepare_templates_error: None,
+            reconcile_templates_error: None,
             applied: false,
+            apply_steps: Vec::new(),
             retired_claims: Vec::new(),
             drain_calls: 0,
             mutate_calls: 0,
@@ -562,6 +569,18 @@ impl FakeUpgradeHost {
         self
     }
 
+    /// Preparing the deployed runner templates ahead of Helm returns this error.
+    pub fn prepare_templates_error(mut self, message: &str) -> Self {
+        self.prepare_templates_error = Some(message.to_string());
+        self
+    }
+
+    /// Aligning the deployed runner templates after Helm returns this error.
+    pub fn reconcile_templates_error(mut self, message: &str) -> Self {
+        self.reconcile_templates_error = Some(message.to_string());
+        self
+    }
+
     pub fn clear_interrupt(&mut self) {
         self.interrupt_after = None;
         self.fail_at = None;
@@ -622,8 +641,16 @@ impl UpgradeDriver for FakeUpgradeHost {
         self.drain_calls += 1;
         Ok(self.in_flight.is_empty())
     }
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        self.apply_steps.push("prepare runner templates");
+        match &self.prepare_templates_error {
+            Some(message) => bail!("{message}"),
+            None => Ok(()),
+        }
+    }
     fn apply_target(&mut self, to: &str) -> Result<()> {
         self.mutate_calls += 1;
+        self.apply_steps.push("helm upgrade");
         if let Some(message) = &self.apply_error {
             bail!("{message}");
         }
@@ -631,7 +658,15 @@ impl UpgradeDriver for FakeUpgradeHost {
         self.set_current(Some(to.to_string()));
         Ok(())
     }
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
+        self.apply_steps.push("reconcile runner templates");
+        match &self.reconcile_templates_error {
+            Some(message) => bail!("{message}"),
+            None => Ok(()),
+        }
+    }
     fn retire_runner_layer_claims(&mut self) -> Result<()> {
+        self.apply_steps.push("retire runner layer claims");
         self.retired_claims
             .extend(self.runner_layers.retired_agents());
         Ok(())
@@ -766,12 +801,12 @@ fn plan_lines(
 
 /// The runner reference the upgraded release will render (#3218): the
 /// retained overlay's `agentSandbox.runner` fields over the target chart's
-/// defaults, with an empty tag meaning the target chart's appVersion, which
-/// the release train holds equal to `--to`. `None` when no image is known.
+/// defaults, with an empty tag meaning the target chart's appVersion.
+/// `None` when no image is known.
 pub(crate) fn target_runner_ref(
     chart_default: Option<&serde_json::Value>,
     overlay: &serde_json::Value,
-    to: &str,
+    app_version: Option<&str>,
 ) -> Option<String> {
     let mut runner = serde_json::Map::new();
     for source in [chart_default, Some(overlay)].into_iter().flatten() {
@@ -789,7 +824,7 @@ pub(crate) fn target_runner_ref(
         }
     }
     let values = serde_json::json!({"agentSandbox": {"runner": runner}});
-    crate::cluster_secrets::effective_runner_ref(&values, Some(to))
+    crate::cluster_secrets::effective_runner_ref(&values, app_version)
 }
 
 /// Retained repository declarations, with the indices used to replace only
@@ -1488,7 +1523,7 @@ mod fail_forward_tests {
     #[tokio::test]
     async fn upgrade_recovery_preserves_context_and_available_chart_operand() {
         let _lock = crate::PROCESS_ENV_LOCK.lock().await;
-        let _guard = ContextGuard::set(Some("acme-context"));
+        let _guard = ContextGuard::set(Some("test-context"));
         for chart in [
             UpgradeChart::AvailableLocal("charts/curie".into()),
             UpgradeChart::HelmReference("acme/curie".into()),
@@ -1498,7 +1533,7 @@ mod fail_forward_tests {
             assert_eq!(
                 recovery.command,
                 format!(
-                    "curie cluster upgrade --to 0.9.0 --release acme-bot --namespace acme-test --context acme-context --chart {}",
+                    "curie cluster upgrade --to 0.9.0 --release acme-bot --namespace acme-test --context test-context --chart {}",
                     opts.chart.operand()
                 )
             );
@@ -1509,7 +1544,7 @@ mod fail_forward_tests {
     #[tokio::test]
     async fn pending_release_recovery_preserves_context_without_chart() {
         let _lock = crate::PROCESS_ENV_LOCK.lock().await;
-        let _guard = ContextGuard::set(Some("acme-context"));
+        let _guard = ContextGuard::set(Some("test-context"));
         let opts = opts(UpgradeChart::PendingRelease {
             source_url: "https://example.com/curie-0.9.0.tgz".into(),
             cache_path: "/cache/curie-0.9.0.tgz".into(),
@@ -1517,14 +1552,14 @@ mod fail_forward_tests {
         let recovery = fail_forward_for(&opts, false, "convergence failed");
         assert_eq!(
             recovery.command,
-            "curie cluster upgrade --to 0.9.0 --release acme-bot --namespace acme-test --context acme-context"
+            "curie cluster upgrade --to 0.9.0 --release acme-bot --namespace acme-test --context test-context"
         );
     }
 
     #[tokio::test]
     async fn rollback_recovery_preserves_context_without_chart() {
         let _lock = crate::PROCESS_ENV_LOCK.lock().await;
-        let _guard = ContextGuard::set(Some("acme-context"));
+        let _guard = ContextGuard::set(Some("test-context"));
         let recovery = fail_forward_for(
             &opts(UpgradeChart::AvailableLocal("charts/curie".into())),
             true,
@@ -1532,7 +1567,7 @@ mod fail_forward_tests {
         );
         assert_eq!(
             recovery.command,
-            "curie cluster rollback --yes --release acme-bot --namespace acme-test --context acme-context"
+            "curie cluster rollback --yes --release acme-bot --namespace acme-test --context test-context"
         );
     }
 
@@ -1594,6 +1629,19 @@ trait UpgradeDriver {
     /// Work Apply finishes before Helm runs (ADR 0216 repository runner
     /// rebuilds). A failure here leaves the release unchanged.
     fn prepare_apply(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Make every deployed runner template admissible under the target
+    /// release before Helm installs its admission policy. Helm resumes the
+    /// worker as its last step, so nothing may be left to do after it that a
+    /// claim depends on. A failure here leaves the release unchanged.
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Align every deployed runner template with the chart Helm just applied.
+    /// Runs straight after Helm and ahead of every other post-apply step, so
+    /// none of them can delay or skip it.
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
         Ok(())
     }
     /// Retire the SandboxClaims of every agent [`Self::runner_layer_plan`]
@@ -1690,13 +1738,15 @@ async fn run_lifecycle_inner<H: UpgradeDriver>(
                 && !line.starts_with("phase migrate:")
                 && !line.starts_with(REPOSITORY_RUNNER_REBUILD_PREFIX)
         });
-        plan.insert(
-            2,
-            format!(
-                "phases drain_preflight, checkpoint, migrate, apply skipped: {} is already installed and known-good, so no helm upgrade runs; converge, canary and commit re-verify it",
-                opts.to
-            ),
-        );
+        if host.validate_refusal().is_none() {
+            plan.insert(
+                2,
+                format!(
+                    "phases drain_preflight, checkpoint, migrate, apply skipped: {} is already installed and known-good, so no helm upgrade runs; converge, canary and commit re-verify it",
+                    opts.to
+                ),
+            );
+        }
     }
     // Recovery still runs when the serving version is already known good.
     // Insert it after filtering the lifecycle's same-version skipped commands.
@@ -1919,10 +1969,35 @@ fn execute_phase<H: UpgradeDriver>(
                 ));
                 return Ok(PhaseOutcome::Failed);
             }
+            if let Err(error) = host.prepare_runner_templates() {
+                record.fail_forward = Some(fail_forward_for(
+                    opts,
+                    false,
+                    &format!(
+                        "deployed runner templates could not be prepared for the target admission policy before Helm ran, so the release is unchanged; fix the cause and rerun the upgrade: {}",
+                        truncate_reason(&host.redact(&format!("{error:#}")))
+                    ),
+                ));
+                return Ok(PhaseOutcome::Failed);
+            }
             if let Err(error) = host.apply_target(&opts.to) {
                 // A Helm render or apply error used to leave the checkpoint
                 // at migrate / in_progress (#3849). Store the same terminal
                 // failure the other phases already record.
+                record.fail_forward = Some(fail_forward_for(
+                    opts,
+                    host.serving_previous(),
+                    &format!(
+                        "upgrade failed during apply: {}",
+                        truncate_reason(&host.redact(&format!("{error:#}")))
+                    ),
+                ));
+                return Ok(PhaseOutcome::Failed);
+            }
+            // Ahead of claim retirement: its deletes wait on pods, and a
+            // deployed template must not stay out of line with the applied
+            // chart behind them, or be left that way when one fails.
+            if let Err(error) = host.reconcile_runner_templates() {
                 record.fail_forward = Some(fail_forward_for(
                     opts,
                     host.serving_previous(),
@@ -2138,6 +2213,141 @@ fn create_lost_race(stderr: &str) -> bool {
         || reason.contains("object has been modified")
 }
 
+/// Attempts for one checkpoint write, including the first. A transient read
+/// consumes one attempt and does not issue another write. Pauses sit between
+/// attempts: 2s after the first transient failure, 4s after the second (#5412).
+const CHECKPOINT_WRITE_ATTEMPTS: u32 = 3;
+const CHECKPOINT_RETRY_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(4)];
+
+/// Transient apiserver and transport failures from `kubectl` (#5412 decision 1).
+/// Only the final diagnosis is classified. `was refused` is kubectl's dial
+/// wording for the same connection failure as `connection refused`.
+fn checkpoint_stderr_is_transient(stderr: &str) -> bool {
+    let reason = super::verbs::failure_reason(stderr);
+    let permanent = reason.to_ascii_lowercase();
+    if permanent.contains("conflict")
+        || permanent.contains("forbidden")
+        || permanent.contains("notfound")
+        || permanent.contains("not found")
+        || permanent.contains("test failed")
+        || permanent.contains("test operation")
+    {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "InternalError",
+        "ServiceUnavailable",
+        "the server is currently unable to handle the request",
+        "etcdserver: request timed out",
+        "the server was unable to return a response in the time allotted",
+        "connection refused",
+        "was refused",
+        "i/o timeout",
+        "unexpected EOF",
+    ];
+    PHRASES.iter().any(|phrase| reason.contains(phrase))
+}
+
+struct CheckpointFailure {
+    reason: String,
+    diagnostic: String,
+    exhausted_transient: bool,
+}
+
+enum CheckpointReread {
+    Found(CheckpointObservation),
+    Absent,
+    Transient(String),
+    Fatal(String),
+}
+
+enum CheckpointWrite {
+    /// kubectl returned the patched object.
+    Response(String),
+    /// The write's stdout was lost, but a reread shows this run's bytes.
+    Adopted(CheckpointObservation),
+    Failed(CheckpointFailure),
+}
+
+fn checkpoint_write_error(
+    prefix: &str,
+    suffix: &str,
+    failure: &CheckpointFailure,
+) -> anyhow::Error {
+    let head = if failure.exhausted_transient {
+        format!("{prefix} after {CHECKPOINT_WRITE_ATTEMPTS} attempts")
+    } else {
+        prefix.to_string()
+    };
+    anyhow::Error::msg(format!(
+        "{head}: {}; {}{suffix}",
+        failure.reason, failure.diagnostic
+    ))
+}
+
+fn manifest_images(manifest: &str, default_namespace: &str) -> Result<BTreeMap<String, String>> {
+    fn collect_container_images(
+        value: &serde_json::Value,
+        path: &str,
+        images: &mut BTreeMap<String, String>,
+    ) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                for (key, value) in fields {
+                    if matches!(key.as_str(), "containers" | "initContainers") {
+                        for container in value.as_array().into_iter().flatten() {
+                            if let (Some(name), Some(image)) =
+                                (container["name"].as_str(), container["image"].as_str())
+                            {
+                                images.insert(format!("{path}/{key}/{name}"), image.to_owned());
+                            }
+                        }
+                    } else {
+                        collect_container_images(value, &format!("{path}/{key}"), images);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (index, item) in items.iter().enumerate() {
+                    collect_container_images(item, &format!("{path}/{index}"), images);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut images = BTreeMap::new();
+    for document in serde_norway::Deserializer::from_str(manifest) {
+        let object =
+            serde_json::Value::deserialize(document).context("chart manifest is malformed")?;
+        if object
+            .pointer("/metadata/annotations/helm.sh~1hook")
+            .is_some()
+        {
+            continue;
+        }
+        let kind = object["kind"].as_str().unwrap_or("");
+        let name = object
+            .pointer("/metadata/name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let namespace = object
+            .pointer("/metadata/namespace")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(default_namespace);
+        if let Some(spec) = object.get("spec") {
+            collect_container_images(
+                spec,
+                &format!("{kind}/{namespace}/{name}/spec"),
+                &mut images,
+            );
+        }
+    }
+    if images.is_empty() {
+        bail!("cannot verify same-version chart image pins: manifest contains no container images");
+    }
+    Ok(images)
+}
+
 struct RepositoryRunnerBuild {
     binding_index: usize,
     repo_index: usize,
@@ -2166,6 +2376,8 @@ struct LiveHost {
     runner_layer_refusal: Option<String>,
     /// Why the chart cannot install `--to`, if it cannot (Ruling 2, R1).
     chart_refusal: Option<String>,
+    same_version_chart_refusal: Option<String>,
+    target_manifest: Option<String>,
     /// The redacted configuration schema plan lines (#2299, #4322).
     schema_plan: Vec<String>,
     /// Redacted schema compatibility decision (#2588).
@@ -2396,6 +2608,8 @@ impl LiveHost {
             config_refusal: None,
             runner_layer_refusal: None,
             chart_refusal: None,
+            same_version_chart_refusal: None,
+            target_manifest: None,
             schema_plan: Vec::new(),
             schema_decision: None,
             schema_refusal: None,
@@ -2562,6 +2776,203 @@ impl LiveHost {
         self.run(&cmd)
     }
 
+    fn annotation_text<'a>(observation: &'a CheckpointObservation, key: &str) -> Option<&'a str> {
+        observation
+            .annotations
+            .as_ref()
+            .and_then(|annotations| annotations.get(key))
+            .and_then(serde_json::Value::as_str)
+    }
+
+    fn holds_written_ownership(&self, observation: &CheckpointObservation) -> bool {
+        let action = self.ownership_action();
+        Self::annotation_text(observation, UPGRADE_HOLDER_ANNOTATION) == Some(self.holder.as_str())
+            && Self::annotation_text(observation, UPGRADE_ACTION_ANNOTATION)
+                == Some(action.as_str())
+    }
+
+    /// Holder, action, and record equal the bytes this run just tried to write.
+    fn intended_record_landed(&self, observation: &CheckpointObservation, record: &str) -> bool {
+        self.holds_written_ownership(observation)
+            && Self::annotation_text_record(observation) == Some(record)
+    }
+
+    fn annotation_text_record(observation: &CheckpointObservation) -> Option<&str> {
+        observation
+            .record
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+    }
+
+    /// An ownership patch or create landed when the holder is ours and the
+    /// record still equals the record observed before that write. Create
+    /// writes no record, so its expected record stays empty. This host has
+    /// not adopted the pre-write record yet (#5412).
+    fn ownership_write_landed(
+        &self,
+        observation: &CheckpointObservation,
+        expected_record: &Option<serde_json::Value>,
+    ) -> bool {
+        self.holds_written_ownership(observation) && &observation.record == expected_record
+    }
+
+    fn release_landed(&self, observation: &CheckpointObservation) -> bool {
+        let annotations = observation.annotations.as_ref();
+        let holder_gone = annotations
+            .is_none_or(|annotations| !annotations.contains_key(UPGRADE_HOLDER_ANNOTATION));
+        let action_gone = annotations
+            .is_none_or(|annotations| !annotations.contains_key(UPGRADE_ACTION_ANNOTATION));
+        holder_gone && action_gone && observation.record == self.checkpoint_record
+    }
+
+    fn reread_checkpoint(&self) -> CheckpointReread {
+        let checkpoint = checkpoint_name(&self.opts.common.release);
+        let (ok, out, err) = match self.run(&self.checkpoint_get_command()) {
+            Ok(result) => result,
+            Err(error) => return CheckpointReread::Fatal(format!("{error:#}")),
+        };
+        if !ok {
+            if checkpoint_is_absent(&err, &checkpoint) {
+                return CheckpointReread::Absent;
+            }
+            if checkpoint_stderr_is_transient(&err) {
+                return CheckpointReread::Transient(super::verbs::failure_reason(&err).to_string());
+            }
+            return CheckpointReread::Fatal(super::verbs::failure_reason(&err).to_string());
+        }
+        match parse_checkpoint_observation(&out, "upgrade checkpoint reread") {
+            Ok(observation) => CheckpointReread::Found(observation),
+            Err(error) => CheckpointReread::Fatal(format!("{error:#}")),
+        }
+    }
+
+    fn checkpoint_failure_from(
+        &self,
+        reason: &str,
+        exhausted_transient: bool,
+    ) -> CheckpointFailure {
+        CheckpointFailure {
+            reason: reason.to_string(),
+            diagnostic: self.checkpoint_diagnostic(),
+            exhausted_transient,
+        }
+    }
+
+    /// One JSON patch of the checkpoint. A transient 5xx or transport error is
+    /// ambiguous: the `test` ops make a blind retry report a false conflict if
+    /// the first write committed. Reread first. Adopt when the holder and
+    /// record match what this run wrote. Retry the same patch only after a
+    /// read shows the resourceVersion is still the one the patch tested. A
+    /// transient read is retried by itself and never authorizes another patch.
+    /// Anything else is the existing conflict (#5412).
+    fn write_checkpoint_patch(
+        &mut self,
+        patch: &serde_json::Value,
+        tested_resource_version: &str,
+        matches: impl Fn(&Self, &CheckpointObservation) -> bool,
+    ) -> Result<CheckpointWrite> {
+        let mut last_reason = String::new();
+        let mut reread_only = false;
+        let mut saw_transient = false;
+        for attempt in 1..=CHECKPOINT_WRITE_ATTEMPTS {
+            if !reread_only {
+                let (ok, out, err) = self.run_checkpoint_patch(patch)?;
+                if ok {
+                    return Ok(CheckpointWrite::Response(out));
+                }
+                let reason = super::verbs::failure_reason(&err).to_string();
+                if !checkpoint_stderr_is_transient(&err) {
+                    if saw_transient {
+                        match self.reread_checkpoint() {
+                            CheckpointReread::Found(observation) if matches(self, &observation) => {
+                                return Ok(CheckpointWrite::Adopted(observation));
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(CheckpointWrite::Failed(
+                        self.checkpoint_failure_from(&reason, false),
+                    ));
+                }
+                saw_transient = true;
+                last_reason = reason;
+            }
+            if attempt < CHECKPOINT_WRITE_ATTEMPTS {
+                std::thread::sleep(CHECKPOINT_RETRY_PAUSES[(attempt as usize) - 1]);
+            }
+            match self.reread_checkpoint() {
+                CheckpointReread::Found(observation) if matches(self, &observation) => {
+                    return Ok(CheckpointWrite::Adopted(observation));
+                }
+                CheckpointReread::Found(observation)
+                    if observation.resource_version == tested_resource_version =>
+                {
+                    reread_only = false;
+                }
+                CheckpointReread::Found(_) | CheckpointReread::Absent => {
+                    return Ok(CheckpointWrite::Failed(
+                        self.checkpoint_failure_from(&last_reason, false),
+                    ));
+                }
+                CheckpointReread::Transient(reason) => {
+                    last_reason = reason;
+                    reread_only = true;
+                }
+                CheckpointReread::Fatal(message) => {
+                    return Ok(CheckpointWrite::Failed(CheckpointFailure {
+                        reason: message,
+                        diagnostic: self.checkpoint_diagnostic(),
+                        exhausted_transient: false,
+                    }));
+                }
+            }
+        }
+        Ok(CheckpointWrite::Failed(
+            self.checkpoint_failure_from(&last_reason, true),
+        ))
+    }
+
+    fn redact_failure(&self, failure: CheckpointFailure) -> CheckpointFailure {
+        CheckpointFailure {
+            reason: self.redact(&failure.reason),
+            diagnostic: self.redact(&failure.diagnostic),
+            exhausted_transient: failure.exhausted_transient,
+        }
+    }
+
+    fn finish_checkpoint_write(
+        &self,
+        outcome: CheckpointWrite,
+        parse_as: &str,
+        parse_context: Option<&str>,
+        failure_prefix: &str,
+        failure_suffix: &str,
+        redact: bool,
+    ) -> Result<CheckpointObservation> {
+        match outcome {
+            CheckpointWrite::Response(out) => {
+                let parsed = parse_checkpoint_observation(&out, parse_as);
+                match parse_context {
+                    Some(context) => parsed.context(context.to_string()),
+                    None => parsed,
+                }
+            }
+            CheckpointWrite::Adopted(observation) => Ok(observation),
+            CheckpointWrite::Failed(failure) => {
+                let failure = if redact {
+                    self.redact_failure(failure)
+                } else {
+                    failure
+                };
+                Err(checkpoint_write_error(
+                    failure_prefix,
+                    failure_suffix,
+                    &failure,
+                ))
+            }
+        }
+    }
+
     /// Real and dry runs make the same ownership and takeover checks. This
     /// read never creates or patches the checkpoint.
     fn read_ownership(&self) -> Result<Option<CheckpointObservation>> {
@@ -2688,17 +3099,18 @@ impl LiveHost {
         let Some(observed) = self.read_ownership()? else {
             return self.create_ownership();
         };
-        if let Some(holder) = &self.opts.take_over {
+        if let Some(holder) = self.opts.take_over.clone() {
+            let tested = observed.resource_version.clone();
             let patch = serde_json::json!([
                 {
                     "op": "test",
                     "path": "/metadata/resourceVersion",
-                    "value": observed.resource_version,
+                    "value": tested.clone(),
                 },
                 {
                     "op": "test",
                     "path": UPGRADE_HOLDER_POINTER,
-                    "value": holder,
+                    "value": holder.clone(),
                 },
                 {
                     "op": "replace",
@@ -2711,16 +3123,18 @@ impl LiveHost {
                     "value": self.ownership_action(),
                 },
             ]);
-            let (ok, out, err) = self.run_checkpoint_patch(&patch)?;
-            if !ok {
-                let diagnostic = self.checkpoint_diagnostic();
-                bail!(
-                    "could not take over upgrade ownership from {holder}: {}; {diagnostic}; inspect the current holder before retrying",
-                    super::verbs::failure_reason(&err)
-                );
-            }
-            let observation = parse_checkpoint_observation(&out, "upgrade ownership takeover")
-                .context("ownership may remain because the server response cannot be trusted")?;
+            let expected_record = observed.record.clone();
+            let outcome = self.write_checkpoint_patch(&patch, &tested, |host, observation| {
+                host.ownership_write_landed(observation, &expected_record)
+            })?;
+            let observation = self.finish_checkpoint_write(
+                outcome,
+                "upgrade ownership takeover",
+                Some("ownership may remain because the server response cannot be trusted"),
+                &format!("could not take over upgrade ownership from {holder}"),
+                "; inspect the current holder before retrying",
+                false,
+            )?;
             self.validate_owned_observation(&observation, "upgrade ownership takeover", None)
                 .context("ownership may remain because the server response cannot be trusted")?;
             self.recovery_plan
@@ -2728,12 +3142,13 @@ impl LiveHost {
             self.adopt_checkpoint_observation(observation);
             return Ok(());
         }
+        let tested = observed.resource_version.clone();
         let patch = match observed.annotations.as_ref() {
             None => serde_json::json!([
                 {
                     "op": "test",
                     "path": "/metadata/resourceVersion",
-                    "value": observed.resource_version,
+                    "value": tested.clone(),
                 },
                 {
                     "op": "add",
@@ -2749,7 +3164,7 @@ impl LiveHost {
                     {
                         "op": "test",
                         "path": "/metadata/resourceVersion",
-                        "value": observed.resource_version,
+                        "value": tested.clone(),
                     },
                     {
                         "op": "test",
@@ -2769,16 +3184,18 @@ impl LiveHost {
                 ])
             }
         };
-        let (ok, out, err) = self.run_checkpoint_patch(&patch)?;
-        if !ok {
-            let diagnostic = self.checkpoint_diagnostic();
-            bail!(
-                "could not acquire upgrade ownership: {}; {diagnostic}; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery",
-                super::verbs::failure_reason(&err)
-            );
-        }
-        let observation = parse_checkpoint_observation(&out, "upgrade ownership patch")
-            .context("ownership may remain because the server response cannot be trusted")?;
+        let expected_record = observed.record.clone();
+        let outcome = self.write_checkpoint_patch(&patch, &tested, |host, observation| {
+            host.ownership_write_landed(observation, &expected_record)
+        })?;
+        let observation = self.finish_checkpoint_write(
+            outcome,
+            "upgrade ownership patch",
+            Some("ownership may remain because the server response cannot be trusted"),
+            "could not acquire upgrade ownership",
+            "; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery",
+            false,
+        )?;
         self.validate_owned_observation(&observation, "upgrade ownership patch", None)
             .context("ownership may remain because the server response cannot be trusted")?;
         self.adopt_checkpoint_observation(observation);
@@ -2816,52 +3233,103 @@ impl LiveHost {
                 plain("json"),
             ],
         );
-        let (ok, out, err) = self.run(&cmd)?;
-        if !ok {
-            if namespace_is_absent(&err, &self.opts.common.namespace) {
-                let reason = super::verbs::failure_reason(&err);
-                bail!(
-                    "namespace {} does not exist, so upgrade ownership cannot be created: {reason}; establish the install with `curie cluster up` first",
-                    self.opts.common.namespace,
-                );
+        let mut last_reason = String::new();
+        let mut saw_transient = false;
+        let mut reread_only = false;
+        let mut lost = false;
+        for attempt in 1..=CHECKPOINT_WRITE_ATTEMPTS {
+            if !reread_only {
+                let (ok, out, err) = self.run(&cmd)?;
+                if ok {
+                    let observation =
+                        parse_checkpoint_observation(&out, "upgrade ownership create").context(
+                            "ownership may remain because the server response cannot be trusted",
+                        )?;
+                    self.validate_owned_observation(&observation, "upgrade ownership create", None)
+                        .context(
+                            "ownership may remain because the server response cannot be trusted",
+                        )?;
+                    self.adopt_checkpoint_observation(observation);
+                    return Ok(());
+                }
+                if namespace_is_absent(&err, &self.opts.common.namespace) {
+                    let reason = super::verbs::failure_reason(&err);
+                    bail!(
+                        "namespace {} does not exist, so upgrade ownership cannot be created: {reason}; establish the install with `curie cluster up` first",
+                        self.opts.common.namespace,
+                    );
+                }
+                let reason = super::verbs::failure_reason(&err).to_string();
+                let transient = checkpoint_stderr_is_transient(&err);
+                lost = create_lost_race(&err);
+                if lost && !saw_transient {
+                    let diagnostic = self.checkpoint_diagnostic();
+                    bail!(
+                        "could not acquire upgrade ownership: {reason}; {diagnostic}; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery"
+                    );
+                }
+                if !transient && !lost {
+                    bail!("could not create upgrade ownership: {reason}");
+                }
+                saw_transient |= transient;
+                last_reason = reason;
             }
-            if create_lost_race(&err) {
-                let diagnostic = self.checkpoint_diagnostic();
-                bail!(
-                    "could not acquire upgrade ownership: {}; {diagnostic}; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery",
-                    super::verbs::failure_reason(&err)
-                );
+            if attempt < CHECKPOINT_WRITE_ATTEMPTS {
+                std::thread::sleep(CHECKPOINT_RETRY_PAUSES[(attempt as usize) - 1]);
             }
-            bail!(
-                "could not create upgrade ownership: {}",
-                super::verbs::failure_reason(&err)
-            );
+            match self.reread_checkpoint() {
+                CheckpointReread::Found(observation)
+                    if self.ownership_write_landed(&observation, &None) =>
+                {
+                    self.validate_owned_observation(&observation, "upgrade ownership create", None)
+                        .context(
+                            "ownership may remain because the server response cannot be trusted",
+                        )?;
+                    self.adopt_checkpoint_observation(observation);
+                    return Ok(());
+                }
+                CheckpointReread::Found(_) | CheckpointReread::Absent if lost => {
+                    let diagnostic = self.checkpoint_diagnostic();
+                    bail!(
+                        "could not acquire upgrade ownership: {last_reason}; {diagnostic}; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery"
+                    );
+                }
+                CheckpointReread::Found(_) => {
+                    let diagnostic = self.checkpoint_diagnostic();
+                    bail!(
+                        "could not acquire upgrade ownership: {last_reason}; {diagnostic}; wait for the current upgrade to finish, or verify that its holder has stopped before manual recovery"
+                    );
+                }
+                CheckpointReread::Absent => reread_only = false,
+                CheckpointReread::Transient(reason) => {
+                    last_reason = reason;
+                    reread_only = true;
+                }
+                CheckpointReread::Fatal(message) => {
+                    bail!("could not create upgrade ownership: {message}");
+                }
+            }
         }
-        let observation = parse_checkpoint_observation(&out, "upgrade ownership create")
-            .context("ownership may remain because the server response cannot be trusted")?;
-        self.validate_owned_observation(&observation, "upgrade ownership create", None)
-            .context("ownership may remain because the server response cannot be trusted")?;
-        self.adopt_checkpoint_observation(observation);
-        Ok(())
+        let failure = self.checkpoint_failure_from(&last_reason, true);
+        Err(checkpoint_write_error(
+            "could not create upgrade ownership",
+            "",
+            &failure,
+        ))
     }
 
-    /// The version an available local chart declares for itself.
-    fn declared_chart_version(&self, chart: &str) -> Result<Option<String>> {
-        let cmd = OpsCommand::new(
-            "helm",
-            vec![plain("show"), plain("chart"), plain(chart.to_string())],
-        );
-        let (ok, out, err) = self.run(&cmd)?;
+    fn target_chart_metadata(&self) -> Result<serde_json::Value> {
+        let chart = self.chart_ref();
+        let mut args = vec![plain("show"), plain("chart"), plain(chart)];
+        if self.opts.chart.uses_helm_version() {
+            args.push(plain("--version"));
+            args.push(plain(&self.opts.to));
+        }
+        let (ok, out, err) = self.run(&OpsCommand::new("helm", args))?;
         if !ok {
             bail!("could not read chart metadata for {chart}: {}", err.trim());
         }
-        let doc: serde_json::Value =
-            serde_norway::from_str(&out).context("chart metadata is malformed")?;
-        Ok(match doc.get("version") {
-            Some(serde_json::Value::String(version)) => Some(version.clone()),
-            Some(serde_json::Value::Number(version)) => Some(version.to_string()),
-            _ => None,
-        })
+        serde_norway::from_str(&out).context("chart metadata is malformed")
     }
 
     /// R1: the pre-mutation half of the target pin, for a local chart only.
@@ -2871,7 +3339,14 @@ impl LiveHost {
             return None;
         }
         let to = &self.opts.to;
-        match self.declared_chart_version(chart) {
+        let version = self
+            .target_chart_metadata()
+            .map(|doc| match doc.get("version") {
+                Some(serde_json::Value::String(version)) => Some(version.clone()),
+                Some(serde_json::Value::Number(version)) => Some(version.to_string()),
+                _ => None,
+            });
+        match version {
             Ok(Some(version)) if version == *to => None,
             Ok(Some(version)) => Some(format!(
                 "chart {chart} declares version {version}, so it cannot install the requested {to}; \
@@ -2972,15 +3447,29 @@ impl LiveHost {
         self.compute_repository_runners();
         if self.opts.chart.pending_release().is_none() {
             self.compute_schema_compat();
-            if self.current.is_some()
-                && self.chart_refusal.is_none()
+            if self.chart_refusal.is_none()
                 && self.config_refusal.is_none()
                 && self.schema_refusal.is_none()
             {
                 match self.render_target_helm_timeout(self.overlay.as_deref()) {
-                    Ok(seconds) => self.helm_timeout_seconds = seconds,
+                    Ok((seconds, manifest)) => {
+                        self.helm_timeout_seconds = seconds;
+                        self.target_manifest = Some(manifest);
+                    }
                     Err(error) => self.timeout_refusal = Some(format!("{error:#}")),
                 }
+            }
+            if self.current.as_deref() == Some(self.opts.to.as_str())
+                && self.known_good.as_deref() == Some(self.opts.to.as_str())
+                && self.chart_refusal.is_none()
+                && self.config_refusal.is_none()
+                && self.schema_refusal.is_none()
+                && self.timeout_refusal.is_none()
+            {
+                self.same_version_chart_refusal = self
+                    .check_same_version_images()
+                    .err()
+                    .map(|error| format!("{error:#}"));
             }
         }
     }
@@ -3030,7 +3519,21 @@ impl LiveHost {
         if has_repository_runners {
             self.chart_defaults = self.target_chart_values();
         }
-        let raw_target = target_runner_ref(self.chart_defaults.as_ref(), &overlay, &self.opts.to);
+        let app_version = if self.opts.chart.pending_release().is_none() {
+            self.target_chart_metadata().ok().and_then(|metadata| {
+                metadata
+                    .get("appVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            })
+        } else {
+            None
+        };
+        let raw_target = target_runner_ref(
+            self.chart_defaults.as_ref(),
+            &overlay,
+            app_version.as_deref(),
+        );
         if self.opts.chart.pending_release().is_some() && raw_target.is_none() {
             let stock_agents: Vec<_> = bindings
                 .iter()
@@ -3344,7 +3847,87 @@ impl LiveHost {
         serde_norway::from_str(&out).ok()
     }
 
-    fn render_target_helm_timeout(&self, overlay: Option<&str>) -> Result<u64> {
+    fn render_target_helm_timeout(&self, overlay: Option<&str>) -> Result<(u64, String)> {
+        let manifest = self.render_target_manifest(overlay)?;
+        Ok((parse_target_helm_timeout(&manifest)?, manifest))
+    }
+
+    fn check_same_version_images(&self) -> Result<()> {
+        let requested = self
+            .target_manifest
+            .as_deref()
+            .context("requested chart was not rendered")?;
+        let args = vec![
+            plain("get"),
+            plain("manifest"),
+            plain(&self.opts.common.release),
+            plain("-n"),
+            plain(&self.opts.common.namespace),
+        ];
+        let (ok, installed, err) = self.run(&OpsCommand::new("helm", args))?;
+        if !ok {
+            bail!(
+                "cannot verify same-version chart image pins: {}",
+                crate::schema_window::redact_probe_text(err.trim())
+            );
+        }
+        let requested = manifest_images(requested, &self.opts.common.namespace)?;
+        let installed = manifest_images(&installed, &self.opts.common.namespace)?;
+        let keys: std::collections::BTreeSet<_> =
+            requested.keys().chain(installed.keys()).collect();
+        let differences: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| {
+                let wanted = requested.get(key);
+                let current = installed.get(key);
+                (wanted != current).then(|| {
+                    format!(
+                        "{key}: installed {}, requested {}",
+                        current.map(String::as_str).unwrap_or("<absent>"),
+                        wanted.map(String::as_str).unwrap_or("<absent>")
+                    )
+                })
+            })
+            .collect();
+        if !differences.is_empty() {
+            let shown = differences.len().min(3);
+            let preview = differences[..shown].join("\n");
+            let example_version = format!(
+                "{}-pins.1",
+                self.opts.to.split('+').next().unwrap_or_default()
+            );
+            let package = OpsCommand::new(
+                "helm",
+                vec![
+                    plain("package"),
+                    plain("<chart-directory>"),
+                    plain("--version"),
+                    plain(&example_version),
+                ],
+            )
+            .display();
+            let mut example = self.opts.clone();
+            example.to = example_version.clone();
+            example.chart = UpgradeChart::AvailableLocal(format!("./curie-{example_version}.tgz"));
+            let mut upgrade = fail_forward_for(&example, false, "").command;
+            if self.opts.file_values.is_some() {
+                upgrade.push_str(" --values-file '<values-file>'");
+            }
+            bail!(
+                "same-version upgrade to {} refused: the requested render (chart plus values) \
+                 differs from the installed release; differing containers: {} (showing {shown})\n\
+                 {preview}\n\
+                 Repackage the chart with a distinct chart version, for example a prerelease: \
+                 `{package}` then `{upgrade}` (keep the same --values-file inputs), or, if the \
+                 change comes from a values file, drop the image change from --values-file.",
+                self.opts.to,
+                differences.len()
+            );
+        }
+        Ok(())
+    }
+
+    fn render_target_manifest(&self, overlay: Option<&str>) -> Result<String> {
         let mut args = vec![
             plain("template"),
             plain(&self.opts.common.release),
@@ -3366,11 +3949,11 @@ impl LiveHost {
         let (ok, out, err) = self.run(&OpsCommand::new("helm", args))?;
         if !ok {
             bail!(
-                "could not render target Helm timeout metadata: {}",
+                "could not render requested chart and values: {}",
                 crate::schema_window::redact_probe_text(err.trim())
             );
         }
-        parse_target_helm_timeout(&out)
+        Ok(out)
     }
 
     fn compute_schema_compat(&mut self) {
@@ -3783,26 +4366,26 @@ impl LiveHost {
         }
         let resource_version = self
             .checkpoint_resource_version
-            .as_ref()
+            .clone()
             .context("upgrade checkpoint ownership has no trusted resourceVersion")?;
         let record_operation = if self.checkpoint_data_present {
             serde_json::json!({
                 "op": "add",
                 "path": "/data/record",
-                "value": json,
+                "value": json.clone(),
             })
         } else {
             serde_json::json!({
                 "op": "add",
                 "path": "/data",
-                "value": {"record": json},
+                "value": {"record": json.clone()},
             })
         };
         let patch = serde_json::json!([
             {
                 "op": "test",
                 "path": "/metadata/resourceVersion",
-                "value": resource_version,
+                "value": resource_version.clone(),
             },
             {
                 "op": "test",
@@ -3811,13 +4394,18 @@ impl LiveHost {
             },
             record_operation,
         ]);
-        let (ok, out, err) = self.run_checkpoint_patch(&patch)?;
-        if !ok {
-            let reason = self.redact(super::verbs::failure_reason(&err));
-            let diagnostic = self.redact(&self.checkpoint_diagnostic());
-            bail!("could not persist the upgrade checkpoint: {reason}; {diagnostic}");
-        }
-        let observation = parse_checkpoint_observation(&out, "upgrade checkpoint persistence")?;
+        let outcome =
+            self.write_checkpoint_patch(&patch, &resource_version, |host, observation| {
+                host.intended_record_landed(observation, &json)
+            })?;
+        let observation = self.finish_checkpoint_write(
+            outcome,
+            "upgrade checkpoint persistence",
+            None,
+            "could not persist the upgrade checkpoint",
+            "",
+            true,
+        )?;
         self.validate_owned_observation(
             &observation,
             "upgrade checkpoint persistence",
@@ -3830,13 +4418,13 @@ impl LiveHost {
     fn release_ownership(&mut self) -> Result<()> {
         let resource_version = self
             .checkpoint_resource_version
-            .as_ref()
+            .clone()
             .context("upgrade ownership has no trusted resourceVersion for release")?;
         let patch = serde_json::json!([
             {
                 "op": "test",
                 "path": "/metadata/resourceVersion",
-                "value": resource_version,
+                "value": resource_version.clone(),
             },
             {
                 "op": "test",
@@ -3852,19 +4440,30 @@ impl LiveHost {
                 "path": UPGRADE_HOLDER_POINTER,
             },
         ]);
-        let (ok, out, err) = self.run_checkpoint_patch(&patch)?;
-        if !ok {
-            let reason = self.redact(super::verbs::failure_reason(&err));
-            let diagnostic = self.redact(&self.checkpoint_diagnostic());
-            bail!("could not release upgrade ownership: {reason}; {diagnostic}");
-        }
-        let observation = match parse_checkpoint_observation(&out, "upgrade ownership release") {
-            Ok(observation) => observation,
-            Err(error) => {
-                let diagnostic = self.redact(&self.checkpoint_diagnostic());
-                bail!(
-                    "could not confirm upgrade ownership release from the server response: {error:#}; {diagnostic}"
-                );
+        let outcome =
+            self.write_checkpoint_patch(&patch, &resource_version, |host, observation| {
+                host.release_landed(observation)
+            })?;
+        let observation = match outcome {
+            CheckpointWrite::Response(out) => {
+                match parse_checkpoint_observation(&out, "upgrade ownership release") {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        let diagnostic = self.redact(&self.checkpoint_diagnostic());
+                        bail!(
+                            "could not confirm upgrade ownership release from the server response: {error:#}; {diagnostic}"
+                        );
+                    }
+                }
+            }
+            CheckpointWrite::Adopted(observation) => observation,
+            CheckpointWrite::Failed(failure) => {
+                let failure = self.redact_failure(failure);
+                return Err(checkpoint_write_error(
+                    "could not release upgrade ownership",
+                    "",
+                    &failure,
+                ));
             }
         };
         if let Some(annotations) = observation.annotations.as_ref() {
@@ -4025,21 +4624,25 @@ impl LiveHost {
             );
         }
         let candidate = helm_values_document(&candidate)?;
-        let timeout = self.render_target_helm_timeout(Some(&candidate))?;
+        let (timeout, manifest) = self.render_target_helm_timeout(Some(&candidate))?;
         self.overlay = Some(candidate);
         self.helm_timeout_seconds = timeout;
+        self.target_manifest = Some(manifest);
         Ok(())
     }
 
-    /// R3: the integrated observer answers this, not a hand-rolled
-    /// `kubectl get deploy,sts,ds` read. `super::convergence` compares live
-    /// containers, generations, replicas, selectors and Helm hooks against
-    /// Helm's own retained target manifest; every sub-flag below is derived
-    /// from the facet that observation genuinely disproved.
+    /// Upgrade convergence uses the requested chart under the effective overlay.
+    /// Helm history still supplies revision identity and hook outcomes.
     fn live_convergence(&self) -> Result<ConvergenceVerdict> {
+        let requested = self
+            .target_manifest
+            .as_deref()
+            .context("requested chart was not rendered")?;
         let observation = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(super::convergence::wait_for_observation(&self.opts.common))
+            tokio::runtime::Handle::current().block_on(super::convergence::wait_for_observation(
+                &self.opts.common,
+                Some(requested),
+            ))
         });
         Ok(ConvergenceVerdict {
             convergence: convergence_from(&observation),
@@ -4090,7 +4693,7 @@ impl LiveHost {
             .iter()
             .any(|(_, _, repo)| repository_runner_dockerfile(&repo["runner"]).is_none());
         let needs_installed_names = !repository_runners.is_empty() && self.chart_defaults.is_none();
-        let issues = if expected.is_empty() && !has_catalog_runners {
+        let mut issues = if expected.is_empty() && !has_catalog_runners {
             Vec::new()
         } else {
             // #4321 and ADR 0216: agent layers and catalog repository
@@ -4120,6 +4723,16 @@ impl LiveHost {
                 )],
             }
         };
+        if let Err(error) = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(super::runner_templates::verify(&self.opts.common))
+        }) {
+            issues.push(format!(
+                "could not confirm platform agent SandboxTemplates: {error:#}; \
+                 repair them with `curie cluster up --namespace {} --release {}`, then rerun the upgrade",
+                self.opts.common.namespace, self.opts.common.release
+            ));
+        }
         Ok(CanaryVerdict {
             canary: Canary {
                 passed: version_ok && issues.is_empty(),
@@ -4445,6 +5058,7 @@ impl UpgradeDriver for LiveHost {
         self.chart_refusal
             .clone()
             .or_else(|| self.config_refusal.clone())
+            .or_else(|| self.same_version_chart_refusal.clone())
             .or_else(|| self.runner_layer_refusal.clone())
             .or_else(|| self.repository_runner_refusal.clone())
             .or_else(|| self.timeout_refusal.clone())
@@ -4467,6 +5081,18 @@ impl UpgradeDriver for LiveHost {
     }
     fn prepare_apply(&mut self) -> Result<()> {
         self.rebuild_repository_runners()
+    }
+    fn prepare_runner_templates(&mut self) -> Result<()> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(super::runner_templates::prepare(&self.opts.common))
+        })
+    }
+    fn reconcile_runner_templates(&mut self) -> Result<()> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(super::runner_templates::reconcile(&self.opts.common))
+        })
     }
     fn apply_target(&mut self, to: &str) -> Result<()> {
         let fullname = self.release_fullname();
@@ -4952,7 +5578,7 @@ mod runner_layer_guard_tests {
         // The overlay only sets a digest; the image field must still come
         // from the chart default underneath it.
         let overlay = runner_values(serde_json::json!({"digest": "sha256:aaaa"}));
-        let reference = target_runner_ref(Some(&chart_default), &overlay, "0.9.0")
+        let reference = target_runner_ref(Some(&chart_default), &overlay, Some("0.9.0"))
             .expect("image known from chart default");
         assert_eq!(reference, "ghcr.io/curie-eng/curie-runner@sha256:aaaa");
     }
@@ -4965,20 +5591,21 @@ mod runner_layer_guard_tests {
             "digest": "sha256:aaaa",
         }));
         // An explicit null in the overlay clears the chart default's digest,
-        // so the tag (falling back to `to`) takes over.
+        // so the tag takes over.
         let overlay = runner_values(serde_json::json!({"digest": null}));
-        let reference = target_runner_ref(Some(&chart_default), &overlay, "0.9.9")
+        let reference = target_runner_ref(Some(&chart_default), &overlay, Some("0.9.9"))
             .expect("tag known from chart default");
         assert_eq!(reference, "ghcr.io/curie-eng/curie-runner:0.9.0");
     }
 
     #[test]
-    fn target_runner_ref_empty_tag_falls_back_to_to() {
+    fn target_runner_ref_empty_tag_uses_chart_app_version() {
         let overlay = runner_values(serde_json::json!({
             "image": "ghcr.io/curie-eng/curie-runner",
             "tag": "",
         }));
-        let reference = target_runner_ref(None, &overlay, "0.9.5").expect("to backs an empty tag");
+        let reference = target_runner_ref(None, &overlay, Some("0.9.5"))
+            .expect("chart appVersion backs an empty tag");
         assert_eq!(reference, "ghcr.io/curie-eng/curie-runner:0.9.5");
     }
 
@@ -4989,14 +5616,14 @@ mod runner_layer_guard_tests {
             "tag": "0.9.0",
             "digest": "sha256:bbbb",
         }));
-        let reference = target_runner_ref(None, &overlay, "0.9.0").expect("digest known");
+        let reference = target_runner_ref(None, &overlay, Some("0.9.0")).expect("digest known");
         assert_eq!(reference, "ghcr.io/curie-eng/curie-runner@sha256:bbbb");
     }
 
     #[test]
     fn target_runner_ref_none_when_no_image_known() {
         let overlay = serde_json::json!({});
-        assert_eq!(target_runner_ref(None, &overlay, "0.9.0"), None);
+        assert_eq!(target_runner_ref(None, &overlay, Some("0.9.0")), None);
     }
 
     const STOCK_OLD: &str = "ghcr.io/curie-eng/curie-dark-factory-runner@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -6151,5 +6778,73 @@ mod factory_refusal_tests {
             None
         );
         assert_eq!(factory_refusal("{}"), None);
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_retry_tests {
+    use super::checkpoint_stderr_is_transient;
+
+    /// #5412 decision 1. Each phrase is the whole stderr or sits inside a
+    /// longer kubectl line. `was refused` is kubectl's dial wording for the
+    /// same failure as `connection refused`.
+    #[test]
+    fn each_listed_apiserver_and_transport_phrase_is_transient() {
+        let samples = [
+            "Error from server (InternalError): an error on the server (\"\") has prevented the request from succeeding",
+            "Error from server (ServiceUnavailable): apiserver is restarting",
+            "Error from server (ServiceUnavailable): the server is currently unable to handle the request",
+            "Error from server: etcdserver: request timed out",
+            "Error from server (Timeout): the server was unable to return a response in the time allotted",
+            "dial tcp 10.0.0.1:6443: connect: connection refused",
+            "The connection to the server 10.0.0.1:6443 was refused - did you specify the right host or port?",
+            "net/http: request canceled (Client.Timeout exceeded while awaiting headers): i/o timeout",
+            "http2: server sent GOAWAY and closed the connection; unexpected EOF",
+        ];
+        for sample in samples {
+            assert!(
+                checkpoint_stderr_is_transient(sample),
+                "expected transient: {sample}"
+            );
+        }
+    }
+
+    /// Conflict, Forbidden, NotFound, and a failed JSON Patch test stay fatal
+    /// even when the wording is only the driver's short patch error.
+    #[test]
+    fn conflict_forbidden_notfound_and_a_failed_test_op_are_permanent() {
+        let samples = [
+            "Error from server (Conflict): Operation cannot be fulfilled on configmaps \"rel-upgrade-checkpoint\": the object has been modified",
+            "Error from server (Forbidden): configmaps \"rel-upgrade-checkpoint\" is forbidden: User cannot patch resource \"configmaps\"",
+            "Error from server (NotFound): configmaps \"rel-upgrade-checkpoint\" not found",
+            "Error from server (Conflict): the JSON Patch test operation failed at /metadata/resourceVersion",
+            "the request failed because a test operation did not succeed",
+            "test failed at /metadata/resourceVersion",
+            "error: could not patch the checkpoint ConfigMap",
+        ];
+        for sample in samples {
+            assert!(
+                !checkpoint_stderr_is_transient(sample),
+                "expected permanent: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_transient_warning_does_not_override_the_final_permanent_error() {
+        for error in [
+            "Error from server (BadRequest): invalid JSON patch",
+            "Error from server (Invalid): ConfigMap is invalid (422)",
+        ] {
+            let stderr = format!("warning: connection refused on an earlier attempt\n{error}\n");
+            assert!(!checkpoint_stderr_is_transient(&stderr), "{stderr}");
+        }
+    }
+
+    /// A conflict line that also mentions a 5xx phrase is still a conflict.
+    #[test]
+    fn a_permanent_reason_wins_over_a_transient_phrase_in_the_same_stderr() {
+        let stderr = "warning: retrying\nError from server (Conflict): InternalError was already applied by another writer\n";
+        assert!(!checkpoint_stderr_is_transient(stderr));
     }
 }

@@ -4,6 +4,11 @@
 # A genuine secret introduced later gets a different fingerprint and still fails
 # the gate. Re-verify before adding anything here.
 
+# Invented Slack channel ID in the co-worker template browser test. The current
+# fixture uses the public C0EXAMPLE1 stopword, but this original PR commit is
+# still scanned in history. This fingerprint permits only that exact finding.
+9a899ac57e917177e839c04a6cca073c58586a9f:apps/ui/e2e/cold-start-wired.spec.ts:slack-conversation-id:127
+
 # TypeScript struct field names in the metrics table (`key:` is a field, not a
 # credential): apps/ui/src/views/obs/RealMetrics.tsx.
 878c939755fa4c70bdf88ddff7ba59e140ab4433:apps/ui/src/views/obs/RealMetrics.tsx:generic-api-key:12
@@ -157,6 +162,14 @@ a6ad6a14d49962754a56754da7c216469acd3bb6:runner/tests/test_redact.py:generic-api
 # (`get_settings().api_key`), not a credential value: the remediation policy routes.
 174651d715a0afa6355aadf91707df28adbdc027:apps/api/src/curie_api/routers/remediation_policy.py:generic-api-key:94
 
+# Synthetic publication replay issue IDs in the first fixture revision. These
+# exact historical findings contain invented example/repo identities, not real
+# downstream records. Current fixtures use full illustrative URLs instead.
+655a83ef1f70ec9434d33665e5a0376da50dc756:examples/dark-factory/preparation/evals/publication-cases.json:cross-repo-issue-ref:50
+655a83ef1f70ec9434d33665e5a0376da50dc756:examples/dark-factory/preparation/evals/publication-cases.json:cross-repo-issue-ref:73
+655a83ef1f70ec9434d33665e5a0376da50dc756:examples/dark-factory/preparation/evals/publication-cases.json:cross-repo-issue-ref:222
+655a83ef1f70ec9434d33665e5a0376da50dc756:examples/dark-factory/preparation/evals/publication-cases.json:cross-repo-issue-ref:227
+
 # Synthetic planted hex in the Forge harness redaction test (#4706). A later
 # commit on the same branch derives it at runtime; this fingerprint stays
 # because the first commit is still reachable from the pull request branch.
@@ -216,3 +229,43 @@ d3383d0cbcd7b0ff5f3d1fcdf2744e12fbd2fb2f:runner/tests/test_redact.py:generic-api
 5f98d1bce852a94c4545c27a599d24a314a23f59:tools/factory-e2e/tests/test_gitlab_acceptance.py:cross-repo-issue-ref:447
 5f98d1bce852a94c4545c27a599d24a314a23f59:tools/factory-e2e/tests/test_acceptance.py:cross-repo-issue-ref:626
 5f98d1bce852a94c4545c27a599d24a314a23f59:tools/factory-e2e/tests/test_factory_e2e_loop.py:cross-repo-issue-ref:978
+
+# Fake test vectors and a deliberate exception. Historical wake signing fixtures in 6d845405a; next cannot be rewritten.
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:15
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:32
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:51
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:68
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:85
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:102
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:119
+6d845405a80b66c845075cb11c085283ab73c434:tests/vectors/hook-wake-signing.json:generic-api-key:136
+
+# Sequential test signing key in static qualification history.
+# Both commits assign the base64 of bytes 0x00 through 0x1f, 32 bytes in
+# counting order, to a connector signing field in
+# apps/worker/tests/sandbox/test_static_qualification.py. The value is that
+# counting sequence, not a generated credential. The commits remain on
+# unmerged static-pool branches, so the weekly full-history scan still reads
+# them. A later real key is a different fingerprint.
+1e5c3a64d066465b6dffad650038a31ead6385e2:apps/worker/tests/sandbox/test_static_qualification.py:generic-api-key:508
+60af3dd605ad19885456950b71454a3031143664:apps/worker/tests/sandbox/test_static_qualification.py:generic-api-key:504
+
+# Placeholder tracker reference in the factory phone spike at d2c8b08a.
+# The matched line is an assertion on an example direct message. It counts one
+# start for the documented public placeholder owner and fixture repository,
+# issue 42, the same placeholder family as the factory-e2e fingerprints above.
+# It does not name a customer or downstream organization. The commit is spike
+# history. A fingerprint keeps the weekly scan quiet if that commit is reachable
+# again.
+d2c8b08a9eafce9e9b43505642bdc8f83821e5ce:spikes/factory-slack-subscription/prove.py:cross-repo-issue-ref:228
+
+# Invented Jira round-trip fixture in the handoff-delivery lead (#5832): the
+# documented acme placeholder repository joined with pull request number 77,
+# written as one literal at the first publication commit of PR #6171 -- never
+# a downstream reference, the same placeholder family as the factory-e2e
+# fingerprints above. The current lines cite this repository's own pull
+# request, which the rule's allowlist reads; these fingerprints stay because
+# the first publication commit remains reachable from the pull request
+# branch, exactly like the #4866 entries above.
+b691cb12be03c0ad66f4fad4e8b7debcf75928bf:apps/api/tests/forges/jira/test_jira_adf.py:cross-repo-issue-ref:142
+b691cb12be03c0ad66f4fad4e8b7debcf75928bf:apps/api/tests/forges/jira/test_jira_adf.py:cross-repo-issue-ref:151

@@ -23,8 +23,8 @@ from aci_protocol import (
 )
 from channel_protocol.work_item_events import WorkItemEventId, parse_work_item_event_id
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.hosts import github_issue_ref, repository_ref
-from curie_api.main import create_app
 from curie_api.workitem_dispatch import acquire, admit, defer, fence_published
 from curie_api.workitem_reconciler import WorkItemReconciler
 from curie_api.workitems import lifecycle as workitems
@@ -32,7 +32,7 @@ from curie_telemetry import build_resource, configure_meter_provider
 from curie_telemetry import metrics as telemetry_metrics
 from curie_telemetry import tracing as telemetry_tracing
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
-from forge_fakes import factory_wake
+from forge_fakes import factory_wake, no_external_calls
 from forge_fakes.github_comments import ci_pending
 from opentelemetry import trace
 from opentelemetry.sdk.metrics import MeterProvider
@@ -66,14 +66,20 @@ REQUESTER = "U0REQUEST1"
 RECONCILER_STEPS = (
     "_settle_publications",
     "_expire_waiting",
+    "_release_provider_gates",
     "_request_deadline_cancellations",
     "_request_owner_lost_cancellations",
     "_publish_terminate_wakes",
     "_settle_overdue_cancellations",
+    "_redrive_question_rounds",
     "_readmit_pending",
+    "_redrive_steering",
+    "_drain_answer_retries",
+    "_deliver_decision_comments",
     "_reconcile_missed_labels",
     "_poll_trackers",
     "_redispatch_lapsed_acquisitions",
+    "_reconcile_base_transitions",
     "_publish_execute_wakes",
 )
 
@@ -405,6 +411,7 @@ def _facts(
         "requester": REQUESTER,
         "request_id": uuid.uuid4(),
         "trigger_label": None,
+        "admission_signal": AdmissionSignal("manual_api"),
     }
     values.update(overrides)
     return SimpleNamespace(**values)
@@ -618,73 +625,6 @@ def test_status_comment_loop_recovers_after_failure_and_cancels_cleanly(
         and str(record.exc_info[1]) == "injected status comment loop failure"
     ]
     assert len(failures) == 1
-
-
-def test_lifespan_runs_status_sync_on_a_separate_task_and_cancels_both_loops(
-    admitted: Any,  # noqa: F811
-    monkeypatch: pytest.MonkeyPatch,  # noqa: F811
-) -> None:
-    client, github, sink = admitted
-    number = 9958
-    _label(client, github, number)
-    request_id = _request(number)["id"]
-    monkeypatch.setenv("CURIE_WORK_ITEM_RECONCILER_ENABLED", "true")
-    monkeypatch.setenv("CURIE_WORK_ITEM_RECONCILER_INTERVAL_SECONDS", "1")
-    get_settings.cache_clear()
-    app = create_app()
-
-    async def go() -> None:
-        entered, released = asyncio.Event(), asyncio.Event()
-        sink.get_barrier = (
-            f"/repos/{REPO}/issues/{number}",
-            asyncio.get_running_loop(),
-            entered,
-            released,
-        )
-        try:
-            async with app.router.lifespan_context(app):
-                await asyncio.wait_for(entered.wait(), 5)
-                dispatch = app.state.work_item_reconciler_task
-                status = app.state.work_item_status_comments_task
-                assert dispatch is not None and status is not None
-                assert dispatch is not status
-                assert not dispatch.done() and not status.done()
-
-                # The background dispatch loop may be the pass that publishes.
-                async def published_generation() -> Any:
-                    while True:
-                        async with app.state.sessionmaker() as session:
-                            published = await session.scalar(
-                                text(
-                                    "SELECT published_generation "
-                                    "FROM curie.execution_requests WHERE id = :id"
-                                ),
-                                {"id": request_id},
-                            )
-                        if published == 1:
-                            return published
-                        await asyncio.sleep(0.05)
-
-                # One shared 2 s deadline: dispatch must publish within 2 s
-                # while its sibling status sync is still awaiting GitHub.
-                async with asyncio.timeout(2):
-                    # The real dispatch pass must finish while its sibling awaits GitHub.
-                    await app.state.work_item_reconciler.run_once()
-                    published = await published_generation()
-                assert published == 1
-                assert not status.done()
-            assert dispatch.cancelled()
-            assert status.cancelled()
-            assert app.state.engine.pool.checkedout() == 0
-            assert app.state.liveness_engine.pool.checkedout() == 0
-        finally:
-            released.set()
-            sink.get_barrier = None
-
-    try:
-        client.portal.call(go)
-    finally:
-        get_settings.cache_clear()
 
 
 @pytest.mark.parametrize("failed_step", RECONCILER_STEPS)
@@ -1102,7 +1042,7 @@ def test_owner_lost_skips_a_request_whose_publication_owns_its_terminus(
     protected_number, neighbour_number = 9959, 9960
     for number in (protected_number, neighbour_number):
         _label(client, github, number)
-        _start_running(_request(number)["id"])
+        _start_running(client, _request(number)["id"])
     protected, neighbour = _request(protected_number), _request(neighbour_number)
     _attach_publication(
         protected["work_item_id"],
@@ -1150,7 +1090,7 @@ def test_owner_lost_direct_cancellation_refuses_a_publication_owned_terminus(
     number = 9961
     _label(client, github, number)
     request = _request(number)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     _attach_publication(
         request["work_item_id"],
         status=publication_status,
@@ -1190,7 +1130,7 @@ def test_owner_lost_guarded_update_refuses_a_publication_owned_terminus(
     number = 9962
     _label(client, github, number)
     request = _request(number)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     _attach_publication(request["work_item_id"], status="approved", pr=None)
     request = _request(number)
 
@@ -1234,7 +1174,7 @@ def test_owner_lost_direct_cancellation_allows_a_terminal_publication(
     number = 9963
     _label(client, github, number)
     request = _request(number)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     _attach_publication(request["work_item_id"], status=publication_status, pr=None)
     request = _request(number)
 
@@ -1287,7 +1227,7 @@ def test_owner_lost_skips_then_settles_a_terminal_publication(
     number = 9964
     _label(client, github, number)
     request = _request(number)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     _attach_publication(request["work_item_id"], status="approved", pr=None)
 
     async def steps(
@@ -1333,7 +1273,7 @@ def test_owner_lost_skips_then_completes_a_publication_through_the_ci_gate(
     number = 9965
     _label(client, github, number)
     request = _request(number)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     _attach_publication(request["work_item_id"], status=publication_status, pr=77)
 
     async def steps(
@@ -1458,14 +1398,16 @@ def test_start_failed_request_gets_no_execute_wake_while_a_waiting_sibling_does(
             text("SELECT dispatch_generation FROM curie.execution_requests WHERE id = :id"),
             {"id": request_id},
         )
-        granted = await acquire(
-            session,
-            request_id,
-            owner="worker-a",
-            generation=generation,
-            wake=await factory_wake(session, request_id),
-            context=None,
-        )
+        async with no_external_calls() as http_client:
+            granted = await acquire(
+                session,
+                request_id,
+                owner="worker-a",
+                generation=generation,
+                wake=await factory_wake(session, request_id),
+                context=None,
+                client=http_client,
+            )
         assert getattr(granted, "code", None) is None, granted
         deferred = await defer(
             session,

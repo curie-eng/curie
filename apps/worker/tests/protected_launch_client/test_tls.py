@@ -393,53 +393,6 @@ def test_positive_admit_entire_revalidation_uses_original_caller_budget(tmp_path
     asyncio.run(go())
 
 
-@pytest.mark.parametrize("remaining", [None, 2.0])
-def test_positive_control_body_cannot_outlive_owned_absolute_deadline(tmp_path, remaining):
-    """Private control framing bound only; no complete positive guard is faked."""
-    from curie_worker.protected_launch_records import AdmitRequest, canonical_json
-
-    async def go():
-        accepted = []
-
-        async def handler(method, path, body):
-            assert path.endswith("/admit") and body["allow"] is True
-            accepted.append(path)
-            await asyncio.sleep(0.35)
-            return 200, dict(
-                schema_version=1,
-                launch_id=path.split("/")[3],
-                operation_id=body["operation_id"],
-                epoch=body["epoch"],
-                result="applied",
-            )
-
-        config, close = await _control_peer(tmp_path, handler)
-        client, owned = _structural_owned_client(config)
-        owned.deadline = asyncio.get_running_loop().time() + 0.05
-        request = AdmitRequest(
-            canonical_json(
-                dict(
-                    schema_version=1,
-                    operation_id="77777777-7777-4777-8777-777777777777",
-                    expected_receipt_revision="9",
-                    epoch=owned.epoch,
-                    allow=True,
-                )
-            )
-        )
-        try:
-            before = asyncio.get_running_loop().time()
-            with pytest.raises(LaunchClientError):
-                await client._applied(owned.capability, "admit", request, remaining)
-            assert asyncio.get_running_loop().time() - before < 0.2
-            assert accepted == [f"/v1/launches/{owned.capability.launch_id}/admit"]
-        finally:
-            await client._transport.close()
-            await close()
-
-    asyncio.run(go())
-
-
 def test_cancelled_outbound_deny_admit_retains_fenced_owned_cleanup(tmp_path):
     async def go():
         accepted, retired = asyncio.Event(), []

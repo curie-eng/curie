@@ -60,6 +60,14 @@ beforeEach(() => {
 });
 
 describe("WiredAgents metrics line", () => {
+  it("uses co-worker labels for the directory actions", async () => {
+    vi.mocked(getMetricsSummary).mockResolvedValue(summary());
+    renderView();
+    expect(await screen.findByRole("heading", { name: "Co-workers" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Create co-worker/ })).toBeInTheDocument();
+    expect(screen.getByTitle("Delete co-worker")).toBeInTheDocument();
+  });
+
   it("requests the summary scoped to this agent with no environment param and renders it", async () => {
     vi.mocked(getMetricsSummary).mockResolvedValue(summary());
     renderView();

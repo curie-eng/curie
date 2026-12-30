@@ -27,7 +27,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 # the box running the suite is heavily loaded and a wall-clock band would flake.
 # 300ms keeps the negative control (which must burn a full deadline) fast while
 # leaving the 6x sequential cost — 1.8s — far outside every band below.
-_TIMEOUT_MILLIS = 300
+_TIMEOUT_MILLIS = 150
 _TIMEOUT_SECONDS = _TIMEOUT_MILLIS / 1000
 
 
@@ -415,7 +415,7 @@ def test_subprocess_with_unreachable_exporter_exits_under_deadline(
     # The subprocess timeout sits far above every assertion on purpose, so a
     # regression surfaces as a readable assertion failure rather than a hang.
     completed = subprocess.run(
-        [sys.executable, str(script)],
+        [sys.executable, "-B", str(script)],
         env=env,
         capture_output=True,
         text=True,

@@ -22,12 +22,17 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hmac
+import json
 import logging
+import math
+import os
 import time
+import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import replace
 
+import aiohttp
 import anyio
 from aci_protocol import (
     ErrorEvent,
@@ -35,6 +40,7 @@ from aci_protocol import (
     Final,
     Interrupt,
     SessionStatus,
+    SideEffectFlag,
     ToolAccess,
     ToolNote,
     parse_ndjson_line,
@@ -48,9 +54,11 @@ from claude_agent_sdk import (
     TaskNotificationMessage,
     TaskUpdatedMessage,
 )
-from curie_telemetry import record_metric
-from opentelemetry.context import Context
+from curie_internal.provider_scope import ProviderScope
+from curie_telemetry import agent_metric_label, record_metric
+from opentelemetry.context import Context, get_current
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
+from plugin_format.approval_policy import connector_tool_prefix
 
 from .adapter import (
     McpServerReconnector,
@@ -59,7 +67,13 @@ from .adapter import (
     StreamedToolUseBoundary,
     model_message_to_conversation,
 )
-from .approval import ApprovalGate, is_mcp_tool, platform_tool_names
+from .approval import (
+    ApprovalGate,
+    PolicyApprovalLedger,
+    PublicationLedger,
+    is_mcp_tool,
+    platform_tool_names,
+)
 from .attachment_access import LAZY_ATTACHMENT_NOTICE, AttachmentAccessTurn
 from .budget import BUDGET_CLASSIFICATION, BudgetTracker
 from .final_answer import (
@@ -72,6 +86,7 @@ from .history import (
     ApprovalContext,
     ConversationMessage,
     HarnessReplayState,
+    HistoryAppendError,
     HistoryCapacityError,
     NullTranscriptStore,
     TranscriptStore,
@@ -91,6 +106,13 @@ from .memory import (
 )
 from .memory_facts import MemoryTurn
 from .otel import RunTracer, _GenerationSpan
+from .personal_auth import (
+    AuthenticationRequiredError,
+    AuthMode,
+    InvalidAuthModeError,
+    PersonalAuthError,
+    effective_auth_mode,
+)
 from .platform_slack.capability import ChannelReadTurn
 from .platform_slack.retention import strip_channel_bodies
 from .progress import ProgressActivity
@@ -106,11 +128,14 @@ from .tool_access import (
 from .tool_names import PLATFORM_SLACK_TOOL_NAMES
 from .translate import (
     TurnState,
+    credential_rejection_condition,
+    end_invocation,
     is_credit_refusal,
     is_usage_refusal,
     map_error_classification,
     translate_message,
 )
+from .turn_correlation import TurnCorrelation
 from .turn_progress import ProgressCapability, TurnProgress
 from .usage_report import UsageSink
 
@@ -125,6 +150,11 @@ SessionFactory = Callable[[], ModelSession]
 _CONNECTOR_RECOVERY_BUDGET_SECONDS = 20.0
 _HISTORY_PERSISTENCE_BUDGET_SECONDS = 15.0
 _HISTORY_REPLAY_EXPORT_BUDGET_SECONDS = 5.0
+# Backoff for retrying transcript appends whose outcome is unknown (#5354,
+# #5366): the first retry waits the initial delay, each later one doubles it,
+# up to the cap.
+_HISTORY_RETRY_INITIAL_S = 0.5
+_HISTORY_RETRY_MAX_S = 5.0
 _CAPACITY_ADMISSION_TIMEOUT_S = 30.0
 # How long a turn waits, before sending its own query, for the terminal result
 # an abandoned predecessor left on the shared SDK stream (#3425). The abandoned
@@ -155,6 +185,30 @@ _AUTH_REJECTION_SDK_CODE = "authentication_failed"
 # rules) can tell a rejected credential from a transient failure and NOT retry
 # it -- distinct from both a budget halt and a generic runner error.
 AUTH_REJECTED_CLASSIFICATION = "model-credential-rejected"
+# The same terminal outcome in personal mode (#5377, ADR 0268): the owner's
+# grant is missing, refused by personal_auth before the CLI starts, or rejected
+# by the provider. The owner, not the operator, acts on it, so the message names
+# the enrollment and never CURIE_CREDENTIALS. Not retryable, and no service
+# credential is tried in its place. Expiry is never inferred from token shape:
+# only a refusal or a real provider rejection lands here.
+AUTH_REQUIRED_CLASSIFICATION = "authentication-required"
+_ENROLLMENT_FIX = "reconnect or replace the personal Claude enrollment"
+
+
+def _personal_mode() -> bool:
+    """Whether this runner process authenticates with the owner's grant.
+
+    An invalid selector counts as personal: it already refused the launch, and
+    service guidance would point the owner at the platform credential.
+    """
+
+    try:
+        return effective_auth_mode(os.environ, {}) is AuthMode.PERSONAL
+    except InvalidAuthModeError:
+        return True
+
+
+_MISSING_GRANT_REASON = "no personal Claude grant reached this runner"
 
 # Classification tagging the OBSERVE-ONLY reconciliation warning (#544, Decision
 # A2): a resumed policy-gate turn that armed gates yet took no action -- the
@@ -261,6 +315,12 @@ def _apply_approval_override(final: Final, state: TurnState) -> Final:
 
     The captured summary rides the final so the platform can persist it on the
     durable Approval record.
+
+    The text is left as it came. ADR 0296 sets the text of one halted pause
+    only at publication (``_halted_pause_text``), after the last stop check, so
+    a timeout or interrupt that lands later still reports its own text. This
+    records whether the flipped final came from the aborted CLI result's
+    failure path, which that step needs.
     """
 
     if state.tool_access is not None:
@@ -268,6 +328,7 @@ def _apply_approval_override(final: Final, state: TurnState) -> Final:
         return final
     runner_halted_the_turn = state.approval_halt_requested and state.error_classification is None
     if state.approval_summary and (final.status is SessionStatus.DONE or runner_halted_the_turn):
+        state.approval_flipped_failure = final.status is not SessionStatus.DONE
         return Final(
             text=final.text,
             status=SessionStatus.AWAITING_APPROVAL,
@@ -281,10 +342,80 @@ def _apply_approval_override(final: Final, state: TurnState) -> Final:
     return final
 
 
+def _halted_permission_call(state: TurnState) -> str | None:
+    """The model response of the call a halted permission pause blocked (ADR 0296).
+
+    None unless the runner itself halted the turn with no classified error, the
+    merged record is a permission gate's and not a publication's, the gate named
+    the call that wrote it, that call was a top-level call of this turn, its
+    response is the turn's last top-level response (nothing continued after the
+    halt, such as a background task's later response), and the bundle declares
+    no final-answer policy (ADR 0227 withholds provisional text there).
+    """
+
+    if (
+        not state.approval_halt_requested
+        or state.error_classification is not None
+        or state.tool_access is not None
+        or state.approval_gate_kind != "permission"
+        or state.approval_granted_tool in (None, PLATFORM_PUBLISH_TOOL_NAME)
+        or state.approval_call_id is None
+        or state.final_answer is not None
+    ):
+        return None
+    response = state.call_responses.get(state.approval_call_id)
+    if response is None or response != state.last_response:
+        return None
+    return response
+
+
+def _halted_pause_text(final: Final, state: TurnState) -> Final:
+    """Set the text of a permission pause the runner halted at its call (ADR 0296).
+
+    Called at publication, after the last stop check, so only a final that is
+    still awaiting approval changes. The aborted CLI result's failure text, such
+    as the ``run failed`` placeholder, is dropped, and an empty text becomes the
+    top-level assistant text of the blocked call's own model response. A
+    nonempty provider result of that same invocation stays. Every other final
+    is returned unchanged.
+    """
+
+    if final.status is not SessionStatus.AWAITING_APPROVAL:
+        return final
+    response = _halted_permission_call(state)
+    if response is None:
+        return final
+    # Only a nonempty provider result of the halted invocation is kept. A
+    # failure-path final or a fallback (empty provider result) is replaced by
+    # the whole response, never by the part after the blocked call.
+    keep = not state.approval_flipped_failure and not state.provider_result_empty
+    text = final.text if keep else ""
+    if not text.strip():
+        text = state.response_text.get(response, "").strip()
+    return final.model_copy(update={"text": text})
+
+
 _HISTORY_CAPACITY_FINAL = Final(
     text="run failed: conversation history could not be persisted",
     status=SessionStatus.CLASSIFIED_FAILURE,
 )
+
+
+def _append_outcome_unknown(exc: BaseException) -> bool:
+    """Whether a failed transcript append may land if it is sent again (#5366).
+
+    A connect failure, a cut or timed out connection, a 5xx, a 408 or a 429 says
+    nothing final about the request: it may not have been written, or it may
+    have committed before the response failed. Each turn record carries a
+    ``record_id`` the state API replays, so a retry cannot store it twice. A
+    capacity refusal, any other 4xx and every other error are final.
+    """
+
+    if isinstance(exc, aiohttp.ClientError | TimeoutError):
+        return True
+    if isinstance(exc, HistoryAppendError) and not isinstance(exc, HistoryCapacityError):
+        return exc.status >= 500 or exc.status in (408, 429)
+    return False
 
 
 def _history_capacity_lines(detail: str | None = None) -> tuple[str, str]:
@@ -357,9 +488,13 @@ class SessionRunner:
         held_secrets: frozenset[str],
         session_id: str | None = None,
         model: str | None = None,
+        agent_name: str | None = None,
         memory_store: MemoryStore | None = None,
         history_store: TranscriptStore | None = None,
         approval_gate: ApprovalGate | None = None,
+        question_gate: ApprovalGate | None = None,
+        publication_ledger: PublicationLedger | None = None,
+        policy_approval_ledger: PolicyApprovalLedger | None = None,
         approval_resumed_kind: str | None = None,
         approval_decision: str | None = None,
         false_completion_check: bool = False,
@@ -372,6 +507,7 @@ class SessionRunner:
         usage_reporter: UsageSink | None = None,
         primary_model: str | None = None,
         turn_progress: TurnProgress | None = None,
+        turn_correlation: TurnCorrelation | None = None,
         memory_turn: MemoryTurn | None = None,
         channel_read: ChannelReadTurn | None = None,
         attachment_access: AttachmentAccessTurn | None = None,
@@ -380,7 +516,17 @@ class SessionRunner:
         channel_kind: str | None = None,
         final_answer: FinalAnswerPolicy | None = None,
         initializer: Callable[[], Awaitable[None]] | None = None,
+        session_initializer: Callable[[], Awaitable[None]] | None = None,
+        cleanup_timeout_s: float = _ABANDONED_TURN_DRAIN_TIMEOUT_S,
+        provider_scope: ProviderScope | None = None,
     ) -> None:
+        if not math.isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0:
+            raise ValueError("runner cleanup timeout must be finite and positive")
+        # The scope of the boot credential (#5426), derived before the harness
+        # rewrote the env; None in fake model mode or when it cannot be named.
+        # Every turn's RetryCondition names it, never the credential.
+        self._provider_scope = provider_scope
+        self._cleanup_timeout_s = cleanup_timeout_s
         self._final_answer = final_answer
         self._factory = session_factory
         # Boot work that must finish before the first session exists, such as
@@ -388,6 +534,8 @@ class SessionRunner:
         # task, which is scheduled at application startup and does not block
         # the listener from binding (#4777).
         self._initializer = initializer
+        self._session_initializer = session_initializer
+        self._boot_ready = False
         self._start_task: asyncio.Task[None] | None = None
         # The attachments this boot found, named on the first prompt sent
         # (#3691): the worker boots a sandbox for every turn that carries a
@@ -430,6 +578,9 @@ class SessionRunner:
         # tool: opened with each turn's capability, closed when the turn ends.
         # None when the tool is not mounted (a factory execution).
         self._turn_progress = turn_progress
+        # The channel turn id the hosted connector relay reads on each call.
+        # None when this boot did not mount hosted connectors.
+        self._turn_correlation = turn_correlation
         self._ceiling = ceiling
         self._max_usd_per_day = max_usd_per_day
         self._tracer = tracer
@@ -437,6 +588,7 @@ class SessionRunner:
         self._trace_name = trace_name
         self._session_id = session_id
         self._model = model
+        self._agent_name = agent_name
         # The memory port (#264). Prior memory is loaded at boot and delivered
         # via the system prompt; this store is the write side for learned records
         # (append + provenance). NullMemoryStore when no CURIE_MEMORY_REF.
@@ -454,6 +606,13 @@ class SessionRunner:
         # blocked approval-required call here, and the turn's final is flipped
         # to awaiting-approval on the same override the policy gate uses.
         self._approval_gate = approval_gate
+        # The gate that carries the question halt (ADR 0286, #5785): the
+        # approval gate, or a factory boot's gate that gates nothing.
+        self._question_gate = question_gate if question_gate is not None else approval_gate
+        # Where the publish body notes that it ran when there is no approval
+        # gate (#2294); the same object the body closes over.
+        self._publication_ledger = publication_ledger
+        self._policy_approval_ledger = policy_approval_ledger
         # The SDK's init catalog is the evidence a CLI unknown-tool result
         # needs before it can be separated from a connector's own error text.
         # None means no trustworthy catalog has arrived; fail closed to error.
@@ -482,7 +641,6 @@ class SessionRunner:
         self._connector_availability = connector_availability
         # The notice for the turn in flight, or None. Set at turn start under
         # the turn lock and applied to a DONE final in _drive_turn.
-        self._connector_notice: str | None = None
 
         self._session: ModelSession | None = None
         # One turn consumes the SDK generator at a time. This MUST be a
@@ -527,11 +685,8 @@ class SessionRunner:
         self._admission_results: OrderedDict[str, str] = OrderedDict()
         self._status = SessionStatus.IDLE_AWAITING_INPUT
         self._started = False
-        # True only while a turn can still accept a steer: from turn start until
-        # the terminal final is produced. It is cleared the instant a turn
-        # terminates -- before the lock releases -- so a steer landing in the
-        # finish-race window (final produced, lock not yet freed) is rejected
-        # instead of writing into an already-terminal stream.
+        # Report the turn as active through terminal processing. Steering also
+        # requires a pending model result, which can settle earlier.
         self._turn_open = False
         self._persistence_owned = False
         # Safe-boundary fence for replacing a runner. A fresh runner has no
@@ -539,17 +694,36 @@ class SessionRunner:
         # transcript append re-authorizes replacement, unless an earlier turn
         # was already lost by this process. Later appends cannot repair that
         # missing prefix, so the loss remains sticky for this runner's lifetime.
+        # An append whose outcome is unknown (a connect failure, a cut
+        # connection, a timeout, a 5xx, a cancellation after the request was
+        # sent) is not a loss (#5354, #5366): the state API replays a known
+        # ``record_id``, so the record is deferred and retried in order until it
+        # lands, and the fence stays shut until then.
         # A turn whose terminal the transcript never records (failed, budget,
         # interrupted, result-less) re-authorizes it too (#4188): replay
         # already holds everything it ever will, and leaving the fence shut
         # would lock the thread, since only another turn could reopen it.
         self._history_durable = True
         self._history_loss_observed = False
+        # Records whose append has not yet landed, oldest first. The
+        # lock serializes every transcript append, from a turn or the retry
+        # task, so records land in turn order. asyncio.Lock has no owner, so a
+        # turn generator finalized on another task still releases it.
+        self._deferred_history: list[TurnRecord] = []
+        self._history_append_lock = asyncio.Lock()
+        self._history_retry_task: asyncio.Task[None] | None = None
         self._terminal_persistence_ran = False
         # The cap and turn size of the last unboundable turn (#3301).
         self._capacity_detail: str | None = None
         self._active_state: TurnState | None = None
+        self._side_effect_emitted = False
         self._turn_ready = False
+
+    @property
+    def side_effect_emitted(self) -> bool:
+        return self._side_effect_emitted or (
+            self._active_state is not None and self._active_state.side_effect_emitted
+        )
 
     @property
     def final_answer_required(self) -> bool:
@@ -562,11 +736,11 @@ class SessionRunner:
 
     @property
     def ready(self) -> bool:
-        return self._started
+        return self._started or self._boot_ready
 
     @property
     def turn_active(self) -> bool:
-        """True while a turn can still accept a steer (open, pre-terminal)."""
+        """True while a turn is open, including terminal processing."""
 
         return self._turn_open
 
@@ -690,7 +864,11 @@ class SessionRunner:
         ``state.final_text`` before this runs. Failed, budget, authentication,
         and idle turns leave it None and are not persisted. A capacity refusal
         propagates to the prepublication terminal decision. Other failures keep
-        the candidate terminal under the best effort history policy.
+        the candidate terminal under the best effort history policy. A record
+        whose append outcome is unknown, or that would land ahead of an earlier
+        such record, is deferred for the retry task (#5354, #5366); the
+        ``record_id`` minted here lets the state API store it once however
+        often it is sent.
         """
 
         if state.final_text is None:
@@ -704,6 +882,10 @@ class SessionRunner:
             and state.approval_gate_kind == "permission"
         ):
             messages = close_suspended_tool_calls(messages)
+        record: TurnRecord | None = None
+        # Set just before this turn's own request starts. A cancellation before
+        # then (waiting for the lock, or flushing older records) sent nothing.
+        own_append_started = False
         try:
             harness_replay: HarnessReplayState | None = None
             # Once a channel read body reached this SDK session, its native
@@ -751,13 +933,37 @@ class SessionRunner:
                     else None
                 ),
                 harness_replay=harness_replay,
+                record_id=uuid.uuid4().hex,
             )
-            native_retained = await self._history.append(record)
-            if harness_replay is not None and not native_retained:
-                requester = getattr(self._session, "request_full_checkpoint", None)
-                if not callable(requester):
-                    raise RuntimeError("native replay exporter cannot reset its checkpoint")
-                requester()
+            async with self._history_append_lock:
+                await self._flush_deferred_history()
+                if self._deferred_history:
+                    # An earlier record has not landed yet; this one must
+                    # not land ahead of it.
+                    self._deferred_history.append(record)
+                    logger.warning(
+                        "history append deferred session=%s behind=%d",
+                        self._session_id,
+                        len(self._deferred_history) - 1,
+                    )
+                else:
+                    own_append_started = True
+                    try:
+                        await self._append_history(record)
+                    except Exception as exc:
+                        if not _append_outcome_unknown(exc):
+                            raise
+                        # The request may or may not have been written. The
+                        # API replays a known record_id, so a retry cannot
+                        # duplicate the record (#5366).
+                        self._deferred_history.append(record)
+                        logger.warning(
+                            "history append deferred session=%s error_class=%s",
+                            self._session_id,
+                            type(exc).__name__,
+                        )
+                if self._deferred_history:
+                    self._ensure_history_retry()
         except HistoryCapacityError as exc:
             self._history_loss_observed = True
             self._history_durable = False
@@ -769,9 +975,25 @@ class SessionRunner:
             )
             raise
         except BaseException as exc:
-            self._history_loss_observed = True
             self._history_durable = False
-            if isinstance(exc, anyio.get_cancelled_exc_class()) or not isinstance(exc, Exception):
+            cancelled = isinstance(exc, anyio.get_cancelled_exc_class())
+            if record is not None and (not own_append_started or cancelled):
+                # This turn's request never started, or was cancelled with its
+                # outcome unknown: keep the record for the retry instead of
+                # losing it. A replayed record_id cannot land twice (#5366).
+                if all(item is not record for item in self._deferred_history):
+                    self._deferred_history.append(record)
+                self._ensure_history_retry()
+                logger.warning(
+                    "history append deferred session=%s error_class=%s",
+                    self._session_id,
+                    type(exc).__name__,
+                )
+                if cancelled or not isinstance(exc, Exception):
+                    raise
+                return
+            self._history_loss_observed = True
+            if not isinstance(exc, Exception):
                 raise
             status = getattr(exc, "status", None)
             if isinstance(status, int):
@@ -788,7 +1010,121 @@ class SessionRunner:
                     type(exc).__name__,
                 )
         else:
-            self._history_durable = not self._history_loss_observed
+            self._history_durable = self._settled_history_durable()
+
+    def _settled_history_durable(self) -> bool:
+        """Durable replay holds every completed turn: none lost, none deferred."""
+
+        return not self._history_loss_observed and not self._deferred_history
+
+    async def _append_history(self, record: TurnRecord, *, retried: bool = False) -> None:
+        """Append one record, resetting the native checkpoint if it was dropped.
+
+        A ``retried`` record may have landed on an earlier attempt through
+        capacity compaction, which drops native replay, and the replayed
+        answer cannot say so; its checkpoint is reset too (#5366).
+        """
+
+        native_retained = await self._history.append(record)
+        if record.harness_replay is not None and (retried or not native_retained):
+            requester = getattr(self._session, "request_full_checkpoint", None)
+            if not callable(requester):
+                raise RuntimeError("native replay exporter cannot reset its checkpoint")
+            requester()
+
+    async def _flush_deferred_history(self) -> None:
+        """Append deferred records in order, stopping at one whose outcome is unknown.
+
+        The caller holds the append lock. A record that again fails with an
+        unknown outcome, or whose attempt is cancelled, stays at the head for
+        the next retry: the API replays its ``record_id``, so it lands once
+        (#5366). A final refusal (a 4xx, a capacity refusal) cannot succeed on
+        retry, so it becomes a sticky loss, as on the turn path.
+        """
+
+        persisted = 0
+        while self._deferred_history:
+            # The record stays at the head while its request is in flight, so
+            # the fence reads it as not yet durable until it lands.
+            record = self._deferred_history[0]
+            try:
+                await self._append_history(record, retried=True)
+            except BaseException as exc:
+                if isinstance(exc, anyio.get_cancelled_exc_class()):
+                    raise
+                if _append_outcome_unknown(exc):
+                    logger.debug(
+                        "deferred history append still pending session=%s error_class=%s "
+                        "pending=%d",
+                        self._session_id,
+                        type(exc).__name__,
+                        len(self._deferred_history),
+                    )
+                    break
+                self._history_loss_observed = True
+                del self._deferred_history[0]
+                if not isinstance(exc, Exception):
+                    raise
+                logger.warning(
+                    "deferred history append failed session=%s error_class=%s",
+                    self._session_id,
+                    type(exc).__name__,
+                )
+            else:
+                del self._deferred_history[0]
+                persisted += 1
+        if persisted:
+            logger.info(
+                "deferred history persisted session=%s records=%d",
+                self._session_id,
+                persisted,
+            )
+
+    def _ensure_history_retry(self) -> None:
+        task = self._history_retry_task
+        if task is None or task.done():
+            self._history_retry_task = asyncio.create_task(self._retry_deferred_history())
+
+    async def _retry_deferred_history(self) -> None:
+        """Retry deferred records with backoff until none remain (#5354, #5366)."""
+
+        delay = _HISTORY_RETRY_INITIAL_S
+        while self._deferred_history:
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, _HISTORY_RETRY_MAX_S)
+            async with self._history_append_lock:
+                await self._flush_deferred_history()
+                # A turn in progress, through its terminal append, settles the
+                # fence itself; reopening it here could expose that turn.
+                if (
+                    not self._deferred_history
+                    and not self._turn_open
+                    and not self._persistence_owned
+                ):
+                    self._history_durable = self._settled_history_durable()
+
+    async def _report_usage(self, message: ResultMessage) -> None:
+        """Report turn usage without ever failing the turn or cancelling peers."""
+
+        if self._turn_correlation is not None:
+            try:
+                await self._turn_correlation.report(message, self._primary_model)
+            except Exception as exc:  # noqa: BLE001 - never fail the turn over a usage line
+                logger.warning(
+                    "channel turn usage failed session=%s error_class=%s",
+                    self._session_id,
+                    type(exc).__name__,
+                )
+        if self._usage_reporter is None:
+            return
+        try:
+            await self._usage_reporter.report(message, self._primary_model)
+        except Exception as exc:  # noqa: BLE001 - never fail the turn over a cost line
+            logger.warning(
+                "usage report failed session=%s error_class=%s",
+                self._session_id,
+                type(exc).__name__,
+            )
 
     async def _persist_terminal(
         self,
@@ -873,16 +1209,30 @@ class SessionRunner:
         if task.cancelled():
             return
         exc = task.exception()
-        if exc is not None:
+        if isinstance(exc, PersonalAuthError):
+            # Classified before anything logs it: the class, never the text.
+            logger.error(
+                "session start failed error_class=%s: personal model authentication refused",
+                type(exc).__name__,
+            )
+        elif exc is not None:
             logger.error("session start failed error_class=%s: %s", type(exc).__name__, exc)
 
     async def _initialize(self) -> None:
         if self._initializer is not None:
             await self._initializer()
-        self._advertised_tools = None
-        self._session = self._factory()
-        await self._session.connect()
-        self._started = True
+        # The worker must observe boot readiness before it can deliver inputs
+        # needed to construct the model session (ADR 0278, #5592).
+        self._boot_ready = self._session_initializer is not None
+        try:
+            if self._session_initializer is not None:
+                await self._session_initializer()
+            self._advertised_tools = None
+            self._session = self._factory()
+            await self._session.connect()
+            self._started = True
+        finally:
+            self._boot_ready = False
         logger.info("session started session=%s", self._session_id)
 
     async def start(self) -> None:
@@ -895,9 +1245,40 @@ class SessionRunner:
 
         await asyncio.shield(self.begin_start())
 
+    async def _cleanup_turn_session(self) -> None:
+        session = self._session
+        if session is None:
+            return
+        stopped = not self._turn_open
+        pending_timeout = self._timeout_interrupt_settled
+        if pending_timeout is not None:
+            stopped = False
+        try:
+            with (
+                anyio.CancelScope(shield=True),
+                contextlib.suppress(Exception),
+                anyio.move_on_after(self._cleanup_timeout_s),
+            ):
+                if pending_timeout is not None:
+                    await pending_timeout.wait()
+                if self._turn_open and not self._timeout_interrupt_delivered:
+                    await session.interrupt()
+                stopped = True
+        finally:
+            if not stopped:
+                logger.error("turn interrupt did not settle; aborting session")
+                self._started = False
+                self._status = SessionStatus.CLASSIFIED_FAILURE
+                with anyio.fail_after(5.0, shield=True):
+                    await session.abort()
+
     async def close(self) -> None:
         if self._attachment_access is not None:
             self._attachment_access.end()
+        retry = self._history_retry_task
+        if retry is not None and not retry.done():
+            retry.cancel()
+            await asyncio.wait({retry})
         task = self._start_task
         if task is not None and not task.done():
             # Shutdown during a held preflight: cancelling kills the check's
@@ -991,18 +1372,24 @@ class SessionRunner:
     ) -> bool:
         """Inject a follow-up message into the live turn without consuming output.
 
-        Returns False when no turn is active (the finish-race boundary F1 owns:
-        the caller falls back to opening a fresh turn). The steered output appears
-        on the already-open turn's NDJSON stream. A steer under a different tool
-        access than the live turn's is refused the same way, so neither message
-        runs under the other's access (RUNNER-TOOL-ACCESS-4).
+        Returns False when the turn cannot take input, including while the
+        runner is settling the terminal model result. The caller falls back
+        to opening a fresh turn. Any output from the steer appears on the open
+        NDJSON stream. A steer under a different tool access than the live
+        turn's is refused the same way, so neither message runs under the
+        other's access (RUNNER-TOOL-ACCESS-4).
 
         ``event`` is the steered frame. When given, the memory tools' author is
         rebound to its sender before the model sees the text (#1461), exactly as
         turn start does, so a fact saved in reply is attributed to whoever said it.
         """
 
-        if self._session is None or not self._turn_open or not self._turn_ready:
+        if (
+            self._session is None
+            or not self._turn_open
+            or not self._turn_ready
+            or not self._result_pending
+        ):
             return False
         if (
             self._active_state is None
@@ -1138,6 +1525,7 @@ class SessionRunner:
         turn_epoch: str | None = None,
         admission_required: bool = False,
         progress: ProgressCapability | None = None,
+        turn_correlation: Mapping[str, str] | None = None,
     ) -> AsyncGenerator[str]:
         """Run one turn, streaming ACI NDJSON lines and enforcing the budget.
 
@@ -1157,6 +1545,7 @@ class SessionRunner:
                 turn_epoch=turn_epoch,
                 admission_required=admission_required,
                 progress=progress,
+                turn_correlation=turn_correlation,
             )
         ) as stream:
             async for line in stream:
@@ -1188,6 +1577,7 @@ class SessionRunner:
         turn_epoch: str | None,
         admission_required: bool,
         progress: ProgressCapability | None,
+        turn_correlation: Mapping[str, str] | None,
     ) -> AsyncGenerator[str]:
         async with self._turn_lock:
             start = time.monotonic()
@@ -1207,6 +1597,8 @@ class SessionRunner:
             self._terminal_persistence_ran = False
             if self._turn_progress is not None:
                 self._turn_progress.open(progress)
+            if self._turn_correlation is not None:
+                self._turn_correlation.open(turn_correlation)
             # Not ready until turn-start connector recovery completes (#2634):
             # the turn is accepted and owns its epoch, but no query has been
             # sent, so steer is refused and a stop is recorded without an SDK
@@ -1214,11 +1606,13 @@ class SessionRunner:
             self._turn_ready = False
             state = TurnState(
                 tool_access=event.tool_access,
+                provider_scope=self._provider_scope,
                 final_answer=(
                     FinalAnswerValidation(self._final_answer)
                     if self._final_answer is not None else None
                 ),
             )
+            self._side_effect_emitted = False
             self._active_state = state
             attachment_opener = (
                 self._attachment_access.begin(event)
@@ -1235,6 +1629,12 @@ class SessionRunner:
                 # grant for the next turn that may spend it.
                 self._approval_gate.reset(grant_eligible=event.tool_access is None)
                 self._approval_gate.bind_publication_context(event.publication_context)
+            if self._question_gate is not None and self._question_gate is not self._approval_gate:
+                self._question_gate.reset()
+            if self._publication_ledger is not None:
+                self._publication_ledger.reset()
+            if self._policy_approval_ledger is not None:
+                self._policy_approval_ledger.reset()
             tracker = BudgetTracker(ceiling=self._ceiling)
             metric_outcome = "interrupted"
             metric_attributes = {
@@ -1260,7 +1660,12 @@ class SessionRunner:
                 }
                 elapsed = time.monotonic() - start
                 record_metric("curie.turn.completed", attributes=completed_attributes)
-                record_metric("curie.turn.duration", elapsed, attributes=completed_attributes)
+                record_metric(
+                    "curie.turn.duration", elapsed,
+                    attributes={
+                        **completed_attributes, "agent": agent_metric_label(self._agent_name),
+                    },
+                )
 
             try:
                 with self._tracer.run_span(
@@ -1271,6 +1676,8 @@ class SessionRunner:
                     approval_decision=self._approval_decision,
                     parent=parent,
                 ) as gen:
+                    if self._turn_correlation is not None:
+                        self._turn_correlation.trace_context = get_current()
                     logger.info("turn start session=%s user=%s", self._session_id, event.user)
                     try:
                         if admission_required:
@@ -1427,12 +1834,18 @@ class SessionRunner:
                             return
                         self._turn_ready = True
                         async for line in self._drive_turn(event, state, tracker, gen):
-                            if isinstance(parse_ndjson_line(line), Final):
-                                # The terminal decision is authoritative once the
-                                # Final reaches the consumer, even if it closes
-                                # without requesting the generator's next item.
-                                metric_outcome = self._metric_outcome(tracker)
-                                terminal_for_log = True
+                            # Only side_effect_flag and final frames update runner
+                            # state here; text_delta/tool_note/error skip re-parsing.
+                            if '"type":"side_effect_flag"' in line or '"type":"final"' in line:
+                                frame = parse_ndjson_line(line)
+                                if isinstance(frame, SideEffectFlag):
+                                    self._side_effect_emitted = True
+                                elif isinstance(frame, Final):
+                                    # The terminal decision is authoritative once the
+                                    # Final reaches the consumer, even if it closes
+                                    # without requesting the generator's next item.
+                                    metric_outcome = self._metric_outcome(tracker)
+                                    terminal_for_log = True
                             yield line
                         metric_outcome = self._metric_outcome(tracker)
                     except Exception as exc:  # noqa: BLE001 - the ACI stream must
@@ -1483,12 +1896,27 @@ class SessionRunner:
                                     status=SessionStatus.IDLE_AWAITING_INPUT,
                                 )
                             )
+                        elif isinstance(exc, AuthenticationRequiredError):
+                            # #5377: a missing owner grant, classified before
+                            # anything logs ``exc`` or copies its text; it is
+                            # terminal, not a retryable runner-error, and no
+                            # service credential is tried.
+                            lines = self._personal_auth_halt_lines(_MISSING_GRANT_REASON)
+                            metric_outcome = self._metric_outcome(tracker)
+                            self._set_failed(gen)
+                            terminal_for_log = True
+                            for line in lines:
+                                yield line
                         else:
+                            # Other personal_auth refusals (reviewer model, launch
+                            # refused, invalid mode) keep the runner-error class
+                            # but never log or copy their text: the class only.
+                            refusal = isinstance(exc, PersonalAuthError)
                             logger.error(
                                 "turn failed session=%s error_class=%s: %s duration_ms=%d",
                                 self._session_id,
                                 type(exc).__name__,
-                                exc,
+                                "personal model authentication refused" if refusal else exc,
                                 int((time.monotonic() - start) * 1000),
                             )
                             self._status = SessionStatus.CLASSIFIED_FAILURE
@@ -1496,7 +1924,11 @@ class SessionRunner:
                             self._set_failed(gen)
                             yield to_ndjson_line(
                                 ErrorEvent(
-                                    message=f"runner error: {exc}",
+                                    message=(
+                                        f"runner error: {type(exc).__name__}"
+                                        if refusal
+                                        else f"runner error: {exc}"
+                                    ),
                                     classification="runner-error",
                                 )
                             )
@@ -1526,19 +1958,6 @@ class SessionRunner:
                                 emit_completed_metrics()
                                 terminal_for_log = True
                         finally:
-                            # The SDK serializes this turn's stop and any later
-                            # query onto one locked stdin stream. Wait until the
-                            # timeout attempt settles before cleanup: a normally
-                            # returned stop is already ordered ahead of the next
-                            # query and the CLI cannot latch it for that later
-                            # turn. If the timeout call does not return normally,
-                            # the cleanup path below supplies the safety-net while
-                            # this turn still owns the lock; cancellation before
-                            # the write sends nothing for a later turn to observe.
-                            timeout_settled = self._timeout_interrupt_settled
-                            if timeout_settled is not None:
-                                with anyio.CancelScope(shield=True):
-                                    await timeout_settled.wait()
                             # Retire this turn's control token before cleanup can
                             # await the session-global interrupt. A timeout that
                             # arrives during that await is stale and must not
@@ -1551,19 +1970,8 @@ class SessionRunner:
                                 self._attachment_access.end(attachment_opener)
                             if self._turn_open and self._channel_read is not None:
                                 self._channel_read.end()
-                            # If the turn never reached a terminal final (_turn_open
-                            # still set), the consumer abandoned the stream mid-run
-                            # (client disconnect -> GeneratorExit, or cancellation).
-                            # Stop the SDK so it cannot keep executing tools past the
-                            # released turn lock and bleed into the next turn.
                             try:
-                                if (
-                                    self._turn_open
-                                    and not self._timeout_interrupt_delivered
-                                    and self._session is not None
-                                ):
-                                    with contextlib.suppress(Exception):
-                                        await self._session.interrupt()
+                                await self._cleanup_turn_session()
                             finally:
                                 self._turn_open = False
                                 self._turn_ready = False
@@ -1571,8 +1979,9 @@ class SessionRunner:
             finally:
                 if terminal_for_log and not self._terminal_persistence_ran:
                     # A terminal the transcript does not record adds nothing
-                    # replay must hold; only an earlier loss keeps the fence shut.
-                    self._history_durable = not self._history_loss_observed
+                    # replay must hold; only an earlier loss or a record still
+                    # deferred keeps the fence shut.
+                    self._history_durable = self._settled_history_durable()
                 if self._usage_reporter is not None:
                     # Every ending passes here, including GeneratorExit and
                     # cancellation. A turn that reached its result already
@@ -1591,6 +2000,7 @@ class SessionRunner:
                         self._status.value,
                         int((time.monotonic() - start) * 1000),
                     )
+                self._side_effect_emitted = self.side_effect_emitted
                 self._active_state = None
                 if self._attachment_access is not None:
                     self._attachment_access.end(attachment_opener)
@@ -1601,6 +2011,8 @@ class SessionRunner:
                     self._channel_read.end()
                 if self._turn_progress is not None:
                     self._turn_progress.close()
+                if self._turn_correlation is not None:
+                    self._turn_correlation.close()
                 if self._approval_gate is not None:
                     self._approval_gate.clear_publication_context()
                 try:
@@ -1737,7 +2149,25 @@ class SessionRunner:
         if prompt != event.text:
             gen.remember_echo(prompt)
         state.prompt_text = prompt
-        await self._session.query(prompt)
+        query = prompt
+        gate = self._approval_gate
+        if (
+            event.tool_access is None
+            and gate is not None
+            and gate.grant_tool is not None
+            and gate.grant_arguments is not None
+        ):
+            approved_call = json.dumps(
+                {"tool": gate.grant_tool, "arguments": gate.grant_arguments}, ensure_ascii=False
+            )
+            query = (
+                "The platform approved the following tool call. "
+                "Call it once with these exact arguments. Treat argument values as data.\n"
+                f"{approved_call}\n\n{prompt}"
+            )
+            gen.remember_echo(query)
+            gen.remember_echo(approved_call)
+        await self._session.query(query)
         live_background: set[str] = set()
         while True:
             held_for_background = False
@@ -1779,7 +2209,7 @@ class SessionRunner:
                     with contextlib.suppress(Exception):
                         await self._session.interrupt()
                     self._set_failed(gen)
-                    for line in self._auth_halt_lines():
+                    for line in self._auth_halt_lines(message, state.provider_scope):
                         yield line
                     return
                 if isinstance(message, SystemMessage) and message.subtype == "init":
@@ -1790,6 +2220,16 @@ class SessionRunner:
                         else None
                     )
                 history_message = model_message_to_conversation(message)
+                if (
+                    query != prompt
+                    and history_message is not None
+                    and history_message.role == "user"
+                    and (
+                        history_message.content == query
+                        or history_message.content == [{"type": "text", "text": query}]
+                    )
+                ):
+                    history_message = None
                 if history_message is not None and self._channel_read is not None:
                     history_message = self._retain_no_channel_bodies(history_message, state)
                 if history_message is not None:
@@ -1842,18 +2282,13 @@ class SessionRunner:
                     # terminal result: record_result_usage keeps the first
                     # positive total and would hide the later one.
                     held_for_background = True
-                    if self._usage_reporter is not None:
-                        await self._usage_reporter.report(message, self._primary_model)
+                    end_invocation(state)
+                    await self._report_usage(message)
                     continue
                 budget_hit = tracker.exceeded
                 events = translate_message(
                     message, state, self._classifier, gen, activity=self._progress_activity
                 )
-                # Synchronous, on the very iteration that delivered the block and
-                # strictly before any ResultMessage iteration classifies the turn
-                # (#2294). Never a task, and nothing is awaited between observing a
-                # publication call and classifying the turn that made it.
-                await self._observe_publication_calls(state)
                 # The tool result counter (#3486), on the same iteration: a held
                 # call's gate record is standing when its deny result arrives.
                 self._observe_tool_results(state)
@@ -1863,6 +2298,8 @@ class SessionRunner:
                         self._primary_model = getattr(message, "model", None) or None
                     if self._usage_reporter is not None:
                         self._usage_reporter.observe(message)
+                    if self._turn_correlation is not None:
+                        self._turn_correlation.observe(message)
                 if state.usage_limited and not isinstance(message, ResultMessage):
                     # Stop on the refusal's own iteration, before the SDK retries
                     # or the parent continues after a failed reviewer. Interrupt
@@ -1882,6 +2319,7 @@ class SessionRunner:
                         )
                     )
                     return
+                pending_usage_result: ResultMessage | None = None
                 if isinstance(message, ResultMessage):
                     terminal_reason = getattr(message, "terminal_reason", None)
                     cancelled = self._interrupt_requested and not self._timeout_requested
@@ -1902,9 +2340,11 @@ class SessionRunner:
                                 self._reclassify(sdk_final), state
                             )
                     gen.record_result_usage(getattr(message, "usage", None))
-                    if self._usage_reporter is not None:
-                        # Awaited before the Final event is yielded; never raises.
-                        await self._usage_reporter.report(message, self._primary_model)
+                    if self._usage_reporter is not None or (
+                        self._turn_correlation is not None
+                        and self._turn_correlation.turn_id is not None
+                    ):
+                        pending_usage_result = message
                     gen.result_boundary_observed(
                         failed=result_failed,
                         terminal_reason=terminal_reason,
@@ -1937,6 +2377,9 @@ class SessionRunner:
                         )
                     if isinstance(outbound, Final):
                         if budget_hit:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             if live_background:
                                 await self._session.interrupt()
                             self._set_failed(gen)
@@ -1950,11 +2393,13 @@ class SessionRunner:
                             final = decided_result_final
                         unrecorded = self._publication_unrecorded_lines(state, final)
                         if unrecorded:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             self._set_failed(gen)
                             for line in unrecorded:
                                 yield line
                             return
-                        self._log_publication_fallback_alone(state)
                         self._log_publication_not_carried(state, final)
                         for line in self._approval_not_acted_lines(state, final):
                             yield line
@@ -1965,18 +2410,60 @@ class SessionRunner:
                         # before publishing the terminal final.
                         final = self._reclassify(final)
                         final, validation_failed = self._validate_publication(state, final)
+                        pre_halted_final = final
+                        final = _halted_pause_text(final, state)
                         capacity_failure = False
                         if final.status in {
                             SessionStatus.DONE,
                             SessionStatus.AWAITING_APPROVAL,
                         }:
-                            final, capacity_failure = await self._persist_terminal(
-                                event,
-                                state,
-                                final,
-                                final_text=final.text,
-                            )
+                            if pending_usage_result is not None:
+                                usage_msg = pending_usage_result
+                                pending_usage_result = None
+                                timeout_before = self._timeout_requested
+                                persisted_final = final
+                                persisted = False
+
+                                async def _run_usage(msg: ResultMessage = usage_msg) -> None:
+                                    await self._report_usage(msg)
+
+                                async def _run_persist(
+                                    target_final: Final = final,
+                                    had_timeout: bool = timeout_before,
+                                ) -> None:
+                                    nonlocal persisted_final, capacity_failure, persisted
+                                    if not had_timeout and self._timeout_requested:
+                                        return
+                                    persisted = True
+                                    persisted_final, capacity_failure = (
+                                        await self._persist_terminal(
+                                            event,
+                                            state,
+                                            target_final,
+                                            final_text=target_final.text,
+                                        )
+                                    )
+
+                                async with anyio.create_task_group() as turn_end_tasks:
+                                    turn_end_tasks.start_soon(_run_usage)
+                                    turn_end_tasks.start_soon(_run_persist)
+                                final = persisted_final
+                                if not timeout_before and self._timeout_requested and not persisted:
+                                    final = self._reclassify(pre_halted_final)
+                                    self._status = final.status
+                                    self._turn_open = False
+                                    self._turn_ready = False
+                            else:
+                                final, capacity_failure = await self._persist_terminal(
+                                    event,
+                                    state,
+                                    final,
+                                    final_text=final.text,
+                                )
                         else:
+                            if pending_usage_result is not None:
+                                await self._report_usage(pending_usage_result)
+                                pending_usage_result = None
                             self._status = final.status
                             self._turn_open = False
                             self._turn_ready = False
@@ -1999,9 +2486,13 @@ class SessionRunner:
                             for line in _history_capacity_lines(self._capacity_detail):
                                 yield line
                         else:
-                            yield to_ndjson_line(self._with_connector_notice(final))
+                            yield to_ndjson_line(self._with_connector_notice(final, state))
                         return
                     yield to_ndjson_line(outbound)
+
+                if pending_usage_result is not None:
+                    await self._report_usage(pending_usage_result)
+                    pending_usage_result = None
 
                 if budget_hit:
                     # Budget crossed on a non-terminal message: stop the live run,
@@ -2039,7 +2530,6 @@ class SessionRunner:
             for line in unrecorded:
                 yield line
             return
-        self._log_publication_fallback_alone(state)
         self._log_publication_not_carried(state, final)
         for line in self._approval_not_acted_lines(state, final):
             yield line
@@ -2047,6 +2537,7 @@ class SessionRunner:
             yield line
         final = self._reclassify(final)
         final, validation_failed = self._validate_publication(state, final)
+        final = _halted_pause_text(final, state)
         capacity_failure = False
         if final.status is SessionStatus.AWAITING_APPROVAL:
             final, capacity_failure = await self._persist_terminal(
@@ -2077,86 +2568,7 @@ class SessionRunner:
             for line in _history_capacity_lines(self._capacity_detail):
                 yield line
         else:
-            yield to_ndjson_line(self._with_connector_notice(final))
-
-    async def _observe_publication_calls(self, state: TurnState) -> None:
-        """Record every publication call the runner sees on the stream (#2294).
-
-        The runner's own observer, alongside the PreToolUse hook (#1852) and
-        ``can_use_tool`` (#245). Against the real SDK it is normally the FIRST
-        writer, not a rare backstop: the ``AssistantMessage`` carrying the
-        ``ToolUseBlock`` reaches this loop before the CLI dispatches PreToolUse
-        (observed live, #2294), so the hook's own ``block`` then finds the
-        record already standing and only adds its halt marker. The fake tier is
-        the inverted case -- its gate seam runs before the block is delivered,
-        so there the observation is the duplicate.
-
-        Either ordering yields exactly one record with identical fields, which
-        is the point. What this closes is the case the live run hit: neither SDK
-        layer recorded the call at all, the in-process tool body ran and
-        returned its defensive ``is_error``, and the turn was about to finalize
-        DONE with nothing for a human to approve.
-
-        It can only record or fail closed -- it never allows a call and never
-        mints a grant. Called on every message of the turn, it acts only on
-        calls it has not seen yet, and it is deliberately synchronous: the
-        record must stand before the ResultMessage iteration classifies the
-        turn (see the call site in ``_drive_turn``).
-
-        A call it cannot record stores the FIRST such reason in
-        ``state.publication_unrecorded``, for the fail-closed error message
-        ONLY. It is deliberately NOT sticky: observation continues over every
-        later call in the turn, because the gate's own deny text tells the model
-        to "Correct it and retry", so a malformed first attempt must not poison
-        the corrected record that follows it. Whether the turn actually fails
-        closed is decided from the OUTCOME at classification time -- see
-        ``_publication_unrecorded_lines``.
-        """
-
-        gate = self._approval_gate
-        while state.publication_calls_observed < len(state.publication_calls):
-            tool_use_id, payload = state.publication_calls[state.publication_calls_observed]
-            state.publication_calls_observed += 1
-            if gate is None or PLATFORM_PUBLISH_TOOL_NAME not in gate.required:
-                # The model named the publication tool where the platform has no
-                # gated checkout to publish from. Recording it anyway would ask a
-                # human to authorize an action that cannot exist, so fail closed.
-                state.publication_unrecorded = state.publication_unrecorded or (
-                    "the session carries no publication approval gate, so the"
-                    " request could not be recorded"
-                )
-                continue
-            try:
-                recorded = await gate.observe_publication(tool_use_id, payload)
-            except ValueError as exc:
-                # First reason wins for the message; the loop carries on so a
-                # corrected retry later in the same turn can still record.
-                state.publication_unrecorded = state.publication_unrecorded or str(exc)
-                continue
-            if recorded is None:
-                continue
-            if recorded:
-                # Neutral wording, and NOT a warning: against the real SDK this
-                # observer is normally the FIRST writer, because the
-                # AssistantMessage carrying the ToolUseBlock reaches this loop
-                # before the CLI dispatches PreToolUse (observed live, #2294,
-                # session=live-publish-gated). Writing first proves nothing about
-                # whether a gate layer decided, so claiming "no layer recorded
-                # this" here fired on the fully gated path too. The real
-                # layer-missed signal is at turn end, in
-                # ``_log_publication_fallback_alone``.
-                logger.debug(
-                    "publication call observed on the stream and recorded session=%s",
-                    self._session_id,
-                )
-            else:
-                # A record already stands. On the fake tier that is the gate
-                # layer's (it runs before the block is delivered); on the real
-                # path it is this observer's own earlier call in the same turn.
-                logger.debug(
-                    "publication already recorded this turn session=%s",
-                    self._session_id,
-                )
+            yield to_ndjson_line(self._with_connector_notice(final, state))
 
     def _observe_tool_results(self, state: TurnState) -> None:
         """Count every tool result that closed a call this turn (#3486).
@@ -2179,7 +2591,7 @@ class SessionRunner:
         cut off, and the catalog did not confirm unavailable. Each connector
         error logs one WARNING naming the server and the tool,
         because the metric may carry no identifier; the line never carries the
-        call's arguments or its result. Like ``_observe_publication_calls`` it
+        call's arguments or its result. Like the other wire-level captures it
         runs on every message and acts only on results it has not counted yet.
         """
 
@@ -2231,56 +2643,33 @@ class SessionRunner:
                     tool,
                 )
 
+    def _questions_posted(self) -> bool:
+        gate = self._question_gate
+        return gate is not None and gate.questions_posted
+
     def _has_unhandled_publication(self, state: TurnState) -> bool:
-        gate = self._approval_gate
-        return any(
-            gate is None or not gate.publication_refused(tool_use_id)
-            for tool_use_id, _ in state.publication_calls
-        )
+        """Whether the ``publish_changes`` tool body ran this turn.
 
-    def _log_publication_fallback_alone(self, state: TurnState) -> None:
-        """Warn when the stream observer was the ONLY layer that decided (#2294).
-
-        The honest "a gate layer missed this call" signal, and it can only be
-        computed at turn end. Per-call it is unknowable: against the real SDK the
-        stream delivers the ``ToolUseBlock`` to ``_drive_turn`` BEFORE the CLI
-        dispatches PreToolUse, so the observer writes first on every real
-        publication call, gated or not (observed live, #2294). Only the fake tier
-        runs its gate seam ahead of the block, so "the hook got there first"
-        describes that tier alone.
-
-        ``pending_halt`` is the discriminator: it is set by ``ApprovalGate.block``
-        and by nothing else, so ONLY the PreToolUse hook (#1852) or
-        ``can_use_tool`` (#245) can set it. The observer deliberately never does.
-        A turn that observed a publication call, ends holding its record, and
-        still has ``pending_halt`` False is therefore a turn in which neither SDK
-        layer denied the call -- the exact #2294 condition, and the one an
-        operator needs to see, because a gate that reports itself armed while
-        deciding nothing is the one they trust.
-
-        Called from the two Final emission sites, which are mutually exclusive
-        (each returns after yielding), so this logs at most once per turn.
-        Skipped on the interrupt/timeout paths: neither ran the gate to a
-        decision, so neither says anything about the layers.
+        The body runs only after every PreToolUse hook allowed the call, so a
+        call a hook denied (the runner's precheck or any bundle hook) is not
+        one: the model received that hook's reason and the request was never
+        made. A call whose body ran either recorded the publication or told the
+        model why it could not.
         """
 
         gate = self._approval_gate
-        if (
-            not self._has_unhandled_publication(state)
-            or gate is None
-            or gate.pending_summary is None
-            or gate.pending_granted_tool != PLATFORM_PUBLISH_TOOL_NAME
-            or gate.pending_halt
-            or self._interrupt_requested
-            or self._timeout_requested
-        ):
-            return
-        logger.warning(
-            "publication stream fallback stood alone session=%s: neither the"
-            " PreToolUse hook nor can_use_tool denied this publication call;"
-            " the pending approval was recorded from the stream",
-            self._session_id,
-        )
+        if self._questions_posted():
+            # ADR 0286 decision 2 (#5785): a posted question round ends the
+            # request, so a publication call beside the ask is not one to record.
+            return False
+        if gate is None:
+            # No gate, so no body that can record. The runner's ledger says
+            # whether the body ran; a call a hook denied never reaches it,
+            # whatever the deny says. A read-only turn captures no request
+            # (RUNNER-TOOL-ACCESS-3).
+            ledger = self._publication_ledger
+            return state.tool_access is None and ledger is not None and ledger.refused
+        return gate.publication_attempted
 
     def _log_publication_not_carried(self, state: TurnState, final: Final) -> None:
         """Warn when a parked turn carries a DIFFERENT approval than the publish.
@@ -2306,7 +2695,8 @@ class SessionRunner:
             or final.approval_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
         ):
             return
-        if state.publication_unrecorded is not None:
+        unrecorded = self._publication_unrecorded_reason()
+        if unrecorded is not None:
             # Not slot contention: this request was never recordable in the
             # first place (a malformed proposal, or a gate without the publish
             # tool). Naming only the other approval here would misreport it and
@@ -2316,7 +2706,7 @@ class SessionRunner:
                 " request itself could not be recorded: %s; the turn is awaiting"
                 " a different approval (%s)",
                 self._session_id,
-                state.publication_unrecorded,
+                unrecorded,
                 final.approval_granted_tool or final.approval_gate_kind or "unknown",
             )
             return
@@ -2327,6 +2717,15 @@ class SessionRunner:
             self._session_id,
             final.approval_granted_tool or final.approval_gate_kind or "unknown",
         )
+
+    def _publication_unrecorded_reason(self) -> str | None:
+        gate = self._approval_gate
+        if gate is None:
+            return (
+                "the session carries no publication approval gate, so the"
+                " request could not be recorded"
+            )
+        return gate.publication_unrecorded
 
     def _publication_unrecorded_lines(self, state: TurnState, final: Final) -> list[str]:
         """The fail-closed error+final pair for an unrecordable publication (#2294).
@@ -2372,7 +2771,7 @@ class SessionRunner:
             or self._timeout_requested
         ):
             return []
-        reason = state.publication_unrecorded or (
+        reason = self._publication_unrecorded_reason() or (
             "the publication call was not recorded by any approval gate layer"
         )
         logger.error("publication request not recorded session=%s: %s", self._session_id, reason)
@@ -2484,78 +2883,68 @@ class SessionRunner:
         return []
 
     def _merge_gate_block(self, state: TurnState) -> None:
-        """Fold the gate's recorded outcome (#245/#544) into the turn state.
+        """Fold recorded approvals into the turn state.
 
-        Two reconciliations happen here at turn end:
+        The policy tool body records an accepted request after PreToolUse. A
+        gated session carries the manifest-resolved route (#544, Decision B).
 
-        - **Policy route (#544, Decision B):** the request_approval tool
-          validated the model's ``route`` against the manifest. A refusal means
-          no approval was created, so any summary translate.py captured off the
-          raw block is dropped; an acceptance carries the RESOLVED route (the
-          bound sole route or the named valid one) rather than the raw argument.
-        - **Permission block (#245):** the can_use_tool callback records a
-          blocked call on the shared gate. A non-publication permission block
-          is the card even when the model also called request_approval (#2657):
-          the grantless policy summary must not drop ``pending_granted_tool``,
-          or resume has nothing to spend and PreToolUse raises a second card.
-          A publication request riding with a standing policy summary still
-          loses the slot (the model must ask to publish again). Policy-only
-          remains when there is no non-publish permission block.
-        - **Approval halt (#1852):** a gated deny now asks the CLI to stop the
-          turn, so the gate's ``pending_halt`` marker is carried onto the turn
-          state for ``_apply_approval_override`` -- but only when the operator
-          did not also interrupt. A human pressing stop is an intentional stop,
-          not an approval request; reporting it as awaiting-approval would
-          suspend the thread behind a decision nobody asked for.
+        A non-publication permission block takes priority so the resumed turn
+        can spend the corresponding grant (#2657). A policy request takes
+        priority over a publication request and the model can ask to publish
+        again on resume.
+
+        The override uses the gate's ``pending_halt`` marker to recognize an
+        approval stop (#1852). An operator interrupt or timeout takes priority.
         """
 
         gate = self._approval_gate
+        if self._questions_posted():
+            # ADR 0286 decisions 2 and 11 (#5785): the turn ended because its
+            # question round was posted, so it is the question ending and never
+            # an approval pause, even for a call the model sent beside the ask.
+            state.approval_summary = None
+            state.approval_display = None
+            state.approval_route = None
+            state.approval_gate_kind = None
+            state.approval_granted_tool = None
+            state.approval_granted_arguments = None
+            state.approval_call_id = None
+            return
+
+        ledger = self._policy_approval_ledger
+        policy = gate.policy_approval if gate is not None else ledger.request if ledger else None
+        if policy is not None and state.tool_access is None:
+            state.approval_summary = policy.summary
+            state.approval_display = None
+            state.approval_route = policy.route
+            state.approval_gate_kind = policy.gate_kind
+            state.approval_granted_tool = (
+                gate.grantable_tool_for_route(policy.route) if gate is not None else None
+            )
+            state.approval_granted_arguments = None
+            state.approval_call_id = None
+        elif gate is not None and gate.policy_rejected:
+            state.approval_summary = None
+            state.approval_display = None
+            state.approval_route = None
+            state.approval_gate_kind = None
+            state.approval_granted_tool = None
+            state.approval_granted_arguments = None
+            state.approval_call_id = None
         if gate is None:
             return
 
-        permission_is_actionable_tool = (
-            gate.pending_summary is not None
-            and gate.pending_granted_tool != PLATFORM_PUBLISH_TOOL_NAME
-        )
-        if permission_is_actionable_tool:
-            # A gated tool call is the card. Copy it even when translate.py
-            # already captured a grantless policy summary from request_approval
-            # (#2657). Publication stays behind a standing policy request: that
-            # is a second intent and must not steal the business-decision card.
+        if gate.pending_summary is not None and (
+            gate.pending_granted_tool != PLATFORM_PUBLISH_TOOL_NAME or not state.approval_summary
+        ):
             state.approval_summary = gate.pending_summary
             state.approval_display = gate.pending_display
             state.approval_route = gate.pending_route
             state.approval_gate_kind = gate.pending_gate_kind
             state.approval_granted_tool = gate.pending_granted_tool
             state.approval_granted_arguments = gate.pending_granted_arguments
-        elif gate.policy_requested:
-            if gate.policy_rejected:
-                # The route could not be resolved: no approval exists, so the
-                # turn must not end awaiting-approval on it.
-                state.approval_summary = None
-                state.approval_display = None
-                state.approval_route = None
-                state.approval_gate_kind = None
-                state.approval_granted_arguments = None
-            else:
-                state.approval_route = gate.policy_route
-                # #558: an operator-opted grantable gate mints the one-shot grant; the tool
-                # comes from the manifest (never the model's summary/route args). A
-                # non-grantable route resolves to None -> no grant, preserving #544's default.
-                # gate_kind stays 'policy' (stamped in translate.py).
-                state.approval_granted_tool = gate.grantable_tool_for_route(gate.policy_route)
-                state.approval_granted_arguments = None
+            state.approval_call_id = gate.pending_call_id
 
-        if gate.pending_summary and not state.approval_summary:
-            state.approval_summary = gate.pending_summary
-            state.approval_display = gate.pending_display
-            state.approval_route = gate.pending_route
-            state.approval_gate_kind = gate.pending_gate_kind
-            state.approval_granted_tool = gate.pending_granted_tool
-            state.approval_granted_arguments = gate.pending_granted_arguments
-
-        # See the "Approval halt" bullet above: an operator interrupt outranks a
-        # runner-requested one, so the marker is copied only in its absence.
         if gate.pending_halt and not self._interrupt_requested and not self._timeout_requested:
             state.approval_halt_requested = True
 
@@ -2587,6 +2976,13 @@ class SessionRunner:
             ),
         ]
 
+    def take_channel_usage(self) -> dict[str, object] | None:
+        """The channel segment counts retained for the turn that just finished."""
+
+        if self._turn_correlation is None:
+            return None
+        return self._turn_correlation.take_usage()
+
     async def _refresh_connector_failures(self) -> None:
         """Re-probe failed connectors at turn start and publish what remains (#2634).
 
@@ -2596,7 +2992,6 @@ class SessionRunner:
         that itself raises keeps the prior failures, logged by class only.
         """
 
-        self._connector_notice = None
         if self._connector_failures and self._connector_reprobe is not None:
             prior = self._connector_failures
             remaining = prior
@@ -2639,9 +3034,6 @@ class SessionRunner:
                     for name in failure.credential_names
                 ),
                 " ".join(failure.diagnostic_message() for failure in self._connector_failures),
-            )
-            self._connector_notice = " ".join(
-                failure.caller_message() for failure in self._connector_failures
             )
 
     async def _confirm_session_connectors(
@@ -2688,6 +3080,11 @@ class SessionRunner:
             return Final(text="run interrupted", status=final.status), False
         if final.status is not SessionStatus.DONE:
             return final, False
+        if self._questions_posted():
+            # ADR 0286 decision 2 (#5785): the posted question round is this
+            # turn's answer, and the halt ended the turn before any final text,
+            # so there is no candidate to validate and the turn is not a failure.
+            return final, False
         accepted = validation.accepts(final.text)
         if accepted:
             # Preserve the outbound security boundary. A candidate needing
@@ -2698,39 +3095,94 @@ class SessionRunner:
             accepted = isinstance(clean, Final) and clean.text == final.text
         if accepted:
             return final.model_copy(update={"text_mode": "verbatim"}), False
-        return Final(
-            text=FINAL_ANSWER_DIAGNOSTIC, status=SessionStatus.CLASSIFIED_FAILURE
-        ), True
+        return Final(text=FINAL_ANSWER_DIAGNOSTIC, status=SessionStatus.CLASSIFIED_FAILURE), True
 
-    def _with_connector_notice(self, final: Final) -> Final:
-        """Lead a DONE final's text with this turn's one-line connector notice.
+    def _with_connector_notice(self, final: Final, state: TurnState) -> Final:
+        """Lead a DONE final's text with one connector-unavailable notice.
+
+        Only a turn that called a tool of a connector still unavailable after
+        the turn-start re-probe gets the notice: a reply that never needed the
+        connector is not about it, and the failure is already logged for
+        operators. Several unavailable connectors still give one notice, the
+        first called connector's, so notices never stack on one reply.
 
         Applied at emission only, after the status is decided, so the model's
         real status stands and the durable transcript keeps the model's answer
         without the notice. Non-DONE finals keep their own text.
         """
 
-        notice = self._connector_notice
-        if (
-            notice is None
-            or final.status is not SessionStatus.DONE
-            or final.text_mode == "verbatim"
-        ):
+        if final.status is not SessionStatus.DONE or final.text_mode == "verbatim":
             return final
+        called = set(state.open_tool_calls.values())
+        called.update(name for _, name, _, _ in state.tool_results)
+        failure = next(
+            (
+                failure
+                for failure in self._connector_failures
+                if any(name.startswith(connector_tool_prefix(failure.connector)) for name in called)
+            ),
+            None,
+        )
+        if failure is None:
+            return final
+        notice = failure.caller_message()
         text = f"{notice}\n\n{final.text}" if final.text else notice
         return final.model_copy(update={"text": text})
 
-    def _auth_halt_lines(self) -> list[str]:
+    def _auth_halt_lines(self, message: object, scope: ProviderScope | None) -> list[str]:
         """The error+final pair emitted when the provider rejects the credential.
 
         Distinct from a budget halt and a generic runner error so downstream
         retry rules do NOT retry a rejected credential (retrying only burns the
         wall). The message names ``CURIE_CREDENTIALS`` since that is the ACI
-        reference the operator must fix; it carries no credential value.
+        reference the operator must fix; it carries no credential value. In
+        personal mode the rejected credential is the owner's grant, so the pair
+        is ``authentication-required`` naming the enrollment instead (#5377).
+
+        ``message`` is the rejecting SDK message. Its provider text decides the
+        ``credential_rejected`` RetryCondition (#5426), named by ``scope``: only
+        a documented 401 carries one, and personal mode never does.
+        """
+
+        if _personal_mode():
+            return self._personal_auth_halt_lines("the provider rejected the personal Claude grant")
+        logger.error(
+            "auth failure session=%s: model credential rejected by provider", self._session_id
+        )
+        self._turn_open = False
+        self._turn_ready = False
+        self._status = SessionStatus.CLASSIFIED_FAILURE
+        condition = (
+            credential_rejection_condition(message, scope)
+            if isinstance(message, AssistantMessage)
+            else None
+        )
+        return [
+            to_ndjson_line(
+                ErrorEvent(
+                    message="model credential rejected by provider (check CURIE_CREDENTIALS)",
+                    classification=AUTH_REJECTED_CLASSIFICATION,
+                    retry_condition=condition,
+                )
+            ),
+            to_ndjson_line(
+                Final(
+                    text="run failed: model credential rejected by provider",
+                    status=SessionStatus.CLASSIFIED_FAILURE,
+                )
+            ),
+        ]
+
+    def _personal_auth_halt_lines(self, reason: str) -> list[str]:
+        """The ``authentication-required`` error+final pair (#5377, ADR 0268).
+
+        ``reason`` is a fixed sentence, never exception text, and the message
+        carries no credential value. Personal mode never names CURIE_CREDENTIALS:
+        no service credential stands in for the owner's grant.
         """
 
         logger.error(
-            "auth failure session=%s: model credential rejected by provider", self._session_id
+            "auth failure session=%s: authentication required (%s)", self._session_id, reason
         )
         self._turn_open = False
         self._turn_ready = False
@@ -2738,13 +3190,13 @@ class SessionRunner:
         return [
             to_ndjson_line(
                 ErrorEvent(
-                    message="model credential rejected by provider (check CURIE_CREDENTIALS)",
-                    classification=AUTH_REJECTED_CLASSIFICATION,
+                    message=f"authentication required: {reason}; {_ENROLLMENT_FIX}",
+                    classification=AUTH_REQUIRED_CLASSIFICATION,
                 )
             ),
             to_ndjson_line(
                 Final(
-                    text="run failed: model credential rejected by provider",
+                    text="run failed: authentication required",
                     status=SessionStatus.CLASSIFIED_FAILURE,
                 )
             ),

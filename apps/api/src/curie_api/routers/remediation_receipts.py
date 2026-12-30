@@ -20,16 +20,16 @@ from fastapi import APIRouter, Depends, HTTPException, Path, Query
 from fastapi.responses import JSONResponse
 from sqlalchemy import select
 
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_administrator
 from ..deps import SessionDep
-from ..models import RemediationNomination
+from ..models import Agent, RemediationNomination
 from ..remediation_receipts import derive_receipt
 from ..schemas.remediation_nominations import RemediationNominationOut
 
 router = APIRouter(
     prefix="/remediation-nominations",
     tags=["remediation-nominations"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -73,6 +73,7 @@ def _row(nomination: RemediationNomination) -> dict[str, Any]:
 @router.get("", response_model=list[RemediationNominationOut])
 async def list_remediation_nominations(
     session: SessionDep,
+    tenant_id: CallerTenantDep,
     agent_id: Annotated[uuid.UUID | None, Query()] = None,
     state: Annotated[State | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
@@ -83,6 +84,10 @@ async def list_remediation_nominations(
     @spec AUTOMATED-REMEDIATION-20.
     """
     query = select(RemediationNomination)
+    if tenant_id is not None:
+        query = query.join(Agent, RemediationNomination.agent_id == Agent.id).where(
+            Agent.tenant_id == tenant_id
+        )
     if agent_id is not None:
         query = query.where(RemediationNomination.agent_id == agent_id)
     if state is not None:
@@ -100,14 +105,23 @@ async def list_remediation_nominations(
     responses={404: {"description": "No such nomination"}},
 )
 async def show_remediation_nomination(
-    nomination_id: Annotated[uuid.UUID, Path()], session: SessionDep
+    nomination_id: Annotated[uuid.UUID, Path()],
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
 ) -> JSONResponse:
     """One nomination's receipt.
 
     \f
     @spec AUTOMATED-REMEDIATION-20.
     """
-    nomination = await session.get(RemediationNomination, nomination_id)
+    if tenant_id is None:
+        nomination = await session.get(RemediationNomination, nomination_id)
+    else:
+        nomination = await session.scalar(
+            select(RemediationNomination)
+            .join(Agent, RemediationNomination.agent_id == Agent.id)
+            .where(RemediationNomination.id == nomination_id, Agent.tenant_id == tenant_id)
+        )
     if nomination is None:
         raise HTTPException(
             status_code=404, detail="nomination not found", headers=_NO_STORE

@@ -6,10 +6,12 @@ installation token flow (`curie_api.github_app`), the CI read in
 truth verifier make. Every operation, the optional ones included, is
 supported.
 
-Failures surface only as the classes in `curie_api.forges.errors`, each
-carrying a fixed reason code (``str(error)``) and never a response body,
-header, URL or token. Addressing is by ``RepositoryRef.path`` (GitHub's
-``owner/name``), as every GitHub call made before the port did.
+Failures surface only as the classes in `curie_api.forges.errors`. The reason
+string (``str(error)``) stays a fixed code and never a response body, header,
+URL or token. A 403 may also set ``Unauthorized.provider_message`` to GitHub's
+clipped ``message`` so the CI notice can quote it. Addressing is by
+``RepositoryRef.path`` (GitHub's ``owner/name``), as every GitHub call made
+before the port did.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import re
 from collections.abc import AsyncIterator, Collection, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -32,9 +34,18 @@ from starlette.concurrency import run_in_threadpool
 
 from curie_api.forges import types
 from curie_api.forges.capabilities import CODE_HOST_OPERATIONS, Operation, Support
-from curie_api.forges.errors import Ambiguous, ForgeError, NotFound, Unauthorized, Unavailable
+from curie_api.forges.errors import (
+    Ambiguous,
+    ForgeError,
+    NotFound,
+    Unauthorized,
+    Unavailable,
+    Unsupported,
+)
 from curie_api.forges.github import ci
+from curie_api.forges.github.transport import ForbiddenClassification, classify_github_403
 from curie_api.forges.ports import MarkedComments
+from curie_api.forges.retarget import retarget_checked
 from curie_api.forges.types import (
     Actor,
     CheckSource,
@@ -48,6 +59,7 @@ from curie_api.forges.types import (
     CredentialExpiry,
     CredentialHeader,
     CredentialScope,
+    EvidenceFile,
     FactoryPublication,
     FeedbackKind,
     FeedbackPage,
@@ -62,11 +74,12 @@ from curie_api.forges.types import (
     RerunOutcome,
     RerunRecord,
     ReviewFeedback,
+    StoredEvidence,
     check_run_key,
     publication_body,
     status_key,
 )
-from curie_api.github_app import GitHubAppError
+from curie_api.github_app import GitHubAppError, GitHubInstallationRefused
 from curie_api.publication_policy import is_publication_branch
 from curie_api.repo_full_name import repo_url_path
 from curie_api.repository_auth import resolve_repository_credential
@@ -80,6 +93,9 @@ _TRANSIENT_MINT_REASONS = frozenset(
     {"timeout", "observation_busy", "github_rate_limited", "github_error"}
 )
 _SHA = re.compile(r"[0-9a-f]{40,64}")
+# UI evidence lives outside every branch, under one ref per key.
+EVIDENCE_REF_PREFIX = "refs/curie/ui-evidence/"
+_EVIDENCE_KEY = re.compile(r"[0-9A-Za-z][0-9A-Za-z_-]{0,63}")
 _PER_PAGE = 100
 _MAX_PAGES = 50
 # The publication listing reads every pull request the repository has ever had;
@@ -95,8 +111,56 @@ _PERMANENT_CI_REASONS = {
     "installation_refused": Unauthorized,
     "github_unauthorized": Unauthorized,
     "github_forbidden": Unauthorized,
+    # A 403 names the read GitHub refused (#5222); each stays permanent, so a
+    # refused read is never read as an empty rollup or required-check set.
+    # The one exception is a plan-gated branch-rules 403 on a private
+    # repository, handled in ``required_checks`` before this map is consulted.
+    ci.FORBIDDEN_LIST_CHECK_RUNS: Unauthorized,
+    ci.FORBIDDEN_GET_COMBINED_STATUS: Unauthorized,
+    ci.FORBIDDEN_GET_BRANCH_RULES: Unauthorized,
+    ci.FORBIDDEN_GET_BRANCH: Unauthorized,
     "github_not_found": NotFound,
 }
+
+
+# GitHub Free serves repository rulesets on public repositories only.
+# A private repository on that plan answers
+# ``GET /repos/{owner}/{repo}/rules/branches/{branch}`` with HTTP 403 and this
+# message. The plan boundary is documented at
+# https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets
+# and the read at https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch.
+# The sentence is matched with or without the trailing period GitHub's prose
+# sometimes adds. Any other message stays a refusal.
+PLAN_GATED_BRANCH_RULES_MESSAGE = (
+    "Upgrade to GitHub Pro or make this repository public to enable this feature"
+)
+_PLAN_GATED_BRANCH_RULES_MESSAGES = frozenset(
+    {PLAN_GATED_BRANCH_RULES_MESSAGE, PLAN_GATED_BRANCH_RULES_MESSAGE + "."}
+)
+_GITHUB_MESSAGE_MAX = 200
+
+
+def _github_message(response: httpx.Response) -> str | None:
+    """GitHub's clipped ``message``, or None when the body has none.
+
+    https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
+    """
+
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    raw = payload.get("message") if isinstance(payload, dict) else None
+    if not isinstance(raw, str):
+        return None
+    text = " ".join(redact_text(raw).split())
+    if not text:
+        return None
+    return text[:_GITHUB_MESSAGE_MAX]
+
+
+def _plan_gated_branch_rules_message(message: str | None) -> bool:
+    return message in _PLAN_GATED_BRANCH_RULES_MESSAGES
 
 
 def _ruleset_contexts(rules: Any) -> set[str]:
@@ -161,7 +225,8 @@ def _protection_contexts(payload: Any) -> set[str]:
 
 
 def _ci_error(reason: str) -> ForgeError:
-    return _PERMANENT_CI_REASONS.get(reason, Unavailable)(reason)
+    # The map mixes constructors. The call is a ForgeError. Mypy sees Any.
+    return cast(ForgeError, _PERMANENT_CI_REASONS.get(reason, Unavailable)(reason))
 
 
 def _run_state(run: Mapping[str, Any]) -> CheckState:
@@ -209,6 +274,54 @@ def base_rollup(detail: ci.CiDetail) -> CiRollup | None:
     return CiRollup.on_head(detail.base_sha, normalize_checks(base, detail.base_sha))
 
 
+def _latest_ci_entries(
+    entries: list[dict[str, Any]], head_sha: str, *, statuses: bool = False
+) -> list[dict[str, Any]]:
+    """Retain ambiguous ordering rather than guessing which evidence is newest.
+
+    Failed checks require the same suite to prove replacement. Pending runs
+    remain evidence; cancelled runs retain their existing supersession rule.
+    https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
+    https://docs.github.com/en/rest/commits/statuses#list-commit-statuses-for-a-reference
+    """
+
+    def identity(entry: dict[str, Any]) -> tuple[Any, ...]:
+        if statuses:
+            return (entry.get("context"),)
+        app = entry.get("app")
+        app_id = (app.get("id") or app.get("slug")) if isinstance(app, dict) else None
+        if app_id is None:
+            app_id = ("unidentified", id(entry))
+        return app_id, entry.get("name"), entry.get("head_sha") or head_sha
+
+    def later(candidate: dict[str, Any], earlier: dict[str, Any]) -> bool:
+        key = "created_at" if statuses else "started_at"
+        left, right = _timestamp(candidate.get(key)), _timestamp(earlier.get(key))
+        if left is None or right is None:
+            return False
+        if left != right:
+            return left > right
+        left_id, right_id = _check_id(candidate), _check_id(earlier)
+        return left_id is not None and right_id is not None and int(left_id) > int(right_id)
+
+    def supersedes(candidate: dict[str, Any], earlier: dict[str, Any]) -> bool:
+        if identity(candidate) != identity(earlier):
+            return False
+        if not statuses:
+            state = _run_state(earlier)
+            if state is CheckState.PENDING:
+                return False
+            if state is not CheckState.CANCELLED:
+                suite, replacement = earlier.get("check_suite"), candidate.get("check_suite")
+                suite_id = _check_id(suite) if isinstance(suite, dict) else None
+                replacement_id = _check_id(replacement) if isinstance(replacement, dict) else None
+                if suite_id is None or suite_id != replacement_id:
+                    return False
+        return later(candidate, earlier)
+
+    return [entry for entry in entries if not any(supersedes(other, entry) for other in entries)]
+
+
 def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedCheck, ...]:
     """Check runs keyed by name and commit statuses keyed ``status:<context>``.
 
@@ -217,7 +330,7 @@ def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedChec
     """
 
     checks: list[NormalizedCheck] = []
-    for run in detail.check_runs:
+    for run in _latest_ci_entries(detail.check_runs, head_sha):
         name = _text(run.get("name"))
         reported = run.get("head_sha")
         url = run.get("details_url") or run.get("html_url")
@@ -232,12 +345,12 @@ def normalize_checks(detail: ci.CiDetail, head_sha: str) -> tuple[NormalizedChec
                 url=url if isinstance(url, str) else None,
                 source=CheckSource.RUN,
                 reported_state=status if status != "completed" else _text(run.get("conclusion")),
-                started_at=_since(run.get("started_at")),
+                started_at=_timestamp(run.get("started_at")),
                 check_id=_check_id(run),
                 native=isinstance(app, dict) and app.get("slug") == ACTIONS_APP_SLUG,
             )
         )
-    for item in detail.statuses:
+    for item in _latest_ci_entries(detail.statuses, head_sha, statuses=True):
         context = _text(item.get("context"))
         url = item.get("target_url")
         checks.append(
@@ -357,25 +470,74 @@ def _human(item: Mapping[str, Any]) -> Actor | None:
 logger = logging.getLogger(__name__)
 
 
-def _log_refusal(method: str, response: httpx.Response) -> None:
+def _log_refusal(
+    method: str,
+    response: httpx.Response,
+    *,
+    operation: str = "",
+    diagnostics: bool = True,
+    forbidden: ForbiddenClassification | None = None,
+) -> None:
     """Keep GitHub's diagnostics for an operator (#4159) without carrying them
     across the port: the status, request id and a clipped ``message``.
+
+    ``diagnostics`` is false for a read whose refusal must not put a response
+    body or request header into a log (#5222); only the method, the named
+    operation and the status are then recorded, and neither the repository path
+    nor any response text can reach an operator-facing log. For HTTP 403, fixed
+    classification flags are also logged without leaking arbitrary headers or
+    body text.
 
     https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
     """
 
-    try:
-        payload = response.json()
-        message = payload.get("message") if isinstance(payload, dict) else None
-    except ValueError:
-        message = None
+    message = request_id = ""
+    if diagnostics:
+        try:
+            payload = response.json()
+            raw = payload.get("message") if isinstance(payload, dict) else None
+        except ValueError:
+            raw = None
+        message = redact_text(raw.strip()[:200]) if isinstance(raw, str) else ""
+        request_id = response.headers.get("X-GitHub-Request-Id") or ""
+    if forbidden is not None:
+        logger.warning(
+            "GitHub code host call refused method=%s operation=%s status=%s "
+            "request_id=%s message=%s outcome=%s has_request_id=%s "
+            "has_retry_after=%s ratelimit_exhausted=%s has_json_message=%s "
+            "content_type=%s",
+            method,
+            operation,
+            response.status_code,
+            request_id,
+            message,
+            forbidden.reason,
+            forbidden.has_request_id,
+            forbidden.has_retry_after,
+            forbidden.ratelimit_exhausted,
+            forbidden.has_json_message,
+            forbidden.content_type,
+        )
+        return
     logger.warning(
-        "GitHub code host call refused method=%s status=%s request_id=%s message=%s",
+        "GitHub code host call refused method=%s operation=%s status=%s request_id=%s message=%s",
         method,
+        operation,
         response.status_code,
-        response.headers.get("X-GitHub-Request-Id") or "",
-        redact_text(message.strip()[:200]) if isinstance(message, str) else "",
+        request_id,
+        message,
     )
+
+
+# The operation names a 403 is attributed to (#5222). Only operations whose
+# refusal must be told apart carry one; every other call keeps the generic
+# ``github_forbidden``.
+_FORBIDDEN_OPERATIONS = {
+    "list_check_runs": ci.FORBIDDEN_LIST_CHECK_RUNS,
+    "get_combined_status": ci.FORBIDDEN_GET_COMBINED_STATUS,
+    "get_branch_rules": ci.FORBIDDEN_GET_BRANCH_RULES,
+    "get_branch": ci.FORBIDDEN_GET_BRANCH,
+}
 
 
 def conflicted(payload: Mapping[str, Any]) -> bool | None:
@@ -442,6 +604,35 @@ class GitHubCodeHost:
             raise RuntimeError("GitHubCodeHost was built without its marked comments")
         return self._marked_comments
 
+    def marked_comments_for(self, repository: RepositoryRef) -> MarkedComments:
+        """Marked comments on ``repository``'s pull requests: the configured
+        ones, else ones minted with this code host's own credential. Only the
+        configured App's comments are ours, so without an App id this refuses
+        with `Unsupported` rather than post one comment per write."""
+
+        if self._marked_comments is not None:
+            return self._marked_comments
+        auth = getattr(self._credentials, "auth", None)
+        app_id = str(getattr(auth, "app_id", "") or "").strip()
+        if not app_id:
+            raise Unsupported(Operation.UPSERT_MARKED)
+        if repository.kind != self.kind or not repository.project_id.isdigit():
+            raise NotFound("repository_id_invalid")
+        from curie_api.forges.github.comments import GitHubMarkedComments
+
+        async def token() -> str:
+            return (await self.credential(repository, CredentialScope.CLONE)).secret
+
+        return GitHubMarkedComments(
+            self._client,
+            api=self._api,
+            host=self.host,
+            repo_full_name=repository.path,
+            repository_id=int(repository.project_id),
+            token=token,
+            app_id=app_id,
+        )
+
     def _resolve_credential(self, path: str) -> tuple[str, str]:
         return resolve_repository_credential(
             path, html_base=self._html, credentials=self._credentials
@@ -478,6 +669,8 @@ class GitHubCodeHost:
         params: Mapping[str, Any] | None = None,
         body: Mapping[str, Any] | None = None,
         ok: frozenset[int] = frozenset({200}),
+        operation: str = "",
+        diagnostics: bool = True,
     ) -> httpx.Response:
         try:
             response = await self._client.request(
@@ -499,14 +692,29 @@ class GitHubCodeHost:
             raise Unavailable("github_error") from None
         if response.status_code in ok:
             return response
-        _log_refusal(method, response)
+        if response.status_code == 403:
+            classification = classify_github_403(response)
+            _log_refusal(
+                method,
+                response,
+                operation=operation,
+                diagnostics=diagnostics,
+                forbidden=classification,
+            )
+            if classification.reason == "github_rate_limited":
+                raise Unavailable("github_rate_limited")
+            if classification.reason == "github_error":
+                raise Unavailable("github_error")
+            # Name the read GitHub refused (#5222); a bare reason stays generic.
+            # The clipped message is for the status comment. ``diagnostics``
+            # still decides whether the log records it.
+            raise Unauthorized(
+                _FORBIDDEN_OPERATIONS.get(operation, "github_forbidden"),
+                provider_message=_github_message(response),
+            )
+        _log_refusal(method, response, operation=operation, diagnostics=diagnostics)
         if response.status_code == 401:
             raise Unauthorized("github_unauthorized")
-        if response.status_code == 403:
-            # A rate-limited request is a 403 with an exhausted budget.
-            if response.headers.get("x-ratelimit-remaining") == "0":
-                raise Unavailable("github_rate_limited")
-            raise Unauthorized("github_forbidden")
         if response.status_code == 404:
             raise NotFound("github_not_found")
         if response.status_code == 429:
@@ -553,7 +761,13 @@ class GitHubCodeHost:
             if not hint:
                 raise NotFound("repository_not_bound")
             path = f"/repositories/{project_id}"
-        payload = await self._json("GET", path, token=await self._token(hint))
+        payload = await self._json(
+            "GET",
+            path,
+            token=await self._token(hint),
+            operation="resolve_repository",
+            diagnostics=False,
+        )
         if not isinstance(payload, dict):
             raise Unavailable("malformed_response")
         repository_id, full_name = payload.get("id"), payload.get("full_name")
@@ -569,7 +783,32 @@ class GitHubCodeHost:
         if not project_id.startswith(PATH_ID_PREFIX) and str(repository_id) != project_id:
             raise NotFound("repository_mismatch")
         return RepositoryRef(
-            self.kind, self.host, str(repository_id), full_name, default_branch=default_branch
+            self.kind,
+            self.host,
+            str(repository_id),
+            full_name,
+            default_branch=default_branch,
+            is_public=(payload.get("visibility") == "public" and payload.get("private") is False),
+        )
+
+    async def current_installation_credential(self, repository: RepositoryRef) -> Credential:
+        if repository.kind != self.kind or repository.host != self.host:
+            raise NotFound("repository")
+        try:
+            _, token = await run_in_threadpool(
+                self._credentials.fresh_installation_token, repository.path, None
+            )
+        except GitHubInstallationRefused:
+            raise Unauthorized("installation_credential_refused") from None
+        except GitHubAppError:
+            raise Unavailable("installation_credential_unavailable") from None
+        return Credential(
+            origin=self._html,
+            header=CredentialHeader.AUTHORIZATION_BASIC,
+            secret=token,
+            scope=CredentialScope.PUSH,
+            expiry=CredentialExpiry.UNKNOWN,
+            username="x-access-token",
         )
 
     async def credential(self, repository: RepositoryRef, scope: CredentialScope) -> Credential:
@@ -608,10 +847,27 @@ class GitHubCodeHost:
 
     async def branch_head(self, repository: RepositoryRef, branch: str) -> str | None:
         path = f"{self._repo(repository.path)}/git/ref/heads/{quote(branch, safe='')}"
+        token = await self._token(repository.path)
         try:
-            payload = await self._json("GET", path, token=await self._token(repository.path))
+            payload = await self._json("GET", path, token=token)
         except NotFound:
-            return None
+            matches = await self._json(
+                "GET",
+                f"{self._repo(repository.path)}/git/matching-refs/heads/{quote(branch, safe='')}",
+                token=token,
+            )
+            if not isinstance(matches, list):
+                raise Unavailable("malformed_response") from None
+            head = None
+            for match in matches:
+                ref = match.get("ref") if isinstance(match, dict) else None
+                obj = match.get("object") if isinstance(match, dict) else None
+                sha = obj.get("sha") if isinstance(obj, dict) else None
+                if not isinstance(ref, str) or not isinstance(sha, str) or not _SHA.fullmatch(sha):
+                    raise Unavailable("malformed_response") from None
+                if ref == f"refs/heads/{branch}":
+                    head = sha
+            return head
         sha = payload.get("object", {}).get("sha") if isinstance(payload, dict) else None
         if not isinstance(sha, str) or _SHA.fullmatch(sha) is None:
             raise Unavailable("malformed_response")
@@ -622,9 +878,123 @@ class GitHubCodeHost:
         payload = await self._json("GET", path, token=await self._token(repository.path))
         try:
             parents = tuple(str(parent["sha"]) for parent in payload["parents"])
-            return Commit(sha=str(payload["sha"]), parents=parents, message=str(payload["message"]))
+            tree = payload.get("tree")
+            tree_sha = tree.get("sha") if isinstance(tree, dict) else None
+            return Commit(
+                sha=str(payload["sha"]),
+                parents=parents,
+                message=str(payload["message"]),
+                # A payload without a well-formed tree id leaves it unknown.
+                tree=tree_sha if isinstance(tree_sha, str) and _SHA.fullmatch(tree_sha) else None,
+            )
         except (KeyError, TypeError):
             raise Unavailable("malformed_response") from None
+
+    # UI evidence -------------------------------------------------------------
+
+    @staticmethod
+    def _evidence_ref(key: str) -> str:
+        if _EVIDENCE_KEY.fullmatch(key) is None:
+            raise NotFound("evidence_key_invalid")
+        return f"{EVIDENCE_REF_PREFIX}{key}"
+
+    async def _created_sha(self, path: str, *, token: str, body: Mapping[str, Any]) -> str:
+        payload = await self._json("POST", path, token=token, body=body, ok=frozenset({201}))
+        sha = payload.get("sha") if isinstance(payload, dict) else None
+        if not isinstance(sha, str) or _SHA.fullmatch(sha) is None:
+            raise Unavailable("malformed_response")
+        return sha
+
+    async def store_evidence(
+        self,
+        repository: RepositoryRef,
+        *,
+        key: str,
+        files: Sequence[EvidenceFile],
+        message: str,
+        stamp: datetime,
+    ) -> StoredEvidence:
+        """One parentless commit through the Git Data API, with the ref created
+        or force-moved to it. Author and committer are fixed and dated ``stamp``
+        to the second, so the same files, message and stamp give the same commit."""
+
+        ref = self._evidence_ref(key)
+        if not files:
+            raise NotFound("evidence_empty")
+        repo = self._repo(repository.path)
+        token = await self._token(repository.path)
+        entries = []
+        for item in files:
+            blob = await self._created_sha(
+                f"{repo}/git/blobs",
+                token=token,
+                body={"content": base64.b64encode(item.content).decode(), "encoding": "base64"},
+            )
+            entries.append({"path": item.path, "mode": "100644", "type": "blob", "sha": blob})
+        tree = await self._created_sha(f"{repo}/git/trees", token=token, body={"tree": entries})
+        moment = (stamp if stamp.tzinfo is not None else stamp.replace(tzinfo=UTC)).astimezone(UTC)
+        date = moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        person = {"name": "Curie", "email": "ui-evidence@users.noreply.invalid", "date": date}
+        commit = await self._created_sha(
+            f"{repo}/git/commits",
+            token=token,
+            body={
+                "message": message,
+                "tree": tree,
+                "parents": [],
+                "author": person,
+                "committer": person,
+            },
+        )
+        created = await self._send(
+            "POST",
+            f"{repo}/git/refs",
+            token=token,
+            body={"ref": ref, "sha": commit},
+            ok=frozenset({201, 422}),
+        )
+        if created.status_code == 422:
+            # The ref exists: move it to this commit.
+            await self._send(
+                "PATCH",
+                f"{repo}/git/{quote(ref, safe='/')}",
+                token=token,
+                body={"sha": commit, "force": True},
+            )
+        urls = {
+            item.path: f"{self._html}/{repository.path}/raw/{commit}/{quote(item.path, safe='/')}"
+            for item in files
+        }
+        return StoredEvidence(ref=ref, commit_sha=commit, urls=urls)
+
+    async def delete_evidence(self, repository: RepositoryRef, *, key: str) -> bool:
+        ref = self._evidence_ref(key)
+        response = await self._send(
+            "DELETE",
+            f"{self._repo(repository.path)}/git/{quote(ref, safe='/')}",
+            token=await self._token(repository.path),
+            ok=frozenset({204, 404, 422}),
+        )
+        return response.status_code == 204
+
+    async def is_ancestor(self, repository: RepositoryRef, ancestor: str, descendant: str) -> bool:
+        if ancestor == descendant:
+            return True
+        # One three-dot compare; only its status answers, never the commit list.
+        path = (
+            f"{self._repo(repository.path)}/compare/"
+            f"{quote(ancestor, safe='')}...{quote(descendant, safe='')}"
+        )
+        try:
+            payload = await self._json("GET", path, token=await self._token(repository.path))
+        except NotFound:
+            raise Unavailable("ancestry_unknown") from None
+        status = payload.get("status") if isinstance(payload, dict) else None
+        if status in ("identical", "ahead"):
+            return True
+        if status in ("behind", "diverged"):
+            return False
+        raise Unavailable("malformed_response")
 
     # Pull requests ---------------------------------------------------------
 
@@ -655,11 +1025,22 @@ class GitHubCodeHost:
             raise Unavailable("pull_request_mismatch")
         for side in (head, base):
             repo = side.get("repo")
-            if repo is None and not require_sides:
+            # A captured immutable id needs both sides' evidence; only a
+            # path-only row may skip an absent side.
+            if repo is None and not require_sides and not repository.project_id.isdigit():
                 continue
             name = repo.get("full_name") if isinstance(repo, dict) else None
             if not isinstance(name, str) or name.casefold() != repository.path.casefold():
                 raise Unavailable("pull_request_mismatch")
+            # A captured immutable id must equal the one GitHub reports: a path
+            # can be taken over by another repository after the original
+            # moved. A missing, null or malformed id is no evidence and is
+            # refused like a different one. A row without a captured id names
+            # its path only (``PATH_ID_PREFIX``).
+            if repository.project_id.isdigit():
+                reported = repo.get("id") if isinstance(repo, dict) else None
+                if type(reported) is not int or str(reported) != repository.project_id:
+                    raise Unavailable("pull_request_mismatch")
         head_sha, head_ref, base_ref = head.get("sha"), head.get("ref"), base.get("ref")
         if (
             not isinstance(head_sha, str)
@@ -681,6 +1062,16 @@ class GitHubCodeHost:
             else PullRequestState.OPEN
         )
         title, body = payload.get("title"), payload.get("body")
+        raw_labels = payload.get("labels")
+        labels = (
+            tuple(
+                item["name"]
+                for item in raw_labels
+                if isinstance(item, dict) and isinstance(item.get("name"), str)
+            )
+            if isinstance(raw_labels, list)
+            else ()
+        )
         return PullRequest(
             ref=PullRequestRef(repository, str(number)),
             head_sha=head_sha.lower(),
@@ -693,6 +1084,8 @@ class GitHubCodeHost:
             draft=payload.get("draft") is True,
             conflicted=conflicted(payload),
             updated_at=_timestamp(payload.get("updated_at")),
+            labels=labels,
+            node_id=payload["node_id"] if isinstance(payload.get("node_id"), str) else None,
         )
 
     async def _own_login(self, repository: RepositoryRef) -> tuple[str, str]:
@@ -878,6 +1271,50 @@ class GitHubCodeHost:
         )
         return self._pull_request(repository, payload, require_sides=True)
 
+    async def _pinned_installation_token(self, repository: RepositoryRef) -> str:
+        """A Bearer token minted for this repository's pinned App installation.
+
+        Unlike ``_token``, no operator token is accepted: the installation
+        stored at admission must still own the repository, revalidated by
+        discovery on every mint (#6416).
+        """
+
+        installation_id = self._installations.get(repository.path.casefold())
+        if installation_id is None:
+            raise Unauthorized("installation_refused")
+        try:
+            found_id, token = await run_in_threadpool(
+                self._credentials.fresh_installation_token,
+                repository.path,
+                installation_id,
+            )
+        except GitHubInstallationRefused:
+            raise Unauthorized("installation_refused") from None
+        except GitHubAppError:
+            raise Unavailable("installation_credential_unavailable") from None
+        if found_id != installation_id:
+            raise Unauthorized("installation_refused")
+        return f"Bearer {token}"
+
+    async def add_pull_request_labels(
+        self, pull_request: PullRequestRef, labels: Sequence[str], *, pinned: bool = False
+    ) -> None:
+        repository = pull_request.repository
+        if pinned:
+            if repository.kind != self.kind or repository.host != self.host:
+                raise NotFound("repository")
+            if not pull_request.number.isdigit():
+                raise NotFound("pull_request_number_invalid")
+            token = await self._pinned_installation_token(repository)
+        else:
+            token = await self._token(repository.path)
+        await self._send(
+            "POST",
+            f"{self._repo(repository.path)}/issues/{int(pull_request.number)}/labels",
+            token=token,
+            body={"labels": list(labels)},
+        )
+
     async def update_pull_request(
         self, pull_request: PullRequestRef, *, title: str | None, body: str | None
     ) -> PullRequest:
@@ -892,6 +1329,44 @@ class GitHubCodeHost:
             body=changes,
         )
         return self._checked(pull_request, payload)
+
+    async def retarget_pull_request(
+        self,
+        pull_request: PullRequestRef,
+        *,
+        base_ref: str,
+        expected_head_sha: str,
+    ) -> PullRequest:
+        repository = pull_request.repository
+        if repository.kind != self.kind or repository.host != self.host:
+            raise NotFound("repository")
+        if not pull_request.number.isdigit():
+            raise NotFound("pull_request_number_invalid")
+        path = f"{self._repo(repository.path)}/pulls/{int(pull_request.number)}"
+        token = await self._token(repository.path)
+
+        def parse(payload: Any) -> PullRequest:
+            pull = self._pull_request(repository, payload, require_sides=True)
+            if any(
+                str(payload[side]["repo"].get("id")) != repository.project_id
+                for side in ("head", "base")
+            ):
+                raise Unavailable("pull_request_mismatch")
+            return pull
+
+        async def read() -> PullRequest:
+            return parse(await self._json("GET", path, token=token))
+
+        async def update() -> PullRequest:
+            return parse(await self._json("PATCH", path, token=token, body={"base": base_ref}))
+
+        return await retarget_checked(
+            pull_request,
+            base_ref=base_ref,
+            expected_head_sha=expected_head_sha,
+            read=read,
+            update=update,
+        )
 
     def _checked(self, pull_request: PullRequestRef, payload: Any) -> PullRequest:
         pull = self._pull_request(pull_request.repository, payload, require_sides=False)
@@ -946,6 +1421,58 @@ class GitHubCodeHost:
             raise _ci_error(detail.reason or "github_error")
         return detail
 
+    async def _repository_private(self, repository: RepositoryRef, token: str) -> bool | None:
+        """Whether ``repository`` is private, or None when that cannot be read.
+
+        https://docs.github.com/en/rest/repos/repos#get-a-repository
+        ``private`` is the visibility boolean. Anything else, including a
+        failed read, is not private.
+        """
+
+        try:
+            payload = await self._json(
+                "GET",
+                self._repo(repository.path),
+                token=token,
+                diagnostics=False,
+            )
+        except ForgeError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        private = payload.get("private")
+        if type(private) is not bool:
+            return None
+        return private
+
+    async def _branch_rules(
+        self, repository: RepositoryRef, token: str, repo: str, encoded: str
+    ) -> Any:
+        """Rules for ``encoded``, or an empty list when that source has none.
+
+        A plan-gated 403 on a private repository is an empty list. Every other
+        refusal propagates.
+        """
+
+        try:
+            return await self._json(
+                "GET",
+                f"{repo}/rules/branches/{encoded}",
+                token=token,
+                operation="get_branch_rules",
+                diagnostics=False,
+            )
+        except NotFound:
+            return []
+        except Unauthorized as failure:
+            if (
+                str(failure) == ci.FORBIDDEN_GET_BRANCH_RULES
+                and _plan_gated_branch_rules_message(failure.provider_message)
+                and await self._repository_private(repository, token) is True
+            ):
+                return []
+            raise
+
     async def required_checks(self, repository: RepositoryRef, branch: str) -> frozenset[str]:
         """Names required on ``branch`` before GitHub will merge.
 
@@ -955,20 +1482,34 @@ class GitHubCodeHost:
         HTTP 404 on the rules endpoint, an empty rules list, a rules list with
         no required status checks rule, a missing protection object, and a
         protection object with no required status checks all contribute no
-        names from that source. HTTP 404 on the branch endpoint is
-        ``github_not_found``. Every other failure uses the same reason
-        ``observe_ci`` raises for that failure.
+        names from that source. A plan-gated 403 on the rules endpoint does
+        the same, and only then: the repository's ``private`` field is true
+        (https://docs.github.com/en/rest/repos/repos#get-a-repository) and
+        GitHub's message is ``PLAN_GATED_BRANCH_RULES_MESSAGE``. HTTP 404 on
+        the branch endpoint is ``github_not_found``. Any other 403 names the
+        read it refused (``github_forbidden_get_branch_rules`` or
+        ``github_forbidden_get_branch``, #5222), carries GitHub's message, and
+        never yields an empty set. A plan-gated message on a public repository,
+        a different message, or a visibility read that does not answer
+        ``private: true`` stays that refusal. A 403 with
+        ``x-ratelimit-remaining: 0`` is ``github_rate_limited`` and stays
+        transient: the wait retries until the CI deadline and then ends
+        ``ci_timeout``. It is not this empty-list fallback. HTTP 401 and 5xx use the same
+        reason ``observe_ci`` raises for that failure.
         """
 
         token = await self._token(repository.path)
         repo = self._repo(repository.path)
         encoded = quote(branch, safe="")
-        try:
-            rules = await self._json("GET", f"{repo}/rules/branches/{encoded}", token=token)
-        except NotFound:
-            rules = []
+        rules = await self._branch_rules(repository, token, repo, encoded)
         names = _ruleset_contexts(rules)
-        payload = await self._json("GET", f"{repo}/branches/{encoded}", token=token)
+        payload = await self._json(
+            "GET",
+            f"{repo}/branches/{encoded}",
+            token=token,
+            operation="get_branch",
+            diagnostics=False,
+        )
         names.update(_protection_contexts(payload))
         return frozenset(names)
 
@@ -1183,3 +1724,24 @@ class GitHubCodeHost:
         if not isinstance(user, dict) or str(user.get("id")) != actor.id:
             return False
         return payload.get("permission") in ("write", "admin")
+
+    async def account_login(self, repository: RepositoryRef, account_id: str) -> str | None:
+        """The current login of the account with immutable id ``account_id``.
+
+        https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
+        The login is trusted only when the payload's own id is the one asked
+        for; an unknown account is no login.
+        """
+
+        if not account_id.isascii() or not account_id.isdigit():
+            return None
+        try:
+            payload = await self._json(
+                "GET", f"/user/{int(account_id)}", token=await self._token(repository.path)
+            )
+        except NotFound:
+            return None
+        if not isinstance(payload, dict) or str(payload.get("id")) != account_id:
+            return None
+        login = payload.get("login")
+        return login if isinstance(login, str) and login else None

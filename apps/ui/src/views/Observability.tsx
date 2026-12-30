@@ -1,84 +1,21 @@
 import { lazy } from "react";
-import { SectionTitle, Tabs } from "../primitives";
-import { useStore } from "../state/store";
-import type { ObsTab } from "../state/types";
+import { SectionTitle } from "../primitives";
 
-const RealTracesList = lazy(() =>
-  import("./obs/RealTraces").then((m) => ({ default: m.RealTracesList })),
-);
-const RealTraceDetail = lazy(() =>
-  import("./obs/RealTraces").then((m) => ({ default: m.RealTraceDetail })),
-);
-const RealMetrics = lazy(() =>
-  import("./obs/RealMetrics").then((m) => ({ default: m.RealMetrics })),
-);
-const RealLogs = lazy(() =>
-  import("./obs/RealLogs").then((m) => ({ default: m.RealLogs })),
-);
-const RealCost = lazy(() =>
-  import("./obs/RealCost").then((m) => ({ default: m.RealCost })),
-);
-const RealMemory = lazy(() =>
-  import("./obs/RealMemory").then((m) => ({ default: m.RealMemory })),
-);
 const RealApprovals = lazy(() =>
   import("./obs/RealApprovals").then((m) => ({ default: m.RealApprovals })),
 );
-const WiredUsage = lazy(() =>
-  import("./wired/WiredStubs").then((m) => ({ default: m.WiredUsage })),
-);
 
-const TABS: [ObsTab, string][] = [
-  ["traces", "Traces"],
-  ["metrics", "Metrics"],
-  ["logs", "Logs"],
-  ["approvals", "Approvals"],
-  ["memory", "Memory"],
-  ["usage", "Usage"],
-  ["cost", "Cost"],
-];
-
+// The top-level Approvals page. The nav key stays "observability" so a saved history
+// entry from before the Traces, Logs, Metrics and Usage views were removed
+// still opens this page.
 export function Observability() {
-  const { state, dispatch } = useStore();
-
-  const tab = state.obsTab;
-  let content;
-  switch (tab) {
-    case "traces":
-      content = state.traceOpen ? <RealTraceDetail /> : <RealTracesList />;
-      break;
-    case "metrics":
-      content = <RealMetrics />;
-      break;
-    case "logs":
-      content = <RealLogs />;
-      break;
-    case "memory":
-      content = <RealMemory />;
-      break;
-    case "usage":
-      content = <WiredUsage />;
-      break;
-    case "cost":
-      content = <RealCost />;
-      break;
-    case "approvals":
-      content = <RealApprovals />;
-      break;
-  }
-
   return (
     <div>
       <SectionTitle
-        title="Observability"
-        sub="OpenTelemetry traces, Prometheus-style metrics, and Loki-style logs — on by default."
+        title="Approvals"
+        sub="Review and resolve durable requests from co-workers."
       />
-      <Tabs
-        tabs={TABS}
-        active={tab}
-        onSelect={(id) => dispatch({ type: "setObsTab", tab: id })}
-      />
-      {content}
+      <RealApprovals />
     </div>
   );
 }

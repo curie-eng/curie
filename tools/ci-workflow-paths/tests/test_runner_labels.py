@@ -98,7 +98,9 @@ def _workflow_paths() -> list[Path]:
 def test_no_workflow_uses_a_floating_runner_label() -> None:
     offenders: list[str] = []
     for path in _workflow_paths():
-        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        workflow = yaml.load(
+            path.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+        )
         assert isinstance(workflow, dict), f"{path.name} did not parse as a YAML mapping"
         labels = list(runner_labels(workflow))
         # A job whose labels resolved to nothing would pass this gate vacuously.

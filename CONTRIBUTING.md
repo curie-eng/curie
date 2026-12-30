@@ -280,7 +280,7 @@ branch list, restores the `RELEASE_NEXT_BRANCH` environment alias and the
   keywords inert. A patch release PR (title `Prepare the vX.Y.Z release` with
   Z not 0) must also fill **Trigger** (issue numbers) and **Live proof** (a
   run URL or `waiver: <reason>`). Before opening or editing a PR, run
-  `scripts/check-pr-body.sh <body-file> --changed-files-file <changed-files-json> --open-issues-file <open-issues-json>` (pass `--title-file` for a release
+  `scripts/check-pr-body.sh <body-file>` (pass `--title-file` for a release
   PR).
 - **No dashes or emdashes in prose; no emojis** in code or docs.
 - **Never mention any AI assistant** (or AI in general) in commit messages, and
@@ -368,5 +368,9 @@ whatever license the project adopts; it is not itself a license grant.
 
 ## Getting help while contributing
 
-If you get stuck, see [`SUPPORT.md`](SUPPORT.md) for where to ask. Thank you for
+Join the [Curie Discord community](https://discord.gg/YZASub2d5B) to talk with
+the team and other contributors about a change you are considering or working
+on. Use [GitHub Discussions](https://github.com/curie-eng/curie/discussions)
+for questions and answers that others should be able to find later. See
+[`SUPPORT.md`](SUPPORT.md) for bug reports and other help. Thank you for
 contributing to Curie.

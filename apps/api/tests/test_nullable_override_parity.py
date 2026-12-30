@@ -73,8 +73,9 @@ BLANKS = ("", "   ")
 # silence -- and `wire.EvalJob` already carries a `model: str | None`. Discovery
 # asserts nothing routed sits outside this set, so the next body declared in a
 # new module forces a decision here instead of vanishing from the gate.
-# `curie_api.routers.channels` and `curie_api.routers.github_reviews` keep their
-# request models in their router files (deliberate file seams). The GitHub review
+# `curie_api.routers.channels`, `curie_api.routers.github_reviews`, and
+# `curie_api.routers.channel_turns` keep their request models in their router
+# files (deliberate file seams). The GitHub review
 # bodies also nest `aci_protocol.turn.QueuedTurn`, so that module belongs in the
 # recursive sweep too. Registering each module is the decision this alarm asks
 # for -- it WIDENS the sweep onto those bodies rather than exempting them.
@@ -82,7 +83,9 @@ KNOWN_BODY_MODULES = frozenset(
     {
         "curie_api.schemas.directory",
         "curie_api.routers.identity_connect",
+        "curie_api.routers.identity_operator",
         "curie_api.factory_progress",
+        "curie_internal.factory_run_handoff",
         "curie_api.factory_usage",
         "curie_api.schemas.action_executions",
         "curie_api.hook_source_policy_schemas",
@@ -95,14 +98,24 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_api.schemas.channels",
         "curie_api.schemas.attachment_access",
         "curie_api.schemas.channel_read",
+        "curie_api.schemas.coding_instructions",
         "curie_api.schemas.common",
+        "curie_api.schemas.connectors",
         "curie_api.schemas.console",
         "curie_api.schemas.control",
+        "curie_api.schemas.coworker_teams",
         "curie_api.schemas.deployments",
         "curie_api.schemas.evals",
+        "curie_api.schemas.factory_autonomy",
+        "curie_api.schemas.factory_decisions",
         "curie_api.schemas.identity",
+        "curie_api.schemas.http_authority",
+        "curie_api.schemas.http_identity",
+        "curie_api.schemas.memory_rules",
         "curie_api.schemas.observability",
+        "curie_api.schemas.personal_enrollments",
         "curie_api.schemas.provider_installations",
+        "curie_api.schemas.publication_candidates",
         "curie_api.schemas.publications",
         "curie_api.schemas.remediation_nominations",
         "curie_api.schemas.remediation_policy",
@@ -112,12 +125,20 @@ KNOWN_BODY_MODULES = frozenset(
         "curie_api.schemas.thread_attachments",
         "curie_api.schemas.versions",
         "curie_api.schemas.workitems",
+        "curie_api.schemas.workspace_recovery",
         "curie_api.schemas.workspaces",
         "curie_api.turn_progress",
         "curie_api.workitem_dispatch",
+        "curie_api.memory_rules_context",
+        "curie_api.requester_instruction_context",
+        # The work item finish body nests `aci_protocol.events.RetryCondition`.
+        "aci_protocol.events",
         "aci_protocol.turn",
         "aci_protocol.wire",
+        "curie_internal.identity_approval",
+        "curie_internal.identity_authority",
         "curie_api.routers.channels",
+        "curie_api.routers.channel_turns",
         "curie_api.routers.github_reviews",
         "curie_api.routers.work_items",
     }
@@ -310,7 +331,9 @@ def test_discovery_reaches_the_known_request_bodies(
     modules -- an unknown module means a real request body the gate below never
     sees, so it fails here rather than shrinking the sweep in silence."""
 
-    assert _collect_request_models(), "no request-body models discovered"
+    assert any(
+        model.__name__ == "ValidatedPublicationChange" for model in _collect_request_models()
+    ), "validated publication changes must be reachable through the request body"
     assert override_pairs
     _, unknown_modules = _walk_request_bodies()
     assert not unknown_modules, (

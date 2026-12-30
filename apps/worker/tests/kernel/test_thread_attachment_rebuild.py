@@ -92,6 +92,7 @@ import pytest
 from aci_protocol import Attachment, Final, QueuedTurn, SessionStatus, TextDelta
 from curie_worker.attachments import AttachmentCoordinator, AttachmentLimits
 from curie_worker.behaviorpacks import BehaviorPacks
+from curie_worker.binding import HttpIdentityBinding
 from curie_worker.kernel import routing
 from curie_worker.kernel.core import Kernel
 from curie_worker.ledger_client import ThreadAttachmentLedgerClient
@@ -146,6 +147,19 @@ class _Binding:
     ``max_turns`` changes the boot env between turns, which is how the turn
     budget fence (#3071) replaces an idle live route with a handoff.
     """
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        agent_id = self.resolved.agent_id
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
 
     def __init__(self) -> None:
         self.resolved = SimpleNamespace(
@@ -222,6 +236,12 @@ class _FakeLedger:
                 "file_ids": [ref.file_id for ref in refs],
                 "claims_at_append": (
                     len(self.harness.fake_k8s.claim_envs) if self.harness is not None else None
+                ),
+                "turns_opened_at_append": (
+                    len(self.harness.runner.opened)
+                    + sum(len(runner.opened) for runner in self.harness.runners.values())
+                    if self.harness is not None
+                    else None
                 ),
             }
         )
@@ -401,8 +421,9 @@ def test_a_file_turn_prepares_the_thread_set_and_appends_after_install(make_harn
                     "event_id": event.event_id,
                     "file_ids": ["F1"],
                     "claims_at_append": 1,
+                    "turns_opened_at_append": 0,
                 }
-            ], "the append follows the install, never precedes the claim"
+            ], "the append follows the claim and precedes opening the turn"
             assert lane.discard_calls == []
             assert h.sink.last_text == "ok"
 
@@ -1162,7 +1183,7 @@ _LEASED = {
 async def _lease(h: Any, event: QueuedTurn) -> Any:
     """A real ADR-0131 delivery lease over a real pending entry for ``event``."""
 
-    from curie_dispatcher.queue import to_stream_fields
+    from curie_internal.turn_queue import to_stream_fields
     from curie_worker.delivery_lease import DeliveryLeaseStore
 
     try:

@@ -1,26 +1,36 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, cast
 
 from aci_protocol import (
     QueuedTurn,
+    SessionStatus,
     TurnSource,
 )
 from channel_protocol.reply import (
     REPLY_WIRE_VERSION,
     ReplyTarget,
+    ReplyUpdate,
     TurnCompleted,
     TurnStatus,
 )
+from curie_channel_gateway.reply_errors import (
+    DeletedReplyTargetError,
+    ProviderEgressRefusedError,
+)
+from curie_channel_gateway.reply_transport import BestEffortUnreachableAck
+from curie_telemetry import agent_metric_label
 
-from .. import sweep
+from .. import channel_turns, sweep
 from ..behaviorpacks import (
     BehaviorPacks,
     sample_load,
     sample_tip,
 )
+from ..capacity_wait import current_order, current_wait
 from ..delivery_lease import DeliveryLease
 from ..hook_runs import HookRunOutcome, HookRunReason
 from ..markers import (
@@ -28,11 +38,10 @@ from ..markers import (
     DoneMarkerValue,
     MalformedCompletionError,
     completion_generation,
+    delivery_order_token,
 )
 from ..reply_sink import (
-    DeletedReplyTargetError,
     ObservedReplySink,
-    ProviderEgressRefusedError,
     TargetRoute,
 )
 from ..workitem_dispatch import (
@@ -44,8 +53,52 @@ from ..workitem_dispatch import (
 if TYPE_CHECKING:
     from .core import Kernel
 
-from . import claim, clock, constants, failures, log, routing
+from . import claim, clock, constants, failures, log, routing, work_items
 from .log import logger
+
+_NO_POST_MARKER = "[[no-post]]"
+# Only spaces and line breaks around the marker are ignored; other whitespace
+# such as a tab makes the final answer not exactly the marker.
+_NO_POST_MARKER_SURROUNDING = " \r\n"
+
+
+def _is_silent_cron_no_post(
+    self: Kernel,
+    qevent: QueuedTurn,
+    outcome: str,
+    turn: failures.TurnOutcome | None,
+    *,
+    notice: str | None,
+    scheduled: bool,
+    hook_closed_ran: bool,
+) -> bool:
+    """Whether this delivery is the one simple case that posts nothing.
+
+    A scheduled, targeted cron run that finished normally and has not posted
+    anything to its channel may end with the exact marker, ignoring spaces and
+    line breaks around it. Every other case keeps today's delivery, marker text
+    included.
+    """
+    if (
+        not scheduled
+        or not hook_closed_ran
+        or qevent.source is not TurnSource.CRON
+        or outcome != "delivered"
+        or turn is None
+        or turn.status is not SessionStatus.DONE
+        or turn.answer is None
+    ):
+        return False
+    text = turn.answer.text
+    if text is None or text.strip(_NO_POST_MARKER_SURROUNDING) != _NO_POST_MARKER:
+        return False
+    handle = qevent.reply_handle
+    if handle is None or handle.placeholder is not None:
+        return False
+    if notice is not None:
+        return False
+    event_id = qevent.event_id
+    return event_id not in self._minted_refs and event_id not in self._terminal_reply_attempted
 
 
 async def _complete(
@@ -60,6 +113,7 @@ async def _complete(
     hook_reason: HookRunReason | None = None,
     turn: failures.TurnOutcome | None = None,
     successor: QueuedTurn | None = None,
+    escalation_update: ReplyUpdate | None = None,
 ) -> None:
     """The terminal ordering, at every durable ``mark_done`` call site.
 
@@ -126,6 +180,17 @@ async def _complete(
     if run is not None and run.request_id in self._settling_work_items:
         run = None
     if run is not None and run.started and not run.finished:
+        # The two retry facts every finishing branch below reports. Approval
+        # is not a finish, so it reads no marker.
+        finishing = outcome != "awaiting-approval"
+        retry_safety = failures.retry_safety(
+            turn,
+            marker_flagged=finishing and await self._markers.saw_side_effect(qevent.event_id),
+            own_execute_turn=(
+                parsed is not None and parsed.kind == "execute" and run.event_id == qevent.event_id
+            ),
+        )
+        retry_condition = turn.retry_condition if turn is not None else None
         try:
             if outcome == "awaiting-approval":
                 # Approval is not a terminus. Stop the short lease refresh
@@ -169,10 +234,13 @@ async def _complete(
                         cause=cause,
                         detail=(
                             None
-                            if ci_fix or turn is None
+                            if turn is None or (ci_fix and cause != "ci_fix_unpublished")
                             else failures._finish_detail(turn.assistant_text)
                         ),
                         ci_fix_round=ci_fix_round,
+                        retry_safety=retry_safety,
+                        retry_condition=retry_condition,
+                        exhausted_volume=None,
                     )
                 except WorkItemConflict as exc:
                     if exc.code != "publication_pending":
@@ -188,6 +256,9 @@ async def _complete(
                     cause=failures._escalation_cause(turn),
                     detail=turn.error_message if turn is not None else None,
                     ci_fix_round=None,
+                    retry_safety=retry_safety,
+                    retry_condition=retry_condition,
+                    exhausted_volume=failures._exhausted_volume(turn),
                 )
             else:
                 await self._finish_or_settle(
@@ -196,6 +267,9 @@ async def _complete(
                     cause="runner_failed",
                     detail=None,
                     ci_fix_round=None,
+                    retry_safety=retry_safety,
+                    retry_condition=retry_condition,
+                    exhausted_volume=None,
                 )
         except WorkItemConflict as exc:
             logger.warning(
@@ -218,14 +292,21 @@ async def _complete(
         start_failure_detail = (
             turn.error_message
             if turn is not None
-            and turn.classification == "workspace-error"
+            and turn.classification in {"workspace-error", "conflict-ancestry-refused"}
             and turn.error_message
             and turn.error_message.strip()
             else None
         )
         try:
+            if constants._PERSONAL_LAUNCH.get() is not None:
+                # #5378: a failure after the claim and before the API start.
+                await work_items._release_unstarted_personal_claim(self, run)
             await run.defer(
-                f"not_started:{telemetry_outcome}",
+                (
+                    "workspace_timeout"
+                    if turn is not None and turn.workspace_stage_timeout
+                    else f"not_started:{telemetry_outcome}"
+                ),
                 capacity=False,
                 start_failure_detail=start_failure_detail,
             )
@@ -245,15 +326,23 @@ async def _complete(
         # before runner admission, a drop, an already-terminal row) is a
         # sweep stop: close it so the stop is recorded and reported (#2878).
         hook_outcome = "failed"
-    if hook_outcome is None and routing._is_targetless(qevent):
-        # A targeted terminal that started nothing (an escalation, a refused
-        # admission or workspace) leaves the row open for a human reading the
-        # reply. A targetless one has no reader and redelivery skips a done
-        # event, so every targetless terminal closes the row: "ran" only when
-        # an attempt started and ended ok, otherwise "failed" (#2963).
+    if hook_outcome is None and (
+        routing._is_targetless(qevent)
+        or (successor is None and qevent.source is TurnSource.CRON and outcome != "dropped")
+    ):
+        # Redelivery skips a done event, so a cron turn that answered its
+        # target without starting an attempt (an escalation, a refused
+        # admission or workspace) closes the row "failed": ADR-0099 records a
+        # refused run and waits for the next fire. Left open, the claim lease
+        # renewed at delivery start would skip every fire as run_in_flight
+        # for the delivery budget (#5968). A targeted drop (a refused
+        # identity, a stale entry) leaves the row as it found it, and a
+        # published sweep successor keeps it open for its next slice. Every
+        # targetless terminal closes the row (#2963).
         hook_outcome = "failed"
     hook_carry = constants._HOOK_RUN_CARRY.get()
     notice: str | None = None
+    hook_closed_ran = False
     if (
         hook_outcome is not None
         and hook_carry is not None
@@ -266,11 +355,26 @@ async def _complete(
             hook_outcome,
             hook_reason or ("turn_error" if hook_outcome != "ran" else None),
         ):
+            hook_closed_ran = hook_outcome == "ran"
             # Computed now, posted only once the settle below is won. Kept on
             # the carry until then, so a settle that raises still leaves the
             # notice to the error close (#2878).
             notice = await self._coverage_notice(qevent, hook_outcome)
             hook_carry.notice_pending = notice
+    scheduled = (
+        hook_carry is not None
+        and hook_carry.state is not None
+        and hook_carry.state.source == "schedule"
+    )
+    silent_no_post = _is_silent_cron_no_post(
+        self,
+        qevent,
+        outcome,
+        turn,
+        notice=notice,
+        scheduled=scheduled,
+        hook_closed_ran=hook_closed_ran,
+    )
     event_id = qevent.event_id
     if routing._is_targetless(qevent):
         await self._settle_targetless(qevent, outcome, telemetry_outcome, lease)
@@ -282,6 +386,20 @@ async def _complete(
         and turn.classification == "history-persistence-error"
     )
     marker_value: DoneMarkerValue = "history_capacity" if history_capacity_review else "1"
+    thread_order = None
+    if outcome == "escalated" and self._can_park(qevent) and lease is not None:
+        ordering = current_order()
+        waiting = current_wait()
+        store = ordering[0] if ordering is not None else waiting[0] if waiting is not None else None
+        member = (
+            await store.order_member(event_id, lease.entry_id)
+            if store is not None
+            else f"{delivery_order_token(lease.entry_id)}|{event_id}"
+        )
+        thread_order = (routing._thread_key_for(qevent), member)
+    delivered_answer = turn.answer if turn is not None and outcome == "delivered" else None
+    if silent_no_post:
+        delivered_answer = None
     record = CompletionRecord(
         event_id=event_id,
         event=TurnCompleted(
@@ -292,12 +410,14 @@ async def _complete(
             outcome=cast("Any", outcome),
         ),
         route=route,
-        answer=turn.answer if turn is not None and outcome == "delivered" else None,
+        answer=(escalation_update if outcome == "escalated" else delivered_answer),
         answer_best_effort=(
-            turn is not None
+            self._is_approval_resume(qevent.event_id)
+            and outcome == "delivered"
+            and turn is not None
             and turn.answer is not None
-            and self._is_approval_resume(qevent.event_id)
         ),
+        thread_order=thread_order,
         created_at=clock.time.time(),
         done=False,
     )
@@ -356,20 +476,42 @@ async def _complete(
             await self._markers.publish_successor(self._config.stream, successor.model_dump_json())
         await self._markers.mark_done(event_id, marker_value=marker_value, generation=generation)
     constants._LIFECYCLE_OUTCOME.set(telemetry_outcome)
-    if notice is not None:
-        # Claimed before the post, so a cancellation during or after it can
-        # never make the error close post the same notice again.
-        if hook_carry is not None:
-            hook_carry.notice_pending = None
-        await self._post_coverage_notice(qevent, route, notice)
-    await self._deliver_completion(record, generation=generation)
+    if notice is not None and hook_carry is not None:
+        hook_carry.notice_pending = None
+    if silent_no_post:
+        hook = qevent.hook_run
+        logger.info(
+            "cron run agent=%s trigger=%s posted nothing: nothing was posted "
+            "because the agent asked for it",
+            hook.agent_id if hook is not None else "unknown",
+            hook.name if hook is not None else qevent.author,
+        )
+    acknowledged = _UNCONFIRMED
+    if record.answer is not None:
+        acknowledged = await self._deliver_completion(record, generation=generation)
+        if notice is not None:
+            if acknowledged.cleared:
+                await self._post_coverage_notice(qevent, route, notice)
+            else:
+                logger.warning("coverage notice dropped while terminal answer remains owed")
+    else:
+        if notice is not None:
+            await self._post_coverage_notice(qevent, route, notice)
+        acknowledged = await self._deliver_completion(record, generation=generation)
+    if acknowledged.cleared and self.record_channel_turns:
+        recorded = outcome
+        if outcome == "delivered" and not acknowledged.reply_acked:
+            recorded = "reply-unreachable"
+        await channel_turns.finish_channel_turn(
+            self._config, recorded, now=datetime.now(UTC)
+        )
     attributes = {
         "service.name": "curie-worker",
         "source": "worker",
         "outcome": telemetry_outcome,
     }
     log.record_metric("curie.turn.completed", attributes=attributes)
-    self._record_agent_turn(telemetry_outcome)
+    agent_label = self._record_agent_turn(telemetry_outcome)
     try:
         received = datetime.fromisoformat(qevent.received_at)
         if received.tzinfo is None:
@@ -380,7 +522,9 @@ async def _complete(
         )
     except ValueError:
         duration = 0.0
-    log.record_metric("curie.turn.duration", duration, attributes=attributes)
+    log.record_metric(
+        "curie.turn.duration", duration, attributes={**attributes, "agent": agent_label}
+    )
 
 
 async def _settle_and_publish(
@@ -486,22 +630,10 @@ async def _settle_targetless(
     self._record_agent_turn(telemetry_outcome)
 
 
-def _record_agent_turn(self: Kernel, telemetry_outcome: str) -> None:
-    """Count the terminal turn under the resolved agent, or ``unbound``.
+def _record_agent_turn(self: Kernel, telemetry_outcome: str) -> str:
+    """Count the terminal turn and return its shared agent metric label."""
 
-    The fleet counter stays unlabeled. This series is the one a per-agent
-    silence alarm can group on, and the label is capped in ``record_metric``.
-    """
-
-    raw = constants._TURN_AGENT.get()
-    # Only a missing agent is ``unbound``. A real agent whose name is a
-    # reserved label shares ``other`` so it cannot inflate the unresolved series.
-    if not raw:
-        label = "unbound"
-    elif raw in {"other", "unbound"}:
-        label = "other"
-    else:
-        label = raw
+    label = agent_metric_label(constants._TURN_AGENT.get())
     log.record_metric(
         "curie.agent.turn.completed",
         attributes={
@@ -511,18 +643,42 @@ def _record_agent_turn(self: Kernel, telemetry_outcome: str) -> None:
             "agent": label,
         },
     )
+    return label
 
 
-async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generation: str) -> bool:
-    """Emit a stored completion and clear it, or leave it owed. True on send.
+@dataclass(frozen=True)
+class _Delivery:
+    """Whether the outbox cleared, and whether the answer itself was acked.
 
-    The clear is compare-and-checked against ``generation`` -- the identity of
-    the record this caller actually read -- so a pass holding a stale record
+    A best-effort unreachable ack clears the outbox and is still not a
+    delivery: the person never received the reply.
+    """
+
+    cleared: bool
+    reply_acked: bool
+
+
+_UNCONFIRMED = _Delivery(cleared=False, reply_acked=False)
+
+
+async def _deliver_completion(
+    self: Kernel, record: CompletionRecord, *, generation: str
+) -> _Delivery:
+    """Emit a stored completion and clear it, or leave it owed.
+
+    ``cleared`` is true when the outbox cleared. ``reply_acked`` is true only
+    when the answer, if there was one, came back as a real provider ack. An approval
+    resume whose endpoint is unreachable returns ``BestEffortUnreachableAck``
+    and does not count.
+
+    The clear is compare-and-checked against ``generation``, the identity of
+    the record this caller actually read, so a pass holding a stale record
     can never delete the fresh one a concurrent retry wrote for the same
     event id.
     """
     try:
         completed = record.event
+        reply_acked = record.answer is None
         if record.answer is not None:
             self._terminal_reply_attempted.add(record.event_id)
             ack = await ObservedReplySink(self._sink).emit(
@@ -530,6 +686,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
                 route=record.route,
                 best_effort_unreachable=record.answer_best_effort,
             )
+            reply_acked = not isinstance(ack, BestEffortUnreachableAck)
             if ack.ref and completed.target.reply_ref is None:
                 completed = completed.model_copy(
                     update={"target": completed.target.model_copy(update={"reply_ref": ack.ref})}
@@ -540,7 +697,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             record, generation=generation, reason=exc.reason
         ):
             logger.warning("turn.completed dead-lettered: %s", exc.reason)
-        return False
+        return _UNCONFIRMED
     except ProviderEgressRefusedError:
         try:
             await self._markers.note_provider_egress_refusal(record.event_id, generation=generation)
@@ -554,7 +711,7 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             "turn.completed provider egress refused for %s; the outbox record stands",
             record.event_id,
         )
-        return False
+        return _UNCONFIRMED
     except Exception as exc:  # noqa: BLE001 - the turn is already durably done
         try:
             await self._markers.clear_completion_cause(record.event_id, generation=generation)
@@ -569,9 +726,9 @@ async def _deliver_completion(self: Kernel, record: CompletionRecord, *, generat
             record.event_id,
             exc,
         )
-        return False
+        return _UNCONFIRMED
     await self._markers.clear_completion(record.event_id, generation=generation)
-    return True
+    return _Delivery(cleared=True, reply_acked=reply_acked)
 
 
 async def _reemit_pending_completion(self: Kernel, event_id: str) -> None:
@@ -705,7 +862,9 @@ async def sweep_pending_completions(self: Kernel) -> None:
             continue
         if age < self._config.completion_sweep_grace_s:
             continue
-        if await self._deliver_completion(record, generation=stored.generation):
+        if (
+            await self._deliver_completion(record, generation=stored.generation)
+        ).cleared:
             sent += 1
     if sent:
         logger.info("completion sweep delivered %d owed turn.completed event(s)", sent)
@@ -760,6 +919,12 @@ async def _emit_status(self: Kernel, target: ReplyTarget, route: TargetRoute, st
     assistant feature must all cost one debug line and nothing else. An
     EMPTY status is the clear.
     """
+    # @spec HTTP-INVOCATION-EXECUTION-18: no premature or unverified courtesy mutation.
+    from .identity import CURRENT
+
+    carry = CURRENT.get()
+    if carry is not None and not carry.legacy:
+        return
     try:
         await self._sink.emit(
             TurnStatus(

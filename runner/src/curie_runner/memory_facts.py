@@ -7,7 +7,10 @@ Two memories, each a namespace on the durable state API reached with the broad
   in every channel the agent works in;
 - channel memory at ``CURIE_CHANNEL_MEMORY_REF``
   (``.../agents/<id>/state/bindings/<kind>/<address>/memory``), kept for one
-  channel binding only.
+  channel binding only. ``<address>`` is not the raw address: the worker
+  escapes its ``%`` and ``/`` and then encodes it as a path segment
+  (``curie_worker.binding.binding_state_path``), and the runner uses the ref
+  exactly as given.
 
 A fact is one key ``fact-<32 hex>`` whose value is
 ``{"statement", "author", "stated_at", "session_id"}``. Agent memory also holds
@@ -37,11 +40,13 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Self
 from urllib.parse import quote
 
 import aiohttp
 from aci_protocol import Event
+
+from .memory import _SharedClientSession
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +71,8 @@ Don't remember descriptions of people beyond their role, data and figures that b
 Agent memory: don't save anything here.
 
 Nothing is kept for later unless a remember or update call succeeds. When someone asks you to remember something worth keeping, make it stick, or set a standing instruction, and the rules above allow it, save it to channel memory with remember. If they want it in every channel, still save it to channel memory and tell them it only applies in this channel. Never say you saved, noted or will remember something unless that call succeeded. If it was refused or failed, say so.
+
+When someone states how you should always work from now on and the propose_rule tool is available, propose it as a standing rule with propose_rule instead of saving it to memory with remember; a person must accept it before it applies. A plain fact still goes to memory.
 
 Use remember for a new fact, update to change a fact by its id, and forget to remove one. Save one fact per call."""  # noqa: E501
 
@@ -218,6 +225,17 @@ class MemoryFactsStore:
         self._token = token
         self._turn_token = turn_token
         self._max_facts = max_facts
+        self._http = _SharedClientSession(_TIMEOUT)
+
+    async def aclose(self) -> None:
+        """Close the underlying HTTP session if open."""
+        await self._http.aclose()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *_exc: object) -> None:
+        await self.aclose()
 
     def _headers(self) -> dict[str, str]:
         token = (self._turn_token() if self._turn_token is not None else None) or self._token
@@ -229,10 +247,8 @@ class MemoryFactsStore:
     async def _entries(self) -> list[Any]:
         """The namespace's raw ``{key, value}`` entries; empty when it does not exist."""
 
-        async with (
-            aiohttp.ClientSession(timeout=_TIMEOUT) as session,
-            session.get(self._base, headers=self._headers()) as resp,
-        ):
+        session = await self._http.get()
+        async with session.get(self._base, headers=self._headers()) as resp:
             if resp.status == 404:
                 return []
             if resp.status == 403:
@@ -258,10 +274,8 @@ class MemoryFactsStore:
         return facts
 
     async def _get(self, key: str) -> Mapping[str, Any] | None:
-        async with (
-            aiohttp.ClientSession(timeout=_TIMEOUT) as session,
-            session.get(self._key_url(key), headers=self._headers()) as resp,
-        ):
+        session = await self._http.get()
+        async with session.get(self._key_url(key), headers=self._headers()) as resp:
             if resp.status == 404:
                 return None
             if resp.status == 403:
@@ -277,10 +291,8 @@ class MemoryFactsStore:
         body: dict[str, Any] = {"value": value}
         if expected_version is not None:
             body["expected_version"] = expected_version
-        async with (
-            aiohttp.ClientSession(timeout=_TIMEOUT) as session,
-            session.put(self._key_url(key), json=body, headers=self._headers()) as resp,
-        ):
+        session = await self._http.get()
+        async with session.put(self._key_url(key), json=body, headers=self._headers()) as resp:
             if resp.status in (200, 201):
                 return
             detail = await _detail(resp)
@@ -360,10 +372,8 @@ class MemoryFactsStore:
 
         if not is_fact_id(fact_id) or await self._get(fact_id) is None:
             raise FactNotFound(fact_id)
-        async with (
-            aiohttp.ClientSession(timeout=_TIMEOUT) as session,
-            session.delete(self._key_url(fact_id), headers=self._headers()) as resp,
-        ):
+        session = await self._http.get()
+        async with session.delete(self._key_url(fact_id), headers=self._headers()) as resp:
             if resp.status == 403:
                 raise MemoryRefused(await _detail(resp))
             if resp.status not in (200, 204):

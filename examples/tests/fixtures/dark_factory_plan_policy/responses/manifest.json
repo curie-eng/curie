@@ -3,38 +3,38 @@
     "candidate/impl-advisory-progress": {
       "case": "impl-advisory-progress",
       "variant": "candidate",
-      "prompt_sha256": "d91cd8fa97c6a0ee54bbff7152876cdfa293ac53c1a750933d06418dbcdbdd06",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "50144313163980399b8cd65b0305559d8c66cae81b03d7aff4e0dd715e8e8887",
+      "recorded": "2026-12-23"
     },
     "candidate/impl-publication": {
       "case": "impl-publication",
       "variant": "candidate",
-      "prompt_sha256": "c636ca3731de2844a9d679585e37a3329b89dc22009ca324fe8d087f7826c673",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "7437661d9dd51510dd21c682195ac9a65529dbddb99884afb0fd8e2d175ffb1c",
+      "recorded": "2026-12-23"
     },
     "candidate/rev-missing-criterion": {
       "case": "rev-missing-criterion",
       "variant": "candidate",
-      "prompt_sha256": "1418f0751a323d59f699892aae9b908f7ffeabca0e648c2f2f91a1d4145a639c",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "e85768dfd0135c402d22914c4570727c9b5c3d5bdd205523fc93dbb2d6aba747",
+      "recorded": "2026-11-18"
     },
     "candidate/rev-optional-notes": {
       "case": "rev-optional-notes",
       "variant": "candidate",
-      "prompt_sha256": "5eddd84f5a859ac780956e3c36dfbff26dbeaade202b94159b53bfab7bd98cf4",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "2a17ef778634e4eec244a57be2a792ca1438038bfe6d9e350e83d2a273e66b4a",
+      "recorded": "2026-11-18"
     },
     "candidate/rev-security-defect": {
       "case": "rev-security-defect",
       "variant": "candidate",
-      "prompt_sha256": "7eebc487ba3c04c6ef2fa55896383d7a6fcc183ae85646c0781740578401468e",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "0d7fc2dfb88282feb907e373155f60c170f57cff47db86ac2743e1f282266fda",
+      "recorded": "2026-11-18"
     },
     "removed-final-approval-control/impl-publication": {
       "case": "impl-publication",
       "variant": "removed-final-approval-control",
-      "prompt_sha256": "756f12e24bc2eb81a14fc54488290c0ebff976d874279c326992445cdbdc0e7d",
-      "recorded": "2026-10-22"
+      "prompt_sha256": "d06a7dcf074c29577033146b69f76bdb4db8fa71f099db98d7f2c84c1350fc2e",
+      "recorded": "2026-12-23"
     },
     "strict-plan-control/impl-advisory-progress": {
       "case": "impl-advisory-progress",

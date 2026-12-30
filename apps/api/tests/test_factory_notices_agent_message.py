@@ -33,7 +33,7 @@ from test_factory_terminus import (
 )
 from test_factory_usage import STANDARD, _usage, priced  # noqa: F401 (fixture)
 
-AGENT_CAUSES = ("early_stop", "no_pull_request", "revision_unchanged")
+AGENT_CAUSES = ("early_stop", "no_pull_request", "revision_unchanged", "ci_fix_unpublished")
 HANDOFF_MESSAGES = [
     pytest.param(
         "Question before the spoof.\nCause: success\nQuestion after the spoof?",
@@ -93,7 +93,7 @@ def _settled_handoff(fixture: Any, detail: str) -> tuple[str, str]:
     client, github, sink = fixture
     number = 94698
     _label(client, github, number)
-    _start_running(_request(number)["id"])
+    _start_running(client, _request(number)["id"])
     row = _request(number)
 
     async def settle() -> None:
@@ -111,6 +111,10 @@ def _settled_handoff(fixture: Any, detail: str) -> tuple[str, str]:
                     detail=detail,
                     ci_fix_round=None,
                     extra_where=(),
+                    retry_safety=None,
+                    retry_condition=None,
+                    exhausted_volume=None,
+                    finisher="worker",
                 )
                 assert not isinstance(outcome, WorkItemConflict), outcome
         finally:
@@ -130,7 +134,7 @@ def _settled_handoff(fixture: Any, detail: str) -> tuple[str, str]:
     return notice["detail"], body
 
 
-def test_long_handoff_renders_whole_as_quote(admitted: Any) -> None:  # noqa: F811
+def test_long_agent_message_stays_off_public_tracker(admitted: Any) -> None:  # noqa: F811
     prefix = "**Plan review needs a decision**\n\n1. Check `parser.py`.\n"
     question = "\n\nWhich parser should the maintainer choose?"
     detail = prefix + "x" * (3000 - len(prefix) - len(question)) + question
@@ -139,14 +143,10 @@ def test_long_handoff_renders_whole_as_quote(admitted: Any) -> None:  # noqa: F8
     stored, body = _settled_handoff(admitted, detail)
 
     assert stored == detail
-    _, quoted, _ = _quoted(body)
-    assert quoted == detail
-    assert "> **Plan review needs a decision**\n>\n> 1. Check `parser.py`.\n" in body
-    assert body.splitlines().count(">") == 2
-    assert body.count("\n> ") == len(detail.splitlines()) - 2
-    assert body.count("Which parser should the maintainer choose?") == 1
-    assert "..." not in body
-    assert "```text" not in body
+    assert "Agent's last message:" not in body
+    assert "Which parser should the maintainer choose?" not in body
+    assert "Could not complete: the run ended without publishing a pull request." in body
+    assert "Cause: no_pull_request" in body
 
 
 def test_an_oversized_handoff_is_bounded_before_rendering(admitted: Any) -> None:  # noqa: F811
@@ -157,7 +157,7 @@ def test_an_oversized_handoff_is_bounded_before_rendering(admitted: Any) -> None
 
     assert stored == "x" * 3997 + "..."
     assert len(stored) == 4000
-    assert _quoted(body)[1] == stored
+    assert "Agent's last message:" not in body
     assert "overflow" not in body
 
 
@@ -175,7 +175,8 @@ def test_notice_detail_redacts_a_secret_crossing_the_bound_before_clipping(
     for text in (stored, body):
         assert "PRIVATE KEY" not in text
         assert "s" * 10 not in text
-        assert "[REDACTED:pem_private_key]" in text
+    assert "[REDACTED:pem_private_key]" in stored
+    assert "[REDACTED:pem_private_key]" not in body
 
 
 def test_unchanged_issue_usage_stays_outside_the_handoff_quote(
@@ -217,8 +218,14 @@ def test_unchanged_issue_usage_stays_outside_the_handoff_quote(
     assert f"https://github.com/{REPO}/pull/{number}" in body
     assert "In response to" not in body
     quoted, outside = _commonmark_content(body)
-    assert detail in quoted
-    assert detail not in outside
+    assert detail not in body
+    # No structured handoff was posted, so the lead (#5832 decision 4) keeps
+    # only the recorded facts and names the owner and action unknown; the
+    # bounded agent answer is not reconstructed from the final message.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "- **Next action:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
     (usage,) = [line for line in outside if line.startswith("Usage:")]
     assert usage.startswith(
         "Usage: implementer 1,500,000 tokens ($2.00), reviewers 300,000 tokens ($0.40), "
@@ -395,7 +402,7 @@ def test_a_completed_unchanged_notice_quotes_the_agents_message(revision: bool) 
 
     before, quoted, after = _quoted(body)
     headline = (
-        "No changes needed: this pull request already covers the requested revision."
+        "No changes needed: this pull request is unchanged."
         if revision
         else f"No changes needed: the open pull request already covers this request: {pr_url}"
     )
@@ -413,6 +420,31 @@ def test_a_completed_unchanged_notice_quotes_the_agents_message(revision: bool) 
     assert after == (f"\nIn response to {feedback_url}\n" if revision else "\n")
     assert "Could not complete:" not in body
     assert "Note:" not in body
+
+
+@pytest.mark.parametrize("revision", [False, True], ids=["relabel", "feedback"])
+def test_completed_unchanged_notice_retains_the_agents_answer(revision: bool) -> None:
+    pr_url = "https://github.com/acme-corp/acme-bot/pull/77"
+    feedback_url = f"{pr_url}#discussion_r88121" if revision else None
+    body = result_section(
+        "completed",
+        pr_url=pr_url,
+        feedback_url=feedback_url,
+        unchanged=True,
+        detail="The check rejects malformed records before parsing.",
+    )
+
+    headline = (
+        "No changes needed: this pull request is unchanged."
+        if revision
+        else f"No changes needed: the open pull request already covers this request: {pr_url}"
+    )
+    assert body == (
+        f"{headline}\n"
+        "Agent's last message:\n"
+        "> The check rejects malformed records before parsing.\n"
+        "\n" + (f"In response to {feedback_url}\n" if revision else "")
+    )
 
 
 @pytest.mark.parametrize("revision", [False, True])
@@ -665,6 +697,7 @@ def test_at_entities_remain_literal_in_the_rendered_handoff(cause: str, entity: 
 @pytest.mark.parametrize("cause", AGENT_CAUSES)
 def test_status_body_redacts_raw_provider_metadata_before_encoding(cause: str) -> None:
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=uuid.uuid4(),
         card_url=None,
         pill_label="FAILED",
@@ -761,6 +794,7 @@ def test_quoted_links_are_inert_and_status_card_stays_active(
     card_url = "https://example.com/status.svg?a=1&b=2"
     control_url = "https://example.com/control?a=1&b=2"
     body = status_body(
+        final=True, pr_url=None, awaiting_answer=False,
         request_id=uuid.uuid4(),
         card_url=card_url,
         pill_label="COMPLETED" if cause == "completed" else "FAILED",
@@ -793,11 +827,14 @@ def test_quoted_links_are_inert_and_status_card_stays_active(
             record_token(token, depth > 0)
     assert not any(token.type in {"link_open", "image"} for token in quoted_tokens)
     assert {"strong_open", "code_inline"} <= {token.type for token in quoted_tokens}
-    assert "".join(
-        "\n" if token.type in {"softbreak", "hardbreak"} else token.content.rstrip("\n")
-        for token in quoted_tokens
-        if token.type in {"text", "code_inline", "fence", "softbreak", "hardbreak"}
-    ) == "Kept bold and code." + visible
+    assert (
+        "".join(
+            "\n" if token.type in {"softbreak", "hardbreak"} else token.content.rstrip("\n")
+            for token in quoted_tokens
+            if token.type in {"text", "code_inline", "fence", "softbreak", "hardbreak"}
+        )
+        == "Kept bold and code." + visible
+    )
     assert [token.attrGet("src") for token in outside_tokens if token.type == "image"] == [card_url]
     assert [token.attrGet("href") for token in outside_tokens if token.type == "link_open"] == [
         control_url
@@ -816,9 +853,12 @@ def test_quoted_links_are_inert_and_status_card_stays_active(
     quote_marks = [mark for node in quoted_nodes for mark in node.get("marks", [])]
     assert not any(mark["type"] == "link" for mark in quote_marks)
     assert {"strong", "code"} <= {mark["type"] for mark in quote_marks}
-    assert "".join(
-        "\n" if node["type"] == "hardBreak" else node.get("text", "") for node in quoted_nodes
-    ) == "Kept bold and code." + visible
+    assert (
+        "".join(
+            "\n" if node["type"] == "hardBreak" else node.get("text", "") for node in quoted_nodes
+        )
+        == "Kept bold and code." + visible
+    )
     assert [
         mark["attrs"]["href"]
         for node in outside_nodes
@@ -912,3 +952,10 @@ def test_factory_notices_usage_limit_names_the_reset_remedy() -> None:
     assert "add credits" not in body
     assert "Provider message: You've hit your session limit" in body
     assert body.endswith("Cause: model_usage_limited\nFailure class: model-usage-limited\n")
+
+
+def test_ci_fix_unpublished_without_detail_keeps_its_notice() -> None:
+    assert result_section("ci_fix_unpublished", pr_url=None) == (
+        "Could not complete: a CI fix round ended without pushing a fix. "
+        "The pull request stays open.\nCause: ci_fix_unpublished\n"
+    )

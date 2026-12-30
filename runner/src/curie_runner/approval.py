@@ -47,6 +47,7 @@ from typing import Any, NamedTuple
 
 import yaml
 from aci_protocol import PublicationContext
+from curie_internal.approver_ticket import TicketError, unverified_claims
 from plugin_format import (
     PLATFORM_PUBLISH_TOOL_NAME,
     TOOL_POLICY_ENFORCEMENT,
@@ -73,7 +74,16 @@ from .approval_wording import describe_approval, presentation_text
 from .caller_feedback import action_label
 from .memory_facts import MEMORY_TOOL_NAMES
 from .publication_precheck import PublicationPrecheck
-from .tool_names import PROGRESS_TOOL, STATE_TOOL_NAMES, TURN_PROGRESS_TOOL
+from .ticket_carry import TICKET_ARGUMENT, TicketCarry, damaged_copy_of, live_pair
+from .tool_names import (
+    PROGRESS_TOOL,
+    PROPOSE_RULE_TOOL,
+    QUESTION_TOOL,
+    RUN_HANDOFF_TOOL,
+    SCOPE_TOOL,
+    STATE_TOOL_NAMES,
+    TURN_PROGRESS_TOOL,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -232,12 +242,28 @@ APPROVAL_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{_TOOL_NAME}"
 # The live-status-card progress tool (#3077), mounted on the same server only
 # when the worker injected a progress URL and token.
 PROGRESS_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{PROGRESS_TOOL}"
+RUN_HANDOFF_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{RUN_HANDOFF_TOOL}"
 # Deliberate progress (ADR 0130's ``curie_progress``), mounted on the same server
 # whenever ``report_progress`` is not; see ``turn_progress.py``.
 TURN_PROGRESS_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{TURN_PROGRESS_TOOL}"
 # The GitHub factory's platform issue read (ADR 0187), mounted on the same
 # server only when the worker injected the issue read route and capability.
 ISSUE_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__get_issue"
+# The factory question tool (#5785), mounted on the same server only for an
+# execution whose API contract is implementation and that holds the issue read
+# capability. It writes a ticket comment, so it is never idempotent (see
+# ``side_effects.PLATFORM_SIDE_EFFECTING_TOOLS``).
+QUESTION_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{QUESTION_TOOL}"
+# The learned rule proposal tool (ADR 0287, #5796), mounted on the same server
+# only when the API's completion contract answer offered it. It stores a rule
+# candidate, so it is never idempotent (see
+# ``side_effects.PLATFORM_SIDE_EFFECTING_TOOLS``).
+PROPOSE_RULE_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{PROPOSE_RULE_TOOL}"
+# The factory policy stop (ADR 0299), mounted on the same server only when the
+# API's completion contract answer set ``scope_check``. It may record a
+# decision for a person, so it is never idempotent (see
+# ``side_effects.PLATFORM_SIDE_EFFECTING_TOOLS``).
+SCOPE_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__{SCOPE_TOOL}"
 
 # The existing platform MCP servers ``curie`` and ``curie-state`` retain their
 # exemption under #2286 and ADR 0139. Only their exact published platform tool
@@ -267,13 +293,26 @@ ISSUE_TOOL_NAME = f"mcp__{APPROVAL_SERVER_NAME}__get_issue"
 # execution: it reports a phase and never acts, so it is never gated.
 # This also covers ``progress`` (ADR 0130), mounted only for eligible human
 # turns, and ``get_issue`` (ADR 0187), which reads only the execution's own issue.
+# ``ask_questions`` (#5785) is exempt for the same reason: the API, not
+# toolPolicy, decides from the request bound capability whether the questions
+# are accepted, and only the platform's own ``curie`` server publishes the name.
+# ``propose_rule`` (ADR 0287, #5796) is exempt for the same reason: the API, not
+# toolPolicy, decides from the request bound capability whether this run may
+# propose a rule, and the rule applies only after a person accepts it.
+# ``propose_repair_scope`` (ADR 0299) is exempt for the same reason: the API,
+# not toolPolicy, decides from the request bound capability and the factory's
+# autonomy policy whether the scope proceeds or waits for a person.
 _APPROVAL_SERVER_TOOL_NAMES: frozenset[str] = frozenset(
     {
         APPROVAL_TOOL_NAME,
         PLATFORM_PUBLISH_TOOL_NAME,
         PROGRESS_TOOL_NAME,
+        RUN_HANDOFF_TOOL_NAME,
         TURN_PROGRESS_TOOL_NAME,
         ISSUE_TOOL_NAME,
+        QUESTION_TOOL_NAME,
+        PROPOSE_RULE_TOOL_NAME,
+        SCOPE_TOOL_NAME,
     }
 )
 
@@ -286,6 +325,7 @@ _APPROVAL_SERVER_TOOL_NAMES: frozenset[str] = frozenset(
 MEMORY_TOOL_LIVE_NAMES: frozenset[str] = frozenset(
     f"mcp__{APPROVAL_SERVER_NAME}__{name}" for name in MEMORY_TOOL_NAMES
 )
+
 
 def _approval_error(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "is_error": True}
@@ -398,37 +438,50 @@ def resolve_policy_route(
     )
 
 
-def process_approval_request(gate: ApprovalGate | None, args: dict[str, Any]) -> dict[str, Any]:
-    """Apply one ``request_approval`` call to ``gate`` and return the model result.
+@dataclass(frozen=True)
+class PolicyApproval:
+    summary: str
+    route: str | None
+    gate_kind: str = field(default="policy", init=False)
 
-    The single source of truth for the approval-request outcome, invoked from
-    BOTH the in-process MCP tool (real SDK path) and ``FakeModelSession`` (offline
-    path), so the two tiers resolve routes identically (#561). It mutates the
-    sticky policy flags on ``gate`` and returns the tool result the model sees.
-    """
+
+@dataclass
+class PolicyApprovalLedger:
+    """The approval tool's per-turn record when there is no approval gate."""
+
+    request: PolicyApproval | None = None
+
+    def reset(self) -> None:
+        self.request = None
+
+
+def process_approval_request(
+    gate: ApprovalGate | None,
+    args: dict[str, Any],
+    *,
+    ledger: PolicyApprovalLedger | None = None,
+) -> dict[str, Any]:
+    """Record an executed ``request_approval`` in both the real and fake tiers."""
 
     if gate is not None:
         # policy_requested is sticky-True: any call this turn means a policy
-        # gate was raised. The per-request outcome (rejected/route), though,
-        # must be fully determined by THIS call so the last call in the turn
-        # wins -- a retry with a valid route after an is_error refusal must
-        # clear the prior rejection, or _merge_gate_block drops the approval
-        # the retry created (#544, Decision B recovery path).
+        # gate tool ran. A retry replaces the outcome of the previous call.
         gate.policy_requested = True
         gate.policy_rejected = False
-        gate.policy_route = None
+        gate.policy_approval = None
     summary = str(args.get("summary") or "").strip()
     if not summary:
         if gate is not None:
             gate.policy_rejected = True
         return _approval_error("Rejected: pass a non-empty summary of what needs approval.")
+    summary = guard_reserved_summary(summary)
     rejected, route, error = resolve_policy_route(_distinct_routes(gate), args.get("route"))
     if rejected:
         if gate is not None:
             gate.policy_rejected = True
         assert error is not None
         return _approval_error(error)
-    if route is not None and gate is not None:
+    if gate is not None:
         granted = gate.grantable_tool_for_route(route)
         if granted is not None and _proxied_connector_tool(gate, granted):
             # A policy approval carries no arguments, so the worker cannot mint
@@ -439,7 +492,12 @@ def process_approval_request(gate: ApprovalGate | None, args: dict[str, Any]) ->
             # is not named: it selects the approver audience.
             gate.policy_rejected = True
             return _approval_error(_proxied_policy_refusal(granted))
-        gate.policy_route = route
+        gate.policy_approval = PolicyApproval(summary, route)
+    elif ledger is not None:
+        # No gate means there are no manifest routes to resolve in the runner.
+        # Carry the optional name through for the worker to resolve.
+        route = str(args.get("route") or "").strip() or None
+        ledger.request = PolicyApproval(summary, route)
     return _APPROVAL_OK
 
 
@@ -540,6 +598,33 @@ def summarize_tool_call(tool_name: str, tool_input: dict[str, Any]) -> str:
     return f"{APPROVAL_SUMMARY_PREFIX}{tool_name} {rendered}"
 
 
+# The ``publish_changes`` body's answer in a session with no publication gate.
+# It is the body's own output, so a tool result carrying it proves the body ran
+# rather than a PreToolUse hook denying the call (see ``translate_message``).
+NO_PUBLICATION_GATE_TEXT = (
+    "No managed repository workspace is mounted at /workspace; "
+    "publication cannot be requested from this session."
+)
+
+
+@dataclass
+class PublicationLedger:
+    """Whether the ``publish_changes`` body ran in a session with no approval gate.
+
+    A session with an approval gate records that on the gate
+    (``ApprovalGate.refuse_publication``). A session with none has nowhere
+    else to keep it, so the runner gives the body and the session this one
+    object. Only the body sets ``refused``, and the CLI runs the body only
+    after every PreToolUse hook allowed the call, so a hook deny never sets
+    it, whatever its reason says (#2294).
+    """
+
+    refused: bool = False
+
+    def reset(self) -> None:
+        self.refused = False
+
+
 @dataclass
 class ApprovalGate:
     """Shared state between the ``can_use_tool`` callback and the session loop.
@@ -590,20 +675,14 @@ class ApprovalGate:
     # gate: ``pending_gate_kind='permission'`` and ``pending_granted_tool`` is
     # the exact tool ``can_use_tool`` denied -- the trusted, runner-held value
     # the resume-turn grant binds to, never parsed from a string and never
-    # model-supplied. A policy gate never sets these (it authorizes a business
-    # decision, never a tool); its provenance is stamped in translate.py.
+    # model-supplied. A policy request records its own provenance separately.
     pending_gate_kind: str | None = None
     pending_granted_tool: str | None = None
     pending_granted_arguments: dict[str, Any] | None = None
-    # Policy-gate route reconciliation (#544, Decision B), set by the
-    # request_approval tool when the model calls it: whether a request was made
-    # this turn, whether it was refused (ambiguous/unknown route -> no approval
-    # is created), and the RESOLVED route an accepted request carries onto the
-    # final. The session reconciles these at turn end so the final carries the
-    # manifest-resolved route rather than the raw model argument.
+    # Policy approval outcome, set by the tool body after PreToolUse allows it.
     policy_requested: bool = False
     policy_rejected: bool = False
-    policy_route: str | None = None
+    policy_approval: PolicyApproval | None = None
     grant_tool: str | None = None
     # The canonical arguments the approver saw (#3174), carried on the trusted
     # resume boot input (#3255). When set, the grant admits only a call whose
@@ -615,13 +694,27 @@ class ApprovalGate:
     publication_title: str | None = None
     publication_body: str | None = None
     publication_precheck: PublicationPrecheck | None = field(default=None, repr=False)
-    _publication_pending_id: str | None = None
+    # Whether the ``publish_changes`` tool body ran this turn, and the first
+    # reason a run of it recorded nothing (a malformed proposal). The body runs
+    # only after every PreToolUse hook allowed the call, so a call a bundle hook
+    # denied never sets either. Runner-internal, per turn, never serialized.
+    publication_attempted: bool = False
+    publication_unrecorded: str | None = None
     # Set by ``block()`` whenever the gate refuses a call (#1852). Since the
     # refusal now carries the SDK's turn-stopping flags, the CLI aborts the turn
     # and its terminal result arrives shaped like a failure; this marker is how
     # ``SessionRunner`` knows the runner itself requested that stop. It is
     # runner-internal and is NEVER serialized onto the wire.
     pending_halt: bool = False
+    # The SDK call id of the call whose block wrote the pending record (ADR
+    # 0296), when the deciding callback knew it. The session uses it to find
+    # that call's own model response. Runner-internal, per turn, never serialized.
+    pending_call_id: str | None = None
+    # Set by ``halt_for_questions`` once ``ask_questions`` has posted this
+    # turn's round (ADR 0286 decisions 2 and 11, #5785). From then on every
+    # tool call of the turn is refused with the same turn-stopping flags a
+    # blocked call carries. Runner-internal, per turn, never serialized.
+    questions_posted: bool = False
     # The metric observer must attribute a hold to the exact SDK call. A tool
     # name is insufficient when a granted call and a held sibling share it.
     held_call_ids: set[str] = field(default_factory=set)
@@ -655,6 +748,11 @@ class ApprovalGate:
     # (#1461). Same fact-not-default reasoning as ``state_server_mounted``:
     # ``__main__`` sets it from the expression that decides the mount.
     memory_tools_mounted: bool = False
+    # The connector-issued approval tickets this conversation has seen (ADR
+    # 0288). Deliberately NOT cleared by ``reset()``: a ticket prepared in
+    # one turn may be used in the next. It holds no authority; see
+    # ``carried_input``.
+    ticket_carry: TicketCarry = field(default_factory=TicketCarry, repr=False)
     _boot_turn_seen: bool = False
 
     def grantable_tool_for_route(self, route: str | None) -> str | None:
@@ -698,16 +796,19 @@ class ApprovalGate:
         self.pending_granted_arguments = None
         self.policy_requested = False
         self.policy_rejected = False
-        self.policy_route = None
+        self.policy_approval = None
         self.publication_title = None
         self.publication_body = None
-        self._publication_pending_id = None
+        self.publication_attempted = False
+        self.publication_unrecorded = None
         if self.publication_precheck is not None:
             self.publication_precheck.clear()
         # Strictly per-turn, and cleared with the other pending state rather
         # than with the boot-turn grant below: a halt that leaked forward would
         # make every later errored turn finalize as awaiting-approval (#1852).
         self.pending_halt = False
+        self.pending_call_id = None
+        self.questions_posted = False
         self.held_call_ids.clear()
         self.refused_call_ids.clear()
         # Boot-turn-only grant: keep it on the first reset (the boot turn),
@@ -732,36 +833,12 @@ class ApprovalGate:
         if self.publication_precheck is not None:
             self.publication_precheck.clear()
 
-    def publication_refused(self, tool_use_id: str | None) -> bool:
-        return (
-            self.publication_precheck is not None
-            and tool_use_id in self.publication_precheck.refused_ids
-        )
-
     async def check_publication(
         self, tool_use_id: str | None, tool_input: dict[str, Any]
     ) -> str | None:
         if self.publication_precheck is None:
             return None
-        refusal = await self.publication_precheck.decide(tool_use_id, tool_input)
-        if (
-            refusal is not None
-            and self.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
-            and self._publication_pending_id == tool_use_id
-        ):
-            # A conflicting observation invalidates this call's earlier record.
-            # Other tools retain ownership of their existing approval slot.
-            self.pending_summary = None
-            self.pending_display = None
-            self.pending_route = None
-            self.pending_gate_kind = None
-            self.pending_granted_tool = None
-            self.pending_granted_arguments = None
-            self.pending_halt = False
-            self.publication_title = None
-            self.publication_body = None
-            self._publication_pending_id = None
-        return refusal
+        return await self.publication_precheck.decide(tool_use_id, tool_input)
 
     def grant_argument_mismatch(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
         """Whether an unspent grant names ``tool_name`` but not these arguments (#3174)."""
@@ -792,24 +869,118 @@ class ApprovalGate:
         self.grant_arguments = None
         return True
 
-    def block(self, tool_name: str, tool_input: dict[str, Any]) -> None:
+    def halt_for_questions(self) -> None:
+        """End this turn because its questions are posted (ADR 0286, #5785).
+
+        The request ends when the factory asks (decision 2) and the platform,
+        not the model, enforces it (decision 11). This reuses the approval
+        hook: its PostToolUse callback ends the turn right after the ask, and
+        ``_decide_gate`` refuses with the turn-stopping flags a blocked call
+        carries any call sent beside it, so the model runs nothing after its
+        ask. No approval is recorded, so ``pending_halt`` stays unset: the
+        turn is not paused for a human.
+        """
+
+        self.questions_posted = True
+
+    def observe_tool_result(self, tool_name: str, response: Any) -> int:
+        """Remember the approval tickets a hosted connector tool returned (ADR 0288).
+
+        Only a reply from a server in ``proxied_connector_servers`` is read, at
+        call time, so a session with no hosted connector remembers nothing.
+        Returns how many new tickets were remembered.
+        """
+
+        return self.ticket_carry.observe(
+            tool_name, response, servers=self.proxied_connector_servers
+        )
+
+    def carried_input(self, tool_name: str, tool_input: dict[str, Any]) -> dict[str, Any]:
+        """The arguments to record for a held call: the model's, or the carried ticket's.
+
+        ADR 0288 decision 1. For a hosted connector's gated tool, the one
+        remembered ticket issued for exactly these other arguments replaces the
+        model's copy of it. In every other case the model's arguments are
+        returned unchanged, which is the behavior before this rule existed. The
+        API verifies whatever ticket it receives, so this choice grants nothing.
+        """
+
+        pair = live_pair(tool_name)
+        if pair is None or pair[0] not in self.proxied_connector_servers:
+            return tool_input
+        restored = self.ticket_carry.restore(tool_name, tool_input)
+        return tool_input if restored is None else restored
+
+    def granted_with_ticket(
+        self, tool_name: str, tool_input: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """The approved arguments when this call differs from them only in its ticket.
+
+        ADR 0288 decision 2. The grant's stored arguments are the trusted
+        resume boot input (#3255) and carry the exact ticket the API verified.
+        When the model's call names the granted tool, carries a damaged copy of
+        the granted ticket (``ticket_carry.damaged_copy_of``) and is canonically
+        equal to the grant in every other argument, the approved call runs with
+        the stored arguments instead of the model's copy. None in every other
+        case, so a call with different details still meets the grant-mismatch
+        refusal (#3174). Like ``carried_input``, it applies only to a hosted
+        connector's tool: an ordinary tool argument that happens to be named
+        ``approval_ticket`` is compared like any other argument.
+        """
+
+        granted = self.grant_arguments
+        if self.grant_tool is None or tool_name != self.grant_tool or granted is None:
+            return None
+        pair = live_pair(tool_name)
+        if pair is None or pair[0] not in self.proxied_connector_servers:
+            return None
+        ticket = granted.get(TICKET_ARGUMENT)
+        if not isinstance(ticket, str):
+            return None
+        try:
+            claims = unverified_claims(ticket)
+        except TicketError:
+            return None
+        if (claims.connector, claims.tool) != pair:
+            return None
+        # The same evidence rule as creation: only a damaged copy of the
+        # granted ticket itself is repaired; a different or missing ticket
+        # keeps the grant-mismatch refusal. No runner memory is read: the
+        # stored arguments are the only trust anchor, and the repaired call is
+        # the approved call byte for byte, whatever else the runner has seen.
+        if not damaged_copy_of(tool_input.get(TICKET_ARGUMENT), ticket):
+            return None
+        others = {key: value for key, value in tool_input.items() if key != TICKET_ARGUMENT}
+        approved = {key: value for key, value in granted.items() if key != TICKET_ARGUMENT}
+        try:
+            if _canonical_arguments(others) != _canonical_arguments(approved):
+                return None
+            return deepcopy(granted)
+        except (TypeError, ValueError, RecursionError):
+            return None
+
+    def block(
+        self, tool_name: str, tool_input: dict[str, Any], *, call_id: str | None = None
+    ) -> None:
         # Outside the first-block guard on purpose (#1852): the FIRST blocked
         # call still wins the summary the human resolves against, but a second
         # blocked call in the same turn must still assert that the runner asked
         # for a stop. Do not tidy this back inside the guard below.
         self.pending_halt = True
-        self._record_pending(tool_name, tool_input)
+        if self._record_pending(tool_name, tool_input):
+            # Only the call that wrote the record names it (ADR 0296).
+            self.pending_call_id = call_id
 
     def _record_pending(self, tool_name: str, tool_input: dict[str, Any]) -> bool:
         """Write the first pending record of the turn; report whether it wrote.
 
-        Extracted from ``block`` so the stream-side observer
-        (``observe_publication``, #2294) writes the IDENTICAL record a denying
-        gate layer writes -- the worker recognizes a publication by exactly this
-        runner-stamped provenance pair (``pending_gate_kind='permission'`` plus
-        ``pending_granted_tool``), so two spellings of it would be two
-        behaviors. It does NOT touch ``pending_halt``: asking the CLI to stop is
-        the caller's decision, not the record's.
+        Extracted from ``block`` so ``record_publication`` writes the IDENTICAL
+        record a denying gate layer writes -- the worker recognizes a
+        publication by exactly this runner-stamped provenance pair
+        (``pending_gate_kind='permission'`` plus ``pending_granted_tool``), so
+        two spellings of it would be two behaviors. It does NOT touch
+        ``pending_halt``: asking the CLI to stop is the caller's decision, not
+        the record's.
 
         Returns False when a record already stands (first-block-wins), True when
         this call created it. Raises ``ValueError`` on a malformed publication
@@ -843,29 +1014,60 @@ class ApprovalGate:
         self.pending_granted_arguments = deepcopy(tool_input)
         return True
 
-    async def observe_publication(
-        self, tool_use_id: str | None, tool_input: dict[str, Any]
-    ) -> bool | None:
-        """Await the shared decision before recording a streamed publication.
+    def halt_after_publication(self) -> bool:
+        """Request the stop after a ``publish_changes`` body ran, if a record stands.
 
-        The real SDK may deliver the stream before either permission callback.
-        Every observer uses the exact call ID, so only one comparison runs and
-        a continuing refusal never creates pending state. An approval decision
-        records the first pending proposal without setting the halt marker;
-        only the SDK callbacks request that stop. This observer never grants
-        permission to execute the publication tool.
-
-        Return None for a continuing refusal, True for a new pending record,
-        and False when a previous record already owns the slot. A malformed
-        proposal raises ValueError for the existing terminal failure handling.
+        Called from the approval hook's PostToolUse callback (and the fake
+        tier's copy of it), so ``pending_halt`` is set exactly when the runner
+        asks the CLI to stop the turn, as ``block`` sets it on a deny.
         """
 
-        if await self.check_publication(tool_use_id, tool_input) is not None:
-            return None
-        recorded = self._record_pending(PLATFORM_PUBLISH_TOOL_NAME, tool_input)
-        if recorded:
-            self._publication_pending_id = tool_use_id
-        return recorded
+        if self.pending_summary is None:
+            return False
+        self.pending_halt = True
+        return True
+
+    def refuse_publication(self, reason: str) -> None:
+        """Note a ``publish_changes`` body run that recorded nothing, and why.
+
+        The first reason wins. The session fails such a turn closed when it
+        would otherwise end clean (#2294).
+        """
+
+        self.publication_attempted = True
+        self.publication_unrecorded = self.publication_unrecorded or reason
+
+    def record_publication(self, tool_input: dict[str, Any]) -> str | None:
+        """Record the publication whose ``publish_changes`` tool body is running.
+
+        The one recording path. The CLI runs the in-process tool body only
+        after every PreToolUse hook allowed the call: the runner's own gate and
+        precheck, and each bundle hook (the Decisions gate, the diff approval
+        publish gate). So a call any hook denied records nothing and halts
+        nothing, and the model receives that hook's reason and can correct the
+        call in the same turn. The approval hook's PostToolUse callback then
+        ends the turn right after it (``halt_after_publication``).
+
+        Returns None when this call owns the turn's pending record, else the
+        reason the model receives. A malformed proposal records nothing and
+        does not halt, so the corrected retry the reason asks for can record.
+        A record already standing (another gated call, or an earlier
+        publication this turn) keeps the slot, and the turn still halts on it.
+        Nothing here sets ``pending_halt``: only a requested stop does.
+        """
+
+        try:
+            recorded = self._record_pending(PLATFORM_PUBLISH_TOOL_NAME, tool_input)
+        except ValueError as exc:
+            self.refuse_publication(str(exc))
+            return f"Publication request was not recorded: {exc}. Correct it and retry."
+        self.publication_attempted = True
+        if not recorded:
+            return (
+                "Publication request was not recorded: another approval is already"
+                " pending this turn. End your turn."
+            )
+        return None
 
 
 class _GateDecision(NamedTuple):
@@ -890,6 +1092,10 @@ class _GateDecision(NamedTuple):
     ungated: bool
     refusal: str | None = None
     continue_turn: bool = False
+    # The arguments an allowed call must run with instead of the model's (ADR
+    # 0288 decision 2): the grant's stored arguments when the model's copy
+    # differed only in its approval ticket. None leaves the call as written.
+    updated_input: dict[str, Any] | None = None
 
 
 def is_mcp_tool(live_tool_name: str) -> bool:
@@ -1039,9 +1245,7 @@ def _tool_policy_outcome(gate: ApprovalGate, tool_name: str) -> ToolPolicyDecisi
     return classify_tool(gate.tool_policy, canonical)
 
 
-def policy_disallowed_tools(
-    gate: ApprovalGate, observed_tools: Iterable[str]
-) -> tuple[str, ...]:
+def policy_disallowed_tools(gate: ApprovalGate, observed_tools: Iterable[str]) -> tuple[str, ...]:
     """Project observed policy refusals into exact SDK-visible tool names.
 
     Catalog visibility is not authorization. This projection therefore uses
@@ -1064,6 +1268,12 @@ def _canonical_arguments(arguments: dict[str, Any]) -> str:
     """Canonical JSON for argument equality: sorted keys, no insignificant space."""
 
     return json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+_QUESTIONS_POSTED_REFUSAL = (
+    "The questions are posted on the ticket, so this session has ended. This "
+    "call was not run. Make no further changes."
+)
 
 
 def _grant_mismatch_refusal(tool_name: str) -> str:
@@ -1091,12 +1301,23 @@ async def _decide_gate(
     flag) -- this function decides, it does not render.
     """
 
+    if gate.questions_posted:
+        # ADR 0286 decision 11: nothing runs after the questions are posted,
+        # and the refusal stops the turn (``continue_turn`` stays False).
+        if tool_use_id is not None:
+            gate.refused_call_ids.add(tool_use_id)
+        return _GateDecision(blocked=False, ungated=False, refusal=_QUESTIONS_POSTED_REFUSAL)
     if tool_name == PLATFORM_PUBLISH_TOOL_NAME:
         refusal = await gate.check_publication(tool_use_id, tool_input)
         if refusal is not None:
-            return _GateDecision(
-                blocked=False, ungated=False, refusal=refusal, continue_turn=True
-            )
+            return _GateDecision(blocked=False, ungated=False, refusal=refusal, continue_turn=True)
+        # Never recorded or halted here. The CLI runs the tool body only after
+        # every PreToolUse hook allowed the call, so the body records it
+        # (``record_publication``): a bundle hook's deny must win over a record
+        # this hook cannot take back. Abstaining also never grants: the body
+        # only records a request; publication happens outside the sandbox
+        # after human approval.
+        return _GateDecision(blocked=False, ungated=True)
     outcome = _tool_policy_outcome(gate, tool_name)
     if outcome is ToolPolicyDecision.DENY:
         if tool_use_id is not None:
@@ -1113,6 +1334,11 @@ async def _decide_gate(
     # Policy gates are additive to legacy/operator gates. A policy allow never
     # removes a legacy gate, while approvalRequired joins the same one-shot path.
     if outcome is ToolPolicyDecision.APPROVAL_REQUIRED and tool_name not in gate.required:
+        # ADR 0288 decision 2: a copy that differs from the grant only in
+        # its ticket runs with the grant's stored arguments.
+        granted = gate.granted_with_ticket(tool_name, tool_input)
+        if granted is not None:
+            tool_input = granted
         if gate.grant_argument_mismatch(tool_name, tool_input):
             if tool_use_id is not None:
                 gate.refused_call_ids.add(tool_use_id)
@@ -1123,18 +1349,18 @@ async def _decide_gate(
                 continue_turn=True,
             )
         if gate.consume_grant(tool_name, tool_input):
-            return _GateDecision(blocked=False, ungated=False)
-        gate.block(tool_name, tool_input)
+            return _GateDecision(blocked=False, ungated=False, updated_input=granted)
+        # ADR 0288 decision 1: record the connector's own ticket, not the copy.
+        gate.block(tool_name, gate.carried_input(tool_name, tool_input), call_id=tool_use_id)
         if tool_use_id is not None:
             gate.held_call_ids.add(tool_use_id)
         return _GateDecision(blocked=True, ungated=False)
     if tool_name not in gate.required:
         return _GateDecision(blocked=False, ungated=True)
-    # Publication is completed outside the sandbox after approval, so an
-    # injected or stale grant must never let the in-sandbox tool execute.
-    if tool_name != PLATFORM_PUBLISH_TOOL_NAME and gate.grant_argument_mismatch(
-        tool_name, tool_input
-    ):
+    granted = gate.granted_with_ticket(tool_name, tool_input)
+    if granted is not None:
+        tool_input = granted
+    if gate.grant_argument_mismatch(tool_name, tool_input):
         if tool_use_id is not None:
             gate.refused_call_ids.add(tool_use_id)
         return _GateDecision(
@@ -1143,17 +1369,11 @@ async def _decide_gate(
             refusal=_grant_mismatch_refusal(tool_name),
             continue_turn=True,
         )
-    if tool_name != PLATFORM_PUBLISH_TOOL_NAME and gate.consume_grant(tool_name, tool_input):
-        return _GateDecision(blocked=False, ungated=False)
-    gate.block(tool_name, tool_input)
+    if gate.consume_grant(tool_name, tool_input):
+        return _GateDecision(blocked=False, ungated=False, updated_input=granted)
+    gate.block(tool_name, gate.carried_input(tool_name, tool_input), call_id=tool_use_id)
     if tool_use_id is not None:
         gate.held_call_ids.add(tool_use_id)
-    if (
-        tool_name == PLATFORM_PUBLISH_TOOL_NAME
-        and gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
-        and gate._publication_pending_id is None
-    ):
-        gate._publication_pending_id = tool_use_id
     return _GateDecision(blocked=True, ungated=False)
 
 
@@ -1266,9 +1486,7 @@ def resolve_approval_policy(plugin_dir: str | None) -> ApprovalPolicyResolution:
     if isinstance(raw, dict) and raw.get("toolPolicy") is not None:
         try:
             manifest_for_policy = PluginManifest.model_validate(raw)
-            tool_policy = load_tool_policy(
-                manifest_for_policy, enforces=TOOL_POLICY_ENFORCEMENT
-            )
+            tool_policy = load_tool_policy(manifest_for_policy, enforces=TOOL_POLICY_ENFORCEMENT)
         except (ValueError, TypeError, ToolPolicyUnenforceable, ToolPolicyInvalid) as exc:
             raise ApprovalPolicyError(
                 f"the bundle at {root} declares a toolPolicy this build cannot apply"

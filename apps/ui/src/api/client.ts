@@ -8,7 +8,7 @@ import type { components } from "./generated";
 
 type Schemas = components["schemas"];
 
-// Open (unauthenticated) app config: the configurable org/workspace name.
+// Open (unauthenticated) app config: the org name and runner default model.
 export type AppConfig = Schemas["AppConfig"];
 
 // A channel-neutral binding: an agent binds one or more channels (ADR-0118),
@@ -48,17 +48,8 @@ export interface BundleIssue {
   location: string;
 }
 
-export type ObservationNode = Schemas["ObservationNode"];
-
-export type TraceTree = Schemas["TraceTree"];
-
 // A raw Langfuse trace row (opaque; we read a few well-known fields defensively).
 export type RawTrace = Record<string, unknown>;
-
-// An eval case in the frozen eval-case format (#8/#259): an input prompt plus a
-// deterministic grader. Returned by promoteTraceToEvalCase.
-export type GraderOut = Schemas["GraderOut"];
-export type EvalCaseOut = Schemas["EvalCaseOut"];
 
 /** Thrown when the bundle validator rejects the archive (HTTP 422). */
 export class BundleValidationError extends Error {
@@ -102,13 +93,67 @@ export function onUnauthorized(listener: UnauthorizedListener): () => void {
   };
 }
 
+// Every tab shares the one session cookie, so a sign-in in another tab can swap
+// the credential under this one. Each write names the identity this tab was
+// rendered for, and the API refuses it (409) when the live cookie names
+// someone else. The session gate sets the identity on sign-in and clears it on
+// sign-out.
+export const EXPECTED_PRINCIPAL_HEADER = "X-Curie-Expected-Principal";
+const EXPECTED_PRINCIPAL_REFUSALS = new Set(["expected_principal_mismatch", "expected_principal_required"]);
+
+let expectedPrincipal: string | null = null;
+
+// The identity GET /console/session names, as the API compares it: kind and subject.
+export function principalIdentity(session: ConsoleSession): string {
+  return `${session.kind ?? "operator"}:${session.subject ?? ""}`;
+}
+
+export function setExpectedPrincipal(identity: string | null): void {
+  expectedPrincipal = identity;
+}
+
+export function getExpectedPrincipal(): string | null {
+  return expectedPrincipal;
+}
+
+// Subjects are free-form and fetch refuses a non-Latin-1 header value, so the
+// identity travels percent-encoded; the API decodes it before comparing.
+function withExpectedPrincipal(init: RequestInit, identity = expectedPrincipal): RequestInit {
+  const method = (init.method ?? "GET").toUpperCase();
+  if (identity === null || method === "GET" || method === "HEAD") return init;
+  const headers = new Headers(init.headers);
+  headers.set(EXPECTED_PRINCIPAL_HEADER, encodeURIComponent(identity));
+  return { ...init, headers };
+}
+
+async function isExpectedPrincipalRefusal(resp: Response): Promise<boolean> {
+  if (resp.status !== 409) return false;
+  const body: unknown = await resp
+    .clone()
+    .json()
+    .catch(() => null);
+  if (!body || typeof body !== "object" || !("detail" in body)) return false;
+  const detail = (body as { detail: unknown }).detail;
+  return typeof detail === "string" && EXPECTED_PRINCIPAL_REFUSALS.has(detail);
+}
+
+function notifyUnauthorized(): void {
+  for (const listener of [...unauthorizedListeners]) listener();
+}
+
 // The one wrapper every protected call goes through: the session cookie is the
-// only credential, and a 401 notifies the listeners above. It neither throws on
-// a status nor reads the body; callers keep their own error mapping.
-async function request(path: string, init: RequestInit = {}): Promise<Response> {
-  const resp = await fetch(url(path), { ...init, credentials: "same-origin" });
+// only credential, and a 401 or an expected-principal 409 notifies the listeners
+// above. It never throws on a status and reads only a clone of a 409 body;
+// callers keep their own error mapping.
+async function request(path: string, init: RequestInit = {}, identity?: string | null): Promise<Response> {
+  const resp = await fetch(url(path), { ...withExpectedPrincipal(init, identity), credentials: "same-origin" });
   if (resp.status === 401) {
-    for (const listener of [...unauthorizedListeners]) listener();
+    notifyUnauthorized();
+  } else if (await isExpectedPrincipalRefusal(resp)) {
+    // The cookie now names someone else. The write is dropped on purpose, never
+    // retried as the new identity: the gate re-probes, and the caller still gets
+    // the 409 to map to its own error.
+    notifyUnauthorized();
   }
   return resp;
 }
@@ -139,24 +184,25 @@ function describeError(body: unknown): string | null {
 }
 
 // `model` is optional (#254); omit it for the platform default.
-export async function createAgent(input: AgentCreate): Promise<AgentOut> {
+export async function createAgent(input: AgentCreate, identity?: string | null): Promise<AgentOut> {
   const resp = await request("/agents", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<AgentOut>(resp);
 }
 
 export async function createVersion(
   agentId: string,
   input: VersionCreate,
+  identity?: string | null,
 ): Promise<VersionOut> {
   const resp = await request(`/agents/${agentId}/versions`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<VersionOut>(resp);
 }
 
@@ -169,13 +215,14 @@ export async function uploadBundle(
   agentId: string,
   versionId: string,
   archive: Blob,
+  identity?: string | null,
 ): Promise<BundleOut> {
   const form = new FormData();
   form.append("file", archive, "bundle.zip");
   const resp = await request(`/agents/${agentId}/versions/${versionId}/bundle`, {
     method: "PUT",
     body: form,
-  });
+  }, identity);
   if (resp.ok) return (await resp.json()) as BundleOut;
   const body = await resp.json().catch(() => null);
   const issues = extractIssues(body);
@@ -207,20 +254,6 @@ export async function listTraces(limit = 20, agentId?: string): Promise<RawTrace
   return jsonOrThrow<RawTrace[]>(resp);
 }
 
-export async function getTrace(traceId: string): Promise<TraceTree> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}`);
-  return jsonOrThrow<TraceTree>(resp);
-}
-
-// Promote a trace into an anonymized, runnable eval case (#259). The API reads
-// the trace, scrubs PII, and returns a case in the frozen eval-case format.
-export async function promoteTraceToEvalCase(traceId: string): Promise<EvalCaseOut> {
-  const resp = await request(`/langfuse/traces/${encodeURIComponent(traceId)}/eval-case`, {
-    method: "POST",
-  });
-  return jsonOrThrow<EvalCaseOut>(resp);
-}
-
 // ---- K1: the eval matrix — cases × versions grid + per-model rollup ----
 
 // One cell of the eval matrix: a case's outcome on a version column.
@@ -247,27 +280,9 @@ export async function getEvalMatrix(suite: string, versions = 5): Promise<EvalMa
   return jsonOrThrow<EvalMatrix>(resp);
 }
 
-// ---- observability (OB1): Langfuse-backed metrics + runner-pod log proxy ----
-
-export type MetricKey = "runs" | "latency_p95_ms" | "tokens" | "cost_usd" | "error_rate";
-export type Granularity = "hour" | "day" | "week";
+// ---- Langfuse-backed metrics summary ----
 
 export type MetricsSummary = Schemas["MetricsSummary"];
-
-export type MetricPoint = Schemas["MetricPoint"];
-
-export type MetricSeries = Schemas["MetricSeries"];
-
-export type PodLogs = Schemas["PodLogs"];
-
-export type RunnerPods = Schemas["RunnerPods"];
-
-// List the runner sandbox pods in a namespace (populates the Logs dropdown).
-// Non-2xx throws ApiError carrying the status: 503 (no cluster), 502 (other).
-export async function listRunnerPods(namespace?: string): Promise<RunnerPods> {
-  const resp = await request(`/observability/runners${query({ namespace })}`);
-  return jsonOrThrow<RunnerPods>(resp);
-}
 
 // The per-agent filter is a trace-name substring server-side, so it is passed as
 // a plain `agent` query param, not a promise of exact matching.
@@ -288,36 +303,6 @@ function query(params: Record<string, string | number | boolean | undefined>): s
 export async function getMetricsSummary(filter: MetricFilter = {}): Promise<MetricsSummary> {
   const resp = await request(`/observability/metrics/summary${query({ ...filter })}`);
   return jsonOrThrow<MetricsSummary>(resp);
-}
-
-export async function getMetricSeries(
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter = {},
-): Promise<MetricSeries> {
-  const resp = await request(
-    `/observability/metrics/series${query({ metric, granularity, ...filter })}`,
-  );
-  return jsonOrThrow<MetricSeries>(resp);
-}
-
-export interface RunnerLogsQuery {
-  container?: string;
-  tail_lines?: number;
-  previous?: boolean;
-}
-
-// Fetch runner-pod logs. Non-2xx throws ApiError carrying the status so the view
-// can render distinct states: 503 (no cluster), 404 (missing pod), 502 (other).
-export async function getRunnerLogs(
-  namespace: string,
-  pod: string,
-  opts: RunnerLogsQuery = {},
-): Promise<PodLogs> {
-  const resp = await request(
-    `/observability/runners/${encodeURIComponent(namespace)}/${encodeURIComponent(pod)}/logs${query({ ...opts })}`,
-  );
-  return jsonOrThrow<PodLogs>(resp);
 }
 
 // ---- L1: per-agent cost, budget, and the kill switch ----
@@ -361,7 +346,11 @@ export type WorkItemCi = Schemas["WorkItemCiOut"];
 
 export type WorkItemRequest = Schemas["WorkItemRequestOut"];
 
-export type WorkItemOutcome = Schemas["WorkItemOutcomeOut"];
+// The detail read carries the factory decision the work item waits on, else its
+// latest resolved one (ADR 0299); null on the list read.
+export type WorkItemOutcome = Omit<Schemas["WorkItemOutcomeOut"], "decision"> & {
+  decision?: WorkItemDecision | null;
+};
 
 export type WorkItemsList = Schemas["WorkItemOutcomeList"];
 
@@ -373,6 +362,14 @@ export type WorkItemStage = Schemas["WorkItemStageOut"];
 
 // Token usage and estimated cost summed over every request of a work item (#3223).
 export type WorkItemUsage = Schemas["WorkItemUsageOut"];
+
+// Estimated cost per merged pull request over the last `days` days (#6515).
+export type WorkItemCostSummary = Schemas["WorkItemCostSummaryOut"];
+
+export async function getWorkItemCostSummary(days = 30): Promise<WorkItemCostSummary> {
+  const resp = await request(`/work-items/cost-summary${query({ days })}`);
+  return jsonOrThrow<WorkItemCostSummary>(resp);
+}
 
 export async function listWorkItems(params: { agentId?: string } = {}): Promise<WorkItemsList> {
   const resp = await request(`/work-items${query({ agent_id: params.agentId })}`);
@@ -387,6 +384,120 @@ export async function getWorkItem(id: string): Promise<WorkItemOutcome> {
 export async function getWorkItemUsage(id: string): Promise<WorkItemUsage> {
   const resp = await request(`/work-items/${encodeURIComponent(id)}/usage`);
   return jsonOrThrow<WorkItemUsage>(resp);
+}
+
+// ---- Scheduled routines (hooks) of one agent ----
+
+export type AgentSchedules = Schemas["AgentSchedulesOut"];
+export type ScheduleHook = Schemas["ScheduleHookOut"];
+export type HookRunReason = NonNullable<ScheduleHook["last_reason"]>;
+
+export async function listSchedules(agent: string): Promise<AgentSchedules[]> {
+  const resp = await request(`/schedules${query({ agent })}`);
+  return (await jsonOrThrow<Schemas["ScheduleListOut"]>(resp)).schedules;
+}
+
+// Pause or resume one hook. A refusal (409) throws an ApiError with its detail.
+export async function setSchedulePaused(agent: string, name: string, paused: boolean): Promise<void> {
+  const resp = await request(
+    `/schedules/${encodeURIComponent(agent)}/${encodeURIComponent(name)}/${paused ? "pause" : "resume"}`,
+    { method: "POST" },
+  );
+  await jsonOrThrow<Schemas["ScheduleControlOut"]>(resp);
+}
+
+// ---- Factory work-item decisions (ADR 0299) ----
+//
+// A governed factory repair above its workflow's autonomy level stops and asks.
+// "once" allows this work item's proposed repair only; "always" sets the
+// workflow's own level to the level the repair needs, offered only when that
+// level is known. The answer names the decision, the version and the level the
+// person saw, so an offer refreshed in the meantime is answered `stale` with the
+// current one. `request_key` names one submission: resending it returns the
+// recorded result. The evidence a decision records never reaches the console.
+
+export type WorkItemDecisionChoice = "once" | "always";
+
+export interface WorkItemDecisionLevel {
+  level: number;
+  name: string;
+  permits: string;
+}
+
+export interface WorkItemDecision {
+  id: string;
+  url: string | null;
+  reference: string;
+  question_version: number;
+  state: "outstanding" | "allowed_once" | "always_allowed" | "binding_removed";
+  category: string;
+  required_level: number | "unknown";
+  offered: WorkItemDecisionChoice[];
+  effective: { level: number; name: string; source: "default" | "override"; policy_version: number };
+  proposed: WorkItemDecisionLevel | null;
+  workflow: {
+    repository: { kind: string; host: string; project_id: string; path: string };
+    workflow_id: number;
+  };
+  outcome: {
+    choice: WorkItemDecisionChoice;
+    actor: { id: string; login: string };
+    surface: "github" | "slack" | "console";
+    resolved_at: string;
+    policy_version: number | null;
+  } | null;
+}
+
+export interface WorkItemDecisionAnswer {
+  decision_id: string;
+  question_version: number;
+  choice: WorkItemDecisionChoice;
+  displayed_level: number | "unknown";
+  request_key: string;
+}
+
+export interface WorkItemDecisionApplied {
+  result: "allowed_once" | "always_allowed";
+  decision: WorkItemDecision;
+}
+
+/**
+ * A coded refusal of the decision route: `link_required`, `link_ambiguous`,
+ * `not_eligible`, `authority_unavailable`, `already_decided` and `stale` (both
+ * with the decision as it now stands), `closed`, `choice_not_offered`, ...
+ */
+export class WorkItemDecisionRefusal extends ApiError {
+  code: string;
+  decision: WorkItemDecision | null;
+  constructor(status: number, code: string, message: string, decision: WorkItemDecision | null) {
+    super(status, message);
+    this.name = "WorkItemDecisionRefusal";
+    this.code = code;
+    this.decision = decision;
+  }
+}
+
+export async function decideWorkItem(
+  agentId: string,
+  workItemId: string,
+  answer: WorkItemDecisionAnswer,
+): Promise<WorkItemDecisionApplied> {
+  const resp = await request(
+    `/agents/${encodeURIComponent(agentId)}/work-items/${encodeURIComponent(workItemId)}/decision`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(answer),
+    },
+  );
+  if (resp.ok) return (await resp.json()) as WorkItemDecisionApplied;
+  const body = await resp.json().catch(() => null);
+  const detail = detailOf(body);
+  if (detail && typeof detail.code === "string" && typeof detail.message === "string") {
+    const decision = detail.decision && typeof detail.decision === "object" ? (detail.decision as WorkItemDecision) : null;
+    throw new WorkItemDecisionRefusal(resp.status, detail.code, detail.message, decision);
+  }
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
 }
 
 // The open /config endpoint (no credential required) carries the configurable
@@ -417,6 +528,90 @@ export async function updateAgent(
     body: JSON.stringify(patch),
   });
   return jsonOrThrow<AgentOut>(resp);
+}
+
+// A Slack channel id the API accepts for `factory_slack_channel`: a public (C) or
+// private (G) channel id. Mirrors the server pattern; the console checks it first
+// so a typo never costs a round trip.
+export const SLACK_PROGRESS_CHANNEL_RE = /^[CG][A-Z0-9]{6,}$/;
+
+export const SLACK_PROGRESS_CHANNEL_FORMAT_MESSAGE =
+  "Not a Slack channel id: use a public or private channel id such as C0EXAMPLE1 " +
+  "(uppercase letters and digits, at least 7 characters, starting with C or G).";
+
+/**
+ * A failed `factory_slack_channel` write, classified so the console can say what
+ * to do next: `unbound` (409, the agent does not have exactly one Slack binding for that channel),
+ * `invalid` (422 pattern failure), or `other`.
+ */
+export class FactorySlackChannelError extends ApiError {
+  code: "unbound" | "invalid" | "other";
+  constructor(status: number, code: "unbound" | "invalid" | "other", message: string) {
+    super(status, message);
+    this.name = "FactorySlackChannelError";
+    this.code = code;
+  }
+}
+
+// 409 body: { detail: { code: "factory_slack_channel_unbound" } }.
+function isUnboundBody(body: unknown): boolean {
+  if (!body || typeof body !== "object" || !("detail" in body)) return false;
+  const detail = (body as { detail: unknown }).detail;
+  return (
+    !!detail &&
+    typeof detail === "object" &&
+    (detail as { code?: unknown }).code === "factory_slack_channel_unbound"
+  );
+}
+
+// 422 body: FastAPI's array detail, with a string_pattern_mismatch on the
+// factory_slack_channel field.
+function isPatternFailureBody(body: unknown): boolean {
+  if (!body || typeof body !== "object" || !("detail" in body)) return false;
+  const detail = (body as { detail: unknown }).detail;
+  if (!Array.isArray(detail)) return false;
+  return detail.some((item) => {
+    if (!item || typeof item !== "object") return false;
+    const { loc, type } = item as { loc?: unknown; type?: unknown };
+    return (
+      type === "string_pattern_mismatch" &&
+      Array.isArray(loc) &&
+      loc[loc.length - 1] === "factory_slack_channel"
+    );
+  });
+}
+
+// Set (a channel id) or clear (null) the Slack channel an agent's factory runs
+// post progress to. Only the one key is sent: an explicit null clears it, which
+// is the same three-way rule as `model` above. The API refuses a channel the
+// agent has no Slack binding for with a coded 409; that and the 422 pattern
+// failure surface as FactorySlackChannelError, everything else as ApiError.
+export async function setFactorySlackChannel(
+  agentId: string,
+  channel: string | null,
+): Promise<AgentOut> {
+  const resp = await request(`/agents/${agentId}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ factory_slack_channel: channel }),
+  });
+  if (resp.ok) return (await resp.json()) as AgentOut;
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isUnboundBody(body)) {
+    throw new FactorySlackChannelError(
+      resp.status,
+      "unbound",
+      `This agent needs exactly one Slack binding for ${channel ?? "that channel"}, and it has none or more than one identity there. Add the channel as a surface if it has none, or remove the extra identity if it has several.`,
+    );
+  }
+  if (resp.status === 422 && isPatternFailureBody(body)) {
+    throw new FactorySlackChannelError(resp.status, "invalid", SLACK_PROGRESS_CHANNEL_FORMAT_MESSAGE);
+  }
+  throw new FactorySlackChannelError(
+    resp.status,
+    "other",
+    describeError(body) || resp.statusText || `HTTP ${resp.status}`,
+  );
 }
 
 // Move one surface binding to a new kind/address (ADR-0118). The pair being
@@ -562,12 +757,12 @@ export type DeploymentCreate = Schemas["DeploymentCreate"];
 // Activate a version by creating a deployment for it (status defaults to active
 // server-side). This is the third step of the redeploy sequence, after POST
 // version + PUT bundle.
-export async function createDeployment(input: DeploymentCreate): Promise<DeploymentOut> {
+export async function createDeployment(input: DeploymentCreate, identity?: string | null): Promise<DeploymentOut> {
   const resp = await request("/deployments", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
-  });
+  }, identity);
   return jsonOrThrow<DeploymentOut>(resp);
 }
 
@@ -617,6 +812,143 @@ export async function deleteMemory(
   const body = await resp.json().catch(() => null);
   throw new ApiError(resp.status, describeError(body) ?? resp.statusText);
 }
+
+// ---- Learned rules: list, accept, reject and remove (#5800) ----
+
+export type MemoryRule = Schemas["MemoryRuleOut"];
+export type MemoryRules = Schemas["MemoryRulesOut"];
+export type MemoryRuleChange = Schemas["MemoryRuleDecisionOut"];
+
+/**
+ * A coded refusal of a learned rule route: `detail` is `{code, message, fix}`
+ * with `code` of the form `memory_rules.<name>`. `message` is the API's own
+ * sentence; the page maps the codes it knows to its own wording.
+ */
+export class MemoryRuleRefusal extends ApiError {
+  code: string;
+  limit: number | null;
+  constructor(status: number, code: string, message: string, limit: number | null) {
+    super(status, message);
+    this.name = "MemoryRuleRefusal";
+    this.code = code;
+    this.limit = limit;
+  }
+}
+
+/** The answer did not have the shape the API documents (a skewed release). */
+export class MemoryRuleShapeError extends Error {
+  constructor(operation: string, field: string) {
+    super(`${operation} answered with a body that is not a learned rule (at \`${field}\`)`);
+    this.name = "MemoryRuleShapeError";
+  }
+}
+
+const RULE_STATES = ["proposed", "accepted", "rejected", "removed"];
+const RULE_SCOPE_KINDS = ["agent", "binding", "repository"];
+const RULE_STRINGS = [
+  "id", "label", "scope_key", "scope_label", "text", "reason", "proposed_by", "proposed_at",
+] as const;
+const RULE_NULLABLE_STRINGS = [
+  "source_url", "accepted_at", "rejected_at", "removed_at",
+] as const;
+const RULE_DECIDERS = ["accepted_by", "rejected_by", "removed_by"] as const;
+
+// The API always sends every field (null when it has no value). A rule missing
+// one, such as `version`, is refused here rather than acted on: an action would
+// send `expected_version: undefined` and the person would see a bare 422.
+function checkRule(operation: string, at: string, value: unknown): MemoryRule {
+  const rule = (value ?? {}) as Record<string, unknown>;
+  const bad = (field: string): never => {
+    throw new MemoryRuleShapeError(operation, `${at}.${field}`);
+  };
+  if (typeof value !== "object" || value === null) return bad("");
+  for (const field of RULE_STRINGS) if (typeof rule[field] !== "string") bad(field);
+  for (const field of RULE_NULLABLE_STRINGS) {
+    if (typeof rule[field] !== "string" && rule[field] !== null) bad(field);
+  }
+  for (const field of RULE_DECIDERS) {
+    const d = rule[field];
+    if (d === null) continue;
+    const decider = (d ?? {}) as Record<string, unknown>;
+    if (
+      typeof d !== "object" ||
+      typeof decider.principal_id !== "string" ||
+      (typeof decider.display_name !== "string" && decider.display_name !== null)
+    ) {
+      bad(field);
+    }
+  }
+  if (!Number.isInteger(rule.number)) bad("number");
+  if (!Number.isInteger(rule.version)) bad("version");
+  if (!RULE_STATES.includes(rule.state as string)) bad("state");
+  if (!RULE_SCOPE_KINDS.includes(rule.scope_kind as string)) bad("scope_kind");
+  return rule as unknown as MemoryRule;
+}
+
+function checkRules(body: unknown): MemoryRules {
+  const op = "GET /agents/{id}/memory/rules";
+  const list = (body ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(list.rules)) throw new MemoryRuleShapeError(op, "rules");
+  list.rules.forEach((r, i) => checkRule(op, `rules[${i}]`, r));
+  if (!Number.isInteger(list.in_force_limit)) throw new MemoryRuleShapeError(op, "in_force_limit");
+  return list as unknown as MemoryRules;
+}
+
+function checkChange(body: unknown): MemoryRuleChange {
+  const op = "POST /agents/{id}/memory/rules/{rule_id}/<action>";
+  const change = (body ?? {}) as Record<string, unknown>;
+  checkRule(op, "rule", change.rule);
+  if (change.applies_from !== "next_ticket") throw new MemoryRuleShapeError(op, "applies_from");
+  return change as unknown as MemoryRuleChange;
+}
+
+async function ruleJsonOrThrow<T>(resp: Response, check: (body: unknown) => T): Promise<T> {
+  if (resp.ok) return check(await resp.json());
+  const body = await resp.json().catch(() => null);
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  if (detail && typeof detail === "object" && typeof (detail as { code?: unknown }).code === "string") {
+    const d = detail as { code: string; message?: unknown; limit?: unknown };
+    throw new MemoryRuleRefusal(
+      resp.status,
+      d.code,
+      typeof d.message === "string" ? d.message : resp.statusText,
+      typeof d.limit === "number" ? d.limit : null,
+    );
+  }
+  // An error body that carries a message but no code is still the API's sentence.
+  const said = detail && typeof detail === "object" ? (detail as { message?: unknown }).message : null;
+  throw new ApiError(
+    resp.status,
+    describeError(body) ?? (typeof said === "string" ? said : null) ?? (resp.statusText || `HTTP ${resp.status}`),
+  );
+}
+
+// Every learned rule of an agent in every state; the page picks what to show.
+export async function listMemoryRules(agentId: string): Promise<MemoryRules> {
+  const resp = await request(`/agents/${agentId}/memory/rules`);
+  return ruleJsonOrThrow(resp, checkRules);
+}
+
+async function decideMemoryRule(
+  agentId: string,
+  ruleId: string,
+  action: "accept" | "reject" | "remove",
+  expectedVersion: number,
+): Promise<MemoryRuleChange> {
+  const resp = await request(`/agents/${agentId}/memory/rules/${ruleId}/${action}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ expected_version: expectedVersion }),
+  });
+  return ruleJsonOrThrow(resp, checkChange);
+}
+
+export const acceptMemoryRule = (agentId: string, ruleId: string, expectedVersion: number) =>
+  decideMemoryRule(agentId, ruleId, "accept", expectedVersion);
+export const rejectMemoryRule = (agentId: string, ruleId: string, expectedVersion: number) =>
+  decideMemoryRule(agentId, ruleId, "reject", expectedVersion);
+export const removeMemoryRule = (agentId: string, ruleId: string, expectedVersion: number) =>
+  decideMemoryRule(agentId, ruleId, "remove", expectedVersion);
 
 // ---- Durable state store: operator read/inspect surface (#250) ----
 
@@ -729,6 +1061,21 @@ export async function getApprovalAudit(approvalId: string): Promise<ApprovalAudi
 export type ApprovalResolveInput = Schemas["ApprovalResolve"];
 
 export type ConsoleSession = Schemas["ConsoleSessionOut"];
+export type ConsoleSignInMethods = Schemas["ConsoleSignInMethodsOut"];
+
+export type OwnedLink = Schemas["OwnedLinkOut"];
+
+export async function getOwnedLinks(): Promise<Schemas["OwnedLinksOut"]> {
+  return jsonOrThrow(await request("/identity/me/links", { cache: "no-store" }));
+}
+
+export async function startGithubLink(): Promise<Schemas["GithubLinkStartOut"]> {
+  return jsonOrThrow(await request("/identity/me/github-link", { method: "POST" }));
+}
+
+export async function unlinkOwnedAccount(id: string): Promise<void> {
+  await jsonOrThrow(await request(`/identity/me/links/${encodeURIComponent(id)}`, { method: "DELETE" }));
+}
 
 // Inspect the HttpOnly same-origin console session. No platform key is sent:
 // the ambient cookie is the only credential on this identity boundary.
@@ -753,6 +1100,92 @@ export async function exchangeConsoleLoginCode(code: string): Promise<ConsoleSes
     body: JSON.stringify({ code }),
   });
   return jsonOrThrow<ConsoleSession>(resp);
+}
+
+// Which sign-in paths this install offers. Unauthenticated, and a failure means
+// the login screen hides the organization link rather than guessing it is on.
+// Bypasses request() so a 401 does not look like an expired console session.
+export async function getConsoleSignInMethods(): Promise<ConsoleSignInMethods> {
+  const resp = await fetch(url("/console/sign-in-methods"), { credentials: "same-origin" });
+  return jsonOrThrow<ConsoleSignInMethods>(resp);
+}
+
+// End the cookie session. Direct fetch, same as the probe: a 401 here is the
+// answer, not a signal to re-probe. True only when the API clears the cookie.
+// It still names the expected identity, so a tab cannot end the session another
+// person's sign-in put in the cookie; that refusal re-probes like any other.
+export async function logoutConsoleSession(): Promise<boolean> {
+  const resp = await fetch(url("/console/logout"), {
+    ...withExpectedPrincipal({ method: "POST" }),
+    credentials: "same-origin",
+  });
+  if (await isExpectedPrincipalRefusal(resp)) {
+    notifyUnauthorized();
+    return false;
+  }
+  return resp.status === 204;
+}
+
+export type PersonalEnrollment = Schemas["PersonalEnrollmentOut"];
+export type EnrollmentIntent = Schemas["PersonalEnrollmentWrite"]["intent"];
+
+/**
+ * A refused enrollment call. Only the HTTP status and the API's machine code
+ * survive: the message is a fixed string, so nothing the API or the person sent
+ * (the token above all) can reach a log line, a toast or the DOM through it.
+ */
+export class EnrollmentApiError extends Error {
+  status: number;
+  code: string | null;
+  constructor(status: number, code: string | null) {
+    super("personal enrollment request refused");
+    this.name = "EnrollmentApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function enrollmentOrThrow(resp: Response): Promise<PersonalEnrollment> {
+  if (resp.ok) return (await resp.json()) as PersonalEnrollment;
+  const body: unknown = await resp.json().catch(() => null);
+  let code: string | null = null;
+  if (body && typeof body === "object" && "detail" in body) {
+    const detail = (body as { detail: unknown }).detail;
+    if (detail && typeof detail === "object" && "code" in detail) {
+      const raw = (detail as { code: unknown }).code;
+      if (typeof raw === "string") code = raw;
+    }
+  }
+  throw new EnrollmentApiError(resp.status, code);
+}
+
+// The owner's own enrollment, read with the principal console session cookie.
+export async function getPersonalEnrollment(): Promise<PersonalEnrollment> {
+  return enrollmentOrThrow(await request("/personal-claude/enrollment", { cache: "no-store" }));
+}
+
+// Enroll (`expectedVersion` null), replace or reconnect. The token travels only
+// in this request body; callers must not keep it in a cache or any storage.
+export async function writePersonalEnrollment(
+  intent: EnrollmentIntent,
+  expectedVersion: number | null,
+  token: string,
+): Promise<PersonalEnrollment> {
+  const resp = await request("/personal-claude/enrollment", {
+    method: "PUT",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ intent, expected_version: expectedVersion, token }),
+  });
+  return enrollmentOrThrow(resp);
+}
+
+export async function disconnectPersonalEnrollment(expectedVersion: number): Promise<PersonalEnrollment> {
+  const resp = await request(
+    `/personal-claude/enrollment?expected_version=${encodeURIComponent(String(expectedVersion))}`,
+    { method: "DELETE", cache: "no-store" },
+  );
+  return enrollmentOrThrow(resp);
 }
 
 // Resolve an approval (resolve-once compare-and-set) as the immutable subject
@@ -813,4 +1246,249 @@ export async function putBehaviorPacks(
     body: JSON.stringify(config),
   });
   return jsonOrThrow<BehaviorPacksConfig>(resp);
+}
+
+// ---- Factory autonomy: which engineering decisions a factory may make (ADR 0299) ----
+//
+// The readback is the factory's whole policy: the default level, each enrolled CI
+// workflow with its override and effective level, who changed each and when, and
+// the level names and descriptions (the one copy lives in the API). Every write is
+// a compare-and-set: it sends the readback's `version` as `expected_version`, and a
+// stale version is refused with 409 carrying the current readback, so the console
+// can show what is there now instead of silently overwriting it.
+
+export type FactoryAutonomy = Schemas["FactoryAutonomyOut"];
+export type FactoryAutonomyLevel = Schemas["FactoryAutonomyLevelOut"];
+export type FactoryAutonomyWorkflow = Schemas["FactoryAutonomyWorkflowOut"];
+export type FactoryAutonomyDefaultIn = Schemas["FactoryAutonomyDefaultIn"];
+export type FactoryAutonomyWorkflowIn = Schemas["FactoryAutonomyWorkflowIn"];
+export type FactoryAutonomyConflict = Schemas["FactoryAutonomyConflict"];
+export type FactoryAutonomyRefusal = Schemas["FactoryAutonomyRefusal"];
+export type FactoryAutonomyRefusalCode = FactoryAutonomyRefusal["detail"]["code"];
+
+/** A write refused because the policy moved since it was read (409). */
+export class FactoryAutonomyConflictError extends ApiError {
+  currentVersion: number;
+  current: FactoryAutonomy;
+  constructor(conflict: FactoryAutonomyConflict) {
+    super(409, `The policy is now at version ${conflict.detail.current_version}.`);
+    this.name = "FactoryAutonomyConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the factory autonomy routes (unknown factory, workflow not enrolled, ...). */
+export class FactoryAutonomyRefusalError extends ApiError {
+  code: FactoryAutonomyRefusalCode;
+  constructor(status: number, refusal: FactoryAutonomyRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "FactoryAutonomyRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function detailOf(body: unknown): Record<string, unknown> | null {
+  if (!body || typeof body !== "object" || !("detail" in body)) return null;
+  const detail = (body as { detail: unknown }).detail;
+  return detail && typeof detail === "object" && !Array.isArray(detail)
+    ? (detail as Record<string, unknown>)
+    : null;
+}
+
+function isConflictBody(body: unknown): body is FactoryAutonomyConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "policy_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+function isRefusalBody(body: unknown): body is FactoryAutonomyRefusal {
+  const detail = detailOf(body);
+  return !!detail && typeof detail.code === "string" && typeof detail.message === "string";
+}
+
+async function factoryAutonomyOrThrow(resp: Response): Promise<FactoryAutonomy> {
+  if (resp.ok) return (await resp.json()) as FactoryAutonomy;
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isConflictBody(body)) throw new FactoryAutonomyConflictError(body);
+  if (isRefusalBody(body)) throw new FactoryAutonomyRefusalError(resp.status, body);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+function factoryAutonomyPath(agentId: string, suffix = ""): string {
+  return `/agents/${encodeURIComponent(agentId)}/factory-autonomy${suffix}`;
+}
+
+export async function getFactoryAutonomy(agentId: string): Promise<FactoryAutonomy> {
+  return factoryAutonomyOrThrow(await request(factoryAutonomyPath(agentId)));
+}
+
+// Set the factory default level (0 to 4). Returns the new readback; a stale
+// `expected_version` throws FactoryAutonomyConflictError carrying the current one.
+export async function setFactoryAutonomyDefault(
+  agentId: string,
+  input: FactoryAutonomyDefaultIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/default"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
+}
+
+// Set one enrolled workflow's override, or "inherit" to follow the factory default.
+// The repository is named by its immutable identity; the display path is not sent.
+export async function setFactoryAutonomyWorkflow(
+  agentId: string,
+  input: FactoryAutonomyWorkflowIn,
+): Promise<FactoryAutonomy> {
+  const resp = await request(factoryAutonomyPath(agentId, "/workflow"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  return factoryAutonomyOrThrow(resp);
+}
+
+// ---- Co-worker teams: scopes, members and work types (ADR 0307) ----
+//
+// Every write on an existing team is a compare-and-set on the readback's `version`:
+// a stale version is refused with 409 carrying the current readback, so the console
+// can swap it in instead of silently overwriting it. Other 409 and 404 answers are
+// coded refusals. Slugs are immutable after create.
+
+export type CoworkerTeam = Schemas["CoworkerTeamOut"];
+export type CoworkerWorkType = Schemas["CoworkerWorkTypeOut"];
+export type CoworkerWorkTypeTrigger = Schemas["CoworkerWorkTypeTriggerOut"];
+export type CoworkerTeamCreateIn = Schemas["CoworkerTeamCreateIn"];
+export type CoworkerTeamPatchIn = Schemas["CoworkerTeamPatchIn"];
+export type CoworkerWorkTypeIn = Schemas["CoworkerWorkTypeIn"];
+export type CoworkerTeamConflict = Schemas["CoworkerTeamConflict"];
+export type CoworkerTeamRefusal = Schemas["CoworkerTeamRefusal"];
+export type CoworkerTeamRefusalCode = CoworkerTeamRefusal["detail"]["code"];
+export type WorkItemWorkType = Schemas["WorkItemWorkTypeOut"];
+
+/** A write refused because the team moved since it was read (409). */
+export class CoworkerTeamConflictError extends ApiError {
+  currentVersion: number;
+  current: CoworkerTeam;
+  constructor(conflict: CoworkerTeamConflict) {
+    super(409, `The team is now at version ${conflict.detail.current_version}.`);
+    this.name = "CoworkerTeamConflictError";
+    this.currentVersion = conflict.detail.current_version;
+    this.current = conflict.detail.current;
+  }
+}
+
+/** A coded refusal from the team routes (unknown team, slug taken, agent already assigned, ...). */
+export class CoworkerTeamRefusalError extends ApiError {
+  code: CoworkerTeamRefusalCode;
+  constructor(status: number, refusal: CoworkerTeamRefusal) {
+    super(status, refusal.detail.message);
+    this.name = "CoworkerTeamRefusalError";
+    this.code = refusal.detail.code;
+  }
+}
+
+function isTeamConflictBody(body: unknown): body is CoworkerTeamConflict {
+  const detail = detailOf(body);
+  return (
+    !!detail &&
+    detail.code === "team_version_conflict" &&
+    typeof detail.current_version === "number" &&
+    !!detail.current &&
+    typeof detail.current === "object" &&
+    typeof (detail.current as { version?: unknown }).version === "number"
+  );
+}
+
+async function coworkerTeamFailure(resp: Response): Promise<never> {
+  const body = await resp.json().catch(() => null);
+  if (resp.status === 409 && isTeamConflictBody(body)) throw new CoworkerTeamConflictError(body);
+  if (isRefusalBody(body)) throw new CoworkerTeamRefusalError(resp.status, body as CoworkerTeamRefusal);
+  throw new ApiError(resp.status, describeError(body) || resp.statusText || `HTTP ${resp.status}`);
+}
+
+async function coworkerTeamOrThrow(resp: Response): Promise<CoworkerTeam> {
+  if (resp.ok) return (await resp.json()) as CoworkerTeam;
+  return coworkerTeamFailure(resp);
+}
+
+function coworkerTeamPath(teamId: string, suffix = ""): string {
+  return `/coworker-teams/${encodeURIComponent(teamId)}${suffix}`;
+}
+
+function jsonBody(method: string, input: unknown): RequestInit {
+  return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) };
+}
+
+// The teams in the caller's tenant; `agentId` narrows to the team holding that agent.
+export async function listCoworkerTeams(params: { agentId?: string } = {}): Promise<CoworkerTeam[]> {
+  const query = params.agentId ? `?agent_id=${encodeURIComponent(params.agentId)}` : "";
+  const resp = await request(`/coworker-teams${query}`);
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return ((await resp.json()) as Schemas["CoworkerTeamListOut"]).items;
+}
+
+export async function getCoworkerTeam(teamId: string): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId)));
+}
+
+// Create a team at version 1. Not a compare-and-set: there is nothing to compare.
+export async function createCoworkerTeam(input: CoworkerTeamCreateIn): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request("/coworker-teams", jsonBody("POST", input)));
+}
+
+export async function patchCoworkerTeam(
+  teamId: string,
+  input: CoworkerTeamPatchIn,
+): Promise<CoworkerTeam> {
+  return coworkerTeamOrThrow(await request(coworkerTeamPath(teamId), jsonBody("PATCH", input)));
+}
+
+export async function deleteCoworkerTeam(teamId: string, expectedVersion: number): Promise<void> {
+  const resp = await request(
+    coworkerTeamPath(teamId, `?expected_version=${encodeURIComponent(String(expectedVersion))}`),
+    { method: "DELETE" },
+  );
+  if (!resp.ok) await coworkerTeamFailure(resp);
+}
+
+// Create a work type (`workTypeId` null, POST) or replace one (an id, PUT). Both
+// answer with the whole team readback.
+export async function upsertCoworkerWorkType(
+  teamId: string,
+  workTypeId: string | null,
+  input: CoworkerWorkTypeIn,
+): Promise<CoworkerTeam> {
+  const resp =
+    workTypeId === null
+      ? await request(coworkerTeamPath(teamId, "/work-types"), jsonBody("POST", input))
+      : await request(
+          coworkerTeamPath(teamId, `/work-types/${encodeURIComponent(workTypeId)}`),
+          jsonBody("PUT", input),
+        );
+  return coworkerTeamOrThrow(resp);
+}
+
+export async function deleteCoworkerWorkType(
+  teamId: string,
+  workTypeId: string,
+  expectedVersion: number,
+): Promise<CoworkerTeam> {
+  const resp = await request(
+    coworkerTeamPath(
+      teamId,
+      `/work-types/${encodeURIComponent(workTypeId)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
+    ),
+    { method: "DELETE" },
+  );
+  return coworkerTeamOrThrow(resp);
 }

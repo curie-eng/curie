@@ -15,7 +15,7 @@ use curie_aci_protocol::{Budget, EventType, OutboundEvent, SessionStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiClient, ChannelOutcome, RoutingCheck};
-use crate::bundle::{git_status_is_clean_for_pack, pack_tar_gz};
+use crate::bundle::git_status_is_clean_for_pack;
 use crate::docker::{self, CheckSpec, StartSpec};
 use crate::evals::{
     eval_author, graded_answer, load_eval, outcome_label, rollup_line, score_turn, turn_completed,
@@ -36,13 +36,20 @@ mod agents;
 mod approvals;
 mod channels;
 mod cluster_conn;
+mod coding_instructions;
 mod connector_images;
+mod coworker_teams;
 mod credential_env;
 mod deploy;
 mod dev;
 mod directory_admin;
 mod eval;
+mod factory_autonomy;
+mod factory_explain;
+mod factory_progress;
+mod identity_operator;
 mod init;
+mod memory_rules;
 mod overrides;
 mod remediation_policy;
 mod remediation_qualification;
@@ -51,6 +58,7 @@ mod repo_runner_build;
 mod skill;
 mod skill_approvals;
 mod skill_unavailable;
+mod subscription;
 mod work;
 
 pub use access_policy::*;
@@ -60,13 +68,20 @@ pub use agents::*;
 pub use approvals::*;
 pub use channels::*;
 pub use cluster_conn::*;
+pub use coding_instructions::*;
 pub use connector_images::*;
+pub use coworker_teams::*;
 pub use credential_env::*;
 pub use deploy::*;
 pub use dev::*;
 pub use directory_admin::*;
 pub use eval::*;
+pub use factory_autonomy::*;
+pub use factory_explain::explain;
+pub use factory_progress::*;
+pub use identity_operator::*;
 pub use init::*;
+pub use memory_rules::*;
 pub use overrides::*;
 pub use remediation_policy::*;
 pub use remediation_qualification::*;
@@ -75,6 +90,7 @@ pub use repo_runner_build::*;
 pub use skill::*;
 pub use skill_approvals::*;
 pub use skill_unavailable::*;
+pub use subscription::*;
 pub use work::*;
 
 pub const DEFAULT_PORT: u16 = 7245; // the design canon's local bot port

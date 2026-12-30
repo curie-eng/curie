@@ -8,7 +8,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use crate::support;
@@ -184,9 +184,10 @@ def reply_text(payload):
 def relay_body(reply_ref, after):
     state = read_state()
     turn = next((item for item in state["turns"] if item["payload"]["reply_handle"].get("placeholder") == reply_ref), None)
-    if turn is None or os.environ.get("CURIE_TEST_RELAY_MODE") == "timeout":
+    mode = os.environ.get("CURIE_TEST_RELAY_MODE")
+    if turn is None or mode == "timeout":
         return {"events": [], "next_cursor": after, "terminal": False}
-    if os.environ.get("CURIE_TEST_RELAY_MODE") == "approval":
+    if mode == "approval":
         # The turn parks on an approval: the worker posts the notice and reports
         # awaiting-approval, which is not a terminal page.
         payload = turn["payload"]
@@ -218,7 +219,6 @@ def relay_body(reply_ref, after):
             live["pending"] = False
             live["acked"] = True
             state["worker_xacks"].append(live["stream_id"])
-    update_state(worker_xack)
     payload = turn["payload"]
     handle = payload["reply_handle"]
     target = {
@@ -245,6 +245,14 @@ def relay_body(reply_ref, after):
             "outcome": "delivered",
         },
     ]
+    if mode in ("close_once", "close_always", "exit_once", "exit_partial", "exit_unavailable", "exit_stalled"):
+        events.insert(0, {
+            "version": "1.0", "event": "turn.status", "target": target,
+            "event_id": payload["event_id"], "status": "running",
+        })
+        if after < 2:
+            return {"events": events[after:2], "next_cursor": 2, "terminal": False}
+    update_state(worker_xack)
     return {"events": events[after:], "next_cursor": len(events), "terminal": True}
 
 def serve_http(client):
@@ -277,12 +285,21 @@ def serve_http(client):
                 })
                 return attempt
             attempt = update_state(record)
+            if mode.startswith("exit_") and attempt == 2:
+                if mode == "exit_partial":
+                    client.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n{"events":[')
+                os._exit(1)
             if mode == "404":
                 status = "404 Not Found"
                 body = b'{"detail":"Not Found"}'
             elif mode == "503_once" and attempt == 1:
                 status = "503 Service Unavailable"
                 body = b'{"detail":"relay temporarily unavailable"}'
+            elif (mode == "close_once" and attempt == 2) or (mode == "close_always" and attempt > 1):
+                return
+            elif mode == "malformed":
+                status = "200 OK"
+                body = b'{"events":[],"next_cursor":"invalid","terminal":false}'
             else:
                 status = "200 OK"
                 body = json.dumps(relay_body(reply_ref, after)).encode("utf-8")
@@ -308,6 +325,22 @@ def serve_http(client):
 
 def serve_port_forward(component):
     requested, remote = args[-1].split(":", 1)
+    lifetime = open(f"{state_path}.{os.getpid()}", "w")
+    fcntl.flock(lifetime, fcntl.LOCK_EX)
+    def register(state):
+        pids = state.setdefault("forward_pids", {}).setdefault(component, [])
+        pids.append(os.getpid())
+        return len(pids)
+    starts = update_state(register)
+    if component == "api" and starts > 1:
+        mode = os.environ.get("CURIE_TEST_RELAY_MODE")
+        if mode == "exit_unavailable":
+            sys.exit(1)
+        if mode == "exit_stalled":
+            import signal
+            with open(log_path, "a") as log:
+                print("waiting for replacement readiness", file=log)
+            signal.pause()
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     listener.bind(("127.0.0.1", int(requested)))
@@ -361,9 +394,12 @@ if args == [
     print('{"state":"claims_enabled","since":null,"revision":null}')
     sys.exit(0)
 
-# Connected mode reads the worker's configured Slack origin. This read is not a
+# Connected mode reads the gateway's configured Slack origin. This read is not a
 # rollout/trust read and must remain on the connected branch.
-if "get deployment" in joined and "app.kubernetes.io/component=worker" in joined and "jsonpath=" in joined:
+if "get deployment" in joined and "app.kubernetes.io/component=channel-gateway" in joined and "jsonpath=" in joined:
+    if os.environ.get("CURIE_TEST_GATEWAY_MISSING") == "1":
+        sys.exit(0)
+    print("gateway")
     print(os.environ["CURIE_TEST_SLACK_BASE"])
     sys.exit(0)
 
@@ -425,6 +461,16 @@ impl Fixture {
     }
 
     fn command(&self, cwd: &Path, text: &str, continue_turn: bool) -> Command {
+        self.command_with_timeout(cwd, text, continue_turn, "3")
+    }
+
+    fn command_with_timeout(
+        &self,
+        cwd: &Path,
+        text: &str,
+        continue_turn: bool,
+        timeout_secs: &str,
+    ) -> Command {
         let mut command = Command::new(bin());
         command
             .args(["cluster", "message", text])
@@ -450,7 +496,7 @@ impl Fixture {
                 "--stream",
                 "curie:test:cluster-message-2096",
                 "--timeout-secs",
-                "3",
+                timeout_secs,
                 "--json",
             ])
             .current_dir(cwd)
@@ -525,6 +571,26 @@ impl Fixture {
             &fs::read_to_string(&self.state_path).expect("read fake cluster state"),
         )
         .expect("parse fake cluster state")
+    }
+
+    fn assert_forwards_stopped(&self) {
+        let state = self.state();
+        for group in state["forward_pids"].as_object().unwrap().values() {
+            for pid in group.as_array().unwrap() {
+                let path = self.state_path.with_extension(format!("json.{pid}"));
+                let file = fs::File::open(path).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    match file.try_lock() {
+                        Ok(()) => break,
+                        Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => panic!("forward {pid} still owns its lifetime lock: {error}"),
+                    }
+                }
+            }
+        }
     }
 
     fn log(&self) -> String {
@@ -900,6 +966,238 @@ fn transient_relay_503_retries_without_duplicate_enqueue_then_replies() {
     assert_eq!(state["worker_xacks"].as_array().map(Vec::len), Some(1));
     assert_eq!(state["xack_commands"], serde_json::json!([]));
     assert_no_worker_rollout(&fixture.log(), &state);
+}
+
+#[test]
+fn relay_poll_recovers_after_connection_closes_before_headers() {
+    assert_relay_poll_recovers("close_once", 1);
+}
+
+#[test]
+fn relay_poll_replaces_exited_api_forward() {
+    assert_relay_poll_recovers("exit_once", 2);
+}
+
+#[test]
+fn relay_poll_replaces_forward_lost_during_response_body() {
+    assert_relay_poll_recovers("exit_partial", 2);
+}
+
+fn assert_relay_poll_recovers(mode: &str, api_starts: usize) {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command(fixture.state_home.path(), "alpha", false)
+        .env("CURIE_TEST_RELAY_MODE", mode)
+        .output()
+        .expect("run through one relay connection close");
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let result = json_output(&output);
+    assert_eq!(result["reply"], "reply-alpha");
+    assert_eq!(result["finalized"], true);
+
+    let state = fixture.state();
+    assert_eq!(state["turns"].as_array().map(Vec::len), Some(1));
+    let turn = &state["turns"][0];
+    let reply_ref = assert_relay_turn(&turn["payload"], "alpha");
+    let gets = state["http_gets"].as_array().expect("recorded relay GETs");
+    assert_eq!(
+        state["forward_pids"]["api"].as_array().unwrap().len(),
+        api_starts
+    );
+    assert_eq!(state["forward_pids"]["valkey"].as_array().unwrap().len(), 1);
+    assert_eq!(gets.len(), 3, "{gets:#?}");
+    for (get, cursor) in gets.iter().zip([0, 2, 2]) {
+        assert_eq!(
+            get["path"],
+            format!("/cluster-message-replies/{reply_ref}?after={cursor}")
+        );
+        assert_eq!(get["api_key"], API_KEY);
+    }
+    assert_eq!(
+        state["worker_xacks"],
+        serde_json::json!([turn["stream_id"]])
+    );
+    assert_eq!(state["xack_commands"], serde_json::json!([]));
+    fixture.assert_forwards_stopped();
+}
+
+#[tokio::test]
+async fn relay_poll_transport_closes_respect_original_deadline() {
+    assert_relay_poll_times_out("close_always").await;
+}
+
+#[tokio::test]
+async fn relay_poll_exhausts_replacement_attempts_at_original_deadline() {
+    assert_relay_poll_times_out("exit_unavailable").await;
+}
+
+#[tokio::test]
+async fn relay_poll_bounds_replacement_readiness_by_original_deadline() {
+    assert_relay_poll_times_out("exit_stalled").await;
+}
+
+async fn assert_relay_poll_times_out(mode: &str) {
+    let fixture = Fixture::new();
+    let mut command = tokio::process::Command::from(fixture.command_with_timeout(
+        fixture.state_home.path(),
+        "alpha",
+        false,
+        "2",
+    ));
+    command
+        .env("CURIE_TEST_RELAY_MODE", mode)
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let started = Instant::now();
+    let child = command.spawn().expect("start relay deadline control");
+    let group = child.id().expect("relay CLI process group") as libc::pid_t;
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let output = match tokio::time::timeout(Duration::from_secs(5), &mut output).await {
+        Ok(result) => result.expect("read relay deadline control output"),
+        Err(_) => {
+            // The group includes the CLI's fixture port-forwards.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            let _ = output.await;
+            panic!("relay CLI exceeded the five-second process guard");
+        }
+    };
+
+    assert_eq!(output.status.code(), Some(3), "{}", describe(&output));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert_eq!(
+        json_output(&output),
+        serde_json::json!({"reply": null, "finalized": false, "timed_out": true})
+    );
+    let state = fixture.state();
+    assert_eq!(state["turns"].as_array().map(Vec::len), Some(1));
+    let turn = &state["turns"][0];
+    let reply_ref = assert_relay_turn(&turn["payload"], "alpha");
+    let gets = state["http_gets"].as_array().expect("recorded relay GETs");
+    let starts = state["forward_pids"]["api"].as_array().unwrap().len();
+    match mode {
+        "close_always" => {
+            assert!(gets.len() >= 3);
+            assert_eq!(starts, 1);
+        }
+        "exit_unavailable" => {
+            assert!((3..=8).contains(&starts), "{starts} API forwards started");
+            assert_eq!(gets.len(), 2);
+        }
+        "exit_stalled" => {
+            assert_eq!(starts, 2);
+            assert_eq!(gets.len(), 2);
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(state["forward_pids"]["valkey"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        gets[0]["path"],
+        format!("/cluster-message-replies/{reply_ref}?after=0")
+    );
+    for get in &gets[1..] {
+        assert_eq!(
+            get["path"],
+            format!("/cluster-message-replies/{reply_ref}?after=2")
+        );
+    }
+    assert_eq!(turn["pending"], true);
+    assert_eq!(state["worker_xacks"], serde_json::json!([]));
+    assert_eq!(state["xack_commands"], serde_json::json!([]));
+    fixture.assert_forwards_stopped();
+}
+
+#[tokio::test]
+async fn relay_poll_interrupt_drops_replacement_and_valkey_children() {
+    use std::os::unix::process::ExitStatusExt;
+    let fixture = Fixture::new();
+    let mut command = tokio::process::Command::from(fixture.command_with_timeout(
+        fixture.state_home.path(),
+        "alpha",
+        false,
+        "15",
+    ));
+    let mut child = command
+        .env("CURIE_TEST_RELAY_MODE", "exit_stalled")
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start CLI");
+    let pid = child.id().unwrap() as libc::pid_t;
+    struct Group(libc::pid_t);
+    impl Drop for Group {
+        fn drop(&mut self) {
+            unsafe { libc::kill(-self.0, libc::SIGKILL) };
+        }
+    }
+    let _cleanup = Group(pid);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if fixture.log().contains("waiting for replacement readiness") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("replacement started");
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+    let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.signal(), Some(libc::SIGINT));
+    fixture.assert_forwards_stopped();
+    assert_eq!(fixture.state()["turns"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn malformed_relay_page_fails_without_retrying() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command(fixture.state_home.path(), "alpha", false)
+        .env("CURIE_TEST_RELAY_MODE", "malformed")
+        .output()
+        .expect("run against a malformed relay page");
+
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        json_output(&output)["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("decoding cluster-message reply page")),
+        "{}",
+        describe(&output)
+    );
+    let state = fixture.state();
+    assert_eq!(state["http_gets"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["turns"].as_array().map(Vec::len), Some(1));
+    assert_eq!(state["xack_commands"], serde_json::json!([]));
+}
+
+#[test]
+fn connected_message_refuses_a_missing_gateway_before_posting_a_placeholder() {
+    let fixture = Fixture::new();
+    let slack = serve(|_request| Response::json(200, r#"{"ok":true,"ts":"1717171717.000900"}"#));
+    let output = fixture
+        .command(fixture.state_home.path(), "connected", false)
+        .env("CURIE_TEST_CONNECTED", "1")
+        .env("CURIE_TEST_GATEWAY_MISSING", "1")
+        .env("CURIE_TEST_SLACK_BASE", &slack.base_url)
+        .env("CURIE_SLACK_BOT_TOKEN", "xoxb-example")
+        .output()
+        .expect("run connected message without a gateway");
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        json_output(&output)["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("channel gateway Deployment")),
+        "{}",
+        describe(&output)
+    );
+    assert!(slack.recorded().is_empty());
+    assert_eq!(fixture.state()["turns"].as_array().map(Vec::len), Some(0));
 }
 
 #[test]

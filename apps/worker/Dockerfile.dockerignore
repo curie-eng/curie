@@ -10,10 +10,13 @@
 **/.pytest_cache
 **/.ruff_cache
 **/node_modules
-apps/ui/dist
-apps/ui/test-results
-apps/ui/playwright-report
-cli/target
+apps/ui
+cli
+examples
+tools/**
+!tools/doclint/pyproject.toml
+!tools/wire-tolerance-gate/pyproject.toml
+**/tests
 docs
 prototypes
 .github

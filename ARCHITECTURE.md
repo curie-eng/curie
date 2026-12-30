@@ -1,7 +1,7 @@
 # Curie Architecture (as built)
 
-Curie (codename **Relay**) turns supported agents into co-workers, with
-Software Factory as the primary developer adoption path. Its shared platform
+Curie (codename **Relay**) turns supported agents into co-workers. A
+software development AI co-worker is the primary developer adoption path. The platform
 connects a workspace conversation to a versioned, sandboxed agent and a git
 push to an agent deployment. Slack is the primary conversation path. Discord
 has a separate adapter with manual deployment and interaction limits. The email
@@ -321,7 +321,7 @@ sequenceDiagram
     R->>A: model call (streaming)
     opt the model calls mcp__curie__progress on a turn holding a capability
         R->>P: POST /v1/turn-progress/{progress_id} (turn.progress token + generation)
-        P->>V: validate active generation; XADD inbox + SADD pending index atomically
+        P->>V: validate generation and atomically XADD inbox and SADD pending index
         W->>V: live pump or maintenance drainer applies inbox (rendering off, no outbox enqueue)
     end
     R-->>W: NDJSON: text_delta*, tool notes*, final
@@ -344,12 +344,12 @@ sequenceDiagram
 
 The pieces, cited:
 
-- **Dedupe + placeholder + enqueue** live in the dispatcher:
-  - dedupe `SET NX` at [`apps/dispatcher/src/curie_dispatcher/queue.py::claim_event`](apps/dispatcher/src/curie_dispatcher/queue.py)
-  - placeholder post at [`apps/dispatcher/src/curie_dispatcher/handlers.py::process_event`](apps/dispatcher/src/curie_dispatcher/handlers.py)
-  - `XADD curie:runs` at [`apps/dispatcher/src/curie_dispatcher/queue.py::enqueue`](apps/dispatcher/src/curie_dispatcher/queue.py)
+- **Dedupe + placeholder + enqueue** run in the gateway-owned Slack intake process:
+  - dedupe `SET NX` at [`packages/curie-internal/src/curie_internal/turn_queue.py::claim_event`](packages/curie-internal/src/curie_internal/turn_queue.py)
+  - placeholder post at [`packages/channel-gateway/src/curie_channel_gateway/slack/handlers.py::process_event`](packages/channel-gateway/src/curie_channel_gateway/slack/handlers.py)
+  - `XADD curie:runs` at [`packages/curie-internal/src/curie_internal/turn_queue.py::enqueue`](packages/curie-internal/src/curie_internal/turn_queue.py)
 
-  The Socket Mode handler is at [`apps/dispatcher/src/curie_dispatcher/app.py::SocketModeConnection`](apps/dispatcher/src/curie_dispatcher/app.py). The stream name is configured on [`apps/dispatcher/src/curie_dispatcher/config.py::DispatcherConfig`](apps/dispatcher/src/curie_dispatcher/config.py) (default `curie:runs`), and the payload model is the channel-neutral [`packages/aci-protocol/src/aci_protocol/turn.py::QueuedTurn`](packages/aci-protocol/src/aci_protocol/turn.py).
+  The Socket Mode handler is at [`packages/channel-gateway/src/curie_channel_gateway/slack/app.py::SocketModeConnection`](packages/channel-gateway/src/curie_channel_gateway/slack/app.py). The stream name is configured on [`packages/channel-gateway/src/curie_channel_gateway/slack/config.py::DispatcherConfig`](packages/channel-gateway/src/curie_channel_gateway/slack/config.py) (default `curie:runs`), and the payload model is the channel-neutral [`packages/aci-protocol/src/aci_protocol/turn.py::QueuedTurn`](packages/aci-protocol/src/aci_protocol/turn.py).
 - **The kernel** consumes at [`apps/worker/src/curie_worker/consumer.py::Consumer.run`](apps/worker/src/curie_worker/consumer.py) and processes at [`apps/worker/src/curie_worker/kernel/core.py::Kernel.process_event`](apps/worker/src/curie_worker/kernel/core.py). It talks to the runner over `POST /v1/event`, `/v1/steer`, `/v1/interrupt` ([`apps/worker/src/curie_worker/runner_client.py::RunnerClient`](apps/worker/src/curie_worker/runner_client.py)). These are the same routes the runner serves at [`runner/src/curie_runner/server.py::create_app`](runner/src/curie_runner/server.py).
 - **Deployment binding**: a run resolves its agent, version, and `bundle_ref` by exact-match on the required `(kind, address)` channel-routing pair against the active deployment, joining `agents` -> `agent_channels` -> `deployments` -> `agent_versions` ([`apps/worker/src/curie_worker/binding.py::BindingResolver`](apps/worker/src/curie_worker/binding.py)). Neither half has a fallback: the same address may be bound under different kinds. This is how one worker serves many agents: the routing pair selects the bundle.
 
@@ -407,10 +407,12 @@ never assumed across a suspend. The `thread_ts -> sandbox_id` affinity store
 ([`apps/worker/src/curie_worker/sandbox/affinity.py`](apps/worker/src/curie_worker/sandbox/affinity.py))
 is what routes a thread back to its sandbox.
 
-Two TTLs, and the difference matters:
-
-- **`route_ttl_seconds: int = 3600`** — the live route, one hour ([`apps/worker/src/curie_worker/sandbox/types.py`](apps/worker/src/curie_worker/sandbox/types.py)).
-- **`suspended_route_ttl_seconds: int = 86400`** — a **suspended** route survives 24 hours, which is the real budget a human has to click Approve ([`apps/worker/src/curie_worker/sandbox/substrate.py`](apps/worker/src/curie_worker/sandbox/substrate.py) applies it on suspend).
+The live affinity route lasts one hour (`route_ttl_seconds = 3600`), and its
+suspended form lasts 24 hours (`suspended_route_ttl_seconds = 86400`). These
+locate a sandbox; the approval's separately stored decision deadline determines
+how long it may remain pending. A later resume can cold-create a fresh claim.
+See [`SubstrateConfig`](apps/worker/src/curie_worker/sandbox/types.py) and the
+[suspend owner](apps/worker/src/curie_worker/sandbox/substrate.py).
 
 Two background loops close the loop rather than trusting the click to arrive:
 
@@ -850,8 +852,9 @@ The governing decisions are
 [ADR 0162](docs/adr/0162-work-items-own-durable-execution-identity.md),
 [ADR 0171](docs/adr/0171-a-factory-run-may-take-three-hours-and-is-bounded-by-time-not-turns.md),
 [ADR 0174](docs/adr/0174-publication-prechecks-use-an-execution-scoped-capability.md),
-[ADR 0186](docs/adr/0186-a-factory-ticket-declares-its-base-and-keeps-it.md) (Draft), and
-[ADR 0187](docs/adr/0187-the-factory-polls-github-and-the-platform-reads-the-issue.md).
+[ADR 0186](docs/adr/0186-a-factory-ticket-declares-its-base-and-keeps-it.md),
+[ADR 0187](docs/adr/0187-the-factory-polls-github-and-the-platform-reads-the-issue.md), and
+[ADR 0253](docs/adr/0253-factory-base-labels-resolve-at-claim-and-follow-relabels.md).
 
 ### Factory component map
 
@@ -903,15 +906,16 @@ flowchart LR
   is the default; the signed webhook
   ([`apps/api/src/curie_api/github_factory.py::handle_factory_delivery`](apps/api/src/curie_api/github_factory.py))
   is opt-in. Both check the installation, allowlist, and sender permission
-  ([`apps/api/src/curie_api/github_factory.py::verify_current`](apps/api/src/curie_api/github_factory.py))
-  and resolve the base branch
-  ([`apps/api/src/curie_api/factory_base.py::resolve_base`](apps/api/src/curie_api/factory_base.py)).
+  ([`apps/api/src/curie_api/github_factory.py::verify_current`](apps/api/src/curie_api/github_factory.py)).
 - **WorkItem service.** Version fenced lifecycle in
   [`apps/api/src/curie_api/workitems.py`](apps/api/src/curie_api/workitems.py)
   and dispatch in
   [`apps/api/src/curie_api/workitem_dispatch.py`](apps/api/src/curie_api/workitem_dispatch.py);
   the worker calls it over `/v1/internal/work-items`
   ([`apps/api/src/curie_api/routers/work_items.py`](apps/api/src/curie_api/routers/work_items.py)).
+  At sandbox acquisition, after the selection label settling interval, it reads
+  current labels and resolves the permitted remote base through
+  [`apps/api/src/curie_api/factory_base_reconcile.py::resolve_for_acquire`](apps/api/src/curie_api/factory_base_reconcile.py).
 - **WorkItemReconciler**
   ([`apps/api/src/curie_api/workitem_reconciler.py::WorkItemReconciler`](apps/api/src/curie_api/workitem_reconciler.py)).
   An API lifespan loop that publishes wakes, enforces deadlines, runs intake
@@ -944,6 +948,7 @@ flowchart LR
 sequenceDiagram
     participant GH as GitHub
     participant I as Factory intake (api)
+    participant A as WorkItem API
     participant DB as Postgres
     participant R as WorkItemReconciler (api)
     participant V as Valkey curie:runs
@@ -953,21 +958,20 @@ sequenceDiagram
 
     I->>GH: poll labelled issues (or receive a signed webhook)
     I->>GH: re-read issue, installation, allowlist, sender permission
-    I->>GH: resolve base (base: label or deployment default)
-    alt base missing, not allowed, or two base: labels
-        I->>GH: refusal comment, no WorkItem
-    else admitted
-        I->>DB: WorkItem + ExecutionRequest (waiting, wait deadline)
-    end
+    I->>DB: WorkItem + ExecutionRequest (waiting, wait deadline)
     R->>DB: claim due request under a lease
     R->>V: XADD work-item-{id}-execute-{generation}
     R->>DB: fence published generation
     W->>V: XREADGROUP
-    W->>DB: acquire (internal worker route)
-    alt no sandbox capacity
-        W->>DB: defer (same request, generation + 1), then ACK
+    W->>A: acquire (internal worker route)
+    A->>GH: after labels settle, read current labels and resolve remote base
+    alt base missing, not allowed, or multiple base: labels
+        A->>GH: visible refusal, do not acquire sandbox
+    else no sandbox capacity
+        W->>A: defer (same request, generation + 1), then ACK
     else claimed
-        W->>DB: start (runtime epoch, execution deadline)
+        A->>DB: record base name, source and remote commit
+        W->>A: start (runtime epoch, execution deadline)
         W->>S: boot with turn budget, issue read and progress capabilities
         S->>GH: get_issue through the API, never directly
         S-->>W: turn ends awaiting a publication approval
@@ -992,6 +996,22 @@ sequenceDiagram
 
 Not shown above:
 
+**Base selection and relabels.** Repository `bases` are case-sensitive glob
+patterns; `defaultBase` is a literal branch name. Even `*` requires an existing
+remote branch, and a missing or disallowed base is never substituted. The
+selection label settling interval is `factory.baseLabelSettleSeconds`
+(`FACTORY_BASE_LABEL_SETTLE_S`), default 60 seconds; zero is valid. Before a PR,
+a changed effective base cancels the old execution and starts fresh only after
+it stops. After a PR, the durable operation in
+[`apps/api/src/curie_api/factory_base_reconcile.py`](apps/api/src/curie_api/factory_base_reconcile.py)
+validates a clean rebase, pushes with an expected-head fence, and confirms the
+new head before retargeting. It then pushes a distinct empty commit with the
+same tree so required CI runs on the final head under the new target. That
+commit remains in history as an ancestor of later fixes. A conflict leaves the
+remote branch and target unchanged and stays visible until the selection label
+is reapplied. Explicit restoration keeps ADR 0251's exact checkpoint base and
+target pins.
+
 **Settlement.** An approval holds the request until its deadline. An unpublished
 turn fails as `early_stop` for no work, `no_pull_request` for a first run without
 a recorded pull request, or `revision_unchanged` for a revision with a recorded
@@ -1013,8 +1033,16 @@ which reruns failed GitHub Actions jobs once and never treats unreadable CI as s
 Status words follow [Clause status](#clause-status), plus two used only here:
 `AMENDED` means a later ADR replaced the clause and the code follows it;
 `DIVERGED` means the code differs and no ADR records the change. A Draft ADR
-row describes existing code; it does not accept the ADR. This evidence
-snapshot is `next` commit `bac88c6ea`, read on 2026-10-02.
+row describes existing code; it does not accept the ADR. The original evidence
+snapshot is `next` commit `bac88c6ea`, read on 2026-10-02. Base-selection rows
+were refreshed against the ADR 0253 implementation on 2026-10-28.
+
+Implementation is staged: [PR #5139](https://github.com/curie-eng/curie/pull/5139)
+provides claim-time selection and pre-PR restart;
+[PR #5152](https://github.com/curie-eng/curie/pull/5152) implements durable PR
+rebase, retargeting and final-head CI ownership. Required live-provider and real
+external-integration acceptance remain unverified; current-head validation is
+recorded in PR #5152.
 
 | ADR | Clause | Status | Evidence and limit |
 | --- | --- | --- | --- |
@@ -1027,6 +1055,11 @@ snapshot is `next` commit `bac88c6ea`, read on 2026-10-02.
 | 0157 | `owner_lost` failure requires a termination observation | ENFORCED | `execution_requests_state_shape_ck`. |
 | 0157 | No publication for a cancelled WorkItem or stale runtime epoch | ENFORCED | `_refuse_fenced_work_item` in `crud.create_publication`. |
 | 0157 | D5: `delivered` and `awaiting-approval` record `completed` | DIVERGED | Approval holds the request; delivered without a publication fails (#3128); a publication completes only through the CI gate (#3097). |
+| 0157 | D5: execution ends at terminal settlement | AMENDED | By ADR 0269: the settling transaction may admit one separately identified waiting successor; the terminal request itself is unchanged. |
+| 0206 | A lost run is re-admitted after observed teardown | ENFORCED | `record_runtime_termination_where` calls `admit_automatic_successor` with origin `owner_loss` before `settle_terminal` in [`apps/api/src/curie_api/workitems/lifecycle.py`](apps/api/src/curie_api/workitems/lifecycle.py); the successor sets `owner_lost_retry`. |
+| 0206 | Consecutive owner loss count | AMENDED | By ADR 0269: owner loss spends the WorkItem's shared automatic retry allowance; no separate streak is kept. |
+| 0269 | Two automatic successors per WorkItem, shared with owner loss | ENFORCED | `insert_waiting_request` with `reserve_automatic_retry` increments `work_items.automatic_retries_used` only below `AUTOMATIC_RETRY_LIMIT`, and the `work_items_retry_usage_monotonic` trigger (migration 0172) refuses any decrease. |
+| 0269 | Only proved no effects admits an ordinary successor | ENFORCED | `FinishBody.retry_safety` in [`apps/api/src/curie_api/routers/work_items.py`](apps/api/src/curie_api/routers/work_items.py) is stored as null when a worker from an earlier release omits it, and `admit_automatic_successor` refuses an ordinary failure whose stored `retry_safety` is not `no_effects`. |
 | 0161 | Factory intake is off by default | ENFORCED | `Settings.factory_enabled` (`factory.enabled`) defaults to false. |
 | 0161 | Admission requires installation, allowlist, and write or admin permission | ENFORCED | `github_factory.verify_current`, on webhook and poll paths. |
 | 0161 | App and bot senders never admit work | ENFORCED | Both paths drop `Bot` actors. |
@@ -1037,14 +1070,17 @@ snapshot is `next` commit `bac88c6ea`, read on 2026-10-02.
 | 0162 | Transitions compare and advance a row version | ENFORCED | Lifecycle operations in [`apps/api/src/curie_api/workitems.py`](apps/api/src/curie_api/workitems.py) return `WorkItemConflict` on a version mismatch. |
 | 0162 | One publication lineage per WorkItem, linked once | ENFORCED | `work_items_publication_lineage_key`; bound only while unset and the request is running. |
 | 0162 | Execution deadline is exactly 1800 seconds | AMENDED | By ADR 0171. |
-| 0171 | Deadline is per agent, 60 to 10800 seconds, default 1800 | ENFORCED | `agents_execution_deadline_seconds_ck`, `execution_requests_deadline_ck`. |
+| 0171 | Deadline is per agent, 60 to 10800 seconds, default 1800 | AMENDED | By ADR 0249. |
 | 0171 | Time, not turns, bounds a run | ENFORCED | `WorkerConfig.work_item_max_turns` (default 1000) sets the turn budget; `max-turns` is not retried. |
+| 0249 | Deadline is per agent, 60 to 43200 seconds, default 1800 | ENFORCED | `agents_execution_deadline_seconds_ck`, `execution_requests_deadline_ck` (migrations 0136 and 0140). |
 | 0174 | `ppc` authorizes only the metadata comparison | ENFORCED | `require_publication_precheck`; no other route accepts it. |
 | 0174 | Precheck limits: 10 s and 5 per turn; 20 per lineage per 5 minutes | ENFORCED | [`runner/src/curie_runner/publication_precheck.py`](runner/src/curie_runner/publication_precheck.py) and [`apps/api/src/curie_api/routers/publication_precheck.py`](apps/api/src/curie_api/routers/publication_precheck.py). |
 | 0174 | An empty snapshot is refused without pending approval | ENFORCED | Runner refusals `body_required`, `stale_context`, `rate_limited`, `no_change`. |
-| 0186 (Draft) | Base is one `base:` label or the default, from an allowlist | ENFORCED | The `bases` and `default_base` of each `CURIE_FORGES` repository binding, and `factory_base.resolve_base`. |
-| 0186 (Draft) | A bad base is refused with a comment, never substituted | ENFORCED | `factory_base.comment_refusal` before any WorkItem is written. |
-| 0186 (Draft) | The base is frozen on the WorkItem | ENFORCED | `work_items_base_ck`; a later `base:` label is recorded in `base_label_ignored`, not followed. |
+| 0186 | Base is one `base:` label or the default, from an allowlist | AMENDED | ADR 0253 permits case-sensitive glob patterns and resolves current labels at sandbox acquisition. |
+| 0186 | A bad base is refused with a comment, never substituted | ENFORCED | `factory_base.resolve_base` and `factory_base.comment_refusal`. |
+| 0186 | The base is frozen on the WorkItem | AMENDED | ADR 0253 follows ordinary base relabels; ADR 0251 restoration retains exact checkpoint pins. |
+| 0253 | Current labels select an existing allowed remote branch after settling | ENFORCED | `factory_base_reconcile.resolve_for_acquire` and `workitem_dispatch.acquire`. |
+| 0253 | Relabels restart unpublished work or durably rebase and retarget its PR | ENFORCED | `factory_base_reconcile.observe_base_labels` and `factory_base_reconcile.reconcile_base_transitions`; final CI runs on a distinct commit pushed after retargeting. |
 | 0187 | Polling is the default, one replica, conditional reads | ENFORCED | `poll_once` holds `pg_try_advisory_lock` and stores ETags and cursors. |
 | 0187 | Polling mode needs no webhook secret | ENFORCED | The factory settings validator requires a secret only in webhook mode. |
 | 0187 | The sandbox holds no GitHub credential | ENFORCED | The `wir` capability is scoped to one request and its issue. |
@@ -1091,15 +1127,15 @@ worker-global setting. `ReplyHandle.endpoint` on the queued turn carries the bas
 URL of the channel API that this turn's reply is delivered through
 ([`packages/aci-protocol/src/aci_protocol/turn.py::ReplyHandle`](packages/aci-protocol/src/aci_protocol/turn.py)).
 The sink builds (and caches) a client per endpoint
-([`apps/worker/src/curie_worker/slack_sink.py::SlackReplyAdapter`](apps/worker/src/curie_worker/slack_sink.py),
+([`packages/channel-gateway/src/curie_channel_gateway/slack/slack_sink.py::SlackReplyAdapter`](packages/channel-gateway/src/curie_channel_gateway/slack/slack_sink.py),
 behind the [`ReplySink`](apps/worker/src/curie_worker/reply_sink.py) port), and refuses
 any endpoint outside the configured Slack origin.
-The worker-global `SLACK_API_BASE_URL`
-([`apps/worker/src/curie_worker/config.py::WorkerConfig.slack_api_base_url`](apps/worker/src/curie_worker/config.py))
-is now the **fallback**: `endpoint = None` means "use the worker's configured
-default", i.e. real Slack. That is what routes a reply back to the ingress that
-enqueued the turn. As a result, a real Slack workspace and a no-Slack CLI stub
-can coexist on **one** worker rather than needing one worker per channel.
+The gateway's `SLACK_API_BASE_URL`
+([`packages/channel-gateway/src/curie_channel_gateway/slack/read_server.py::GatewayConfig.slack_api_base_url`](packages/channel-gateway/src/curie_channel_gateway/slack/read_server.py))
+selects the default provider endpoint when the reply handle carries none. The
+worker forwards the server-authored reply target over authenticated gateway
+transport; only the gateway holds Slack credentials and applies the provider
+origin policy. Real Slack and a trusted CLI stub can share one worker.
 
 The CLI's `curie local message` path does four things:
 
@@ -1224,8 +1260,9 @@ OTel Collector (OTLP gRPC 4317 / HTTP 4318)
   replies, and API/background work. Trace IDs, users, sessions, sandbox names,
   arbitrary paths, and error text are prohibited metric attributes.
 - **Langfuse OTLP ingest is HTTP-only.** The collector adapts trace traffic to
-  Langfuse over HTTP; no application speaks to it directly. Logs and metrics
-  remain explicit collector pipelines, whose production destinations are
+  Langfuse over HTTP. Eval results use their own authenticated write to
+  Langfuse. Logs and metrics remain explicit collector pipelines, whose
+  production destinations are
   supplied through supported collector values rather than application code.
   Collector config is at [`otel/collector-config.yaml`](otel/collector-config.yaml).
 - The API still reconstructs the Langfuse tool-call tree via `parentObservationId`
@@ -1255,8 +1292,8 @@ The UI is always backed by the live API — there is no fixture/demo world and n
 `isWired()` branch. Every view fetches from `apps/api` same-origin under `/api`
 (proxied by Vite; the API key resolves via [`apps/ui/src/api/config.ts`](apps/ui/src/api/config.ts)).
 
-- **Backed by the real API:** Agents/Fleet, Runs/Traces, Metrics, Logs, Cost, Versions, create/deploy, Evals, Approvals, and Memory are all wired to `apps/api`. [`apps/ui/src/views/wired/WiredVersions.tsx`](apps/ui/src/views/wired/WiredVersions.tsx) is a real view with its own rollback test ([`apps/ui/src/views/wired/WiredVersions.rollback.test.tsx`](apps/ui/src/views/wired/WiredVersions.rollback.test.tsx)). Connections is a real Slack-connect panel ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). Memory reuses the `WiredAgentMemory` panel behind an agent selector (`GET`/`PUT`/`DELETE /agents/{id}/memory`).
-- **Not-yet-wired surfaces are honest stubs, never demo data:** Usage and Settings render a `ComingSoon` placeholder ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). These stubs state plainly what is not wired yet rather than showing fictional data.
+- **Backed by the real API:** Overview, Agents/Fleet, Coworker, Memory, Evals, Approvals (with Cost and the kill switch), Versions, and create/deploy are all wired to `apps/api`. The console has no Traces, Logs, Metrics, or Usage views. [`apps/ui/src/views/wired/WiredVersions.tsx`](apps/ui/src/views/wired/WiredVersions.tsx) is a real view with its own rollback test ([`apps/ui/src/views/wired/WiredVersions.rollback.test.tsx`](apps/ui/src/views/wired/WiredVersions.rollback.test.tsx)). Connections is a real Slack-connect panel ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). Memory reuses the `WiredAgentMemory` panel behind an agent selector (`GET`/`PUT`/`DELETE /agents/{id}/memory`).
+- **Not-yet-wired surfaces are honest stubs, never demo data:** The Workspace section of Settings renders a `ComingSoon` placeholder ([`apps/ui/src/views/wired/WiredStubs.tsx`](apps/ui/src/views/wired/WiredStubs.tsx)). This stub states plainly what is not wired yet rather than showing fictional data.
 
 The former `acme-corp` fixture dataset and the `?state=N` / `?api=1` dual-world
 gate have been removed (#542). A single build serves the live product, and
@@ -1339,7 +1376,7 @@ The image gates are `ci-images`, `images`, and `image-proofs`. `ci-images` build
 - `eval-falsifiability`, `commit-messages` (no AI attribution)
 - `e2e-ladder`, `e2e-ladder-release`, `e2e-ladder-cluster` — the parity ladder's three rungs, each its own job, gated by an internal `changes` path filter
 
-`e2e-cluster-chart-regressions`: the chart runtime proofs, run as a matrix chosen by the `chart_legs` selector output: a `workload` leg (workspace dependency diagnostic, quota progress) and a `chart` leg (Langfuse Postgres readiness, connector readiness, runner BYO egress, controller preflight, and the render and admission proofs), each on its own Calico kind cluster, in parallel with the cluster rung and on the same cluster tier; `e2e-cluster-rollout-recovery`: the rollout-free first invocation and dead-consumer recovery proof, on dispatches (including scheduled runs on `main` and `next`), never on pull requests; `e2e-required` requires its success whenever it is selected and treats it as skipped otherwise; `e2e-cluster-approval-resume-restarts` is the #4016 proof that an approval resolved while Valkey and the worker restart still resumes the original turn within 300 s, on pull requests too, selected by worker and approval paths and gated by `e2e-required` the same way
+`e2e-cluster-chart-regressions`: the chart runtime proofs, run as a matrix chosen by the `chart_legs` selector output: a `workload-1` leg (quota progress and the factory resource profile), a `workload-2` leg (hosted connector credential rotation and connector apply race), an `upgrade` leg (deployed platform runners across both upgrade entry points, plus the disabled failed first install retry), and a `chart` leg (installation identity, connector identity, connector readiness, runner resource render, runner template admission, runner BYO egress, and controller preflight), each on its own Calico kind cluster, in parallel with the cluster rung and on the same cluster tier; `e2e-cluster-rollout-recovery`: the rollout-free first invocation and dead-consumer recovery proof, on dispatches (including scheduled runs on `main` and `next`), never on pull requests; `e2e-required` requires its success whenever it is selected and treats it as skipped otherwise; `e2e-cluster-approval-resume-restarts` is the #4016 proof that an approval resolved while Valkey and the worker restart still resumes the original turn within 300 s, on pull requests too, selected by worker, approval and shared setup helper paths and gated by `e2e-required` the same way
 
 **Release** ([`.github/workflows/release.yaml`](.github/workflows/release.yaml))
 publishes `ghcr.io/curie-eng/curie-{runner,api,dispatcher,mail-adapter,worker,ui}` as

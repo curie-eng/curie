@@ -27,10 +27,12 @@ misconfiguration.
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
+import ssl
 import time
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -39,11 +41,18 @@ from pathlib import Path
 from typing import Any
 
 import anyio
+import httpx2
+from curie_internal.connector_endpoints import CA_FILE_ENV
+from curie_internal.turn_correlation import TURN_ID_HEADER
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
-from mcp.shared._httpx_utils import create_mcp_http_client
+from mcp.shared._httpx_utils import (
+    MCP_DEFAULT_SSE_READ_TIMEOUT,
+    MCP_DEFAULT_TIMEOUT,
+    create_mcp_http_client,
+)
 from mcp.shared.exceptions import MCPError
 from mcp.shared.tool_name_validation import validate_tool_name
 from mcp.types import PaginatedRequestParams
@@ -382,12 +391,95 @@ def _bundle_server_configs(
     return configs
 
 
+@functools.lru_cache(maxsize=8)
+def _build_hosted_ssl_context(
+    ca_file: str | None,
+    ca_stat: tuple[int, int, int] | None,
+    openssl_cafile: str | None,
+    openssl_capath: str | None,
+) -> ssl.SSLContext:
+    del ca_stat  # Cache key component: invalidates when the CA file changes on disk.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(
+        cafile=openssl_cafile if openssl_cafile and Path(openssl_cafile).is_file() else None,
+        capath=openssl_capath if openssl_capath and Path(openssl_capath).is_dir() else None,
+    )
+    if ca_file:
+        context.load_verify_locations(cafile=ca_file)
+    return context
+
+
+def _hosted_ssl_context() -> ssl.SSLContext:
+    ca_file = os.environ.get(CA_FILE_ENV) or None
+    ca_stat: tuple[int, int, int] | None = None
+    paths = ssl.get_default_verify_paths()
+    if ca_file is not None:
+        if not Path(ca_file).is_absolute():
+            raise _ProbeConfigurationError("hosted connector CA file must be absolute")
+        try:
+            info = os.stat(ca_file)
+        except OSError:
+            # Do not cache a missing or unreadable CA file; let OpenSSL raise as before.
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_verify_locations(
+                cafile=paths.openssl_cafile if Path(paths.openssl_cafile).is_file() else None,
+                capath=paths.openssl_capath if Path(paths.openssl_capath).is_dir() else None,
+            )
+            context.load_verify_locations(cafile=ca_file)
+            return context
+        ca_stat = (info.st_mtime_ns, info.st_size, info.st_ino)
+    return _build_hosted_ssl_context(
+        ca_file,
+        ca_stat,
+        paths.openssl_cafile,
+        paths.openssl_capath,
+    )
+
+
+def _hosted_http_client(
+    headers: dict[str, str] | None = None,
+    timeout: httpx2.Timeout | None = None,
+    auth: httpx2.Auth | None = None,
+    *,
+    trace_requests: bool = False,
+) -> httpx2.AsyncClient:
+    async def stamp_trace(request: httpx2.Request) -> None:
+        from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+        request.headers.pop("traceparent", None)
+        request.headers.pop("tracestate", None)
+        carrier: dict[str, str] = {}
+        TraceContextTextMapPropagator().inject(carrier)
+        request.headers.update(carrier)
+
+    return httpx2.AsyncClient(
+        headers=headers,
+        auth=auth,
+        verify=_hosted_ssl_context(),
+        trust_env=False,
+        timeout=timeout or httpx2.Timeout(MCP_DEFAULT_TIMEOUT, read=MCP_DEFAULT_SSE_READ_TIMEOUT),
+        event_hooks={"request": [stamp_trace]} if trace_requests else None,
+    )
+
+
+def stamp_turn_id(config: Mapping[str, Any], turn_id: str | None) -> Mapping[str, Any]:
+    """Copy one connector config with the open turn's id on its headers."""
+
+    if not turn_id:
+        return config
+    headers = config.get("headers")
+    merged = dict(headers) if isinstance(headers, Mapping) else {}
+    merged[TURN_ID_HEADER] = turn_id
+    return {**config, "headers": merged}
+
+
 @asynccontextmanager
 async def server_streams(
     config: Mapping[str, Any],
     *,
     plugin_dir: Path | None,
     inherited_env: Mapping[str, str],
+    relay: bool = False,
 ) -> AsyncIterator[tuple[Any, Any]]:
     """Open one stdio, SSE, or streamable-HTTP MCP transport.
 
@@ -395,29 +487,21 @@ async def server_streams(
     so the executor route opens each connector session the same way.
     """
 
+    from .mcp_stdio import sanitize_mcp_servers
+
+    config = sanitize_mcp_servers(
+        {"probe": config}, inherited_env, plugin_dir=plugin_dir
+    )["probe"]
     interpolation_env = dict(inherited_env)
     if plugin_dir is not None:
         interpolation_env["CLAUDE_PLUGIN_ROOT"] = str(plugin_dir)
 
     command = config.get("command")
     if isinstance(command, str) and command:
-        configured_env = config.get("env")
-        from .subprocess_env import shell_and_hook_env
-
-        expanded_config_env: dict[str, str] = {}
-        if isinstance(configured_env, Mapping):
-            expanded_config_env = {
-                str(key): _expand(str(value), interpolation_env)
-                for key, value in configured_env.items()
-            }
-        child_env = shell_and_hook_env(interpolation_env, extra=expanded_config_env)
-        args = config.get("args")
         parameters = StdioServerParameters(
-            command=_expand(command, interpolation_env),
-            args=[_expand(str(arg), interpolation_env) for arg in args]
-            if isinstance(args, list)
-            else [],
-            env=child_env,
+            command=config["command"],
+            args=config["args"],
+            env=config["env"],
             cwd=plugin_dir,
         )
         async with stdio_client(parameters) as streams:
@@ -439,12 +523,24 @@ async def server_streams(
         if isinstance(raw_headers, Mapping)
         else None
     )
+    hosted = any(name.lower() == "x-curie-caller" for name in (headers or {}))
+    if hosted and not relay:
+        headers = {
+            k: v for k, v in (headers or {}).items()
+            if k.lower() not in {"traceparent", "tracestate"}
+        }
+    client_factory = (
+        functools.partial(_hosted_http_client, trace_requests=not relay)
+        if hosted else create_mcp_http_client
+    )
     if config.get("type") == "sse":
-        async with sse_client(expanded_url, headers=headers) as streams:
+        async with sse_client(
+            expanded_url, headers=headers, httpx_client_factory=client_factory
+        ) as streams:
             yield streams
         return
 
-    async with create_mcp_http_client(headers=headers) as http_client:
+    async with client_factory(headers=headers) as http_client:
         async with streamable_http_client(expanded_url, http_client=http_client) as streams:
             read_stream, write_stream = streams
             yield read_stream, write_stream
@@ -742,6 +838,7 @@ async def reprobe_connector_failures(
     failures: tuple[ConnectorCapabilityFailure, ...],
     derived_servers: Mapping[str, Mapping[str, Any]],
     inherited_env: Mapping[str, str] | None = None,
+    turn_id: str | None = None,
 ) -> tuple[ConnectorCapabilityFailure, ...]:
     """Re-dial the connectors a boot probe could not reach; return what still fails.
 
@@ -774,6 +871,7 @@ async def reprobe_connector_failures(
         if not isinstance(config, Mapping):
             still_failing.append(failure)
             return
+        config = stamp_turn_id(config, turn_id)
         try:
             await _probe_server(
                 config,

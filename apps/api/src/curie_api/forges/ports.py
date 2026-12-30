@@ -9,7 +9,8 @@ contract suite under ``apps/api/tests/forges/contract``.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from typing import Protocol
+from datetime import datetime
+from typing import Protocol, runtime_checkable
 
 from curie_api.forges.capabilities import Operation, Support
 from curie_api.forges.types import (
@@ -19,6 +20,7 @@ from curie_api.forges.types import (
     Commit,
     Credential,
     CredentialScope,
+    EvidenceFile,
     FactoryPublication,
     FeedbackPage,
     MarkedComment,
@@ -32,7 +34,10 @@ from curie_api.forges.types import (
     RerunObserver,
     RerunRecord,
     ReviewFeedback,
+    SourceContent,
+    StoredEvidence,
     TicketLabels,
+    TrackerComment,
     TrackerIssueRef,
     UpsertResult,
 )
@@ -72,6 +77,64 @@ class MarkedComments(Protocol):
         ...
 
 
+class FactsComments(MarkedComments, Protocol):
+    """Optional label-scoped comments whose request attributes change in place."""
+
+    async def find_facts(self, target: ReplyTarget, prefix: str) -> MarkedComment | None: ...
+
+    async def upsert_facts(
+        self, target: ReplyTarget, *, prefix: str, marker: str, body: str
+    ) -> UpsertResult: ...
+
+
+class TrackerFacts(Protocol):
+    """Optional tracker capability for the advisory facts exchange (ADR 0280)."""
+
+    @property
+    def repository(self) -> RepositoryRef: ...
+
+    @property
+    def marked_comments(self) -> FactsComments: ...
+
+    async def read_comment(self, comment_id: int) -> TrackerComment: ...
+
+    async def facts_issue_is_plain(self, issue: TrackerIssueRef) -> bool: ...
+
+    async def facts_writer(self, comment: TrackerComment) -> Actor | None:
+        """A current writer, or None; an unreadable permission raises Unavailable."""
+        ...
+
+
+@runtime_checkable
+class RepositoryBound(Protocol):
+    """Optional tracker capability: whether the repository the tracker was
+    built for still answers to its bound immutable id, so a renamed
+    repository's reused name never receives or answers for it."""
+
+    async def repository_is_bound(self) -> bool: ...
+
+
+class DecisionTracker(Protocol):
+    """What factory work-item decisions need of an issue tracker (ADR 0299):
+    its marked comments, a fresh read of one reply and the bound check."""
+
+    @property
+    def kind(self) -> str: ...
+
+    @property
+    def host(self) -> str: ...
+
+    @property
+    def repository(self) -> RepositoryRef: ...
+
+    @property
+    def marked_comments(self) -> MarkedComments: ...
+
+    async def read_comment(self, comment_id: int) -> TrackerComment: ...
+
+    async def repository_is_bound(self) -> bool: ...
+
+
 class Tracker(Protocol):
     """Where work is marked and described (ADR 0197, "Two ports" item 1)."""
 
@@ -85,15 +148,31 @@ class Tracker(Protocol):
     def capabilities(self) -> Mapping[Operation, Support]: ...
 
     @property
+    def facts(self) -> TrackerFacts | None:
+        """Optional facts exchange; absent where FACTS_EXCHANGE is unsupported."""
+        ...
+
+    @property
     def marked_comments(self) -> MarkedComments:
         """Status comments on tracker issues (`ReplyTarget` kind ``issue``)."""
         ...
 
     async def poll_marked(
-        self, cursor: str | None, *, running: Sequence[TrackerIssueRef]
+        self,
+        cursor: str | None,
+        *,
+        running: Sequence[TrackerIssueRef],
+        answering: Sequence[TrackerIssueRef],
     ) -> NoticePage:
         """Every marking since ``cursor``, plus a cancellation for any ``running``
         issue whose marker is gone, and the cursor to poll from next.
+
+        ``answering`` names the issues whose WorkItem has an outstanding or
+        answered factory question. On each of them every new comment by a
+        person, with or without a mention, is a `Disposition.ANSWER` notice
+        whose ``occurred_at`` is the comment's creation time and whose
+        ``event_id`` identifies the comment; it is never also a mention.
+        Elsewhere only a comment that mentions the factory is a notice.
 
         A listing that cannot be read to its end raises `Unavailable` and
         yields no cursor, so the caller's stored cursor stays where it is.
@@ -118,9 +197,19 @@ class Tracker(Protocol):
         """The ticket as markdown for the sandbox. Nothing is stored."""
         ...
 
+    async def read_source_content(self, issue: TrackerIssueRef) -> SourceContent:
+        """The issue's own title and description now (ADR 0277 decision 4).
+
+        Read from the issue's fields alone, never from its comments, so the
+        content fingerprint a tracker result run holds survives any comment.
+        Gated as `Operation.READ_TICKET`. Nothing is stored.
+        """
+        ...
+
     async def ticket_labels(self, issue: TrackerIssueRef) -> TicketLabels:
         """The issue's current labels and component names; admission reads them
         for ``base:``, ``repo:`` and label conflicts (ADR 0197 identity 3).
+        When supported, the same read establishes whether this is an open issue.
         Nothing is stored."""
         ...
 
@@ -197,11 +286,28 @@ class CodeHost(Protocol):
         """A clone- or push-scoped credential with its origin and git header."""
         ...
 
+    async def current_installation_credential(self, repository: RepositoryRef) -> Credential:
+        """Optional: a platform write credential for the currently installed App.
+
+        Rediscover the installation on every call, including when a cached
+        token is usable. Refuse missing App authority instead of using an
+        operator token. Only GitHub currently supports App installations.
+        """
+        ...
+
     async def branch_head(self, repository: RepositoryRef, branch: str) -> str | None:
         """The branch's head commit, or None when the branch does not exist."""
         ...
 
     async def read_commit(self, repository: RepositoryRef, sha: str) -> Commit: ...
+
+    async def is_ancestor(self, repository: RepositoryRef, ancestor: str, descendant: str) -> bool:
+        """Whether ``ancestor`` is reachable from ``descendant`` through any parent.
+
+        Equal shas are true. False only when the forge answers that it is not;
+        `Unavailable` when the forge cannot answer, including a missing commit.
+        """
+        ...
 
     async def find_pull_request(
         self, repository: RepositoryRef, *, head_ref: str
@@ -227,6 +333,21 @@ class CodeHost(Protocol):
     async def update_pull_request(
         self, pull_request: PullRequestRef, *, title: str | None, body: str | None
     ) -> PullRequest: ...
+
+    async def retarget_pull_request(
+        self,
+        pull_request: PullRequestRef,
+        *,
+        base_ref: str,
+        expected_head_sha: str,
+    ) -> PullRequest:
+        """Change only an open pull request's target at the expected head.
+
+        Verify identity, source branch and head before and after the update.
+        An already matching target makes no write. Provider reads are optimistic
+        checks; the caller fences branch updates with Git's exact head lease.
+        """
+        ...
 
     async def list_factory_publications(
         self, repository: RepositoryRef
@@ -257,7 +378,7 @@ class CodeHost(Protocol):
         """Optional: check names the code host requires on ``branch`` before merge.
 
         GitHub unions ruleset contexts and branch protection contexts. Other
-        code hosts declare this unsupported. The factory does not apply labels
+        code hosts declare this unsupported. This read does not apply labels
         or start workflows to make a required check run.
         """
         ...
@@ -303,6 +424,36 @@ class CodeHost(Protocol):
 
     async def user_can_write(self, repository: RepositoryRef, actor: Actor) -> bool:
         """Optional: whether ``actor`` may write to ``repository``."""
+        ...
+
+    async def account_login(self, repository: RepositoryRef, account_id: str) -> str | None:
+        """Optional: the current login of the account with immutable id
+        ``account_id``, read now with ``repository``'s credential. None when the
+        host knows no such account or answers for another one (#5414)."""
+        ...
+
+    async def store_evidence(
+        self,
+        repository: RepositoryRef,
+        *,
+        key: str,
+        files: Sequence[EvidenceFile],
+        message: str,
+        stamp: datetime,
+    ) -> StoredEvidence:
+        """Optional: host ``files`` outside every branch under one ref named by
+        ``key``, creating or replacing it, and return each path's image URL at
+        the stored commit.
+
+        The same inputs give the same commit, so a replay moves nothing.
+        ``stamp`` dates the commit. Raises `Unsupported` where declared
+        unsupported; such a host writes nothing.
+        """
+        ...
+
+    async def delete_evidence(self, repository: RepositoryRef, *, key: str) -> bool:
+        """Optional: remove ``key``'s evidence ref; True when one was deleted,
+        False when none existed."""
         ...
 
 

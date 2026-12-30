@@ -1,0 +1,37 @@
+{{- define "curie.connectorProofSecretRef" -}}
+{{- $settings := dig "api" "connectorProofKeys" .purpose (dict) .root.Values.AsMap -}}
+{{- $managedName := printf "%s-connector-proof-%s" (include "curie.fullname" .root) .purpose -}}
+{{- $managed := not $settings.existingSecret -}}
+{{- $key := default "keyset.json" $settings.existingSecretKey -}}
+{{- if and $managed (ne $key "keyset.json") -}}
+{{- fail (printf "api.connectorProofKeys.%s.existingSecretKey requires an existingSecret" .purpose) -}}
+{{- end -}}
+{{- toJson (dict "name" (default $managedName $settings.existingSecret) "key" $key "managed" $managed) -}}
+{{- end -}}
+{{- if .Values.api.deploy }}
+{{- range $purpose := list "workload" "approval" }}
+{{- $ref := include "curie.connectorProofSecretRef" (dict "root" $ "purpose" $purpose) | fromJson }}
+{{- if $ref.managed }}
+{{- $name := $ref.name }}
+{{- $live := lookup "v1" "Secret" $.Release.Namespace $name }}
+{{- $data := get ($live | default dict) "data" | default dict }}
+{{- $keyset := get $data "keyset.json" }}
+{{- if $live }}
+  {{- $keyset = required (printf "Secret %s is missing keyset.json" $name) $keyset }}
+{{- else }}
+  {{- $keyset = dict "active_private_key_pem" (genPrivateKey "ed25519") "overlap_public_keys" (list) | mustToJson | b64enc }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "curie.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: api
+type: Opaque
+data:
+  keyset.json: {{ $keyset | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

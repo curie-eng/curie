@@ -19,6 +19,22 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   independent dispatcher/API key. Resolver identity and channel are derived
   from those credentials, never the request body. Do not add another auth
   scheme without an Accepted ADR.
+- **A console write must name the identity its cookie is live for.** Browser
+  tabs share one session cookie, so a sign-in in one tab swaps the credential
+  under a form open in another. `ExpectedPrincipalMiddleware`
+  (`expected_principal.py`), registered outside the identity fence, is the
+  one place that compares the console's percent-encoded
+  `X-Curie-Expected-Principal` (`<kind>:<subject>` as `GET /console/session`
+  returns it) with the live cookie row on every unsafe method, and refuses a
+  mismatch with 409 `expected_principal_mismatch` before the route runs. A
+  live cookie without the header is refused (409
+  `expected_principal_required`) only when the request carries
+  `Sec-Fetch-Mode`, i.e. a browser sent it: the CLI's owner client
+  authenticates with a copied cookie and `Origin` and must keep working. No
+  cookie, a dead cookie, the login-code exchange and the identity connect
+  confirm form pass through, and a foreign origin passes without a session
+  read so the route's own origin check still refuses it first. Do not repeat
+  this comparison per route.
 - **The `state` router authenticates differently, on purpose (ADR-0033, #410).**
   `require_state_access` (`routers/state.py`) accepts EITHER the platform key OR a
   scoped, path-`agent_id`-bound `state` token minted by the worker for the
@@ -28,7 +44,31 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   router keeps `require_api_key`; a scoped token is rejected everywhere
   else, including `/approvals/{id}/resolve`. Do not collapse the state router
   back onto `require_api_key`, and do not extend scoped-token acceptance to
-  another router without a new ADR.
+  another router without a new ADR. ADR 0287 decision 7 (#5801) amends ADR
+  0188 with one capability: the per turn memory write credential proposes
+  one learned rule per turn, in its own binding scope or the agent scope,
+  at `POST /agents/{agent_id}/state/_rules`, and a scoped sandbox credential
+  reads the accepted rules at `GET` on the same path. Both live on
+  `rules_router` (`memory_rule_channel.py`), included before `router`, which
+  answers 403 for another agent's validly signed credential. Accept, reject
+  and remove stay on the memory router, out of reach of every sandbox
+  credential. ADR 0311 adds a third narrow `sbx.` scope, `state.connector`
+  (carrying `connector`, `reg`, `gen`, and `cred` claims), for hosted
+  connectors: `require_state_access` isolates each connector strictly to its
+  own `connector:<name>` namespace stored under
+  `binding_scope = "@connector:<reg_id>"`, verifies
+  `HostedConnectorRegistration.state_token_generation` (incremented atomically
+  on bulk revoke and by database trigger whenever `admitted_agents` transitions
+  to `NULL`), checks Valkey single-credential revocation, and enforces
+  per-registration rate limits and the 16 MiB connector namespace cap. Agent
+  sandboxes (`state` and `state.app`) are refused 403 on `connector:*`, and
+  non-`@connector:%` `connector:*` rows are quarantined across all callers.
+  Tokens are minted or revoked administratively on `routers/agents.py`, or
+  self-refreshed by a registered hosted connector via
+  `POST /v1/connector-proofs/state-token` on `routers/connector_proofs.py`
+  (amending ADR 0297 so a registered peer bearer credential can mint 1-hour
+  `state.connector` tokens over verified HTTPS); `state.connector` tokens are
+  refused on `_rules` and every non-state router.
 - **The `channels` ingress router is the SECOND such exception (ADR-0096
   decision 3, #1459).** `POST /channels/turns` accepts EITHER the platform key
   OR a `chn` token (`channel_token.py`) scoped to the binding row named in the
@@ -91,7 +131,49 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   (`Tracker.read_ticket`; a GitHub issue with an App installation token
   freshly minted only for the recorded installation) and returns it as
   markdown with its link. It stores nothing.
-  State and other scoped credentials do not authorize it, and `wir`
+  The same capability authorizes exactly four sibling routes (ADR 0277,
+  #5586; #5785; ADR 0287, #5796; narrowed by #5803; ADR 0299, #6065), each
+  repeating the issue check before and after any tracker call.
+  `POST /work-items/completion-contract` answers the execution's completion
+  contract (`read_completion_contract`) with exactly `completion_contract`,
+  `execution`, `rule_proposal` and `scope_check`, and stores nothing: an
+  implementation request gets its ADR 0278 execution binding, and a publication recovery
+  request `publication_recovery` with no binding. A capability that does not
+  name its WorkItem's issue, a cancelled WorkItem and a request that can no
+  longer run are 409 `invalid_context`.
+  `POST /work-items/questions` posts the execution's numbered questions as one
+  marked comment on its own ticket (#5785). `POST /work-items/rule-proposal`
+  stores the execution's one learned rule candidate (`memory_rule_lifecycle`):
+  only a revision admitted from reviewer feedback, of an agent with
+  `memory_rule_proposals` on, on an open pull request lineage of a WorkItem
+  that is not cancelled, may propose, and only while its execution is the
+  live one the issue read route accepts (else 403 `rule_proposal_not_eligible`),
+  once per request (409 `rule_already_proposed`); a database failure is 503
+  `rule_proposal_unavailable` and never logs the text. The agent, repository scope,
+  source request, lineage and URL and the proposer come from the capability
+  and the stored request; the body is exactly `rule` and `reason`, read after
+  the capability, and no refusal or log line echoes it. The completion
+  contract's `rule_proposal` answers the same eligibility, and its 409
+  refusals carry `rule_proposal: false`. `POST /work-items/scope` (ADR 0299)
+  classifies the execution's proposed patch against its admitted base and the
+  workflow's effective autonomy level, answering `proceed` or one outstanding
+  work-item decision (`factory_decisions.propose_scope`); a request whose
+  WorkItem was not admitted by a scheduled source is 409 `not_governed` and
+  never consults the policy, and `scope_check` is true only for a governed
+  request. Every terminal
+  lineage write (the `crud/lineages.py` writers and the worker's
+  `PostgresPublicationStore.mark_lineage_terminal`) settles that lineage's
+  candidates in its own transaction through the one shared
+  `curie_internal.memory_rules.settle_lineage_candidates`, and the lineage
+  reconciler's pass settles any terminal lineage still holding a candidate
+  (one an older replica recorded during a rolling upgrade). Every API process
+  also runs that sweep as its own task (`start_rule_settlement`), whatever
+  `CURIE_WORK_ITEM_RECONCILER_ENABLED`, the factory or the forge pass interval
+  say; `memory_rule_settlement_interval_s` has no off value. Every proposal and
+  settlement holds the agent row `FOR KEY SHARE` (or, on the publication
+  advance, the WorkItem row) before its request and lineage locks, the order
+  agent deletion takes; settlement itself never locks the agent row.
+  State and other scoped credentials do not authorize these routes, and `wir`
   authorizes no other route.
 - **Channel read is a scoped credential exception (ADR 0100, #2877).**
   `POST /channel-read` accepts only the API issued `chr` capability in
@@ -108,7 +190,7 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   stored bundle manifest, cached by digest), the binding and provider membership.
   Authorization is surface neutral; a kind is readable only through a
   `channel_read/readers.py` reader that advertises `history-read`, and Slack
-  reads live only in `channel_read/slack_reads.py`. A turn may spend
+  reads live only in `packages/channel-gateway/src/curie_channel_gateway/slack/reads.py`. A turn may spend
   8 pages, a window is at most 7 days, and `limit` defaults to 50 with a 100
   maximum. Refusals are named `channel_read.*` codes; a 429 carries
   `Retry-After`. It stores no message body. State, issue read
@@ -122,7 +204,7 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   download or edit, charges one page per successful operation, and edits only
   a table cell a read recorded in the same logical turn
   (`channel_read/canvas_sections.py`). Slack canvas calls live only in
-  `channel_read/slack_canvas.py`. Each edit is written to
+  `packages/channel-gateway/src/curie_channel_gateway/slack/canvas.py`. Each edit is written to
   `channel_canvas_edits` (attempted, then applied or failed; an unconfirmed
   outcome stays attempted) before and after the Slack call. Retrieved canvas
   content is not stored.
@@ -172,7 +254,11 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   bundle attachment onto a version an active deployment already references,
   and the `approval_routes` write. It checks presence of a binding, not its
   validity -- the worker keeps the validity backstop. Do not duplicate this
-  check per entry point.
+  check per entry point. Eval triggers are explicitly exempt (#2447):
+  `POST /evals/trigger` boots a bundle for grading without a deployment and
+  does not run this check, because an eval is non-interactive, so an
+  escalation there leaves nobody waiting; the worker's request-time escalation
+  stays as the backstop.
 - **Observability endpoints are read-only proxies, not new stores.** The
   `/observability/metrics/*` endpoints compute aggregates from Langfuse's
   public API (`metrics.py` + `langfuse.py`); the runner-pod-log endpoint
@@ -181,8 +267,8 @@ worker, Postgres, RustFS/S3, Langfuse, and GitHub.
   and the cluster are the source of truth.
 - **The `/observability/runners/.../logs` endpoint has three distinct error
   states by design**: 503 when no kubeconfig is configured, 404 when the pod
-  is gone, 502 for any other cluster error. The UI renders each differently
-  (`apps/ui/CLAUDE.md`); do not collapse these into a single error shape.
+  is gone, 502 for any other cluster error. Callers tell them apart; do not
+  collapse these into a single error shape.
 
 ## Migrations: never develop against the shared compose DB
 
@@ -200,8 +286,19 @@ compose DB once your revision is merged to main.
 
 `Settings` (`config.py`, env-driven) covers the Postgres DSN, the bundle
 store (RustFS/S3 endpoint + bucket), the Langfuse public API base + keys, the
-GitHub webhook secret, `api_key`, `kube_config_path` (empty = no cluster
+Langfuse read API generation (`LANGFUSE_API_VERSION`: `v3`, the default, calls the
+legacy traces/observations/metrics endpoints the compose and chart pin serve;
+`v4` calls Observations API v2 and Metrics API v2, the only read path on
+Langfuse Cloud from 2026-11-16), the GitHub webhook secret, `api_key`, `kube_config_path` (empty = no cluster
 configured, the 503 case above), and `metrics_default_window_hours`.
+The `db_*`, `valkey_socket_*` and `identity_fence_acquire_timeout_seconds`
+settings bound the database and Valkey waits that can hold an API connection
+(#5995); `db.py` applies them to the main and liveness pools and
+`db_pool_watch.py` turns main pool starvation into `/ready` and `/health`
+answers, the restart backstop for a quarantined identity write lease, which
+no bound releases. The API needs a direct or session mode Postgres
+connection; a transaction mode pooler is not supported. The operator reference is
+`docs/operations.md`, "API database pool bounds".
 
 ## Verify
 

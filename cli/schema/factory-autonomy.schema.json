@@ -1,0 +1,386 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.curietech.ai/cli/factory-autonomy/v1.json",
+  "title": "curie <tier> factory-autonomy --json",
+  "description": "One factory's autonomy policy (ADR 0299): the read, a dry run (the request it would send and the current policy, nothing written), an accepted write (changed is false when nothing moved), or a stale write refused with 409 policy_version_conflict. The conflict branch is emitted on stdout and the process exits 5, the shared Conflict exit class, distinct from the failure class 1, so a caller can reread and retry with the printed command.",
+  "$defs": {
+    "level": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4
+    },
+    "actor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "login": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "login"
+      ]
+    },
+    "override": {
+      "oneOf": [
+        {
+          "const": "inherit"
+        },
+        {
+          "$ref": "#/$defs/level"
+        }
+      ]
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The factory's whole policy as the platform API answered it (GET /agents/{id}/factory-autonomy). Send version back as --expected-version.",
+      "properties": {
+        "version": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "default": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "level": {
+              "$ref": "#/$defs/level"
+            },
+            "updated_by": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/actor"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "updated_at": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "level",
+            "updated_by",
+            "updated_at"
+          ]
+        },
+        "workflows": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "repository": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {
+                    "type": "string"
+                  },
+                  "host": {
+                    "type": "string"
+                  },
+                  "project_id": {
+                    "type": "string"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "host",
+                  "project_id",
+                  "path"
+                ]
+              },
+              "workflow_id": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "override": {
+                "$ref": "#/$defs/override"
+              },
+              "effective": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "level": {
+                    "$ref": "#/$defs/level"
+                  },
+                  "source": {
+                    "enum": [
+                      "default",
+                      "override"
+                    ]
+                  }
+                },
+                "required": [
+                  "level",
+                  "source"
+                ]
+              },
+              "enrolled_at": {
+                "type": "string"
+              },
+              "updated_by": {
+                "$ref": "#/$defs/actor"
+              },
+              "updated_at": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "repository",
+              "workflow_id",
+              "override",
+              "effective",
+              "enrolled_at",
+              "updated_by",
+              "updated_at"
+            ]
+          }
+        },
+        "levels": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "level": {
+                "$ref": "#/$defs/level"
+              },
+              "name": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "level",
+              "name",
+              "description"
+            ]
+          }
+        },
+        "always_ask": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "default",
+        "workflows",
+        "levels",
+        "always_ask"
+      ]
+    },
+    "request": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The request this invocation sent, or would send under --dry-run.",
+      "properties": {
+        "method": {
+          "enum": [
+            "PUT",
+            "POST"
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "body": {
+          "type": "object"
+        }
+      },
+      "required": [
+        "method",
+        "path",
+        "body"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "action": {
+          "const": "read"
+        },
+        "changed": {
+          "const": false
+        },
+        "policy": {
+          "$ref": "#/$defs/policy"
+        }
+      },
+      "required": [
+        "agent_id",
+        "action",
+        "changed",
+        "policy"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "const": true
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "read",
+            "set_default",
+            "set_override",
+            "enroll"
+          ]
+        },
+        "request": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/request"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "policy": {
+          "$ref": "#/$defs/policy"
+        }
+      },
+      "required": [
+        "dry_run",
+        "plan",
+        "agent_id",
+        "action",
+        "request",
+        "policy"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "set_default",
+            "set_override",
+            "enroll"
+          ]
+        },
+        "changed": {
+          "type": "boolean"
+        },
+        "request": {
+          "$ref": "#/$defs/request"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy"
+        }
+      },
+      "required": [
+        "agent_id",
+        "action",
+        "changed",
+        "request",
+        "policy"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "type": "string"
+        },
+        "action": {
+          "enum": [
+            "set_default",
+            "set_override"
+          ]
+        },
+        "conflict": {
+          "const": true
+        },
+        "code": {
+          "const": "policy_version_conflict"
+        },
+        "exit_code": {
+          "const": 5
+        },
+        "expected_version": {
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "current_version": {
+          "type": "integer"
+        },
+        "current_value": {
+          "description": "The targeted setting now: the default level, or the workflow's override (null when that workflow is no longer enrolled).",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/override"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retry": {
+          "type": "string",
+          "description": "The same change against the current version."
+        },
+        "request": {
+          "$ref": "#/$defs/request"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy"
+        }
+      },
+      "required": [
+        "agent_id",
+        "action",
+        "conflict",
+        "code",
+        "exit_code",
+        "expected_version",
+        "current_version",
+        "current_value",
+        "retry",
+        "request",
+        "policy"
+      ]
+    }
+  ]
+}

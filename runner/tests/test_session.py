@@ -25,6 +25,7 @@ from claude_agent_sdk.types import RateLimitInfo
 from curie_runner import RunTracer, SideEffectClassifier, build_options, create_app
 from curie_runner import session as session_module
 from curie_runner.adapter import ClaudeAgentSession, McpServerReconnector
+from curie_runner.approval import PolicyApprovalLedger
 from curie_runner.fake import FakeModelSession, approval_turn, default_turn
 from curie_runner.history import (
     HarnessReplayState,
@@ -95,6 +96,9 @@ class _ProviderStallSession:
 
     async def close(self) -> None:
         self.release.set()
+
+    async def abort(self) -> None:
+        await self.close()
 
 
 class _ToolStallSession(_ProviderStallSession):
@@ -220,7 +224,7 @@ class _FirstBlockedTranscriptStore(_RecordingTranscriptStore):
 
 class _ReplayExportSession(FakeModelSession):
     def __init__(self, mode: str) -> None:
-        super().__init__(default_turn)
+        super().__init__(_connector_turn)
         self.mode = mode
 
     async def export_replay_state(self) -> HarnessReplayState:
@@ -237,7 +241,8 @@ def _runner_with_history(
     tracer: RunTracer | None = None,
     session: FakeModelSession | None = None,
 ) -> tuple[SessionRunner, FakeModelSession]:
-    fake = session or FakeModelSession(script_factory)
+    ledger = PolicyApprovalLedger()
+    fake = session or FakeModelSession(script_factory, policy_approval_ledger=ledger)
     return (
         SessionRunner(
             max_usd_per_day=None,
@@ -249,6 +254,7 @@ def _runner_with_history(
             trace_name="history-test",
             session_id="session-PLACEHOLDER",
             history_store=store,
+            policy_approval_ledger=ledger,
         ),
         fake,
     )
@@ -745,7 +751,7 @@ def test_optional_replay_export_failure_still_appends_portable_history(
     assert all("private replay token-PLACEHOLDER" not in message for message in messages)
 
 
-def test_persistence_stage_timeout_is_bounded_and_loss_stays_sticky(
+def test_persistence_stage_timeout_is_bounded_and_the_record_is_retried(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert session_module._HISTORY_PERSISTENCE_BUDGET_SECONDS == 15.0
@@ -778,12 +784,14 @@ def test_persistence_stage_timeout_is_bounded_and_loss_stays_sticky(
     first, second = anyio.run(go)
     assert first[-1].status is SessionStatus.DONE
     assert second[-1].status is SessionStatus.DONE
-    assert [record.user for record in store.turns] == ["second"]
+    # #5366: the timed-out append may have landed, but its record_id makes a
+    # retry safe, so it is deferred and lands ahead of the next turn's record.
+    assert [record.user for record in store.turns] == ["first", "second"]
     assert runner.turn_active is False
-    assert runner.history_durable is False
+    assert runner.history_durable is True
 
 
-def test_cancellation_during_persistence_marks_loss_without_a_terminal(caplog) -> None:
+def test_cancellation_during_persistence_keeps_the_record_without_a_terminal(caplog) -> None:
     store = _FirstBlockedTranscriptStore()
     runner, fake = _runner_with_history(store)
     first_lines: list[str] = []
@@ -822,10 +830,12 @@ def test_cancellation_during_persistence_marks_loss_without_a_terminal(caplog) -
     assert not any(isinstance(event, Final) for event in first)
     assert second[-1].status is SessionStatus.DONE
     assert sum("turn end" in record.getMessage() for record in caplog.records) == 1
-    assert [record.user for record in store.turns] == ["second"]
+    # #5366: an append cancelled after its request was sent is deferred, not
+    # lost (its record_id makes the retry safe), and lands in turn order.
+    assert [record.user for record in store.turns] == ["first", "second"]
     assert fake.interrupts == 0
     assert runner.turn_active is False
-    assert runner.history_durable is False
+    assert runner.history_durable is True
 
 
 def test_first_resumed_turn_records_cache_read_metric_once(monkeypatch) -> None:
@@ -2024,6 +2034,46 @@ def test_key_limit_403_ends_credit_exhausted_not_credential_rejected() -> None:
     assert runner.status == SessionStatus.CLASSIFIED_FAILURE
 
 
+# Observed 2026-10-29. An OpenRouter workspace daily budget refusal is HTTP 403,
+# and the SDK reports error="authentication_failed" (#5163).
+_OPENROUTER_WORKSPACE_BUDGET_403 = (
+    'API Error: 403 {"error":{"message":"Workspace daily budget of $20.00 exceeded. '
+    'Contact your org admin. $20.08 of $20.00 used; resets 2026-10-30T00:00:00.000Z.",'
+    '"code":403}}'
+)
+
+
+def test_workspace_budget_403_ends_credit_exhausted_not_credential_rejected() -> None:
+    script = [
+        AssistantMessage(
+            content=[TextBlock(text=_OPENROUTER_WORKSPACE_BUDGET_403)],
+            model="<synthetic>",
+            error="authentication_failed",
+        ),
+        ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=True,
+            num_turns=1,
+            session_id="s",
+            result=_OPENROUTER_WORKSPACE_BUDGET_403,
+        ),
+    ]
+    runner, _ = _runner(lambda: script)
+    events = _drain(runner, Event(type="message", text="go", user="U", ts="1"))
+
+    errors = [e for e in events if e.type == "error"]
+    classifications = [e.classification for e in errors]
+    assert "model-credential-rejected" not in classifications
+    # The worker maps the last ErrorEvent before the Final.
+    assert errors[-1].classification == "model-credit-exhausted"
+    assert "Workspace daily budget" in errors[0].message
+    assert events[-1].type == "final"
+    assert events[-1].status == SessionStatus.CLASSIFIED_FAILURE
+    assert runner.status == SessionStatus.CLASSIFIED_FAILURE
+
+
 def test_no_auth_credentials_401_still_fails_fast_as_credential_rejected() -> None:
     sentinel = "SHOULD-NOT-APPEAR-AFTER-AUTH-FAIL"
     script = [
@@ -2413,6 +2463,55 @@ def test_abandoned_stream_interrupts_the_sdk() -> None:
     assert fake.interrupts >= 1
 
 
+@pytest.mark.parametrize("cancel_cleanup", [False, True])
+def test_abandoned_tool_stream_bounds_a_hung_interrupt(cancel_cleanup: bool) -> None:
+    class HungInterrupt(_ToolStallSession):
+        closed = False
+
+        async def interrupt(self) -> None:
+            self.interrupts += 1
+            self.entered.set()
+            await anyio.sleep_forever()
+
+        async def close(self) -> None:
+            self.closed = True
+            self.release.set()
+
+    async def go() -> None:
+        fake = HungInterrupt(anyio.Event(), anyio.Event())
+        runner = SessionRunner(
+            session_factory=lambda: fake,
+            ceiling=0,
+            max_usd_per_day=None,
+            tracer=RunTracer(None),
+            classifier=SideEffectClassifier(),
+            trace_name="cleanup",
+            held_secrets=frozenset(),
+            cleanup_timeout_s=0.05,
+        )
+        await runner.start()
+        gen = runner.run_turn(Event(type="message", text="read", user="U", ts="1"))
+        async for line in gen:
+            if any(event.type == "tool_note" for event in parse_ndjson(line)):
+                break
+        assert runner.turn_active
+        with anyio.fail_after(1):
+            if cancel_cleanup:
+                close = asyncio.create_task(gen.aclose())
+                await fake.entered.wait()
+                close.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await close
+            else:
+                await gen.aclose()
+        assert fake.closed
+        assert not runner.turn_active
+        assert not runner.ready
+        assert not runner.history_durable
+
+    anyio.run(go)
+
+
 def test_cross_task_abandon_does_not_wedge_turn_lock() -> None:
     # Client-disconnect mid-stream (#679): the server drives run_turn and, when
     # response.write() raises on disconnect, the suspended generator is finalized
@@ -2549,10 +2648,30 @@ def _connector_failure() -> ConnectorCapabilityFailure:
     )
 
 
+def _connector_turn() -> list:
+    """The default turn, but its tool call goes to the declared connector.
+
+    The connector notice leads only a reply whose turn called a tool of an
+    unavailable connector (#5986), so these connector tests make that call.
+    """
+
+    from claude_agent_sdk import TextBlock, ToolUseBlock
+    from curie_runner.fake import _assistant, _result, _tool_result
+
+    usage = {"input_tokens": 20, "output_tokens": 8}
+    return [
+        _assistant(TextBlock(text="Looking into it")),
+        _assistant(ToolUseBlock(id="t1", name="mcp__github__search", input={})),
+        _tool_result("t1", "unavailable"),
+        _assistant(TextBlock(text="all done"), usage=usage),
+        _result(text="all done", usage=usage),
+    ]
+
+
 def _connector_runner(
     tracer: RunTracer | None = None, **kwargs
 ) -> tuple[SessionRunner, FakeModelSession]:
-    fake = FakeModelSession(default_turn)
+    fake = FakeModelSession(_connector_turn)
     runner = SessionRunner(
         max_usd_per_day=None,
         held_secrets=frozenset(),
@@ -2683,7 +2802,7 @@ class _ReconnectingFakeSession(FakeModelSession):
     """A fake session that also answers the MCP reconnector protocol."""
 
     def __init__(self, answers: list[bool]) -> None:
-        super().__init__(default_turn)
+        super().__init__(_connector_turn)
         self.answers = answers
         self.ensured: list[str] = []
 
@@ -2926,16 +3045,16 @@ def test_steer_during_connector_recovery_is_refused_and_original_goes_first() ->
 def test_slow_session_confirmation_is_not_cancelled_by_the_budget(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.03)
     completed: list[str] = []
 
     class _SlowConfirmSession(FakeModelSession):
         async def ensure_mcp_server(self, name: str) -> bool:
-            await anyio.sleep(0.3)
+            await anyio.sleep(0.07)
             completed.append(name)
             return True
 
-    session = _SlowConfirmSession(default_turn)
+    session = _SlowConfirmSession(_connector_turn)
     availability = ConnectorAvailability()
 
     async def recovered(_failures):
@@ -2964,7 +3083,7 @@ def test_slow_session_confirmation_is_not_cancelled_by_the_budget(
 def test_connector_recovery_over_budget_keeps_failure_and_runs_the_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.05)
+    monkeypatch.setattr(session_module, "_CONNECTOR_RECOVERY_BUDGET_SECONDS", 0.03)
     availability = ConnectorAvailability()
 
     async def slow(_failures):
@@ -3170,3 +3289,75 @@ def test_batched_reviewer_credit_refusal_cannot_replace_the_usage_limit_remedy()
     assert events[-1].status is SessionStatus.CLASSIFIED_FAILURE
     assert fake.interrupts >= 1
     assert all(sentinel not in getattr(event, "text", "") for event in events)
+
+
+def test_status_retains_abandoned_side_effect_until_the_next_turn() -> None:
+    scripts = iter((default_turn(), [m for m in default_turn() if isinstance(m, ResultMessage)]))
+
+    async def go() -> None:
+        runner, _fake = _runner(lambda: next(scripts))
+        async with TestClient(TestServer(create_app(runner))) as client:
+            await runner.start()
+            stream = runner.run_turn(Event(type="message", text="mutate", user="U", ts="1"))
+            async for line in stream:
+                if any(frame.type == "side_effect_flag" for frame in parse_ndjson(line)):
+                    break
+            assert (await (await client.get("/v1/status")).json())["side_effect_emitted"] is True
+            await stream.aclose()
+            status = await (await client.get("/v1/status")).json()
+            assert status["turn_active"] is False
+            assert status["side_effect_emitted"] is True
+            async for _line in runner.run_turn(
+                Event(type="message", text="clean", user="U", ts="2")
+            ):
+                pass
+            assert (await (await client.get("/v1/status")).json())["side_effect_emitted"] is False
+
+    anyio.run(go)
+
+
+def test_run_turn_skips_ndjson_reparse_for_text_deltas_and_preserves_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parsed_types: list[str] = []
+    real_parse = session_module.parse_ndjson_line
+
+    def spying_parse(line: str) -> object:
+        frame = real_parse(line)
+        parsed_types.append(frame.type)
+        return frame
+
+    monkeypatch.setattr(session_module, "parse_ndjson_line", spying_parse)
+    script = [
+        AssistantMessage(
+            content=[
+                TextBlock(text='mentioning "type":"final" inside delta text'),
+                ToolUseBlock(id="tu1", name="Bash", input={"command": "echo ok"}),
+            ],
+            model="m",
+        ),
+        UserMessage(content=[ToolResultBlock(tool_use_id="tu1", content="ok")]),
+        AssistantMessage(content=[TextBlock(text="all done")], model="m"),
+        ResultMessage(
+            subtype="success",
+            duration_ms=1,
+            duration_api_ms=1,
+            is_error=False,
+            num_turns=2,
+            session_id="s",
+            result="all done",
+        ),
+    ]
+    runner, _fake = _runner(lambda: script)
+    events = _drain(runner, Event(type="message", text="go", user="U", ts="1"))
+    assert any(event.type == "text_delta" for event in events)
+    assert any(event.type == "tool_note" for event in events)
+    assert any(event.type == "side_effect_flag" for event in events)
+    assert events[-1].type == "final"
+    assert events[-1].status is SessionStatus.DONE
+    assert runner.side_effect_emitted is True
+    assert "text_delta" not in parsed_types
+    assert "tool_note" not in parsed_types
+    assert parsed_types == [
+        event.type for event in events if event.type in ("side_effect_flag", "final")
+    ]

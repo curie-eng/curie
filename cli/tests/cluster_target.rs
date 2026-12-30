@@ -6,6 +6,7 @@
 //! Neither path needs a cluster or backing service.
 
 use std::collections::BTreeSet;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -64,6 +65,10 @@ fn cluster_cases() -> Vec<ClusterCase> {
             args: &["observability", "--dry-run"],
         },
         ClusterCase {
+            name: "access",
+            args: &["access", "--dry-run"],
+        },
+        ClusterCase {
             name: "comms",
             args: &["comms", "--slack", "--disconnect", "--dry-run"],
         },
@@ -110,6 +115,14 @@ fn cluster_cases() -> Vec<ClusterCase> {
             args: &["publication-policy", "acme-bot", "--dry-run"],
         },
         ClusterCase {
+            name: "factory-progress",
+            args: &["factory-progress", "acme-bot", "--dry-run"],
+        },
+        ClusterCase {
+            name: "factory-autonomy",
+            args: &["factory-autonomy", "--agent", "acme-bot", "--dry-run"],
+        },
+        ClusterCase {
             name: "surfaces",
             args: &["surfaces", "acme-bot", "--dry-run"],
         },
@@ -130,6 +143,22 @@ fn cluster_cases() -> Vec<ClusterCase> {
         ClusterCase {
             name: "access-policy",
             args: &["access-policy", "acme-bot", "--dry-run"],
+        },
+        ClusterCase {
+            name: "identity-authority",
+            args: &["identity-authority", "list", "--dry-run"],
+        },
+        ClusterCase {
+            name: "role-filter",
+            args: &[
+                "role-filter",
+                "list",
+                "--tenant",
+                "00000000-0000-0000-0000-000000000001",
+                "--agent",
+                "00000000-0000-0000-0000-000000000002",
+                "--dry-run",
+            ],
         },
         ClusterCase {
             name: "directory",
@@ -172,6 +201,52 @@ fn cluster_cases() -> Vec<ClusterCase> {
         ClusterCase {
             name: "memory",
             args: &["memory", "acme-bot", "--dry-run"],
+        },
+        ClusterCase {
+            name: "subscription",
+            args: &[
+                "subscription",
+                "status",
+                "--session-file",
+                "session",
+                "--dry-run",
+            ],
+        },
+        ClusterCase {
+            name: "coding-instructions",
+            args: &[
+                "coding-instructions",
+                "get",
+                "--session-file",
+                "session",
+                "--dry-run",
+            ],
+        },
+        ClusterCase {
+            name: "coding-instructions",
+            args: &[
+                "coding-instructions",
+                "set",
+                "--session-file",
+                "session",
+                "--file",
+                "instructions",
+                "--expected-revision",
+                "0",
+                "--dry-run",
+            ],
+        },
+        ClusterCase {
+            name: "coding-instructions",
+            args: &[
+                "coding-instructions",
+                "clear",
+                "--session-file",
+                "session",
+                "--expected-revision",
+                "0",
+                "--dry-run",
+            ],
         },
         ClusterCase {
             name: "approvals",
@@ -227,6 +302,10 @@ fn cluster_cases() -> Vec<ClusterCase> {
                 "88888888-8888-4888-8888-888888888888",
                 "99999999-9999-4999-8999-999999999999",
             ],
+        },
+        ClusterCase {
+            name: "coworker-teams",
+            args: &["coworker-teams", "backfill", "--dry-run"],
         },
     ]
 }
@@ -331,7 +410,7 @@ fn coverage_inventory_names_every_cluster_verb() {
     let covered_names: BTreeSet<&str> = cluster_cases().iter().map(|case| case.name).collect();
 
     assert_eq!(covered_names, manifest_names);
-    assert_eq!(covered_names.len(), 38);
+    assert_eq!(covered_names.len(), 46);
 }
 
 #[test]
@@ -493,6 +572,14 @@ fn connection_backed_verbs_discover_the_file_target() {
             "publication-policy",
             &["cluster", "publication-policy", "acme-bot"],
         ),
+        (
+            "factory-progress",
+            &["cluster", "factory-progress", "acme-bot"],
+        ),
+        (
+            "factory-autonomy",
+            &["cluster", "factory-autonomy", "--agent", "acme-bot"],
+        ),
         ("surfaces", &["cluster", "surfaces", "acme-bot"]),
         (
             "callers",
@@ -589,6 +676,36 @@ fn nested_observability_uses_the_file_target() {
     write_installation(dir.path(), FILE_NAMESPACE, FILE_RELEASE);
     let output = run(dir.path(), &["cluster", "observability", "--dry-run"], &[]);
     assert_success_target(&output, FILE_NAMESPACE, FILE_RELEASE);
+}
+
+#[test]
+fn coding_instructions_leaves_use_the_file_target() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_installation(dir.path(), FILE_NAMESPACE, FILE_RELEASE);
+    let session = dir.path().join("session");
+    std::fs::write(&session, "example-session-cookie").expect("write session");
+    std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600))
+        .expect("make session private");
+    std::fs::write(dir.path().join("instructions"), "").expect("write instructions");
+
+    for case in cluster_cases()
+        .into_iter()
+        .filter(|case| case.name == "coding-instructions")
+    {
+        let mut args = vec!["cluster"];
+        args.extend_from_slice(case.args);
+        let output = run(dir.path(), &args, &[]);
+        assert_success_target(&output, FILE_NAMESPACE, FILE_RELEASE);
+        assert_eq!(
+            target_diagnostics(&output),
+            vec![target_note(
+                FILE_NAMESPACE,
+                "curie.yaml",
+                FILE_RELEASE,
+                "curie.yaml"
+            )]
+        );
+    }
 }
 
 #[test]

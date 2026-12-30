@@ -772,6 +772,36 @@ def test_the_enqueued_handle_takes_kind_endpoint_and_adapter_from_the_row(
     assert turn.reply_handle.adapter == EMAIL_ADAPTER == row["adapter"]
 
 
+def test_a_turn_without_http_identity_keeps_the_previous_receipt_fields(
+    channels_client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    valkey: redis.Redis,
+    runs_stream: str,
+) -> None:
+    """A channel-token turn with no receiver proof returns the old receipt."""
+
+    _bind(
+        channels_client,
+        auth_headers,
+        name="receipt-fields-agent",
+        channel=_email_channel("receipt@example.test"),
+    )
+    token = _mint(channels_client, auth_headers, kind="email", address="receipt@example.test")
+    body = _turn("email", "receipt@example.test")
+    first = _post_turn(channels_client, token, body)
+    assert first.status_code == 200, first.text
+    assert set(first.json()) == {"event_id", "stream_id", "duplicate"}
+    assert first.json()["duplicate"] is False
+    again = _post_turn(channels_client, token, body)
+    assert again.status_code == 200, again.text
+    assert set(again.json()) == {"event_id", "stream_id", "duplicate"}
+    assert again.json()["duplicate"] is True
+    assert again.json()["event_id"] == first.json()["event_id"]
+    assert again.json()["stream_id"] == first.json()["stream_id"]
+    assert valkey.xlen(runs_stream) == 1
+
+
 def test_channel_ingress_injects_traceparent_adjacent_to_unchanged_payload(
     channels_client: TestClient,
     auth_headers: dict[str, str],
@@ -1365,7 +1395,7 @@ def test_a_rebind_landing_after_verification_is_still_caught_at_the_enqueue(
 
 
 def _other_routes() -> list[tuple[str, str]]:
-    """Every registered route that is NOT the channel ingress, enumerated from
+    """Protected routes outside the channel ingress, enumerated from
     the app's own route table so a router added tomorrow is covered without
     anyone remembering to extend a list.
 
@@ -1393,9 +1423,16 @@ def _other_routes() -> list[tuple[str, str]]:
         # the state cookie and the IdP's authorization code are the credential.
         "/console/oidc/login",
         "/console/oidc/callback",
+        # The login screen reads which methods exist before a session does.
+        # The route does not consult X-API-Key, so a channel token is ignored
+        # rather than accepted.
+        "/console/sign-in-methods",
         # Logout takes no credential beyond the session cookie it revokes, and
         # always answers 204 so it is not an oracle for which tokens are live.
         "/console/logout",
+        # ADR 0297 publishes these keysets for unauthenticated receivers.
+        "/.well-known/curie/workload/jwks.json",
+        "/.well-known/curie/approval/jwks.json",
     }
     routes: list[tuple[str, str]] = []
     for route in _walk(create_app().routes):
@@ -1478,8 +1515,60 @@ def test_a_channel_token_is_refused_on_every_other_router(
         # sweep and requires its independently scoped browser proof.
         assert resp.status_code == 400, resp.text
         assert resp.json()["detail"] == "invalid or expired account connection"
+    elif (method, path) in {
+        ("POST", "/v1/connector-proofs/exchange"),
+        ("POST", "/v1/connector-proofs/approval-redemption"),
+        ("POST", "/v1/connector-proofs/approval-withdrawal"),
+        ("POST", "/v1/connector-proofs/approval-grant-status"),
+        ("POST", "/v1/connector-proofs/peer-exchange"),
+        ("POST", "/v1/connector-proofs/state-token"),
+    }:
+        # Proxy-authenticated proof routes (ADR 0297), served on the internal
+        # HTTPS listener only; plain HTTP refuses before auth, and HTTPS still
+        # refuses a channel token with 401: only a signed proxy assertion
+        # authenticates there, never X-API-Key.
+        assert resp.status_code == 403, resp.text
+        assert resp.json()["detail"] == "https_required"
+        https_resp = channels_client.request(method, f"https://testserver{concrete}", **kwargs)
+        assert https_resp.status_code == 401, https_resp.text
     else:
         assert resp.status_code == 401, resp.text
+
+
+def test_sign_in_methods_ignores_a_channel_token(
+    channels_client: TestClient,
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """The login screen reads this before a session exists.
+
+    A channel token is not a credential here. The route answers the same way
+    it answers with no header, which is why the sweep excludes it instead of
+    expecting 401.
+    """
+
+    agent_id = _bind(
+        channels_client,
+        auth_headers,
+        name=f"methods-{uuid.uuid4().hex[:8]}",
+        channel=_email_channel(f"methods-{uuid.uuid4().hex[:8]}@example.test"),
+    )
+    row = _binding_row(agent_id)
+    token = mint(
+        get_settings().api_key,
+        channel_id=str(row["id"]),
+        generation=row["generation"],
+        scope=CHANNEL_ENQUEUE_SCOPE,
+        exp=FAR_FUTURE,
+    )
+
+    anonymous = channels_client.get("/console/sign-in-methods")
+    presented = channels_client.get("/console/sign-in-methods", headers={"X-API-Key": token})
+
+    assert ("GET", "/console/sign-in-methods") not in _other_routes()
+    assert anonymous.status_code == 200, anonymous.text
+    assert presented.status_code == 200, presented.text
+    assert presented.json() == anonymous.json() == {"oidc": False}
 
 
 # --- the token dies with the binding it names ---------------------------------
@@ -1681,6 +1770,7 @@ def test_a_route_less_binding_is_legal_at_rest_and_unmintable(
                 "address": address,
                 "adapter": read_adapter,
                 "allowed_callers": None,
+                "allowed_approvers": None,
                 "trigger_label": None,
             }
         ]
@@ -1822,6 +1912,7 @@ def test_the_builtin_cluster_message_adapter_is_reserved_on_every_binding_write(
             "address": "ordinary@example.test",
             "adapter": EMAIL_ADAPTER,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -1859,6 +1950,7 @@ def test_a_valid_route_stores_the_endpoint_and_reads_back_only_the_identity(
             "address": "routed@example.test",
             "adapter": EMAIL_ADAPTER,
             "allowed_callers": None,
+            "allowed_approvers": None,
             "trigger_label": None,
         }
     ]
@@ -1938,3 +2030,43 @@ def test_a_body_within_the_bound_still_needs_a_credential(
     resp = channels_client.post("/channels/turns", json=body)
     assert resp.status_code == 401, resp.text
     assert resp.json()["detail"] == AUTH_DETAIL
+
+
+def test_reply_wire_1_6_is_stored_and_unknown_versions_are_refused(
+    channels_client: TestClient, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """ADR 0309: a binding opts into reply wire 1.6 like 1.5, and only the wires
+    the platform speaks are accepted."""
+
+    agent_id = _bind(
+        channels_client,
+        auth_headers,
+        name="wire-16-agent",
+        channel={**_email_channel("wire16@example.test"), "reply_wire_version": "1.6"},
+    )
+
+    async def stored() -> Any:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as conn:
+                return await conn.scalar(
+                    sql_text(
+                        "SELECT reply_wire_version FROM curie.agent_channels "
+                        "WHERE agent_id = :aid"
+                    ),
+                    {"aid": agent_id},
+                )
+        finally:
+            await engine.dispose()
+
+    assert asyncio.run(stored()) == "1.6"
+    for version in ("1.7", "1.4"):
+        refused = _create_agent(
+            channels_client,
+            auth_headers,
+            name=f"wire-refused-{version.replace('.', '-')}",
+            channel={
+                **_email_channel(f"wire{version}@example.test"), "reply_wire_version": version,
+            },
+        )
+        assert refused.status_code == 422, (version, refused.text)

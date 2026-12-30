@@ -19,7 +19,7 @@ disagree, the harness is right and this file is stale.
 ## 1. The pinned toolchain
 
 The runner image is built from `runner/Dockerfile`, whose base is
-`python:3.13.15-slim-bookworm`, pinned by digest, with Node copied in from the
+`python:3.13.18-slim-bookworm`, pinned by digest, with Node copied in from the
 official `node` image, also pinned by digest. A rebuild at a given commit
 therefore reproduces the Python and Node layers exactly. The Dockerfile also
 `apt-get install`s `git`, `curl`, and `ca-certificates` from the Debian
@@ -30,7 +30,7 @@ version with no change to the repository at all.
 
 | Tool | Version | Where it comes from | Reproducible from the commit? |
 |---|---|---|---|
-| Python | 3.13.15 | the digest-pinned base image | Yes |
+| Python | 3.13.18 | the digest-pinned base image | Yes |
 | `pip`, `venv` | as shipped with that Python | the base image | Yes |
 | Node and npm | 22 | copied from the official `node` image, also digest-pinned | Yes |
 | `git` | 2.39.5, as observed at build time | Debian bookworm packages | No |

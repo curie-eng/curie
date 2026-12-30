@@ -16,22 +16,23 @@ Declared connector secrets are not platform credentials. ADR-0009 remote
 
 from __future__ import annotations
 
+import base64
 import ctypes
 import os
+import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, MutableMapping
+from collections.abc import Collection, Mapping, MutableMapping
 from pathlib import Path
 
-from .sdk_auth import (
-    API_KEY_ENV,
-    AUTH_TOKEN_ENV,
-    CREDENTIALS_ENV,
-    OAUTH_TOKEN_ENV,
-    InvalidEnvKeyError,
-    resolve_credential_env_keys,
-)
+# Keep module import stdlib-only so curie_bash.sh (-m curie_runner.shell_launcher)
+# and workspace_snapshot avoid importing pydantic or OpenTelemetry on cold start.
+# BootEnv and connector-endpoint env names are imported lazily from their single
+# declarations when needed; SDK credential names below are allowlisted non-boot vars.
+_OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+_API_KEY_ENV = "ANTHROPIC_API_KEY"
+_AUTH_TOKEN_ENV = "ANTHROPIC_AUTH_TOKEN"
 
 # Names the Claude CLI parent reads. Hooks never receive them. The isolated
 # shell launcher removes them before Bash runs any user code. Its executable
@@ -39,7 +40,11 @@ from .sdk_auth import (
 # sandbox this runner does not ship, and Bash then fails closed.
 BASH_CREDENTIAL_PRELUDE = Path(__file__).with_name("bash_credential_prelude.sh")
 BASH_SHELL_LAUNCHER = Path(__file__).with_name("curie_bash.sh")
-_SHELL_LAUNCH_TIMEOUT_SECONDS = 5.0
+# The launcher imports the runner package, so its --version check costs a full
+# cold Python start. Sandboxes that start together on one CPU-throttled node
+# have needed more than 5 s. A longer bound, not a retry, because a retry
+# discards the start already in progress. A hung shell still fails closed.
+_SHELL_LAUNCH_TIMEOUT_SECONDS = 30.0
 
 
 def sdk_shell_env() -> dict[str, str]:
@@ -78,30 +83,89 @@ def sdk_shell_env() -> dict[str, str]:
 
 CLI_PARENT_MODEL_KEYS = frozenset(
     {
-        API_KEY_ENV,
-        AUTH_TOKEN_ENV,
-        OAUTH_TOKEN_ENV,
+        _API_KEY_ENV,
+        _AUTH_TOKEN_ENV,
+        _OAUTH_TOKEN_ENV,
         "ANTHROPIC_FOUNDRY_API_KEY",
         "ANTHROPIC_CUSTOM_HEADERS",
     }
 )
 
 
-def platform_credential_names(source: Mapping[str, str]) -> frozenset[str]:
-    """Env names a shell or hook must not receive.
+_PLATFORM_TOKEN_NAME = re.compile(r"(?:^|_)TOKENS?(?:_|[0-9]|$)")
 
-    ``CURIE_*TOKEN*`` covers runner, state, memory, history, progress, and
-    caller tokens, including indexed names. Model credential variables and
-    any name ``CURIE_MODEL_ENV_KEY`` points at are included too.
-    """
 
-    names: set[str] = set(CLI_PARENT_MODEL_KEYS)
-    names.add(CREDENTIALS_ENV)
-    names.update(key for key in source if key.startswith("CURIE_") and "TOKEN" in key)
+def _held_secret_literals(values: Collection[str]) -> tuple[str, ...]:
+    """Pure-stdlib equivalent of ``curie_telemetry.redact.held_secret_literals``."""
+
+    literals = {value for value in values if value}
+    for value in tuple(literals):
+        raw = value.encode()
+        for encoded in (
+            base64.standard_b64encode(raw).decode(),
+            base64.urlsafe_b64encode(raw).decode(),
+        ):
+            literals.update(form for form in (encoded, encoded.rstrip("=")) if len(form) >= 8)
+    return tuple(sorted(literals, key=lambda item: (-len(item), item)))
+
+
+def _has_curie_keys(source: Mapping[str, str]) -> bool:
+    return any(key.startswith("CURIE_") and key != "CURIE_SHELL_PYTHON" for key in source)
+
+
+def model_credential_names(source: Mapping[str, str]) -> frozenset[str]:
+    """Model credentials, including the installation's declared targets."""
+
+    from .sdk_auth import CREDENTIALS_ENV, InvalidEnvKeyError, resolve_credential_env_keys
+
+    names = set(CLI_PARENT_MODEL_KEYS) | {CREDENTIALS_ENV}
     try:
         names.update(resolve_credential_env_keys(dict(source)))
     except (InvalidEnvKeyError, ValueError):
         pass
+    return frozenset(names)
+
+
+def platform_credential_names(source: Mapping[str, str]) -> frozenset[str]:
+    """Env names a shell or hook must not receive.
+
+    Token name components cover runner, state, memory, history, progress, and
+    caller tokens, including indexed names. The upload credential file path
+    stays available to bundle clients. Collector headers and connector tool
+    grants stay with the runner's exporter and relay.
+    """
+
+    names = set(model_credential_names(source)) | {"CURIE_CONNECTOR_TOOL_GRANT"}
+    token_candidates = [
+        key for key in source if key.startswith("CURIE_") and _PLATFORM_TOKEN_NAME.search(key)
+    ]
+    if token_candidates:
+        from curie_internal.connector_endpoints import UPLOAD_TOKENS_FILE_ENV
+
+        names.update(key for key in token_candidates if key != UPLOAD_TOKENS_FILE_ENV)
+    names.update(
+        key for key in source
+        if key.startswith("OTEL_EXPORTER_OTLP_") and key.endswith("_HEADERS")
+    )
+    return frozenset(names)
+
+
+def _denied_for_shell(
+    source: Mapping[str, str],
+    extra: Mapping[str, str] | None,
+) -> frozenset[str]:
+    if _has_curie_keys(source) or (extra is not None and _has_curie_keys(extra)):
+        denied = platform_credential_names(source)
+        if extra:
+            denied = denied | platform_credential_names({**source, **extra})
+        return denied
+    names = set(CLI_PARENT_MODEL_KEYS) | {"CURIE_CONNECTOR_TOOL_GRANT"}
+    for mapping in (source, extra) if extra else (source,):
+        names.update(
+            key
+            for key in mapping
+            if key.startswith("OTEL_EXPORTER_OTLP_") and key.endswith("_HEADERS")
+        )
     return frozenset(names)
 
 
@@ -119,13 +183,16 @@ def shell_and_hook_env(
     # Union both maps. An override in ``extra`` must not hide a credential
     # name that ``source`` already declared (a bundle MCP env block can set
     # CURIE_MODEL_ENV_KEY to empty or to a different name).
-    denied = platform_credential_names(source)
-    if extra:
-        denied = denied | platform_credential_names({**source, **extra})
-    child = {key: value for key, value in source.items() if key not in denied}
+    denied = _denied_for_shell(source, extra)
+    denied_values = [value for key, value in source.items() if key in denied and value]
+    held = _held_secret_literals(denied_values) if denied_values else ()
+    child = {
+        key: value for key, value in source.items()
+        if key not in denied and not any(secret in value for secret in held)
+    }
     if extra:
         for key, value in extra.items():
-            if key not in denied:
+            if key not in denied and not any(secret in value for secret in held):
                 child[key] = value
     return child
 
@@ -169,7 +236,7 @@ def proc_dumpable_library(source: Mapping[str, str]) -> str:
     library = library_dir / "libproc_dumpable.so"
     c_source = Path(__file__).with_name("proc_dumpable.c")
     # connect has already cleared os.environ. gcc needs PATH to find cc1.
-    compile_env = dict(source)
+    compile_env = shell_and_hook_env(source)
     compile_env.setdefault("PATH", "/usr/bin:/bin")
     subprocess.run(
         ["gcc", "-shared", "-fPIC", "-O2", "-o", str(library), str(c_source)],
@@ -179,12 +246,17 @@ def proc_dumpable_library(source: Mapping[str, str]) -> str:
     return str(library)
 
 
-def cli_parent_env(source: Mapping[str, str]) -> dict[str, str]:
+def cli_parent_env(
+    source: Mapping[str, str],
+    *,
+    shell_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     """Env to install for the moment the CLI is spawned.
 
     Same as the shell env, plus model SDK variables that were already set, plus
-    the mandatory isolated shell launcher. ``BASH_ENV`` remains defense for
-    native nested Bash commands. ``LD_PRELOAD`` loads the
+    the mandatory isolated shell launcher. Curie exports platform telemetry in
+    the runner. Claude Code telemetry is a separate opt-in exporter.
+    ``BASH_ENV`` remains defense for native nested Bash commands. ``LD_PRELOAD`` loads the
     constructor library because exec clears the environ lock. Callers restore
     the previous process env after spawn. The CLI copies this mapping at start.
     """
@@ -199,5 +271,5 @@ def cli_parent_env(source: Mapping[str, str]) -> dict[str, str]:
     existing = source.get("LD_PRELOAD", "")
     kept = [entry for entry in existing.split(":") if entry and entry != library]
     parent["LD_PRELOAD"] = ":".join([library, *kept])
-    parent.update(sdk_shell_env())
+    parent.update(sdk_shell_env() if shell_env is None else shell_env)
     return parent

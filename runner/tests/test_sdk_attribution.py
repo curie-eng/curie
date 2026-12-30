@@ -110,6 +110,8 @@ def test_build_options_only_enables_sdk_title_with_configured_model(
         ("sk-or-PLACEHOLDER", None, "openai/gpt-6.1-sol"),
         ("sk-ant-api03-PLACEHOLDER", "acme-reviewer-model", "acme-reviewer-model"),
         ("sk-or-PLACEHOLDER", "acme-reviewer-model", "acme-reviewer-model"),
+        # An unrecognised prefix takes the session's own model (CURIE_MODEL).
+        ("PLACEHOLDER-gateway", None, "acme-implementer-model"),
     ],
 )
 def test_reviewer_model_reaches_sdk_options_from_the_runner_boot_env(

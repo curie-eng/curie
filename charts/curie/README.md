@@ -93,6 +93,16 @@ and 60 seconds for scheduling and Helm operations. Raising
 `worker.deliveryBudgetSeconds` raises both the effective drain wait and worker
 grace automatically, so the Helm timeout must rise too.
 
+**Upgrading a personal mode release.** A release that selected personal
+subscription mode by setting `FACTORY_MODEL_AUTH_MODE` in `api.extraEnv` and
+`worker.extraEnv` fails its next render with this chart: the variable is now
+chart-owned and comes from `factory.modelAuthMode`. Retained values keep the
+old entries (`--reuse-values` and `--reset-then-reuse-values` both replay
+them), and Helm replaces a list whole, so give both lists again without the
+variable, with `[]` for a list that becomes empty, and set the value, in the
+same upgrade. See [Factory model auth mode](#factory-model-auth-mode) for the
+values file and command.
+
 **Upgrade drain and claim state.** Before each upgrade, a hook pauses new worker
 claims and waits for accepted deliveries to finish. The chart stores an
 installation identity in its managed Secret and reuses it across upgrades. A
@@ -172,7 +182,7 @@ of these containers the liveness cutoff must strictly exceed the readiness
 cutoff -- otherwise a container still legitimately booting (WAL recovery,
 Prisma/ClickHouse boot migrations, API warm-up) gets killed and restarted back
 into the same boot path instead of being given time to finish it.
-`ci/probe-window-assertions.sh` enforces this ordering render-wide.
+policy P3 in `ci/policy/` enforces this ordering render-wide.
 
 | Value | Default | Meaning |
 | --- | --- | --- |
@@ -355,14 +365,42 @@ chart's OTLP write path.
 
 `otelCollector.extraProcessors` defines additional Collector processors by
 component ID. `otelCollector.extraTracePipelineProcessors` selects their IDs in
-execution order for the traces pipeline. Selected processors run after
-`memory_limiter` and before `batch`; with both values empty, the rendered
-Collector configuration and all three pipelines retain their existing defaults.
-An upgrade using `--reuse-values` from a release whose values predate these
-keys also treats the omitted keys as empty. An explicitly supplied non-map
-`extraProcessors` or non-list `extraTracePipelineProcessors` is rejected.
-For example, an operator can suppress routine spans before batching and export
-while retaining user, state, and action spans:
+execution order. Selected processors run after `memory_limiter` and before
+`batch` on every trace pipeline. With both values empty, logs and metrics keep
+their processor lists, and `traces/langfuse` runs `memory_limiter`,
+`filter/langfuse_platform_noise`, then `batch`.
+
+The chart always renders `traces/langfuse`. It receives OTLP, runs
+`memory_limiter`, any selected extra processors, the built-in
+`filter/langfuse_platform_noise`, and `batch`, and exports only to
+`otlphttp/langfuse`. The filter uses `error_mode: ignore` and drops spans
+named `curie.sandbox.cleanup` and spans whose names start with `curie.background.`.
+It drops `http.server.request` only when `service.name` is `curie-api`, `curie.source`
+is `GET`, and `curie.operation` is one of: `/health`, `/ready`, `/agents`,
+`/agents/{agent_id}`, `/approvals`, `/approvals/{approval_id}`,
+`/approvals/{approval_id}/audit`, `/langfuse/traces`, `/langfuse/traces/{trace_id}`,
+`/observability/metrics/summary`, `/observability/metrics/series`, or
+`/observability/runners`, `/cluster-message-replies/{reply_ref}`, or
+`/v1/internal/work-items/runtime-owners`. These probe and polling handlers read state without
+emitting child spans. The API middleware exports the route template in `curie.operation`
+and the method in `curie.source`. Unknown routes, missing attributes, other services,
+and write requests stay, preserving HTTP parents of ingress, approvals, and webhooks.
+
+A second pipeline named `traces` renders only when `debugExporter.enabled` is
+true or `extraPipelineExporters` is non-empty. It runs `memory_limiter`, the
+selected extra processors, and `batch`, and exports to the debug exporter and
+`extraPipelineExporters`. It does not export to Langfuse and it does not run
+the platform noise filter, so an operator backend still receives the spans
+Langfuse drops.
+
+`filter/langfuse_platform_noise` is a built-in processor name. An
+`extraProcessors` entry with that name is refused, as is selecting it from
+`extraTracePipelineProcessors`. An upgrade using `--reuse-values` from a
+release whose values predate the extra processor keys still renders the
+built-in filter. An explicitly supplied non-map `extraProcessors` or non-list
+`extraTracePipelineProcessors` is rejected. For example, an operator can
+suppress further routine spans before batching and export while retaining
+user, state, and action spans:
 
 ```yaml
 otelCollector:
@@ -378,7 +416,8 @@ otelCollector:
 The chart refuses an extra processor that replaces a built-in processor, a
 malformed component ID or non-map configuration, an undefined pipeline
 reference, a duplicate selected ID, or a selected built-in ID. The selection
-affects traces only; logs and metrics keep their existing processor order.
+affects trace pipelines only; logs and metrics keep their existing processor
+order. The built-in platform noise filter is not part of that selection.
 The operator owns the filter expression and must validate it against the
 pinned Collector image and representative spans before applying it. On
 Collector contrib 0.119.0, `otelcol-contrib validate --config=...` accepted
@@ -844,7 +883,7 @@ rather than a sizing knob. On each container the liveness failure cutoff
 (`initialDelaySeconds + (failureThreshold - 1) * periodSeconds`) outlasts the
 readiness cutoff by design -- 370 seconds against 310 -- so the kubelet cannot
 restart a container that is still inside the boot window readiness was sized to
-tolerate. `charts/curie/ci/probe-window-assertions.sh` pins that ordering for
+tolerate. policy P3 in `charts/curie/ci/policy/` pins that ordering for
 every container in the rendered chart.
 
 `langfuse-worker` also carries its own `readinessProbe` (`httpGet /api/ready`)
@@ -1354,10 +1393,17 @@ Capacity consequences of the factory profile:
 
 1. The 8Gi memory request means a factory sandbox needs a node with 8Gi of
    unrequested allocatable memory.
-2. The default `resourceQuota.hard.requestsMemory` of `8Gi` admits exactly one
-   factory sandbox at a time. Raise `resourceQuota.hard.*` for concurrency, or
-   opt the agent to `standard` with `agentSandbox.agentResourceProfiles` on a
-   small trial cluster.
+2. The default `resourceQuota.hard.requestsMemory` of `10Gi` admits exactly one
+   factory sandbox at a time (the factory profile requests 8Gi). Beside that
+   sandbox, six standard sandboxes fit and a seventh is refused. `limits.cpu`
+   binds before `requests.memory`: the factory profile limits CPU at 2, the
+   standard profile limits CPU at 1, and `limitsCpu` stays 8. `requests.memory`
+   would allow ten standard sandboxes at 192Mi in the 2Gi remainder. A second
+   factory sandbox does not fit. Raise `resourceQuota.hard.requestsMemory` for
+   factory concurrency, or opt the agent to `standard` with
+   `agentSandbox.agentResourceProfiles` on a small trial cluster.
+   `limitsMemory` stays 16Gi. The 10Gi request quota is what refuses the
+   second factory sandbox.
 3. Existing sandbox pods keep the volume limits and resources they were created
    with. Kubernetes cannot resize an `emptyDir` `sizeLimit` in place, so new
    limits apply to sandboxes created after the upgrade.
@@ -1444,7 +1490,37 @@ ServiceAccount enforce the shape (Kubernetes 1.30 or newer, rendered with
   only images the chart renders (the runner image, each
   `agentSandbox.runnerImages` entry, repository runner images from
   `factory.bindings[].repos[].runner.image`, the bundle-fetch images when enabled) plus
-  `agentSandbox.runner.admission.extraImages`.
+  `agentSandbox.runner.admission.extraImages`. It checks the explicit Secret name and key
+  in each container and init container environment reference and in each Secret
+  or projected volume item. The allowed pairs come from the rendered runner
+  templates, plus the matching claim's token keys and Docker TLS file keys.
+  Whole-Secret imports through `envFrom` and volumes are refused. Volume and
+  projection types must come from rendered templates, with an allowance for
+  the claim's TLS volume. Generic ephemeral volumes must match rendered
+  scratch volumes. Templates and claims cannot add standalone PVC templates.
+  Pod labels must match a rendered runner template's full label set, plus the
+  template's own claim label on a per-claim copy. A claim can add only its own
+  admission claim label. Templates use `Unmanaged` while Rail 1 is enabled.
+  The worker can patch a Sandbox's operating mode for suspension and resumption.
+  Admission keeps its pod template and other fields fixed during worker updates.
+  A connector deployment gives its agent a CLI-created runner template: a
+  clone of the chart's template that adds the `curietech.ai/agent` label. The
+  CLI registers that agent as an annotation on the release Namespace,
+  `<fullname>.runner-admission.curietech.ai/<agent>`, whose value lists the
+  Secret `name/key` pairs the template reads beyond the chart's, one per line.
+  Admission then admits that agent's label and those keys and nothing else. A
+  registration never covers the chart's shared Secret, a claim's token Secret,
+  or a whole-Secret import. The worker has no write on Namespaces, so only the
+  operator's identity can register an agent, and that identity needs `patch`
+  on the release Namespace for `cluster deploy`, `cluster up` and
+  `cluster upgrade`. During `cluster upgrade` and `cluster up`, the CLI aligns
+  retained CLI templates with the chart's runner labels, replaces each
+  `envFrom` Secret import with explicit references to the keys the Secret
+  holds at that moment, and registers them. A key added to such a Secret later
+  is not imported; add it to the template as an explicit reference and run
+  `cluster up`. A plain `helm upgrade` installs the policy but runs neither
+  step, so an install with CLI-created runner templates upgrades through
+  `cluster upgrade` or `cluster up`.
 - `<fullname>-runner-claim-cleanup` lets the worker delete only SandboxTemplates
   labelled `curietech.ai/sandbox-claim`, never the chart's.
 - `<fullname>-worker-secrets` lets the worker create only Opaque `*-tokens`
@@ -1598,8 +1674,9 @@ its own shared NetworkPolicy per SandboxTemplate with a built-in "allow public
 internet minus RFC1918" rule, which would silently re-open exactly what Rail 1
 was configured to close. Whenever `security.networkPolicy.enabled` is `true`
 (the default), the runner SandboxTemplate sets
-`spec.networkPolicyManagement: Unmanaged`, so the controller never creates that
-policy for this template and Rail 1 is the only NetworkPolicy in effect. With
+`spec.networkPolicyManagement: Unmanaged`, so the controller skips its policy
+for this template. Admission requires worker-written templates to keep
+`Unmanaged` and the labels that select the runner pods for Rail 1. With
 `security.networkPolicy.enabled: false` the field is left unset, so the
 controller's own baseline policy still applies rather than nothing.
 
@@ -1730,6 +1807,15 @@ the inventory exhaustive, so a new template that forgets its class fails the
 render. The runner-prewarm DaemonSet deliberately stays unclassed (priority
 0, below the sandbox class): the image-cache pod is the designated sacrifice
 a full node evicts first.
+
+Hosted connectors are not chart templates, so the inventory cannot see them.
+The chart passes `priorityClasses.platform.name` to the API as
+`CURIE_CONNECTOR_PRIORITY_CLASS`, and the API sets it as `priorityClassName`
+on every connector Deployment it renders. At priority 0 a connector was the pod
+a full node preempted to admit a new sandbox, and every turn that called it
+failed its capability probe until the connector was rescheduled. An empty name
+renders connectors without a class. Connector pods created before this change
+keep their old pod template until the agent's connectors are deployed again.
 
 **Priority class on hooks (#3206).** When
 `priorityClasses.platform.create: true`, preinstall and preupgrade hooks omit
@@ -2335,12 +2421,12 @@ dispatcher:
         botTokenExistingSecret: slack-sales      # key defaults to slackBotToken
 ```
 
-With no entries the chart renders exactly the objects it rendered before the
-key existed. With entries, the dispatcher, worker and API each receive
-`CURIE_SLACK_IDENTITIES`, which names every identity and the env vars holding
-its tokens, from one helper (`templates/_slack-identities.tpl`). Entry `n`'s bot
-token is `CURIE_SLACK_BOT_TOKEN__<n>` in all three, and the dispatcher also
-gets `CURIE_SLACK_APP_TOKEN__<n>` and, when set, `CURIE_SLACK_SIGNING_SECRET__<n>`.
+With entries, the dispatcher, gateway, worker and API each receive
+`CURIE_SLACK_IDENTITIES` from `templates/_slack-identities.tpl`. This declares
+identity names and token environment names; the API and worker receive no token
+values. Entry `n`'s bot token is `CURIE_SLACK_BOT_TOKEN__<n>` in the dispatcher
+and gateway. Only the dispatcher gets `CURIE_SLACK_APP_TOKEN__<n>` and, when set,
+`CURIE_SLACK_SIGNING_SECRET__<n>`.
 `default` always keeps the `SLACK_*` names. The render refuses a duplicate
 name, a name that is not lowercase letters and digits in runs joined by single
 hyphens (at most 40 characters, so every name is one a binding's `adapter` can
@@ -2348,6 +2434,85 @@ carry), a name of `curie-cluster-message` (reserved for the platform's
 built-in cluster-message reply adapter), a missing token reference, `default`
 configured twice or not at all, and an `extraEnv` entry naming any of these
 variables. `charts/curie/ci/slack-identities-assertions.sh` pins all of it.
+
+### Channel gateway upgrade
+
+An existing Slack install upgrades with the same values file and Secret objects.
+`channelGateway.deploy: null` automatically deploys the gateway when Slack is
+configured and `channelGateway.url` is empty. Setting `deploy: false` explicitly
+requires an external URL; the render refuses otherwise and names both fixes.
+Installs without Slack do not deploy a gateway automatically. The gateway adds
+one Deployment and a 1Gi replay PVC by default; its storage class follows
+`global.storageClass` unless `channelGateway.replayStorageClass` is configured.
+
+The chart moves Slack bot-token references from the API and worker into the
+gateway, preserving their Secret names and keys. The dispatcher retains its
+intake credentials. The API and worker receive distinct caller credentials,
+generated and persisted in the chart Secret, and use verified internal TLS.
+No operator token changes are needed for a chart-managed install. Custom launchers
+must remove raw Slack tokens from API and worker environments because both
+applications now reject them. This is a runtime credential-custody change.
+
+With no `channelGateway.tlsSecret`, Helm creates
+`<fullname>-channel-gateway-tls` containing `ca.crt`, `tls.crt` and `tls.key`.
+The server certificate covers this release's service DNS names. Both it and the
+signing CA last ten years. Helm `lookup` preserves the complete
+Secret across upgrades. Use a Helm client with Kubernetes API access; offline
+renderers cannot persist generated certificates and must instead provide a
+managed `channelGateway.tlsSecret` containing the certificate and key, plus
+`ca.crt` for a private CA. Publicly trusted certificates may omit `ca.crt`; callers
+then use their system trust roots. API and worker
+mount only `ca.crt`; the gateway alone mounts the server key. The added CA is
+trusted by the API request and undo recovery clients, worker shared client,
+reply sink and file-download transports, scoped to the configured gateway origin.
+The protected worker receives its CA path from its launcher environment.
+
+Rotate before the server certificate expires. For operator-managed certificates,
+replace the named Secret's certificate and key, and CA when private.
+For chart-managed certificates, schedule a brief Slack delivery maintenance
+window, delete only this release's gateway TLS Secret, and run `helm upgrade`
+with the unchanged values file so Helm generates a new CA and certificate.
+TLS data checksums roll the gateway, API and worker together during the upgrade
+so all use the new certificate and trust bundle; then verify delivery.
+After changing an operator-managed Secret, run `helm upgrade` with API access
+to refresh those checksums. Rotation is explicit;
+ordinary upgrades never silently rotate the certificate. Do not delete the
+replay PVC during rotation.
+
+`channelGateway.identityLookup.existingSecret` turns on the gateway's Slack
+user email lookup for an external HTTP identity provider. It names an
+operator-supplied Secret whose `channelGateway.identityLookup.tokenKey`
+(default `token`) holds a dedicated identity caller credential; the gateway
+receives it as `CURIE_CHANNEL_GATEWAY_IDENTITY_TOKEN` and the provider uses
+the same value. `channelGateway.identityLookup.timeoutSeconds` (default 5)
+bounds each Slack call. That caller can only read a user's email. Restart the
+gateway after rotating the Secret. See the
+[http identity operator guide](../../docs/http-identity-operator.md).
+
+`channelGateway.lookupIdentities` (default `[]`) gives directory reads their
+own provider credentials, so no agent's app needs a directory scope. Each
+entry is `{name, kind, existingSecret, key}`: `name` follows the Slack
+identity name pattern and must not be `default` or a declared Slack identity,
+`kind` is `slack` (a bot-token-only app with `users:read` and
+`users:read.email`), and `existingSecret` names a Secret whose `key` (default
+`token`) holds the credential. The chart renders
+`CURIE_CHANNEL_GATEWAY_LOOKUP_IDENTITIES` and one
+`CURIE_CHANNEL_GATEWAY_LOOKUP_TOKEN__<index>` per entry into the gateway alone,
+and only its user email read uses them. The provider sets
+`CURIE_CHANNEL_GATEWAY_SLACK_IDENTITY` to the entry's name.
+
+An external gateway uses `channelGateway.url`; configure separate
+`channelGateway.apiToken` and `channelGateway.workerToken`. For a private CA,
+`channelGateway.tlsSecret` supplies `ca.crt` to callers. For a chart-deployed
+gateway it also supplies `tls.crt` and `tls.key`. Explicit
+`channelGateway.allowInsecure: true` permits HTTP on a development network.
+A supplied TLS Secret always selects HTTPS. Its single replica and Recreate
+strategy keep the persistent SQLite replay ledger under one owner.
+
+Protected-worker provisioners must migrate `process.json` v1 once before
+starting the upgraded image; see the
+[one-shot process migration](../../packages/channel-gateway/README.md#protected-worker-process-files).
+The runtime continues rejecting v1; there is no dual-version startup path.
 
 A plain `curie cluster up` re-supplies a recorded list along with the
 `dispatcher.slack` token fields, so an operator does not need to pass it again
@@ -2360,13 +2525,12 @@ stores it on the binding, so a declared identity can be bound to any channel,
 including one another identity already answers in (ADR-0168 decision 3).
 
 Each identity's bot token is also the one its turns are answered with. The
-worker sets the assistant status, edits the reply, posts and settles approval
-cards and downloads attached files with the token of the identity a turn
-arrived on, and the API resolves an approval's Slack user-group approvers with
-it, so each Slack app needs its own `files:read` and `usergroups:read` scopes.
-A worker holding no token for the identity a turn names drops the turn before
-it runs, logs the identity, and leaves the placeholder as the dispatcher posted
-it: it never answers as another bot.
+worker delegates assistant status, replies, approval cards and attached-file
+fetches to that identity's gateway ports. The API asks the same identity's
+membership source for approval authorization. Each Slack app therefore needs
+its own `files:read` and `usergroups:read` scopes. An undeclared identity is
+refused before a turn runs; missing provider credentials refuse at the gateway.
+Neither application borrows another bot's identity.
 
 A second identity also puts a rate limit on fan-out between siblings (ADR-0168
 decision 6): 5 sibling-written turns per session key, and 5 conversations
@@ -2470,6 +2634,168 @@ still running, and that pod can take turns until it is replaced. Upgrading
 first with no key and generating one later does not remove this: the second
 upgrade rolls workers that do not yet hold the key in the same way.
 
+Each caller proxy spends approval grants in this release's Valkey. The API is
+given `CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME`, the name of the Secret its
+own `VALKEY_PASSWORD` reads (`valkey.existingSecret`, else the release
+Secret), and renders the proxy with a credential-free Valkey address plus a
+`secretKeyRef` to key `valkeyPassword` of that Secret. The password is never
+written into a connector Deployment, ReplicaSet or Pod. A `VALKEY_URL` whose
+password differs from `VALKEY_PASSWORD` is refused at render
+(`grant_store_password_not_in_secret`). Earlier releases wrote the whole Valkey
+URL, password included, into each proxy's environment as a literal, and the
+superseded ReplicaSets of a connector Deployment keep that value until their
+history is pruned. After upgrading from such a release and letting the
+connector Deployments roll (the next `cluster deploy` of each agent, or the
+next pass of `worker.connectorReconciler`), rotate the Valkey password. Then
+restart the connector Deployments, for example `kubectl rollout restart
+deployment -n <namespace> -l
+app.kubernetes.io/component=mcp-connector,app.kubernetes.io/part-of=<release>`:
+each caller proxy reads the password from the Secret only when its container
+starts, so a running proxy keeps the old password and cannot spend grants until
+it restarts. The same restart applies after any later rotation of the Valkey
+password.
+
+### A connector's own ServiceAccount
+
+`connectorServiceAccounts` (default `[]`) names the ServiceAccount one
+agent's hosted connector runs as. Without an entry the connector pod runs as
+the namespace's `default` ServiceAccount. Use it for a connector that
+authenticates to a cloud provider through workload identity federation, so
+the cloud identity bound to its ServiceAccount token is not shared with every
+other pod running as `default`:
+
+```yaml
+connectorServiceAccounts:
+  - agent: acme-bot
+    connector: storage
+    serviceAccountName: acme-bot-storage
+```
+
+The API receives the list as JSON in `CURIE_CONNECTOR_SERVICE_ACCOUNTS` and
+sets `serviceAccountName` on that connector's Deployment pod template; no
+other object changes, and a connector without an entry renders exactly as
+before. The mapping is install configuration rather than a `connectors.yaml`
+field, so a bundle cannot name another agent's ServiceAccount or a Curie
+component's own. The chart does not create the ServiceAccount and grants the
+worker nothing new: create it in the release namespace, with its cloud
+federation, before deploying the agent. A missing ServiceAccount leaves the
+connector's Deployment unable to create a pod. The pod template leaves
+`automountServiceAccountToken` unset, so the ServiceAccount's own setting
+decides whether its token is mounted. The schema and the API both refuse a
+name that is not a DNS-1123 subdomain, an entry with a missing, empty or
+unknown key, and the API also refuses one agent and connector named twice.
+The contract is in
+[the connector host interface](../../docs/interfaces/connector-host/INTERFACE.md).
+
+### HTTP identity operator files
+
+HTTP identity (ADR 0246,
+[criterion 20](../../docs/superpowers/specs/2026-10-26-http-invocation-execution-v1.md), section 20)
+is off by default and the default render is unchanged. Two values select it,
+each naming a Secret the operator creates; the chart never creates, reads or
+checksums either one.
+
+| Value | Secret key | Mounted into | Environment |
+| --- | --- | --- | --- |
+| `api.httpIdentity.existingSecret` | `api-runtime.json` | the `api` container only, at `/var/run/curie/http-identity` | `CURIE_HTTP_IDENTITY_DIR` |
+| `api.httpIdentity.providerCaBundle: true` (with the Secret above) | `provider-ca.pem` (optional) | the same `api` volume, beside `api-runtime.json` | `CURIE_HTTP_IDENTITY_DIR` |
+| `dispatcher.httpIdentity.existingSecret` | `receivers.json` | the `dispatcher` container only, at `/var/run/curie/http-receiver` | `CURIE_HTTP_RECEIVER_DIR` |
+
+Each file is mounted read-only with mode 0440 and the pod's `fsGroup` set to
+the image's group, and the process refuses a file that is group-writable or
+grants any permission to other users. Selecting the dispatcher without the API
+fails the render, because the API holds the receiver registrations it verifies.
+Both environment names are reserved even while unselected. The worker, runner,
+bundles and agent Secrets never receive either file; the worker uses its
+existing internal worker token and API URL for current-authority checks.
+
+`api-runtime.json` holds, as strict JSON with no unknown or missing members:
+`schema_version` 1; `providers`, each the tenant's complete HTTP authority
+configuration and its lookup bearer; `receivers`, each an exact receiver
+registration and that receiver's key; `context_keys`, each a core sealing key
+with its key ID and generation; and `signing_key`, the key ID and generation
+used to seal. `receivers.json` holds `schema_version` 1 and `receivers`, each a
+receiver scope, its bindings with their pinned channel credentials, and the same
+receiver key. Every key is an independently generated 32 bytes in unpadded
+base64url, never derived from or reused as another credential.
+
+The proposed external verifier port uses `source_authenticators` in
+`api-runtime.json`. Build a derived API image with the verifier installed in
+the API Python environment. Select the image with `api.image.repository` and
+`api.image.digest` and mount the configuration using the same API Secret.
+The [operator guide](../../docs/http-identity-operator.md#register-an-external-channel-source)
+describes the build and registration contract.
+
+`provider-ca.pem` is for a provider whose TLS certificate comes from a private
+CA, such as a cluster issuer. When it is mounted, its certificates are the only
+trust anchors for every provider lookup of that API: no system or environment
+CAs are mixed in, hostname verification stays on and TLS 1.2 is the minimum.
+Providers that need different anchors in one installation are not supported.
+The file holds one through 16 PEM `CERTIFICATE` blocks, each a CA certificate
+(basicConstraints CA true), separated only by newlines, at most 262,144 ASCII
+bytes. An empty, malformed or non-CA bundle stops the API. Leaving
+`providerCaBundle` false keeps the default verified trust store.
+
+All of these files are read once at startup. A missing, unsafe or invalid file stops
+the process with a fixed message naming only the failing stage, and a selected
+dispatcher identity that did not pass Slack preflight or whose `auth.test` does
+not match its registration stops the dispatcher rather than starting that
+identity on the legacy path. Changing a Secret takes effect only when the
+workload is rolled. No chart NetworkPolicy selects the API pods, so selecting
+HTTP identity needs no egress value: the API reaches an in-cluster provider
+Service or an external HTTPS host on 443 as it does today. `api.egress` is the
+runner's route to an external API and does not apply here; an egress control
+outside the chart must allow the lookup itself. Rendering these mounts is wiring; key custody, the effective
+mounts on a real cluster and activation remain separate qualification.
+
+### Personal Claude enrollment
+
+`personalClaude.grantNamespace` (default `""`, off) names the namespace that
+holds personal custody Secrets. Set it to a namespace you create yourself and
+dedicate to that purpose, because Secret get and list cannot be label-scoped.
+It must differ from the release namespace; the chart fails the render
+otherwise. When set, the API gets Secret create, get, list and delete there
+(Role `<fullname>-api-personal-grants`), the worker gets Secret get
+(`<fullname>-worker-personal-grants`), each bound to its ServiceAccount in the
+release namespace, and both Deployments receive
+`CURIE_PERSONAL_GRANT_NAMESPACE`. Changing it requires every user to
+reconnect. See `docs/operations.md`, "Personal Claude enrollment".
+
+### Factory model auth mode
+
+`factory.modelAuthMode` (default `service`) selects the installation's model
+auth mode for new work: in `service` new WorkItems are admitted to run on the
+installation's model credential, and in `personal` each new one is admitted to
+run on its owner's enrolled personal Claude subscription. An execution request
+already created keeps the mode it recorded, so changing the value does not
+move existing work. `curie cluster factory --model-auth-mode personal` writes
+it. The chart renders it as `FACTORY_MODEL_AUTH_MODE` into both the API and the
+worker from one helper, so the two cannot disagree. Any other value fails the
+render, and so does setting `FACTORY_MODEL_AUTH_MODE` through `api.extraEnv` or
+`worker.extraEnv`, even with an equal value. Personal mode needs the Kubernetes
+sandbox substrate: a personal render whose `worker.extraEnv` sets
+`CURIE_SANDBOX_SUBSTRATE` to anything but `kubernetes` fails, because the
+worker would refuse to start. The literal is compared as the worker reads it,
+with surrounding whitespace trimmed and case ignored, so ` Kubernetes `
+passes. Only a literal value is accepted there: a
+`valueFrom` entry cannot be verified before the worker starts, and an empty
+value is a worker startup error, so both are refused in personal mode. The API
+and the worker read their settings case-insensitively, so an `extraEnv` entry
+named `factory_model_auth_mode` (any case variant) fails the render too.
+`ci/factory-model-auth-mode-assertions.sh` pins this.
+
+A release that selected personal mode through `FACTORY_MODEL_AUTH_MODE` in
+`api.extraEnv` and `worker.extraEnv` must drop those entries and set the value
+in one upgrade, because the new chart refuses the retained entries and
+`curie cluster factory --model-auth-mode` writes only `factory.modelAuthMode`.
+Setting only `factory.modelAuthMode` while the old entries are retained still
+fails the render. When revision 0188 (the triage schema drop) is pending in
+the same upgrade, `--forward-only` is also required, or the schema check
+refuses it. The values file and the exact `curie cluster upgrade` command for
+both are in
+[Upgrade with retained model auth entries and 0188 pending](../../docs/operations.md#upgrade-with-retained-model-auth-entries-and-0188-pending).
+Later mode changes need only `curie cluster factory --model-auth-mode <mode>`.
+
 ### Reserved environment variables
 
 Every workload accepting `extraEnv` uses the reserved names and replacement
@@ -2523,3 +2849,19 @@ and teardown. The local runner receives a claim-owned writable named tmpfs cache
 `536870912`, or `512Mi`). Its contents consume effective memory resources, so
 a file below the volume capacity can still fail when the runner's memory limit
 is exhausted. Claim deletion removes only that claim's volume.
+
+
+## Declared Slack test drivers
+
+`testInstallation.enabled` defaults to `false`. The existing
+`testInstallation.drivers` entries name `channel_id`, `bot_id` and
+`bot_user_id`, plus `agent` for a sibling driver; `testInstallation.threadTurnLimit`
+bounds driver turns per thread in ten minutes. The chart passes the same values
+to the dispatcher for legacy and selected HTTP intake. Existing production,
+published-secret and driver-identity checks apply to both paths.
+
+Selected HTTP intake admits only listed, marked bot mentions, attributes them
+to the configured driver user, and applies normal API identity admission.
+Root pings reply without a turn; bot direct messages and test-driver approval
+replies remain refused. See the
+[gateway implementation notes](../../packages/channel-gateway/README.md#adr-0202-implementation-declared-http-test-drivers).

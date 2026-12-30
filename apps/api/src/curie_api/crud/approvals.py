@@ -1,12 +1,16 @@
 """Database access for approvals."""
 
+import json
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from aci_protocol import ApprovalRequest
 from aci_protocol.turn import route_identity
+from curie_internal.approval_reminder import ApprovalReminderV1
 from sqlalchemy import (
+    and_,
     case,
     func,
     literal,
@@ -18,7 +22,11 @@ from sqlalchemy import (
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
+from ..approval_schedule import resolve_route_schedule
+from ..approval_status_outbox import enqueue_approval_status
+from ..approver_dm import dm_route
 from ..approvers import card_on_requesting_surface
+from ..connector_decisions import DecisionIdentity, DecisionRequest, SourceAcknowledgement
 from ..models import (
     Agent,
     AgentChannel,
@@ -33,6 +41,9 @@ from .agents import get_agent
 from .channels import normalized_reply_identity
 from .errors import PublicationSettlementConflict
 from .publication_queries import get_publication_by_approval
+
+if TYPE_CHECKING:
+    from ..approver_tickets import ApprovalSelection
 
 # Purposes whose outcome no resumed model turn reports, so no wake is ever owed:
 # ``publication`` (the worker reports it) and ``remediation`` (the platform
@@ -49,22 +60,24 @@ def _no_wake_resumed_at() -> Any:
     )
 
 
-async def create_approval(
+async def insert_approval(
     session: AsyncSession,
     data: "ApprovalRequest",
     *,
     traceparent: str | None = None,
+    approval_id: uuid.UUID | None = None,
+    selection: "ApprovalSelection | None" = None,
+    proof_request: DecisionRequest | None = None,
+    source_provenance: dict[str, Any] | None = None,
 ) -> Approval:
-    """Insert a pending approval. Raises IntegrityError on a dedupe_key replay;
-    the router maps that to the existing record (idempotent creation)."""
+    """Borrowed insert/flush only. @spec HTTP-APPROVAL-CONTINUITY-5/9.
 
-    expires_at = None
-    if data.expires_in_seconds is not None:
-        # Naive UTC, matching the DateTime columns (server_default func.now()
-        # stores naive timestamps in the session timezone, UTC in this stack).
-        expires_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(
-            seconds=data.expires_in_seconds
-        )
+    ``selection`` is the verified approver ticket snapshot of a dynamic
+    approval (ADR 0271 decision 4); None writes an ordinary row.
+    ``source_provenance`` is a verified ``cat2`` ticket's snapshot (ADR 0297).
+    """
+
+    schedule = await resolve_route_schedule(session, data)
     approval = Approval(
         agent_id=data.agent_id,
         conversation_id=data.conversation_id,
@@ -89,16 +102,164 @@ async def create_approval(
         gate_kind=data.gate_kind,
         granted_tool=data.granted_tool,
         granted_arguments=data.granted_arguments,
-        expires_at=expires_at,
+        created_at=schedule.created_at,
+        expires_at=schedule.expires_at,
+        remind_every_s=schedule.remind_every_s,
+        next_remind_at=schedule.next_remind_at,
     )
+    if selection is not None:
+        approval.selection_mode = "dynamic"
+        approval.selection_requester = selection.requester
+        approval.selection_connector = selection.connector
+        approval.selection_tool = selection.tool
+        approval.selection_key_id = selection.key_id
+        approval.selection_nonce = selection.nonce
+        approval.selection_arguments_sha256 = selection.arguments_sha256
+        approval.selected_approvers = selection.approvers
+    if proof_request is not None:
+        approval.proof_request = proof_request.model_dump(mode="json")
+    if source_provenance is not None:
+        approval.source_provenance = source_provenance
+    if approval_id is not None:
+        approval.id = approval_id
     session.add(approval)
+    await session.flush()
+    return approval
+
+
+async def create_approval(
+    session: AsyncSession,
+    data: "ApprovalRequest",
+    *,
+    traceparent: str | None = None,
+) -> Approval:
+    """Preserve legacy commit ownership. @spec HTTP-APPROVAL-CONTINUITY-5/9."""
+    approval = await insert_approval(session, data, traceparent=traceparent)
     await session.commit()
     await session.refresh(approval)
     return approval
 
 
-async def get_approval(session: AsyncSession, approval_id: uuid.UUID) -> Approval | None:
-    return await session.get(Approval, approval_id)
+async def get_approval(
+    session: AsyncSession,
+    approval_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None,
+) -> Approval | None:
+    tid = tenant_id
+    if tid is None:
+        return await session.get(Approval, approval_id)
+    approval: Approval | None = await session.scalar(
+        select(Approval)
+        .join(Agent, Approval.agent_id == Agent.id)
+        .where(Approval.id == approval_id, Agent.tenant_id == tid)
+    )
+    return approval
+
+
+class ConnectorDecision(NamedTuple):
+    approval_id: uuid.UUID
+    request: DecisionRequest
+    approver: DecisionIdentity
+    approved_at: int
+    source_ack: SourceAcknowledgement | None
+    destination_audience: str | None
+
+
+async def get_connector_decision(
+    session: AsyncSession, approval_id: uuid.UUID, *, runtime: Any,
+) -> ConnectorDecision | None:
+    """Read committed decision facts inside the caller's redemption transaction.
+
+    The row is locked for the rest of the caller's transaction, and its facts
+    count only while the sealed identity capsule still names the row exactly
+    as stored: a row edited outside the sealing owners reads as no decision.
+    """
+    # Imported here: the identity owner imports this module.
+    from ..identity.http_approval import verified_capsule
+
+    row = (
+        await session.execute(
+            select(Approval)
+            .where(Approval.id == approval_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if (
+        row is None or row.status != ApprovalStatus.approved or row.resolved_at is None
+        or row.proof_request is None or row.proof_approver is None
+    ):
+        return None
+    saved = None if runtime is None else verified_capsule(runtime, row)
+    if saved is None or saved.status != ApprovalStatus.approved:
+        return None
+    request = DecisionRequest.model_validate_json(json.dumps(row.proof_request))
+    if request.agent_id != row.agent_id:
+        raise ValueError("stored approval caller mismatch")
+    return ConnectorDecision(
+        approval_id=row.id,
+        request=request,
+        approver=DecisionIdentity.model_validate(row.proof_approver),
+        approved_at=int(row.resolved_at.replace(tzinfo=UTC).timestamp()),
+        source_ack=(None if row.proof_source_ack is None else
+                    SourceAcknowledgement.model_validate(row.proof_source_ack)),
+        destination_audience=row.proof_destination_audience,
+    )
+
+
+def connector_decision_evidence(row: Approval) -> dict[str, Any]:
+    if row.proof_request is None:
+        return {}
+    return {"connector_decision": {
+        **row.proof_request,
+        "destination_audience": row.proof_destination_audience,
+        "approver": row.proof_approver,
+        "approved_at": (int(row.resolved_at.replace(tzinfo=UTC).timestamp())
+                        if row.resolved_at is not None and row.status == ApprovalStatus.approved
+                        else None),
+        "source_ack": row.proof_source_ack,
+    }}
+
+
+async def claim_due_reminders(
+    session: AsyncSession, *, limit: int = 100
+) -> list[ApprovalReminderV1]:
+    """Claim each observed cursor once, restarting intervals from database time."""
+    now = await session.scalar(select(func.clock_timestamp()))
+    assert isinstance(now, datetime)
+    now = now.astimezone(UTC).replace(tzinfo=None)
+    eligible = (
+        Approval.status == ApprovalStatus.pending,
+        Approval.next_remind_at <= now,
+        Approval.remind_every_s > 0,
+        or_(Approval.expires_at.is_(None), Approval.expires_at > now),
+    )
+    candidates = (
+        await session.execute(
+            select(Approval.id, Approval.next_remind_at, Approval.remind_every_s)
+            .where(*eligible)
+            .order_by(Approval.next_remind_at, Approval.id)
+            .limit(limit)
+        )
+    ).all()
+    claimed = []
+    for approval_id, due_at, interval in candidates:
+        winner = await session.scalar(
+            update(Approval)
+            .where(Approval.id == approval_id, Approval.next_remind_at == due_at, *eligible)
+            .values(next_remind_at=now + timedelta(seconds=interval))
+            .returning(Approval.id)
+            .execution_options(synchronize_session=False)
+        )
+        if winner is not None:
+            claimed.append(
+                ApprovalReminderV1(
+                    version=1, approval_id=str(winner), claimed_due_at=due_at.replace(tzinfo=UTC)
+                )
+            )
+    await session.commit()
+    return claimed
 
 
 async def get_approval_route_binding(session: AsyncSession, approval: Approval) -> Any:
@@ -134,7 +295,7 @@ async def get_approval_route_binding(session: AsyncSession, approval: Approval) 
 
     if approval.agent_id is None or not approval.route:
         return None
-    agent = await get_agent(session, approval.agent_id)
+    agent = await get_agent(session, approval.agent_id, tenant_id=None)
     if agent is None or not isinstance(agent.approval_routes, dict):
         return None
     return agent.approval_routes.get(approval.route)
@@ -190,7 +351,7 @@ async def approval_display_requester(session: AsyncSession, approval: Approval) 
             != route_identity(current.reply_kind, current.reply_adapter)
         ):
             return None
-        if prior.status == ApprovalStatus.expired:
+        if prior.status in {ApprovalStatus.expired, ApprovalStatus.withdrawn}:
             expected_actor = "system"
         elif prior.status in {ApprovalStatus.approved, ApprovalStatus.rejected}:
             if not prior.resolved_by:
@@ -318,6 +479,10 @@ def _approval_served(approval: Approval, targets: _ServedTargets) -> bool:
 
     An approval with no agent, or a route whose resolution is missing or
     malformed, is served by no adapter: fail closed.
+
+    An ``approver_dm`` route (ADR 0272) is neither: its card sits in one
+    selected approver's Slack DM, so no adapter lists or answers it, before or
+    after the card is registered. @spec APPROVER-DM-3.
     """
 
     if approval.agent_id is None:
@@ -331,6 +496,8 @@ def _approval_served(approval: Approval, targets: _ServedTargets) -> bool:
         if approval.route and isinstance(approval_routes, dict)
         else None
     )
+    if dm_route(binding) is not None:
+        return False
     if card_on_requesting_surface(approval, binding):
         asking = (
             approval.reply_kind,
@@ -375,12 +542,16 @@ async def list_approvals(
     conversation_id: str | None = None,
     limit: int = 50,
     served_by: frozenset[uuid.UUID] | None = None,
+    tenant_id: uuid.UUID | None,
 ) -> list[Approval]:
     """Newest first. ``served_by`` (an adapter principal's bindings) narrows the
     result to approvals that adapter serves, BEFORE ``limit`` applies, so an
     adapter never gets a short page because unserved rows took the slots."""
 
+    tid = tenant_id
     stmt = select(Approval).order_by(Approval.created_at.desc())
+    if tid is not None:
+        stmt = stmt.join(Agent, Approval.agent_id == Agent.id).where(Agent.tenant_id == tid)
     if status is not None:
         stmt = stmt.where(Approval.status == status)
     if agent_id is not None:
@@ -427,17 +598,22 @@ async def list_approvals(
 
 async def pending_approval_inventory(
     session: AsyncSession,
-) -> tuple[int, datetime | None]:
-    """Fleet-wide pending count and oldest creation time, without pagination."""
+) -> list[tuple[str | None, int, datetime | None]]:
+    """Pending count and oldest creation per agent, including empty agents."""
 
-    count, oldest = (
-        await session.execute(
-            select(func.count(Approval.id), func.min(Approval.created_at)).where(
-                Approval.status == ApprovalStatus.pending
-            )
+    per_agent = (
+        select(Agent.name.label("agent"), func.count(Approval.id), func.min(Approval.created_at))
+        .outerjoin(
+            Approval,
+            and_(Approval.agent_id == Agent.id, Approval.status == ApprovalStatus.pending),
         )
-    ).one()
-    return int(count), oldest
+        .group_by(Agent.name)
+    )
+    unbound = select(
+        literal(None).label("agent"), func.count(Approval.id), func.min(Approval.created_at)
+    ).where(Approval.agent_id.is_(None), Approval.status == ApprovalStatus.pending)
+    rows = await session.execute(per_agent.union_all(unbound).order_by("agent"))
+    return [(name, int(count), oldest) for name, count, oldest in rows]
 
 
 async def claim_approval_resolution(
@@ -447,16 +623,20 @@ async def claim_approval_resolution(
     decision: str,
     resolved_by: str,
     note: str | None,
+    approver_display_name: str | None,
 ) -> Approval | None:
     """The resolve-once compare-and-set: exactly one resolver wins.
 
     A conditional UPDATE guarded on ``status = 'pending'`` claims the record;
     concurrent attempts see zero rows updated and get None back (the router
-    tells them who won). This is the claim-race primitive of ADR-0010.
+    tells them who won). This is the claim-race primitive of ADR-0010. The
+    winner's reply wire 1.6 status update (ADR 0309) is recorded in the same
+    transaction, carrying ``approver_display_name``.
     """
 
     values: dict[str, Any] = {
         "status": decision,
+        "next_remind_at": None,
         "resolved_by": resolved_by,
         "resolution_note": note,
         "resolved_at": func.now(),
@@ -506,6 +686,13 @@ async def claim_approval_resolution(
         if changed.scalar_one_or_none() is None:
             await session.rollback()
             return None
+    if claimed is not None:
+        await enqueue_approval_status(
+            session,
+            approval_id,
+            approval_state="approved" if decision == ApprovalStatus.approved else "rejected",
+            approver_display_name=approver_display_name,
+        )
     await session.commit()
     if claimed is None:
         return None
@@ -516,7 +703,12 @@ async def claim_approval_resolution(
 
 
 async def list_expired_pending_approvals(
-    session: AsyncSession, *, now: datetime, limit: int = 100
+    session: AsyncSession,
+    *,
+    now: datetime,
+    limit: int = 100,
+    sealed: bool | None = None,
+    after: tuple[datetime, uuid.UUID] | None = None,
 ) -> list[Approval]:
     """The pending approvals whose SLA has lapsed (#412), oldest-lapse-first.
 
@@ -525,18 +717,29 @@ async def list_expired_pending_approvals(
     lapses first, so a backlog larger than ``limit`` clears across successive
     sweep passes rather than starving the earliest-expired records. Records
     with a NULL ``expires_at`` (no SLA) are never selected.
+
+    ``sealed`` selects only rows with (True) or without (False) stored identity
+    provenance, and ``after`` continues past an ``(expires_at, id)`` key, so a
+    writer that must leave some rows untouched pages past them instead of
+    re-reading the same full batch. @spec HTTP-APPROVAL-CONTINUITY-10.
     """
 
-    result = await session.scalars(
-        select(Approval)
-        .where(
-            Approval.status == ApprovalStatus.pending,
-            Approval.expires_at.is_not(None),
-            Approval.expires_at <= now,
-        )
-        .order_by(Approval.expires_at)
-        .limit(limit)
+    stmt = select(Approval).where(
+        Approval.status == ApprovalStatus.pending,
+        Approval.expires_at.is_not(None),
+        Approval.expires_at <= now,
     )
+    if sealed is not None:
+        provenance = Approval.identity_context
+        stmt = stmt.where(provenance.is_not(None) if sealed else provenance.is_(None))
+    if after is not None:
+        stmt = stmt.where(
+            tuple_(Approval.expires_at, Approval.id)
+            > tuple_(
+                literal(after[0], Approval.expires_at.type), literal(after[1], Approval.id.type)
+            )
+        )
+    result = await session.scalars(stmt.order_by(Approval.expires_at, Approval.id).limit(limit))
     return list(result)
 
 
@@ -547,6 +750,7 @@ async def expire_approval(session: AsyncSession, approval_id: uuid.UUID) -> Appr
     publication = await get_publication_by_approval(session, approval_id)
     approval_values: dict[str, Any] = {
         "status": ApprovalStatus.expired,
+        "next_remind_at": None,
         "resolved_at": func.now(),
     }
     approval_values["resumed_at"] = (
@@ -571,6 +775,8 @@ async def expire_approval(session: AsyncSession, approval_id: uuid.UUID) -> Appr
                 terminal_at=func.now(),
             )
         )
+    if claimed is not None:
+        await enqueue_approval_status(session, approval_id, approval_state="expired")
     await session.commit()
     if claimed is None:
         return None
@@ -650,6 +856,7 @@ _RESUMABLE_STATUSES = (
     ApprovalStatus.approved,
     ApprovalStatus.rejected,
     ApprovalStatus.expired,
+    ApprovalStatus.withdrawn,
 )
 
 
@@ -693,19 +900,46 @@ async def list_resolved_unresumed(
     the Valkey enqueue of the batch and never needs the full row here.
     """
 
-    result = await session.scalars(
-        select(Approval.id)
-        .where(
-            Approval.purpose.not_in(NO_WAKE_PURPOSES),
-            Approval.status.in_(_RESUMABLE_STATUSES),
-            Approval.resolved_at.is_not(None),
-            Approval.resumed_at.is_(None),
-            Approval.resolved_at <= resolved_before,
+    return [
+        approval_id
+        for approval_id, _ in await list_resolved_unresumed_page(
+            session, resolved_before=resolved_before, limit=limit
         )
-        .order_by(Approval.resolved_at)
-        .limit(limit)
+    ]
+
+
+async def list_resolved_unresumed_page(
+    session: AsyncSession,
+    *,
+    resolved_before: datetime,
+    limit: int,
+    after: tuple[datetime, uuid.UUID] | None = None,
+    sealed: bool = False,
+) -> list[tuple[uuid.UUID, datetime]]:
+    """One keyed page of owed wakes: legacy rows, or with ``sealed`` only sealed ones.
+
+    A sealed row's wake is owed to its own publisher, so it never occupies the
+    legacy batch; its publisher reads it through this separate bounded
+    selection. @spec HTTP-APPROVAL-CONTINUITY-10/11.
+    """
+
+    stmt = select(Approval.id, Approval.resolved_at).where(
+        Approval.purpose.not_in(NO_WAKE_PURPOSES),
+        Approval.status.in_(_RESUMABLE_STATUSES),
+        Approval.resolved_at.is_not(None),
+        Approval.resumed_at.is_(None),
+        Approval.resolved_at <= resolved_before,
+        Approval.identity_context.is_not(None) if sealed else Approval.identity_context.is_(None),
     )
-    return list(result)
+    if after is not None:
+        stmt = stmt.where(
+            tuple_(Approval.resolved_at, Approval.id)
+            > tuple_(
+                literal(after[0], Approval.resolved_at.type), literal(after[1], Approval.id.type)
+            )
+        )
+    result = await session.execute(stmt.order_by(Approval.resolved_at, Approval.id).limit(limit))
+    return [(row[0], row[1]) for row in result.all()]
 
 
 async def append_approval_audit(
@@ -844,8 +1078,12 @@ async def recover_approval_atomic(
     actor_channel: str | None,
     principal_kind: str | None,
     facts: list[str],
+    guard: Callable[[AsyncSession], Awaitable[None]] | None = None,
 ) -> Approval | None:
     """Administratively settle a pending approval as ``rejected``, atomically.
+
+    ``guard``, when given, runs first inside the settling transaction and may
+    raise to refuse before any write (HTTP-APPROVAL-CONTINUITY-14).
 
     The CAS is guarded on ``status = 'pending'`` exactly as the ordinary
     resolve-once claim is, so an approval is settled at most once. Returns None
@@ -860,6 +1098,8 @@ async def recover_approval_atomic(
 
     recovered: uuid.UUID | None
     async with session.begin():
+        if guard is not None:
+            await guard(session)
         # The associated publication, read inside the SAME transaction that
         # settles the approval. ``claim_approval_resolution`` settles it too,
         # but it commits internally, so it cannot be reused here: composing it
@@ -868,6 +1108,7 @@ async def recover_approval_atomic(
         publication = await get_publication_by_approval(session, approval_id)
         values: dict[str, Any] = {
             "status": ApprovalStatus.rejected,
+            "next_remind_at": None,
             "resolved_by": actor,
             "resolution_note": reason,
             "resolved_at": func.now(),
@@ -921,6 +1162,8 @@ async def recover_approval_atomic(
                     "the approval's publication is no longer pending at the "
                     "version this recovery read; nothing was changed"
                 )
+        # An administrative recovery names no verified approver.
+        await enqueue_approval_status(session, approval_id, approval_state="rejected")
         entry = ApprovalAuditEntry(
             approval_id=approval_id,
             action=RECOVERY_AUDIT_ACTION,

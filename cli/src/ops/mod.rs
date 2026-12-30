@@ -11,15 +11,18 @@
 
 #![deny(clippy::let_underscore_must_use, clippy::let_underscore_untyped)]
 
+mod access;
 pub(crate) mod capacity;
 mod command;
 mod convergence;
 mod lint_values;
 mod providers;
+pub(crate) mod runner_templates;
 mod up;
 mod upgrade;
 mod verbs;
 
+pub use access::*;
 pub use command::*;
 pub use lint_values::*;
 pub use providers::*;

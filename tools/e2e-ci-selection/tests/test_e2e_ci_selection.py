@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -16,10 +17,21 @@ import tomllib
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # NOT `select.py`. Python puts a script's own directory first on sys.path, so a
@@ -173,7 +185,20 @@ APPROVED_ROOT_DOCS = (
     "llms.txt",
 )
 CHART_JOB = "e2e-cluster-chart-regressions"
-CHART_JOB_IF = "${{ needs.changes.outputs.chart_scenarios != '[]' }}"
+# Deep tiers defer to the merge queue on an unlabeled pull request: every deep
+# job's condition ANDs its selection with the `deep` output of `changes`.
+DEEP_CLAUSE = "needs.changes.outputs.deep == 'true'"
+
+
+def _deep_if(selection: str) -> str:
+    return "${{ " + selection + " && " + DEEP_CLAUSE + " }}"
+
+
+CHART_JOB_IF = _deep_if("needs.changes.outputs.chart_scenarios != '[]'")
+CLUSTER_JOB_IF = _deep_if("needs.changes.outputs.cluster == 'true'")
+FACTORY_JOB_IF = _deep_if("needs.changes.outputs.factory == 'true'")
+APPROVAL_RESUME_JOB_IF = _deep_if("needs.changes.outputs.approval_resume == 'true'")
+RELEASED_UPGRADE_JOB_IF = _deep_if("needs.changes.outputs.released_upgrade == 'true'")
 CHART_SHARED_INPUTS = (
     "charts/curie/templates",
     "charts/curie/values",
@@ -184,6 +209,7 @@ CHART_SHARED_INPUTS = (
     ".github/workflows/ci.yaml",
     ".github/e2e-selection.yaml",
     ".github/actions/load-ci-images",
+    ".github/scripts",
     "tools/runtime-assertion-gate/run.sh",
     "cli/scripts/configure-docker-hub-mirror.sh",
     "cli/scripts/ensure-kind-registry.sh",
@@ -203,16 +229,43 @@ class _ChartScenario(TypedDict):
     step: str
     inputs: list[str]
     leg: str
+    pr_inputs: NotRequired[list[str]]
+
+
+WORKLOAD_INSTALL = "charts/curie/ci/scenarios/workload-install.sh"
+CHART_SETUP_FIXTURES = {
+    "Install the shared workload platform": [
+        "bash", "tools/runtime-assertion-gate/run.sh", WORKLOAD_INSTALL, "up"
+    ],
+    "Remove the shared workload platform": ["bash", WORKLOAD_INSTALL, "down"],
+}
 
 
 CHART_SCENARIOS: dict[str, _ChartScenario] = {
+    "platform-runner-upgrade": {
+        "step": "Deployed platform runners survive both upgrade entry points",
+        "leg": "upgrade",
+        "inputs": [
+            "charts/curie/ci/runtime/platform-runner-upgrade-runtime.sh",
+            "cli/src/ops", "cli/src/connectors.rs", "apps/api", "apps/worker", "runner", "packages",
+            "pyproject.toml", "uv.lock",
+        ],
+    },
     "failed-first-install-retry": {
         "step": "Failed first install retry recreates data volumes",
         "inputs": [
             "charts/curie/ci/runtime/failed-first-install-retry-runtime.sh",
             "cli/src/ops/up.rs",
         ],
-        "leg": "workload",
+        "pr_inputs": [
+            "charts/curie",
+            "apps/api/migrations",
+            "apps/api/src/curie_api/migrations",
+            "cli/src/ops/up.rs",
+            "charts/curie/ci/runtime/failed-first-install-retry-runtime.sh",
+            ".github/workflows/ci.yaml",
+        ],
+        "leg": "upgrade",
     },
     "installation-identity": {
         "step": "Installation identity Secret lifecycle",
@@ -229,14 +282,6 @@ CHART_SCENARIOS: dict[str, _ChartScenario] = {
         "inputs": ["charts/curie/ci/runtime/runner-resources-assertions.sh"],
         "leg": "chart",
     },
-    "langfuse-postgres-readiness": {
-        "step": "Langfuse web waits for delayed Postgres without restarting",
-        "inputs": [
-            "charts/curie/ci/runtime/langfuse-postgres-readiness-runtime.sh",
-            "charts/curie/ci/postgres-readiness-delay.Dockerfile",
-        ],
-        "leg": "chart",
-    },
     "connector-readiness": {
         "step": "Connector that never listens stays not-Ready until it binds",
         "inputs": [
@@ -248,9 +293,33 @@ CHART_SCENARIOS: dict[str, _ChartScenario] = {
         ],
         "leg": "chart",
     },
+    "metrics-alerts": {
+        "step": "Retained metrics and absent-data runtime",
+        "inputs": [
+            "charts/curie/ci/runtime/metrics-alerts-runtime.sh",
+            "examples/sre-bot/observability/curie-values.yaml",
+            "examples/sre-bot/observability/prometheus-values.yaml",
+        ],
+        "leg": "chart",
+    },
+    "connector-apply-race": {
+        "step": "Connector apply survives a concurrent reconciler create",
+        "inputs": [
+            WORKLOAD_INSTALL,
+            "charts/curie/ci/runtime/connector-apply-race-runtime.sh",
+            "cli",
+            "apps/api",
+            "apps/worker",
+            "packages",
+            "pyproject.toml",
+            "uv.lock",
+        ],
+        "leg": "workload-2",
+    },
     "connector-secret-rotation": {
         "step": "Hosted connector credential rotation rolls only that connector",
         "inputs": [
+            WORKLOAD_INSTALL,
             "charts/curie/ci/runtime/connector-secret-rotation-runtime.sh",
             "cli",
             "apps/api",
@@ -259,7 +328,7 @@ CHART_SCENARIOS: dict[str, _ChartScenario] = {
             "pyproject.toml",
             "uv.lock",
         ],
-        "leg": "workload",
+        "leg": "workload-2",
     },
     "runner-template-admission": {
         "step": "Runner template admission refuses host escapes, token mounts, and unlisted images",
@@ -280,25 +349,19 @@ CHART_SCENARIOS: dict[str, _ChartScenario] = {
         ],
         "leg": "chart",
     },
-    "workspace-diagnostic": {
-        "step": "Workspace dependency failure reaches the terminal diagnostic",
-        "inputs": [
-            "charts/curie/ci/runtime/workspace-dependency-diagnostic-runtime.sh",
-            *CHART_IMAGE_INPUTS,
-        ],
-        "leg": "workload",
-    },
     "quota-progress": {
         "step": "Quota progress regression",
         "inputs": [
+            WORKLOAD_INSTALL,
             "charts/curie/ci/runtime/idle-capacity-reclamation-runtime.sh",
             *CHART_IMAGE_INPUTS,
         ],
-        "leg": "workload",
+        "leg": "workload-1",
     },
     "factory-resource-profile": {
         "step": "Factory resource profile runtime (#4889)",
         "inputs": [
+            WORKLOAD_INSTALL,
             "charts/curie/ci/runtime/factory-resource-profile-runtime.sh",
             "charts/curie/values.yaml",
             "charts/curie/values.schema.json",
@@ -307,20 +370,25 @@ CHART_SCENARIOS: dict[str, _ChartScenario] = {
             "charts/curie/templates/_helpers.tpl",
             *CHART_IMAGE_INPUTS,
         ],
-        "leg": "workload",
+        "leg": "workload-1",
     },
 }
 CHART_IDS = tuple(sorted(CHART_SCENARIOS))
 
 
-CHART_LEGS = ("chart", "workload")
+CHART_LEGS = ("chart", "upgrade", "workload-1", "workload-2")
 WORKLOAD_SCENARIOS = frozenset(
     {
-        "workspace-diagnostic",
         "quota-progress",
         "connector-secret-rotation",
-        "failed-first-install-retry",
+        "connector-apply-race",
         "factory-resource-profile",
+    }
+)
+UPGRADE_SCENARIOS = frozenset(
+    {
+        "failed-first-install-retry",
+        "platform-runner-upgrade",
     }
 )
 
@@ -330,12 +398,16 @@ def _chart_leg_clause(leg: str) -> str:
 
 
 def _chart_step_if(scenario: str, leg: str | None = None) -> str:
+    # #5255: keep the selected leg while explicitly disabling only this scenario.
+    disabled = " && false" if scenario == "failed-first-install-retry" else ""
     return (
         "${{ "
         + _chart_leg_clause(CHART_SCENARIOS[scenario]["leg"] if leg is None else leg)
         + " && contains(fromJSON(needs.changes.outputs.chart_scenarios), '"
         + scenario
-        + "') }}"
+        + "')"
+        + disabled
+        + " }}"
     )
 
 
@@ -355,17 +427,22 @@ def _matches_chart_input(path: str, value: str) -> bool:
 
 
 def _expected_chart_for_path(path: str) -> tuple[str, ...]:
-    if any(_matches_chart_input(path, value) for value in CHART_SHARED_INPUTS):
-        return CHART_IDS
     matched = tuple(
         scenario
         for scenario in CHART_IDS
-        if any(_matches_chart_input(path, value) for value in CHART_SCENARIOS[scenario]["inputs"])
+        if any(
+            _matches_chart_input(path, value)
+            for value in [
+                *CHART_SHARED_INPUTS,
+                *CHART_SCENARIOS[scenario]["inputs"],
+                *CHART_SCENARIOS[scenario].get("pr_inputs", []),
+            ]
+        )
     )
     if matched:
         return matched
     # An input outside the tier registry takes fallback and proves every scenario.
-    rules = yaml.safe_load(REGISTRY.read_text())["rules"]
+    rules = _yaml_load(REGISTRY.read_text())["rules"]
     if path in rules["exact"] or any(
         path == prefix or path.startswith(prefix + "/") for prefix in rules["prefixes"]
     ):
@@ -441,7 +518,29 @@ def _path_needs_images(path: str) -> bool:
     name = path.rsplit("/", 1)[-1]
     if path in {"uv.lock", "pyproject.toml"} or name in {"uv.lock", "pyproject.toml"}:
         return True
+    if path.startswith((
+        "packages/shell-supervisor/",
+        "runner/src/curie_runner/",
+        "apps/worker/src/curie_worker/kernel/",
+        "apps/worker/src/curie_worker/sandbox/",
+    )) or path in {
+        "apps/worker/src/curie_worker/markers.py",
+        "apps/worker/src/curie_worker/delivery_lease.py",
+        "apps/worker/src/curie_worker/stream_consumer.py",
+        "apps/worker/src/curie_worker/runner_client.py",
+        "apps/worker/src/curie_worker/threadlock.py",
+    }:
+        return True
     return "Dockerfile" in name or name.endswith(".dockerfile")
+
+
+def test_a_shell_supervisor_change_runs_the_image_proofs() -> None:
+    # The shell container proof runs only in the image job, so a supervisor
+    # source change must select it even with no Dockerfile in the diff.
+    assert _SELECTOR_MODULE._needs_images(
+        ["packages/shell-supervisor/src/curie_shell_supervisor/isolation.py"]
+    )
+    assert not _SELECTOR_MODULE._needs_images(["packages/telemetry/src/x.py"])
 
 
 def _path_needs_cli_release(path: str) -> bool:
@@ -451,7 +550,7 @@ def _path_needs_cli_release(path: str) -> bool:
 def _expected_conditional_deselect(*paths: str, pytest_needed: bool = True) -> str:
     if not pytest_needed or not paths:
         return ""
-    rules = yaml.safe_load(REGISTRY.read_text())["rules"]
+    rules = _yaml_load(REGISTRY.read_text())["rules"]
     if any(
         path not in rules["exact"]
         and path not in rules["ignored_exact"]
@@ -477,7 +576,7 @@ def _expected_conditional_deselect(*paths: str, pytest_needed: bool = True) -> s
 def _expected_ci_policy_files(
     *paths: str, registry: Path = REGISTRY, push: bool = False
 ) -> tuple[str, ...]:
-    entries = yaml.safe_load(registry.read_text())["ci_policy_tests"]
+    entries = _yaml_load(registry.read_text())["ci_policy_tests"]
     return tuple(sorted(
         module for module, inputs in entries.items()
         if push or any(
@@ -531,11 +630,11 @@ def _assert_ci_policy_registry(root: Path, entries: dict[str, list[str]]) -> Non
 
 
 def test_ci_policy_registry_covers_modules_and_existing_path_literals() -> None:
-    _assert_ci_policy_registry(REPO_ROOT, yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"])
+    _assert_ci_policy_registry(REPO_ROOT, _yaml_load(REGISTRY.read_text())["ci_policy_tests"])
 
 
 def _policy_guard_fixture(tmp_path: Path) -> dict[str, list[str]]:
-    entries: dict[str, list[str]] = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries: dict[str, list[str]] = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     for directory in CI_POLICY_DIRS:
         for source in (REPO_ROOT / directory / "tests").rglob("test_*.py"):
             destination = tmp_path / source.relative_to(REPO_ROOT)
@@ -668,7 +767,7 @@ def test_ci_policy_workflow_and_push_select_all_modules(
     tmp_path: Path, push: bool, omit_kind: bool
 ) -> None:
     path = ".github/workflows/ci.yaml"
-    entries = yaml.safe_load(REGISTRY.read_text())["ci_policy_tests"]
+    entries = _yaml_load(REGISTRY.read_text())["ci_policy_tests"]
     assert all(".github" in inputs for inputs in entries.values())
     completed, output = _invoke_selector(
         tmp_path, *(() if push else (path,)), push=push, omit_kind=omit_kind
@@ -734,7 +833,7 @@ def test_ci_policy_revision_selection_matches_paths_and_empty_diff(tmp_path: Pat
     "absolute-input", "traversal-input", "duplicate-key",
 ])
 def test_ci_policy_registry_rejects_malformed_entries(tmp_path: Path, mutation: str) -> None:
-    data = yaml.safe_load(VALID_REGISTRY)
+    data = _yaml_load(VALID_REGISTRY)
     module = "tools/e2e-ci-selection/tests/test_e2e_ci_selection.py"
     entries = data["ci_policy_tests"]
     if mutation == "absent":
@@ -757,7 +856,7 @@ def test_ci_policy_registry_rejects_malformed_entries(tmp_path: Path, mutation: 
             "space": module + " other.py",
         }[mutation]
         data["ci_policy_tests"] = {key: entries[module]}
-    contents = yaml.safe_dump(data)
+    contents = _yaml_dump(data)
     if mutation == "duplicate-key":
         contents = VALID_REGISTRY.replace(
             "ci_policy_tests:\n", "ci_policy_tests:\n  " + module + ": [.github]\n"
@@ -779,9 +878,141 @@ def test_ci_policy_valid_synthetic_registry_remains_live(tmp_path: Path) -> None
     )
 
 
+PYTEST_PLAN_KEYS = (
+    "pytest_targets",
+    "pytest_shards",
+    "pytest_storage_shards",
+    "pytest_full_shards",
+)
+PYTEST_SHARD_MAX = 12
+# Paths under these always run the whole suite (the registry's
+# pytest_impact.everything), except the no-impact test directory.
+PYTEST_EVERYTHING_PREFIXES = (
+    "uv.lock",
+    "pyproject.toml",
+    "conftest.py",
+    "compose.dev.yaml",
+    "otel",
+    "packages/test-support",
+    "tools/e2e-ci-selection",
+    "scripts/wait-for-langfuse.py",
+    "scripts/check-released-upgrade.py",
+)
+PYTEST_NO_IMPACT_PREFIX = "tools/e2e-ci-selection/tests"
+
+
+def _under(path: str, prefix: str) -> bool:
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def _pytest_everything_trigger(path: str) -> bool:
+    """Whether a path-mode diff containing this path always runs the full suite."""
+    if _under(path, PYTEST_NO_IMPACT_PREFIX):
+        return False
+    if any(_under(path, prefix) for prefix in PYTEST_EVERYTHING_PREFIXES):
+        return True
+    if path in (".github/workflows/ci.yaml", ".github/e2e-selection.yaml"):
+        return True
+    ignored = _yaml_load(REGISTRY.read_text())["rules"]["ignored_exact"]
+    return "/" not in path and path not in ignored
+
+
+def _pytest_plan_problems(
+    values: dict[str, str],
+    *,
+    expected_scope: str,
+    paths: tuple[str, ...],
+    push: bool,
+    pytest_needed: bool,
+) -> list[str]:
+    """Why the selector's pytest scope and shard plan is wrong, empty when right."""
+    scope = values["pytest_scope"]
+    plan = [values[key] for key in PYTEST_PLAN_KEYS]
+    if push:
+        if scope != "full" or plan != ["", "12", "12", "12"]:
+            return [f"push must be scope full, no targets, 12/12/12, got {scope} {plan}"]
+        return []
+    allowed = {expected_scope}
+    if (
+        expected_scope == "full"
+        and pytest_needed
+        and not any(_pytest_everything_trigger(path) for path in paths)
+    ):
+        allowed.add("impact")
+    problems = []
+    if scope not in allowed:
+        problems.append(f"pytest_scope {scope} not in {sorted(allowed)}")
+    digest = values["pytest_targets"]
+    if scope == "impact":
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            problems.append(f"impact targets must be a sha256 digest, got {digest!r}")
+    elif digest:
+        problems.append(f"scope {scope} must have empty targets, got {digest!r}")
+    try:
+        shards, storage, full = (int(value) for value in plan[1:])
+    except ValueError:
+        return [*problems, f"shard counts must be integers, got {plan[1:]}"]
+    if not (1 <= shards <= PYTEST_SHARD_MAX and 0 <= full <= storage <= shards):
+        problems.append(f"bad shard plan shards={shards} storage={storage} full={full}")
+    return problems
+
+
+class _ExpectedOutput(str):
+    """The expected GITHUB_OUTPUT text, compared structurally to the selector's.
+
+    Every key before the pytest plan, and the key order, must match exactly.
+    pytest_scope and the plan keys are checked by `_pytest_plan_problems`.
+    """
+
+    paths: tuple[str, ...]
+    push: bool
+    pytest_needed: bool
+
+    def __new__(
+        cls, text: str, *, paths: tuple[str, ...], push: bool, pytest_needed: bool
+    ) -> _ExpectedOutput:
+        self = super().__new__(cls, text)
+        self.paths = paths
+        self.push = push
+        self.pytest_needed = pytest_needed
+        return self
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, str):
+            return NotImplemented
+        if not other.endswith("\n"):
+            return False
+        try:
+            actual = _outputs_of(other)
+            expected = _outputs_of(str(self))
+        except ValueError:
+            return False
+        actual_lines = [line.split("=", maxsplit=1)[0] for line in other.splitlines()]
+        if actual_lines != list(expected) or list(actual) != actual_lines:
+            return False
+        skipped = {"pytest_scope", *PYTEST_PLAN_KEYS}
+        if any(actual[key] != value for key, value in expected.items() if key not in skipped):
+            return False
+        return not _pytest_plan_problems(
+            actual,
+            expected_scope=expected["pytest_scope"],
+            paths=self.paths,
+            push=self.push,
+            pytest_needed=self.pytest_needed,
+        )
+
+    def __ne__(self, other: object) -> bool:
+        result = self.__eq__(other)
+        return result if result is NotImplemented else not result
+
+    __hash__ = str.__hash__
+
+
 def _expected_output(
     *selected: str,
     ci_policy_files: tuple[str, ...],
+    paths: tuple[str, ...] = (),
+    push: bool = False,
     pytest_needed: bool = True,
     pytest_deselect: str = "",
     pytest_scope: str = "full",
@@ -814,7 +1045,16 @@ def _expected_output(
     rendered = list(scenarios) if "cluster" in selected_tiers else []
     lines.append("chart_scenarios=" + json.dumps(rendered, separators=(",", ":")))
     lines.append("chart_legs=" + json.dumps(_expected_chart_legs(rendered), separators=(",", ":")))
-    return "\n".join(lines) + "\n"
+    # Placeholders for the pytest plan; `_ExpectedOutput` checks the real values.
+    if push:
+        plan = ["", "12", "12", "12"]
+    else:
+        assert paths, "a pull request expectation must name its paths"
+        plan = ["<empty or sha256>", "<1..12>", "<0..shards>", "<0..storage>"]
+    lines.extend(f"{key}={value}" for key, value in zip(PYTEST_PLAN_KEYS, plan, strict=True))
+    return _ExpectedOutput(
+        "\n".join(lines) + "\n", paths=paths, push=push, pytest_needed=pytest_needed
+    )
 
 
 def _assert_selection(
@@ -847,6 +1087,7 @@ def _assert_selection(
         released_upgrade_full=False,
         chart_scenarios=_expected_chart_for_path(path),
         ci_policy_files=_expected_ci_policy_files(path),
+        paths=(path,),
     )
 
 
@@ -886,15 +1127,17 @@ def test_registry_maps_each_known_surface(
 
 
 @pytest.mark.parametrize(
-    "path",
+    ("path", "selected"),
     [
-        ".github/e2e-selection.yaml",
-        ".github/workflows/ci.yaml",
-        "tools/e2e-ci-selection/select_tiers.py",
+        (".github/e2e-selection.yaml", ("cluster",)),
+        (".github/workflows/ci.yaml", ("cluster",)),
+        ("tools/e2e-ci-selection/select_tiers.py", ()),
     ],
 )
-def test_selector_and_workflow_paths_do_not_boot_kind(tmp_path: Path, path: str) -> None:
-    _assert_selection(tmp_path, path, (), pytest_needed=True)
+def test_selector_and_workflow_paths_select_their_required_tiers(
+    tmp_path: Path, path: str, selected: tuple[str, ...],
+) -> None:
+    _assert_selection(tmp_path, path, selected, pytest_needed=True)
 
 
 @pytest.mark.parametrize(
@@ -1287,20 +1530,20 @@ def test_matrix_input_guard_checks_every_packaged_chart_file(tmp_path: Path) -> 
 def test_helper_directory_guard_checks_each_input_file(
     tmp_path: Path, directory: str, dropped: str
 ) -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     files = _directory_files(directory, ())
     assert dropped in files
     for path in files:
         registry["rules"]["exact"][path] = ["released-upgrade"]
     selected = tmp_path / "selected.yaml"
-    selected.write_text(yaml.safe_dump(registry, sort_keys=False))
+    selected.write_text(_yaml_dump(registry, sort_keys=False))
     script = f'copytree(REPO_ROOT / "{directory}", destination)\n'
     assert _unselected_matrix_inputs(script, selected) == []
 
     del registry["rules"]["exact"][dropped]
     registry["rules"]["ignored_exact"][dropped] = []
     refused = tmp_path / "refused.yaml"
-    refused.write_text(yaml.safe_dump(registry, sort_keys=False))
+    refused.write_text(_yaml_dump(registry, sort_keys=False))
     assert _unselected_matrix_inputs(script, refused) == [
         f"{dropped}: does not select released-upgrade"
     ]
@@ -1443,7 +1686,7 @@ def test_upgrade_input_guard_rejects_relative_and_unclassifiable_reads(
 
 
 def test_released_upgrade_jobs_select_their_inline_repo_inputs() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     problems: dict[str, list[str]] = {}
     for job_name in (
         "e2e-released-upgrade",
@@ -1474,7 +1717,7 @@ def test_released_upgrade_jobs_select_their_inline_repo_inputs() -> None:
 
 
 def test_tier_gated_jobs_select_their_repo_scripts() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     registry = _loaded_registry(REGISTRY)
     tiers_by_output = {OUTPUT_KEYS[tier]: tier for tier in BASE_TIERS}
     checked_jobs: set[str] = set()
@@ -1662,7 +1905,7 @@ def test_e2e_ladder_script_stays_off_released_upgrade(tmp_path: Path) -> None:
     edit that breaks only on the upgraded install first fails on push to main
     or a dispatch, both of which select every tier.
     """
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
 
     def ladder_tiers(job: str) -> list[str | None]:
         return [
@@ -1687,7 +1930,9 @@ def test_genuine_documentation_only_selects_no_runtime_e2e_tiers(
     tmp_path: Path,
     path: str,
 ) -> None:
-    _assert_selection(tmp_path, path, (), pytest_needed=False)
+    # Pytest still runs on a pull request: the tests that read the file and the
+    # always-selected impact set join every diff.
+    _assert_selection(tmp_path, path, (), pytest_needed=True)
 
 
 @pytest.mark.parametrize(
@@ -1695,16 +1940,18 @@ def test_genuine_documentation_only_selects_no_runtime_e2e_tiers(
     [
         ("apps/ui/package.json", True),
         ("apps/ui/pnpm-lock.yaml", True),
-        ("apps/dispatcher/src/curie_dispatcher/app.py", True),
-        ("scripts/README.md", False),
-        ("scripts/check-docs.sh", False),
-        ("scripts/check-pr-body.sh", False),
+        ("packages/channel-gateway/src/curie_channel_gateway/slack/valkey.py", True),
+        ("packages/channel-gateway/src/curie_channel_gateway/slack/app.py", True),
+        # Rule-ignored paths still run their impact readers on a pull request.
+        ("scripts/README.md", True),
+        ("scripts/check-docs.sh", True),
+        ("scripts/check-pr-body.sh", True),
         ("tools/fix-pin-ci/check.py", True),
         (".github/workflows/pr-body.yaml", True),
         ("release/authorize.py", True),
         ("runner/tests/test_repo_toolchain_proof_ci.py", True),
         ("packages/test-support/src/curie_test_support/valkey.py", True),
-        ("examples/coder/evals/cases.json", False),
+        ("examples/coder/evals/cases.json", True),
     ],
 )
 def test_known_non_runtime_paths_select_no_e2e_tiers(
@@ -1771,7 +2018,7 @@ def _strings(value: object) -> list[str]:
 
 
 def _chart_ci_paths_run_by_released_upgrade_jobs() -> set[str]:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     texts = [text for name in RELEASED_UPGRADE_JOBS for text in _strings(jobs[name])]
     texts.extend((REPO_ROOT / script).read_text() for script in RELEASED_UPGRADE_SCRIPTS)
     return {match for text in texts for match in re.findall(rf"{CHART_CI}/[A-Za-z0-9_./-]+", text)}
@@ -1864,12 +2111,14 @@ def test_mixed_root_documentation_and_runtime_diff_selects_runtime_tiers(
         "cluster",
         pytest_deselect=ALL_CONDITIONAL,
         chart_scenarios=(
+            "connector-apply-race",
             "connector-secret-rotation",
             "factory-resource-profile",
+            "platform-runner-upgrade",
             "quota-progress",
-            "workspace-diagnostic",
         ),
         ci_policy_files=_expected_ci_policy_files("ARCHITECTURE.md", "apps/api/main.py"),
+        paths=("ARCHITECTURE.md", "apps/api/main.py"),
     )
 
 
@@ -1878,7 +2127,9 @@ def test_unknown_and_union_selection_are_deterministic(tmp_path: Path) -> None:
     assert unknown.returncode == 0, unknown.stderr
     assert unknown_output == _expected_output(
         *BASE_TIERS,
+        chart_scenarios=CHART_IDS,
         ci_policy_files=_expected_ci_policy_files("new-surface/module.py"),
+        paths=("new-surface/module.py",),
     )
 
     forward, forward_output = _invoke_selector(
@@ -1906,6 +2157,7 @@ def test_unknown_and_union_selection_are_deterministic(tmp_path: Path) -> None:
             ci_policy_files=_expected_ci_policy_files(
                 "charts/curie/values.yaml", "compose.dev.yaml", "otel/collector.yaml"
             ),
+            paths=("charts/curie/values.yaml", "compose.dev.yaml", "otel/collector.yaml"),
         )
     )
 
@@ -1922,6 +2174,7 @@ def test_push_selects_every_tier_without_a_repository(tmp_path: Path) -> None:
         factory=True,
         approval_resume=True,
         ci_policy_files=_expected_ci_policy_files(push=True),
+        push=True,
     )
 
 
@@ -1945,6 +2198,7 @@ def test_omit_kind_drops_cluster_tiers_and_keeps_the_rest(tmp_path: Path) -> Non
         images_needed=True,
         cli_release_needed=True,
         ci_policy_files=_expected_ci_policy_files(push=True),
+        push=True,
     )
 
     chart, chart_output = _invoke_selector(
@@ -1956,6 +2210,7 @@ def test_omit_kind_drops_cluster_tiers_and_keeps_the_rest(tmp_path: Path) -> Non
     assert chart_output == _expected_output(
         pytest_needed=True,
         ci_policy_files=_expected_ci_policy_files("charts/curie/values.yaml"),
+        paths=("charts/curie/values.yaml",),
     )
 
     untouched, untouched_output = _invoke_selector(
@@ -1968,6 +2223,7 @@ def test_omit_kind_drops_cluster_tiers_and_keeps_the_rest(tmp_path: Path) -> Non
         "released-upgrade",
         pytest_needed=True,
         ci_policy_files=_expected_ci_policy_files("charts/curie/values.yaml"),
+        paths=("charts/curie/values.yaml",),
     )
 
 
@@ -2027,6 +2283,7 @@ def test_revisions_select_changed_paths_and_unknown_fallback(tmp_path: Path) -> 
         "local",
         pytest_deselect=ALL_CONDITIONAL,
         ci_policy_files=_expected_ci_policy_files("compose.dev.yaml"),
+        paths=("compose.dev.yaml",),
     )
 
     (repository / "new-surface.txt").write_text("new\n")
@@ -2048,7 +2305,9 @@ def test_revisions_select_changed_paths_and_unknown_fallback(tmp_path: Path) -> 
     assert unknown.returncode == 0, unknown.stderr
     assert unknown_output == _expected_output(
         *BASE_TIERS,
+        chart_scenarios=CHART_IDS,
         ci_policy_files=_expected_ci_policy_files("new-surface.txt"),
+        paths=("new-surface.txt",),
     )
 
 
@@ -2074,6 +2333,7 @@ def _version_only_paths(version: str) -> tuple[str, ...]:
 def _version_only_selection() -> str:
     return _expected_output(
         "local-release",
+        paths=_version_only_paths(_repo_version()),
         pytest_needed=False,
         cli_release_needed=True,
         version_only=True,
@@ -2083,12 +2343,14 @@ def _version_only_selection() -> str:
 
 # What the same five paths selected before #3858, and still select whenever
 # the delta is not version-only.
-def _full_prep_selection() -> str:
+def _full_prep_selection(*extra: str, version: str | None = None) -> str:
+    paths = (*_version_only_paths(version or _repo_version()), *extra)
     return _expected_output(
         *TIERS,
         pytest_deselect=_expected_conditional_deselect(*_version_only_paths(_repo_version())),
         cli_release_needed=True,
         ci_policy_files=_expected_ci_policy_files(*_version_only_paths(_repo_version())),
+        paths=paths,
     )
 
 
@@ -2109,7 +2371,7 @@ def test_another_releases_snapshot_is_not_version_only(tmp_path: Path) -> None:
     assert _repo_version() != "v9.9.9"
     completed, output = _invoke_selector(tmp_path, *_version_only_paths("v9.9.9"))
     assert completed.returncode == 0, completed.stderr
-    assert output == _full_prep_selection()
+    assert output == _full_prep_selection(version="v9.9.9")
 
 
 @pytest.mark.parametrize("extra", ["cli/src/main.rs", "README.md"])
@@ -2117,7 +2379,7 @@ def test_any_other_path_makes_the_prep_diff_not_version_only(tmp_path: Path, ext
     """#3858: one path outside the set restores today's selection."""
     completed, output = _invoke_selector(tmp_path, *_version_only_paths(_repo_version()), extra)
     assert completed.returncode == 0, completed.stderr
-    assert output == _full_prep_selection()
+    assert output == _full_prep_selection(extra)
 
 
 def test_push_is_never_version_only(tmp_path: Path) -> None:
@@ -2129,6 +2391,23 @@ def test_push_is_never_version_only(tmp_path: Path) -> None:
 
 def _outputs_of(output: str) -> dict[str, str]:
     return dict(line.split("=", maxsplit=1) for line in output.splitlines())
+
+
+def test_selector_writes_exactly_the_output_keys_the_expectation_knows(tmp_path: Path) -> None:
+    """A new selector output key must be added to `_expected_output` in one place."""
+    known_pull_request = set(
+        _outputs_of(str(_expected_output(ci_policy_files=(), paths=("README.md",))))
+    )
+    known_push = set(_outputs_of(str(_expected_output(ci_policy_files=(), push=True))))
+    assert known_pull_request == known_push
+    assert set(PYTEST_PLAN_KEYS) <= known_push
+    for invocation in ({"push": True}, {}):
+        paths = () if invocation else ("README.md",)
+        completed, output = _invoke_selector(tmp_path, *paths, **invocation)
+        assert completed.returncode == 0, completed.stderr
+        written = [line.split("=", maxsplit=1)[0] for line in output.splitlines()]
+        assert len(written) == len(set(written))
+        assert set(written) == known_push
 
 
 def _git(repository: Path, *args: str) -> str:
@@ -2199,6 +2478,47 @@ def test_revision_mode_reads_the_version_from_the_head_commit(tmp_path: Path) ->
     assert _outputs_of(output)["local"] == "true"
 
 
+def test_revision_mode_counts_registering_heads_schema_window_as_version_only(
+    tmp_path: Path,
+) -> None:
+    """ADR-0257: bump-version's window registration keeps the prep diff version-only."""
+    catalog_path = "cli/src/application_schema_windows.json"
+    candidate = {"schema_head": "0123", "schema_min": "0120"}
+
+    def catalog(windows: dict) -> str:
+        return json.dumps({"candidate": candidate, "revisions": ["0123"], "windows": windows})
+
+    repository = _new_repository(tmp_path)
+    base = _commit_files(
+        repository,
+        {"cli/Cargo.toml": _cargo_toml("1.2.2"), catalog_path: catalog({})},
+        "base",
+    )
+    version_files = {path: f"{path} bumped\n" for path in _version_only_paths("v1.2.3")}
+    version_files["cli/Cargo.toml"] = _cargo_toml("1.2.3")
+    head = _commit_files(
+        repository,
+        {**version_files, catalog_path: catalog({"1.2.3": candidate})},
+        "prepare v1.2.3",
+    )
+
+    completed, output = _invoke_selector(tmp_path, base=base, head=head, cwd=repository)
+    assert completed.returncode == 0, completed.stderr
+    outputs = _outputs_of(output)
+    assert outputs["version_only"] == "true"
+    assert outputs["pytest"] == "false"
+
+    # Negative control: a window for any other release is not version identity.
+    other = _commit_files(
+        repository,
+        {**version_files, catalog_path: catalog({"1.2.3": candidate, "1.2.4": candidate})},
+        "register a release that has not been cut",
+    )
+    completed, output = _invoke_selector(tmp_path, base=base, head=other, cwd=repository)
+    assert completed.returncode == 0, completed.stderr
+    assert _outputs_of(output)["version_only"] == "false"
+
+
 def test_revision_mode_without_a_cargo_manifest_is_not_version_only(
     tmp_path: Path,
 ) -> None:
@@ -2231,6 +2551,9 @@ ci_policy_tests:
 rules:
   exact:
     compose.dev.yaml: [local]
+    .github/workflows/ci.yaml: [cluster]
+    .github/e2e-selection.yaml: [cluster]
+    tools/runtime-assertion-gate/run.sh: [cluster]
     apps/worker/src/curie_worker/config.py: [released-upgrade]
   prefixes:
     charts: [cluster]
@@ -2239,12 +2562,13 @@ rules:
     README.md: []
   ignored_prefixes:
     docs: []
-""" + yaml.safe_dump(
+""" + _yaml_dump(
     {
         "chart_scenarios": {
             "job": CHART_JOB,
             "shared_inputs": list(CHART_SHARED_INPUTS),
             "scenarios": CHART_SCENARIOS,
+            "fixtures": CHART_SETUP_FIXTURES,
         }
     },
     sort_keys=False,
@@ -2265,6 +2589,7 @@ def test_exact_path_under_ignored_prefix_is_selected(tmp_path: Path) -> None:
         "cluster",
         chart_scenarios=(),
         ci_policy_files=_expected_ci_policy_files("scripts/selected.sh", registry=registry),
+        paths=("scripts/selected.sh",),
     )
     for path in ("scripts/other.sh", "scripts/selected.sh/child.sh"):
         ignored, ignored_output = _invoke_selector(tmp_path, path, registry=registry)
@@ -2272,6 +2597,7 @@ def test_exact_path_under_ignored_prefix_is_selected(tmp_path: Path) -> None:
         assert ignored_output == _expected_output(
             pytest_needed=False,
             ci_policy_files=_expected_ci_policy_files(path, registry=registry),
+            paths=(path,),
         )
 
 
@@ -2347,14 +2673,16 @@ def test_exact_ignore_under_selected_prefix_does_not_hide_siblings(tmp_path: Pat
     assert ignored_output == _expected_output(
         pytest_needed=False,
         ci_policy_files=_expected_ci_policy_files("charts/curie/README.md", registry=registry),
+        paths=("charts/curie/README.md",),
     )
     assert sibling_output == _expected_output(
         "cluster",
         "released-upgrade",
-        chart_scenarios=(),
+        chart_scenarios=("failed-first-install-retry",),
         ci_policy_files=_expected_ci_policy_files(
             "charts/curie/README.md/runtime-check.sh", registry=registry
         ),
+        paths=("charts/curie/README.md/runtime-check.sh",),
     )
 
 
@@ -2366,6 +2694,7 @@ def test_more_specific_ignored_child_of_selected_prefix_is_allowed(tmp_path: Pat
     assert ignored_output == _expected_output(
         pytest_needed=False,
         ci_policy_files=_expected_ci_policy_files("charts/ci/probe.sh", registry=registry),
+        paths=("charts/ci/probe.sh",),
     )
 
     selected, selected_output = _invoke_selector(
@@ -2376,6 +2705,7 @@ def test_more_specific_ignored_child_of_selected_prefix_is_allowed(tmp_path: Pat
         "cluster",
         "released-upgrade",
         ci_policy_files=_expected_ci_policy_files("charts/curie/values.yaml", registry=registry),
+        paths=("charts/curie/values.yaml",),
     )
 
 
@@ -2393,6 +2723,7 @@ AGGREGATE_EXPRESSIONS = {
     "released_upgrade_full": "${{ needs.changes.outputs.released_upgrade_full }}",
     "approval_resume_selected": "${{ needs.changes.outputs.approval_resume }}",
     "factory_selected": "${{ needs.changes.outputs.factory }}",
+    "deep": "${{ needs.changes.outputs.deep }}",
     "skill_local_result": "${{ needs.e2e-ladder.result }}",
     "oidc_result": "${{ needs.e2e-oidc.result }}",
     "local_release_result": "${{ needs.e2e-ladder-release.result }}",
@@ -2408,10 +2739,15 @@ AGGREGATE_EXPRESSIONS = {
     "upgrade_matrix_shards_result": ("${{ needs.e2e-cluster-upgrade-matrix-shards.result }}"),
     "upgrade_matrix_result": "${{ needs.e2e-cluster-upgrade-matrix.result }}",
 }
+# The deferral summary may read the changed runtime assertions; bound to "[]"
+# (none changed) when the aggregate step declares it.
+OPTIONAL_AGGREGATE_EXPRESSIONS = {
+    "runtime_assertions": "${{ needs.changes.outputs.runtime_assertions }}",
+}
 
 
 def _changes_filter_script() -> str:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     trigger = workflow[True]
     nightly = trigger["workflow_dispatch"]["inputs"]["nightly"]
     assert nightly["type"] == "boolean"
@@ -2426,7 +2762,7 @@ def _changes_filter_script() -> str:
     # Pull requests into next select kind tiers by changed paths exactly like
     # main, so the script has no branch that singles next out.
     assert '"next"' not in run
-    assert run.count("select_tiers.py") == 3
+    assert run.count("select_tiers.py") == 4
     return run
 
 
@@ -2435,6 +2771,8 @@ def _assert_changes_filter_route(script: str, event: str, branch: str) -> list[s
         "github.event_name": event,
         "github.ref": f"refs/heads/{branch}",
         "github.base_ref": branch if event == "pull_request" else "",
+        "github.event.merge_group.base_sha": "a" * 40,
+        "github.event.merge_group.head_sha": "b" * 40,
     }.items():
         script = script.replace("${{ " + expression + " }}", value)
     assert "${{" not in script
@@ -2454,7 +2792,8 @@ def _assert_changes_filter_route(script: str, event: str, branch: str) -> list[s
     ]
     options = (
         ["--base", f"origin/{branch}", "--head", "HEAD"]
-        if event == "pull_request" else ["--push"]
+        if event == "pull_request" else
+        ["--base", "a" * 40, "--head", "b" * 40] if event == "merge_group" else ["--push"]
     )
     if event == "push":
         options.append("--omit-kind")
@@ -2484,7 +2823,7 @@ def test_both_trains_omit_kind_on_push_and_keep_full_dispatch(
         *(TIERS if full else TIERS[:3]),
         ci_policy_files=_expected_ci_policy_files(".github/workflows/ci.yaml"),
         images_needed=True, cli_release_needed=True, released_upgrade_full=full,
-        factory=full, approval_resume=full,
+        factory=full, approval_resume=full, push=True,
     )
     if full:
         listed = subprocess.run(
@@ -2549,7 +2888,7 @@ def test_changes_filter_rejects_each_push_and_dispatch_route_mutation(
 
 
 def test_pull_requests_supersede_while_pushes_and_dispatches_queue() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     concurrency = workflow["concurrency"]
     assert set(concurrency) == {"group", "cancel-in-progress"}
     assert concurrency["group"] == (
@@ -2560,7 +2899,7 @@ def test_pull_requests_supersede_while_pushes_and_dispatches_queue() -> None:
     # could be cancelled by a scheduled one, so dispatches and pushes queue.
     assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
     # A new trigger must force a decision about whether its runs cancel.
-    assert set(workflow[True]) == {"push", "pull_request", "workflow_dispatch"}
+    assert set(workflow[True]) == {"push", "pull_request", "merge_group", "workflow_dispatch"}
 
 
 IMAGE_PROOFS_IF = (
@@ -2620,6 +2959,14 @@ IMAGE_PROOF_GROUPS = {
         "Tag the runner image as the harness default (curie-runner)",
         "Repository toolchain proof",
     ),
+    # The static-pool shell image, layered on the runner image the toolchain
+    # group loaded, proven as a root container.
+    "Shell: ": (
+        "Load the API image for the crash proof",
+        "Build the shell image on the runner image",
+        "Absent image fails in required mode (negative control)",
+        "Recycled shells hold nothing from the previous claim",
+    ),
 }
 
 
@@ -2641,10 +2988,14 @@ def _assert_image_proofs(workflow: dict[str, Any]) -> None:
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["needs"] == ["changes", "ci-images"]
     assert job["if"] == IMAGE_PROOFS_IF
-    assert job["env"] == {"CURIE_REPO_TOOLCHAIN_PROOF": "required"}
+    assert job["env"] == {
+        "CURIE_REPO_TOOLCHAIN_PROOF": "required",
+        "CI_REQUIRE_VALKEY_TESTS": "1",
+        "TEST_VALKEY_PW": "",
+    }
     assert not {"defaults", "continue-on-error", "timeout-minutes"} & job.keys()
     steps = job["steps"]
-    assert len(steps) == 40
+    assert len(steps) == 44
     assert [step["name"] for step in steps] == [
         prefix + name for prefix, names in IMAGE_PROOF_GROUPS.items() for name in names
     ], "all former steps must retain group order, with UI before Toolchain"
@@ -2661,8 +3012,11 @@ def _assert_image_proofs(workflow: dict[str, Any]) -> None:
             ("UI: ", "ui"),
             ("Toolchain: ", "runner"),
         )
-    ]
+    ] + [("Shell: Load the API image for the crash proof", "api")]
     for prefix in IMAGE_PROOF_GROUPS:
+        if prefix == "Shell: ":
+            # Runs in the toolchain group's checkout.
+            continue
         checkout = by_name[prefix + "Checkout"]
         assert checkout["uses"].startswith("actions/checkout@")
         assert checkout["with"] == (
@@ -2676,6 +3030,8 @@ def _assert_image_proofs(workflow: dict[str, Any]) -> None:
     assert scope["env"] == {
         "EVENT_NAME": "${{ github.event_name }}",
         "BASE_REF": "${{ github.base_ref }}",
+        "BASE_SHA": "${{ github.event.merge_group.base_sha }}",
+        "HEAD_SHA": "${{ github.event.merge_group.head_sha }}",
     }
     assert by_name["Docker daemon: Set up Buildx"]["id"] == "set_up_buildx"
     assert by_name["Toolchain: Install uv"]["id"] == "install_uv"
@@ -2720,7 +3076,7 @@ def _assert_image_proofs(workflow: dict[str, Any]) -> None:
 
 
 def test_image_proofs_workflow_contract() -> None:
-    _assert_image_proofs(yaml.safe_load(WORKFLOW.read_text()))
+    _assert_image_proofs(_yaml_load(WORKFLOW.read_text()))
 
 
 @pytest.mark.parametrize(
@@ -2733,7 +3089,7 @@ def test_image_proofs_workflow_contract() -> None:
     ],
 )
 def test_image_proofs_rejects_a_group_losing_its_image_gate(name: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     step = next(step for step in workflow["jobs"]["image-proofs"]["steps"] if step["name"] == name)
     step["if"] = step["if"].replace(" && needs.changes.outputs.images == 'true'", "")
@@ -2760,7 +3116,7 @@ def test_image_proofs_rejects_a_group_losing_its_image_gate(name: str) -> None:
     ],
 )
 def test_image_proofs_rejects_a_changed_step_gate(name: str, clause: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     step = next(step for step in workflow["jobs"]["image-proofs"]["steps"] if step["name"] == name)
     step["if"] = step["if"].replace(clause, "true")
@@ -2772,7 +3128,7 @@ def test_image_proofs_rejects_a_changed_step_gate(name: str, clause: str) -> Non
     "mutation", ["missing-step", "toolchain-first", "union-load", "scoped-bootstrap"]
 )
 def test_image_proofs_rejects_a_changed_group_contract(mutation: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_image_proofs(workflow)
     steps = workflow["jobs"]["image-proofs"]["steps"]
     if mutation == "missing-step":
@@ -2799,7 +3155,7 @@ def _assert_upgrade_job_gates(workflow: dict[str, Any]) -> None:
     positive = jobs["e2e-released-upgrade"]["if"]
     assert positive == _nightly_if("needs.changes.outputs.released_upgrade_full == 'true'")
     negative = jobs["e2e-released-upgrade-negative"]["if"]
-    assert negative == "${{ needs.changes.outputs.released_upgrade == 'true' }}"
+    assert negative == RELEASED_UPGRADE_JOB_IF
     assert NIGHTLY_DISPATCH not in negative
 
 
@@ -2811,7 +3167,7 @@ def _assert_upgrade_job_gates(workflow: dict[str, Any]) -> None:
     ],
 )
 def test_upgrade_job_gates_reject_using_the_other_selection(job: str, flag: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     _assert_upgrade_job_gates(workflow)
     workflow["jobs"][job]["if"] = "${{ needs.changes.outputs." + flag + " == 'true' }}"
     with pytest.raises(AssertionError):
@@ -2819,7 +3175,7 @@ def test_upgrade_job_gates_reject_using_the_other_selection(job: str, flag: str)
 
 
 def test_workflow_consumes_each_selection_output_exactly() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     assert jobs["changes"]["outputs"] == {
         "skill": "${{ steps.filter.outputs.skill }}",
@@ -2837,12 +3193,14 @@ def test_workflow_consumes_each_selection_output_exactly() -> None:
         "pytest": "${{ steps.filter.outputs.pytest }}",
         "pytest_deselect": "${{ steps.filter.outputs.pytest_deselect }}",
         "pytest_scope": "${{ steps.filter.outputs.pytest_scope }}",
-        "ci_policy": "${{ steps.filter.outputs.ci_policy }}",
+        **{key: f"${{{{ steps.filter.outputs.{key} }}}}" for key in PYTEST_PLAN_KEYS},
+        "ci_policy":"${{ steps.filter.outputs.ci_policy }}",
         "ci_policy_files": "${{ steps.filter.outputs.ci_policy_files }}",
         "version_only": "${{ steps.filter.outputs.version_only }}",
         "factory": "${{ steps.filter.outputs.factory }}",
         "approval_resume": "${{ steps.filter.outputs.approval_resume }}",
         "runtime_assertions": "${{ steps.runtime.outputs.runtime_assertions }}",
+        "deep": "${{ steps.deep.outputs.deep }}",
     }
 
     skill_local = jobs["e2e-ladder"]
@@ -2860,20 +3218,19 @@ def test_workflow_consumes_each_selection_output_exactly() -> None:
     assert jobs["e2e-ladder-release"]["if"] == (
         "${{ needs.changes.outputs.local_release == 'true' }}"
     )
-    assert jobs["e2e-ladder-cluster"]["if"] == ("${{ needs.changes.outputs.cluster == 'true' }}")
+    assert jobs["e2e-ladder-cluster"]["if"] == CLUSTER_JOB_IF
     _assert_upgrade_job_gates(workflow)
     assert set(jobs["e2e-released-upgrade-negative"]["needs"]) == set(
         jobs["e2e-released-upgrade"]["needs"]
     )
-    assert jobs["e2e-cluster-upgrade-matrix"]["if"] == (
-        "${{ needs.changes.outputs.released_upgrade == 'true' }}"
-    )
+    assert jobs["e2e-cluster-upgrade-matrix"]["if"] == RELEASED_UPGRADE_JOB_IF
     assert "if" not in jobs["e2e-cluster-upgrade-matrix-shards"]
     assert jobs["images"]["if"] == "${{ needs.changes.outputs.images == 'true' }}"
     assert "worker-local-image" not in jobs
     _assert_image_proofs(workflow)
     assert jobs["cli-portability"]["if"] == (
-        "${{ github.event_name != 'pull_request' && needs.changes.outputs.cli_release == 'true' }}"
+        "${{ github.event_name != 'pull_request' && github.event_name != 'merge_group' && "
+        "needs.changes.outputs.cli_release == 'true' }}"
     )
     assert jobs["cli-darwin"]["if"] == jobs["cli-portability"]["if"]
     assert "changes" in jobs["rust-build"]["needs"]
@@ -2964,13 +3321,13 @@ def _assert_connector_image_import_coverage(job: dict[str, Any]) -> None:
 
 
 def test_connector_image_workflow_imports_every_python_server() -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
 
 
 @pytest.mark.parametrize("context", sorted(_connector_image_contexts()))
 def test_connector_image_import_coverage_rejects_deleted_row(context: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     mutated = copy.deepcopy(job)
     rows = mutated["strategy"]["matrix"]["include"]
@@ -2983,7 +3340,7 @@ def test_connector_image_import_coverage_rejects_deleted_row(context: str) -> No
     "step_name", ["Build the native connector image", "Import the connector server"]
 )
 def test_connector_image_import_coverage_rejects_deleted_step(step_name: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     mutated = copy.deepcopy(job)
     mutated["steps"] = [step for step in mutated["steps"] if step.get("name") != step_name]
@@ -2995,7 +3352,7 @@ def test_connector_image_import_coverage_rejects_deleted_step(step_name: str) ->
     "step_name", ["Build the native connector image", "Import the connector server"]
 )
 def test_connector_image_import_coverage_rejects_one_skipped_row(step_name: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"]["images"]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"]["images"]
     _assert_connector_image_import_coverage(job)
     for row in job["strategy"]["matrix"]["include"]:
         if not (REPO_ROOT / row["context"] / "server.py").is_file():
@@ -3011,7 +3368,7 @@ def test_connector_image_import_coverage_rejects_one_skipped_row(step_name: str)
 
 
 def test_upgrade_matrix_shards_job_gates_coverage_and_lists_shards() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix-shards"]
     assert job["outputs"]["shards"] == "${{ steps.list.outputs.shards }}"
     runs = [step["run"] for step in job["steps"] if isinstance(step.get("run"), str)]
@@ -3025,7 +3382,7 @@ def test_upgrade_matrix_shards_job_gates_coverage_and_lists_shards() -> None:
 
 
 def _list_shards(tmp_path: Path, full: str, smoke: str | None = None) -> str:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix-shards"]
     step = next(step for step in job["steps"] if step.get("id") == "list")
     output = tmp_path / f"list-{full}-{smoke}"
@@ -3087,7 +3444,7 @@ def test_upgrade_matrix_smoke_shard_must_be_listed(tmp_path: Path) -> None:
 
 
 def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-cluster-upgrade-matrix"]
     needs = job["needs"]
     if isinstance(needs, str):
@@ -3098,7 +3455,7 @@ def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
         "e2e-cluster-upgrade-matrix-shards",
         "ci-images",
     }
-    assert job["if"] == "${{ needs.changes.outputs.released_upgrade == 'true' }}"
+    assert job["if"] == RELEASED_UPGRADE_JOB_IF
     assert job["timeout-minutes"] == 45
     assert job["strategy"]["fail-fast"] is False
     # 14 shards run in one wave on push and dispatch; 7 took two waves.
@@ -3120,7 +3477,9 @@ def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
     assert evidence["with"]["name"] == "upgrade-matrix-evidence-${{ matrix.shard }}"
     assert evidence["with"]["path"] == ".projects/2590-evidence"
     teardown = named_steps["Tear down the owned upgrade matrix cluster"]
-    assert teardown["if"] == "always()"
+    assert teardown["if"] == (
+        "always() && steps.prepare_kind.outputs.owned_cluster == 'curie-upgrade-matrix'"
+    )
     assert "kind delete cluster --name curie-upgrade-matrix" in teardown["run"]
     assert "kind delete cluster --name curie-upgrade " not in teardown["run"]
 
@@ -3153,7 +3512,7 @@ def test_upgrade_matrix_workflow_runs_one_job_per_shard() -> None:
 
 
 def test_released_upgrade_workflow_pins_issue_2194_runtime_contract() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     job = workflow["jobs"]["e2e-released-upgrade"]
     assert set(job["needs"]) == {"rust-build", "changes", "ci-images"}
@@ -3281,21 +3640,51 @@ def test_released_upgrade_workflow_pins_issue_2194_runtime_contract() -> None:
         "E2E released chart upgrade negative control (nil unsafe helpers)"
     )
     assert negative_job["runs-on"] == "ubuntu-24.04"
-    assert negative_job["if"] == "${{ needs.changes.outputs.released_upgrade == 'true' }}"
+    assert negative_job["if"] == RELEASED_UPGRADE_JOB_IF
     assert job["if"] == _nightly_if("needs.changes.outputs.released_upgrade_full == 'true'")
     assert set(negative_job["needs"]) == set(job["needs"])
     negative_steps = {
         step["name"]: step for step in negative_job["steps"] if isinstance(step.get("name"), str)
     }
     assert len(negative_steps) == sum("name" in step for step in negative_job["steps"])
+    disk_name = "Free disk for the disposable released upgrade cluster"
     for shared in (
         "Install Helm",
-        "Install Calico so NetworkPolicy is enforced",
         "Download and verify the exact public v0.8.2 chart",
         "Write the legacy retained values fixture",
         "Write the managed attester verifier",
+        disk_name,
     ):
         assert negative_steps[shared] == named_steps[shared], shared
+    setup_name = "Install Calico so NetworkPolicy is enforced"
+    for owner_steps, cluster in (
+        (named_steps, "curie-upgrade"),
+        (negative_steps, "curie-upgrade-negative"),
+    ):
+        config = f"kind-{cluster.removeprefix('curie-')}-config.yaml"
+        assert owner_steps[setup_name]["run"] == (
+            f"bash .github/scripts/prepare-kind.sh {cluster} {config}"
+        )
+    matrix_disk = next(
+        step["run"]
+        for step in jobs["e2e-cluster-upgrade-matrix"]["steps"]
+        if step.get("name") == "Free disk for the disposable upgrade matrix cluster"
+    )
+    assert named_steps[disk_name]["run"] == matrix_disk
+    assert "if" not in named_steps[disk_name]
+    for label, owner in (
+        ("e2e-released-upgrade", job),
+        ("e2e-released-upgrade-negative", negative_job),
+    ):
+        names = [step.get("name") for step in owner["steps"]]
+        disk_at = names.index(disk_name)
+        image_loads = [
+            index
+            for index, name in enumerate(names)
+            if isinstance(name, str) and name.startswith("Load ") and "image" in name
+        ]
+        assert image_loads, label
+        assert disk_at < min(image_loads), label
     negative_load = negative_steps["Load the worker image built by the ci-images job"]
     assert negative_load["uses"] == "./.github/actions/load-ci-images"
     assert negative_load["with"]["images"] == "worker"
@@ -3359,10 +3748,15 @@ fi"""
     existing_smoke = [
         step
         for step in existing_cluster_steps
-        if step.get("run") == "bash cli/scripts/e2e-ladder.sh"
+        if "bash cli/scripts/e2e-ladder.sh" in step.get("run", "").splitlines()
     ]
     assert len(existing_smoke) == 1
     assert existing_smoke[0]["env"]["CURIE_E2E_TIERS"] == "cluster"
+    for cluster_smoke in (smoke, existing_smoke[0]):
+        assert (
+            'export CURIE_E2E_KUBE_CONTEXT="$(kubectl config current-context)"'
+            in cluster_smoke["run"]
+        )
 
     assert named_steps["Tear down the disposable upgrade cluster"]["if"] == "always()"
 
@@ -3391,7 +3785,7 @@ def test_upgrade_mutants_change_only_their_target_helpers(tmp_path: Path) -> Non
 
 
 def test_released_upgrade_candidate_images_opt_into_forward_only_migrations() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     steps = workflow["jobs"]["e2e-released-upgrade"]["steps"]
     named_steps = {step["name"]: step for step in steps if isinstance(step.get("name"), str)}
 
@@ -3413,7 +3807,7 @@ def test_released_upgrade_candidate_images_opt_into_forward_only_migrations() ->
 
 
 def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     jobs = workflow["jobs"]
     job = jobs["e2e-released-upgrade"]
     named_steps = {step["name"]: step for step in job["steps"] if isinstance(step.get("name"), str)}
@@ -3509,7 +3903,7 @@ def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> Non
         step.get("name") for step in negative_job["steps"]
     }
 
-    helm_ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "helm-ci.yaml").read_text())
+    helm_ci = _yaml_load((REPO_ROOT / ".github" / "workflows" / "helm-ci.yaml").read_text())
     helm_runs = "\n".join(
         step.get("run", "")
         for job in helm_ci["jobs"].values()
@@ -3520,7 +3914,7 @@ def test_released_upgrade_workflow_pins_issue_2097_live_manifest_parity() -> Non
 
 
 def _aggregate_contract() -> tuple[str, dict[str, str]]:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     job = workflow["jobs"]["e2e-required"]
     assert job["name"] == "E2E required"
     assert set(job["needs"]) == {
@@ -3558,6 +3952,11 @@ def _aggregate_contract() -> tuple[str, dict[str, str]]:
         environment_names = [name for name, value in step["env"].items() if value == expression]
         assert len(environment_names) == 1, expression
         bindings[semantic_name] = environment_names[0]
+    for semantic_name, expression in OPTIONAL_AGGREGATE_EXPRESSIONS.items():
+        environment_names = [name for name, value in step["env"].items() if value == expression]
+        assert len(environment_names) <= 1, expression
+        if environment_names:
+            bindings[semantic_name] = environment_names[0]
     return step["run"], bindings
 
 
@@ -3575,6 +3974,8 @@ class _AggregateOverrides(TypedDict, total=False):
     released_upgrade_full: str
     approval_resume_selected: str
     factory_selected: str
+    deep: str
+    runtime_assertions: str
     skill_local_result: str
     oidc_result: str
     local_release_result: str
@@ -3613,6 +4014,9 @@ def _run_aggregate(
         "released_upgrade_full": "false",
         "approval_resume_selected": "false",
         "factory_selected": "false",
+        # Deep tiers run unless a test is about pull request deferral.
+        "deep": "true",
+        "runtime_assertions": "[]",
         "skill_local_result": "skipped",
         "oidc_result": "skipped",
         "local_release_result": "skipped",
@@ -3642,9 +4046,16 @@ def _run_aggregate(
         else:
             state["forge_instance_result"] = "skipped"
     if "chart_scenarios" not in overrides and state["cluster_selected"] == "true":
-        state["chart_scenarios"] = '["workspace-diagnostic"]'
+        state["chart_scenarios"] = '["quota-progress"]'
     environment = os.environ.copy()
-    environment.update({bindings[name]: value for name, value in state.items()})
+    environment.update(
+        {
+            bindings[name]: value
+            for name, value in state.items()
+            if name in bindings or name not in OPTIONAL_AGGREGATE_EXPRESSIONS
+        }
+    )
+    environment["GITHUB_STEP_SUMMARY"] = os.devnull
     return subprocess.run(
         ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
         cwd=REPO_ROOT,
@@ -3668,8 +4079,10 @@ def test_e2e_required_validates_docs_only_ladder_skips(tmp_path: Path) -> None:
     selected, output = _invoke_selector(tmp_path, "ARCHITECTURE.md")
     assert selected.returncode == 0, selected.stderr
     assert output == _expected_output(
-        pytest_needed=False,
+        pytest_needed=True,
+        pytest_deselect=_expected_conditional_deselect("ARCHITECTURE.md"),
         ci_policy_files=_expected_ci_policy_files("ARCHITECTURE.md"),
+        paths=("ARCHITECTURE.md",),
     )
     outputs = dict(line.split("=", maxsplit=1) for line in output.splitlines())
 
@@ -4131,7 +4544,6 @@ def _selector_outputs_omit_kind(tmp_path: Path, path: str) -> dict[str, str]:
 
 
 CLUSTER_RUNG_MOVED_PROOFS = {
-    "Langfuse web waits for delayed Postgres without restarting": "e2e-cluster-chart-regressions",
     "Connector that never listens stays not-Ready until it binds": "e2e-cluster-chart-regressions",
     "Runner BYO egress enforces (not just rendered)": "e2e-cluster-chart-regressions",
     "Rollout-free first invocation and dead-consumer recovery": "e2e-cluster-rollout-recovery",
@@ -4139,7 +4551,7 @@ CLUSTER_RUNG_MOVED_PROOFS = {
 
 
 def test_single_regression_proofs_run_outside_the_cluster_rung() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     rung_steps = {step.get("name") for step in jobs["e2e-ladder-cluster"]["steps"]}
     for name, job_id in CLUSTER_RUNG_MOVED_PROOFS.items():
         assert name not in rung_steps, name
@@ -4164,44 +4576,40 @@ def test_single_regression_proofs_run_outside_the_cluster_rung() -> None:
     assert "e2e-cluster-rollout-recovery" in jobs["e2e-required"]["needs"]
 
 
-WORKLOAD_STAGING_IF = (
-    "${{ matrix.leg == 'workload' && "
-    "(contains(fromJSON(needs.changes.outputs.chart_scenarios), 'workspace-diagnostic') "
-    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'quota-progress') "
+CHART_CANDIDATE_STAGING_IF = (
+    "${{ (startsWith(matrix.leg, 'workload-') && "
+    "(contains(fromJSON(needs.changes.outputs.chart_scenarios), 'quota-progress') "
     "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'connector-secret-rotation') "
-    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'failed-first-install-retry') "
-    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'factory-resource-profile')) }}"
+    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'connector-apply-race') "
+    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'factory-resource-profile'))) "
+    "|| (matrix.leg == 'upgrade' && "
+    "(contains(fromJSON(needs.changes.outputs.chart_scenarios), 'failed-first-install-retry') "
+    "|| contains(fromJSON(needs.changes.outputs.chart_scenarios), 'platform-runner-upgrade'))) }}"
 )
 
 
-def test_workspace_diagnostic_reuses_the_chart_cluster_and_candidate_artifacts() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+def test_workload_leg_reuses_the_chart_cluster_and_candidate_artifacts() -> None:
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     chart = jobs["e2e-cluster-chart-regressions"]
     assert chart["needs"] == ["rust-build", "changes", "ci-images"]
     steps = chart["steps"]
-    workspace = next(
+    quota = next(
         step
         for step in steps
-        if step.get("name") == "Workspace dependency failure reaches the terminal diagnostic"
+        if step.get("name") == CHART_SCENARIOS["quota-progress"]["step"]
     )
-    assert workspace["env"] == {
+    assert quota["env"] == {
         "CURIE_BIN": "${{ github.workspace }}/cli/target/release/curie",
         "CURIE_SCENARIO_CONTEXT": "kind-curie-e2e",
         "CURIE_SCENARIO_RUN_ID": "${{ github.run_id }}-${{ github.run_attempt }}",
-        "CURIE_SCENARIO_API_IMAGE": "curie-api:wsdiag-${{ github.sha }}",
-        "CURIE_SCENARIO_WORKER_IMAGE": "curie-worker:wsdiag-${{ github.sha }}",
-        "CURIE_SCENARIO_RUNNER_IMAGE": "curie-runner:wsdiag-${{ github.sha }}",
+        "CURIE_SCENARIO_API_IMAGE": "curie-api:chart-runtime-${{ github.sha }}",
+        "CURIE_SCENARIO_WORKER_IMAGE": "curie-worker:chart-runtime-${{ github.sha }}",
+        "CURIE_SCENARIO_RUNNER_IMAGE": "curie-runner:chart-runtime-${{ github.sha }}",
     }
-    commands = workspace["run"].replace("\\\n", " ")
-    assert [" ".join(line.split()) for line in commands.splitlines() if line.strip()] == [
-        "set -euo pipefail",
-        "bash tools/runtime-assertion-gate/run.sh "
-        "charts/curie/ci/runtime/workspace-dependency-diagnostic-runtime.sh",
-    ]
     staging_names = [
-        "Download the workspace diagnostic CLI",
-        "Load the workspace diagnostic candidate images",
-        "Stage the workspace diagnostic images in kind",
+        "Download the candidate chart runtime CLI",
+        "Load the candidate chart runtime images",
+        "Stage the candidate chart runtime images in kind",
     ]
     staging = [step for step in steps if step.get("name") in staging_names]
     assert [step["name"] for step in staging] == staging_names
@@ -4211,10 +4619,10 @@ def test_workspace_diagnostic_reuses_the_chart_cluster_and_candidate_artifacts()
         if step.get("name") == "Install Calico so NetworkPolicy is actually enforced"
     )
     assert calico_index < steps.index(staging[0]) < steps.index(staging[1])
-    assert steps.index(staging[1]) < steps.index(staging[2]) < steps.index(workspace)
-    assert workspace["if"] == _chart_step_if("workspace-diagnostic")
+    assert steps.index(staging[1]) < steps.index(staging[2]) < steps.index(quota)
+    assert quota["if"] == _chart_step_if("quota-progress")
     for step in staging:
-        assert step["if"] == WORKLOAD_STAGING_IF, step
+        assert step["if"] == CHART_CANDIDATE_STAGING_IF, step
         assert "continue-on-error" not in step
     download, load, stage = staging
     assert download["uses"].startswith("actions/download-artifact@")
@@ -4230,17 +4638,17 @@ def test_workspace_diagnostic_reuses_the_chart_cluster_and_candidate_artifacts()
     for component in ("api", "worker", "runner"):
         assert (
             f"docker tag curie-ci/{component}:candidate "
-            f"curie-{component}:wsdiag-${{{{ github.sha }}}}"
+            f"curie-{component}:chart-runtime-${{{{ github.sha }}}}"
         ) in stage_run
     assert stage_run.count("kind load docker-image") == 1
     assert "--name curie-e2e" in stage_run
     image_load = stage_run[stage_run.index("kind load docker-image") :]
     for component in ("api", "worker", "runner"):
-        assert f"curie-{component}:wsdiag-${{{{ github.sha }}}}" in image_load
+        assert f"curie-{component}:chart-runtime-${{{{ github.sha }}}}" in image_load
 
 
 def test_failed_first_install_retry_reuses_the_chart_cluster_and_candidate_artifacts() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = chart["steps"]
     matches = [
         step
@@ -4249,12 +4657,14 @@ def test_failed_first_install_retry_reuses_the_chart_cluster_and_candidate_artif
     ]
     assert len(matches) == 1
     retry = matches[0]
-    workspace = next(
-        step for step in steps if step.get("if") == _chart_step_if("workspace-diagnostic")
+    quota = next(
+        step for step in steps if step.get("if") == _chart_step_if("quota-progress")
     )
+    # #5255 retains selection and candidate wiring while execution is disabled.
     assert retry["if"] == _chart_step_if("failed-first-install-retry")
+    assert retry["if"].endswith(" && false }}")
     assert retry["timeout-minutes"] == 30
-    assert retry["env"] == workspace["env"]
+    assert retry["env"] == quota["env"]
     assert "continue-on-error" not in retry
     commands = retry["run"].replace("\\\n", " ")
     assert [" ".join(line.split()) for line in commands.splitlines() if line.strip()] == [
@@ -4265,25 +4675,25 @@ def test_failed_first_install_retry_reuses_the_chart_cluster_and_candidate_artif
     stage = next(
         step
         for step in steps
-        if step.get("name") == "Stage the workspace diagnostic images in kind"
+        if step.get("name") == "Stage the candidate chart runtime images in kind"
     )
     assert steps.index(stage) < steps.index(retry)
 
 
 def test_factory_resource_profile_runs_on_the_workload_leg() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = chart["steps"]
     name = CHART_SCENARIOS["factory-resource-profile"]["step"]
     matches = [step for step in steps if step.get("name") == name]
     assert len(matches) == 1
     profile = matches[0]
-    workspace = next(
-        step for step in steps if step.get("if") == _chart_step_if("workspace-diagnostic")
+    quota = next(
+        step for step in steps if step.get("if") == _chart_step_if("quota-progress")
     )
     assert profile["if"] == _chart_step_if("factory-resource-profile")
     assert profile["timeout-minutes"] == 30
     assert "continue-on-error" not in profile
-    assert profile["env"] == workspace["env"]
+    assert profile["env"] == quota["env"]
     commands = profile["run"].replace("\\\n", " ")
     assert [" ".join(line.split()) for line in commands.splitlines() if line.strip()] == [
         "set -euo pipefail",
@@ -4293,12 +4703,12 @@ def test_factory_resource_profile_runs_on_the_workload_leg() -> None:
     stage = next(
         step
         for step in steps
-        if step.get("name") == "Stage the workspace diagnostic images in kind"
+        if step.get("name") == "Stage the candidate chart runtime images in kind"
     )
     assert steps.index(stage) < steps.index(profile)
 
 def test_quota_progress_runs_on_the_workload_leg() -> None:
-    chart = yaml.safe_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
+    chart = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]
     steps = [step for step in chart["steps"] if step.get("name") == "Quota progress regression"]
     assert len(steps) == 1
     quota = steps[0]
@@ -4309,10 +4719,13 @@ def test_quota_progress_runs_on_the_workload_leg() -> None:
         "CURIE_BIN": "${{ github.workspace }}/cli/target/release/curie",
         "CURIE_SCENARIO_CONTEXT": "kind-curie-e2e",
         "CURIE_SCENARIO_RUN_ID": "${{ github.run_id }}-${{ github.run_attempt }}",
-        "CURIE_SCENARIO_API_IMAGE": "curie-api:wsdiag-${{ github.sha }}",
-        "CURIE_SCENARIO_WORKER_IMAGE": "curie-worker:wsdiag-${{ github.sha }}",
-        "CURIE_SCENARIO_RUNNER_IMAGE": "curie-runner:wsdiag-${{ github.sha }}",
+        "CURIE_SCENARIO_API_IMAGE": "curie-api:chart-runtime-${{ github.sha }}",
+        "CURIE_SCENARIO_WORKER_IMAGE": "curie-worker:chart-runtime-${{ github.sha }}",
+        "CURIE_SCENARIO_RUNNER_IMAGE": "curie-runner:chart-runtime-${{ github.sha }}",
     }
+    assert quota["shell"] == (
+        "uv run python tools/sandbox-admission-observer/run.py -- bash {0}"
+    )
     commands = quota["run"].replace("\\\n", " ")
     assert [" ".join(line.split()) for line in commands.splitlines() if line.strip()] == [
         "set -euo pipefail",
@@ -4384,7 +4797,7 @@ def test_approval_resume_follows_push_and_kind_omission(tmp_path: Path) -> None:
     assert _outputs_of(next_pr_output)["approval_resume"] == "false"
 
 
-@pytest.mark.parametrize("event_name", ["pull_request", "push", "workflow_dispatch"])
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group", "push", "workflow_dispatch"])
 def test_aggregate_requires_approval_resume_success_when_selected(
     event_name: str,
 ) -> None:
@@ -4439,10 +4852,10 @@ def test_negative_control_covers_approval_resume_result() -> None:
 
 
 def test_approval_resume_job_runs_on_pull_requests_and_gates_e2e_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[APPROVAL_RESUME_JOB]
     assert job["name"] == "E2E approval resume after worker and store restarts (kind)"
-    assert job["if"] == "${{ needs.changes.outputs.approval_resume == 'true' }}"
+    assert job["if"] == APPROVAL_RESUME_JOB_IF
     assert "pull_request" not in job["if"]
     assert job["needs"] == ["rust-build", "changes", "ci-images"]
     assert APPROVAL_RESUME_JOB in jobs["e2e-required"]["needs"]
@@ -4548,7 +4961,80 @@ def test_unrelated_paths_do_not_select_admitted_agent_factory(tmp_path: Path, pa
     assert _outputs_of(output)["factory"] == "false", path
 
 
-@pytest.mark.parametrize("event_name", ["pull_request", "push", "workflow_dispatch"])
+# #5916: these runner publication files select the scripted factory legs.
+# A sibling that is not one of the five must stay unselected.
+RUNNER_PUBLICATION_PATHS = (
+    "runner/src/curie_runner/session.py",
+    "runner/src/curie_runner/approval.py",
+    "runner/src/curie_runner/harness/claude/approval.py",
+    "runner/src/curie_runner/translate.py",
+    "runner/src/curie_runner/fake.py",
+)
+
+
+@pytest.mark.parametrize("path", RUNNER_PUBLICATION_PATHS)
+def test_runner_publication_paths_select_scripted_factory(tmp_path: Path, path: str) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    outputs = _outputs_of(output)
+    assert outputs["factory"] == "true", path
+    assert outputs["cluster"] == "true", path
+    # The exact approval.py file stays on the approval-resume list too.
+    approval_resume = path == "runner/src/curie_runner/approval.py"
+    assert outputs["approval_resume"] == str(approval_resume).lower(), path
+
+
+@pytest.mark.parametrize("path", RUNNER_PUBLICATION_PATHS)
+def test_runner_publication_factory_selection_respects_kind_omission(
+    tmp_path: Path, path: str
+) -> None:
+    completed, output = _invoke_selector(tmp_path, path, omit_kind=True)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert _outputs_of(output)["factory"] == "false", path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "runner/src/curie_runner/session.py.other",
+        "runner/src/curie_runner/memory.py",
+    ],
+)
+def test_unrelated_runner_siblings_do_not_select_scripted_factory(
+    tmp_path: Path, path: str
+) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert _outputs_of(output)["factory"] == "false", path
+
+
+@pytest.mark.parametrize("path", [f"{path}/child.py" for path in RUNNER_PUBLICATION_PATHS])
+def test_runner_publication_slash_children_do_not_select_scripted_factory(
+    tmp_path: Path, path: str
+) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    outputs = _outputs_of(output)
+    assert outputs["factory"] == "false", path
+    # approval.py/child.py still matches the approval-resume prefix rule.
+    if path == "runner/src/curie_runner/approval.py/child.py":
+        assert outputs["approval_resume"] == "true", path
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "runner/src/curie_runner/preflight/check.py",
+        "runner/src/curie_runner/verification.py/child.py",
+    ],
+)
+def test_existing_factory_prefixes_still_match_children(tmp_path: Path, path: str) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert _outputs_of(output)["factory"] == "true", path
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group", "push", "workflow_dispatch"])
 @pytest.mark.parametrize("result", ["failure", "skipped", "cancelled", ""])
 def test_aggregate_requires_scripted_factory_success_when_selected(
     event_name: str, result: str
@@ -4561,7 +5047,7 @@ def test_aggregate_requires_scripted_factory_success_when_selected(
     assert rejected.returncode != 0, rejected.stdout + rejected.stderr
 
 
-@pytest.mark.parametrize("event_name", ["pull_request", "push", "workflow_dispatch"])
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group", "push", "workflow_dispatch"])
 @pytest.mark.parametrize("result", ["success", "failure", "cancelled", ""])
 def test_aggregate_requires_scripted_factory_skip_when_not_selected(
     event_name: str, result: str
@@ -4574,7 +5060,7 @@ def test_aggregate_requires_scripted_factory_skip_when_not_selected(
 
 
 @pytest.mark.parametrize("sibling", sorted(FACTORY_SIBLING_RESULTS))
-@pytest.mark.parametrize("event_name", ["pull_request", "push", "workflow_dispatch"])
+@pytest.mark.parametrize("event_name", ["pull_request", "merge_group", "push", "workflow_dispatch"])
 @pytest.mark.parametrize("selected", ["true", "false"])
 def test_aggregate_requires_factory_sibling_results_to_follow_factory_selection(
     event_name: str,
@@ -4704,6 +5190,37 @@ def test_static_token_rotation_inputs_select_the_factory_runtime(tmp_path: Path,
     assert _outputs_of(output)["factory"] == "true"
 
 
+JIRA_ONE_TICKET_INPUTS = (
+    "tools/jira-stub/jira_stub.py",
+    "tools/jira-stub/tests/test_jira_stub.py",
+    "apps/api/tests/forge_fakes/jira.py",
+)
+
+
+@pytest.mark.parametrize("path", JIRA_ONE_TICKET_INPUTS)
+def test_jira_one_ticket_inputs_select_the_factory_runtime(tmp_path: Path, path: str) -> None:
+    """An edit confined to the Jira stub or its fake must run the jira-one-ticket leg."""
+
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stderr
+    assert _outputs_of(output)["factory"] == "true"
+
+
+@pytest.mark.parametrize("path", JIRA_ONE_TICKET_INPUTS)
+def test_jira_one_ticket_inputs_select_nothing_without_their_prefixes(path: str) -> None:
+    """Negative control: with the entries removed these paths select no factory leg."""
+
+    selector = _load_selector_module()
+    kept = tuple(
+        prefix
+        for prefix in selector.FACTORY_PREFIXES
+        if prefix not in {"tools/jira-stub", "apps/api/tests/forge_fakes/jira.py"}
+    )
+    assert len(kept) == len(selector.FACTORY_PREFIXES) - 2
+    assert not selector._matches_scenario(path, kept)
+    assert selector._matches_scenario(path, selector.FACTORY_PREFIXES)
+
+
 @pytest.mark.parametrize(
     "path",
     (
@@ -4720,9 +5237,28 @@ def test_unrelated_changes_do_not_select_the_factory_runtime(tmp_path: Path, pat
 
 
 FRESH_INSTALL_TEST = "test_fresh_cluster_up_converges_without_rerun"
+SCRIPTED_PUBLICATION_COMMAND = (
+    "python3 tools/factory-e2e/factory_e2e.py scripted --scenario publication"
+)
+SCRIPTED_JIRA_COMMAND = (
+    "python3 tools/factory-e2e/factory_e2e.py scripted --scenario jira-one-ticket"
+)
+SCRIPTED_LEARNED_RULES_COMMAND = (
+    "python3 tools/factory-e2e/factory_e2e.py scripted --scenario learned-rules"
+    " --transcript tools/model-script/transcripts/learned-rules-chain-a.json"
+)
 SCRIPTED_FACTORY_LEGS = (
-    ("scenario", lambda run: run == "python3 tools/factory-e2e/factory_e2e.py scripted"),
-    ("initial-binding", lambda run: INITIAL_BINDING_MODULE in run),
+    ("scenario", lambda run: run == SCRIPTED_PUBLICATION_COMMAND),
+    ("jira-one-ticket", lambda run: run == SCRIPTED_JIRA_COMMAND),
+    *(
+        (f"initial-binding-{index}",
+         lambda run, index=index: (
+             INITIAL_BINDING_MODULE in run
+             and f"--case-shard {index}/3" in run
+             and "--durations=0" in run
+         ))
+        for index in range(1, 4)
+    ),
     (
         "static-token-rotation",
         lambda run: run == f"uv run pytest -q -n 0 {STATIC_TOKEN_ROTATION_MODULE}",
@@ -4731,8 +5267,16 @@ SCRIPTED_FACTORY_LEGS = (
         "fresh-install",
         lambda run: run == f"uv run pytest -q -n 0 {CLUSTER_UP_MODULE}::{FRESH_INSTALL_TEST}",
     ),
+    ("learned-rules", lambda run: run == SCRIPTED_LEARNED_RULES_COMMAND),
 )
 SCRIPTED_FACTORY_EVIDENCE_STEP = "Upload scripted factory evidence"
+SCRIPTED_JIRA_EVIDENCE_STEP = "Upload scripted Jira one-ticket evidence"
+# Each evidence upload runs in its own leg only, even when that leg failed.
+SCRIPTED_FACTORY_EVIDENCE = {
+    SCRIPTED_FACTORY_EVIDENCE_STEP: "always() && matrix.suite == 'scenario'",
+    SCRIPTED_JIRA_EVIDENCE_STEP: "always() && matrix.suite == 'jira-one-ticket'",
+    "Upload scripted learned rules evidence": "always() && matrix.suite == 'learned-rules'",
+}
 
 
 def _assert_scripted_factory_legs_map_one_to_one(job: dict[str, Any]) -> None:
@@ -4757,14 +5301,12 @@ def _assert_scripted_factory_legs_map_one_to_one(job: dict[str, Any]) -> None:
     for step in steps:
         if "matrix.suite" not in json.dumps(step) or any(step is owner for owner in claimed):
             continue
-        if not (
-            step.get("name") == SCRIPTED_FACTORY_EVIDENCE_STEP
-            and step.get("if") == "always() && matrix.suite == 'scenario'"
-        ):
+        if SCRIPTED_FACTORY_EVIDENCE.get(step.get("name", "")) != step.get("if"):
             raise AssertionError(f"unexpected matrix.suite use in step {step.get('name')!r}")
-    evidence = [s for s in steps if s.get("name") == SCRIPTED_FACTORY_EVIDENCE_STEP]
-    if len(evidence) != 1 or evidence[0].get("if") != "always() && matrix.suite == 'scenario'":
-        raise AssertionError("evidence upload must run only in the scenario leg")
+    for name, condition in SCRIPTED_FACTORY_EVIDENCE.items():
+        evidence = [s for s in steps if s.get("name") == name]
+        if len(evidence) != 1 or evidence[0].get("if") != condition:
+            raise AssertionError(f"{name!r} must run only under {condition!r}")
 
 
 def _scripted_factory_step(job: dict[str, Any], leg: str) -> dict[str, Any]:
@@ -4783,28 +5325,83 @@ def _misdirect_step_if(job: dict[str, Any]) -> None:
     _scripted_factory_step(job, "scenario")["if"] = "matrix.suite == 'initial-binding'"
 
 
+def _select_facts_in_factory_ci(job: dict[str, Any]) -> None:
+    step = _scripted_factory_step(job, "scenario")
+    step["run"] = step["run"].replace("--scenario publication", "--scenario facts")
+
+
 def _enable_fail_fast(job: dict[str, Any]) -> None:
     job["strategy"]["fail-fast"] = True
 
 
 def _unguard_evidence(job: dict[str, Any]) -> None:
-    evidence = next(s for s in job["steps"] if s.get("name") == SCRIPTED_FACTORY_EVIDENCE_STEP)
+    evidence = next(s for s in job["steps"] if s.get("name") == "Upload scripted factory evidence")
     evidence["if"] = "always()"
 
 
+def _drop_jira_leg(job: dict[str, Any]) -> None:
+    job["strategy"]["matrix"]["suite"].remove("jira-one-ticket")
+
+
+def _run_publication_in_jira_leg(job: dict[str, Any]) -> None:
+    _scripted_factory_step(job, "jira-one-ticket")["run"] = SCRIPTED_PUBLICATION_COMMAND
+
+
+def _upload_jira_evidence_only_on_success(job: dict[str, Any]) -> None:
+    evidence = next(s for s in job["steps"] if s.get("name") == SCRIPTED_JIRA_EVIDENCE_STEP)
+    evidence["if"] = "matrix.suite == 'jira-one-ticket'"
+
+
+def _drop_learned_rules_leg(job: dict[str, Any]) -> None:
+    job["strategy"]["matrix"]["suite"].remove("learned-rules")
+
+
+def _unguard_learned_rules_evidence(job: dict[str, Any]) -> None:
+    evidence = next(
+        s for s in job["steps"] if s.get("name") == "Upload scripted learned rules evidence"
+    )
+    evidence["if"] = "always()"
+
+
+def _misdirect_learned_rules_evidence(job: dict[str, Any]) -> None:
+    evidence = next(
+        s for s in job["steps"] if s.get("name") == "Upload scripted learned rules evidence"
+    )
+    evidence["if"] = "always() && matrix.suite == 'scenario'"
+
+
+def _select_publication_in_learned_rules(job: dict[str, Any]) -> None:
+    step = _scripted_factory_step(job, "learned-rules")
+    step["run"] = step["run"].replace("--scenario learned-rules", "--scenario publication")
+
+
 def test_scripted_factory_matrix_maps_each_suite_to_exactly_one_leg() -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
     _assert_scripted_factory_legs_map_one_to_one(job)
 
 
 @pytest.mark.parametrize(
     "mutate",
-    (_drop_leg, _drop_step_if, _misdirect_step_if, _enable_fail_fast, _unguard_evidence),
+    (
+        _drop_leg,
+        _drop_step_if,
+        _misdirect_step_if,
+        _select_facts_in_factory_ci,
+        _enable_fail_fast,
+        _unguard_evidence,
+        _drop_jira_leg,
+        _run_publication_in_jira_leg,
+        _upload_jira_evidence_only_on_success,
+        _drop_learned_rules_leg,
+        _unguard_learned_rules_evidence,
+        _misdirect_learned_rules_evidence,
+        _select_publication_in_learned_rules,
+    ),
 )
 def test_scripted_factory_leg_mapping_rejects_skippable_shapes(
     mutate: Callable[[dict[str, Any]], None],
 ) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][SCRIPTED_FACTORY_JOB]
     _assert_scripted_factory_legs_map_one_to_one(job)
     mutated = copy.deepcopy(job)
     mutate(mutated)
@@ -4813,39 +5410,35 @@ def test_scripted_factory_leg_mapping_rejects_skippable_shapes(
 
 
 def test_scripted_factory_job_runs_on_pull_requests_and_gates_e2e_required(tmp_path: Path) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[SCRIPTED_FACTORY_JOB]
     assert job["name"] == "E2E scripted factory (kind, scripted model, ${{ matrix.suite }})"
     _assert_scripted_factory_legs_map_one_to_one(job)
-    assert job["if"] == "${{ needs.changes.outputs.factory == 'true' }}"
+    assert job["if"] == FACTORY_JOB_IF
     assert "pull_request" not in job["if"]
     assert job["needs"] == ["rust-build", "changes", "ci-images"]
     assert SCRIPTED_FACTORY_JOB in jobs["e2e-required"]["needs"]
 
-    scenario = [
-        step
-        for step in job["steps"]
-        if step.get("run") == "python3 tools/factory-e2e/factory_e2e.py scripted"
-    ]
-    assert len(scenario) == 1
-    assert scenario[0]["env"] == {
-        "CURIE_BIN": "${{ github.workspace }}/cli/target/release/curie",
-        "BUILDX_BUILDER": "default",
-    }
-    assert "continue-on-error" not in scenario[0]
+    for command in (SCRIPTED_PUBLICATION_COMMAND, SCRIPTED_JIRA_COMMAND):
+        scenario = [step for step in job["steps"] if step.get("run") == command]
+        assert len(scenario) == 1
+        assert scenario[0]["env"] == {
+            "CURIE_BIN": "${{ github.workspace }}/cli/target/release/curie",
+            "BUILDX_BUILDER": "default",
+        }
+        assert "continue-on-error" not in scenario[0]
 
     steps = job["steps"]
     registrations = [step for step in steps if INITIAL_BINDING_MODULE in step.get("run", "")]
-    assert len(registrations) == 1
-    registration = registrations[0]
+    assert len(registrations) == 3
     rotations = [step for step in steps if STATIC_TOKEN_ROTATION_MODULE in step.get("run", "")]
     assert len(rotations) == 1
     rotation = rotations[0]
     assert rotation["run"] == f"uv run pytest -q -n 0 {STATIC_TOKEN_ROTATION_MODULE}"
     assert not rotation.get("continue-on-error")
-    assert not registration.get("continue-on-error")
+    assert all(not registration.get("continue-on-error") for registration in registrations)
     pytest_steps = [step for step in steps if step.get("run", "").startswith("uv run pytest")]
-    assert len(pytest_steps) == 3
+    assert len(pytest_steps) == 5
     first_pytest = min(steps.index(step) for step in pytest_steps)
     assert any(
         step.get("uses", "").startswith("astral-sh/setup-uv@") for step in steps[:first_pytest]
@@ -4859,24 +5452,25 @@ def test_scripted_factory_job_runs_on_pull_requests_and_gates_e2e_required(tmp_p
         "Path(os.environ['REGISTRATION_ARGV']).write_text(json.dumps(sys.argv[1:]))\n"
     )
     uv.chmod(0o755)
-    executed = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", registration["run"]],
-        cwd=tmp_path,
-        env={
-            **os.environ,
-            "PATH": f"{binaries}:{os.environ['PATH']}",
-            "REGISTRATION_ARGV": str(log),
-        },
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert executed.returncode == 0, executed.stdout + executed.stderr
-    argv = json.loads(log.read_text())
-    assert argv[:2] == ["run", "pytest"]
-    assert INITIAL_BINDING_MODULE in argv
-    assert not any(arg in argv for arg in ("-k", "-m", "--deselect"))
-    assert not any(arg.startswith(INITIAL_BINDING_MODULE + "::") for arg in argv)
+    for registration in registrations:
+        executed = subprocess.run(
+            ["bash", "-e", "-o", "pipefail", "-c", registration["run"]],
+            cwd=tmp_path,
+            env={
+                **os.environ,
+                "PATH": f"{binaries}:{os.environ['PATH']}",
+                "REGISTRATION_ARGV": str(log),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert executed.returncode == 0, executed.stdout + executed.stderr
+        argv = json.loads(log.read_text())
+        assert argv[:2] == ["run", "pytest"]
+        assert INITIAL_BINDING_MODULE in argv
+        assert not any(arg in argv for arg in ("-k", "-m", "--deselect"))
+        assert not any(arg.startswith(INITIAL_BINDING_MODULE + "::") for arg in argv)
 
 
 @pytest.mark.parametrize("exit_code", (0, 17))
@@ -4884,7 +5478,7 @@ def test_fresh_cluster_up_runtime_is_serial_and_propagates_failure(
     tmp_path: Path,
     exit_code: int,
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[SCRIPTED_FACTORY_JOB]
     assert not job.get("continue-on-error")
     assert SCRIPTED_FACTORY_JOB in jobs["e2e-required"]["needs"]
@@ -4972,7 +5566,7 @@ def _assert_forge_instance_legs_map_one_to_one(
 
 
 def test_forge_instance_job_is_gated_like_the_scripted_factory_and_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[FORGE_INSTANCE_JOB]
     assert job["name"] == "Forge instance regression (kind, ${{ matrix.suite }})"
     assert job["runs-on"] == "ubuntu-24.04"
@@ -5020,7 +5614,7 @@ NIGHTLY_JOBS = {
 
 
 def test_nightly_jobs_keep_their_selector_and_reject_a_missing_condition() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     for job_id, selection in NIGHTLY_JOBS.items():
         assert jobs[job_id]["if"] == _nightly_if(selection)
         missing = jobs[job_id]["if"].replace("inputs.nightly == true && ", "")
@@ -5069,7 +5663,7 @@ def test_aggregate_rejects_a_skip_on_a_nightly_dispatch(
 
 @pytest.mark.parametrize("mutation", ("extra-case", "missing-leg", "duplicate-leg"))
 def test_forge_instance_leg_mapping_rejects_missing_or_duplicate_coverage(mutation: str) -> None:
-    job = yaml.safe_load(WORKFLOW.read_text())["jobs"][FORGE_INSTANCE_JOB]
+    job = _yaml_load(WORKFLOW.read_text())["jobs"][FORGE_INSTANCE_JOB]
     collected = _collect_forge_instance_cases()
     _assert_forge_instance_legs_map_one_to_one(job, collected)
     if mutation == "extra-case":
@@ -5089,7 +5683,7 @@ def test_forge_instance_matrix_executes_each_case_and_propagates_failure(
     tmp_path: Path,
     failing_suite: str | None,
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[FORGE_INSTANCE_JOB]
     _assert_forge_instance_legs_map_one_to_one(job, _collect_forge_instance_cases())
     runtime = next(step for step in job["steps"] if FORGE_INSTANCE_MODULE in json.dumps(step))
@@ -5154,12 +5748,12 @@ def test_forge_instance_matrix_executes_each_case_and_propagates_failure(
 def test_split_factory_jobs_are_gated_like_the_scripted_factory_and_required(
     job_id: str, variable: str
 ) -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs[job_id]
     assert job["runs-on"] == "ubuntu-24.04"
     assert job["timeout-minutes"] == 120
     assert job["if"] == jobs[SCRIPTED_FACTORY_JOB]["if"]
-    assert job["needs"] == ["changes"]
+    assert job["needs"] == jobs[SCRIPTED_FACTORY_JOB]["needs"]
     assert not job.get("continue-on-error")
     assert job_id in jobs["e2e-required"]["needs"]
     required = jobs["e2e-required"]["steps"][0]
@@ -5168,7 +5762,7 @@ def test_split_factory_jobs_are_gated_like_the_scripted_factory_and_required(
 
 
 def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     job = jobs["e2e-cluster-chart-regressions"]
     name = "Controller preflight accepts a serving upgrade and refuses broken RBAC"
     steps = [step for step in job["steps"] if step.get("name") == name]
@@ -5176,8 +5770,8 @@ def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> 
     step = steps[0]
     assert step["if"] == _chart_step_if("controller-preflight")
     assert "continue-on-error" not in step
-    # This scenario owns its kind cluster; the runtime receipt runner accepts
-    # only ci/runtime scripts and would refuse it before executing any proof.
+    # The controller proof runs directly on the caller's existing context.
+    # The runtime receipt runner accepts only ci/runtime scripts.
     assert "uv run bash charts/curie/ci/scenarios/controller-preflight-kind.sh" in step["run"]
     assert "tools/runtime-assertion-gate/run.sh" not in step["run"]
     assert "e2e-cluster-chart-regressions" in jobs["e2e-required"]["needs"]
@@ -5191,10 +5785,11 @@ def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> 
             False,
             False,
             (
+                "connector-apply-race",
                 "connector-secret-rotation",
                 "factory-resource-profile",
+                "platform-runner-upgrade",
                 "quota-progress",
-                "workspace-diagnostic",
             ),
         ),
         (("charts/curie/templates/agent-sandbox.yaml",), False, False, CHART_IDS),
@@ -5202,24 +5797,25 @@ def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> 
             ("charts/curie/ci/runtime/connector-readiness-runtime.sh",),
             False,
             False,
-            ("connector-readiness",),
+            ("connector-readiness", "failed-first-install-retry"),
         ),
         (
             ("charts/curie/ci/scenarios/controller-preflight-kind.sh",),
             False,
             False,
-            ("controller-preflight",),
+            ("controller-preflight", "failed-first-install-retry"),
         ),
         (
             ("packages/plugin-format/src/plugin_format/connector_render.py",),
             False,
             False,
             (
+                "connector-apply-race",
                 "connector-readiness",
                 "connector-secret-rotation",
                 "factory-resource-profile",
+                "platform-runner-upgrade",
                 "quota-progress",
-                "workspace-diagnostic",
             ),
         ),
         (
@@ -5227,24 +5823,41 @@ def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> 
             False,
             False,
             (
+                "connector-apply-race",
                 "connector-readiness",
                 "connector-secret-rotation",
                 "factory-resource-profile",
+                "platform-runner-upgrade",
                 "quota-progress",
-                "workspace-diagnostic",
             ),
         ),
         (("docs/adr/AGENTS.md",), False, False, ()),
-        (("newtoplevel/file.txt",), False, False, CHART_IDS),
+        (
+            ("newtoplevel/file.txt",), False, False,
+            CHART_IDS,
+        ),
         ((), True, False, CHART_IDS),
         ((), True, True, ()),
         (("apps/api/src/curie_api/main.py",), False, True, ()),
         (
-            ("charts/curie/ci/runtime/langfuse-postgres-readiness-runtime.sh",),
+            ("charts/curie/ci/runtime/connector-readiness-runtime.sh",),
             False,
             True,
-            ("langfuse-postgres-readiness",),
+            ("connector-readiness", "failed-first-install-retry"),
         ),
+        (
+            (WORKLOAD_INSTALL,),
+            False,
+            True,
+            (
+                "connector-apply-race",
+                "connector-secret-rotation",
+                "factory-resource-profile",
+                "failed-first-install-retry",
+                "quota-progress",
+            ),
+        ),
+        (("charts/curie/ci/scenarios/other-fixture.sh",), False, True, ()),
         (_version_only_paths(_repo_version()), False, False, ()),
     ],
     ids=(
@@ -5260,6 +5873,8 @@ def test_controller_preflight_upgrade_scenario_runs_on_chart_pull_requests() -> 
         "next-push",
         "next-api",
         "next-runtime-assertion",
+        "next-workload-install",
+        "next-unreceipted-fixture",
         "version-only",
     ),
 )
@@ -5285,24 +5900,38 @@ def test_chart_scenarios_follow_changed_inputs_and_final_tiers(
 
 @pytest.mark.parametrize(
     ("path", "expected"),
-    [(entry["inputs"][0], (scenario,)) for scenario, entry in CHART_SCENARIOS.items()]
+    [
+        (
+            path,
+            tuple(sorted({scenario, "failed-first-install-retry"}))
+            if path.startswith("charts/curie/") else (scenario,),
+        )
+        for scenario, entry in CHART_SCENARIOS.items()
+        for path in (next(value for value in entry["inputs"] if value != WORKLOAD_INSTALL),)
+    ]
     + [
         ("charts/curie/values.yaml", CHART_IDS),
         ("charts/curie/values-dev.yaml", CHART_IDS),
         ("charts/curie/values.schema.json", CHART_IDS),
         ("charts/curie/values-custom.yaml", CHART_IDS),
-        ("charts/curie/ci/postgres-readiness-delay.Dockerfile", ("langfuse-postgres-readiness",)),
         (
             "apps/worker/src/curie_worker/connector_k8s.py.bak",
             (
+                "connector-apply-race",
                 "connector-secret-rotation",
                 "factory-resource-profile",
+                "platform-runner-upgrade",
                 "quota-progress",
-                "workspace-diagnostic",
             ),
         ),
-        ("charts/curie/ci/runtime/connector-readiness-runtime.sh.bak", ()),
-        ("charts/curie/ci/runtime/connector-readiness-runtime.sh/child", ("connector-readiness",)),
+        (
+            "charts/curie/ci/runtime/connector-readiness-runtime.sh.bak",
+            ("failed-first-install-retry",),
+        ),
+        (
+            "charts/curie/ci/runtime/connector-readiness-runtime.sh/child",
+            ("connector-readiness", "failed-first-install-retry"),
+        ),
         ("examples/weather/skills/weather/SKILL.md", ()),
         ("scripts/check-netpol-enforcement.sh", ()),
     ],
@@ -5325,13 +5954,129 @@ def test_failed_first_install_retry_script_alone_selects_its_scenario(tmp_path: 
     selected = _outputs_of(output)
     assert selected["cluster"] == "true"
     assert json.loads(selected["chart_scenarios"]) == ["failed-first-install-retry"]
-    assert json.loads(selected["chart_legs"]) == ["workload"]
+    assert json.loads(selected["chart_legs"]) == ["upgrade"]
 
 
-def test_failed_first_install_retry_tracks_the_production_discard_path(tmp_path: Path) -> None:
-    completed, output = _invoke_selector(tmp_path, "cli/src/ops/up.rs")
+# The scenario list is the one main returns for this path. The leg split must
+# not add or drop a scenario.
+MAIN_TEMPLATE_CHART_SCENARIOS = [
+    "connector-apply-race",
+    "connector-identity",
+    "connector-readiness",
+    "connector-secret-rotation",
+    "controller-preflight",
+    "factory-resource-profile",
+    "failed-first-install-retry",
+    "installation-identity",
+    "metrics-alerts",
+    "platform-runner-upgrade",
+    "quota-progress",
+    "runner-byo-egress",
+    "runner-resources-render",
+    "runner-template-admission",
+]
+
+
+def test_platform_runner_upgrade_script_selects_the_upgrade_leg(tmp_path: Path) -> None:
+    completed, output = _invoke_selector(
+        tmp_path, "charts/curie/ci/runtime/platform-runner-upgrade-runtime.sh"
+    )
     assert completed.returncode == 0, completed.stderr
-    assert "failed-first-install-retry" in json.loads(_outputs_of(output)["chart_scenarios"])
+    selected = _outputs_of(output)
+    assert json.loads(selected["chart_scenarios"]) == [
+        "failed-first-install-retry",
+        "platform-runner-upgrade",
+    ]
+    legs = json.loads(selected["chart_legs"])
+    assert "upgrade" in legs
+    assert not any(leg.startswith("workload-") for leg in legs)
+
+
+def test_template_change_selects_upgrade_and_workload_with_the_main_scenario_list(
+    tmp_path: Path,
+) -> None:
+    assert MAIN_TEMPLATE_CHART_SCENARIOS == list(CHART_IDS)
+    completed, output = _invoke_selector(
+        tmp_path, "charts/curie/templates/agent-sandbox.yaml"
+    )
+    assert completed.returncode == 0, completed.stderr
+    selected = _outputs_of(output)
+    assert json.loads(selected["chart_scenarios"]) == MAIN_TEMPLATE_CHART_SCENARIOS
+    legs = json.loads(selected["chart_legs"])
+    assert "upgrade" in legs
+    assert {"workload-1", "workload-2"} <= set(legs)
+
+
+@pytest.mark.parametrize("name", ["prepare-kind.sh", "pull-image.sh"])
+def test_setup_helper_changes_select_every_chart_leg_and_released_upgrade(
+    tmp_path: Path, name: str
+) -> None:
+    completed, output = _invoke_selector(tmp_path, f".github/scripts/{name}")
+    assert completed.returncode == 0, completed.stderr
+    selected = _outputs_of(output)
+    assert selected["released_upgrade"] == "true"
+    assert selected["approval_resume"] == "true"
+    assert json.loads(selected["chart_scenarios"]) == list(CHART_IDS)
+    assert json.loads(selected["chart_legs"]) == list(CHART_LEGS)
+
+
+@pytest.mark.parametrize(
+    ("path", "selected"),
+    [
+        ("charts/curie/templates/postgres.yaml", True),
+        ("charts/curie/values.yaml", True),
+        ("apps/api/migrations/versions/9999_example.py", True),
+        ("apps/api/src/curie_api/migrations/versions/9999_example.py", True),
+        ("apps/api/src/curie_api/main.py", False),
+        ("cli/src/ops/up.rs", True),
+        (".github/workflows/ci.yaml", True),
+        (".github/e2e-selection.yaml", True),
+        ("tools/runtime-assertion-gate/run.sh", True),
+        (".github/actions/load-ci-images/action.yml", True),
+        ("charts/curie/ci/runtime/failed-first-install-retry-runtime.sh", True),
+        ("new-surface/module.py", True),
+        ("docs/agents.md", False),
+    ],
+)
+def test_failed_first_install_retry_pr_selection_keeps_its_own_and_shared_inputs(
+    tmp_path: Path, path: str, selected: bool
+) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stderr
+    scenarios = json.loads(_outputs_of(output)["chart_scenarios"])
+    assert ("failed-first-install-retry" in scenarios) is selected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [path for path in CHART_SHARED_INPUTS if path != "charts/curie/Chart.yaml"],
+)
+def test_every_shared_chart_input_selects_cluster_and_retry(tmp_path: Path, path: str) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stderr
+    selected = _outputs_of(output)
+    assert selected["cluster"] == "true"
+    scenarios = json.loads(selected["chart_scenarios"])
+    assert "failed-first-install-retry" in scenarios
+    assert scenarios == list(CHART_IDS)
+
+
+def test_nightly_full_selection_keeps_failed_first_install_retry(tmp_path: Path) -> None:
+    completed, output = _invoke_selector(tmp_path, push=True)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(_outputs_of(output)["chart_scenarios"]) == list(CHART_IDS)
+
+
+def test_workload_install_change_selects_every_shared_consumer(tmp_path: Path) -> None:
+    completed, output = _invoke_selector(tmp_path, WORKLOAD_INSTALL)
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(_outputs_of(output)["chart_scenarios"]) == [
+        "connector-apply-race",
+        "connector-secret-rotation",
+        "factory-resource-profile",
+        "failed-first-install-retry",
+        "quota-progress",
+    ]
 
 
 def test_chart_scenario_union_is_sorted_and_deduplicated(tmp_path: Path) -> None:
@@ -5345,11 +6090,13 @@ def test_chart_scenario_union_is_sorted_and_deduplicated(tmp_path: Path) -> None
     assert forward.returncode == reverse.returncode == 0, forward.stderr + reverse.stderr
     assert output == reversed_output
     assert json.loads(_outputs_of(output)["chart_scenarios"]) == [
+        "connector-apply-race",
         "connector-readiness",
         "connector-secret-rotation",
         "factory-resource-profile",
+        "failed-first-install-retry",
+        "platform-runner-upgrade",
         "quota-progress",
-        "workspace-diagnostic",
     ]
 
 
@@ -5366,7 +6113,15 @@ def _chart_consistency_problems(workflow: dict[str, Any], registry: dict[str, An
             str(step.get("run", "")),
         ):
             continue
-        if name not in by_step:
+        if name in section.get("fixtures", {}):
+            commands = [
+                shlex.split(line)
+                for line in str(step.get("run", "")).splitlines()
+                if line.strip() and line.strip() != "set -euo pipefail"
+            ]
+            if commands != [section["fixtures"][name]]:
+                problems.append(f"fixture command mismatch: {name}")
+        elif name not in by_step:
             problems.append(f"unregistered scenario step: {name}")
         elif scenarios[by_step[name]].get("leg") not in CHART_LEGS:
             problems.append(f"scenario without a leg: {by_step[name]}")
@@ -5379,14 +6134,15 @@ def _chart_consistency_problems(workflow: dict[str, Any], registry: dict[str, An
 
 
 def test_chart_scenario_registry_and_real_workflow_are_consistent() -> None:
-    registry = yaml.safe_load(REGISTRY.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     assert registry["chart_scenarios"] == {
         "job": CHART_JOB,
         "shared_inputs": list(CHART_SHARED_INPUTS),
         "scenarios": CHART_SCENARIOS,
+        "fixtures": CHART_SETUP_FIXTURES,
     }
     _SELECTOR_MODULE._load_registry(REGISTRY)
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     assert workflow["jobs"][CHART_JOB]["if"] == CHART_JOB_IF
     assert not _chart_consistency_problems(workflow, registry)
 
@@ -5395,8 +6151,8 @@ def test_chart_scenario_registry_and_real_workflow_are_consistent() -> None:
     "mutation", ["unregistered", "orphan", "missing-if", "wrong-if", "missing-leg", "wrong-leg"]
 )
 def test_chart_consistency_check_rejects_workflow_drift(mutation: str) -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
-    registry = yaml.safe_load(REGISTRY.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
+    registry = _yaml_load(REGISTRY.read_text())
     steps = workflow["jobs"][CHART_JOB]["steps"]
     entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
     step = next(step for step in steps if step.get("name") == entry["step"])
@@ -5420,13 +6176,17 @@ def test_chart_consistency_check_rejects_workflow_drift(mutation: str) -> None:
 
 
 def test_every_chart_scenario_belongs_to_exactly_one_leg() -> None:
-    scenarios = yaml.safe_load(REGISTRY.read_text())["chart_scenarios"]["scenarios"]
+    scenarios = _yaml_load(REGISTRY.read_text())["chart_scenarios"]["scenarios"]
     assert set(scenarios) == set(CHART_SCENARIOS)
     for scenario, entry in scenarios.items():
         assert isinstance(entry.get("leg"), str), scenario
         assert entry["leg"] in CHART_LEGS, scenario
-    workload = {scenario for scenario, entry in scenarios.items() if entry["leg"] == "workload"}
+    workload = {
+        scenario for scenario, entry in scenarios.items() if entry["leg"].startswith("workload-")
+    }
+    upgrade = {scenario for scenario, entry in scenarios.items() if entry["leg"] == "upgrade"}
     assert workload == WORKLOAD_SCENARIOS
+    assert upgrade == UPGRADE_SCENARIOS
     loaded = _SELECTOR_MODULE._load_registry(REGISTRY).chart_scenarios.scenarios
     assert {scenario: loaded[scenario].leg for scenario in loaded} == {
         scenario: entry["leg"] for scenario, entry in scenarios.items()
@@ -5439,16 +6199,16 @@ def test_every_chart_scenario_belongs_to_exactly_one_leg() -> None:
         (
             ("charts/curie/ci/runtime/idle-capacity-reclamation-runtime.sh",),
             False,
-            ["quota-progress"],
-            ["workload"],
+            ["failed-first-install-retry", "quota-progress"],
+            ["upgrade", "workload-1"],
         ),
         (
             ("charts/curie/ci/runtime/connector-readiness-runtime.sh",),
             False,
-            ["connector-readiness"],
-            ["chart"],
+            ["connector-readiness", "failed-first-install-retry"],
+            ["chart", "upgrade"],
         ),
-        ((), True, list(CHART_IDS), ["chart", "workload"]),
+        ((), True, list(CHART_IDS), ["chart", "upgrade", "workload-1", "workload-2"]),
         (("docs/adr/AGENTS.md",), False, [], []),
     ],
     ids=("quota-only", "chart-only", "push", "docs"),
@@ -5481,34 +6241,29 @@ def test_chart_scenario_registry_rejects_a_scenario_without_a_valid_leg(
     valid.write_text(VALID_REGISTRY)
     # Liveness: the unmutated registry, with a leg on every scenario, loads.
     _SELECTOR_MODULE._load_registry(valid)
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
     if mutation == "missing-leg":
         del entry["leg"]
     elif mutation == "unknown-leg":
-        entry["leg"] = "upgrade"
+        entry["leg"] = "sidecar"
     else:
         entry["leg"] = ["chart"]
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     with pytest.raises(_SELECTOR_MODULE.RegistryError, match="leg"):
         _SELECTOR_MODULE._load_registry(path)
 
 
-CHART_FIXTURE_STEPS = (
-    "Load the Postgres readiness fixture built by the ci-images job",
-    "Tag the Postgres readiness fixture",
-    "Load the Postgres readiness fixture into the kind cluster",
-)
 WORKLOAD_STAGING_STEPS = (
-    "Download the workspace diagnostic CLI",
-    "Load the workspace diagnostic candidate images",
-    "Stage the workspace diagnostic images in kind",
+    "Download the candidate chart runtime CLI",
+    "Load the candidate chart runtime images",
+    "Stage the candidate chart runtime images in kind",
 )
 
 
 def test_chart_job_runs_one_leg_per_runner_from_the_selected_legs() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     chart = jobs[CHART_JOB]
     assert chart["name"] == "E2E chart runtime regressions (kind, Calico, ${{ matrix.leg }})"
     assert chart["strategy"] == {
@@ -5517,10 +6272,8 @@ def test_chart_job_runs_one_leg_per_runner_from_the_selected_legs() -> None:
     }
     assert chart["if"] == CHART_JOB_IF
     steps = {step.get("name"): step for step in chart["steps"]}
-    for name in CHART_FIXTURE_STEPS:
-        assert steps[name].get("if") == "${{ matrix.leg == 'chart' }}", name
     for name in WORKLOAD_STAGING_STEPS:
-        assert steps[name].get("if") == WORKLOAD_STAGING_IF, name
+        assert steps[name].get("if") == CHART_CANDIDATE_STAGING_IF, name
     upload = steps["Upload runtime assertion receipts"]
     assert upload["with"]["name"] == (
         "runtime-assertion-receipts-${{ github.job }}-${{ matrix.leg }}"
@@ -5532,12 +6285,18 @@ def test_chart_job_runs_one_leg_per_runner_from_the_selected_legs() -> None:
         if not named:
             continue
         legs = {CHART_SCENARIOS[scenario]["leg"] for scenario in named}
+        if name in WORKLOAD_STAGING_STEPS:
+            assert legs == {"upgrade", "workload-1", "workload-2"}, name
+            continue
+        if name == "Install the shared workload platform":
+            assert legs == {"workload-1", "workload-2"}, name
+            continue
         assert len(legs) == 1, name
         assert condition.startswith("${{ " + _chart_leg_clause(legs.pop()) + " && "), name
 
 
 def test_a_failing_chart_leg_fails_e2e_required() -> None:
-    jobs = yaml.safe_load(WORKFLOW.read_text())["jobs"]
+    jobs = _yaml_load(WORKFLOW.read_text())["jobs"]
     # A matrix job's result is the aggregate of its legs, so either failing
     # leg reaches E2E required through this one needs entry.
     assert CHART_JOB in jobs["e2e-required"]["needs"]
@@ -5575,7 +6334,7 @@ def test_a_failing_chart_leg_fails_e2e_required() -> None:
     ],
 )
 def test_chart_scenario_registry_rejects_malformed_entries(tmp_path: Path, mutation: str) -> None:
-    registry = yaml.safe_load(VALID_REGISTRY)
+    registry = _yaml_load(VALID_REGISTRY)
     section = registry["chart_scenarios"]
     entry = section["scenarios"]["connector-readiness"]
     if mutation == "section-key":
@@ -5606,9 +6365,45 @@ def test_chart_scenario_registry_rejects_malformed_entries(tmp_path: Path, mutat
         else:
             entry["inputs"][0] = values[key]
     path = tmp_path / "registry.yaml"
-    path.write_text(yaml.safe_dump(registry))
+    path.write_text(_yaml_dump(registry))
     with pytest.raises(_SELECTOR_MODULE.RegistryError):
         _SELECTOR_MODULE._load_registry(path)
+
+
+@pytest.mark.parametrize("value", [[], "charts/curie", [""], ["/charts/curie"], ["charts/curie/"]])
+def test_chart_scenario_registry_rejects_malformed_pr_inputs(tmp_path: Path, value: object) -> None:
+    registry = _yaml_load(VALID_REGISTRY)
+    registry["chart_scenarios"]["scenarios"]["failed-first-install-retry"]["pr_inputs"] = value
+    path = tmp_path / "registry.yaml"
+    path.write_text(_yaml_dump(registry))
+    with pytest.raises(_SELECTOR_MODULE.RegistryError):
+        _SELECTOR_MODULE._load_registry(path)
+
+
+def test_chart_scenario_pr_inputs_add_to_own_and_shared_inputs_and_keep_full_selection(
+    tmp_path: Path,
+) -> None:
+    registry = _yaml_load(VALID_REGISTRY)
+    entry = registry["chart_scenarios"]["scenarios"]["connector-readiness"]
+    entry["pr_inputs"] = ["apps/api/migrations"]
+    path = tmp_path / "registry.yaml"
+    path.write_text(_yaml_dump(registry))
+    # Additional PR inputs retain the standard inputs and full nightly selection.
+    _SELECTOR_MODULE._load_registry(path)
+    for changed_path, expected in (
+        ("charts/curie/values.yaml", True),
+        ("charts/curie/ci/runtime/connector-readiness-runtime.sh", True),
+        (".github/workflows/ci.yaml", True),
+        ("apps/api/migrations/versions/9999_example.py", True),
+        ("docs/agents.md", False),
+    ):
+        completed, output = _invoke_selector(tmp_path, changed_path, registry=path)
+        assert completed.returncode == 0, completed.stderr
+        scenarios = json.loads(_outputs_of(output)["chart_scenarios"])
+        assert ("connector-readiness" in scenarios) is expected
+    completed, output = _invoke_selector(tmp_path, registry=path, push=True)
+    assert completed.returncode == 0, completed.stderr
+    assert "connector-readiness" in json.loads(_outputs_of(output)["chart_scenarios"])
 
 
 @pytest.mark.parametrize("mode", ["paths", "push", "revisions"])
@@ -5618,7 +6413,7 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
 ) -> None:
     repository = _new_repository(tmp_path)
     base = _commit_files(repository, {"README.md": "base\n"}, "base")
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     workflow["jobs"][CHART_JOB]["steps"].append(
         {
             "name": "Unregistered chart assertion",
@@ -5628,7 +6423,7 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
     head = _commit_files(
         repository,
         {
-            ".github/workflows/ci.yaml": yaml.safe_dump(workflow, sort_keys=False),
+            ".github/workflows/ci.yaml": _yaml_dump(workflow, sort_keys=False),
             "apps/api/src/curie_api/main.py": "# candidate\n",
         },
         "add an unregistered chart assertion",
@@ -5647,17 +6442,20 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
     assert completed.returncode == 0, completed.stderr
     expected = (
         CHART_IDS
-        if mode in {"push", "revisions"}
+        if mode == "push"
+        else CHART_IDS
+        if mode == "revisions"
         else (
+                "connector-apply-race",
                 "connector-secret-rotation",
                 "factory-resource-profile",
+                "platform-runner-upgrade",
                 "quota-progress",
-                "workspace-diagnostic",
             )
     )
     assert json.loads(_outputs_of(output)["chart_scenarios"]) == sorted((*expected, "unregistered"))
     # An unregistered step has no leg condition, so it must run in every leg.
-    assert json.loads(_outputs_of(output)["chart_legs"]) == ["chart", "workload"]
+    assert json.loads(_outputs_of(output)["chart_legs"]) == list(CHART_LEGS)
     docs, docs_output = _invoke_selector(tmp_path, "docs/example.md", cwd=repository)
     assert docs.returncode == 0, docs.stderr
     assert _outputs_of(docs_output)["chart_scenarios"] == "[]"
@@ -5668,8 +6466,8 @@ def test_unregistered_chart_scenario_fails_closed_in_each_selection_mode(
     ("chart_scenarios", "chart_result", "expected_code"),
     [
         ("[]", "skipped", 0),
-        ('["workspace-diagnostic"]', "success", 0),
-        ('["workspace-diagnostic"]', "skipped", 1),
+        ('["quota-progress"]', "success", 0),
+        ('["quota-progress"]', "skipped", 1),
         ("[]", "success", 1),
     ],
 )
@@ -5690,13 +6488,13 @@ def test_e2e_required_uses_chart_scenarios_for_the_chart_result(
 
 def test_e2e_required_rejects_chart_scenarios_without_cluster() -> None:
     completed = _run_aggregate(
-        chart_scenarios='["workspace-diagnostic"]',
+        chart_scenarios='["quota-progress"]',
         cluster_chart_result="success",
     )
     assert completed.returncode != 0, completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("chart_scenarios", ["", "true", "[", "]", '["workspace-diagnostic"'])
+@pytest.mark.parametrize("chart_scenarios", ["", "true", "[", "]", '["quota-progress"'])
 def test_e2e_required_rejects_chart_scenarios_without_list_delimiters(chart_scenarios: str) -> None:
     completed = _run_aggregate(
         chart_scenarios=chart_scenarios,
@@ -5713,7 +6511,7 @@ def test_negative_control_still_covers_the_chart_job_result() -> None:
         "event_name": "pull_request",
         "cluster_selected": "true",
         "cluster_result": "success",
-        "chart_scenarios": '["workspace-diagnostic"]',
+        "chart_scenarios": '["quota-progress"]',
         "cluster_chart_result": "success",
     }
     unmutated = _run_aggregate(**state)
@@ -5727,6 +6525,23 @@ def test_negative_control_still_covers_the_chart_job_result() -> None:
     mutated = _run_aggregate(script_transform=omit_chart_check, **state)
     assert mutated.returncode != 0, mutated.stdout + mutated.stderr
     assert "Selected and skipped negative control failed" in mutated.stdout + mutated.stderr
+
+
+def test_connector_apply_race_selects_candidate_runtime(tmp_path: Path) -> None:
+    for path in (
+        "charts/curie/ci/runtime/connector-apply-race-runtime.sh",
+        "cli/src/connectors.rs",
+        "apps/worker/src/curie_worker/connector_k8s.py",
+    ):
+        completed, output = _invoke_selector(tmp_path, path)
+        assert completed.returncode == 0, completed.stderr
+        selected = json.loads(_outputs_of(output)["chart_scenarios"])
+        if "connector-apply-race" not in selected:
+            raise AssertionError("changed connector apply race input was not selected")
+    completed, output = _invoke_selector(tmp_path, "docs/agents.md")
+    assert completed.returncode == 0, completed.stderr
+    if "connector-apply-race" in json.loads(_outputs_of(output)["chart_scenarios"]):
+        raise AssertionError("an unrelated path selected the connector apply race")
 
 
 def test_connector_secret_rotation_selects_candidate_runtime(tmp_path: Path) -> None:
@@ -5750,3 +6565,146 @@ def test_connector_secret_rotation_selects_candidate_runtime(tmp_path: Path) -> 
     selected = json.loads(_outputs_of(output)["chart_scenarios"])
     if "connector-secret-rotation" in selected:
         raise AssertionError("an unrelated path selected connector rotation")
+
+
+def test_namespace_cleanup_collector_source_selects_its_released_upgrade_owner() -> None:
+    """@spec NAMESPACE-CLEANUP-EVIDENCE-4."""
+    assert _selects_released_upgrade("tools/released-upgrade/namespace_cleanup_evidence.py")
+
+
+@pytest.mark.parametrize("mutation", [None, "action", "script", "extra-command"])
+def test_registered_fixture_commands_do_not_hide_an_unregistered_scenario(
+    tmp_path: Path, mutation: str | None
+) -> None:
+    repository = _new_repository(tmp_path)
+    workflow = _yaml_load(WORKFLOW.read_text())
+    steps = workflow["jobs"][CHART_JOB]["steps"]
+    steps[:] = [step for step in steps if step.get("name") not in CHART_SETUP_FIXTURES]
+    name = "Install the shared workload platform"
+    command = list(CHART_SETUP_FIXTURES[name])
+    if mutation == "action":
+        command[-1] = "unexpected"
+    elif mutation == "script":
+        command[2] = "charts/curie/ci/scenarios/unregistered-example.sh"
+    run = shlex.join(command) + "\n"
+    if mutation == "extra-command":
+        run += "bash charts/curie/ci/runtime/unregistered-example-runtime.sh\n"
+    steps.append({"name": name, "run": run})
+    target = repository / ".github/workflows/ci.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_yaml_dump(workflow, sort_keys=False))
+    registry = tmp_path / "registry.yaml"
+    registry.write_text(VALID_REGISTRY)
+    completed, output = _invoke_selector(
+        tmp_path, "apps/api/src/curie_api/main.py", registry=registry, cwd=repository
+    )
+    assert completed.returncode == 0, completed.stderr
+    selected = json.loads(_outputs_of(output)["chart_scenarios"])
+    assert ("unregistered" in selected) is (mutation is not None)
+
+
+def test_chart_shared_workload_order_preserves_scenario_isolation() -> None:
+    steps = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
+    positions = {step.get("name"): index for index, step in enumerate(steps)}
+    scenario_names = {entry["step"] for entry in CHART_SCENARIOS.values()}
+    shared = [
+        step for step in steps
+        if step.get("name") in scenario_names
+        and step.get("if", "").startswith("${{ matrix.leg == 'workload-")
+    ]
+    chart = [
+        step for step in steps
+        if step.get("name") in scenario_names
+        and step.get("if", "").startswith("${{ matrix.leg == 'chart' && ")
+    ]
+    assert {step["name"] for step in shared} == {
+        CHART_SCENARIOS[scenario]["step"] for scenario in WORKLOAD_SCENARIOS
+    }
+    assert shared[0]["name"] == CHART_SCENARIOS["quota-progress"]["step"]
+    assert shared[-1]["name"] == CHART_SCENARIOS["factory-resource-profile"]["step"]
+    assert chart[-1]["name"] == CHART_SCENARIOS["controller-preflight"]["step"]
+    install = positions["Install the shared workload platform"]
+    remove = positions["Remove the shared workload platform"]
+    assert install < positions[shared[0]["name"]]
+    assert all(install < positions[step["name"]] < remove for step in shared)
+    assert positions[chart[-1]["name"]] < positions["Delete the job-owned kind cluster"]
+    assert (
+        positions["Delete the job-owned kind cluster"]
+        < positions["Upload runtime assertion receipts"]
+    )
+    assert positions["Dump cluster diagnostics on failure"] < remove
+    retry = positions[CHART_SCENARIOS["failed-first-install-retry"]["step"]]
+    retry_diagnostics = positions["Dump cluster diagnostics after lifecycle retry failure"]
+    assert remove < retry < retry_diagnostics < positions["Delete the job-owned kind cluster"]
+    for name in (
+        "Dump cluster diagnostics on failure",
+        "Dump cluster diagnostics after lifecycle retry failure",
+    ):
+        diagnostics = steps[positions[name]]
+        assert diagnostics["if"] == "failure()"
+        assert "get pods -A -o wide" in diagnostics["run"]
+        assert "get events -A --sort-by=.lastTimestamp" in diagnostics["run"]
+    cleanup = steps[remove]
+    assert cleanup["if"] == "${{ always() && startsWith(matrix.leg, 'workload-') }}"
+    assert "steps." not in cleanup["if"]
+    assert shlex.split(cleanup["run"]) == CHART_SETUP_FIXTURES[cleanup["name"]]
+    setup = steps[install]
+    assert shlex.split(setup["run"]) == CHART_SETUP_FIXTURES[setup["name"]]
+    assert "continue-on-error" not in setup and "continue-on-error" not in cleanup
+
+
+def test_platform_runner_upgrade_stages_candidate_artifacts_before_own_lifecycle() -> None:
+    steps = _yaml_load(WORKFLOW.read_text())["jobs"][CHART_JOB]["steps"]
+    positions = {step.get("name"): index for index, step in enumerate(steps)}
+    name = CHART_SCENARIOS["platform-runner-upgrade"]["step"]
+    scenario = steps[positions[name]]
+    assert scenario["if"] == _chart_step_if("platform-runner-upgrade")
+    assert shlex.split(scenario["run"]) == [
+        "bash", "tools/runtime-assertion-gate/run.sh",
+        "charts/curie/ci/runtime/platform-runner-upgrade-runtime.sh",
+    ]
+    assert (
+        scenario["env"]["CURIE_SCENARIO_RUNNER_IMAGE"]
+        == "curie-runner:chart-runtime-${{ github.sha }}"
+    )
+    assert positions["Stage the candidate chart runtime images in kind"] < positions[name]
+    assert positions[name] < positions["Install the shared workload platform"]
+    for staging in (
+        "Download the candidate chart runtime CLI",
+        "Load the candidate chart runtime images",
+        "Stage the candidate chart runtime images in kind",
+    ):
+        assert steps[positions[staging]]["if"] == CHART_CANDIDATE_STAGING_IF
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "runner/src/curie_runner/session.py",
+        "runner/src/curie_runner/server.py",
+        "runner/src/curie_runner/history.py",
+        "runner/src/curie_runner/preflight/check.py",
+        "packages/shell-supervisor/src/curie_shell_supervisor/server.py",
+        "apps/worker/src/curie_worker/kernel/claim.py",
+        "apps/worker/src/curie_worker/kernel/completion.py",
+        "apps/worker/src/curie_worker/kernel/work_items.py",
+        "apps/worker/src/curie_worker/kernel/recovery/check.py",
+        "apps/worker/src/curie_worker/sandbox/static.py",
+        "apps/worker/src/curie_worker/sandbox/substrate.py",
+        "apps/worker/src/curie_worker/threadlock.py",
+        "apps/worker/src/curie_worker/markers.py",
+        "apps/worker/src/curie_worker/delivery_lease.py",
+        "apps/worker/src/curie_worker/stream_consumer.py",
+        "apps/worker/src/curie_worker/runner_client.py",
+    ],
+)
+def test_runner_recovery_changes_select_image_proofs(tmp_path: Path, path: str) -> None:
+    completed, output = _invoke_selector(tmp_path, path)
+    assert completed.returncode == 0, completed.stderr
+    assert "images=true" in output.splitlines()
+
+
+def test_unrelated_source_does_not_select_image_proofs(tmp_path: Path) -> None:
+    completed, output = _invoke_selector(tmp_path, "packages/telemetry/src/x.py")
+    assert completed.returncode == 0, completed.stderr
+    assert "images=false" in output.splitlines()

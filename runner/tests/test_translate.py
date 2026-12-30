@@ -407,6 +407,28 @@ def test_each_side_effecting_call_gets_its_own_flag() -> None:
     assert [f.arguments for f in flags] == [{"command": "ls"}, {"file_path": "/tmp/x"}]
 
 
+def test_the_question_call_reports_no_arguments() -> None:
+    """ADR 0286 decision 4: question text stays on the tracker, so the action
+    frame for ``ask_questions`` names the call and carries no arguments."""
+
+    state = TurnState()
+    msg = AssistantMessage(
+        content=[
+            ToolUseBlock(
+                id="q",
+                name="mcp__curie__ask_questions",
+                input={"summary": "Found it.", "questions": ["Which branch?"]},
+            ),
+        ],
+        model="m",
+    )
+    flags = [e for e in _translate(msg, state) if e.type == "side_effect_flag"]
+    assert [(f.tool, f.call_id, f.arguments) for f in flags] == [
+        ("mcp__curie__ask_questions", "q", None)
+    ]
+    assert state.side_effect_emitted
+
+
 def test_the_no_retry_signal_still_latches() -> None:
     """ADR-0013's rule reads presence, not count, and kernel.py is sacred."""
 
@@ -568,6 +590,40 @@ _OPENROUTER_KEY_LIMIT_403 = (
 
 def test_openrouter_key_limit_text_is_credit_exhausted() -> None:
     assert _is_credit_exhausted("authentication_failed", _OPENROUTER_KEY_LIMIT_403)
+
+
+# Observed 2026-10-29. An OpenRouter workspace daily budget refusal is HTTP 403,
+# and the SDK reports error="authentication_failed" (#5163).
+_OPENROUTER_WORKSPACE_BUDGET_403 = (
+    'API Error: 403 {"error":{"message":"Workspace daily budget of $20.00 exceeded. '
+    'Contact your org admin. $20.08 of $20.00 used; resets 2026-10-30T00:00:00.000Z.",'
+    '"code":403}}'
+)
+
+
+def test_openrouter_workspace_budget_text_is_credit_exhausted() -> None:
+    state = TurnState()
+    msg = AssistantMessage(
+        content=[TextBlock(text=_OPENROUTER_WORKSPACE_BUDGET_403)],
+        model="<synthetic>",
+        error="authentication_failed",
+    )
+    errors = [e for e in _translate(msg, state) if isinstance(e, ErrorEvent)]
+    assert len(errors) == 1
+    assert errors[0].classification == "model-credit-exhausted"
+    assert state.error_classification == "model-credit-exhausted"
+    assert _is_credit_exhausted("authentication_failed", _OPENROUTER_WORKSPACE_BUDGET_403)
+
+
+def test_budget_text_without_an_exceeded_amount_is_not_credit_exhausted() -> None:
+    # A 403 with no credit or budget text stays out of this class, as does a
+    # bare budget mention and Curie's own budget-exceeded token.
+    assert not _is_credit_exhausted(
+        "authentication_failed",
+        'API Error: 403 {"error":{"message":"invalid api key","code":403}}',
+    )
+    assert not _is_credit_exhausted("unknown", "daily budget remaining")
+    assert not _is_credit_exhausted("unknown", "budget-exceeded")
 
 
 def test_rate_limit_text_is_not_credit_exhausted() -> None:

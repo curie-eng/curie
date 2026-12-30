@@ -1395,7 +1395,7 @@
       "id": "c1c8410e-1137-4ebf-9eb9-586d0a2b134b",
       "name": "7bd5b54461f4"
     },
-    "image": "python:3.13.15-slim-bookworm@sha256:ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e",
+    "image": "python:3.13.18-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3",
     "files": {
       "compose.yaml": "cd4ffc855eb671a21348c2640f255282b359daf0420c02d155854e3f1266f8b9",
       "server/Dockerfile": "2ba811bd5e79f21a7ec9d7b28540fca3ae4564ceeff0a7065d2a53bad61114fc",

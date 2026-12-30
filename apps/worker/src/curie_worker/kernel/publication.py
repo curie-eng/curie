@@ -60,6 +60,16 @@ def _is_publish_provenance(gate_kind: str | None, granted_tool: str | None) -> b
     return (gate_kind, granted_tool) == constants._PUBLISH_PROVENANCE
 
 
+def _read_only_no_change_tools(tools_called: frozenset[str], saw_side_effect: bool) -> bool:
+    """Telemetry must not turn a no-change answer into an unpublished retry."""
+
+    return not saw_side_effect and all(
+        failures._is_context_tool(tool)
+        or tool in {constants._PROGRESS_TOOL_NAME, constants._RUN_HANDOFF_TOOL_NAME}
+        for tool in tools_called
+    )
+
+
 def _publication_approval_summary(snapshot: RunnerWorkspaceSnapshot) -> str:
     """Build approval text from validated facts, labeling requester prose."""
 
@@ -75,12 +85,14 @@ def _publication_approval_summary(snapshot: RunnerWorkspaceSnapshot) -> str:
         requester_body += (
             f" [description truncated; {len(normalized_body)} characters will be published]"
         )
-    return (
+    summary = (
         f"Publish {snapshot.repo_full_name} from {snapshot.base_sha[:12]} with "
         f"{len(snapshot.changed_paths)} changed path(s): {path_list}."
-        f"{workflow_note} Requester-provided title: {requester_title}. "
-        f"Requester-provided description: {requester_body}"
+        f"{workflow_note} Requester-provided title: {requester_title}."
     )
+    if requester_body:
+        summary += f" Requester-provided description: {requester_body}"
+    return summary
 
 
 async def _bind_publication_context(
@@ -138,6 +150,17 @@ async def _bind_publication_context(
         or context.queued_event_id != queued_event_id
     ):
         raise RunnerError("publication context identity was refused")
+    conflict = run.conflict_workspace
+    if conflict is not None:
+        if (
+            context is None
+            or context.expected_head != conflict.head_sha
+            or handle.workspace_materialized_head != conflict.base_sha
+        ):
+            raise RunnerError("publication context no longer matches the conflict workspace")
+        # Metadata comparison snapshots the checkout at the PR head. A conflict
+        # successor can only propose a patch against its admitted base tip.
+        context = None
     if context is not None:
         # The worker may self-dial localhost while the sandbox reaches the
         # API through its bridge network. The API signs the authority, not
@@ -149,6 +172,42 @@ async def _bind_publication_context(
         None if remaining_s is None else remaining_s - (clock.time.monotonic() - started)
     )
     return event.model_copy(update={"publication_context": context}), remaining_s
+
+
+async def _continuation_refused(
+    self: Kernel, run: WorkItemRun, asked: bool, decision_pending: bool
+) -> str | None:
+    """Why an unpublished turn must not be re-prompted, else None.
+
+    ``decision_pending`` when a ``propose_repair_scope`` call answered
+    ``decision_pending`` (ADR 0299): the runner heard the policy stop itself,
+    so no request view is read and none can turn it into a re-prompt. Else the
+    request status when it is readable and not running, or ``questions_asked``
+    when the API recorded this request's question round as posted (ADR 0286
+    decision 2, #5785) or a factory decision this request asked (ADR 0299).
+    ``asked`` is an ``ask_questions`` call whose result was not an error; when
+    the API cannot confirm its round either way (the read failed, or an older
+    API omits the field) the turn is not re-prompted either, since the round
+    may be posted. A refused or failed ask or scope call, or any other
+    unreadable request, is re-prompted, as before.
+    """
+
+    if decision_pending:
+        return "decision_pending"
+    if self._work_items is None:
+        return None
+    try:
+        async with asyncio.timeout(constants._REQUEST_STATUS_READ_TIMEOUT_S):
+            view = await self._work_items.get_request(run.request_id)
+    except (WorkItemConflict, WorkItemTransportError, TimeoutError):
+        return "questions_unconfirmed" if asked else None
+    if view.status != "running":
+        return view.status
+    if view.questions_posted:
+        return "questions_asked"
+    if view.questions_posted is None and asked:
+        return "questions_unconfirmed"
+    return None
 
 
 async def _request_not_running(self: Kernel, run: WorkItemRun) -> str | None:
@@ -180,11 +239,11 @@ async def _continue_unpublished(
     channel_read_grant: channel_read.TurnChannelReadGrant | None = None,
     attachment_turn: attachment_access.AttachmentAccessTurn | None = None,
 ) -> failures.TurnOutcome:
-    """Re-prompt a factory execute turn that ended without publishing, ONCE.
+    """Re-prompt an unpublished factory turn once, preserving explicit PR no-change replies.
 
-    The returned outcome merges both turns: the tools either called, and the
-    first turn's reply when the continuation said nothing. A continuation
-    that cannot start is a runner failure, not an early stop (#3128).
+    Merge tool evidence from both turns. Keep the first reply when the
+    continuation is empty, or ahead of a PR continuation that declines changes.
+    A continuation that cannot start is a runner failure, not an early stop (#3128).
     """
 
     parsed = parse_work_item_event_id(qevent.event_id)
@@ -192,6 +251,8 @@ async def _continue_unpublished(
         return outcome
     run = self._work_item_runs.get(parsed.request_id)
     if run is None or run.event_id != qevent.event_id or not run.started or run.finished:
+        return outcome
+    if run.conflict_workspace is not None:
         return outcome
     if (
         not outcome.terminal_ok
@@ -201,12 +262,25 @@ async def _continue_unpublished(
         or PLATFORM_PUBLISH_TOOL_NAME in outcome.tools_called
     ):
         return outcome
+    has_recorded_pr = bool(run.recorded_pr_url and run.recorded_pr_url.strip())
+    no_change_prefix = "No changes needed:"
+    read_only = _read_only_no_change_tools(outcome.tools_called, outcome.saw_side_effect)
+    if (
+        has_recorded_pr
+        and read_only
+        and outcome.assistant_text.strip().startswith(no_change_prefix)
+    ):
+        return outcome
     left = run.bound_remaining_s(remaining_s)
     if left is not None and left <= constants._MIN_ATTEMPT_BUDGET_S:
         return outcome
     # #4191: the request status is the authority for a requested cancel; a
-    # cancelled request is not re-prompted.
-    status = await self._request_not_running(run)
+    # cancelled request is not re-prompted. ADR 0286 decision 2: neither is a
+    # request whose question round the API recorded as posted, since asking
+    # ends it. A refused or failed ask posted nothing and still continues.
+    status = await self._continuation_refused(
+        run, outcome.questions_ask_succeeded, outcome.decision_pending
+    )
     if status is not None:
         logger.info("work-item continuation skipped for %s: request %s", qevent.event_id, status)
         return outcome
@@ -230,6 +304,9 @@ async def _continue_unpublished(
                     run=run,
                     remaining_s=left,
                 )
+                # ADR 0270 decision 3: a continuation on a principal-bearing
+                # route is capped at the requester window like any turn start.
+                left, window_bound = self._bound_requester_turn(handle, left)
                 if event.tool_access is not None:
                     # @spec WORKER-TOOL-ACCESS-2: the continuation opens a turn too.
                     await self._require_tool_access(handle, event.tool_access, left)
@@ -242,7 +319,12 @@ async def _continue_unpublished(
                     event = await self._with_channel_read(
                         event, handle, left, grant=channel_read_grant, qevent=qevent
                     )
+                # ADR 0270 decision 3: immediately before the runner start.
+                left, rebound = self._bound_requester_turn(handle, left)
+                window_bound = window_bound or rebound
                 if attachment_turn is None:
+                    # #5378: the continuation opens a turn too.
+                    await claim._authorize_turn_start(handle)
                     turn = await self._runner.start_turn(
                         handle.base_url, event, token=handle.token or None, remaining_s=left
                     )
@@ -258,9 +340,12 @@ async def _continue_unpublished(
                         event = await attachment_access.with_attachment_access(
                             self, event, handle, left, turn=attachment_turn
                         )
+                        await claim._authorize_turn_start(handle)
                         turn = await self._runner.start_turn(
                             handle.base_url, event, token=handle.token or None, remaining_s=left
                         )
+                if window_bound:
+                    turn.requester_window_bound = True
                 if memory_grant is not None:
                     self._record_turn_deadline(memory_grant, left)
                 memory._note_live_memory_turn(turn)
@@ -328,7 +413,10 @@ async def _continue_unpublished(
                 continued=True,
             )
         except (RunnerError, aiohttp.ClientError, TimeoutError) as exc:
-            # Preaccept failures retain normal retry policy. An accepted stream
+            # A preaccept failure on a CI fix or approval resume wake retains the
+            # kernel retry policy. On the execute wake's own continuation the
+            # SQL lifecycle owns the retry, so the turn settles once and reports
+            # uncertain. An accepted stream
             # whose lock exit failed has already latched the no-retry fence above.
             # A requested cancel stops the continuation instead (#4191).
             status = await self._request_not_running(run)
@@ -365,10 +453,26 @@ async def _continue_unpublished(
             workspace_inferred_repo=inferred,
         )
         second.tools_called = outcome.tools_called | second.tools_called
+        second.questions_ask_succeeded = (
+            outcome.questions_ask_succeeded or second.questions_ask_succeeded
+        )
+        second.decision_pending = outcome.decision_pending or second.decision_pending
         second.saw_side_effect = outcome.saw_side_effect or second.saw_side_effect
         second.continued = True
         if not second.assistant_text.strip():
             second.assistant_text = outcome.assistant_text
+        elif (
+            has_recorded_pr
+            and second.terminal_ok
+            and second.status in (SessionStatus.DONE, SessionStatus.IDLE_AWAITING_INPUT)
+            and PLATFORM_PUBLISH_TOOL_NAME not in second.tools_called
+            and second.assistant_text.strip().startswith(no_change_prefix)
+            and outcome.assistant_text.strip()
+        ):
+            first_reply = outcome.assistant_text.strip()
+            if not first_reply.startswith(no_change_prefix):
+                first_reply = f"{no_change_prefix} {first_reply}"
+            second.assistant_text = f"{first_reply}\n\n{second.assistant_text.strip()}"
         return second
     finally:
         if turn is not None:

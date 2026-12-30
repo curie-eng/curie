@@ -18,6 +18,7 @@ import json
 import os
 import pathlib
 import signal
+import subprocess
 import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
@@ -33,6 +34,8 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 from curie_runner import __main__ as boot
+from curie_runner.completion_contract import PUBLICATION_RECOVERY_EXPLANATION
+from curie_runner.issue_read import ISSUE_READ_TOKEN_ENV, ISSUE_READ_URL_ENV
 from curie_runner.progress import PROGRESS_TOKEN_ENV, PROGRESS_URL_ENV
 
 _BUDGET = '{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}'
@@ -48,13 +51,18 @@ _BLOCKED_PREFIX = (
 _HOLD_COMMAND = "hold-check"
 # One 30 s watchdog bounds both sides of the barrier: the test gives up waiting
 # for the check to enter it, and the barrier's own shell loop exits on its own
-# after the same time (0.05 s polls), so a lost test never leaves a process
+# after the same time (0.01 s polls), so a lost test never leaves a process
 # behind for long.
 _WATCHDOG_S = 30.0
 _ENTER_WATCHDOG_S = _WATCHDOG_S
-_HOLD_POLLS = int(_WATCHDOG_S / 0.05)
+_HOLD_POLLS = int(_WATCHDOG_S / 0.01)
 _HEALTHZ_WITHIN_S = 5.0
+_CAPABILITY = "wir.example-capability.signature"
+_ISSUE_READ_PATH = "/v1/runner/work-items/issue-read"
+_CONTRACT_PATH = "/v1/runner/work-items/completion-contract"
 
+
+pytestmark = pytest.mark.xdist_independent
 
 def _hold_record(exit_status: int) -> dict[str, Any]:
     return {
@@ -139,7 +147,7 @@ class _Harness:
             while not await self.serve_if_captured():
                 if self.thread_errors:
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert self.app_runner is not None, (
             "the runner never handed an app to run_app "
             f"(boot error: {self._thread_failure() or 'none'})"
@@ -153,7 +161,7 @@ class _Harness:
                 await self.serve_if_captured()
                 if self.thread_errors and not self.entered.exists():
                     break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert self.entered.exists(), (
             f"the declared check never entered its barrier within {_ENTER_WATCHDOG_S:g} s "
             f"(boot error: {self._thread_failure() or 'none'})"
@@ -183,7 +191,7 @@ class _Harness:
     async def wait_ready(self, timeout: float = 20.0) -> None:
         with anyio.move_on_after(timeout):
             while not (await self.runner_status())["ready"]:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
         assert (await self.runner_status())["ready"] is True, "runner never became ready"
 
     async def turn(self, text: str) -> list[Any]:
@@ -236,7 +244,7 @@ def _barrier(h: _Harness, exit_status: int) -> str:
         f"while [ ! -e '{h.release}' ]; do\n"
         "  i=$((i + 1))\n"
         f'  if [ "$i" -ge {_HOLD_POLLS} ]; then exit 70; fi\n'
-        "  sleep 0.05\n"
+        "  sleep 0.01\n"
         "done\n"
         f"exit {exit_status}\n"
     )
@@ -277,8 +285,13 @@ async def _harness(
     report_status: int = 201,
     fake_model: bool = False,
     script_body: Callable[[_Harness], str] | None = None,
+    contract: dict[str, Any] | None = None,
 ) -> AsyncIterator[_Harness]:
-    """Boot ``_serve`` in a thread against an in-test progress API; clean up all."""
+    """Boot ``_serve`` in a thread against an in-test progress API; clean up all.
+
+    ``contract`` injects the issue read capability and answers the completion
+    contract route beside it with that body (ADR 0277).
+    """
 
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as client:
         h = _Harness(
@@ -312,9 +325,15 @@ async def _harness(
             await request.read()
             return web.json_response({"recorded": True}, status=201)
 
+        async def completion_contract(request: web.Request) -> web.Response:
+            await request.read()
+            h.events.append("contract")
+            return web.json_response(contract)
+
         progress = web.Application(middlewares=[seen])
         progress.router.add_post("/v1/work-item-progress/readiness/verification", verification)
         progress.router.add_post("/v1/work-item-progress/readiness/usage", usage)
+        progress.router.add_post(_CONTRACT_PATH, completion_contract)
 
         class ModelDouble:
             """Records each construction, connect and query; answers one text turn."""
@@ -367,6 +386,9 @@ async def _harness(
                 PROGRESS_URL_ENV, str(server.make_url("/v1/work-item-progress/readiness"))
             )
             monkeypatch.setenv(PROGRESS_TOKEN_ENV, _PROGRESS_TOKEN)
+            if contract is not None:
+                monkeypatch.setenv(ISSUE_READ_URL_ENV, str(server.make_url(_ISSUE_READ_PATH)))
+                monkeypatch.setenv(ISSUE_READ_TOKEN_ENV, _CAPABILITY)
             if fake_model:
                 monkeypatch.setenv("CURIE_FAKE_MODEL", "1")
             monkeypatch.setattr(boot, "Path", _workspace_path_shim(workspace))
@@ -389,7 +411,7 @@ async def _harness(
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 30
                 while h.thread.is_alive() and loop.time() < deadline:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 if h.app_runner is not None and not h.cleaned:
                     with anyio.fail_after(30):
                         await h.app_runner.cleanup()
@@ -411,10 +433,65 @@ def _process_gone(pid: int) -> bool:
         return False
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return True
     state, ppid = stat.rsplit(")", 1)[1].split()[:2]
     return state == "Z" and int(ppid) != os.getpid()
+
+
+def _leader_exited(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    return stat.rsplit(")", 1)[1].split()[0] == "Z"
+
+
+@pytest.mark.parametrize("observe_exit", [_process_gone, _leader_exited])
+def test_exit_observers_handle_reap_between_stat_open_and_read(
+    monkeypatch: pytest.MonkeyPatch, observe_exit: Callable[[int], bool]
+) -> None:
+    child = subprocess.Popen(["/bin/sleep", "120"])
+    try:
+        target = Path(f"/proc/{child.pid}/stat")
+        original_open = Path.open
+        opened_and_reaped = False
+
+        # Linux proc_single_show returns ESRCH when the opened task has been reaped:
+        # https://github.com/torvalds/linux/blob/v6.8/fs/proc/base.c#L766-L781
+        def open_then_reap(path: Path, *args: Any, **kwargs: Any) -> Any:
+            nonlocal opened_and_reaped
+            stream = original_open(path, *args, **kwargs)
+            if path == target:
+                try:
+                    child.kill()
+                    child.wait()
+                    opened_and_reaped = True
+                except BaseException:
+                    stream.close()
+                    raise
+            return stream
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(Path, "open", open_then_reap)
+            assert observe_exit(child.pid)
+        assert opened_and_reaped, "the child must be reaped after opening its real stat file"
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()
+        child.wait()
+
+
+@pytest.mark.parametrize("observe_exit", [_process_gone, _leader_exited])
+def test_exit_observers_keep_live_process(observe_exit: Callable[[int], bool]) -> None:
+    child = subprocess.Popen(["/bin/sleep", "120"])
+    try:
+        assert not observe_exit(child.pid)
+        assert child.poll() is None
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            child.kill()
+        child.wait()
 
 
 # --- the fix pin --------------------------------------------------------------------
@@ -439,7 +516,7 @@ def test_http_ready_while_declared_check_running(
                     healthz_status = await h.status_of("/healthz")
                     if healthz_status == 200:
                         break
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert healthz_status == 200, (
                 f"GET /healthz answered {healthz_status} while the declared check ran; "
                 "the listener must bind before the preflight finishes"
@@ -484,7 +561,7 @@ def test_interrupt_before_session_connected_is_a_noop(
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 10
                 while h.model.connecting < 1 and loop.time() < deadline:
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 assert h.model.constructed == 1 and h.model.connecting == 1
                 assert h.model.connected == 0
                 assert (await h.runner_status())["ready"] is False
@@ -563,6 +640,50 @@ def test_early_turn_waits_for_shared_preflight(
 
 
 # --- initialization outcomes ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("kind", ["publication_recovery", "implementation"])
+def test_a_publication_recovery_boot_is_ready_after_the_preflight_and_runs_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    # #5429: a recovery runtime runs the declared preflight, so its
+    # observations are recorded, then becomes ready with zero model sessions;
+    # a turn sent to it answers offline. The implementation contract is the
+    # liveness control: the same boot constructs and connects the model.
+    recovery = kind == "publication_recovery"
+    contract = {"completion_contract": kind, "execution": None, "rule_proposal": False}
+
+    async def scenario() -> None:
+        async with _harness(tmp_path, monkeypatch, contract=contract) as h:
+            await h.wait_entered()
+            await h.wait_served(timeout=_HEALTHZ_WITHIN_S)
+            # The contract is asked only after the preflight finishes.
+            assert (await h.runner_status())["ready"] is False
+            assert "contract" not in h.events
+            h.release.touch()
+            await h.wait_ready()
+
+            assert [body for body, _ in h.verification] == [_hold_record(0)]
+            assert h.events.index("verification:201") < h.events.index("contract")
+            assert h.events.count("contract") == 1
+            assert h.model.constructed == (0 if recovery else 1)
+            assert h.model.connected == (0 if recovery else 1)
+
+            outbound = await h.turn("Start on the issue.")
+            finals = _finals(outbound)
+            assert len(finals) == 1 and outbound[-1] is finals[0], outbound
+            if recovery:
+                assert finals[0].text == PUBLICATION_RECOVERY_EXPLANATION, finals[0].text
+                assert h.model == _Model()
+            else:
+                assert finals[0].text == _ANSWER, finals[0].text
+                assert h.model.queries == 1
+
+    async def bounded() -> None:
+        with anyio.fail_after(120):
+            await scenario()
+
+    asyncio.run(bounded())
 
 
 def test_early_turn_after_unavailable_undelegated_check_is_blocked(
@@ -671,7 +792,7 @@ def test_cleanup_while_check_held_kills_the_check_and_leaves_no_task(
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 2
             while not _process_gone(pid) and loop.time() < deadline:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert _process_gone(pid), f"check process {pid} survived cleanup"
 
             def pending() -> list[asyncio.Task[Any]]:
@@ -680,7 +801,7 @@ def test_cleanup_while_check_held_kills_the_check_and_leaves_no_task(
 
             deadline = loop.time() + 1
             while pending() and loop.time() < deadline:
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert pending() == [], pending()
             assert h.model.constructed == 0
 
@@ -728,13 +849,9 @@ def test_cleanup_kills_a_descendant_holding_the_check_pipes(
                 # descendant still holds the pipes.
                 deadline = loop.time() + 5
                 while loop.time() < deadline:
-                    try:
-                        state = Path(f"/proc/{leader}/stat").read_text(encoding="utf-8")
-                    except FileNotFoundError:
+                    if _leader_exited(leader):
                         break
-                    if state.rsplit(")", 1)[1].split()[0] == "Z":
-                        break
-                    await asyncio.sleep(0.05)
+                    await asyncio.sleep(0.01)
                 else:
                     raise AssertionError(f"check leader {leader} never exited")
             await asyncio.sleep(0.5)
@@ -754,7 +871,7 @@ def test_cleanup_kills_a_descendant_holding_the_check_pipes(
             while loop.time() < deadline and not (
                 _process_gone(descendant) and _process_gone(leader)
             ):
-                await asyncio.sleep(0.05)
+                await asyncio.sleep(0.01)
             assert _process_gone(descendant), (
                 f"descendant {descendant} of the check survived cleanup"
             )

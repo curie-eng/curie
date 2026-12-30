@@ -152,13 +152,23 @@ EvalSuite (cases: input + grader)
       name a grader)
    -> EvalRunResult: per-case rows + the "N/M passed" summary
    -> LangfuseEvalRecorder: a trace + `eval_pass` score per case, tagged
-      `version:<sha>` and `suite:<name>`, via the Langfuse ingestion API
+      `version:<sha>` and `suite:<name>`. Completed traces use OTLP/HTTP and
+      grades use the Langfuse score ingestion API.
 ```
 
 Run a Job with `python -m curie_worker.eval`; it loads a suite JSON, runs it
 against a runner endpoint, records to Langfuse if configured, prints the
 `EvalRunResult` as JSON (for the PR-check reporter), and exits non-zero if any
 case failed (so the Job / GitHub check reflects the result).
+
+The recorder submits scores before exporting spans. If the export fails, the
+recording fails and any accepted scores stay attached to their original trace
+IDs under the Langfuse project's retention policy. An eval stream redelivery
+runs the suite again and records a new attempt with fresh trace and score IDs.
+If investigating an ambiguous export, check for the original trace IDs and look
+up accepted scores by score ID when available. Legacy trace filters can omit a
+score whose trace has not arrived. Some spans may have arrived, and replaying
+the original payload can duplicate observations.
 
 Env: `CURIE_EVAL_SUITE` (suite JSON path), `CURIE_EVAL_TARGET_URL` (runner
 base_url), `CURIE_EVAL_VERSION` (version/sha tag, default `local`),
@@ -304,6 +314,23 @@ Rules (detailed-architecture 2b), each with an integration test that provokes it
   `sandbox-terminated`, `workspace-error` and `model-unreachable` are transient (bounded exponential
   backoff);
   `budget-exceeded` and everything else escalate.
+  A started factory implementation execute turn is the one exception (ADR
+  0269): it never retries inside a delivery, except a `sandbox-capacity`
+  refusal that opened no runner turn. Its finish reports a required safety fact
+  (`no_effects`, `flagged` or `uncertain`) and the provider retry condition the
+  runner sent, and the SQL lifecycle owns the retry as a fresh request.
+  Interactive, cron, CI fix and approval resume turns keep the classification
+  list.
+  A `runner-error` whose turn start failed in the connect phase (no connection
+  was made, as when a recreated sandbox pod is not yet listening) opens one
+  retry window per delivery, as long as the sandbox claim timeout (90 s by
+  default) and never reset (#4733). Attempts inside the window do not consume
+  `max_attempts`, sleep at most 5 s each, run between attempts outside the
+  thread lock, and are still counted in the escalation text; after the window an
+  unreachable runner is an ordinary `runner-error`. Cron deliveries and
+  deliveries with a persisted side-effect flag get no window.
+  An attempt that performed an eager attachment handoff skips the window and
+  consumes the regular attempt budget.
   `runner-timeout` is the runner's streaming budget expiring mid-turn (#2011),
   told apart from `runner-error`, which is a plain transport failure without
   confirmed sandbox termination. When Kubernetes confirms that the sandbox pod
@@ -497,7 +524,7 @@ The floor of 2 is enforced because `max_delivery=1` would dead-letter every
 ordinary worker crash on its first reclaim; values below 3 undermine the crash
 recovery of ADR-0013.
 
-Config surface (`WorkerConfig`): `VALKEY_*`, `SLACK_BOT_TOKEN`,
+Config surface (`WorkerConfig`): `VALKEY_*`, `CURIE_CHANNEL_GATEWAY_URL`, `CURIE_CHANNEL_GATEWAY_TOKEN`,
 `CURIE_STREAM` / `CURIE_CONSUMER_GROUP` / `CURIE_CONSUMER_NAME`,
 `CURIE_WORKER_MAX_CONCURRENCY` (turns one worker runs at once, default `16`,
 `1` through `256`; chart `worker.maxConcurrency`),
@@ -586,7 +613,8 @@ source without a container rebuild -- point it at the stack's exposed ports:
 export CLAUDE_CODE_OAUTH_TOKEN=...        # or ANTHROPIC_API_KEY=... / CURIE_CREDENTIALS=...
 env CURIE_SANDBOX_SUBSTRATE=docker \
     VALKEY_HOST=localhost VALKEY_PORT=26379 VALKEY_PASSWORD=valkeypass \
-    SLACK_API_BASE_URL=http://localhost:8155/api/ SLACK_BOT_TOKEN=xoxb-dev \
+    CURIE_CHANNEL_GATEWAY_URL=http://localhost:8081 CURIE_CHANNEL_GATEWAY_ALLOW_INSECURE=true \
+    CURIE_CHANNEL_GATEWAY_TOKEN=curie-dev-gateway-worker \
     CURIE_DOCKER_NETWORK=curie_default \
     OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \
     uv run python -m curie_worker &
@@ -606,10 +634,16 @@ env CURIE_SANDBOX_SUBSTRATE=docker \
   failure).
 - `CURIE_RUNNER_IMAGE` overrides the runner image tag (default
   `curie-runner`).
-- `VALKEY_HOST`/`VALKEY_PORT`/`VALKEY_PASSWORD` and `SLACK_BOT_TOKEN` point at
-  the compose stack's exposed ports and dev bot token (see `compose.dev.yaml`);
-  `SLACK_API_BASE_URL` points at the stack's Slack stub instead of real
-  slack.com.
+- `VALKEY_HOST`/`VALKEY_PORT`/`VALKEY_PASSWORD` point at the compose stores.
+  The worker uses a gateway caller credential for provider operations;
+  configure `SLACK_API_BASE_URL` on the gateway to select the stack's Slack stub.
+
+The protected worker's `process.json` uses schema version 2 and a
+`channel_gateway` object with `url`, `token`, `allow_insecure_http` and
+`identities`. Its token authenticates this worker to the gateway. TLS is required
+unless `allow_insecure_http` is explicitly true. Empty URL, token and identities
+disable Slack delivery. Both worker entry points refuse ambient Slack tokens,
+and the protected worker rejects the former provider-credential configuration.
 
 Drive a turn the normal way once it's up (`curie local deploy` / `curie
 local message`, pinned at whichever API port you brought up) -- the hand-run
@@ -637,6 +671,67 @@ fencing generation (`delivery_lease.py`, driven by the shared lifecycle in
 heartbeat renews it; a renewal that Valkey cannot confirm fails **closed** —
 the owner is lease-lost, its runner is interrupted through the bounded control
 path, and it may no longer settle anything.
+
+A retained turn that has not reached a durable handoff boundary waits with
+exponential backoff inside its fenced delivery. These refusals consume the
+original delivery deadline, without consuming attempts or increasing the PEL
+delivery count. Reclaim preflight waits use the same rule. Deadline exhaustion
+still emits an operator-visible delivery failure.
+
+Before starting a turn, the worker records the claim and its delivery owner in
+Valkey. Maintenance observes missing ownership and allows
+`CURIE_ABANDONED_TURN_GRACE_S` (90 seconds by default) before checking the exact
+claim under the thread lock. For an unfinished delivery, a runner that remains
+active, unreadable or unable to confirm durable history is retired through its
+backend. A terminal delivery's runner is retired only when status reports an
+active turn. An idle terminal runner keeps its route even if its history is
+non-durable; its watch is removed. An unreadable terminal runner keeps its watch
+for a later status read. Three unreadable status probes remove that terminal
+watch without retiring the runner, bounding probes to 15 seconds across ticks
+and worker restarts while allowing two transient failures. An unreadable
+unfinished runner latches the action marker before retirement. Static shells stop
+the child and verify cleanup. If the runner settled before the supervisor's
+check, the cleaned shell can be reused; otherwise it is quarantined and its 503
+health response asks the platform to replace it. Settlement retains the recovery
+watch for maintenance, which removes it after an eligible idle status,
+confirming the claim is gone, or retiring it.
+Failed retirements retain their watch and do not block other maintenance. Before
+retirement or replacing an unfinished predecessor's watch for a follow-up,
+recovery persists the runner's retained side-effect marker so reclaim escalates
+instead of replaying. Reclaim waits without interrupting a different delivery's
+live watched turn. The runner flag is not tied to an event, so a change in
+delivery ownership can conservatively escalate a delivery that performed no action.
+Turns started through the attachment handoff currently register no recovery
+watch and are a known gap in this bound. The bound and runner cleanup settings
+are described in [the static substrate reference](../../docs/static-pool-substrate.md).
+
+### Shared static shells
+
+With `CURIE_SANDBOX_SUBSTRATE=static`, agents share `CURIE_WARM_POOL` by default.
+Size that pool for concurrent claims. `CURIE_AGENT_SANDBOX_POOLS` and
+`CURIE_AGENT_CONNECTOR_SECRET_POOLS` remain explicit isolation opt-ins and
+require matching inventory entries. Connector credentials alone do not force
+an agent into its own pool.
+
+Agent identity, connector endpoints, caller credentials, bundle inputs and
+connector secrets arrive per claim. `CURIE_AGENT_CREDENTIAL_FILES` maps an
+agent to credential environment names and absolute UTF-8 source file paths
+on the worker, for example an external tool server's bearer. The worker reads
+those files afresh on each claim, removes one final LF or CRLF, and refuses any
+other leading or trailing whitespace. Missing, unreadable, empty, reserved or
+withheld inputs fail closed. Their values join the runner's held-secret
+inventory before it serves. Shells retain only deployment-wide model
+credentials and shared connector trust material.
+
+The supervisor stages runtime configuration and credentials as runner-owned
+`0400` files, consumes and unlinks the bootstrap environment file before exec,
+and wipes the complete claim tree after stopping all claim processes. Removing
+the bootstrap file preserves the runner's existing caller-token shielding
+from bundle subprocesses. Bundle code stays root-owned and read only.
+A stale retirement targets its exact claim and generation, never another
+agent's later lease. Kubernetes pool selection and Secret delivery are
+unchanged. See [the static substrate reference](../../docs/static-pool-substrate.md)
+for configuration and recovery behavior.
 
 ### Capability audit: every owner verb and the fence that gates it
 
@@ -723,6 +818,8 @@ raises, so the delivery remains retryable under the same key.
 | `SlackReplyAdapter`, approval card (`reply.post` with a `ConfirmIntent`) | For a 1.0 body, `chat.postMessage` keeps the approval UUID as `client_msg_id`. For a 1.1 body, `client_msg_id` is the wire operation's `delivery_id`; the approval UUID remains in the structured Approve button value, where `cli/src/chat.rs::approval_card_id` reads it. | Slack deduplicates by whichever stable key the body form supplies. | One visible card per approval UUID on 1.0, or per `delivery_id` on 1.1. |
 | `SlackReplyAdapter`, progress post (`reply.post` carrying `progress`: a card's first revision or a milestone) | `chat.postMessage` with `client_msg_id` set to the `delivery_id`, which the coordinator derives and never re-mints for a retry. | Slack deduplicates by `client_msg_id`; the measured duplicate returned the original `ts` (above). | One visible card or milestone per `delivery_id`; the adapter adopts the original `ts`. |
 | `SlackReplyAdapter`, progress edit (`reply.update` carrying `progress`) | `chat.update` on the card's own ts, the `ref` acknowledged for its first post, never the placeholder's. Never the answer path, and never the approval card's settle path. | Yes, by **stable target**. The `delivery_id` has no Slack expression on an edit. | One visible card whatever the retry count. Which revision shows last is the coordinator's order, because Slack keeps the last edit it received. |
+| `SlackReplyAdapter` replace edit (`reply.update` version 1.3, `message_mode` replace) | `chat.update` of the generic message blocks on `(target.address, target.reply_ref)`, never the placeholder and never an approval card. | Yes, by **stable target**. | One visible message. |
+| `SlackReplyAdapter` audience post (`reply.post` version 1.3, `audience_user`) | `chat.postEphemeral` to that user with `thread_ts` from `conversation_id`. Only that user sees it. Ack is `message_ts`. | No. `chat.postEphemeral` takes no idempotency key. | Only that user sees it. Ack is `message_ts`. |
 | `HttpReplyAdapter` (`reply_sink.py`) | Whatever the binding's operator-controlled endpoint does with one POST. `turn.completed` carries `event_id` in the body, so the key is on the wire, but this repo cannot verify what the receiver does with it. | Unknown — receiver-owned, unverifiable from here. | **Explicitly at-least-once.** May not advertise exactly-once terminal effect. |
 | Eval report (`eval/stream.py` `_report` → `POST /evals/report`) | The platform API's report endpoint. `EvalReport` carries `repo_full_name`, `sha`, and counts — no idempotency key. | No. | **Explicitly at-least-once.** The pre-send lease check closes most of the window, not the send-then-lose-the-ack window; closing it needs eval-report idempotency at the platform API (follow-up F2). |
 
@@ -735,7 +832,11 @@ The scheduler producer must supply all three fields for every cron turn, with
 When a started turn exits, the worker writes `ran` for a normal exit, including
 an approval pause, or `failed` for a bad exit or deadline, with `ended_at`
 before writing the done marker. A prestart deferral leaves the row open for
-scheduler reconciliation. A cron failure is not retried within its fire.
+scheduler reconciliation. A turn that ends with an escalation or refusal
+before any attempt starts closes `failed` with reason `turn_error`, so the next
+fire is not skipped as `run_in_flight` until the claim lease runs out (#5968).
+A cron failure is not retried within its fire. A targetless turn runs without
+lazy attachment access: it has no channel binding to authorize a context.
 Slack and webhook turns perform no hook run writes.
 
 A long scheduled sweep is the one cron turn that continues past its delivery
@@ -1093,9 +1194,29 @@ substrate.reap_orphans()              # periodic tick: claims with no live route
 
 Contract notes the kernel must know:
 
-Quota pressure reclamation runs only after a real ResourceQuota refusal and
-only when the remaining delivery budget is at least 70 seconds plus
-`claim_timeout_seconds`. A lower budget skips the scan. An interactive Slack
+With sandbox quotas enabled, the chart supplies `CURIE_SANDBOX_ADMISSION` with
+the quota name, sandbox PriorityClass, computed ceiling and complete resource
+hard map. Before a fresh claim can mint credentials or create a SandboxClaim,
+the substrate atomically reserves its selected Pod footprint in a shared
+Valkey ledger for its namespace and quota. Every admission accounts for occupied
+claims, unmatched chargeable Pods and outstanding reservations across Pod count,
+CPU and memory requests and limits, including init containers and RuntimeClass
+overhead. The nominal ceiling uses the chart's existing capacity calculation;
+the actual resource vector determines admission. An enabled zero ceiling refuses
+claims. Disabling the quota omits the admission contract.
+
+Reservations survive worker restart and remain charged through uncertain
+creation or deletion. Route expiry and reservation age do not free capacity.
+Reconciliation releases a reservation only after fresh inventory confirms its
+claim, all owned Sandboxes and all owned chargeable Pods are absent. A suspended
+Sandbox occupies zero only after its Pods are confirmed gone. Inventory or
+configured quota read failures fail closed, and an underreported quota usage
+cannot authorize a reservation beyond the shared budget.
+
+Capacity pressure reclamation runs after a real ResourceQuota refusal or a
+typed refusal from shared admission, and only when the remaining delivery budget
+is at least 70 seconds plus `claim_timeout_seconds`. A lower budget skips the
+scan. An interactive Slack
 turn waits durably for capacity under its original event identity, with a
 fixed deadline set by `CURIE_CAPACITY_WAIT_BUDGET_S` (24 hours by default).
 The worker acknowledges a parked stream delivery, then wakes the turn through
@@ -1107,7 +1228,7 @@ grant outcome is not unknown. A failed notice stays queued for another try.
 A confirmed or unknown grant keeps the existing notice retry. Waiting does not use a runner attempt or
 hold a conversation lock. Its placeholder says queued while waiting and
 receives an expiry message if the deadline passes. An approval resume does not
-wait. It runs the same reclamation pass after its own quota refusal, and when
+wait. It runs the same reclamation pass after its own capacity refusal, and when
 the pass frees nothing, or the one retry after it is refused again, the attempt
 fails under `sandbox-capacity` instead (#3693, #3700). The failure retries, and
 each retry that is refused again may run the pass once more, so a resume that
@@ -1118,23 +1239,28 @@ earlier attempt's confirmed pod termination is carried onto that notice. Other t
 retain their capacity response. Operators can inspect the persisted wait state and
 `curie.capacity.wait` metrics for waiting, active, and expired turns.
 
-The rejection retains every exceeded resource and its requested, used, and
-hard quantity. Before scanning, the worker validates the complete map with
+Quota rejection evidence retains every exceeded resource and its requested,
+used, and hard quantity. Admission evidence identifies the shared resource
+budget and refused footprint without presenting computed usage as a Kubernetes
+quota rejection. Before scanning, the worker validates the complete map with
 Kubernetes quantity semantics, including CPU DecimalSI, memory BinarySI, pod
 counts, and combined rejections. Invalid or incomplete evidence skips
 pressure reclamation with `outcome=refused-invalid-quota` and performs no
 pressure Redis call or deletion.
 
-After one exact idle route is detached and deleted, the worker polls the exact
-named ResourceQuota in its configured namespace within the existing 20 second
-cleanup window. It retries only when live spec and status hard limits agree and
-every rejected resource has enough current headroom. A transient claim or
-sandbox disappearance read supplies no observation and is polled again within
-that same window. Both resources must be confirmed absent before quota
-headroom can authorize the retry. The worker Role grants
-only namespaced `get` on core `resourcequotas`. A missing permission, malformed
-quantity, mismatched spec and status limits, or timeout fails closed. The
-rejected claim or another quota can consume the freed capacity before the full
+After one exact idle route is detached and deleted, the worker polls within the
+existing 20 second cleanup window until the victim's claim, all owned Sandboxes
+and all owned chargeable Pods are absent and its reservation is released. It
+then verifies shared admission headroom and the exact named ResourceQuota in
+its configured namespace. It retries only when live spec and status hard limits
+agree and every refused resource has enough current headroom. A transient
+inventory read supplies no observation and is polled again within that same
+window. With sandbox quotas enabled, a dedicated namespaced `worker-admission`
+Role grants only `list` on Sandboxes and Pods. The main worker Role retains
+`get` on core `resourcequotas`. A separate cluster grant permits only `get` on
+the selected RuntimeClass when required for overhead. A missing permission,
+malformed quantity, mismatched spec and status limits, or timeout fails closed.
+The rejected claim or another quota can consume the freed capacity before the full
 retry. That bounded race records `reclaimed-retry-refused`; it does not delete
 another victim or schedule work.
 
@@ -1212,12 +1338,76 @@ That tail consumes unused claim reserve and never authorizes requester retry.
   fixed margin: a claim still inside its bind window has no route yet, so "no
   live route" alone would read as litter and reaping it would delete a live
   sandbox out from under a blocked turn. A claim whose age is unknown is spared
-  and logged at WARNING.
+  and logged at WARNING. With admission configured, the same tick then
+  reconciles the admission ledger against the full capacity inventory as a
+  separate operation (#5976). Neither skips the other or changes the other's
+  outcome: the sweep reports `curie.sandbox.cleanup` as `orphan-cleaned`,
+  `observed` or `failed`, and the reconciliation reports
+  `curie.sandbox.lifecycle` with `operation=reconcile` and outcome
+  `reconciled`, `inventory-unavailable` (an incomplete inventory read, such as
+  a Pod LIST 503) or `failed`. An incomplete inventory never counts as
+  reconciled and releases no charged admission reservation.
 - The client seam (`SandboxClient` protocol) is sync; wrap calls in a thread if
   the kernel goes async. Unit tests fake only this protocol (the K8s control
   plane); Valkey is never mocked. The env-gated e2e
   (`tests/sandbox/test_e2e_k8scratch.py`, `CURIE_SANDBOX_E2E=1`) drives the
   real cluster.
+
+### Workspace recovery metadata (ADR 0251)
+
+`curie_worker.workspace_recovery.WorkspaceRecoveryClient` calls the worker-only
+`/v1/internal/workspace-recovery` API using the required internal worker
+credential (`CURIE_INTERNAL_WORKER_TOKEN`, sent as `X-Curie-Worker-Token`).
+Recovery is off by default; enabling `CURIE_WORKSPACE_RECOVERY_ENABLED` on the
+API requires a positive installation cap in `CURIE_WORKSPACE_RECOVERY_MAX_BYTES`.
+The API and worker must share the `CURIE_WORKSPACE_MAX_ARCHIVE_BYTES` base ceiling.
+`reserve`, `complete` and `fail` manage bounded checkpoint metadata; reservations
+have a completion deadline of at most 60 seconds (the capture's remaining budget)
+and a 600-second staging lifetime.
+`acquire-reader` and `release-reader` manage at most eight readers per WorkItem,
+each bounded to 300 seconds. Two-phase metadata collection uses `claim-collection`
+to fence eligible objects against readers, then `finalize-collection` after deletion.
+
+`curie_worker.workspace_recovery_storage` moves recovery objects. They live in the
+private workspace bucket under `private/workspace-recovery/`, a subtree disjoint
+from claim objects, so releasing a claim never deletes them. The checkpoint writer
+reserves capacity before any upload, uploads each object by explicit multipart
+upload within a 60-second aggregate budget, verifies the stored size and SHA-256
+by HEAD and a full read-back, and only then completes the checkpoint. A failed or
+late capture gets five seconds of foreground cleanup: a ledger `fail`, then, only
+once the tombstone is confirmed, multipart abort and deletion of the keys it
+declared. Anything left stays staging until the collector removes it. The reader holds a non-renewable reader lease and signs a
+GET for exactly one object, expiring at the lesser of
+`CURIE_WORKSPACE_REFERENCE_TTL_SECONDS` and the lease's remaining time, then
+streams and verifies the download. When `CURIE_WORKSPACE_RECOVERY_ENABLED` is set
+on the worker and the internal worker token is present, the worker supervises the
+`workspace-recovery-gc` collector every
+`CURIE_WORKSPACE_RECOVERY_COLLECT_INTERVAL_S` seconds (default 30): it claims
+eligible objects, deletes them outside any lock, and finalizes each claim, so a
+collector interrupted between deletion and finalization repeats both after
+restart. Logs carry ids, kinds, sizes and typed codes only.
+
+Capture is wired on ordinary failure (#5143). A run whose failed finish is known
+to have committed is marked recovery eligible; cancellation, execution deadline,
+termination, owner loss and a `work_item_cancelled` finish refusal never are, and
+keep the plain release. Before releasing an eligible run's claim, the kernel holds
+a renewable lease on the thread lock and, only while the thread's route still
+names the run's claim, `curie_worker.workspace_recovery_capture.WorkspaceRecoveryCapture`
+reads the WorkItem's repository and base through the ledger's `context`
+operation, asks the runner's `POST /v1/checkpoint` for a patch and manifest against
+the claim's trusted base, and writes the checkpoint. One 60-second aggregate
+deadline covers all of it, and `reserve` carries the budget still left, so the
+ledger's completion deadline never outlives it. A capture that ends before any
+reservation (torn capture, oversized patch or manifest, runner unavailable,
+timeout, base mismatch) records its reason through the `outcome` operation within
+the five-second cleanup allowance. The lease is checked before every completion
+attempt and once after it commits; a lease lost first tombstones the staging, and
+a lease lost after commit retracts the just-completed checkpoint back to the
+previous one, leaving its objects to the collector. When the lease is lost before
+the release, the lock is reacquired and the plain release runs with the recorded
+claim. A capture failure never changes the WorkItem's terminal outcome. Enabling
+recovery on the worker requires `CURIE_INTERNAL_WORKER_TOKEN` and
+`CURIE_WORKSPACE_ENABLED`. Restoration is not wired yet.
 
 ### Retained thread attachments
 
@@ -1352,3 +1542,49 @@ The Docker substrate uses a claim-owned named tmpfs volume, bounded by
 effective memory resources in addition to the model process; a file under the
 volume capacity is not guaranteed to fit the runner's remaining memory. This is
 a resource capacity limit, not a catalog selection or per-file policy ceiling.
+
+
+## Approval deadline and reference-retention rollout
+
+An approval route may set `expires_in_seconds` to a positive integer, or to
+explicit JSON null for no deadline. Omitting it keeps the producer duration;
+session approvals keep their 24-hour default. The API freezes the actual
+deadline at creation. Route edits do not reschedule pending approvals.
+Publication and remediation retain their independent deadline policies.
+
+The reference-retention rollout has an explicit compatibility gate:
+
+1. Keep the new route key absent and
+   `CURIE_APPROVAL_PENDING_RETENTION_ENABLED=false` while deploying compatible
+   API readers, every worker card writer and every settlement consumer.
+2. Drain all old versions before writing deadline keys. Old workers refuse
+   those keys, and old HTTP API readers refuse their route bindings.
+3. Enable `CURIE_APPROVAL_PENDING_RETENTION_ENABLED=true` on every worker.
+   Pending card, notice and reply-placement references then have no TTL.
+   Compatible flag-off writers preserve references already made persistent.
+4. After the final old and flag-off writer drains, run the one-time migration
+   in a compatible worker with its ordinary API and Valkey configuration:
+   `python3 -m curie_worker.approval_cards --writers-drained`.
+   Require a successful JSON `references_reconciled` result. The command visits
+   only still-present references and cannot reconstruct expired references.
+   This in-process maintenance command reuses the worker's credentials and
+   exact store configuration; it exposes no new administrative API.
+   An unreadable approval id stops the pass. Restore API access or repair the
+   invalid legacy reference, then rerun to completion.
+5. Keep compatible reference owners running during rollback until pending
+   approvals settle. Remove `expires_in_seconds` from stored route bindings
+   through the compatible API before rolling any reader back to an old version.
+   Removing the key leaves existing approval deadlines unchanged. Disabling
+   pending retention alone is not a safe rollback of persistent references.
+
+All compatible writers index approval ids, even with the flag off. The worker
+always runs bounded cleanup over that owned index. It checks current API state;
+a definitive missing-approval reply also bounds references after agent deletion.
+An outage or generic proxy 404 preserves them for another pass. The only
+keyspace scan is the explicit one-time post-drain migration.
+
+Terminal settlement starts a fresh 14-day reference window before delivery.
+Retries and late registrations share that window. Successful card delivery may
+consume the exact card reference immediately; failed delivery keeps it within
+the window. Reconciliation also bounds terminal approvals that never resume a
+model turn, including remediation approvals.

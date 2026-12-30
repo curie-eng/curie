@@ -12,10 +12,10 @@
 use anyhow::Result;
 use serde_json::{Map, Value};
 
-use super::JiraPlan;
+use super::TrackerPlan;
 use crate::exit::CliError;
 use crate::factory_quickstart::instance;
-use crate::factory_quickstart::SecretUse;
+use crate::factory_quickstart::{BindingTracker, SecretUse};
 
 /// `apiUrl` as the chart renders it: `api_url`. A `*Seconds` interval
 /// becomes `*_s`, as the chart's rename does.
@@ -192,24 +192,49 @@ fn matches(planned: &Value, recorded: &Value) -> bool {
     }
 }
 
+/// One site or workspace has one binding. A second repository is added by
+/// hand, not by rerunning quickstart with flags that would rewrite
+/// `defaultRepo`.
+fn hand_written_alias_fix(kind: BindingTracker) -> String {
+    let site = match kind {
+        BindingTracker::Jira => "one Jira site",
+        BindingTracker::Linear => "one Linear workspace",
+    };
+    format!(
+        "{site} has one binding; extend the existing binding by hand as docs/guides/dark-factory-quickstart.md#writing-the-values-by-hand describes, adding a repo alias and keeping `defaultRepo`; put a `repo:<alias>` label on the ticket; then bind the agent with `curie cluster surfaces <agent> --add {}=<binding> --label <label>`",
+        kind.surface()
+    )
+}
+
 /// The flags that set each compared field, for the refusal's fix.
-fn field_flags(field: &str) -> &'static str {
-    match field {
-        "host" | "api_url" | "tracker_scope_id" => "--forge-url",
-        "credential" => "--forge-username",
-        "mention" => "--forge-username and --token-file (the factory account)",
-        "repos" | "default_repo" => "--repo",
-        "start_authority" => "--start-account or --start-group",
-        _ => "the Jira flags",
+fn field_flags(kind: BindingTracker, field: &str) -> &'static str {
+    match (kind, field) {
+        (_, "host" | "api_url") => "--forge-url",
+        (BindingTracker::Jira, "tracker_scope_id") => "--forge-url",
+        (BindingTracker::Jira, "credential") => "--forge-username",
+        (BindingTracker::Jira, "mention") => {
+            "--forge-username and --token-file (the factory account)"
+        }
+        (BindingTracker::Linear, "tracker_scope_id" | "workspace_url_key") => {
+            "--token-file (the key's workspace)"
+        }
+        (BindingTracker::Linear, "credential" | "mention") => {
+            "--token-file (the factory user's key)"
+        }
+        (_, "repos" | "default_repo") => "--repo",
+        (BindingTracker::Jira, "start_authority") => "--start-account or --start-group",
+        (BindingTracker::Linear, "start_authority") => "--start-account",
+        (BindingTracker::Jira, _) => "the Jira flags",
+        (BindingTracker::Linear, _) => "the Linear flags",
     }
 }
 
-/// A recorded Jira tracker and binding serve every Jira agent on their
-/// site, so one that differs from what this run would write is refused
+/// A recorded Jira or Linear tracker and binding serve every agent bound to
+/// them, so one that differs from what this run would write is refused
 /// rather than rewritten. Returns whether to write: false when both are
 /// recorded and match and the Secret is reused, true otherwise.
 pub(in crate::factory_quickstart) fn check_recorded(
-    plan: &JiraPlan,
+    plan: &TrackerPlan,
     release: &str,
 ) -> Result<bool> {
     let compared: [(&str, &Value, Option<&Value>, Effective); 2] = [
@@ -253,15 +278,21 @@ pub(in crate::factory_quickstart) fn check_recorded(
             };
             let key = camel(field);
             let entry = list.trim_end_matches('s');
+            let title = plan.kind.title();
+            let fix = if list == "bindings" && (field == "default_repo" || field == "repos") {
+                hand_written_alias_fix(plan.kind)
+            } else {
+                format!(
+                    "rerun with {} matching factory.{list}[{name}].{key}, or change that entry on the release with helm for every {title} agent as docs/guides/dark-factory-quickstart.md shows, then rerun",
+                    field_flags(plan.kind, field)
+                )
+            };
             return Err(CliError::usage(format!(
-                "release {release} already has a Jira {entry} `{name}` that other agents serve, and its {key} is {} where this run would write {}; the conflicting {entry} was refused before any write",
+                "release {release} already has a {title} {entry} `{name}` that other agents serve, and its {key} is {} where this run would write {}; the conflicting {entry} was refused before any write",
                 shown(recorded.get(field)),
                 shown(planned.get(field)),
             ))
-            .with_fix(format!(
-                "rerun with {} matching factory.{list}[{name}].{key}, or change that entry on the release with helm for every Jira agent as docs/guides/dark-factory-quickstart.md shows, then rerun",
-                field_flags(field)
-            ))
+            .with_fix(fix)
             .into());
         }
     }
@@ -274,7 +305,7 @@ pub(in crate::factory_quickstart) fn check_recorded(
 mod tests {
     use super::*;
 
-    fn recorded_site_plan(recorded_api: &str, planned_api: &str) -> JiraPlan {
+    fn recorded_site_plan(recorded_api: &str, planned_api: &str) -> TrackerPlan {
         let tracker = |api: &str| {
             serde_json::json!({"name": "operator-jira-site", "kind": "jira_cloud",
                 "host": "acme.atlassian.net", "apiUrl": api, "label": "curie-factory",
@@ -284,7 +315,8 @@ mod tests {
         };
         let binding = serde_json::json!({"name": "operator-jira-binding",
             "tracker": "operator-jira-site", "trackerScopeId": "cloud-1"});
-        let mut plan = super::super::new_jira_plan(
+        let mut plan = super::super::new_tracker_plan(
+            crate::factory_quickstart::BindingTracker::Jira,
             tracker(planned_api),
             binding.clone(),
             Vec::new(),
@@ -322,5 +354,43 @@ mod tests {
         assert_eq!(snake("pollIntervalSeconds"), "poll_interval_s");
         assert_eq!(camel("tracker_scope_id"), "trackerScopeId");
         assert_eq!(camel("poll_interval_s"), "pollIntervalS");
+    }
+
+    /// #4751: a second repository on an existing Jira binding is the hand
+    /// written alias route, not a flag rerun. A tracker field mismatch stays
+    /// on the flag matching fix.
+    #[test]
+    fn binding_default_repo_conflict_names_the_hand_route() {
+        let mut plan =
+            recorded_site_plan("https://acme.atlassian.net", "https://acme.atlassian.net");
+        plan.binding["defaultRepo"] = serde_json::json!("widgets");
+        plan.recorded_binding.as_mut().unwrap()["defaultRepo"] = serde_json::json!("gears");
+        let err = check_recorded(&plan, "acme").unwrap_err();
+        let cli = err.downcast_ref::<CliError>().expect("a usage error");
+        assert_eq!(cli.class.code(), 2, "{err:#}");
+        let fix = cli.fix.as_deref().unwrap_or("");
+        assert!(
+            fix.contains("docs/guides/dark-factory-quickstart.md#writing-the-values-by-hand"),
+            "{fix}"
+        );
+        assert!(fix.contains("repo:<alias>"), "{fix}");
+        assert!(fix.contains("curie cluster surfaces"), "{fix}");
+
+        let plan = recorded_site_plan(
+            "https://acme.atlassian.net/",
+            "https://acme.atlassian.net/ex/jira/cloud-1",
+        );
+        let err = check_recorded(&plan, "acme").unwrap_err();
+        let cli = err.downcast_ref::<CliError>().expect("a usage error");
+        assert_eq!(cli.class.code(), 2, "{err:#}");
+        let fix = cli.fix.as_deref().unwrap_or("");
+        assert!(
+            fix.contains("--forge-url"),
+            "a tracker conflict keeps the flag matching fix: {fix}"
+        );
+        assert!(
+            !fix.contains("writing-the-values-by-hand"),
+            "a tracker conflict does not name the hand route: {fix}"
+        );
     }
 }

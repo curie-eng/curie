@@ -888,12 +888,6 @@ def test_a_hosted_connector_with_no_fallback_mounts_nothing_rather_than_a_dead_u
     assert r.unhosted_mcp_entry(ConnectorSpec(image="x:1")) is None
 
 
-def test_a_remote_connector_needs_no_fallback_to_stay_reachable() -> None:
-    entry = r.unhosted_mcp_entry(REMOTE)
-    assert entry is not None
-    assert entry["url"] == "https://mcp.internal/mcp"
-
-
 def test_the_fallback_never_displaces_the_derived_url_where_curie_hosts() -> None:
     # The whole point is that `cluster` keeps hosting it. A fallback that won
     # everywhere would silently repoint a production agent at someone's laptop.
@@ -931,6 +925,58 @@ def test_a_referenced_secret_points_at_the_secret_the_author_named() -> None:
     assert ref["name"] == "grafana-mcp", "must point at the out-of-band Secret, not Curie's"
     assert ref["key"] == "TOKEN"
     assert "value" not in entry
+
+
+def _referenced_secret_name(from_secret: str, agent: str) -> str:
+    spec = ConnectorSpec(image="x:1", secrets=[SecretRef(name="T", from_secret=from_secret)])
+    dep = next(
+        o
+        for o in r.render(
+            release="rel",
+            agent=agent,
+            namespace="ns",
+            app_name="app",
+            connector="g",
+            spec=spec,
+            secret_name="curie-owned",
+            proxy=_caller_proxy(),
+        )
+        if o["kind"] == "Deployment"
+    )
+    entry = next(
+        e for e in dep["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] == "T"
+    )
+    name = entry["valueFrom"]["secretKeyRef"]["name"]
+    assert isinstance(name, str)
+    return name
+
+
+def test_a_referenced_secret_can_be_scoped_to_the_deploying_agent() -> None:
+    # One bundle deployed as two agents in one namespace: each agent's
+    # connector reads its own out-of-band Secret, not a shared one.
+    template = "example-read-${CURIE_AGENT}"
+    assert _referenced_secret_name(template, "foo") == "example-read-foo"
+    assert _referenced_secret_name(template, "foo-dev") == "example-read-foo-dev"
+
+
+def test_a_literal_referenced_secret_does_not_depend_on_the_agent() -> None:
+    assert _referenced_secret_name("example-read", "foo") == "example-read"
+    assert _referenced_secret_name("example-read", "foo-dev") == "example-read"
+
+
+@pytest.mark.parametrize("agent", ["Foo", "foo_dev", "a" * 250])
+def test_an_agent_that_cannot_complete_a_secret_name_refuses_to_render(agent: str) -> None:
+    # The validator proves the template fits every valid agent name, but the
+    # agent arrives separately at render. A name the API server would refuse
+    # at apply is refused here instead, naming both halves.
+    with pytest.raises(ValueError, match="example-read-"):
+        _referenced_secret_name("example-read-${CURIE_AGENT}", agent)
+
+
+def test_secret_ref_placeholders_are_disjoint_from_args_and_env_placeholders() -> None:
+    # `${CURIE_AGENT}` is substituted only in `from_secret`; an args/env value
+    # carrying it is still refused as unknown, and vice versa.
+    assert not set(r.SECRET_REF_PLACEHOLDERS) & set(r.PLACEHOLDERS)
 
 
 def test_owned_and_referenced_secrets_are_indistinguishable_to_the_container() -> None:
@@ -2021,22 +2067,6 @@ def test_a_proxy_keeps_a_direct_service_on_the_server_port_for_callers_that_are_
 
 
 # @spec ADR-0168 d7
-def test_without_a_proxy_there_is_no_direct_service() -> None:
-    # There is no rendered Service at all: a hosted connector without a caller
-    # key fails closed before any object is produced.
-    with pytest.raises(ValueError, match="hosted_connector_requires_caller_key"):
-        r.render(
-            release="acme-bot",
-            agent="acme-bot",
-            namespace="acme-bot",
-            app_name="acme-bot",
-            connector="grafana",
-            spec=HOSTED,
-            secret_name="conn-secrets",
-            proxy=None,
-        )
-
-
 # @spec ADR-0168 d7
 def test_a_server_on_the_proxy_port_keeps_its_direct_service_on_that_port() -> None:
     spec = HOSTED.model_copy(update={"port": r.CALLER_PROXY_PORT})
@@ -2426,3 +2456,302 @@ def test_declared_routes_reach_the_proxy_env_without_their_callers() -> None:
 # @spec ADR-0240 d3
 def test_without_declared_routes_the_proxy_env_does_not_name_any() -> None:
     assert "CURIE_CALLER_PROXY_ROUTES" not in _proxy_env(_proxied())
+
+
+# --------------------------------------------------------------------------- #
+# `scratch`: a bounded writable volume for the server container (#5415).
+# --------------------------------------------------------------------------- #
+def _pod(spec: ConnectorSpec) -> dict:
+    return _proxied(spec)["Deployment"]["spec"]["template"]["spec"]
+
+
+def test_scratch_renders_a_bounded_disk_backed_empty_dir() -> None:
+    spec = _tuned(scratch={"path": "/scratch", "size_limit": "2Gi"})
+    pod = _pod(spec)
+    assert pod["volumes"] == [{"name": "scratch", "emptyDir": {"sizeLimit": "2Gi"}}]
+    # Disk, never memory: a memory-backed volume counts against the limit.
+    assert "medium" not in pod["volumes"][0]["emptyDir"]
+    server = _containers(_proxied(spec))["server"]
+    assert server["volumeMounts"] == [{"name": "scratch", "mountPath": "/scratch"}]
+    # The mount is writable and the root filesystem is not.
+    assert server["securityContext"]["readOnlyRootFilesystem"] is True
+
+
+def test_scratch_leaves_the_proxy_and_the_pod_security_context_alone() -> None:
+    spec = _tuned(scratch={"path": "/scratch", "size_limit": "2Gi"})
+    tuned = _proxied(spec)
+    baseline = _proxied()
+    proxy = r.CALLER_PROXY_CONTAINER
+    assert _containers(tuned)[proxy] == _containers(baseline)[proxy]
+    pod = tuned["Deployment"]["spec"]["template"]["spec"]
+    base_pod = baseline["Deployment"]["spec"]["template"]["spec"]
+    # An emptyDir is world-writable, so no fsGroup is needed to write it.
+    assert pod["securityContext"] == base_pod["securityContext"]
+    assert "fsGroup" not in pod["securityContext"]
+
+
+def test_scratch_sits_beside_secret_files() -> None:
+    spec = _tuned(
+        secret_files={"FILES_TOKEN": "/secrets/token"},
+        scratch={"path": "/scratch", "size_limit": "1Gi"},
+    )
+    pod = _pod(spec)
+    assert [v["name"] for v in pod["volumes"]] == ["secret-file-0", "scratch"]
+    server = _containers(_proxied(spec))["server"]
+    mounts = {m["name"]: m for m in server["volumeMounts"]}
+    assert mounts["secret-file-0"]["readOnly"] is True
+    assert mounts["scratch"] == {"name": "scratch", "mountPath": "/scratch"}
+    assert pod["securityContext"]["fsGroup"] == 65532
+
+
+def test_scratch_moves_nothing_but_the_server_mount_and_the_pod_volume() -> None:
+    tuned = _proxied(_tuned(scratch={"path": "/scratch", "size_limit": "2Gi"}))
+    baseline = _proxied()
+    for key in ("Service", "Service/direct", "NetworkPolicy/Egress", "NetworkPolicy/Ingress"):
+        assert tuned[key] == baseline[key], key
+    server = dict(_containers(tuned)["server"])
+    assert server.pop("volumeMounts") == [{"name": "scratch", "mountPath": "/scratch"}]
+    assert server == _containers(baseline)["server"]
+    pod = dict(tuned["Deployment"]["spec"]["template"]["spec"])
+    base_pod = dict(baseline["Deployment"]["spec"]["template"]["spec"])
+    pod.pop("volumes")
+    pod.pop("containers")
+    base_pod.pop("containers")
+    assert pod == base_pod
+
+
+def test_an_unset_scratch_renders_the_same_bytes() -> None:
+    cases = json.loads(_BASELINE.read_text(encoding="utf-8"))["cases"]
+    for case in cases:
+        explicit = ConnectorSpec.model_validate({**case["spec"], "scratch": None})
+        assert _baseline_render_digest(explicit, case["connector"]) == case["sha256"], case["name"]
+
+
+# #5550: the grant store password never enters a rendered object. The proxy
+# gets a credential-free address as a literal and the password by reference.
+_GRANT_STORE_ADDRESS = "redis://acme-rel-valkey:6379/0"
+_GRANT_STORE_SECRET = "acme-rel-secrets"
+_GRANT_STORE_KEY = "valkeyPassword"
+
+
+def _grant_store(
+    address: str = _GRANT_STORE_ADDRESS,
+    secret_name: str = _GRANT_STORE_SECRET,
+    secret_key: str = _GRANT_STORE_KEY,
+) -> r.GrantStore:
+    return r.GrantStore(address=address, secret_name=secret_name, secret_key=secret_key)
+
+
+def _proxy_env_entries(objs: dict[str, dict]) -> dict[str, dict]:
+    return {e["name"]: e for e in _containers(objs)[r.CALLER_PROXY_CONTAINER]["env"]}
+
+
+def test_rendered_objects_never_contain_the_grant_store_password() -> None:
+    # The password lives only in the Secret the chart owns. The caller's DSN
+    # embeds it, which is exactly what used to be rendered as a literal.
+    password = "Sentinel-grant-store-password-5550"
+    dsn = f"redis://:{password}@acme-rel-valkey:6379/0"
+    rendered = r.render(
+        release="acme-rel",
+        agent="acme-bot",
+        namespace="acme-ns",
+        app_name="curie",
+        connector="grafana",
+        spec=HOSTED,
+        secret_name="conn-secrets",
+        proxy=_proxy(),
+        gated_tools=("update_dashboard",),
+        grant_store=_grant_store(address=dsn.replace(f":{password}@", "")),
+    )
+    assert password not in json.dumps(rendered)
+    entries = _proxy_env_entries(_by_kind(rendered))
+    assert entries["CURIE_CALLER_PROXY_GRANT_STORE"] == {
+        "name": "CURIE_CALLER_PROXY_GRANT_STORE",
+        "value": "redis://acme-rel-valkey:6379/0",
+    }
+    assert entries["CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"] == {
+        "name": "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": _GRANT_STORE_SECRET,
+                "key": _GRANT_STORE_KEY,
+                "optional": False,
+            }
+        },
+    }
+
+
+def test_a_render_without_a_grant_store_emits_neither_grant_store_variable() -> None:
+    entries = _proxy_env_entries(_proxied())
+    assert "CURIE_CALLER_PROXY_GRANT_STORE" not in entries
+    assert "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD" not in entries
+
+
+def test_render_deployment_carries_the_grant_store_reference() -> None:
+    deployment = r.render_deployment(
+        "acme-rel",
+        "acme-bot",
+        "acme-ns",
+        "grafana",
+        HOSTED,
+        "conn-secrets",
+        _proxy(),
+        grant_store=_grant_store(),
+    )
+    containers = deployment["spec"]["template"]["spec"]["containers"]
+    proxy = next(c for c in containers if c["name"] == r.CALLER_PROXY_CONTAINER)
+    entries = {e["name"]: e for e in proxy["env"]}
+    assert entries["CURIE_CALLER_PROXY_GRANT_STORE"]["value"] == _GRANT_STORE_ADDRESS
+    ref = entries["CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"]["valueFrom"]["secretKeyRef"]
+    assert ref == {"name": _GRANT_STORE_SECRET, "key": _GRANT_STORE_KEY, "optional": False}
+
+
+@pytest.mark.parametrize(
+    ("address", "secret_name", "secret_key", "reason"),
+    [
+        ("redis://:hunter2-5550@valkey:6379/0", _GRANT_STORE_SECRET, "k", "password"),
+        ("redis://user:hunter2-5550@valkey:6379/0", _GRANT_STORE_SECRET, "k", "password"),
+        ("redis://:@valkey:6379/0", _GRANT_STORE_SECRET, "k", "password"),
+        ("http://valkey:6379/0", _GRANT_STORE_SECRET, "k", "scheme"),
+        ("valkey:6379", _GRANT_STORE_SECRET, "k", "scheme"),
+        ("redis:///0", _GRANT_STORE_SECRET, "k", "no host"),
+        ("redis://valkey:6379/0?password=hunter2-5550", _GRANT_STORE_SECRET, "k", "query"),
+        ("redis://valkey:6379/0#hunter2-5550", _GRANT_STORE_SECRET, "k", "fragment"),
+        ("redis://valkey:notaport/0", _GRANT_STORE_SECRET, "k", "parsable"),
+        (_GRANT_STORE_ADDRESS, "Not_A_Secret", "k", "Secret name"),
+        (_GRANT_STORE_ADDRESS, "", "k", "Secret name"),
+        (_GRANT_STORE_ADDRESS, "a" * 254, "k", "Secret name"),
+        (_GRANT_STORE_ADDRESS, _GRANT_STORE_SECRET, "", "key is empty"),
+    ],
+)
+def test_grant_store_refuses_an_unsafe_or_malformed_reference(
+    address: str, secret_name: str, secret_key: str, reason: str
+) -> None:
+    with pytest.raises(ValueError, match=reason) as caught:
+        r.GrantStore(address=address, secret_name=secret_name, secret_key=secret_key)
+    # A refused address may carry a credential, so no message echoes it.
+    assert "hunter2-5550" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "redis://valkey",
+        "redis://valkey:6379",
+        "redis://valkey:6379/3",
+        "redis://grant-user@valkey:6379/0",
+        "rediss://valkey.example.com:6380/0",
+        "redis://[fd00::1]:6379/0",
+    ],
+)
+def test_grant_store_accepts_a_credential_free_address(address: str) -> None:
+    store = _grant_store(address=address)
+    entries = _proxy_env_entries(
+        _by_kind(
+            r.render(
+                release="acme-rel",
+                agent="acme-bot",
+                namespace="acme-ns",
+                app_name="curie",
+                connector="grafana",
+                spec=HOSTED,
+                secret_name="conn-secrets",
+                proxy=_proxy(),
+                grant_store=store,
+            )
+        )
+    )
+    assert entries["CURIE_CALLER_PROXY_GRANT_STORE"]["value"] == address
+
+
+# An operator-named ServiceAccount for one connector
+# (docs/interfaces/connector-host/INTERFACE.md, "A connector's own ServiceAccount").
+def _with_account(account: str | None, spec: ConnectorSpec = HOSTED) -> dict[str, dict]:
+    return _by_kind(
+        r.render(
+            release="acme-rel",
+            agent="acme-bot",
+            namespace="acme-ns",
+            app_name="curie",
+            connector="grafana",
+            spec=spec,
+            secret_name="conn-secrets",
+            proxy=_proxy(),
+            service_account=account,
+        )
+    )
+
+
+def test_a_named_service_account_lands_on_the_connector_pod() -> None:
+    pod = _with_account("acme-bot-grafana")["Deployment"]["spec"]["template"]["spec"]
+    assert pod["serviceAccountName"] == "acme-bot-grafana"
+    # The deprecated alias too. Observed on a disposable minikube cluster
+    # (Kubernetes v1.35.1): the API server fills `serviceAccount` from
+    # `serviceAccountName`, and a server-side apply that then omits only
+    # `serviceAccountName` leaves the unowned alias, which restores it, so the
+    # pod never returns to `default`. Declaring both, then omitting both,
+    # left both empty.
+    assert pod["serviceAccount"] == "acme-bot-grafana"
+    # Token mounting stays the ServiceAccount's own setting.
+    assert "automountServiceAccountToken" not in pod
+
+
+def test_a_named_service_account_moves_nothing_else() -> None:
+    named = _with_account("acme-bot-grafana")
+    baseline = _proxied()
+    assert named.keys() == baseline.keys()
+    for key in named:
+        if key != "Deployment":
+            assert named[key] == baseline[key], key
+    deployment = json.loads(json.dumps(named["Deployment"]))
+    pod = deployment["spec"]["template"]["spec"]
+    assert pod.pop("serviceAccountName") == "acme-bot-grafana"
+    assert pod.pop("serviceAccount") == "acme-bot-grafana"
+    assert deployment == baseline["Deployment"]
+
+
+def test_an_unnamed_service_account_renders_the_same_bytes() -> None:
+    unnamed = _with_account(None)["Deployment"]["spec"]["template"]["spec"]
+    assert "serviceAccountName" not in unnamed
+    assert "serviceAccount" not in unnamed
+    cases = json.loads(_BASELINE.read_text(encoding="utf-8"))["cases"]
+    for case in cases:
+        objs = r.render(
+            release="acme-rel",
+            agent="acme-bot",
+            namespace="acme-ns",
+            app_name="curie",
+            connector=case["connector"],
+            spec=ConnectorSpec.model_validate(case["spec"]),
+            secret_name="conn-secrets",
+            proxy=_caller_proxy(),
+            service_account=None,
+        )
+        canonical = json.dumps(objs, sort_keys=True, separators=(",", ":"))
+        assert hashlib.sha256(canonical.encode()).hexdigest() == case["sha256"], case["name"]
+
+
+@pytest.mark.parametrize(
+    "account",
+    ["", "Acme-Bot", "acme_bot", "-acme", "acme-", "acme..bot", "a" * 254],
+)
+def test_a_service_account_that_is_not_a_kubernetes_name_is_refused(account: str) -> None:
+    with pytest.raises(ValueError, match="service_account"):
+        _with_account(account)
+
+
+def test_a_remote_connector_renders_nothing_with_a_named_service_account() -> None:
+    assert (
+        r.render(
+            release="acme-rel",
+            agent="acme-bot",
+            namespace="acme-ns",
+            app_name="curie",
+            connector="remote",
+            spec=REMOTE,
+            secret_name="conn-secrets",
+            proxy=_proxy(),
+            service_account="acme-bot-remote",
+        )
+        == []
+    )

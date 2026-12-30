@@ -15,8 +15,8 @@ from curie_api.crud import deployments as crud_deployments
 from curie_api.crud import versions as crud_versions
 from curie_api.schemas.versions import BundleOut
 
-from .. import bundles, deploy
-from ..auth import require_api_key
+from .. import approver_tickets, bundles, deploy
+from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep, StoreDep
 from ..models import AgentVersion
@@ -29,7 +29,7 @@ _UPLOAD_READ_CHUNK_BYTES = 1024 * 1024
 router = APIRouter(
     prefix="/agents/{agent_id}/versions/{version_id}/bundle",
     tags=["bundles"],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_administrator)],
 )
 
 # Stored key extension -> content type, longest suffix first.
@@ -41,9 +41,13 @@ _CONTENT_TYPES = (
 
 
 async def _load_version(
-    session: SessionDep, agent_id: uuid.UUID, version_id: uuid.UUID
+    session: SessionDep,
+    agent_id: uuid.UUID,
+    version_id: uuid.UUID,
+    *,
+    tenant_id: uuid.UUID | None,
 ) -> AgentVersion:
-    version = await crud_versions.get_version(session, version_id)
+    version = await crud_versions.get_version(session, version_id, tenant_id=tenant_id)
     if version is None or version.agent_id != agent_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "version not found")
     return version
@@ -103,12 +107,13 @@ async def upload_bundle(
     session: SessionDep,
     store: StoreDep,
     file: UploadFile,
+    tenant_id: CallerTenantDep,
 ) -> BundleOut:
     # Enforced before touching the DB or anything else: an oversized upload is
     # rejected on the size gate alone, not after a wasted version lookup.
     data = await _read_bounded_upload(file, get_settings().bundle_upload_max_bytes)
 
-    version = await _load_version(session, agent_id, version_id)
+    version = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
     if version.bundle_ref is not None:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -124,6 +129,10 @@ async def upload_bundle(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             {"detail": "bundle failed validation", "errors": exc.errors},
         ) from exc
+
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
+    if agent is None:  # pragma: no cover -- the version lookup above proves it
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
 
     # The declared/bound approval-route join, CONDITIONAL on this version already
     # being live (#2436). `DeploymentCreate` carries no bundle and
@@ -145,15 +154,16 @@ async def upload_bundle(
     # leaves `bundle_ref` null -- `crud.versions.attach_bundle` commits immediately, so a
     # check placed after it would already be live.
     if await crud_deployments.version_has_active_deployment(session, version_id):
-        agent = await crud_agents.get_agent(session, agent_id)
-        if agent is None:  # pragma: no cover -- the version lookup above proves it
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
         try:
             await deploy.check_routes_from_bytes(
                 data, agent.approval_routes, version_id, get_settings()
             )
         except deploy.ApprovalRoutesUnbound as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        except approver_tickets.BundleGateMismatch as exc:
+            raise HTTPException(
+                status.HTTP_422_UNPROCESSABLE_ENTITY, {"code": exc.code, "message": str(exc)}
+            ) from exc
 
     return await deploy.store_bundle(
         store, session, agent_id, version, data, extension, content_type
@@ -166,8 +176,9 @@ async def download_bundle(
     version_id: uuid.UUID,
     session: SessionDep,
     store: StoreDep,
+    tenant_id: CallerTenantDep,
 ) -> Response:
-    version = await _load_version(session, agent_id, version_id)
+    version = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
     if version.bundle_ref is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "no bundle stored for this version"

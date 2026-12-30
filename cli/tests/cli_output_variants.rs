@@ -10,9 +10,8 @@
 //! This file closes that by discovering the population instead of naming it, in
 //! the shape `support/schema_inventory.rs` already uses:
 //!
-//! 1. `schema_inventory::cli_output_impls` finds every `impl CliOutput for T` in
-//!    `cli/src`.
-//! 2. `enum_variants::variant_names` reports T's variants; a T with none is a
+//! 1. A source walk finds every `impl CliOutput for T` in `cli/src`.
+//! 2. `enum_variants::variant_names_in_file` reports T's variants; a T with none is a
 //!    struct, not an enum, and is out of scope here (its single `to_json()` is
 //!    covered by the per-result tests in `json_contract.rs`).
 //! 3. `SAMPLES` below carries one constructed instance per variant. The two
@@ -33,17 +32,23 @@
 //! `Deserialize` impls rather than by exposing fields.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use curie::api::{
-    AgentAccessPolicy, ApprovalRecord, ChannelBinding, HookFireRecord, MemoryEntry, MetricPoint,
-    MetricSeries, MetricsSummary, ScheduleList, Version,
+    AgentAccessPolicy, ApprovalRecord, ChannelBinding, CodingInstructionsApplication,
+    CodingInstructionsStatus, EnrollmentState, HookFireRecord, HookWakeRotation, HookWakeSecret,
+    MemoryEntry, MetricPoint, MetricSeries, MetricsSummary, PersonalEnrollmentStatus,
+    PersonalEnrollmentTeardown, ScheduleList, Version,
 };
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
     AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, DeleteOutput, DirectoryOutput, HookFireOutput, HookOutput, KillOutput,
-    MemoryChannel, MemoryOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput,
-    ResumeOutput, SchedulesOutput, SkillApprovalsOutput, VersionsOutput, WorkItemsOutput,
+    ChannelsOutput, CodingInstructionsOutput, CoworkerTeamsBackfillOutput,
+    CoworkerTeamsBackfillSummary, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
+    FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
+    MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
+    SchedulesOutput, SkillApprovalsOutput, SubscriptionOutput, SubscriptionVerb, VersionsOutput,
+    WakeKeyOutput, WorkItemsOutput,
 };
 use curie::comms::CommsOutput;
 use curie::factory_intake::FactoryIntakeOutput;
@@ -61,9 +66,9 @@ use curie::ops::{
     ClusterUpgradeOutput,
 };
 use curie::ui::{CliOutput, DryRunPlan};
+use syn::visit::Visit;
 
 use crate::support::enum_variants;
-use crate::support::schema_inventory;
 
 // ---------------------------------------------------------------------------
 // Discovery: the expectation side, derived from the source AST.
@@ -102,25 +107,62 @@ fn collect_rs_paths(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 /// Every `impl CliOutput for T` where T is declared as an `enum`, mapped to its
 /// variant names. Purely syntactic, so it cannot drift from the source.
 fn discovered_enums() -> BTreeMap<String, BTreeSet<String>> {
-    let srcs = cli_srcs();
-    let borrowed: Vec<(&str, &str)> = srcs.iter().map(|(n, s)| (n.as_str(), s.as_str())).collect();
-    let impls = schema_inventory::cli_output_impls(&borrowed);
+    static DISCOVERED: OnceLock<BTreeMap<String, BTreeSet<String>>> = OnceLock::new();
+    DISCOVERED.get_or_init(discover_enums).clone()
+}
+
+#[derive(Default)]
+struct OutputDeclarations {
+    impls: BTreeSet<String>,
+    enums: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for OutputDeclarations {
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if node
+            .trait_
+            .as_ref()
+            .and_then(|(path, _)| path.segments.last())
+            .is_some_and(|segment| segment.ident == "CliOutput")
+        {
+            if let syn::Type::Path(path) = node.self_ty.as_ref() {
+                if let Some(segment) = path.path.segments.last() {
+                    self.impls.insert(segment.ident.to_string());
+                }
+            }
+        }
+        syn::visit::visit_item_impl(self, node);
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        self.enums.insert(node.ident.to_string());
+        syn::visit::visit_item_enum(self, node);
+    }
+}
+
+fn discover_enums() -> BTreeMap<String, BTreeSet<String>> {
+    let mut parsed = Vec::new();
+    let mut impls = BTreeSet::new();
+    for (name, src) in cli_srcs() {
+        let file = syn::parse_file(&src).unwrap_or_else(|error| {
+            panic!("cannot enumerate CliOutput variants in {name}: {error}")
+        });
+        let mut declarations = OutputDeclarations::default();
+        declarations.visit_file(&file);
+        impls.extend(declarations.impls);
+        parsed.push((file, declarations.enums));
+    }
     assert!(
         !impls.is_empty(),
         "no `impl CliOutput for T` found in cli/src: discovery is broken, so every \
          assertion below would pass vacuously"
     );
 
-    let mut found = BTreeMap::new();
-    for name in impls {
-        // An impl target with no `enum <name>` declaration is a struct; the
-        // per-variant question does not apply to it.
-        let mut variants = BTreeSet::new();
-        for (_, src) in &srcs {
-            variants.extend(enum_variants::variant_names(src, &name));
-        }
-        if !variants.is_empty() {
-            found.insert(name, variants);
+    let mut found: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (file, enums) in parsed {
+        for name in enums.intersection(&impls) {
+            let variants = enum_variants::variant_names_in_file(&file, name);
+            found.entry(name.clone()).or_default().extend(variants);
         }
     }
     assert!(
@@ -148,9 +190,61 @@ macro_rules! samples {
     };
 }
 
+fn autonomy_context() -> curie::commands::AutonomyContext {
+    curie::commands::AutonomyContext {
+        tier: "cluster",
+        agent_id: "agent-1".to_string(),
+        connection: Vec::new(),
+        policy: curie::commands::AutonomyPolicy::from_value(&serde_json::json!({
+            "version": 2,
+            "default": {
+                "level": 2,
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            },
+            "workflows": [{
+                "repository": {"kind": "github", "host": "github.com", "project_id": "1", "path": "acme/app"},
+                "workflow_id": 7,
+                "override": "inherit",
+                "effective": {"level": 2, "source": "default"},
+                "enrolled_at": "2026-12-01T00:00:00Z",
+                "updated_by": {"id": "platform-key", "login": "platform key"},
+                "updated_at": "2026-12-01T00:00:00Z",
+            }],
+            "levels": [{"level": 2, "name": "Guided", "description": "Decide details."}],
+            "always_ask": "Architectural and unknown scope always ask.",
+        }))
+        .expect("a valid readback"),
+    }
+}
+
+fn autonomy_override() -> curie::commands::FactoryAutonomyChange {
+    curie::commands::FactoryAutonomyChange::Override {
+        repository: curie::commands::AutonomyRepositoryIdentity {
+            kind: "github".to_string(),
+            host: "github.com".to_string(),
+            project_id: "1".to_string(),
+        },
+        workflow_id: 7,
+        value: curie::commands::AutonomyOverride::Level(4),
+    }
+}
+
 fn plan() -> DryRunPlan {
     DryRunPlan {
         lines: vec!["a planned step".to_string()],
+    }
+}
+
+fn personal_enrollment(state: EnrollmentState, version: Option<i64>) -> PersonalEnrollmentStatus {
+    PersonalEnrollmentStatus {
+        state,
+        generation: version,
+        version,
+        teardown: PersonalEnrollmentTeardown {
+            pending_runtimes: 1,
+            pending_custody_cleanup: 0,
+        },
     }
 }
 
@@ -189,6 +283,12 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
         serde_json::from_value(serde_json::json!({
             "id": "33333333-3333-4333-8333-333333333333",
             "agent_id": "44444444-4444-4444-8444-444444444444",
+            "origin": "ci_signal",
+            "origin_workflow_id": 7,
+            "tenant_id": "55555555-5555-4555-8555-555555555555",
+            "model_auth_mode": "personal",
+            "owner_principal_id": "66666666-6666-4666-8666-666666666666",
+            "enrollment_generation": 3,
             "tracker": {
                 "kind": "github",
                 "host": "github.com",
@@ -215,8 +315,20 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
             "publication": {"status": "published", "revision_number": 1, "approval_status": "approved"},
             "correctness": {"asserted": false, "owner": "bundle"},
             "ci": {"state": "passing", "reason": null, "head_sha": "abc1234", "observed_at": "2026-01-01T00:04:00Z"},
+            "ci_observation": {
+                "status": "observing",
+                "head_sha": "abc1234",
+                "reason": null,
+                "created_at": "2026-01-01T00:03:00Z",
+                "expires_at": "2026-01-02T00:03:00Z",
+                "observed_at": null
+            },
             "requests": [
                 {
+                    "tenant_id": "55555555-5555-4555-8555-555555555555",
+                    "model_auth_mode": "personal",
+                    "owner_principal_id": "66666666-6666-4666-8666-666666666666",
+                    "enrollment_generation": 3,
                     "sequence": 1,
                     "status": "completed",
                     "created_at": "2026-01-01T00:00:00Z",
@@ -229,7 +341,14 @@ fn work_item_outcome() -> Box<curie::api::WorkItemOutcome> {
                     "capacity_deferrals": 0,
                     "last_deferral_reason": null
                 }
-            ]
+            ],
+            "memory_rules": {
+                "state": "absent",
+                "count": 0,
+                "rule_numbers": [],
+                "sha256": null,
+                "format_version": null
+            }
         }))
         .expect("WorkItemOutcome mirror deserializes from its own wire shape"),
     )
@@ -339,6 +458,7 @@ fn cluster_status() -> Box<ClusterStatus> {
         upgrade: curie::ops::UpgradeStatusView::idle(None),
         delivery: curie::completion_outbox::Report::unknown(),
         credentials: Vec::new(),
+        factory_model_auth_mode: None,
     })
 }
 
@@ -383,6 +503,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 execution_deadline_seconds: Some(90),
                 runner_resources: None,
                 memory_writes: true,
+                memory_rule_proposals: true,
                 changed: true,
             },
         ],
@@ -397,6 +518,46 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 publication_policy_version: 1,
                 publication_draft: false,
                 publication_branch_prefix: None,
+                changed: false,
+            },
+        ],
+    );
+    m.insert(
+        "FactoryAutonomyOutput",
+        samples![
+            "Read" => FactoryAutonomyOutput::Read(autonomy_context()),
+            "DryRun" => FactoryAutonomyOutput::DryRun {
+                context: autonomy_context(),
+                change: curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                request: curie::commands::factory_autonomy_request(
+                    "agent-1",
+                    &curie::commands::FactoryAutonomyChange::Default { level: 3 },
+                    2,
+                ),
+            },
+            "Written" => FactoryAutonomyOutput::Written {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 2)
+                    .expect("a write"),
+                changed: true,
+            },
+            "Conflict" => FactoryAutonomyOutput::Conflict {
+                context: autonomy_context(),
+                change: autonomy_override(),
+                request: curie::commands::factory_autonomy_request("agent-1", &autonomy_override(), 1)
+                    .expect("a write"),
+            },
+        ],
+    );
+    m.insert(
+        "FactoryProgressOutput",
+        samples![
+            "DryRun" => FactoryProgressOutput::DryRun(plan()),
+            "Done" => FactoryProgressOutput::Done {
+                agent: "acme-bot".to_string(),
+                factory_slack_channel: Some("C0EXAMPLE1".to_string()),
+                factory_public_slack_channel: None,
                 changed: false,
             },
         ],
@@ -432,6 +593,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                     address: "C0EXAMPLE1".to_string(),
                     adapter: Some("default".to_string()),
                     allowed_callers: Some(vec!["U0EXAMPLE1".to_string()]),
+                    allowed_approvers: None,
                     trigger_label: None,
                 },
                 changed: true,
@@ -464,6 +626,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "#legacy-alerts".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // A named, non-default identity (ADR-0168 decision 3)
@@ -474,6 +637,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "C0EXAMPLE1".to_string(),
                         adapter: Some("ops-secondary".to_string()),
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                     // Tracker bindings carry `trigger_label`: a named one, and
@@ -483,6 +647,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/widgets".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: Some("curie-factory-fast".to_string()),
                     },
                     ChannelBinding {
@@ -490,6 +655,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                         address: "acme/other".to_string(),
                         adapter: None,
                         allowed_callers: None,
+                        allowed_approvers: None,
                         trigger_label: None,
                     },
                 ],
@@ -547,6 +713,23 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 source: "operator".to_string(),
                 fresh_session_required: true,
                 message_verb: "local".to_string(),
+            },
+        ],
+    );
+    m.insert(
+        "MemoryRulesOutput",
+        samples![
+            "DryRun" => MemoryRulesOutput::DryRun(plan()),
+            "Rules" => MemoryRulesOutput::Rules(
+                curie::api::parse_memory_rules(memory_rules_vector("list"))
+                    .expect("the recorded rule list parses"),
+            ),
+            "Changed" => MemoryRulesOutput::Changed {
+                verb: curie::commands::MemoryRuleVerb::Accept,
+                change: Box::new(
+                    curie::api::parse_memory_rule_change(memory_rules_vector("accept_binding"))
+                        .expect("the recorded binding accept parses"),
+                ),
             },
         ],
     );
@@ -665,6 +848,61 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 }))
                 .unwrap(),
             )),
+        ],
+    );
+    m.insert(
+        "WakeKeyOutput",
+        samples![
+            "DryRun" => WakeKeyOutput::DryRun(plan()),
+            "Secret" => WakeKeyOutput::Secret(HookWakeSecret {
+                agent_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                hook: "queue-ready".to_string(),
+                generation: 1,
+                secret: "example".to_string(),
+            }),
+            "Rotation" => WakeKeyOutput::Rotation(HookWakeRotation {
+                agent_id: "11111111-1111-4111-8111-111111111111".to_string(),
+                hook: "queue-ready".to_string(),
+                generation: 2,
+            }),
+        ],
+    );
+    m.insert(
+        "CodingInstructionsOutput",
+        samples![
+            "DryRun" => CodingInstructionsOutput::DryRun(plan()),
+            "Document" => CodingInstructionsOutput::Document(CodingInstructionsStatus {
+                revision: 1,
+                sha256: Some("a".repeat(64)),
+                format_version: 1,
+                byte_length: 4,
+                text: Some("text".to_string()),
+                updated_at: Some("2026-01-01T00:00:00Z".to_string()),
+                tenant_enabled: true,
+                application: CodingInstructionsApplication::Available,
+            }),
+            "Document" => CodingInstructionsOutput::Document(CodingInstructionsStatus {
+                revision: 0,
+                sha256: None,
+                format_version: 1,
+                byte_length: 0,
+                text: None,
+                updated_at: None,
+                tenant_enabled: false,
+                application: CodingInstructionsApplication::Unavailable,
+            }),
+        ],
+    );
+    m.insert(
+        "SubscriptionOutput",
+        samples![
+            "DryRun" => SubscriptionOutput::DryRun(plan()),
+            "Status" => SubscriptionOutput::Status(personal_enrollment(EnrollmentState::Absent, None)),
+            "Changed" => SubscriptionOutput::Changed {
+                action: SubscriptionVerb::Replace,
+                previous_version: Some(3),
+                enrollment: personal_enrollment(EnrollmentState::Active, Some(4)),
+            },
         ],
     );
     m.insert(
@@ -834,6 +1072,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
             "DryRun" => FactoryIntakeOutput::DryRun(plan()),
             "Done" => FactoryIntakeOutput::Done { enabled: true },
             "RepositoriesUpdated" => FactoryIntakeOutput::RepositoriesUpdated { enabled: false, repos: vec!["acme/bot".into()] },
+            "ModelAuthModeSet" => FactoryIntakeOutput::ModelAuthModeSet { mode: "personal".into() },
         ],
     );
     m.insert(
@@ -1022,6 +1261,24 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
         ],
     );
 
+    m.insert(
+        "CoworkerTeamsBackfillOutput",
+        samples![
+            "DryRun" => CoworkerTeamsBackfillOutput::DryRun(plan()),
+            "Done" => CoworkerTeamsBackfillOutput::Done(CoworkerTeamsBackfillSummary {
+                batches: 2,
+                teams_created: 1,
+                work_types_created: 2,
+                legacy_policies_reconciled: 1,
+                work_items_updated: 10,
+                work_items_untyped: 2,
+                skipped_no_team: 1,
+                skipped_deleted_work_type: 1,
+                remaining: 0,
+            }),
+        ],
+    );
+
     m
 }
 
@@ -1049,6 +1306,37 @@ fn every_cli_output_enum_has_samples() {
         "samples registered for {stale:?}, which are no longer CliOutput enums in \
          cli/src: remove the stale entry so the registry cannot drift from the source"
     );
+}
+
+#[test]
+fn coding_instructions_schema_reports_both_application_states() {
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../schema/coding-instructions.schema.json"))
+            .expect("coding instructions schema parses");
+    let validator = jsonschema::validator_for(&schema).expect("schema compiles");
+    let registry = registry();
+    let samples = registry
+        .get("CodingInstructionsOutput")
+        .expect("coding instructions samples");
+    for (variant, value) in samples {
+        assert!(validator.is_valid(value), "{variant}: {value}");
+        if value.get("dry_run").is_some() {
+            assert!(value.get("application").is_none(), "{value}");
+            continue;
+        }
+        let mut missing = value.clone();
+        missing.as_object_mut().unwrap().remove("application");
+        assert!(!validator.is_valid(&missing), "{variant}: {missing}");
+        let mut other = value.clone();
+        other["application"] = serde_json::json!("not-a-state");
+        assert!(!validator.is_valid(&other), "{variant}: {other}");
+    }
+    let states: Vec<_> = samples
+        .iter()
+        .filter_map(|(_, value)| value.get("application").and_then(|item| item.as_str()))
+        .collect();
+    assert!(states.contains(&"available"), "{states:?}");
+    assert!(states.contains(&"unavailable"), "{states:?}");
 }
 
 #[test]
@@ -1163,4 +1451,13 @@ fn every_variant_sample_validates_against_its_mapped_schema() {
         "only {checked} variant samples validated; the registry has shrunk unexpectedly \
          and the gate would pass vacuously"
     );
+}
+
+/// One recorded API response from `tests/vectors/memory-rules-responses.json`.
+fn memory_rules_vector(key: &str) -> serde_json::Value {
+    let vector: serde_json::Value = serde_json::from_str(include_str!(
+        "../../tests/vectors/memory-rules-responses.json"
+    ))
+    .expect("the memory rules vector is JSON");
+    vector[key].clone()
 }

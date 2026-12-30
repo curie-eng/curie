@@ -744,6 +744,8 @@ def test_start_terminal_transitions_and_deadlines_are_fenced(clean_db: None) -> 
                 cause=" ",
                 expected_work_item_version=2,
                 expected_request_version=2,
+                retry_safety=None,
+                retry_condition=None,
             ),
             "illegal_transition",
         )
@@ -777,6 +779,8 @@ def test_start_terminal_transitions_and_deadlines_are_fenced(clean_db: None) -> 
             request_id=request.id,
             expected_work_item_version=opened.work_item.version,
             expected_request_version=opened.request.version,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(completed, workitems.WorkItemOutcome), completed
         assert completed.request is not None
@@ -790,6 +794,8 @@ def test_start_terminal_transitions_and_deadlines_are_fenced(clean_db: None) -> 
                 cause="rewrite",
                 expected_work_item_version=completed.work_item.version,
                 expected_request_version=3,
+                retry_safety=None,
+                retry_condition=None,
             ),
             "illegal_transition",
         )
@@ -803,6 +809,8 @@ def test_start_terminal_transitions_and_deadlines_are_fenced(clean_db: None) -> 
             cause="fixture_machine_failure",
             expected_work_item_version=second.work_item.version,
             expected_request_version=second.request.version,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(failed, workitems.WorkItemOutcome), failed
         assert failed.request is not None
@@ -1330,26 +1338,36 @@ def test_nonrunning_publication_link_preserves_cancellation_ownership_and_versio
     with_session(body)
 
 
+@pytest.mark.parametrize("cause", ["issue_cancelled", "issue_deleted"])
 def test_cancellation_seals_idle_waiting_terminal_and_running_work(
-    clean_db: None,
+    clean_db: None, cause: workitems.CancellationCause,
 ) -> None:
     async def body(session: AsyncSession) -> None:
         agent_id = await _agent(session)
         idle = (await _item(session, agent_id)).work_item
         cancelled = await workitems.request_cancellation(
-            session, work_item_id=idle.id, expected_work_item_version=1
+            session,
+            work_item_id=idle.id,
+            expected_work_item_version=1,
+            cause=cause,
         )
         assert isinstance(cancelled, workitems.WorkItemOutcome), cancelled
         assert cancelled.request is None and cancelled.work_item.cancelled_at is not None
         assert cancelled.work_item.version == 2
         replay = await workitems.request_cancellation(
-            session, work_item_id=idle.id, expected_work_item_version=2
+            session,
+            work_item_id=idle.id,
+            expected_work_item_version=2,
+            cause=cause,
         )
         assert isinstance(replay, workitems.WorkItemOutcome), replay
         assert replay.replayed is True and replay.work_item == cancelled.work_item
         _conflict(
             await workitems.request_cancellation(
-                session, work_item_id=idle.id, expected_work_item_version=1
+                session,
+                work_item_id=idle.id,
+                expected_work_item_version=1,
+                cause=cause,
             ),
             "stale_version",
         )
@@ -1366,7 +1384,10 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
 
         waiting = await _request(session, (await _item(session, agent_id, issue=2574)).work_item)
         stopped = await workitems.request_cancellation(
-            session, work_item_id=waiting.work_item.id, expected_work_item_version=2
+            session,
+            work_item_id=waiting.work_item.id,
+            expected_work_item_version=2,
+            cause=cause,
         )
         assert isinstance(stopped, workitems.WorkItemOutcome), stopped
         assert stopped.request is not None
@@ -1376,7 +1397,7 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
             stopped.request.termination_observation,
             stopped.request.version,
             stopped.work_item.version,
-        ) == ("cancelled", "issue_cancelled", None, 2, 3)
+        ) == ("cancelled", cause, None, 2, 3)
 
         terminal = await _start(
             session,
@@ -1401,12 +1422,15 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
             request_id=terminal.request.id,
             expected_work_item_version=terminal.work_item.version,
             expected_request_version=terminal.request.version,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(terminal, workitems.WorkItemOutcome), terminal
         sealed = await workitems.request_cancellation(
             session,
             work_item_id=terminal.work_item.id,
             expected_work_item_version=terminal.work_item.version,
+            cause=cause,
         )
         assert isinstance(sealed, workitems.WorkItemOutcome), sealed
         assert sealed.request is None and sealed.work_item.version == 4
@@ -1426,7 +1450,10 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
         assert isinstance(linked, workitems.WorkItemOutcome), linked
         assert linked.request is not None
         requested = await workitems.request_cancellation(
-            session, work_item_id=linked.work_item.id, expected_work_item_version=3
+            session,
+            work_item_id=linked.work_item.id,
+            expected_work_item_version=3,
+            cause=cause,
         )
         assert isinstance(requested, workitems.WorkItemOutcome), requested
         assert requested.request is not None
@@ -1436,7 +1463,7 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
             requested.request.version,
             requested.work_item.version,
             requested.work_item.publication_lineage_id,
-        ) == ("cancellation_requested", "issue_cancelled", 3, 4, lineage_id)
+        ) == ("cancellation_requested", cause, 3, 4, lineage_id)
         for result in (
             await workitems.complete_execution(
                 session,
@@ -1444,6 +1471,8 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
                 request_id=requested.request.id,
                 expected_work_item_version=4,
                 expected_request_version=3,
+                retry_safety=None,
+                retry_condition=None,
             ),
             await workitems.fail_execution(
                 session,
@@ -1452,6 +1481,8 @@ def test_cancellation_seals_idle_waiting_terminal_and_running_work(
                 cause="fixture failure",
                 expected_work_item_version=4,
                 expected_request_version=3,
+                retry_safety=None,
+                retry_condition=None,
             ),
             await workitems.link_publication_lineage(
                 session,
@@ -1511,6 +1542,8 @@ def test_elapsed_execution_is_observed_before_reuse_and_can_be_cancelled_explici
                 request_id=request_id,
                 expected_work_item_version=2,
                 expected_request_version=2,
+                retry_safety=None,
+                retry_condition=None,
             ),
             workitems.fail_execution(
                 session,
@@ -1519,6 +1552,8 @@ def test_elapsed_execution_is_observed_before_reuse_and_can_be_cancelled_explici
                 cause="fixture failure",
                 expected_work_item_version=2,
                 expected_request_version=2,
+                retry_safety=None,
+                retry_condition=None,
             ),
             workitems.link_publication_lineage(
                 session,
@@ -1938,10 +1973,16 @@ def test_terminal_and_link_races_cannot_win_after_sticky_cancellation(
                     "expected_request_version": 2,
                 }
                 if operation == "complete":
-                    return await workitems.complete_execution(session, **common)
+                    return await workitems.complete_execution(
+                        session, retry_safety=None, retry_condition=None, **common
+                    )
                 if operation == "fail":
                     return await workitems.fail_execution(
-                        session, cause="fixture failure", **common
+                        session,
+                        cause="fixture failure",
+                        retry_safety=None,
+                        retry_condition=None,
+                        **common,
                     )
                 assert lineage_id is not None
                 return await workitems.link_publication_lineage(
@@ -2577,6 +2618,8 @@ def test_an_opened_pull_request_completes_after_the_execution_deadline(
             request_id=request_id,
             expected_work_item_version=2,
             expected_request_version=2,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(completed, workitems.WorkItemOutcome), completed
         assert completed.request is not None
@@ -2628,6 +2671,8 @@ def test_a_terminal_work_item_expires_only_its_own_transcript(clean_db: None) ->
             cause="runner_escalated",
             expected_work_item_version=running.work_item.version,
             expected_request_version=request.version + 1,
+            retry_safety=None,
+            retry_condition=None,
         )
         _conflict(stale, "stale_version")
         assert await _transcript_threads(session, agent_id) == {CONVERSATION, other_thread}
@@ -2639,6 +2684,8 @@ def test_a_terminal_work_item_expires_only_its_own_transcript(clean_db: None) ->
             cause="runner_escalated",
             expected_work_item_version=running.work_item.version,
             expected_request_version=request.version,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(failed, workitems.WorkItemOutcome), failed
         assert failed.request is not None and failed.request.status == "failed"
@@ -2737,7 +2784,7 @@ def test_start_uses_1800_when_the_agent_deadline_is_null(clean_db: None) -> None
     with_session(body)
 
 
-@pytest.mark.parametrize("seconds", [59, 10801])
+@pytest.mark.parametrize("seconds", [59, 43201])
 def test_agent_execution_deadline_column_check_refuses_out_of_range(
     clean_db: None, seconds: int
 ) -> None:
@@ -2783,17 +2830,17 @@ async def _insert_running_with_span(session: AsyncSession, seconds: int) -> None
     await session.commit()
 
 
-@pytest.mark.parametrize("seconds", [90, 10800])
-def test_execution_request_check_accepts_deadlines_up_to_10800(
+@pytest.mark.parametrize("seconds", [90, 10800, 43200])
+def test_execution_request_check_accepts_deadlines_up_to_43200(
     clean_db: None, seconds: int
 ) -> None:
     with_session(lambda session: _insert_running_with_span(session, seconds))
 
 
-def test_execution_request_check_refuses_a_deadline_past_10800(clean_db: None) -> None:
+def test_execution_request_check_refuses_a_deadline_past_43200(clean_db: None) -> None:
     async def body(session: AsyncSession) -> None:
         with pytest.raises(IntegrityError) as excinfo:
-            await _insert_running_with_span(session, 10801)
+            await _insert_running_with_span(session, 43201)
         assert "execution_requests_deadline_ck" in str(excinfo.value)
 
     with_session(body)
@@ -2968,6 +3015,15 @@ async def _owner_lost_retry(session: AsyncSession, request_id: uuid.UUID) -> boo
     return value
 
 
+async def _retries_used(session: AsyncSession, work_item_id: uuid.UUID) -> int:
+    value = await session.scalar(
+        text("SELECT automatic_retries_used FROM curie.work_items WHERE id = :id"),
+        {"id": work_item_id},
+    )
+    assert isinstance(value, int)
+    return value
+
+
 async def _snapshotted_waiting(
     session: AsyncSession, agent_id: uuid.UUID
 ) -> tuple[uuid.UUID, uuid.UUID]:
@@ -3017,7 +3073,7 @@ def test_an_owner_lost_request_is_followed_by_one_successor(clean_db: None) -> N
 
 
 def test_the_third_consecutive_owner_lost_admits_no_successor(clean_db: None) -> None:
-    """AC2: losses one and two are retried; the third leaves the WorkItem terminal."""
+    """Losses one and two spend the shared allowance; the third is terminal (ADR 0269)."""
 
     async def body(session: AsyncSession) -> None:
         agent_id = await _agent(session)
@@ -3031,6 +3087,7 @@ def test_the_third_consecutive_owner_lost_admits_no_successor(clean_db: None) ->
             assert (successor.status, successor.sequence) == ("waiting", loss + 1)
             assert {c: successor[c] for c in SNAPSHOT_COLUMNS} == SNAPSHOT
             assert await _owner_lost_retry(session, successor.id) is True
+            assert await _retries_used(session, item_id) == loss
             assert await _transcript_threads(session, agent_id) == {CONVERSATION}
             current = successor.id
 
@@ -3041,16 +3098,21 @@ def test_the_third_consecutive_owner_lost_admits_no_successor(clean_db: None) ->
             (2, "failed", "owner_lost"),
             (3, "failed", "owner_lost"),
         ]
+        assert await _retries_used(session, item_id) == 2
         # Nothing continues the WorkItem now, so its history expires.
         assert await _transcript_threads(session, agent_id) == set()
 
     with_session(body)
 
 
-def test_a_different_terminal_between_losses_resets_the_owner_lost_count(
+def test_a_different_terminal_between_losses_does_not_replenish_the_allowance(
     clean_db: None,
 ) -> None:
-    """AC2: only consecutive owner_lost terminals count toward the limit."""
+    """ADR 0269: owner loss spends a WorkItem lifetime allowance, never a streak.
+
+    Another cause between losses and a fresh admission do not reset it, so the
+    loss after them admits nothing.
+    """
 
     async def body(session: AsyncSession) -> None:
         agent_id = await _agent(session)
@@ -3064,7 +3126,7 @@ def test_a_different_terminal_between_losses_resets_the_owner_lost_count(
         third = rows[-1]
         assert third.status == "waiting", third
 
-        # The retried run fails for its own reason: the streak ends here.
+        # The retried run fails for its own reason; that refunds nothing.
         await _start_by_id(session, third.id)
         row = await _versions(session, third.id)
         failed = await workitems.fail_execution(
@@ -3074,6 +3136,8 @@ def test_a_different_terminal_between_losses_resets_the_owner_lost_count(
             cause="runner_escalated",
             expected_work_item_version=row.work_version,
             expected_request_version=row.request_version,
+            retry_safety=None,
+            retry_condition=None,
         )
         assert isinstance(failed, workitems.WorkItemOutcome), failed
         assert len(await _requests(session, item_id)) == 3
@@ -3088,7 +3152,8 @@ def test_a_different_terminal_between_losses_resets_the_owner_lost_count(
         )
         assert isinstance(fresh, workitems.WorkItemOutcome), fresh
         await _set_snapshot(session, fresh_id)
-        # Three owner_lost terminals on the WorkItem, but only one in a row.
+        # A separately authorized admission spends no slot and refunds none.
+        assert await _retries_used(session, item_id) == 2
         await _lose(session, fresh_id)
 
         rows = await _requests(session, item_id)
@@ -3097,9 +3162,8 @@ def test_a_different_terminal_between_losses_resets_the_owner_lost_count(
             (2, "failed", "owner_lost"),
             (3, "failed", "runner_escalated"),
             (4, "failed", "owner_lost"),
-            (5, "waiting", None),
         ]
-        assert await _owner_lost_retry(session, rows[-1].id) is True
+        assert await _retries_used(session, item_id) == 2
 
     with_session(body)
 

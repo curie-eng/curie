@@ -60,7 +60,102 @@ def graph_payload() -> dict[str, Any]:
         ("0122", False),
         ("0123", False),
         ("0130", False),
-        ("0131", True),
+        # @spec HTTP-PRINCIPAL-ADOPTION-V1-2/9: authority ORM reads require 0132.
+        ("0131", False),
+        ("0136", False),
+        # @spec AGENT-ROLE-PERSISTENCE-V1-9: policy ORM requires 0133.
+        ("0132", False),
+        # @spec HTTP-APPROVAL-CONTINUITY-5: approval ORM requires 0137.
+        ("0133", False),
+        # @spec HTTP-INVOCATION-EXECUTION-21: Grid reports write the 0139 namespace kind.
+        ("0137", False),
+        # @spec AUTOMATED-REMEDIATION-15: 0138 only widens a CHECK below the floor.
+        ("0138", False),
+        ("0139", False),
+        # #5067: the stable deadline backport alone has none of the feature tables.
+        ("0140", False),
+        ("0141", False),
+        ("0143", False),
+        ("0144", False),
+        ("0145", False),
+        ("0146", False),
+        ("0147", False),
+        ("0148", False),
+        # @spec CONNECTOR-REQUESTER-1: agent ORM reads require the 0151 columns.
+        ("0149", False),
+        ("0151", False),
+        ("0152", False),
+        # Approval ORM reads require the 0153 selection columns.
+        ("0153", False),
+        ("0154", False),
+        # Dynamic approval answers require the 0156 answer gate.
+        ("0156", False),
+        # 0157 adds factory Slack tables, 0158 adds GitHub host namespaces,
+        # 0159 adds the execution owner columns, 0160 adds the personal
+        # custody table and enrollment fence, and 0162 adds the agent version
+        # result policy columns. Factory CI observations require the 0163
+        # table, which stays below this floor. Cached facts and request
+        # delivery require the 0164 tables, which stay below this floor.
+        # Owner coding profiles and tenant policies require 0165, which stays
+        # below this floor. Slack kickoff thread origin reads require 0166,
+        # which stays below this floor. 0167 adds the execution request
+        # completion contract columns this candidate reads.
+        ("0157", False),
+        ("0158", False),
+        ("0159", False),
+        ("0160", False),
+        ("0162", False),
+        ("0163", False),
+        ("0164", False),
+        ("0165", False),
+        ("0166", False),
+        ("0167", False),
+        ("0168", False),
+        ("0169", False),
+        ("0170", False),
+        ("0171", False),
+        ("0172", False),
+        ("0173", False),
+        ("0174", False),
+        ("0175", False),
+        ("0176", False),
+        ("0177", False),
+        ("0178", False),
+        ("0179", False),
+        ("0180", False),
+        ("0182", False),
+        ("0183", False),
+        ("0184", False),
+        ("0185", False),
+        ("0186", False),
+        ("0188", False),
+        ("0189", False),
+        ("0196", False),
+        ("0191", False),
+        ("0194", False),
+        ("0195", False),
+        ("0193", False),
+        ("0197", False),
+        ("0198", False),
+        ("0199", False),
+        ("0200", False),
+        ("0201", False),
+        ("0202", False),
+        ("0203", False),
+        ("0204", False),
+        ("0205", False),
+        ("0206", False),
+        ("0207", False),
+        ("0208", False),
+        ("0209", False),
+        ("0210", False),
+        ("0211", False),
+        ("0212", False),
+        ("0213", False),
+        ("0214", False),
+        ("0215", False),
+        ("0216", False),
+        ("0217", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -81,6 +176,61 @@ def test_installed_candidate_decision_preserves_unknown_revision_policy(
         schema_compat.can_serve(current, schema_compat.load_window(), schema_compat.load_kinds())
         is expected
     )
+
+
+def test_candidate_window_requires_schema_for_decision_closure() -> None:
+    """@spec CONNECTOR-REQUESTER-1: agent ORM reads require the 0151 requester columns.
+
+    Approval ORM reads require the 0154 reminder cursor, and dynamic approval
+    answers require the 0156 answer gate. The factory Slack progress loop reads
+    the 0157 tables, and the code host link route writes the github_host kind
+    0158 allows. Execution owner reads require 0159, personal custody reads
+    and enrollment fences require 0160. Factory CI observations require the
+    0163 table. Cached facts and request delivery require the 0164 tables, which
+    stay below this floor. Owner coding profiles and tenant policies require
+    0165, which stays below this floor. Slack kickoff thread origin reads
+    require 0166, which stays below this floor. Intake notice storage requires 0168,
+    which stays below this floor. Requester selection columns require 0169,
+    which stays below this floor. Refusal posts require 0170, which stays
+    below this floor. Factory retry allowance columns require 0172, which stays
+    below this floor. Publication candidate retention requires 0173, which stays below
+    this floor. Factory resource gate columns require 0174, which stays below
+    this floor. Publication recovery requests require 0175, which stays below
+    this floor. Operator retry records require 0176.
+    Enrollment inactive intake notices require 0177.
+    The factory Slack progress card requires 0178.
+    GitHub account link states and display labels require 0179.
+    Slack account display labels require 0180.
+    Guarded automatic retry dispatch times require 0182.
+    Grant notices require 0183.
+    Factory question rounds require 0184.
+    Learned memory rules require 0185.
+    The plain feedback cap requires 0186.
+    The triage schema removal, a contract revision, requires 0188, the floor.
+    Connector decision facts require the 0198 schema.
+    Hosted connector registrations require the 0199 schema.
+    Connector approval redemptions require the 0200 schema.
+    Hosted connector peer configuration requires the 0201 schema.
+    Source-ticket provenance requires the 0202 schema.
+    Reading sealed execution input requires schema revision 0195.
+    Maintenance refusal settlement requires 0197.
+    The 0203 merge revision joins both chains.
+    Factory autonomy policy (ADR 0299) requires 0204.
+    Scheduled CI intake (ADR 0299) requires 0205.
+    Publication scope verdicts (ADR 0299) require 0207.
+    Closure of decisions after binding removal requires 0208.
+    Addressed factory question rounds require 0209.
+    Reply wire 1.5 opt-in reads require 0210.
+    HTTP answer policy versioning requires 0211.
+    Channel turn records require 0212.
+    Co-worker teams and work types (ADR 0307) require 0213 and 0214.
+    Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
+    The Linear tracker kind and text status comment ids require 0216.
+    Hosted connector state token generation and withdrawal trigger (ADR 0311) require 0217.
+    """
+    window = shared().load_metadata().window
+    assert window.schema_min == "0217"
+    assert window.schema_head == "0217"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])

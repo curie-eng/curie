@@ -8,8 +8,7 @@ fixture. The tracker is registered with monkeypatch in place of the
 whether or not the Jira adapter (#4358) has merged.
 
 The factory core still builds the install's GitHub adapter in a few seams
-(`curie_api.forges.hosts`), as the ``jira_cloud+github`` pair in
-``tests/forges/test_offline_lifecycle.py`` documents; they are replaced here.
+(`curie_api.forges.hosts`); those seams are replaced here.
 The WorkItem's own code host (`forges.trackers.code_host_for_repository`, #4358
 plan D14) is replaced by the adapter on the backend's client, in every module
 that imported it. The CI gate, reconciler and status replies otherwise run on
@@ -37,8 +36,9 @@ import pytest
 import redis
 from aci_protocol import STREAM_PAYLOAD_FIELD
 from channel_protocol.work_item_events import execute_event_id
-from curie_api import factory_base, factory_notices, factory_tracker_intake, workitem_dispatch
+from curie_api import factory_notices, factory_tracker_intake, workitem_dispatch
 from curie_api.config import get_settings
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.factory_comment_text import marker_for
 from curie_api.factory_notices import FINAL_MARKER
 from curie_api.forges import registry as forge_registry
@@ -345,7 +345,7 @@ def _ci_turns(request_id: uuid.UUID) -> list[dict[str, Any]]:
     return [t for t in _turns() if t["event_id"].startswith(prefix)]
 
 
-def _start(request_id: uuid.UUID) -> int:
+def _start(client: TestClient, request_id: uuid.UUID) -> int:
     """A worker acquires the published generation and starts the runtime;
     returns the runtime epoch."""
 
@@ -355,33 +355,36 @@ def _start(request_id: uuid.UUID) -> int:
     )[0]["dispatch_generation"]
 
     async def go() -> int:
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with AsyncSession(engine) as session:
-                acquired = await acquire(
-                    session,
-                    request_id,
-                    owner="factory-owner",
-                    generation=generation,
-                    wake=await factory_wake(session, request_id),
-                    context=None,
-                )
-                assert not isinstance(acquired, DispatchConflict), acquired
-                started = await start(
-                    session,
-                    request_id,
-                    owner="factory-owner",
-                    generation=generation,
-                    claim_name="claim-factory",
-                    sandbox_name="sbx-factory",
-                    context=acquired.context,
-                )
-                assert not isinstance(started, DispatchConflict), started
-                return int(started.runtime_epoch)
-        finally:
-            await engine.dispose()
+        async with client.app.state.sessionmaker() as session:
+            acquired = await acquire(
+                session,
+                request_id,
+                owner="factory-owner",
+                generation=generation,
+                wake=await factory_wake(session, request_id),
+                context=None,
+                client=client.app.state.http_client,
+            )
+            assert not isinstance(acquired, DispatchConflict), acquired
+            started = await start(
+                session,
+                request_id,
+                owner="factory-owner",
+                generation=generation,
+                claim_name="claim-factory",
+                sandbox_name="sbx-factory",
+                context=acquired.context,
+                delivered_limits={
+                    "memory_bytes": None,
+                    "ephemeral_storage_bytes": None,
+                    "scratch_bytes": {},
+                    "max_turns": None,
+                },
+            )
+            assert not isinstance(started, DispatchConflict), started
+            return int(started.runtime_epoch)
 
-    return asyncio.run(go())
+    return int(client.portal.call(go))
 
 
 def _agent_id() -> uuid.UUID:
@@ -466,6 +469,7 @@ class BitbucketPair:
             ("curie_api.routers.publications", ("code_host_for",)),
             ("curie_api.routers.publication_code_host", ("publishing_code_host",)),
             ("curie_api.factory_rediscovery", ("publishing_code_host",)),
+            ("curie_api.factory_base_reconcile", ("code_host_for_repository",)),
         ):
             for seam in seams:
                 monkeypatch.setattr(f"{module}.{seam}", host)
@@ -483,10 +487,12 @@ class BitbucketPair:
         """The real sink, which writes a Jira WorkItem's replies through the
         ports; remembers the request each write is for."""
 
-        async def sync_one(client: httpx.AsyncClient, settings: Any, claim: Any) -> int:
+        async def sync_one(
+            client: httpx.AsyncClient, settings: Any, claim: Any, verified_repository: Any
+        ) -> int:
             self._syncing = claim.row.execution_request_id
             try:
-                return int(await original(client, settings, claim))
+                return int(await original(client, settings, claim, verified_repository))
             finally:
                 self._syncing = None
 
@@ -550,7 +556,7 @@ class BitbucketPair:
         agent_id = _agent_id()
 
         async def go() -> uuid.UUID | None:
-            page = await self.tracker.poll_marked(self.cursor, running=())
+            page = await self.tracker.poll_marked(self.cursor, running=(), answering=())
             notices = [n for n in page.notices if n.disposition is Disposition.ADMIT]
             assert len(notices) == 1, page
             notice = notices[0]
@@ -563,14 +569,6 @@ class BitbucketPair:
                 self.binding.start_authority, self.issue, marked_by, tracker=self.tracker
             ):
                 return None
-            base = await factory_base.resolve_base(
-                policy=self.repo,
-                labels=set(),
-                default_branch=self.repository.default_branch,
-                code_host=self.code_host,
-                repository=self.repository,
-            )
-            assert isinstance(base, factory_base.ResolvedBase), base
             return await self._dispatch(
                 Admission(
                     agent_id=agent_id,
@@ -583,7 +581,8 @@ class BitbucketPair:
                     objective=self.tracker.issue_url(self.issue),
                     requester=f"{types.JIRA_CLOUD}:{marked_by.id}:{marked_by.login}",
                     request_id=notice_request_id(notice),
-                    base=base,
+                    trigger_label=self.tracker.label,
+                    admission_signal=AdmissionSignal("label"),
                 ),
                 revision=False,
             )
@@ -596,7 +595,7 @@ class BitbucketPair:
         self.tracker.remove_label(self.issue, self.tracker.label, actor)
 
         async def go() -> list[Any]:
-            page = await self.tracker.poll_marked(self.cursor, running=running)
+            page = await self.tracker.poll_marked(self.cursor, running=running, answering=())
             self.cursor = page.cursor
             cancels = [n for n in page.notices if n.disposition is Disposition.CANCEL]
             for notice in cancels:
@@ -751,7 +750,7 @@ class BitbucketPair:
             {"id": item["id"]},
         )
         _reconcile()
-        epoch = _start(request["id"])
+        epoch = _start(self.client, request["id"])
         headers = {"X-API-Key": get_settings().api_key}
         version = self.client.post(
             f"/agents/{item['agent_id']}/versions",
@@ -862,6 +861,7 @@ def bitbucket_pair(
         "APPROVAL_SWEEP_INTERVAL_S": "0",
         "DEAD_LETTER_WATCH_INTERVAL_S": "0",
         # No GitHub intake: the reconciler must not poll a GitHub tracker.
+        "FACTORY_BASE_LABEL_SETTLE_S": "0",
         "FACTORY_ENABLED": "false",
         "CURIE_FORGES": forges_env_json(_document(half), key_dir),
         "GITHUB_REVIEW_INGRESS_ENABLED": "false",
@@ -952,12 +952,14 @@ def run_lifecycle(pair: BitbucketPair) -> None:
         item["repository_path"],
     ) == (backend.kind, repository.host, repository.project_id, repository.path)
     assert item["tracker_display_key"] == JIRA_KEY
-    assert item["base_branch"] == "main" and item["base_commit"] is not None
+    assert (item["base_branch"], item["base_commit"]) == (None, None)
     assert [r["id"] for r in _requests(work_item_id)] == [first]
     _reconcile()
     assert _execute_wake(first)["text"] == _requests(work_item_id)[0]["objective"]
     assert pair.state_labels() == {"curie-factory:queued"}
-    _start(first)
+    _start(pair.client, first)
+    item = _work_item(pair.issue)
+    assert item["base_branch"] == "main" and item["base_commit"] is not None
     _reconcile()
     assert _status(first) == ("running", None)
     assert pair.state_labels() == {"curie-factory:running"}
@@ -1023,7 +1025,7 @@ def run_lifecycle(pair: BitbucketPair) -> None:
     )
     _reconcile()
     assert _execute_wake(revision)["text"] == rows[1]["objective"]
-    _start(revision)
+    _start(pair.client, revision)
     _reconcile()
     assert _status(revision) == ("running", None)
     (reply,) = backend.thread_replies(str(pr), root)

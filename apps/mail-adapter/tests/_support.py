@@ -8,7 +8,7 @@ resolves in every test module, and holds the fixtures that wire what is here.
 
 Only the two EXTERNAL dependencies are faked, both as real local
 `ThreadingHTTPServer` instances: AgentMail's HTTP API and the platform's
-channel-ingress endpoint. Everything inside `curie_mail_adapter` runs for real,
+channel-ingress endpoint. Everything inside `curie_channel_gateway.mail` runs for real,
 including its own egress HTTP server, the poll path, and both halves of the
 completion dedupe. Nothing internal is patched.
 
@@ -39,8 +39,8 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from typing import Any, cast
 
-from curie_mail_adapter.egress import ADAPTER_SECRET_HEADER
-from curie_mail_adapter.state import MailState as DurableMailState
+from curie_channel_gateway.mail.egress import ADAPTER_SECRET_HEADER
+from curie_channel_gateway.mail.state import MailState as DurableMailState
 
 INBOX = "sandbox@agentmail.to"
 AGENTMAIL_API_KEY = "amk-tst"
@@ -187,6 +187,9 @@ class MailState:
         # evidence the sender cannot write (ADR 0228 decision 3). Only the
         # verifying test provider reads it; AgentMail's provider ignores it.
         self.verdicts: dict[str, dict[str, str]] = {}
+        self.list_gate = threading.Event()
+        self.list_gate.set()
+        self.list_entered = threading.Event()
         self.reply_gate = threading.Event()
         self.reply_gate.set()
         self.reply_entered = threading.Event()
@@ -292,6 +295,14 @@ class MailState:
             self.next_page_token_override_once = None
         return page
 
+    def hold_lists(self) -> None:
+        """Make list requests block inside the provider until `release_lists`."""
+        self.list_entered.clear()
+        self.list_gate.clear()
+
+    def release_lists(self) -> None:
+        self.list_gate.set()
+
     def hold_replies(self) -> None:
         """Make the next reply block inside the provider until `release_replies`."""
         self.reply_entered.clear()
@@ -332,6 +343,7 @@ class IngressState:
     def __init__(self) -> None:
         self.url = ""
         self.requests: list[tuple[Any, dict[str, Any]]] = []  # (headers, body)
+        self.raw_bodies: list[bytes] = []  # the exact bytes of each recorded turn
         self.attempts = 0  # includes the ones dropped mid-flight
         self.attempt_times: list[float] = []
         self.drop_next = 0  # simulate N transport failures before answering
@@ -344,6 +356,7 @@ class IngressState:
         # every resolve call as (path, headers, body), and what to answer.
         self.resolves: list[tuple[str, Any, dict[str, Any]]] = []
         self.resolve_responses: list[tuple[int, dict[str, Any]]] = []
+        self.resolve_raw_bodies: list[bytes] = []  # the exact bytes of each resolve
 
     def delivery_ids(self) -> list[str]:
         return [body["delivery_id"] for _headers, body in self.requests]
@@ -416,6 +429,9 @@ class MailHandler(_JsonHandler):
             state.list_times.append(time.monotonic())
             state.list_queries.append(query)
             state.list_authorization.append(self.headers.get("Authorization") or "")
+            if not state.list_gate.is_set():
+                state.list_entered.set()
+                state.list_gate.wait()
             if state.drop_next_lists > 0:
                 state.drop_next_lists -= 1
                 # `list_times` was appended above, so this is that call's index.
@@ -501,7 +517,9 @@ class IngressHandler(_JsonHandler):
     def do_POST(self) -> None:
         state = self.state
         if self.path.startswith("/approvals/"):
-            body = self._read_body()
+            raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            state.resolve_raw_bodies.append(raw)
+            body = json.loads(raw.decode()) if raw else {}
             state.resolves.append((self.path, self.headers, body))
             if state.resolve_responses:
                 status, payload = state.resolve_responses.pop(0)
@@ -514,7 +532,9 @@ class IngressHandler(_JsonHandler):
             state.drop_next -= 1
             self.close_connection = True  # a real transport failure at the client
             return
-        body = self._read_body()
+        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        state.raw_bodies.append(raw)
+        body = json.loads(raw.decode()) if raw else {}
         # Kept as the parsed message so header lookups stay case-insensitive,
         # exactly as HTTP (and Starlette on the platform side) treats them.
         state.requests.append((self.headers, body))
@@ -600,7 +620,7 @@ def serve(handler: type[BaseHTTPRequestHandler], state: Any) -> ThreadingHTTPSer
     server.state = state  # type: ignore[attr-defined]
     server.daemon_threads = True
     threading.Thread(
-        target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        target=server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
     ).start()
     return server
 
@@ -967,7 +987,7 @@ def wait_until(predicate: Callable[[], bool], timeout: float = 10.0) -> bool:
     while time.monotonic() < deadline:
         if predicate():
             return True
-        time.sleep(0.02)
+        time.sleep(0.005)
     return predicate()
 
 

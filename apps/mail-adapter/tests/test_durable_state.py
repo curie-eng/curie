@@ -24,8 +24,8 @@ from _support import (
     wait_for_readyz,
     wait_until,
 )
-from curie_mail_adapter.adapter import MailAdapter
-from curie_mail_adapter.state import MailState as DurableMailState
+from curie_channel_gateway.mail.adapter import MailAdapter
+from curie_channel_gateway.mail.state import MailState as DurableMailState
 
 
 def _env(mail: MailState, ingress: IngressState, port: int, state_path: Path) -> dict[str, str]:
@@ -66,7 +66,7 @@ def test_sigkill_mid_transaction_recovers_wal_without_a_phantom_terminal_state(
 import sys
 import time
 
-from curie_mail_adapter.state import MailState
+from curie_channel_gateway.mail.state import MailState
 
 state = MailState(sys.argv[1], max_pending=20, max_bytes=8 * 1024 * 1024)
 with state.transaction() as connection:
@@ -251,6 +251,8 @@ def test_readyz_after_startup_makes_no_agentmail_call(
     proc = spawn_adapter(_env(mail, ingress, port, tmp_path / "mail-state.sqlite3"))
     try:
         wait_for_readyz(port, proc)
+        mail.hold_lists()
+        assert mail.list_entered.wait(20), "poll never reached the provider"
         calls_after_startup = mail.list_calls
         mail.fail_next_list = 500
 
@@ -260,6 +262,7 @@ def test_readyz_after_startup_makes_no_agentmail_call(
         assert mail.list_calls == calls_after_startup
         assert mail.fail_next_list == 500, "readiness consumed the armed provider failure"
     finally:
+        mail.release_lists()
         stop(proc)
 
 

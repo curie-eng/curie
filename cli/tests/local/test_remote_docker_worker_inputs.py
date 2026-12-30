@@ -22,8 +22,8 @@ from curie_worker.workspace import WorkspaceRef
 
 OWNER_LABEL = "curietech.ai/e2e-owner"
 BASE_IMAGE = (
-    "python:3.13.15-slim-bookworm@sha256:"
-    "ed86c82274b3c69b52fb5820f358f0bd7df0b603332063cb5c6e32bd220c3e6e"
+    "python:3.13.18-slim-bookworm@sha256:"
+    "f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3"
 )
 MANIFEST = b'{"name":"acme-input-probe","version":"1.0.0"}\n'
 README = b"private workspace seed\n"

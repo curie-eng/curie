@@ -5,8 +5,15 @@ from __future__ import annotations
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import yaml
+
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / "charts" / "curie" / "ci" / "live_manifest_parity.py"
@@ -34,7 +41,7 @@ def _worker_deploy(env: list[dict[str, str]], *, name: str = "curie-worker") -> 
 
 
 def _helm_manifest(env: list[dict[str, str]]) -> str:
-    return yaml.safe_dump(_worker_deploy(env), sort_keys=False)
+    return _yaml_dump(_worker_deploy(env), sort_keys=False)
 
 
 def _metadata(version: str) -> str:
@@ -60,7 +67,7 @@ def _run(
     live_deploy = tmp_path / "live.yaml"
     helm_metadata = tmp_path / "metadata.txt"
     helm_manifest.write_text(_helm_manifest(helm_env))
-    live_deploy.write_text(yaml.safe_dump(_worker_deploy(live_env), sort_keys=False))
+    live_deploy.write_text(_yaml_dump(_worker_deploy(live_env), sort_keys=False))
     helm_metadata.write_text(_metadata(metadata_version or _chart_version()))
     return subprocess.run(
         [

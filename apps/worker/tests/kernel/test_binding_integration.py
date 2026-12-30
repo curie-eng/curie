@@ -22,6 +22,7 @@ from curie_worker.binding import (
     BUNDLE_REF_ENV,
     PLUGIN_DIR_ENV,
     BindingResolver,
+    HttpIdentityBinding,
     ResolvedDeployment,
 )
 from curie_worker.config import WorkerConfig
@@ -54,6 +55,24 @@ class StubBinding:
     ) -> None:
         self._by_route = by_route
         self._undeployed = undeployed or {}
+        self._local_tenant_id = uuid.uuid4()
+        self._local_binding_ids: dict[tuple[str, str], uuid.UUID] = {}
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: these canned bindings are explicitly local."""
+        route = (kind, address)
+        resolved = self._by_route.get(route)
+        if resolved is None:
+            resolved = self._undeployed.get(route)
+        if resolved is None:
+            return None
+        binding_id = self._local_binding_ids.setdefault(route, uuid.uuid4())
+        return HttpIdentityBinding(
+            tenant_id=self._local_tenant_id, agent_id=resolved.agent_id,
+            binding_id=binding_id, binding_generation=1, http_identity_required=False,
+        )
 
     async def resolve(
         self, kind: str, adapter: str | None, address: str
@@ -65,6 +84,9 @@ class StubBinding:
 
     async def undeployed_binding(self, kind: str, adapter: str | None, address: str) -> Any | None:
         return self._undeployed.get((kind, address))
+
+    async def approval_agent_name(self, event_id: str) -> str | None:
+        return None
 
     def boot_env(
         self,
@@ -187,6 +209,12 @@ def test_unmapped_channel_with_legacy_binding_double_is_a_polite_drop(make_harne
     """Older binding doubles need not implement the diagnostic lookup."""
 
     class LegacyBinding:
+        async def identity_binding(
+            self, kind: str, adapter: str | None, address: str
+        ) -> None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: genuinely absent route, no diagnostic lookup."""
+            return None
+
         async def resolve(self, kind: str, adapter: str | None, address: str) -> None:
             return None
 
@@ -602,8 +630,8 @@ _REPLY_WITH_BUTTONS = (
 
 def test_bound_agent_with_enabled_nav_gets_hub_button_on_final_reply(make_harness) -> None:
     from channel_protocol.reply import NavAffordance
+    from curie_channel_gateway.slack.blocks import render
     from curie_worker.behaviorpacks import NavPack
-    from curie_worker.blocks import render
 
     async def go() -> None:
         packs = {"nav": {"enabled": True, "hub_label": "Help", "hub_command": "help"}}
@@ -670,7 +698,7 @@ def test_malformed_packs_blob_still_completes_the_turn(make_harness) -> None:
 
 
 def test_bound_agent_without_nav_gets_no_hub_button(make_harness) -> None:
-    from curie_worker.blocks import render
+    from curie_channel_gateway.slack.blocks import render
 
     async def go() -> None:
         binding = StubBinding({("slack", "C-bound"): _resolved_with_packs({})})  # nav absent
@@ -777,9 +805,9 @@ def test_mid_live_thread_greeting_steers_and_is_not_short_circuited(make_harness
             assert h.runner.opened == ["do the thing"]
             # The canned greeting was NEVER delivered (the short-circuit did not fire).
             assert all(_GREET not in text for _c, _ts, text in h.sink.updates)
-            # The follow-up's placeholder was retired as a fold, not a canned reply.
-            folded = [u for u in h.sink.updates if u[1] == "ph-2"]
-            assert folded and "folded" in folded[-1][2].lower()
+            # The follow-up's placeholder records the steer receipt.
+            updates = [text for _, ref, text in h.sink.updates if ref == "ph-2"]
+            assert updates[-1] == "Your follow-up was sent to the session."
 
             hold.set()
             await t1

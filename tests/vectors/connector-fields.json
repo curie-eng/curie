@@ -16,11 +16,13 @@
       "readiness_path",
       "resources",
       "routes",
+      "scratch",
       "sealed_secrets",
       "secret_files",
       "secrets",
       "unhosted_url",
-      "url"
+      "url",
+      "workload_proof_verification"
     ],
     "ConnectorBuild": [
       "context",
@@ -34,6 +36,10 @@
     "ConnectorResourceQuantities": [
       "cpu",
       "memory"
+    ],
+    "ConnectorScratch": [
+      "path",
+      "size_limit"
     ],
     "ConnectorRoute": [
       "callers",

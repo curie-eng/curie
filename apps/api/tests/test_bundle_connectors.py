@@ -651,7 +651,7 @@ def _collision_archive(connectors_yaml: str) -> bytes:
     return buf.getvalue()
 
 
-def _agent_row(name: str) -> str:
+def _agent_row(name: str, address: str = "C0EXAMPLE4") -> str:
     """Insert the agent row directly, the way a pre-validator install holds one.
 
     Mirrors `crud.create_agent`'s shape (the agent and its binding in one
@@ -668,7 +668,7 @@ def _agent_row(name: str) -> str:
             async with sessionmaker() as session:
                 agent = Agent(
                     name=name,
-                    channels=[AgentChannel(kind="slack", address="C0EXAMPLE4", adapter="default")],
+                    channels=[AgentChannel(kind="slack", address=address, adapter="default")],
                 )
                 session.add(agent)
                 await session.commit()
@@ -743,6 +743,68 @@ def test_the_same_bundle_still_renders_for_an_unambiguous_agent(
         f"{name}-allow-ingress",
     }
     assert name in body["mcp_entries"]["grafana"]["url"]
+
+
+# --------------------------------------------------------------------------- #
+# One bundle, two agents, two out-of-band Secrets: `from_secret` carrying
+# `${CURIE_AGENT}` is expanded by the route's render to the agent it renders
+# for. Real Postgres + RustFS, the same route `cluster deploy` reads.
+# --------------------------------------------------------------------------- #
+AGENT_SCOPED = (
+    "connectors:\n"
+    "  reader:\n"
+    "    image: ghcr.io/example/reader:1\n"
+    "    port: 8000\n"
+    "    secrets:\n"
+    "      - name: EXAMPLE_TOKEN\n"
+    "        from_secret: example-read-${CURIE_AGENT}\n"
+)
+
+
+def _upload(client: Any, headers: dict[str, str], agent_id: str, connectors_yaml: str) -> Any:
+    version = client.post(
+        f"/agents/{agent_id}/versions",
+        json={"version_label": "v1", "created_by": "test"},
+        headers=headers,
+    )
+    assert version.status_code == 201, version.text
+    version_id = version.json()["id"]
+    return version_id, client.put(
+        f"/agents/{agent_id}/versions/{version_id}/bundle",
+        files={"file": ("b.tar.gz", _collision_archive(connectors_yaml))},
+        headers=headers,
+    )
+
+
+def test_each_agent_renders_its_own_agent_scoped_secret(
+    client: Any, auth_headers: dict[str, str], clean_db: None, _caller_key: None
+) -> None:
+    rendered = {}
+    for agent, address in (("foo", "C0EXAMPLE5"), ("foo-dev", "C0EXAMPLE6")):
+        agent_id = _agent_row(agent, address)
+        version_id, stored = _upload(client, auth_headers, agent_id, AGENT_SCOPED)
+        assert stored.status_code == 201, stored.text
+        resp = _read_connectors(client, auth_headers, agent_id, version_id)
+        assert resp.status_code == 200, resp.text
+        dep = next(o for o in resp.json()["manifests"] if o["kind"] == "Deployment")
+        env = dep["spec"]["template"]["spec"]["containers"][0]["env"]
+        token = next(e for e in env if e["name"] == "EXAMPLE_TOKEN")
+        rendered[agent] = token["valueFrom"]["secretKeyRef"]["name"]
+    assert rendered == {"foo": "example-read-foo", "foo-dev": "example-read-foo-dev"}
+
+
+def test_an_unknown_from_secret_placeholder_never_becomes_a_version_bundle(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    agent_id = _agent_row("foo")
+    _, stored = _upload(
+        client,
+        auth_headers,
+        agent_id,
+        AGENT_SCOPED.replace("${CURIE_AGENT}", "${CURIE_CONNECTOR_HOST}"),
+    )
+    assert stored.status_code >= 400, stored.text
+    assert "connectors.secret_ref_unknown_placeholder" in stored.text
 
 
 GITHUB = (
@@ -858,7 +920,7 @@ def test_an_agent_no_target_names_still_renders_every_connector(
 def _proxy_admits(manifests: list[dict[str, Any]]) -> list[str]:
     dep = next(o for o in manifests if o["kind"] == "Deployment")
     containers = {c["name"]: c for c in dep["spec"]["template"]["spec"]["containers"]}
-    env = {e["name"]: e["value"] for e in containers["caller-proxy"]["env"]}
+    env = {e["name"]: e["value"] for e in containers["caller-proxy"]["env"] if "value" in e}
     return json.loads(env["CURIE_CALLER_PROXY_ADMITS"])
 
 
@@ -880,10 +942,15 @@ def test_the_manifests_carry_the_proxy_the_caller_passes(tmp_path: Path) -> None
         _render(root, proxy=None)
 
 
+_GRANT_STORE_SECRET = "acme-rel-secrets"
+
+
 @pytest.fixture
 def _caller_key(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setenv("CURIE_CONNECTOR_CALLER_PUBLIC_KEY", _CALLER_PUBLIC)
     monkeypatch.setenv("CURIE_CONNECTOR_PROXY_IMAGE", _PROXY_IMAGE)
+    # The chart renders this beside the caller key (#5550).
+    monkeypatch.setenv("CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME", _GRANT_STORE_SECRET)
     get_settings.cache_clear()
     yield
     monkeypatch.undo()
@@ -920,6 +987,282 @@ def test_the_route_renders_the_proxy_from_the_api_settings(
     assert _proxy_admits(body["manifests"]) == ["acme-bot"]
     service = next(o for o in body["manifests"] if o["kind"] == "Service")
     assert service["spec"]["ports"][0]["targetPort"] == "caller"
+
+
+# #5550: the proxy reads the Valkey password from the chart Secret. No rendered
+# object carries it, and a render that cannot name the Secret is a 422.
+_VALKEY_SENTINEL = "Sentinel5550ValkeyPasswordNeverRendered"
+
+
+def _connectors_route(client: Any, headers: dict[str, str], root: Path) -> Any:
+    agent_id, version_id = _version_with_bundle(client, headers, _archive(root))
+    return client.get(
+        f"/agents/{agent_id}/versions/{version_id}/connectors",
+        params={"release": RELEASE, "namespace": NAMESPACE, "app_name": APP_NAME},
+        headers=headers,
+    )
+
+
+def _grant_store_env(manifests: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    dep = next(o for o in manifests if o["kind"] == "Deployment")
+    containers = {c["name"]: c for c in dep["spec"]["template"]["spec"]["containers"]}
+    return {e["name"]: e for e in containers["caller-proxy"]["env"]}
+
+
+def _with_valkey(monkeypatch: pytest.MonkeyPatch, **env: str) -> None:
+    # After the client's lifespan opened its own Valkey clients, so only the
+    # route's fresh settings read these. VALKEY_URL and VALKEY_TLS start unset
+    # so each case states the whole Valkey configuration it renders from.
+    monkeypatch.delenv("VALKEY_URL", raising=False)
+    monkeypatch.delenv("VALKEY_TLS", raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    get_settings.cache_clear()
+
+
+def test_the_route_references_the_grant_store_secret_and_renders_no_password(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from urllib.parse import urlsplit
+
+    root = _bundle(tmp_path, HOSTED)
+    _with_valkey(
+        monkeypatch,
+        VALKEY_PASSWORD=_VALKEY_SENTINEL,
+        VALKEY_HOST="acme-rel-valkey",
+        VALKEY_PORT="6379",
+    )
+    resp = _connectors_route(client, auth_headers, root)
+    assert resp.status_code == 200, resp.text
+    assert _VALKEY_SENTINEL not in resp.text
+    env = _grant_store_env(resp.json()["manifests"])
+    assert env["CURIE_CALLER_PROXY_GRANT_STORE"]["value"] == "redis://acme-rel-valkey:6379/0"
+    assert urlsplit(env["CURIE_CALLER_PROXY_GRANT_STORE"]["value"]).password is None
+    assert env["CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"] == {
+        "name": "CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD",
+        "valueFrom": {
+            "secretKeyRef": {
+                "name": _GRANT_STORE_SECRET,
+                "key": "valkeyPassword",
+                "optional": False,
+            }
+        },
+    }
+
+
+def test_the_route_refuses_a_proxy_render_with_no_grant_store_secret(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _bundle(tmp_path, HOSTED)
+    _with_valkey(monkeypatch, CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME="  ")
+    resp = _connectors_route(client, auth_headers, root)
+    assert resp.status_code == 422, resp.text
+    assert "hosted_connector_requires_grant_store_secret" in resp.text
+    assert "CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME" in resp.text
+
+
+def test_the_route_refuses_a_valkey_url_whose_password_is_not_the_secret(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = _bundle(tmp_path, HOSTED)
+    _with_valkey(
+        monkeypatch,
+        VALKEY_PASSWORD=_VALKEY_SENTINEL,
+        VALKEY_URL="redis://:Other5550UrlPassword@acme-rel-valkey:6379/0",
+    )
+    resp = _connectors_route(client, auth_headers, root)
+    assert resp.status_code == 422, resp.text
+    assert "grant_store_password_not_in_secret" in resp.text
+    assert _VALKEY_SENTINEL not in resp.text
+    assert "Other5550UrlPassword" not in resp.text
+
+
+@pytest.mark.parametrize(
+    "valkey_url",
+    [
+        f"redis://:{_VALKEY_SENTINEL}@acme-rel-valkey:6380/2",
+        "redis://acme-rel-valkey:6380/2",
+    ],
+    ids=["same_password", "no_password"],
+)
+def test_the_route_renders_a_valkey_url_the_secret_agrees_with(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey_url: str,
+) -> None:
+    root = _bundle(tmp_path, HOSTED)
+    _with_valkey(monkeypatch, VALKEY_PASSWORD=_VALKEY_SENTINEL, VALKEY_URL=valkey_url)
+    resp = _connectors_route(client, auth_headers, root)
+    assert resp.status_code == 200, resp.text
+    assert _VALKEY_SENTINEL not in resp.text
+    env = _grant_store_env(resp.json()["manifests"])
+    assert env["CURIE_CALLER_PROXY_GRANT_STORE"]["value"] == "redis://acme-rel-valkey:6380/2"
+    ref = env["CURIE_CALLER_PROXY_GRANT_STORE_PASSWORD"]["valueFrom"]["secretKeyRef"]
+    assert (ref["name"], ref["key"]) == (_GRANT_STORE_SECRET, "valkeyPassword")
+
+
+# An operator-named ServiceAccount for one agent's hosted connector
+# (docs/interfaces/connector-host/INTERFACE.md, "A connector's own
+# ServiceAccount"). The route reads the mapping from the API settings, and only
+# the matching agent's matching connector carries it.
+_HOSTED_AND_STORAGE = HOSTED + (
+    "  storage:\n"
+    "    image: ghcr.io/acme-corp/storage-mcp:1.0.0\n"
+    "    secrets: [STORAGE_TOKEN]\n"
+)
+
+
+def _pod_accounts(manifests: list[dict[str, Any]]) -> dict[str, str | None]:
+    return {
+        _connector_of(o): o["spec"]["template"]["spec"].get("serviceAccountName")
+        for o in manifests
+        if o["kind"] == "Deployment"
+    }
+
+
+def test_the_route_names_the_operator_service_account_on_that_connector_alone(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "CURIE_CONNECTOR_SERVICE_ACCOUNTS",
+        json.dumps(
+            [
+                {
+                    "agent": "acme-bot",
+                    "connector": "storage",
+                    "serviceAccountName": "acme-bot-storage",
+                },
+                # Another agent's entry for the same connector name renders nothing here.
+                {
+                    "agent": "acme-other",
+                    "connector": "grafana",
+                    "serviceAccountName": "acme-other-grafana",
+                },
+            ]
+        ),
+    )
+    get_settings.cache_clear()
+    body = _rendered(client, auth_headers, _bundle(tmp_path, _HOSTED_AND_STORAGE))
+    assert _pod_accounts(body["manifests"]) == {"grafana": None, "storage": "acme-bot-storage"}
+
+
+def test_the_route_names_no_service_account_without_the_setting(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURIE_CONNECTOR_SERVICE_ACCOUNTS", raising=False)
+    get_settings.cache_clear()
+    body = _rendered(client, auth_headers, _bundle(tmp_path, _HOSTED_AND_STORAGE))
+    assert _pod_accounts(body["manifests"]) == {"grafana": None, "storage": None}
+
+
+def test_render_connector_manifests_names_the_mapped_connector_alone(tmp_path: Path) -> None:
+    manifests = bundles.render_connector_manifests(
+        bundles.read_connectors(_bundle(tmp_path, _HOSTED_AND_STORAGE)),
+        release=RELEASE,
+        agent=AGENT,
+        namespace=NAMESPACE,
+        app_name=APP_NAME,
+        secret_name=SECRET_NAME,
+        proxy=_api_proxy(),
+        # An undeclared connector in the mapping is not an error.
+        service_accounts={"storage": "acme-bot-storage", "absent": "acme-bot-absent"},
+    )
+    assert _pod_accounts(manifests) == {"grafana": None, "storage": "acme-bot-storage"}
+
+
+# A hosted connector outranks the sandboxes that call it (ADR-0059 decision 5).
+# At priority 0 a connector is the pod a full node preempts to admit a new
+# sandbox, and every turn's capability probe then fails until the connector is
+# rescheduled. The chart hands the API its platform PriorityClass name, and
+# every rendered connector Deployment carries it.
+def _pod_priority_classes(manifests: list[dict[str, Any]]) -> dict[str, str | None]:
+    return {
+        _connector_of(o): o["spec"]["template"]["spec"].get("priorityClassName")
+        for o in manifests
+        if o["kind"] == "Deployment"
+    }
+
+
+def test_the_route_puts_every_connector_in_the_platform_priority_class(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CURIE_CONNECTOR_PRIORITY_CLASS", "acme-platform")
+    get_settings.cache_clear()
+    body = _rendered(client, auth_headers, _bundle(tmp_path, _HOSTED_AND_STORAGE))
+    assert _pod_priority_classes(body["manifests"]) == {
+        "grafana": "acme-platform",
+        "storage": "acme-platform",
+    }
+    # Only the pod template: the Services and NetworkPolicies are unchanged.
+    others = [o for o in body["manifests"] if o["kind"] != "Deployment"]
+    assert others and "acme-platform" not in json.dumps(others)
+
+
+def test_the_route_names_no_priority_class_without_the_setting(
+    tmp_path: Path,
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    _caller_key: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CURIE_CONNECTOR_PRIORITY_CLASS", raising=False)
+    get_settings.cache_clear()
+    body = _rendered(client, auth_headers, _bundle(tmp_path, _HOSTED_AND_STORAGE))
+    assert _pod_priority_classes(body["manifests"]) == {"grafana": None, "storage": None}
+
+
+def test_render_connector_manifests_sets_the_priority_class_on_each_pod_template(
+    tmp_path: Path,
+) -> None:
+    manifests = bundles.render_connector_manifests(
+        bundles.read_connectors(_bundle(tmp_path, _HOSTED_AND_STORAGE)),
+        release=RELEASE,
+        agent=AGENT,
+        namespace=NAMESPACE,
+        app_name=APP_NAME,
+        secret_name=SECRET_NAME,
+        proxy=_api_proxy(),
+        priority_class="acme-platform",
+    )
+    assert _pod_priority_classes(manifests) == {
+        "grafana": "acme-platform",
+        "storage": "acme-platform",
+    }
 
 
 # --------------------------------------------------------------------------- #

@@ -11,14 +11,17 @@ current state.
 
 ## Claiming a number
 
-**The next free number is one past the last row of the table below.** Read it
-from this index, not from an `ls` of your branch: a branch that has not been
-rebased shows a stale tail, and every number collision this repo has had came
-from exactly that. Check open PRs for a number already reserved off-main before
-claiming one.
-
-The number-prefix uniqueness of `docs/adr/` is gated in CI (`scripts/check-docs.sh`),
-so a collision fails the build rather than reaching main.
+**The next free number is one past the highest number allocated across the
+working tree, `origin/main`, `origin/next`, and open PRs that add an ADR.**
+Do not trust an `ls` of your branch alone: a branch that has not been rebased
+shows a stale tail, and every number collision this repo has had came from
+exactly that. The docs gate (`scripts/check-docs.sh` → `curie_doclint
+--require-remote-adr-scan`) fetches both trains, lists open PR additions, and
+reports the full allocation union. A collision this PR **adds or renames into**
+fails the required check; collisions only among other open PRs or already on
+the trains are logged as warnings so an unrelated or repairing PR is not
+blocked. When this PR adds or renames an ADR, a failed remote scan still fails
+closed; otherwise a scan failure is a warning.
 
 ## The index
 
@@ -138,7 +141,7 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0106 | [An approver is an authenticated principal, never a caller-asserted string](0106-an-approver-is-an-authenticated-principal.md) | Accepted |
 | 0107 | [An agent reads its own runs through a first-party surface, scoped by structured identity](0107-an-agent-reads-its-own-runs-through-a-first-party-scoped-surface.md) | Draft |
 | 0108 | [A deploy target carries its environment's values](0108-a-deploy-target-carries-its-environments-values.md) | Draft |
-| 0109 | [Retention, capacity, and back pressure are one policy: a claim is admitted, not discovered](0109-retention-capacity-and-back-pressure-are-one-policy.md) | Draft |
+| 0109 | [Retention, capacity, and back pressure are one policy: a claim is admitted, not discovered](0109-retention-capacity-and-back-pressure-are-one-policy.md) | Accepted |
 | 0110 | [Deterministic security posture classification distinguishes manifest declarations from operator gates](0110-deterministic-security-posture-classification.md) | Draft |
 | 0111 | [The default memory compaction algorithm](0111-the-default-memory-compaction-algorithm.md) | Draft |
 | 0112 | [A turn source names what caused the turn, not the channel it arrived on](0112-a-turn-source-names-what-caused-the-turn.md) | Draft |
@@ -208,6 +211,7 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0181 | [Every mean tester probe only reads or asks](0181-every-mean-tester-probe-only-reads-or-asks.md) | Accepted |
 | 0182 | [A signed hook may complete a preposted reply](0182-a-signed-hook-may-complete-a-preposted-reply.md) | Accepted |
 | 0184 | [Settled stream entries are trimmed; receipts live in Postgres; backlog is counted, not rated](0184-settled-stream-entries-are-trimmed-receipts-live-in-postgres-backlog-is-counted.md) | Draft |
+| 0185 | [Enterprise plugins are licensed services behind open ports](0185-enterprise-plugins-are-licensed-services-behind-open-ports.md) | Draft |
 | 0186 | [A factory ticket declares its base branch and keeps it](0186-a-factory-ticket-declares-its-base-and-keeps-it.md) | Accepted |
 | 0187 | [The factory polls GitHub for its work, and the platform reads the issue](0187-the-factory-polls-github-and-the-platform-reads-the-issue.md) | Accepted |
 | 0188 | [The sandbox memory credential is scoped to its own channel](0188-the-sandbox-memory-credential-is-scoped-to-its-own-channel.md) | Accepted |
@@ -267,5 +271,67 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0244 | [Attachments are fetched on demand through scoped platform tools](0244-attachments-are-fetched-on-demand-through-scoped-platform-tools.md) | Accepted |
 | 0245 | [Protected lifecycle evidence binds host-owned contexts to actual SDK closure](0245-protected-lifecycle-evidence-binds-host-owned-contexts-to-actual-sdk-closure.md) | Accepted |
 | 0246 | [Common admission resolves an optional HTTP identity before authorized enqueue](0246-common-admission-resolves-an-optional-http-identity-before-authorized-enqueue.md) | Accepted |
+| 0247 | [A tree-identical parent or a schema window registration reuses checks](0247-a-tree-identical-parent-or-a-schema-window-registration-reuses-checks.md) | Accepted |
+| 0249 | [A factory run may take twelve hours](0249-a-factory-run-may-take-twelve-hours.md) | Accepted |
+| 0250 | [Verbatim Slack answers render as rich text sections with literal links](0250-verbatim-slack-answers-render-as-rich-text-sections-with-literal-links.md) | Accepted |
+| 0251 | [A failed factory run keeps a private recovery checkpoint that only explicit restoration reads](0251-a-failed-factory-run-keeps-a-private-recovery-checkpoint-that-only-explicit-restoration-reads.md) | Accepted |
+| 0252 | [HTTP identity resolves Enterprise Grid senders in their organisation](0252-http-identity-resolves-enterprise-grid-senders-in-their-organisation.md) | Accepted |
+| 0253 | [Factory base labels resolve at claim and follow relabels](0253-factory-base-labels-resolve-at-claim-and-follow-relabels.md) | Accepted |
+| 0254 | [HTTP identity applies to the channel identities an operator registers](0254-http-identity-applies-to-the-channel-identities-an-operator-registers.md) | Accepted |
+| 0255 | [Claim-backed sandbox scratch is bounded by its storage request](0255-claim-backed-sandbox-scratch-is-bounded-by-its-storage-request.md) | Draft |
+| 0256 | [Publication validates and pushes a Git object overlay](0256-publication-validates-and-pushes-a-git-object-overlay.md) | Accepted |
+| 0257 | [A release registers its schema window only at the cut](0257-a-release-registers-its-schema-window-only-at-the-cut.md) | Accepted |
+| 0258 | [A scheduled hook turn carries its deployment authority on HTTP identity bindings](0258-a-scheduled-hook-turn-carries-its-deployment-authority-on-http-identity-bindings.md) | Accepted |
+| 0259 | [A binding requires HTTP identity when its invocation or approver role needs HTTP facts](0259-a-binding-requires-http-identity-when-its-invocation-or-approver-role-needs-http-facts.md) | Accepted |
+| 0260 | [HTTP identity admits an email sender only on a signed email receiver proof](0260-http-identity-admits-an-email-sender-only-on-a-signed-email-receiver-proof.md) | Accepted |
+| 0261 | [HTTP identity resolves Slack Connect senders from operator-trusted partner namespaces](0261-http-identity-resolves-slack-connect-senders-from-operator-trusted-partner-namespaces.md) | Accepted |
+| 0262 | [The dispatcher qualifies each HTTP receiver once behind its own failure boundary](0262-the-dispatcher-qualifies-each-http-receiver-once-behind-its-own-failure-boundary.md) | Accepted |
+| 0263 | [HTTP identity accepts a one-to-one direct message to a registered receiver's bot](0263-http-identity-accepts-a-one-to-one-direct-message-to-a-registered-receivers-bot.md) | Accepted |
+| 0264 | [A selected delivery's reply slot is authenticated but outside its delivery intent](0264-a-selected-deliverys-reply-slot-is-authenticated-but-outside-its-delivery-intent.md) | Accepted |
+| 0265 | [A file-bearing Slack message's sender team may come from the sender's own files](0265-a-file-bearing-slack-messages-sender-team-may-come-from-the-senders-own-files.md) | Accepted |
+| 0266 | [Email receivers share a trusted sender domain under one namespace](0266-email-receivers-share-a-trusted-sender-domain-under-one-namespace.md) | Accepted |
+| 0267 | [An email reply answers an approval under the HTTP approver role](0267-an-email-reply-answers-an-approval-under-the-http-approver-role.md) | Accepted |
+| 0268 | [Personal subscription execution and its acceptance contract](0268-personal-subscription-execution-and-acceptance-contract.md) | Accepted |
+| 0269 | [Factory failure retries share a bounded fresh request allowance](0269-factory-failure-retries-share-a-bounded-fresh-request-allowance.md) | Accepted |
+| 0270 | [Hosted connectors receive the verified requester as a signed caller claim](0270-hosted-connectors-receive-the-verified-requester-as-a-signed-caller-claim.md) | Accepted |
+| 0271 | [Per-request approver sets and separation of duties](0271-per-request-approver-sets-and-separation-of-duties.md) | Accepted |
+| 0272 | [Approver DM delivery uses one selected recipient](0272-approver-dm-delivery-uses-one-selected-recipient.md) | Accepted |
+| 0273 | [Approval routes own expiry and reminders](0273-approval-routes-own-expiry-and-reminders.md) | Accepted |
+| 0274 | [A declared webhook wake skips overlap until the next poll](0274-a-declared-webhook-wake-skips-overlap-until-the-next-poll.md) | Accepted |
+| 0275 | [A channel gateway owns provider authentication and I/O](0275-channel-gateway-provider-boundary.md) | Accepted |
+| 0276 | [Static shells share capacity and receive agent inputs per claim](0276-static-shells-share-capacity-and-receive-agent-inputs-per-claim.md) | Accepted |
+| 0277 | [Factory triage publishes tickets before implementation admission](0277-factory-triage-publishes-tickets-before-implementation-admission.md) | Superseded by [ADR 0286](0286-one-labelled-ticket-the-factory-investigates-asks-and-resumes-on-a-plain-answer.md) |
+| 0278 | [Requester coding instructions are pinned preferences below repository rules](0278-requester-coding-instructions.md) | Accepted |
+| 0279 | [A person acting through a GitHub App can select factory work, and refused trigger labels are answered on the issue](0279-a-person-acting-through-a-github-app-can-select-factory-work.md) | Accepted |
+| 0280 | [A repository writer can ask the factory for facts on the ticket, and facts are never admission](0280-a-repository-writer-can-ask-the-factory-for-facts-on-the-ticket.md) | Accepted |
+| 0281 | [Personal-mode refusals offer self-service account linking](0281-personal-mode-refusals-offer-self-service-account-linking.md) | Accepted |
 | 0285 | [A Slack bot can follow its callers into any channel](0285-a-slack-bot-can-follow-its-callers-into-any-channel.md) | Draft |
+| 0286 | [One labelled ticket: the factory investigates, asks on the ticket, and resumes on a plain answer](0286-one-labelled-ticket-the-factory-investigates-asks-and-resumes-on-a-plain-answer.md) | Accepted |
+| 0287 | [Learned rules are a memory kind that applies only after a person accepts it](0287-learned-rules-are-a-memory-kind-that-applies-only-after-a-person-accepts-it.md) | Accepted |
+| 0288 | [The runner carries a connector's approval ticket to its gated call](0288-the-runner-carries-a-connector-approval-ticket-to-its-gated-call.md) | Accepted |
+| 0289 | [A factory pull request lineage has one maintenance allowance](0289-a-factory-pr-lineage-has-one-maintenance-allowance.md) | Accepted |
+| 0290 | [Publish a factory conflict repair with two approved parents](0290-publish-conflict-repairs-with-two-approved-parents.md) | Accepted |
+| 0291 | [A public Slack thread for each factory run](0291-a-public-slack-thread-for-each-factory-run.md) | Accepted |
+| 0292 | [A voice draft requires confirmation before it can steer factory work](0292-confirmed-factory-voice-feedback.md) | Accepted |
+| 0293 | [Registered Slack direct messages can carry file shares](0293-registered-slack-direct-messages-can-carry-file-shares.md) | Accepted |
+| 0294 | [Selected Slack receivers can trust app attribution per installation](0294-selected-slack-receivers-can-trust-app-attribution-per-installation.md) | Accepted |
+| 0295 | [Selected Slack app attribution does not require a posting bot user](0295-selected-slack-app-attribution-does-not-require-a-posting-bot-user.md) | Accepted |
+| 0296 | [A halted permission pause answers with the blocked call's own response](0296-a-halted-permission-pause-answers-with-the-blocked-calls-own-response.md) | Accepted |
+| 0297 | [Connectors verify the caller and the human decision](0297-connectors-verify-the-caller-and-the-human-decision.md) | Accepted |
+| 0298 | [The runner loads no Claude settings source](0298-the-runner-loads-no-claude-settings-source.md) | Accepted |
+| 0299 | [Factory autonomy governs work-item decisions](0299-factory-autonomy-governs-work-item-decisions.md) | Accepted |
+| 0300 | [Connectors can verify inbound attachment bytes](0300-connectors-can-verify-inbound-attachment-bytes.md) | Accepted |
+| 0302 | [Hosted connectors receive a signed schedule claim on scheduled turns](0302-hosted-connectors-receive-a-signed-schedule-claim-on-scheduled-turns.md) | Draft |
+| 0304 | [A factory ask is addressed to a person](0304-a-factory-ask-is-addressed-to-a-person.md) | Accepted |
+| 0305 | [Operator installed HTTP source proof verifiers](0305-operator-installed-http-source-proof-verifiers.md) | Accepted |
+| 0306 | [HTTP approvers need no invocation access](0306-http-approvers-need-no-invocation-access.md) | Accepted |
+| 0307 | [Co-worker teams and work types](0307-coworker-teams-and-work-types.md) | Accepted |
+| 0308 | [Admission outcomes are visible without exposing operator details](0308-admission-outcomes-are-visible-without-exposing-operator-details.md) | Accepted |
+| 0309 | [Structured approval and grant status on the reply wire](0309-structured-approval-and-grant-status-on-reply-wire.md) | Accepted |
+| 0311 | [Hosted connectors store durable state in a connector-scoped platform namespace](0311-hosted-connectors-durable-state-namespace.md) | Accepted |
+| 0312 | [Code-defined signals feed team intake rules](0312-code-defined-signals-and-team-scoped-work-intents.md) | Accepted |
+| 0313 | [Console actions belong to the selected co-worker](0313-console-actions-belong-to-the-selected-co-worker.md) | Accepted |
+| 0314 | [Local Docker publication cluster for single-user development](0314-local-docker-publication-cluster.md) | Proposed |
+| 0319 | [A factory ask carries a recommendation and takes one tap](0319-a-factory-ask-carries-a-recommendation-and-takes-one-tap.md) | Draft |
+| 0320 | [An unanswered factory ask can continue with the recommended choice](0320-an-unanswered-factory-ask-can-continue-with-the-recommended-choice.md) | Draft |
 <!-- END GENERATED: adr-index -->

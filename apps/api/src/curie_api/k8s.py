@@ -148,14 +148,14 @@ def build_pod_log_reader(kube_config_path: str | None) -> PodLogReader:
         from kubernetes import client, config
 
         if kube_config_path:
-            config.load_kube_config(config_file=kube_config_path)
+            config.load_kube_config(config_file=kube_config_path)  # type: ignore[no-untyped-call]
         else:
             try:
-                config.load_incluster_config()
+                config.load_incluster_config()  # type: ignore[no-untyped-call]
             except Exception:  # noqa: BLE001 - existing broad catch retained
                 # Not in a cluster: honor the standard KUBECONFIG / ~/.kube/config
                 # so local runs against a real cluster work without extra config.
-                config.load_kube_config()
+                config.load_kube_config()  # type: ignore[no-untyped-call]
         return KubernetesPodLogReader(client.CoreV1Api())
     except Exception as exc:  # noqa: BLE001 - existing broad catch retained
         logger.warning(
@@ -192,6 +192,11 @@ class NullPodLister:
             "no kubernetes cluster configured for runner pods"
         )
 
+    def is_runner_pod(self, namespace: str, label_selector: str, pod: str) -> bool:
+        raise NoClusterConfigured(
+            "no kubernetes cluster configured for runner pods"
+        )
+
 
 class KubernetesPodLister:
     """Lists pods via the kubernetes CoreV1 API (client is untyped -> Any)."""
@@ -214,6 +219,22 @@ class KubernetesPodLister:
                 str(exc), status if isinstance(status, int) else None
             ) from exc
 
+    def is_runner_pod(self, namespace: str, label_selector: str, pod: str) -> bool:
+        if not pod or "," in pod or "=" in pod:
+            return False
+        try:
+            result = self._core_v1.list_namespaced_pod(
+                namespace=namespace,
+                label_selector=label_selector,
+                field_selector=f"metadata.name={pod}",
+            )
+            return any(item.metadata.name == pod for item in result.items)
+        except Exception as exc:  # kubernetes ApiException carries .status
+            status = getattr(exc, "status", None)
+            raise PodLogError(
+                str(exc), status if isinstance(status, int) else None
+            ) from exc
+
 
 class LazyPodLister:
     """Defers cluster/credential resolution until the first pod list."""
@@ -230,6 +251,13 @@ class LazyPodLister:
     def list_runner_pods(self, namespace: str, label_selector: str) -> list[str]:
         return self._resolve().list_runner_pods(namespace, label_selector)
 
+    def is_runner_pod(self, namespace: str, label_selector: str, pod: str) -> bool:
+        resolved = self._resolve()
+        checker = getattr(resolved, "is_runner_pod", None)
+        if callable(checker):
+            return bool(checker(namespace, label_selector, pod))
+        return pod in resolved.list_runner_pods(namespace, label_selector)
+
 
 def build_pod_lister(kube_config_path: str | None) -> PodLister:
     """Build a real pod lister from kubeconfig/in-cluster config, else a null one.
@@ -245,12 +273,12 @@ def build_pod_lister(kube_config_path: str | None) -> PodLister:
         from kubernetes import client, config
 
         if kube_config_path:
-            config.load_kube_config(config_file=kube_config_path)
+            config.load_kube_config(config_file=kube_config_path)  # type: ignore[no-untyped-call]
         else:
             try:
-                config.load_incluster_config()
+                config.load_incluster_config()  # type: ignore[no-untyped-call]
             except Exception:  # noqa: BLE001 - existing broad catch retained
-                config.load_kube_config()
+                config.load_kube_config()  # type: ignore[no-untyped-call]
         return KubernetesPodLister(client.CoreV1Api())
     except Exception as exc:  # noqa: BLE001 - existing broad catch retained
         logger.warning(

@@ -40,11 +40,37 @@ def test_sdk_shell_env_rejects_missing_or_nonexecutable_launcher(
         subprocess_env.sdk_shell_env()
 
 
+def test_sdk_shell_env_tolerates_a_contended_cold_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The launcher imports the runner package under Python -I. Several sandboxes
+    # cold starting on one throttled node have taken longer than 5 s to answer
+    # --version; a slow but healthy launcher must still pass the check.
+    cold_start_seconds = 15.0
+    real_run = subprocess.run
+
+    def slow_run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if args[-1:] != ["--version"]:
+            return real_run(args, **kwargs)  # type: ignore[call-overload,no-any-return]
+        timeout = kwargs.get("timeout")
+        if isinstance(timeout, (int, float)) and timeout < cold_start_seconds:
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.CompletedProcess(args, 0)
+
+    monkeypatch.setattr(subprocess, "run", slow_run)
+    values = subprocess_env.sdk_shell_env()
+    assert values["CLAUDE_CODE_SHELL"] == str(subprocess_env.BASH_SHELL_LAUNCHER)
+
+
 def test_cli_parent_cannot_take_shell_authority_from_input_env() -> None:
     parent = subprocess_env.cli_parent_env(
         {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "ANTHROPIC_API_KEY": "sk-ant-PLACEHOLDER",
+            "OTEL_EXPORTER_OTLP_ENDPOINT": "https://collector.example.com",
+            "OTEL_EXPORTER_OTLP_HEADERS": "authorization=collector-example",
+            "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=traces-example",
+            "CURIE_CONNECTOR_TOOL_GRANT": "ccg.example-grant",
             "CLAUDE_CODE_SHELL": "/workspace/untrusted-shell",
             "CURIE_SHELL_PYTHON": "/workspace/untrusted-python",
         }
@@ -54,6 +80,32 @@ def test_cli_parent_cannot_take_shell_authority_from_input_env() -> None:
     )
     assert parent["CURIE_SHELL_PYTHON"] == sys.executable
     assert parent["ANTHROPIC_API_KEY"] == "sk-ant-PLACEHOLDER"
+    assert parent["OTEL_EXPORTER_OTLP_ENDPOINT"] == "https://collector.example.com"
+    assert "OTEL_EXPORTER_OTLP_HEADERS" not in parent
+    assert "OTEL_EXPORTER_OTLP_TRACES_HEADERS" not in parent
+    assert "CURIE_CONNECTOR_TOOL_GRANT" not in parent
+
+
+def test_installed_launcher_hides_otlp_headers_and_tool_grant() -> None:
+    launch = subprocess_env.sdk_shell_env()
+    private = {
+        "OTEL_EXPORTER_OTLP_HEADERS": "authorization=collector-example",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "authorization=traces-example",
+        "OTEL_EXPORTER_OTLP_METRICS_HEADERS": "authorization=metrics-example",
+        "OTEL_EXPORTER_OTLP_LOGS_HEADERS": "authorization=logs-example",
+        "CURIE_CONNECTOR_TOOL_GRANT": "ccg.example-grant",
+    }
+    result = subprocess.run(
+        [launch["CLAUDE_CODE_SHELL"], "-c", "/usr/bin/env"],
+        env=launch | private | {"ACME_CONNECTOR_SETTING": "example-setting"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    observed_names = {line.partition("=")[0] for line in result.stdout.splitlines()}
+    assert "ACME_CONNECTOR_SETTING" in observed_names
+    assert not observed_names.intersection(private)
 
 
 def test_installed_launcher_scrubs_before_startup_and_ignores_python_injection(
@@ -195,6 +247,7 @@ def test_executable_but_unusable_shell_fails_closed_before_sdk_spawn(
     )
     launcher.chmod(0o755)
     monkeypatch.setattr(subprocess_env, "BASH_SHELL_LAUNCHER", launcher)
+    monkeypatch.setattr(subprocess_env, "_SHELL_LAUNCH_TIMEOUT_SECONDS", 2.0)
     calls: list[bool] = []
 
     async def connect(client: ClaudeSDKClient) -> None:
@@ -216,3 +269,43 @@ def test_executable_but_unusable_shell_fails_closed_before_sdk_spawn(
     assert time.monotonic() - started < 10, "shell validation must be bounded before SDK spawn"
     assert not calls, "SDK would silently fall back to an unguarded shell"
     assert "arbitrary-child-sentinel" not in str(failure.value)
+
+
+def test_sdk_connect_validates_shell_launcher_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+    from claude_agent_sdk import ClaudeSDKClient
+    from curie_runner.adapter import ClaudeAgentSession, build_options
+
+    shell_env_calls = 0
+    real_sdk_shell_env = subprocess_env.sdk_shell_env
+
+    def counting_sdk_shell_env() -> dict[str, str]:
+        nonlocal shell_env_calls
+        shell_env_calls += 1
+        return real_sdk_shell_env()
+
+    observed_parent_env: list[dict[str, str]] = []
+    observed_options_env: list[dict[str, str]] = []
+
+    async def fake_connect(client: ClaudeSDKClient) -> None:
+        observed_parent_env.append(dict(os.environ))
+        observed_options_env.append(dict(client.options.env))
+
+    monkeypatch.setattr(subprocess_env, "sdk_shell_env", counting_sdk_shell_env)
+    monkeypatch.setattr(ClaudeSDKClient, "connect", fake_connect)
+    options = build_options(
+        plugins=[],
+        model="claude-sonnet-5",
+        system_prompt="hello",
+        max_turns=1,
+        max_budget_usd=None,
+        resume=None,
+        env={},
+    )
+    anyio.run(ClaudeAgentSession(options).connect)
+    assert shell_env_calls == 1
+    expected_shell = str(Path(subprocess_env.__file__).with_name("curie_bash.sh"))
+    assert observed_parent_env[0]["CLAUDE_CODE_SHELL"] == expected_shell
+    assert observed_parent_env[0]["CURIE_SHELL_PYTHON"] == sys.executable
+    assert observed_options_env[0]["CLAUDE_CODE_SHELL"] == expected_shell
+    assert observed_options_env[0]["CURIE_SHELL_PYTHON"] == sys.executable

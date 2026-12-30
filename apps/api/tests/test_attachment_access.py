@@ -518,6 +518,65 @@ async def direct_context(access: Any, **changes: Any) -> tuple[dict[str, str], d
 
 
 @pytest.mark.anyio
+async def test_attachment_upload_requires_bound_integrity_and_live_lazy_authority(
+    access: Any,
+) -> None:
+    import hashlib
+
+    from curie_api.attachment_access import catalog
+    from curie_api.connector_attachment_uploads import require_verified_attachment
+    from curie_api.models import AttachmentReference
+    from curie_connector_auth import ProofRefused
+    from curie_internal.keyspace import sandbox_route_key, watched_turns_key
+    from sqlalchemy import select
+
+    client, valkey = access["client"], access["valkey"]
+    agent_id = uuid.UUID(access["aid"])
+    data = registration(access["aid"])
+    result = await client.post(INTERNAL + "/register", json=data, headers=worker())
+    assert result.status_code == 200
+    await direct_context(access)
+    settings = get_settings()
+    claim = "sample-attachment-claim"
+    route = sandbox_route_key(settings.attachment_sandbox_key_prefix, THREAD)
+    route_state = json.loads(await valkey.get(route))
+    await valkey.set(route, json.dumps({**route_state, "claim_name": claim}))
+    watches = watched_turns_key(settings.worker_key_prefix)
+    lease_key = f"{settings.worker_key_prefix}:test-lease"
+    await valkey.set(lease_key, "worker-owner")
+    await valkey.hset(
+        watches,
+        claim,
+        json.dumps(
+            {
+                "thread_key": THREAD,
+                "event_id": data["event_id"],
+                "owner": "worker-owner",
+                "lease_key": lease_key,
+            }
+        ),
+    )
+    accepted = hashlib.sha256(b"inbound bytes").hexdigest()
+    modified = hashlib.sha256(b"different bytes").hexdigest()
+    kwargs = {"agent_id": agent_id, "claim": claim}
+    async with access["sessions"]() as db:
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+        row = await db.scalar(
+            select(AttachmentReference).where(AttachmentReference.agent_id == agent_id)
+        )
+        assert row is not None
+        await catalog.bind_integrity(db, row, version=row.version, digest=accepted, size=13)
+        await db.commit()
+        await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=modified, **kwargs)
+        await valkey.set(route, json.dumps({**route_state, "claim_name": "moved-claim"}))
+        with pytest.raises(ProofRefused, match="binding_mismatch"):
+            await require_verified_attachment(valkey, db, digest=accepted, **kwargs)
+
+
+@pytest.mark.anyio
 async def test_scope_pagination_successor_and_live_binding_fences(access: Any) -> None:
     from sqlalchemy import update
 
@@ -629,6 +688,57 @@ async def test_registration_retires_expired_transcript_without_losing_new_refs(a
     assert response.status_code == 200
     async with access["sessions"]() as db:
         assert len(await catalog.live_rows(db, uuid.UUID(access["aid"]), THREAD)) == 1
+
+
+@pytest.mark.anyio
+async def test_registration_never_fetches_a_large_transcript_body(access: Any) -> None:
+    """#5968: a scheduled hook's thread transcript grows toward its 16 MiB cap,
+    and every lazy-mode turn registers first. Registration needs only the
+    transcript's lifetime, so Postgres must never send its body to the API.
+
+    The listener reads what each executed statement returned (the cursor's
+    result columns), so the assertion is on data that crossed the wire.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from curie_api.attachment_access import catalog
+    from curie_api.models import ThreadTranscript
+    from sqlalchemy import event
+
+    async with access["sessions"]() as db:
+        db.add(
+            ThreadTranscript(
+                agent_id=uuid.UUID(access["aid"]),
+                binding_scope=None,
+                thread_key=THREAD,
+                # About 2 MiB, a fraction of what a long-lived hook thread holds.
+                value=[{"role": "assistant", "text": "x" * 1024} for _ in range(2048)],
+                expires_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+        )
+        await db.commit()
+    fetched: list[str] = []
+
+    def record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        columns = [column[0] for column in cursor.description or ()]
+        if "thread_transcripts" in statement and "value" in columns:
+            fetched.append(statement)
+
+    sync_engine = access["engine"].sync_engine
+    event.listen(sync_engine, "after_cursor_execute", record)
+    try:
+        response = await access["client"].post(
+            INTERNAL + "/register", headers=worker(), json=registration(access["aid"])
+        )
+        async with access["sessions"]() as db:
+            live = await catalog.live_rows(db, uuid.UUID(access["aid"]), THREAD)
+    finally:
+        event.remove(sync_engine, "after_cursor_execute", record)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"appended": 1}
+    # The live transcript still keeps the new reference live.
+    assert [row.file_id for row in live] == ["FEXAMPLE1"]
+    assert fetched == [], "the transcript body was fetched to read its lifetime"
 
 
 @pytest.mark.anyio

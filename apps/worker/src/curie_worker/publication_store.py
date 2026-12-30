@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urlsplit
 
-from channel_protocol.reply import ReplyTarget
+from aci_protocol.turn import DEFAULT_IDENTITY, SLACK_KIND
+from channel_protocol.reply import ApprovalStatusUpdate, ReplyTarget
+from curie_internal.approval_status_outbox import record_approval_status
+from curie_internal.memory_rules import settle_lineage_candidates
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
@@ -17,6 +20,38 @@ from .publication_loop import PublicationWork
 from .reply_sink import CLUSTER_MESSAGE_ADAPTER, TargetRoute
 
 _SAFE_SCHEMA = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _policy_card_target(
+    *,
+    card_channel: str,
+    reply_kind: str,
+    reply_adapter: str | None,
+    reply_identity: str | None,
+) -> tuple[ReplyTarget, TargetRoute]:
+    """Where a card on its route's fixed Slack channel posts (ADR 0177, #5542).
+
+    The kernel's rule (``kernel/approval.py`` ``_pause_for_approval``) for a
+    card that is not in the requesting channel: it posts top level in a fixed
+    policy channel, so it belongs to no conversation, mints its own ref, and
+    has no endpoint. A Slack reply lends its bot identity, selected as
+    ``binding.binding_adapter_for_handle`` does (the relay's stored identity,
+    else the default); any other reply kind gets the worker's default Slack
+    identity. It does no lookups and has no refusal of its own, so the only
+    failures are model validation of values the API already validated. A
+    failure here happens after the claim committed.
+    """
+
+    if reply_kind != SLACK_KIND:
+        adapter = None
+    elif reply_adapter == CLUSTER_MESSAGE_ADAPTER:
+        adapter = reply_identity or DEFAULT_IDENTITY
+    else:
+        adapter = reply_adapter
+    return (
+        ReplyTarget(kind=SLACK_KIND, address=card_channel, conversation_id=None, reply_ref=None),
+        TargetRoute(endpoint=None, adapter=adapter),
+    )
 
 
 class PublicationStoreError(RuntimeError):
@@ -63,6 +98,7 @@ class PublicationCleanupWork:
 
     publication_id: uuid.UUID
     version: int
+    conflict_merge: bool
 
 
 class PostgresPublicationStore:
@@ -87,6 +123,7 @@ class PostgresPublicationStore:
         if result_max_attempts <= 0 or reconcile_max_attempts <= 0:
             raise ValueError("publication attempt limits must be positive")
         self._engine = engine
+        self._schema = schema
         self._table = f'"{schema}".publications'
         self._requests = f'"{schema}".execution_requests'
         self._approvals = f'"{schema}".approvals'
@@ -108,10 +145,11 @@ class PostgresPublicationStore:
             f"""
             SELECT p.id, p.approval_id, p.reply_kind, p.reply_channel,
                    p.reply_placeholder, p.reply_endpoint, p.reply_adapter,
+                   p.reply_identity,
                    p.approval_card_delivery_attempts,
                    p.approval_card_version,
                    p.approval_card_delivery_started_at,
-                   a.conversation_id, a.summary, a.author
+                   a.conversation_id, a.summary, a.author, a.card_channel
               FROM {self._table} p
               JOIN {self._approvals} a ON a.id = p.approval_id
              WHERE (
@@ -176,24 +214,37 @@ class PostgresPublicationStore:
             publication_id = uuid.UUID(str(row["id"]))
             version = int(updated["approval_card_version"])
             self._card_versions[publication_id] = version
+        card_channel = row["card_channel"]
+        if card_channel is not None and str(card_channel) != str(row["reply_channel"]):
+            target, route = _policy_card_target(
+                card_channel=str(card_channel),
+                reply_kind=str(row["reply_kind"]),
+                reply_adapter=row["reply_adapter"],
+                reply_identity=row["reply_identity"],
+            )
+        else:
+            target = ReplyTarget(
+                kind=str(row["reply_kind"]),
+                address=str(row["reply_channel"]),
+                conversation_id=str(row["conversation_id"]),
+                # The cluster-message relay addresses its session bucket by the
+                # stored ref, and email deliveries keep their per-delivery
+                # reply handle; Slack posts a fresh card message.
+                reply_ref=(
+                    row["reply_placeholder"]
+                    if row["reply_adapter"] == CLUSTER_MESSAGE_ADAPTER
+                    or row["reply_kind"] == "email"
+                    else None
+                ),
+            )
+            route = TargetRoute(endpoint=row["reply_endpoint"], adapter=row["reply_adapter"])
         return PublicationCardWork(
             publication_id=publication_id,
             approval_id=uuid.UUID(str(row["approval_id"])),
             summary=str(row["summary"]),
             requested_by=str(row["author"]),
-            target=ReplyTarget(
-                kind=str(row["reply_kind"]),
-                address=str(row["reply_channel"]),
-                conversation_id=str(row["conversation_id"]),
-                # The cluster-message relay addresses its session bucket by the
-                # stored ref; every other route posts a fresh card message.
-                reply_ref=(
-                    row["reply_placeholder"]
-                    if row["reply_adapter"] == CLUSTER_MESSAGE_ADAPTER
-                    else None
-                ),
-            ),
-            route=TargetRoute(endpoint=row["reply_endpoint"], adapter=row["reply_adapter"]),
+            target=target,
+            route=route,
             attempt=int(updated["approval_card_delivery_attempts"]),
             version=version,
         )
@@ -324,7 +375,7 @@ class PostgresPublicationStore:
                 raise PublicationStoreError("publication card retry acknowledgement was lost")
             self._card_versions.pop(publication_id, None)
             if bool(row["terminal"]) and str(row["status"]) == "failed":
-                await connection.execute(
+                expired = await connection.execute(
                     text(
                         f"""
                         UPDATE {self._approvals}
@@ -336,17 +387,33 @@ class PostgresPublicationStore:
                     ),
                     {"approval_id": row["approval_id"]},
                 )
+                if expired.rowcount == 1:
+                    # The expiry's owed reply wire 1.6 update, in the same
+                    # transaction (ADR 0309).
+                    approval_id = uuid.UUID(str(row["approval_id"]))
+                    await record_approval_status(
+                        connection,
+                        approval_id,
+                        payload_for=lambda sequence: ApprovalStatusUpdate(
+                            approval_id=str(approval_id),
+                            approval_state="expired",
+                            sequence=sequence,
+                        ).model_dump(mode="json"),
+                        schema=self._schema,
+                    )
 
     async def claim_next(self, *, exclude: Collection[uuid.UUID] = ()) -> PublicationWork | None:
         statement = text(
             f"""
             SELECT p.id, p.approval_id, p.repo_full_name, p.status, p.version,
                    p.lineage_id, p.revision_number, p.expected_prior_head,
-                   p.base_sha, p.patch_bytes, p.changed_paths, p.title, p.body,
+                   p.adoptable_revision_ids, p.publication_mode, p.expected_merge_sha,
+                   p.base_sha, p.patch_bytes,
+                   p.changed_paths, p.title, p.body,
                    p.reply_kind, p.reply_channel, p.reply_placeholder,
                    p.reply_endpoint, p.reply_adapter,
                    l.version AS lineage_version, l.branch, l.pr_number,
-                   l.pr_url, l.head_sha,
+                   l.pr_url, l.head_sha, l.base_sha AS lineage_base_sha,
                    a.conversation_id,
                    (
                      p.execution_request_id IS NULL
@@ -452,6 +519,9 @@ class PostgresPublicationStore:
                 else None
             ),
             base_sha=str(row["base_sha"]),
+            publication_mode=row["publication_mode"],
+            expected_merge_sha=row["expected_merge_sha"],
+            lineage_base_sha=row["lineage_base_sha"],
             patch=patch,
             changed_paths=tuple(str(path) for path in paths),
             title=str(row["title"]),
@@ -468,9 +538,44 @@ class PostgresPublicationStore:
             ),
             version=version,
             lease_owner=self._lease_owner,
+            adoptable_revision_ids=tuple(
+                uuid.UUID(str(revision)) for revision in row["adoptable_revision_ids"]
+            ),
             owner_running=bool(row["owner_running"]),
             branch_prefix=(str(row["branch_prefix"]) if row["branch_prefix"] is not None else None),
         )
+
+    async def record_expected_merge_sha(
+        self, publication_id: uuid.UUID, *, version: int, commit_sha: str
+    ) -> None:
+        """Commit the prepared SHA and release this lease before any push can start."""
+
+        if re.fullmatch(r"[0-9a-f]{40,64}", commit_sha) is None:
+            raise PublicationStoreError("prepared merge SHA is invalid")
+        async with self._engine.begin() as connection:
+            recorded = await connection.scalar(
+                text(
+                    f"""
+                    UPDATE {self._table}
+                       SET expected_merge_sha = :sha, version = version + 1,
+                           lease_owner = NULL, lease_expires_at = NULL, updated_at = now()
+                     WHERE id = :id AND version = :version AND lease_owner = :owner
+                       AND lease_expires_at > now() AND status IN ('launching', 'running')
+                       AND publication_mode = 'base_conflict_merge' AND expected_merge_sha IS NULL
+                       AND :sha <> base_sha AND :sha <> expected_prior_head
+                 RETURNING version
+                    """
+                ),
+                {
+                    "id": publication_id,
+                    "version": version,
+                    "owner": self._lease_owner,
+                    "sha": commit_sha,
+                },
+            )
+        if recorded is None:
+            raise PublicationStoreError("prepared merge publication CAS was lost")
+        self._versions.pop(publication_id, None)
 
     async def is_terminal(self, publication_id: uuid.UUID) -> bool:
         async with self._engine.connect() as connection:
@@ -511,6 +616,7 @@ class PostgresPublicationStore:
         expected_publication_version: int,
         lease_owner: str,
         first_parent_sha: str | None,
+        second_parent_sha: str | None = None,
     ) -> None:
         """Persist exact terminal GitHub facts, accepting an identical replay."""
 
@@ -559,8 +665,23 @@ class PostgresPublicationStore:
             "expected_publication_version": expected_publication_version,
             "lease_owner": lease_owner,
             "first_parent_sha": first_parent_sha,
+            "second_parent_sha": second_parent_sha,
         }
         async with self._engine.begin() as connection:
+            # The owning agent row first, the order agent deletion takes, so the
+            # rule settlement below never deadlocks with it
+            # (curie_internal.memory_rules lock order).
+            await connection.execute(
+                text(
+                    f"""
+                    SELECT a.id FROM "{self._schema}".agents a
+                      JOIN {self._lineages} l ON l.agent_id = a.id
+                     WHERE l.id = :lineage_id
+                       FOR KEY SHARE OF a
+                    """
+                ),
+                parameters,
+            )
             publication = (
                 await connection.execute(
                     text(
@@ -572,6 +693,19 @@ class PostgresPublicationStore:
                            AND lease_owner = :lease_owner
                            AND lease_expires_at > now()
                            AND status IN ('approved', 'launching', 'running')
+                           AND (
+                             (publication_mode IS NULL AND CAST(:second_parent_sha AS text) IS NULL)
+                             OR
+                             (publication_mode = 'base_conflict_merge'
+                              AND expected_prior_head = :expected_stored_head
+                              AND (
+                                (:head_sha = expected_prior_head
+                                 AND CAST(:second_parent_sha AS text) IS NULL)
+                                OR (:head_sha <> expected_prior_head
+                                    AND expected_merge_sha = :head_sha
+                                    AND base_sha = :second_parent_sha)
+                              ))
+                           )
                          FOR UPDATE
                         """
                     ),
@@ -622,6 +756,12 @@ class PostgresPublicationStore:
                 )
             ).scalar_one_or_none()
             if updated is not None:
+                # Same transaction as the terminal write (ADR 0287 decision 5,
+                # #5796): the merge promotes the lineage's newest rule
+                # candidate, a close discards them. A replay never reaches here.
+                await settle_lineage_candidates(
+                    connection, lineage_id=lineage_id, terminal_state=state, schema=self._schema
+                )
                 return
             current = (
                 (
@@ -945,7 +1085,7 @@ class PostgresPublicationStore:
                     await connection.execute(
                         text(
                             f"""
-                        SELECT id, resource_cleanup_version
+                        SELECT id, resource_cleanup_version, publication_mode
                           FROM {self._table}
                          WHERE status IN ('succeeded', 'failed')
                            AND patch_bytes IS NULL
@@ -994,7 +1134,11 @@ class PostgresPublicationStore:
                 raise PublicationStoreError("publication cleanup claim CAS was lost")
         version = int(updated)
         self._cleanup_versions[publication_id] = version
-        return PublicationCleanupWork(publication_id=publication_id, version=version)
+        return PublicationCleanupWork(
+            publication_id=publication_id,
+            version=version,
+            conflict_merge=row["publication_mode"] == "base_conflict_merge",
+        )
 
     async def mark_cleanup_completed(self, publication_id: uuid.UUID) -> None:
         """Acknowledge cleanup only after every deterministic resource is absent."""

@@ -46,6 +46,44 @@ pub(crate) enum LocalHookAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read or rotate the targetless wake key for one named webhook.
+    #[command(
+        subcommand_precedence_over_arg = true,
+        subcommand_negates_reqs = true,
+        override_usage = "curie local hook wake-key [OPTIONS] <AGENT> <NAME>\n       curie local hook wake-key rotate [OPTIONS] <AGENT> <NAME>"
+    )]
+    WakeKey {
+        #[command(subcommand)]
+        command: Option<LocalWakeKeyCommand>,
+        /// Agent name or id.
+        agent: Option<String>,
+        /// Trigger name on the in-force bundle.
+        name: Option<String>,
+        #[arg(
+            long,
+            default_value = message::DEFAULT_LOCAL_API_URL,
+            env = "CURIE_API_URL",
+            global = true
+        )]
+        api_url: String,
+        #[arg(long, default_value = message::DEFAULT_API_KEY, env = "CURIE_API_KEY", hide_env_values = true, value_parser = message::api_key_or_default, global = true)]
+        api_key: String,
+        /// Print the route and the word redacted, and exit without making a request.
+        #[arg(long, global = true)]
+        dry_run: bool,
+    },
+}
+
+/// `local hook wake-key rotate`.
+#[derive(Subcommand)]
+pub(crate) enum LocalWakeKeyCommand {
+    /// Rotate the wake key. The new secret is not printed.
+    Rotate {
+        /// Agent name or id.
+        agent: String,
+        /// Trigger name on the in-force bundle.
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -72,7 +110,7 @@ pub(crate) enum LocalAction {
         #[command(subcommand)]
         action: LocalConsoleAction,
     },
-    /// Bring the dev stack up (`core` with `--minimal`, else `full`) and print URLs. Add `--slack` for the optional dispatcher.
+    /// Bring the dev stack up (`core` + `ui` by default; `--minimal` omits `ui`; `--observability` adds ClickHouse/Langfuse/OTel) and print URLs. Add `--slack` for the optional dispatcher.
     ///
     /// Model parity with `curie skill up`: `local up` runs the real model when a
     /// model credential is present in the shell, and the offline fake model
@@ -92,9 +130,12 @@ pub(crate) enum LocalAction {
         /// Print the docker compose command and exit without executing.
         #[arg(long)]
         dry_run: bool,
-        /// Bring up only the 7 core services (skip Langfuse/ClickHouse/OTel/UI).
+        /// Omit the web console (`ui` profile). Combines with `--observability`.
         #[arg(long)]
         minimal: bool,
+        /// Also start the optional observability stack (ClickHouse, Langfuse, and OTel Collector).
+        #[arg(long)]
+        observability: bool,
         /// Model id, forwarded as CURIE_MODEL. Omit for the SDK default.
         /// Setting it makes token usage attributable in Langfuse traces.
         #[arg(long, conflicts_with = "local_model")]
@@ -168,9 +209,12 @@ pub(crate) enum LocalAction {
         /// Print the docker compose command and exit without executing.
         #[arg(long)]
         dry_run: bool,
-        /// Match how `local up` brought the stack up (core-only vs full).
+        /// Match how `local up` brought the stack up (--minimal omits UI).
         #[arg(long)]
         minimal: bool,
+        /// Match how `local up` brought the stack up (--observability, if used).
+        #[arg(long)]
+        observability: bool,
         /// Model id, forwarded as CURIE_MODEL. Omit for the SDK default.
         /// Match the explicit model used by `local up`.
         #[arg(long, conflicts_with = "local_model")]
@@ -234,9 +278,12 @@ pub(crate) enum LocalAction {
         /// Clear Slack from the local stack instead of connecting it.
         #[arg(long)]
         disconnect: bool,
-        /// The stack runs only the 7 core services (skip Langfuse/ClickHouse/OTel/UI). Must match how `local up` brought it up.
+        /// The stack omits the web console (`ui` profile). Must match how `local up` brought it up.
         #[arg(long)]
         minimal: bool,
+        /// The stack runs with the optional observability stack (ClickHouse/Langfuse/OTel). Must match how `local up` brought it up.
+        #[arg(long)]
+        observability: bool,
         /// Match the explicit model used by `local up`. Defaults from CURIE_MODEL.
         #[arg(long, env = "CURIE_MODEL")]
         model: Option<String>,
@@ -526,6 +573,11 @@ pub(crate) enum LocalAction {
         #[command(subcommand)]
         verb: RemediationQualificationCommand<LocalObservabilityConn>,
     },
+    /// Co-worker teams administration (`POST /coworker-teams/backfill`, ADR 0307).
+    CoworkerTeams {
+        #[command(subcommand)]
+        verb: CoworkerTeamsCommand<LocalObservabilityConn>,
+    },
     /// The human-in-the-loop plane: list and resolve pending approval records,
     /// and view or set the tools whose calls require approval. Which channel an
     /// approval posts to, and who may resolve it, come from the agent's approval
@@ -552,6 +604,11 @@ pub(crate) enum LocalAction {
         /// Optional note recorded with the resolution (with --resolve).
         #[arg(long)]
         note: Option<String>,
+        /// The source revision you verified against the source document (with
+        /// --resolve). Required to approve an approval whose signed preparation
+        /// flags AI-transcribed content; it must equal the revision shown by --list.
+        #[arg(long, value_name = "REVISION")]
+        source_revision: Option<String>,
         /// Administratively mint a reusable, subject-bound operator principal.
         /// The token is delivered once; export it as
         /// CURIE_APPROVAL_PRINCIPAL_TOKEN before resolving.
@@ -591,6 +648,10 @@ pub(crate) enum LocalAction {
         clear_routes: bool,
         #[command(flatten)]
         recovery: ApprovalRecoveryArgs,
+        #[command(flatten)]
+        routes_version: ApprovalRoutesVersionArgs,
+        #[command(flatten)]
+        requester: RequesterIdentityArgs,
     },
     /// Show the local observability surfaces (Curie Console + Langfuse traces/cost + API base).
     Observability {
@@ -631,7 +692,7 @@ pub(crate) enum LocalAction {
         /// Clear the thinking override back to the platform default.
         #[arg(long)]
         clear_thinking: bool,
-        /// Pin this agent's run deadline in seconds (60-10800; platform
+        /// Pin this agent's run deadline in seconds (60-43200; platform
         /// default is 1800s).
         #[arg(long)]
         execution_deadline: Option<String>,
@@ -686,6 +747,78 @@ pub(crate) enum LocalAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Read or set the Slack channel one agent's factory runs post progress to
+    /// (`PATCH /agents/{id}`, `factory_slack_channel`).
+    ///
+    /// This is its own verb, not a flag on `curie cluster factory`: that
+    /// command configures release-wide Helm intake, has no API connection and
+    /// no agent argument, so a per-agent setting there would be ambiguous.
+    ///
+    /// With no destination flag this inspects. The agent must already hold exactly
+    /// one Slack binding with an identity for the channel; add it first with
+    /// `curie local surfaces <agent> --add slack=<CHANNEL_ID>` (when another
+    /// agent already holds the default Slack identity on that channel, add it
+    /// under a free declared identity with `--adapter <identity>`), or, when
+    /// the channel is bound under several identities, remove the extra with
+    /// `curie local surfaces <agent> --remove slack=<CHANNEL_ID> --adapter
+    /// <identity>`. Binding it is a separate decision because it also makes
+    /// the agent answer there.
+    ///
+    /// `--no-slack-channel` clears the configured progress channel: the
+    /// progress lane stops rooting runs there and stops replying and editing
+    /// cards in the threads it already rooted. A thread that a Slack kickoff
+    /// started keeps its own progress either way.
+    FactoryProgress {
+        /// Agent name or id.
+        agent: String,
+        /// Post progress to this Slack channel id (public C..., private G...).
+        #[arg(
+            long,
+            value_name = "CHANNEL_ID",
+            group = "factory_progress_destination"
+        )]
+        slack_channel: Option<String>,
+        /// Clear the configured progress channel.
+        #[arg(long, group = "factory_progress_destination")]
+        no_slack_channel: bool,
+        /// Use this workspace-public Slack channel for run progress and steering. This clears the previous progress channel.
+        #[arg(
+            long,
+            value_name = "CHANNEL_ID",
+            group = "factory_progress_destination"
+        )]
+        public_slack_channel: Option<String>,
+        /// Clear the workspace-public run channel.
+        #[arg(long, group = "factory_progress_destination")]
+        no_public_slack_channel: bool,
+        #[arg(long, default_value = "http://localhost:28000", env = "CURIE_API_URL")]
+        api_url: String,
+        #[arg(long, default_value = "curie-dev-key", env = "CURIE_API_KEY", hide_env_values = true, value_parser = message::api_key_or_default)]
+        api_key: String,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Read or change one factory's autonomy policy
+    /// (`/agents/{id}/factory-autonomy`, ADR 0299).
+    ///
+    /// With no change flag this reads: the factory default, each enrolled CI
+    /// workflow with its effective level and whether it is inherited or an
+    /// explicit override, who changed each and when, and what every level
+    /// means. Each write is a compare-and-set on the policy version; a stale
+    /// write changes nothing, prints the current version and value and the
+    /// command to retry, and exits 5. `--dry-run` reads the policy and prints
+    /// the request it would send without writing.
+    FactoryAutonomy {
+        #[command(flatten)]
+        change: FactoryAutonomyArgs,
+        #[arg(long, default_value = "http://localhost:28000", env = "CURIE_API_URL")]
+        api_url: String,
+        #[arg(long, default_value = "curie-dev-key", env = "CURIE_API_KEY", hide_env_values = true, value_parser = message::api_key_or_default)]
+        api_key: String,
+        /// Read the policy and print the request without writing.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// List, add, or remove an agent's surfaces
     /// (`/agents/{id}/channels`).
     ///
@@ -707,7 +840,7 @@ pub(crate) enum LocalAction {
         #[arg(long)]
         adapter: Option<String>,
         /// The label that starts factory work through the added tracker
-        /// surface (github, gitlab or jira), so two agents can share one
+        /// surface (github, gitlab, jira or linear), so two agents can share one
         /// location. Without it the surface serves the configured tracker
         /// label. Set only when a surface is added.
         #[arg(long, value_name = "LABEL", requires = "add")]

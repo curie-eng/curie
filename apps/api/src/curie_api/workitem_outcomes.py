@@ -4,16 +4,17 @@ The single home of outcome semantics: ``derive_outcome`` is the only place an
 outcome ``state`` and ``actionable_cause`` are computed, and the CLI and the
 console render those strings verbatim. The module reads canonical WorkItem,
 ExecutionRequest, publication-lineage, Publication, Approval, factory status
-comment and execution phase report rows; it writes nothing and adds no store.
+comment, execution phase report and maintenance event rows.
 The title and progress strip come from the status comment rows and the phase
-reports through ``factory_progress.phase_view``, the same derivation the
-GitHub status card uses (#4102).
+reports through ``curie_internal.factory_phase_view.phase_view``, the same
+derivation the GitHub status card uses (#4102).
 
 Output is an allowlist: every view is built from explicit fields below, never
 from an ORM row, so a runtime-owner token, a reply transport address, a patch,
 a publication body/error or an approval summary cannot reach an operator even
 when a new column is added later. CI is observed live on the detail route
-only and never persisted; any failure to observe is ``unavailable`` with a
+only; bounded recovery stores separate item-level proof. Any failed live read is
+``unavailable`` with a
 fixed reason code that never carries a response body, header, URL or token.
 """
 
@@ -23,8 +24,11 @@ import re
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Literal, cast
 
+from curie_internal.factory_cause import cause_text
+from curie_internal.factory_phase_view import phase_view
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,10 +36,22 @@ from curie_api.forges.errors import ForgeError
 from curie_api.forges.hosts import issue_url as tracker_issue_url
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.types import RepositoryRef, RollupState
+from curie_api.schemas.factory_decisions import (
+    FactoryDecisionActorOut,
+    FactoryDecisionEffectiveOut,
+    FactoryDecisionLevelOut,
+    FactoryDecisionOutcomeOut,
+    FactoryDecisionRepositoryOut,
+    FactoryDecisionWorkflowOut,
+    WorkItemDecisionOut,
+)
 from curie_api.schemas.workitems import (
+    ResourceGateOut,
+    WorkItemCiObservationOut,
     WorkItemCiOut,
     WorkItemCiState,
     WorkItemCorrectnessOut,
+    WorkItemMaintenanceEventOut,
     WorkItemOutcomeOut,
     WorkItemOutcomeState,
     WorkItemProgressOut,
@@ -45,20 +61,37 @@ from curie_api.schemas.workitems import (
     WorkItemRequestOut,
     WorkItemStageOut,
     WorkItemTrackerOut,
+    WorkItemWorkTypeOut,
 )
 
+from . import factory_decisions, memory_rules_admission
 from .config import Settings
-from .factory_notices import start_failed_sentence
-from .factory_progress import phase_view
+from .factory_autonomy import AutonomyLevel
+from .factory_autonomy_levels import LEVELS
+from .factory_notices import (
+    is_waiting_on_answers,
+    outstanding_question_rounds,
+    questions_asked_completion,
+    start_failed_sentence,
+)
+from .factory_progress import VERIFICATION_PREFLIGHT_PHASE
+from .factory_retry_policy import RetrySafety, condition_text
 from .models import (
     Approval,
+    CoworkerWorkType,
     ExecutionRequest,
     ExecutionRequestPhaseReport,
+    FactoryCiObservation,
+    FactoryMaintenanceEvent,
+    FactoryScheduledItem,
     FactoryStatusComment,
     Publication,
     ThreadPublicationLineage,
     WorkItem,
 )
+from .personal_execution import mode_of
+from .requester_instruction_admission import evidence, metadata
+from .workitems.lifecycle import AUTOMATIC_RETRY_LIMIT
 
 OBJECTIVE_LIMIT = 512
 _SHA = re.compile(r"[0-9a-fA-F]{7,64}")
@@ -94,6 +127,80 @@ def _previous_start_failure(req: ExecutionRequest) -> str:
     return f"; previous start failure: {detail}" if detail else ""
 
 
+# Curie writes lineage.updated_at when it observes the merge, which can be
+# after GitHub has already closed the issue. The close counts when it is
+# within ten minutes before or after that observation.
+_OBSERVED_MERGE_CLOSE_TOLERANCE = timedelta(minutes=10)
+
+
+def _utc(value: datetime) -> datetime:
+    """Read a stamp as UTC.
+
+    The lineage stores the time Curie observed the merge without a time zone.
+    The request and the issue close store a time zone. Both clocks are UTC.
+    """
+
+    if value.tzinfo is None or value.utcoffset() is None:
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
+
+
+def _close_matches_observed_merge(
+    cancelled_at: datetime | None, observed_at: datetime | None
+) -> bool:
+    """Whether the close is the one Curie ties to an observed merge.
+
+    ``observed_at`` is the lineage's ``updated_at``, written when Curie records
+    the merge, not GitHub's merge time. The close counts when it is within ten
+    minutes before or after that stamp.
+    """
+
+    if cancelled_at is None or observed_at is None:
+        return False
+    cancelled = _utc(cancelled_at)
+    observed = _utc(observed_at)
+    return (
+        observed - _OBSERVED_MERGE_CLOSE_TOLERANCE
+        <= cancelled
+        <= observed + _OBSERVED_MERGE_CLOSE_TOLERANCE
+    )
+
+
+def _merged_completion(
+    req: ExecutionRequest | None,
+    lineage: ThreadPublicationLineage | None,
+    *,
+    cancelled_at: datetime | None = None,
+) -> bool:
+    """Whether this request is the run that merged its own pull request.
+
+    The stamp is the lineage's ``updated_at``, written when Curie observes the
+    merge, not when GitHub merged. A request admitted after that observation,
+    or one that finished for another cause, is a later run that still points
+    at the merged pull request. A lineage with no stamp skips the admission
+    time check. A close counts when it is within ten minutes before or after
+    the observation. A close further away does not.
+    """
+
+    if (
+        req is None
+        or lineage is None
+        or req.status != "completed"
+        or req.terminal_cause != "completed"
+        or lineage.status != "merged"
+        or lineage.pr_number is None
+    ):
+        return False
+    observed_at = lineage.updated_at
+    if observed_at is not None and (
+        req.created_at is None or _utc(req.created_at) > _utc(observed_at)
+    ):
+        return False
+    if cancelled_at is not None and not _close_matches_observed_merge(cancelled_at, observed_at):
+        return False
+    return True
+
+
 def _cause(
     state: WorkItemOutcomeState,
     req: ExecutionRequest | None,
@@ -101,6 +208,8 @@ def _cause(
     publication: Publication | None,
     approval: Approval | None,
     now: datetime,
+    *,
+    cancelled_at: datetime | None,
 ) -> str:
     if req is None:
         if state == "cancelled":
@@ -115,10 +224,14 @@ def _cause(
     if state == "cancellation_requested":
         reasons = {
             "issue_cancelled": "the issue was cancelled (label removed or issue closed)",
+            "issue_deleted": "the tracker issue no longer exists",
             "execution_deadline": (
                 f"the {_deadline_seconds(req)} s execution deadline elapsed"
             ),
             "owner_lost": "the runtime owner stopped heartbeating",
+            "enrollment_fenced": (
+                "the owner replaced or disconnected the personal Claude enrollment"
+            ),
         }
         return (
             f"cancellation requested: {cause} ({reasons.get(cause or '', 'unknown')}); "
@@ -128,8 +241,26 @@ def _cause(
         deadline = req.wait_deadline
         if deadline is None:
             raise ValueError("a waiting request has no capacity deadline")
+        if req.blocked_on is not None:
+            text = (
+                f"automatic retry blocked on {req.blocked_on}: it waits for "
+                f"{condition_text(req.blocked_on)}"
+            )
+            if now >= deadline:
+                return (
+                    f"{text}; the waiting deadline elapsed at {_iso(deadline)} "
+                    "and expiry is pending the reconciler"
+                )
+            return f"{text}; waiting deadline {_iso(deadline)}"
+        if req.retry_of_request_id is not None and now < req.dispatch_due:
+            return (
+                f"automatic retry scheduled for {_iso(req.dispatch_due)}; "
+                f"waiting deadline {_iso(deadline)}"
+            )
         text = "waiting for sandbox capacity"
-        if req.capacity_deferrals:
+        if req.last_deferral_reason == "admission_unavailable":
+            text = "waiting for sandbox admission observations"
+        elif req.capacity_deferrals:
             text += (
                 f"; deferred {req.capacity_deferrals} time(s) for capacity, "
                 f"last reason: {req.last_deferral_reason or 'unknown'}"
@@ -149,15 +280,24 @@ def _cause(
     if state == "cancelled":
         if cause == "lineage_closed":
             text = "cancelled: the pull request closed before this revision could start"
+        elif cause == "issue_deleted":
+            text = "cancelled: the tracker issue no longer exists"
         else:
             text = "cancelled: the issue label was removed or the issue was closed"
         if lineage is not None and lineage.pr_number is not None:
             text += f"; pull request #{lineage.pr_number} is retained"
         return text
     if state == "expired":
+        # The state shape check keeps blocked_on on every retry_condition_expired row.
+        if cause == "retry_condition_expired" and req.blocked_on is not None:
+            return (
+                f"expired: retry_condition_expired, the automatic retry was still blocked on "
+                f"{req.blocked_on} ({condition_text(req.blocked_on)}) when its waiting "
+                f"deadline {_iso(req.wait_deadline)} elapsed"
+            )
         if cause == "capacity_wait_expired":
             return (
-                "expired: capacity_wait_expired, no sandbox capacity before the "
+                "expired: capacity_wait_expired, sandbox admission did not complete before the "
                 "waiting deadline"
             ) + _previous_start_failure(req)
         return (
@@ -173,7 +313,10 @@ def _cause(
                 + _previous_start_failure(req)
             )
         text = f"failed: {cause}"
-        if cause == "deadline_halted":
+        if cause in {"enrollment_fenced", "authentication_required", "maintenance_refused"}:
+            guidance = cause_text(cause)
+            text += f". {guidance[:1].upper()}{guidance[1:]}"
+        elif cause == "deadline_halted":
             text += (
                 "; the run hit the delivery budget, raise "
                 "worker.deliveryBudgetSeconds if the work needs longer"
@@ -202,10 +345,10 @@ def _cause(
         )
     if state == "published":
         assert lineage is not None
-        return (
-            f"pull request #{lineage.pr_number} opened; CI and review are the "
-            "next signals"
-        )
+        if _merged_completion(req, lineage, cancelled_at=cancelled_at):
+            closed = " and closed the issue" if cancelled_at is not None else ""
+            return f"completed: pull request #{lineage.pr_number} merged{closed}"
+        return f"pull request #{lineage.pr_number} opened; CI and review are the next signals"
     # completed_unpublished
     if publication is None:
         return "execution completed without a publication"
@@ -245,8 +388,15 @@ def derive_outcome(
     now: datetime,
     *,
     issue_url: str,
+    observation: FactoryCiObservation | None = None,
+    memory_rule_numbers: Sequence[int] = (),
+    question_round_outstanding: bool = False,
 ) -> WorkItemOutcomeOut:
-    """Derive one operator view. Pure: no I/O. ``ci`` is left null."""
+    """Derive one operator view. Pure: no I/O. ``ci`` is left null.
+
+    ``memory_rule_numbers`` are the WorkItem's pinned learned rule numbers,
+    read from its snapshot by the caller.
+    """
 
     ordered = sorted(requests, key=lambda r: r.sequence)
     req = _current_request(ordered)
@@ -279,7 +429,10 @@ def derive_outcome(
         state = "completed_unpublished"
     elif req.status == "running":
         state = "running"
-    elif req.status == "cancelled" or item.cancelled_at is not None:
+    elif req.status == "cancelled" or (
+        item.cancelled_at is not None
+        and not _merged_completion(req, lineage, cancelled_at=item.cancelled_at)
+    ):
         state = "cancelled"
     elif req.status == "expired":
         state = "expired"
@@ -293,6 +446,20 @@ def derive_outcome(
         state = "published"
     else:
         state = "completed_unpublished"
+
+    observed_completion = (
+        observation is not None
+        and observation.status == "completed"
+        and req is not None
+        and observation.request_id == req.id
+        and item.cancelled_at is None
+        and lineage is not None
+        and lineage.status == "open"
+        and observation.lineage_id == lineage.id
+        and observation.head_sha == lineage.head_sha
+    )
+    if observed_completion:
+        state = "published"
 
     snapshot = next(
         (
@@ -311,9 +478,22 @@ def derive_outcome(
         if lineage is not None and lineage.pr_number is not None
         else None
     )
+    latest_req = ordered[-1] if ordered else None
+    waiting_on_people = (
+        latest_req is not None
+        and state not in {"cancelled", "failed", "expired"}
+        and is_waiting_on_answers(
+            latest_req.status,
+            latest_req.terminal_cause,
+            item.cancelled_at,
+            round_outstanding=question_round_outstanding,
+        )
+    )
     return WorkItemOutcomeOut(
         id=item.id,
         agent_id=item.agent_id,
+        origin="selected" if item.trigger_label is not None else "unknown",
+        origin_workflow_id=None,
         tracker=WorkItemTrackerOut(
             kind=item.tracker_kind,
             host=item.tracker_host,
@@ -332,7 +512,19 @@ def derive_outcome(
         created_at=item.created_at,
         updated_at=item.updated_at,
         state=state,
-        actionable_cause=_cause(state, req, lineage, publication, approval, now),
+        actionable_cause=(
+            "ci_observed_after_run"
+            if observed_completion
+            else _cause(
+                state,
+                req,
+                lineage,
+                publication,
+                approval,
+                now,
+                cancelled_at=item.cancelled_at,
+            )
+        ),
         objective=objective[:OBJECTIVE_LIMIT] if objective is not None else None,
         objective_truncated=truncated,
         requester=snapshot.requester if snapshot is not None else None,
@@ -348,7 +540,31 @@ def derive_outcome(
         ),
         correctness=WorkItemCorrectnessOut(),
         ci=None,
+        ci_observation=(
+            WorkItemCiObservationOut(
+                status=cast(
+                    Literal["observing", "completed", "expired", "invalidated"], observation.status
+                ),
+                head_sha=observation.head_sha,
+                reason=observation.reason,
+                created_at=observation.created_at,
+                expires_at=observation.expires_at,
+                observed_at=observation.observed_at,
+            )
+            if observation is not None
+            else None
+        ),
         requests=[_request_view(r) for r in ordered],
+        tenant_id=item.tenant_id,
+        model_auth_mode=mode_of(item.model_auth_mode),
+        owner_principal_id=item.owner_principal_id,
+        enrollment_generation=item.enrollment_generation,
+        requester_principal_id=item.requester_principal_id,
+        coding_instructions=metadata(item),
+        memory_rules=memory_rules_admission.metadata(item, memory_rule_numbers),
+        automatic_retries_used=item.automatic_retries_used,
+        automatic_retry_limit=AUTOMATIC_RETRY_LIMIT,
+        waiting_on_people=waiting_on_people,
     )
 
 
@@ -389,6 +605,34 @@ def _request_view(req: ExecutionRequest) -> WorkItemRequestOut:
         capacity_deferrals=req.capacity_deferrals,
         last_deferral_reason=req.last_deferral_reason,
         last_start_failure_detail=req.last_start_failure_detail,
+        tenant_id=req.tenant_id,
+        model_auth_mode=mode_of(req.model_auth_mode),
+        owner_principal_id=req.owner_principal_id,
+        enrollment_generation=req.enrollment_generation,
+        coding_instructions_selection_id=req.coding_instructions_selection_id,
+        coding_instructions_evidence=evidence(req.coding_instructions_evidence),
+        memory_rules_evidence=memory_rules_admission.evidence(req.memory_rules_evidence),
+        retry_of_request_id=req.retry_of_request_id,
+        retry_kind=(
+            "owner_loss"
+            if req.owner_lost_retry
+            else "failure"
+            if req.retry_of_request_id is not None
+            else None
+        ),
+        dispatch_not_before=req.dispatch_due,
+        blocked_on=req.blocked_on,
+        resource_gate=(
+            None
+            if req.resource_gate is None
+            else ResourceGateOut.model_validate(
+                {
+                    key: req.resource_gate.get(key)
+                    for key in ("condition", "dimension", "volume", "failed_limit")
+                }
+            )
+        ),
+        retry_safety=cast(RetrySafety | None, req.retry_safety),
     )
 
 
@@ -423,6 +667,23 @@ async def _views(
         return []
     now = (await session.execute(select(func.now()))).scalar_one()
     ids = [item.id for item in items]
+    scheduled: dict[uuid.UUID, FactoryScheduledItem] = {}
+    for scheduled_row in (
+        await session.scalars(
+            select(FactoryScheduledItem).where(FactoryScheduledItem.work_item_id.in_(ids))
+        )
+    ).all():
+        assert scheduled_row.work_item_id is not None
+        scheduled[scheduled_row.work_item_id] = scheduled_row
+    work_type_rows: dict[uuid.UUID, CoworkerWorkType] = {}
+    work_type_ids = {item.work_type_id for item in items if item.work_type_id is not None}
+    if work_type_ids:
+        for loaded in (
+            await session.scalars(
+                select(CoworkerWorkType).where(CoworkerWorkType.id.in_(work_type_ids))
+            )
+        ).all():
+            work_type_rows[loaded.id] = loaded
     requests: dict[uuid.UUID, list[ExecutionRequest]] = defaultdict(list)
     for req in (
         await session.scalars(
@@ -534,6 +795,43 @@ async def _views(
         ).all():
             reports[report.execution_request_id].append(report)
 
+    observations = {
+        row.request_id: row
+        for row in (
+            await session.scalars(
+                select(FactoryCiObservation).where(FactoryCiObservation.work_item_id.in_(ids))
+            )
+        ).all()
+    }
+    maintenance: dict[uuid.UUID, list[WorkItemMaintenanceEventOut]] = defaultdict(list)
+    for event in await session.scalars(
+        select(FactoryMaintenanceEvent)
+        .where(FactoryMaintenanceEvent.work_item_id.in_(ids))
+        .order_by(FactoryMaintenanceEvent.id)
+    ):
+        maintenance[event.work_item_id].append(
+            WorkItemMaintenanceEventOut(
+                id=event.id,
+                recorded_at=event.recorded_at,
+                lineage_id=event.lineage_id,
+                source_request_id=event.source_request_id,
+                repair_request_id=event.repair_request_id,
+                reason=event.reason,
+                outcome=event.outcome,
+                head_sha=event.head_sha,
+                base_ref=event.base_ref,
+                base_sha=event.base_sha,
+            )
+        )
+    pinned_rules = await memory_rules_admission.rule_numbers(session, ids)
+    question_candidates = [
+        (item.id, latest[item.id].id)
+        for item in items
+        if item.cancelled_at is None
+        and item.id in latest
+        and questions_asked_completion(latest[item.id].status, latest[item.id].terminal_cause)
+    ]
+    outstanding_rounds = await outstanding_question_rounds(session, question_candidates)
     views = []
     for item in items:
         item_requests = requests.get(item.id, [])
@@ -562,8 +860,30 @@ async def _views(
             pending_turn,
             now,
             issue_url=tracker_issue_url(settings, item.tracker_issue, item.repository),
+            observation=observations.get(current_request.id) if current_request else None,
+            memory_rule_numbers=pinned_rules.get(item.id, ()),
+            question_round_outstanding=item.id in outstanding_rounds,
         )
+        origin = scheduled.get(item.id)
+        if origin is not None:
+            view.origin = "ci_signal"
+            view.origin_workflow_id = origin.wrapper_workflow_id
+        view.team_id = item.team_id
+        view.autonomy_level_at_intake = item.autonomy_level_at_intake
+        if item.work_type_id is not None and item.work_type_source in (
+            "admitted",
+            "derived_backfill",
+        ):
+            work_type = work_type_rows.get(item.work_type_id)
+            if work_type is not None and work_type.team_id == item.team_id:
+                view.work_type = WorkItemWorkTypeOut(
+                    id=work_type.id,
+                    slug=work_type.slug,
+                    name=work_type.name,
+                    source=cast(Literal["admitted", "derived_backfill"], item.work_type_source),
+                )
         view.title = _title(comments[item.id], sequences)
+        view.maintenance_history = maintenance[item.id]
         comment_row = latest_comment.get(item.id)
         if comment_row is not None:
             req = latest[item.id]
@@ -600,7 +920,14 @@ def _progress(
     slots = view.stages if view.staged else view.phases
     return WorkItemProgressOut(
         current=view.current,
-        note=next((report.note for report in reversed(reports) if report.note), None),
+        note=next(
+            (
+                report.note
+                for report in reversed(reports)
+                if report.phase != VERIFICATION_PREFLIGHT_PHASE and report.note
+            ),
+            None,
+        ),
         stages=[
             WorkItemStageOut(
                 id=slot.id,
@@ -619,10 +946,19 @@ async def load_outcomes(
     agent_id: uuid.UUID | None,
     limit: int,
     settings: Settings,
+    tenant_id: uuid.UUID | None = None,
 ) -> tuple[list[WorkItemOutcomeOut], bool]:
-    """Newest-updated first; fetches ``limit + 1`` to report truncation."""
+    """Newest-updated first; fetches ``limit + 1`` to report truncation.
+
+    When ``tenant_id`` is set (a principal-bound console session), rows are
+    filtered in SQL by ``WorkItem.tenant_id == tenant_id`` before any limit or
+    projection runs, excluding both other tenants' items and legacy rows whose
+    ``tenant_id`` is NULL.
+    """
 
     query = select(WorkItem).order_by(WorkItem.updated_at.desc(), WorkItem.id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
     if agent_id is not None:
         query = query.where(WorkItem.agent_id == agent_id)
     items = list((await session.scalars(query.limit(limit + 1))).all())
@@ -637,14 +973,87 @@ async def load_outcome(
     *,
     agent_id: uuid.UUID | None,
     settings: Settings,
+    tenant_id: uuid.UUID | None = None,
+    include_decision: bool = True,
 ) -> tuple[WorkItemOutcomeOut, WorkItem, ThreadPublicationLineage | None] | None:
-    """None when missing OR scoped to another agent, so both 404 identically."""
+    """None when missing, scoped to another agent, or outside ``tenant_id``, so
+    all three 404 identically without loading or projecting any related rows.
 
-    item = await session.get(WorkItem, work_item_id)
-    if item is None or (agent_id is not None and item.agent_id != agent_id):
+    ``tenant_id`` is the tenant of a principal-bound console session, or None
+    for the platform key and login-code console sessions. Filtering in SQL on
+    ``WorkItem.tenant_id == tenant_id`` excludes both foreign-tenant rows and
+    legacy ``tenant_id IS NULL`` rows before ``_views`` or decision reads run.
+    """
+
+    query = select(WorkItem).where(WorkItem.id == work_item_id)
+    if tenant_id is not None:
+        query = query.where(WorkItem.tenant_id == tenant_id)
+    if agent_id is not None:
+        query = query.where(WorkItem.agent_id == agent_id)
+    item = await session.scalar(query)
+    if item is None:
         return None
     ((view, lineage),) = await _views(session, [item], settings)
+    if include_decision:
+        found = await factory_decisions.decision_view(session, item.id)
+        view.decision = None if found is None else decision_out(found, view.tracker.url)
     return view, item, lineage
+
+
+def _level_out(level: AutonomyLevel) -> FactoryDecisionLevelOut:
+    described = LEVELS[level]
+    return FactoryDecisionLevelOut(
+        level=int(level), name=described.name, permits=described.description
+    )
+
+
+def decision_out(view: factory_decisions.DecisionView, issue_url: str) -> WorkItemDecisionOut:
+    """The console's view of one decision: an allowlist that never carries the
+    evidence, the approved paths or the patch digest."""
+
+    required = view.required_level
+    repository = view.workflow.repository
+    outcome = None
+    if view.choice is not None and view.actor is not None and view.resolved_at is not None:
+        assert view.surface is not None
+        outcome = FactoryDecisionOutcomeOut(
+            choice=view.choice,
+            actor=FactoryDecisionActorOut(id=view.actor.id, login=view.actor.login),
+            surface=view.surface,
+            resolved_at=view.resolved_at,
+            policy_version=view.policy_version,
+        )
+    return WorkItemDecisionOut(
+        id=view.id,
+        url=(
+            f"{issue_url}#issuecomment-{view.github_comment_id}"
+            if view.github_comment_state == "posted" and view.github_comment_id
+            else None
+        ),
+        reference=view.reference,
+        question_version=view.question_version,
+        state=view.state,
+        category=view.category,
+        required_level="unknown" if required == "unknown" else int(required),
+        offered=list(view.offered),
+        effective=FactoryDecisionEffectiveOut(
+            level=int(view.effective.level),
+            name=LEVELS[view.effective.level].name,
+            source=view.effective.source,
+            policy_version=view.effective.version,
+        ),
+        proposed=None if required == "unknown" else _level_out(required),
+        workflow=FactoryDecisionWorkflowOut(
+            repository=FactoryDecisionRepositoryOut(
+                kind=repository.kind,
+                host=repository.host,
+                project_id=repository.project_id,
+                path=repository.path,
+            ),
+            workflow_id=view.workflow.workflow_id,
+        ),
+        outcome=outcome,
+    )
 
 
 async def observe_ci(

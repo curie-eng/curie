@@ -4,6 +4,7 @@
 //! local runner container (via the generated `curie-aci-protocol` crate) and
 //! the platform API's committed OpenAPI surface. Task I1.
 
+pub mod agent_skills;
 pub mod api;
 pub mod api_requests;
 pub mod approval_wording;
@@ -52,6 +53,8 @@ pub mod observability;
 pub mod oci_registry;
 pub mod openrouter_credit;
 pub mod ops;
+pub mod personal_mode;
+pub mod process_migrate;
 pub mod queue;
 pub mod recipes;
 pub mod release_accept;

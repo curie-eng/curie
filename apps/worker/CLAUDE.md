@@ -35,7 +35,21 @@ stop -- that is scope creep on the sacred module.
    persisted to Valkey the instant it is seen so a crash mid-side-effect
    still escalates on reclaim. Flag-clean failures retry by classification
    (`rate-limit`/`runner-error`/`runner-timeout`/`sandbox-capacity`/`sandbox-terminated`/`workspace-error`/`model-unreachable` transient,
-   everything else escalates). `workspace-error` (#2004) is a workspace
+   everything else escalates). A started factory implementation execute turn
+   is the one exception (ADR 0269): it never retries inside a delivery, except
+   a `sandbox-capacity` refusal that opened no runner turn. Its finish reports
+   a required safety fact and the provider retry condition the runner sent, and
+   the SQL lifecycle owns the retry as a fresh request. Interactive, cron, CI
+   fix and approval resume turns keep the classification list.
+   A connect-phase turn-start failure (classified
+   `runner-error`) opens one window per delivery, the sandbox claim timeout
+   long (90 s by default) and never reset, in which attempts do not consume
+   `max_attempts` but are counted in the escalation text; each sleep is capped
+   at 5 s and the wait runs between attempts, outside the thread lock (#4733).
+   Cron deliveries and deliveries with a persisted side-effect flag get no
+   window. An attempt that performed an eager attachment handoff skips the
+   window and consumes the regular attempt budget.
+   `workspace-error` (#2004) is a workspace
    preparation FAULT before the turn was accepted; it must log a WARNING naming
    the agent, deployment, repository and stage, because a silent one acks the
    turn and creates no sandbox with nothing in the log to find it by. A
@@ -88,6 +102,15 @@ simplification.
   double run and never a stranded turn.
 - **`XADD` before `XACK`, never the reverse.** A crash between them costs a
   duplicate graveyard row; the reverse costs the entry.
+- **A turn dead-lettered at the cap tells the person (#5985).** After an
+  over-cap entry settles on the graveyard, the runs consumer's
+  `on_over_cap_dead_lettered` hook calls
+  `apps/worker/src/curie_worker/kernel/delivery.py::notify_delivery_exhausted`,
+  which edits the placeholder with the `delivery-exhausted` failure record
+  (rendered as a plain sentence for a person) unless the turn is a factory
+  execution, has no placeholder, already settled terminally, or may have been
+  admitted by a steer. Owners that died with their node never reach the
+  in-process not-started notice, so without it the placeholder stayed forever.
 - **`max_delivery` is not `max_attempts`.** The latter is the kernel's
   flag-clean retry *classification* inside one delivery. Do not conflate them.
 - **Transient failure is unchanged**: a mid-turn crash still reclaims, retries,

@@ -1,8 +1,9 @@
+import { openAgentDirectory, openVersionInventory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
 // Pins the landing Overview split: the initial document must not download the
-// non-landing views or jszip, and navigating to Agents / Observability must
+// non-landing views or jszip, and navigating to Agents / Versions must
 // then request their deferred chunks. Chunk hashes change per build; identity
 // is "referenced by index.html" vs "requested only after navigation".
 
@@ -36,6 +37,9 @@ function htmlJsAssets(html: string): string[] {
 }
 
 async function stubShell(page: Page) {
+  await page.route(/\/api\/coworker-teams(?:\?.*)?$/, (route) =>
+    route.fulfill({ status: 200, contentType: "application/json", body: '{"items":[]}' }),
+  );
   await page.route("**/api/agents**", (route) => {
     if (route.request().method() === "GET") {
       return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
@@ -89,7 +93,7 @@ async function stubShell(page: Page) {
   );
 }
 
-test("landing document requests only the landing chunk; Agents and Observability load theirs on navigate", async ({
+test("landing document defers agent administration and version inventory code", async ({
   page,
 }) => {
   const requestedJs: string[] = [];
@@ -120,8 +124,8 @@ test("landing document requests only the landing chunk; Agents and Observability
   ).toEqual([]);
 
   const beforeAgents = requestedJs.length;
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
-  await expect(page.getByText("Create your first agent")).toBeVisible();
+  await openAgentDirectory(page);
+  await expect(page.getByText("Create your first co-worker")).toBeVisible();
   await page.waitForLoadState("networkidle");
   const agentsChunks = jsAssetNames(requestedJs.slice(beforeAgents)).filter(
     (name) => !htmlChunks.includes(name),
@@ -131,24 +135,20 @@ test("landing document requests only the landing chunk; Agents and Observability
     `navigating to Agents must request a deferred JS chunk; got [${agentsChunks.join(", ")}] (landing html=${htmlChunks.join(", ")})`,
   ).toBeGreaterThan(0);
 
-  const beforeObs = requestedJs.length;
-  await page.getByRole("navigation").getByText("Observability", { exact: true }).click();
-  await expect(
-    page.getByText("OpenTelemetry traces, Prometheus-style metrics, and Loki-style logs", {
-      exact: false,
-    }),
-  ).toBeVisible();
+  const beforeVersions = requestedJs.length;
+  await openVersionInventory(page);
+  await expect(page.getByText("No versions deployed yet")).toBeVisible();
   await page.waitForLoadState("networkidle");
-  const obsChunks = jsAssetNames(requestedJs.slice(beforeObs)).filter(
-    (name) => !htmlChunks.includes(name) && !agentsChunks.includes(name),
+  const versionsChunks = jsAssetNames(requestedJs.slice(beforeVersions)).filter(
+    (name) => !htmlChunks.includes(name),
   );
   expect(
-    obsChunks.length,
-    `navigating to Observability must request a deferred JS chunk; got [${obsChunks.join(", ")}] (agents=${agentsChunks.join(", ")})`,
-  ).toBeGreaterThan(0);
+    [...agentsChunks, ...versionsChunks].some((name) => /WiredVersions/.test(name)),
+    `version inventory code must stay off the landing path; agents=[${agentsChunks.join(", ")}], versions=[${versionsChunks.join(", ")}]`,
+  ).toBe(true);
 
   expect(
     jsAssetNames(requestedJs).filter((name) => /jszip/i.test(name)),
-    "jszip must stay off the Overview / Agents / Observability path",
+    "jszip must stay off the Overview / Agents / Versions path",
   ).toEqual([]);
 });

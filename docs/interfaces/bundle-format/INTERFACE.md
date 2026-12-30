@@ -88,7 +88,15 @@ files**, each absent from a bundle that needs none, all three invisible to Claud
   `secrets` is `list[str | SecretRef]`
   (`packages/plugin-format/src/plugin_format/connectors.py::SecretRef`, with
   `name` / `from_secret` / `key`) and `secret_files` is by NAME only; neither form
-  carries a value. A hosted connector may also list `config`, env-var names for per-agent
+  carries a value. A `from_secret` without a placeholder is used as written. One that carries
+  `${CURIE_AGENT}` names a Secret per deploying agent: the renderer expands it to the agent's
+  name (`example-read-${CURIE_AGENT}` becomes `example-read-foo` for agent `foo` and
+  `example-read-foo-dev` for `foo-dev`), so agents deployed from one bundle into one namespace
+  read different out-of-band Secrets. It is the only placeholder a `from_secret` accepts
+  (`connectors.secret_ref_unknown_placeholder`), and the template must expand to a Kubernetes
+  Secret name for every valid agent name (`connectors.secret_ref_bad_name`); the render checks
+  the expanded name again. The local tiers have no out-of-band Secrets and refuse every
+  `from_secret` reference, templated or not. A hosted connector may also list `config`, env-var names for per-agent
   NON-secret settings (a folder path, a channel id) the operator stores beside the connector's
   credentials. Each `config` name resolves from the same per-agent store as a plain `secrets`
   name and renders the same `secretKeyRef` env var on the connector pod, but it is never a
@@ -98,6 +106,14 @@ files**, each absent from a bundle that needs none, all three invisible to Claud
   `connectors.config_name_reserved`), may not repeat (`connectors.duplicate_config`), may not also
   appear in `secrets`, `secret_files` or `sealed_secrets` (`connectors.config_is_secret`), and a
   `url` connector cannot declare `config` (`connectors.remote_has_config`). A hosted connector may
+  declare `proxy_upstream_host` ([ADR 0229](../../adr/0229-a-hosted-connector-may-declare-the-host-the-caller-proxy-presents-upstream.md)),
+  the Host its caller proxy presents to the server on admitted loopback requests.
+  It accepts `localhost` or a canonically spelled loopback IP address without a
+  port or brackets; the proxy adds the server port and brackets IPv6. Omission
+  preserves the caller's Host. Invalid values are `connectors.bad_proxy_upstream_host`,
+  and a `url` connector cannot declare it (`connectors.remote_has_proxy_upstream_host`).
+  The field renders only into the caller proxy, leaving direct requests unchanged.
+  A hosted connector may
   declare `readiness_path`, an HTTP path the server answers when it can serve. Set, the server
   container's readiness probe is exactly `httpGet` on that path and the `http` port
   (`initialDelaySeconds: 2`, `periodSeconds: 10`, `timeoutSeconds: 5`, `failureThreshold: 3`) and
@@ -112,6 +128,23 @@ files**, each absent from a bundle that needs none, all three invisible to Claud
   connector cannot declare it (`connectors.remote_has_resources`). Neither field touches the caller
   proxy container's probe or resources, and with both omitted the rendered Deployment is unchanged.
   A consumer built before these fields refuses a bundle that sets either one as an unknown key.
+  A hosted connector may declare `scratch`, with a required `path` and a required `size_limit`,
+  for a server that must stage data on disk (for example a large upload it spools before streaming
+  it upstream). The pod gains one disk-backed `emptyDir` volume named `scratch` with that
+  `sizeLimit`, and the server container alone mounts it read-write at `path`; the root filesystem
+  stays read-only, the caller proxy container mounts nothing new, and `fsGroup` is unchanged. The
+  `path` is absolute, holds only letters, digits, `.`, `_`, `-` and `/`, has no empty, `.` or `..`
+  segment, is not `/`, and is not at or under `/bin`, `/boot`, `/dev`, `/etc`, `/lib`, `/lib64`,
+  `/proc`, `/run`, `/sbin`, `/sys` or `/usr` (`connectors.bad_scratch_path`). It is not equal to,
+  above or below any `secret_files` mount path (`connectors.scratch_overlaps_secret_file`). The
+  `size_limit` is a whole number of bytes with an optional `Ki`, `Mi` or `Gi` suffix, from 1Mi to
+  64Gi inclusive (`connectors.bad_scratch_size`), and
+  [`tests/vectors/connector-scratch-size.json`](../../../tests/vectors/connector-scratch-size.json)
+  is the shared reading of that grammar. A `url` connector cannot declare it
+  (`connectors.remote_has_scratch`). On the local docker tier the connector container instead gets
+  a tmpfs of `size_limit` bytes at `path` with mode `1777`. Omitted, the rendered Deployment and
+  the local container are unchanged, and a consumer built before the field refuses a bundle that
+  sets it as an unknown key.
   A hosted connector may declare `routes`, the non-MCP HTTP routes its bundle's own stdio
   servers call through the caller proxy (ADR 0240). Each entry has a `path`, matched exactly, that
   starts with `/`, holds only letters, digits, `.`, `_`, `~`, `-` and `/`, has no empty, `.` or `..`
@@ -406,6 +439,20 @@ delivery mode, platforms, and source digest. A Claude Code consumer ignores the 
 consumer that wired the connectors up by hand would get no digest pin and no guarantee it runs the
 image the bundle version was built and deployed with. `deploy.yaml` degrades
 harmlessly by comparison, since routing is Curie's concern and Claude Code has nothing to route.
+
+The runner also reads a strict Curie-only root sidecar, `curie.bundle.json`,
+outside `validate_bundle`
+(`runner/src/curie_runner/plugin.py::_load_bundle_config`). Its only accepted keys
+are `webSearch`, a JSON boolean defaulting to true
+([ADR 0138](../../adr/0138-provider-side-web-search-is-a-default-on-bundle-capability.md)),
+and `finalAnswer`, the opt-in versioned publication-validation policy
+([ADR 0227](../../adr/0227-opt-in-final-answer-publication-validation.md), parsed by
+`runner/src/curie_runner/final_answer.py::FinalAnswerPolicy.parse`). Unknown or
+duplicate keys, malformed content and invalid values fail runner loading; an
+absent file keeps the defaults. Claude Code ignores this sidecar, so neither
+Curie's web-search setting nor its final-answer publication gate travels with
+the bundle to that consumer. Passing `validate_bundle` alone does not validate
+this file.
 
 The outbound gate covers this unevenly, and the gap is worth naming.
 `examples/tests/test_plugin_compat_coverage.py` pins that each of the original six manifest extensions

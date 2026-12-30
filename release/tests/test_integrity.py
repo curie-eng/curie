@@ -46,7 +46,8 @@ integrity = load_module()
 BINARIES = integrity.BINARY_ASSETS
 CHART = f"curie-{VERSION}.tgz"
 COMPOSE = "compose.release.yaml"
-ASSETS = (*BINARIES, CHART, COMPOSE)
+WHEEL = f"curie_connector_auth-{VERSION}-py3-none-any.whl"
+ASSETS = (*BINARIES, CHART, COMPOSE, WHEEL)
 
 
 def write_sbom(path: Path, subject: str) -> None:
@@ -120,6 +121,16 @@ class TestBuildManifest:
 
         expected = hashlib.sha256((dist / COMPOSE).read_bytes()).hexdigest()
         assert f"{expected}  {COMPOSE}" in manifest.splitlines()
+
+    def test_wheel_has_a_signed_manifest_entry(self, tmp_path):
+        dist = make_dist(tmp_path)
+        expected = hashlib.sha256((dist / WHEEL).read_bytes()).hexdigest()
+        assert f"{expected}  {WHEEL}" in integrity.build_manifest(dist, VERSION).splitlines()
+
+    def test_prerelease_names_the_versioned_wheel(self):
+        assert integrity.connector_wheel_asset("1.2.3-rc.4") == (
+            "curie_connector_auth-1.2.3rc4-py3-none-any.whl"
+        )
 
     def test_is_deterministic_and_sorted(self, tmp_path):
         dist = make_dist(tmp_path)

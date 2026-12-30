@@ -26,8 +26,16 @@ from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 HELPER = REPO_ROOT / "tools" / "e2e-ci-selection" / "assert_upgrade_matrix_budget.py"
@@ -36,6 +44,11 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yaml"
 BUDGET_SECONDS = 20 * 60
 IMAGES_JOB = "Build CI images (no push)"
 RUN_STEP = "Run the cluster upgrade matrix"
+# GitHub documents 30 as the default page size for list jobs (maximum 100):
+# https://docs.github.com/en/rest/actions/workflow-jobs#list-jobs-for-a-workflow-run
+# Run 43927791819 has 87 jobs and returns HTTP 502 at per_page=100, HTTP 200
+# at per_page=30 and per_page=50. The request stays at the documented default.
+JOBS_PAGE_SIZE = 30
 # Observed GitHub jobs API timestamps use a trailing Z (run 36420097006).
 ORIGIN = datetime(2026, 9, 18, 14, 0, 0, tzinfo=UTC)
 
@@ -383,9 +396,93 @@ def test_fetch_paginates_jobs_and_uses_documented_headers(tmp_path: Path) -> Non
     assert first["accept"] == "application/vnd.github+json"
     assert first["authorization"] == "Bearer example-token"
     assert first["api_version"] == "2022-11-28"
-    assert "per_page=100" in first["path"]
+    assert f"per_page={JOBS_PAGE_SIZE}" in first["path"]
     summary = _summary(tmp_path)
     assert "1100" in summary
+    assert "s02" in summary
+    assert "95" in summary
+
+
+def test_jobs_fetch_refuses_a_page_github_502s_and_joins_the_safe_pages(
+    tmp_path: Path,
+) -> None:
+    # Run 43927791819: the jobs listing 502s at per_page=100 because each job
+    # carries its step array, and returns 200 at the documented default of 30.
+    # The fake accepts only that page size, then joins two Link pages.
+    images = _images_job(95)
+    first_shard = _job("E2E cluster upgrade matrix (s01)", job_seconds=800, run_seconds=700)
+    second_shard = _job("E2E cluster upgrade matrix (s02)", job_seconds=1100, run_seconds=1000)
+    page1 = _payload(images, first_shard)
+    page1["total_count"] = 3
+    page2 = _payload(second_shard)
+    page2["total_count"] = 3
+    seen: list[str] = []
+    jobs_path = "/repos/curie-eng/curie/actions/runs/43927791819/jobs"
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.path)
+            parsed = urlsplit(self.path)
+            query = parse_qs(parsed.query)
+            requested = query.get("per_page", [""])[0]
+            if requested != str(JOBS_PAGE_SIZE):
+                body = b'{"message":"Server Error"}'
+                self.send_response(502)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if query.get("page", ["1"])[0] == "2":
+                payload = page2
+                link = ""
+            else:
+                payload = page1
+                host, port = self.server.server_address
+                # The next link is built from fixed values, never the request.
+                link = (
+                    f"<http://{host}:{port}{jobs_path}"
+                    f'?per_page={JOBS_PAGE_SIZE}&page=2>; rel="next"'
+                )
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            if link:
+                self.send_header("Link", link)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        host, port = server.server_address
+        completed = _run(
+            tmp_path,
+            extra_args=["--api-url", f"http://{host}:{port}"],
+            env_updates={
+                "GITHUB_REPOSITORY": "curie-eng/curie",
+                "GITHUB_RUN_ID": "43927791819",
+                "GITHUB_TOKEN": "example-token",
+            },
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    output = completed.stdout + completed.stderr
+    assert completed.returncode == 0, output
+    assert len(seen) == 2
+    assert all(f"per_page={JOBS_PAGE_SIZE}" in path for path in seen)
+    assert all(path.startswith(jobs_path) for path in seen)
+    assert "page=2" in seen[1]
+    summary = _summary(tmp_path)
+    assert "1095" in summary
     assert "s02" in summary
     assert "95" in summary
 
@@ -498,8 +595,162 @@ def test_jobs_api_still_fails_when_matrix_run_timestamps_never_arrive(tmp_path: 
     assert "::error" in completed.stdout
 
 
+def _load_helper() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("assert_upgrade_matrix_budget", HELPER)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _good_jobs() -> list[dict[str, Any]]:
+    return [
+        _images_job(90),
+        _job("E2E cluster upgrade matrix (s01)", job_seconds=800, run_seconds=700),
+    ]
+
+
+def _retry_env(monkeypatch: Any) -> None:
+    monkeypatch.setenv("GITHUB_REPOSITORY", "curie-eng/curie")
+    monkeypatch.setenv("GITHUB_RUN_ID", "1")
+    monkeypatch.setenv("GITHUB_TOKEN", "example-token")
+
+
+def _measure(helper: Any, attempts: int = 4) -> Any:
+    return helper.load_measured_rows(
+        jobs_json=None, api_url="http://x", attempts=attempts, interval_seconds=5
+    )
+
+
+def _scripted_fetch(helper: Any, results: list[Any], calls: list[int]) -> Any:
+    def fake(*_args: Any) -> Any:
+        calls.append(1)
+        result = results[min(len(calls) - 1, len(results) - 1)]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    return fake
+
+
+def test_transient_502_then_success_passes_with_backoff(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    err = helper.TransientFetchError("jobs API returned HTTP 502")
+    monkeypatch.setattr(
+        helper, "fetch_jobs", _scripted_fetch(helper, [err, err, _good_jobs()], calls)
+    )
+    rows = _measure(helper)
+    assert len(rows) == 1
+    assert len(calls) == 3
+    assert sleeps == [5, 10]
+
+
+def test_404_fails_at_once_without_retry(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    monkeypatch.setattr(
+        helper,
+        "fetch_jobs",
+        _scripted_fetch(helper, [helper.BudgetError("jobs API returned HTTP 404")], calls),
+    )
+    with pytest.raises(helper.BudgetError, match="HTTP 404"):
+        _measure(helper)
+    assert len(calls) == 1
+    assert sleeps == []
+
+
+def test_fetch_json_classifies_status_codes(monkeypatch: Any) -> None:
+    import io
+    import urllib.error
+
+    helper = _load_helper()
+    for code, transient in [
+        (500, True),
+        (502, True),
+        (503, True),
+        (504, True),
+        (429, True),
+        (404, False),
+        (403, False),
+    ]:
+
+        def boom(*_a: Any, _c: int = code, **_k: Any) -> Any:
+            raise urllib.error.HTTPError("u", _c, "m", {}, io.BytesIO(b""))  # type: ignore[arg-type]
+
+        monkeypatch.setattr(helper.urllib.request, "urlopen", boom)
+        with pytest.raises(helper.BudgetError) as info:
+            helper.fetch_json("http://x", "t")
+        assert isinstance(info.value, helper.TransientFetchError) is transient, code
+
+    def timeout(*_a: Any, **_k: Any) -> Any:
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr(helper.urllib.request, "urlopen", timeout)
+    with pytest.raises(helper.TransientFetchError):
+        helper.fetch_json("http://x", "t")
+
+
+def test_every_attempt_502_fails_naming_the_status(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    monkeypatch.setattr(helper.time, "sleep", lambda _s: None)
+    err = helper.TransientFetchError("jobs API returned HTTP 502")
+    monkeypatch.setattr(helper, "fetch_jobs", _scripted_fetch(helper, [err], calls))
+    with pytest.raises(helper.BudgetError, match="HTTP 502.*last failure after 4 attempts"):
+        _measure(helper)
+    assert len(calls) == 4
+
+
+def test_default_retry_schedule_spans_two_minutes() -> None:
+    source = HELPER.read_text(encoding="utf-8")
+    attempts = int(source.split('"--fetch-attempts", type=int, default=')[1].split(")")[0])
+    interval = float(
+        source.split('"--fetch-interval-seconds", type=float, default=')[1].split(")")[0]
+    )
+    assert sum(interval * 2**i for i in range(attempts - 1)) >= 120
+
+
+def test_missing_timestamps_then_complete_passes_on_same_schedule(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    sleeps: list[float] = []
+    monkeypatch.setattr(helper.time, "sleep", sleeps.append)
+    early = [_images_job(90), _without_matrix_run_timestamps(_good_jobs()[1])]
+    monkeypatch.setattr(
+        helper, "fetch_jobs", _scripted_fetch(helper, [early, early, _good_jobs()], calls)
+    )
+    rows = _measure(helper)
+    assert rows[0].run_seconds == 700
+    assert len(calls) == 3
+    assert sleeps == [5, 10]
+
+
+def test_missing_timestamps_every_attempt_names_the_shard(monkeypatch: Any) -> None:
+    helper = _load_helper()
+    _retry_env(monkeypatch)
+    calls: list[int] = []
+    monkeypatch.setattr(helper.time, "sleep", lambda _s: None)
+    early = [_images_job(90), _without_matrix_run_timestamps(_good_jobs()[1])]
+    monkeypatch.setattr(helper, "fetch_jobs", _scripted_fetch(helper, [early], calls))
+    with pytest.raises(helper.BudgetError, match="timestamps on s01.*after 4 attempts"):
+        _measure(helper)
+    assert len(calls) == 4
+
+
 def test_e2e_required_runs_the_wall_clock_helper() -> None:
-    workflow = yaml.safe_load(WORKFLOW.read_text())
+    workflow = _yaml_load(WORKFLOW.read_text())
     images = workflow["jobs"]["ci-images"]
     matrix = workflow["jobs"]["e2e-cluster-upgrade-matrix"]
     assert images["name"] == IMAGES_JOB
@@ -528,8 +779,10 @@ def test_e2e_required_runs_the_wall_clock_helper() -> None:
     run = budget["run"]
     assert "tools/e2e-ci-selection/assert_upgrade_matrix_budget.py" in run
     assert "continue-on-error" not in budget
+    # A deferred matrix leaves no jobs to time, so the budget defers with it.
     assert budget.get("if") == (
-        "${{ !cancelled() && needs.changes.outputs.released_upgrade == 'true' }}"
+        "${{ !cancelled() && needs.changes.outputs.released_upgrade == 'true' && "
+        "needs.changes.outputs.deep == 'true' }}"
     )
     # Outcome matching stays the gate for selected results; wall clock is a
     # later step so a budget miss cannot skip the selected-outcome negative

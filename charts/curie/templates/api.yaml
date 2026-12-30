@@ -4,7 +4,15 @@
 {{- $connectorProxyPullSecrets = append $connectorProxyPullSecrets .name }}
 {{- end }}
 {{- if .Values.api.deploy }}
-{{- $checksumExtraEnv := include "curie.extraEnv" (dict "root" . "workload" "api" "env" .Values.api.extraEnv "additionalReserved" (merge (dict "FORWARDED_ALLOW_IPS" "socket peer identity" "S3_REGION" "rustfs.region") (include "curie.slack.reservedEnv" (dict "root" . "workload" "api") | fromJson))) -}}
+{{- $voiceClaim := get (.Values.factory | default dict) "voiceModelClaim" | default "" -}}
+{{- $workloadProofRef := include "curie.connectorProofSecretRef" (dict "root" . "purpose" "workload") | fromJson }}
+{{- $approvalProofRef := include "curie.connectorProofSecretRef" (dict "root" . "purpose" "approval") | fromJson }}
+{{- if eq $workloadProofRef.name $approvalProofRef.name }}
+{{- fail "api.connectorProofKeys requires separate Secrets for workload and approval" }}
+{{- end }}
+{{- $connectorProofTls := include "curie.connectorProofTlsRef" . | fromJson }}
+{{- $connectorProofRefs := dict "workload" $workloadProofRef "approval" $approvalProofRef }}
+{{- $checksumExtraEnv := include "curie.extraEnv" (dict "root" . "workload" "api" "env" .Values.api.extraEnv "additionalReserved" (merge (dict "FACTORY_VOICE_ENABLED" "factory.voiceModelClaim" "FORWARDED_ALLOW_IPS" "socket peer identity" "S3_REGION" "rustfs.region") (include "curie.slack.reservedEnv" (dict "root" . "workload" "api") | fromJson))) -}}
 {{- $checksumRefs := list
   (dict "name" (include "curie.storeSecretName" (dict "root" $ "store" $.Values.langfuse)) "key" "langfuseInitProjectSecretKey")
   (include "curie.secretRef" (dict "root" $ "existingSecret" $.Values.api.githubTokenExistingSecret "existingSecretKey" $.Values.api.githubTokenExistingSecretKey "defaultKey" "githubToken") | fromYaml)
@@ -51,6 +59,9 @@ spec:
       {{- if and (eq .Values.api.service.type "NodePort") .Values.api.service.nodePort }}
       nodePort: {{ .Values.api.service.nodePort }}
       {{- end }}
+    - name: https
+      port: {{ $connectorProofTls.port }}
+      targetPort: {{ $connectorProofTls.port }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -79,11 +90,14 @@ spec:
         {{- include "curie.labels" . | nindent 8 }}
         {{- include "curie.selectorLabels" (dict "root" . "component" "api") | nindent 8 }}
       annotations:
+        {{- with (include "curie.channelGateway.tlsChecksum" .) }}
+        checksum/gateway-tls: {{ . | quote }}
+        {{- end }}
         {{- with (include "curie.secretChecksum" (dict
         "root" $
         "keys" (list "apiKey" "approvalChatAttesterSecret" "remediationAuthorityKey" "internalWorkerToken" "installationId" "githubWebhookSecret")
         "refs" $checksumRefs
-        "env" (printf "%s\n%s\n%s\n%s\n%s" (include "curie.env.postgres" $) (include "curie.env.valkey" $) (include "curie.env.slack" (dict "root" $ "workload" "api")) (include "curie.env.otel" (dict "root" $ "extraEnv" $.Values.api.extraEnv)) $checksumExtraEnv))) }}
+        "env" (printf "%s\n%s\n%s\n%s\n%s\n%s" (include "curie.env.postgres" $) (include "curie.env.valkey" $) (include "curie.env.slack" (dict "root" $ "workload" "api")) (include "curie.env.channelGateway" (dict "root" $ "caller" "api")) (include "curie.env.otel" (dict "root" $ "extraEnv" $.Values.api.extraEnv)) $checksumExtraEnv))) }}
         checksum/secret: {{ . }}
         {{- end }}
         {{- with (include "curie.placement.annotations" (dict "root" $ "class" "platform")) }}
@@ -99,11 +113,8 @@ spec:
       # The runner-logs proxy lists pods and reads pod logs via the K8s API, so
       # the API pod runs as its own ServiceAccount (see api-rbac.yaml).
       serviceAccountName: {{ include "curie.fullname" . }}-api
-      {{- if include "curie.factory.hasCredentials" . }}
-      # The api runs as gid 1000: fsGroup reads the 0440 forge credentials.
       securityContext:
         fsGroup: 1000
-      {{- end }}
       {{- with .Values.priorityClasses.platform.name }}
       priorityClassName: {{ . }}
       {{- end }}
@@ -192,6 +203,7 @@ spec:
           env:
             {{- include "curie.env.postgres" . | nindent 12 }}
       {{- end }}
+      enableServiceLinks: false
       containers:
         - name: api
           image: {{ include "curie.image" (dict "repository" .Values.api.image.repository "tag" .Values.api.image.tag "digest" .Values.api.image.digest "defaultTag" .Chart.AppVersion) | quote }}
@@ -212,6 +224,13 @@ spec:
                 secretKeyRef:
                   name: {{ include "curie.secretName" . }}
                   key: apiKey
+            {{- if .Values.inference.deploy }}
+            - name: CURIE_DEFAULT_MODEL
+              value: {{ .Values.inference.model | quote }}
+            {{- else if and (not .Values.agentSandbox.runner.fakeModel) .Values.agentSandbox.runner.model }}
+            - name: CURIE_DEFAULT_MODEL
+              value: {{ .Values.agentSandbox.runner.model | quote }}
+            {{- end }}
             - name: CURIE_APPROVAL_CHAT_ATTESTER_SECRET
               valueFrom:
                 secretKeyRef:
@@ -243,6 +262,13 @@ spec:
                   name: {{ include "curie.secretName" . }}
                   key: installationId
                   optional: false
+            {{- $personalGrantNamespace := dig "personalClaude" "grantNamespace" "" (.Values | toYaml | fromYaml) }}
+            {{- if $personalGrantNamespace }}
+            # Personal Claude enrollment custody namespace (#5377). Rendered
+            # only when set; the RBAC lives in personal-grant-custody-rbac.yaml.
+            - name: CURIE_PERSONAL_GRANT_NAMESPACE
+              value: {{ $personalGrantNamespace | quote }}
+            {{- end }}
             # The action executor switch (ACTION-EXECUTOR-1). The worker
             # renders the same value from the same helper; the two must never
             # differ.
@@ -253,11 +279,41 @@ spec:
             # renders the same value from the same helper.
             - name: CURIE_ACTION_EXECUTOR_MAX_CONCURRENT_SANDBOXES
               value: {{ include "curie.actionExecutorMaxConcurrentSandboxes" . | quote }}
+            {{- if eq (include "curie.workspaceRecoveryEnabled" .) "true" }}
+            # Workspace recovery (ADR 0251). The ledger compares the worker's
+            # archive limit with its own, so both render from the same value.
+            - name: CURIE_WORKSPACE_RECOVERY_ENABLED
+              value: "true"
+            - name: CURIE_WORKSPACE_RECOVERY_MAX_BYTES
+              value: {{ include "curie.workspaceRecoveryMaxBytes" . | quote }}
+            - name: CURIE_WORKSPACE_MAX_ARCHIVE_BYTES
+              value: {{ .Values.worker.workspace.maxArchiveBytes | int64 | quote }}
+            {{- end }}
+            - name: CURIE_PUBLICATION_CANDIDATES_ENABLED
+              value: {{ include "curie.publicationCandidatesEnabled" . | quote }}
+            {{- if eq (include "curie.publicationCandidatesEnabled" .) "true" }}
+            {{- /* Publication candidates (#5428). Recovery may already render the archive limit. */}}
+            - name: CURIE_PUBLICATION_CANDIDATE_MAX_BYTES
+              value: {{ include "curie.publicationCandidateMaxBytes" . | quote }}
+            {{- if ne (include "curie.workspaceRecoveryEnabled" .) "true" }}
+            - name: CURIE_WORKSPACE_MAX_ARCHIVE_BYTES
+              value: {{ .Values.worker.workspace.maxArchiveBytes | int64 | quote }}
+            {{- end }}
+            {{- end }}
             # The automated remediation switch (AUTOMATED-REMEDIATION-1). The
             # worker renders the same value from the same helper, which fails
             # the render when it is on and the executor is off.
             - name: CURIE_REMEDIATION_ENABLED
               value: {{ include "curie.remediationEnabled" . | quote }}
+            # Delivery budget and optional cron claim lease. Both come from the
+            # worker values, the same source the worker Deployment renders, so
+            # the pair cannot be split. Null leaves the lease unset.
+            - name: CURIE_DELIVERY_BUDGET_S
+              value: {{ .Values.worker.deliveryBudgetSeconds | quote }}
+            {{- if .Values.worker.hookClaimLeaseSeconds }}
+            - name: CURIE_HOOK_CLAIM_LEASE_S
+              value: {{ .Values.worker.hookClaimLeaseSeconds | quote }}
+            {{- end }}
             # The test installation declaration (ADR 0202 decision 1). The
             # dispatcher renders the same two values from the same helpers;
             # secrets.yaml refuses the render when it is on and unsafe.
@@ -282,6 +338,37 @@ spec:
               value: {{ .Values.worker.image.pullPolicy | quote }}
             - name: CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS
               value: {{ join "," $connectorProxyPullSecrets | quote }}
+            # The Secret behind VALKEY_PASSWORD (#5550). The caller proxy reads
+            # the grant store password from it by secretKeyRef, so no rendered
+            # connector object holds the password as a literal.
+            - name: CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME
+              value: {{ include "curie.storeSecretName" (dict "root" . "store" .Values.valkey) | quote }}
+            # Operator-named connector ServiceAccounts, rendered into the
+            # matching connector's pod template. The API refuses to boot on a
+            # list it cannot render from; values.schema.json refuses the same.
+            - name: CURIE_CONNECTOR_SERVICE_ACCOUNTS
+              value: {{ .Values.connectorServiceAccounts | default list | toJson | quote }}
+            # The PriorityClass every rendered connector Deployment carries
+            # (ADR-0059 decision 5): connectors outrank the sandboxes that call
+            # them, like every other long-running workload a turn depends on.
+            - name: CURIE_CONNECTOR_PRIORITY_CLASS
+              value: {{ .Values.priorityClasses.platform.name | default "" | quote }}
+            # Internal HTTPS listener and workload proof rendering configuration
+            # (ADR 0297 Run 2a). Connector pods mount only the public CA ConfigMap.
+            - name: CURIE_API_TLS_PORT
+              value: {{ $connectorProofTls.port | quote }}
+            - name: CURIE_API_TLS_CERT_FILE
+              value: "/var/run/curie/api-tls/tls.crt"
+            - name: CURIE_API_TLS_KEY_FILE
+              value: "/var/run/curie/api-tls/tls.key"
+            - name: CURIE_CONNECTOR_PROOF_JWKS_ORIGIN
+              value: {{ include "curie.connectorProofJwksOrigin" . | quote }}
+            - name: CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME
+              value: {{ $connectorProofTls.caConfigMapName | quote }}
+            - name: CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY
+              value: {{ $connectorProofTls.caConfigMapKey | quote }}
+            - name: CURIE_CONNECTOR_PROOF_REQUIRED
+              value: {{ include "curie.connectorProofRequired" . | quote }}
             {{- $e2e := .Values.e2eConnector }}
             {{- if and $e2e.enabled (or (not $e2e.ownerLabel.value) (not $e2e.serviceAccount) (not $e2e.serviceAccountNamespace) (not $e2e.workerClusterRole)) }}
             {{- fail "e2eConnector.enabled requires ownerLabel.value, serviceAccount, serviceAccountNamespace, and workerClusterRole" }}
@@ -355,10 +442,30 @@ spec:
               value: {{ .Values.api.githubReviewIngressEnabled | quote }}
             - name: GITHUB_REVIEW_RECONCILER_INTERVAL_S
               value: {{ .Values.api.githubReviewReconcilerIntervalSeconds | quote }}
+            - name: FACTORY_VOICE_ENABLED
+              value: {{ ne $voiceClaim "" | quote }}
             - name: FACTORY_ENABLED
               value: {{ get (.Values.factory | default dict) "enabled" | default false | quote }}
+            - name: FACTORY_MAINTENANCE_REPAIR_ENABLED
+              value: {{ get (.Values.factory | default dict) "maintenanceRepairEnabled" | default false | quote }}
+            - name: FACTORY_GITHUB_APP_CLIENT_ID
+              value: {{ get (.Values.factory | default dict) "githubAppClientId" | default "" | quote }}
+            {{- if get (.Values.factory | default dict) "githubAppClientSecretExistingSecret" }}
+            - name: FACTORY_GITHUB_APP_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ get (.Values.factory | default dict) "githubAppClientSecretExistingSecret" | quote }}
+                  key: {{ get (.Values.factory | default dict) "githubAppClientSecretExistingSecretKey" | default "clientSecret" | quote }}
+            {{- end }}
             - name: FACTORY_INTAKE
               value: {{ get (.Values.factory | default dict) "intake" | default "poll" | quote }}
+            # factory.modelAuthMode; the worker renders the same helper.
+            - name: FACTORY_MODEL_AUTH_MODE
+              value: {{ include "curie.factory.modelAuthMode" . | quote }}
+            - name: FACTORY_BASE_LABEL_SETTLE_S
+              value: {{ dig "baseLabelSettleSeconds" 60 (.Values.factory | default dict) | quote }}
+            - name: CURIE_REQUESTER_CODING_INSTRUCTIONS_APPLY
+              value: {{ dig "requesterCodingInstructions" "apply" true (.Values.factory | default dict) | quote }}
             - name: FACTORY_CI_WAIT_S
               value: {{ include "curie.factory.str" (get (.Values.factory | default dict) "ciWaitSeconds" | default 3600) | quote }}
             - name: CURIE_FORGES
@@ -377,6 +484,10 @@ spec:
                   {{- include "curie.secretRef" (dict "root" . "existingSecret" .Values.api.githubTokenExistingSecret "existingSecretKey" .Values.api.githubTokenExistingSecretKey "defaultKey" "githubToken") | nindent 18 }}
             - name: GITHUB_REPO_ALLOWLIST
               value: {{ .Values.api.githubRepoAllowlist | toJson | quote }}
+            {{- with (get (.Values.api | default dict) "factoryPublicationLabels") }}
+            - name: CURIE_FACTORY_PUBLICATION_LABELS
+              value: {{ . | toJson | quote }}
+            {{- end }}
             {{- include "curie.env.otel" (dict "root" . "extraEnv" .Values.api.extraEnv) | nindent 12 }}
             # GitHub App identity (ADR-0092). When both are set the platform
             # mints a one-hour token scoped to the single repository it is
@@ -425,7 +536,7 @@ spec:
               value: {{ include "curie.codeHostTrust.path" . | quote }}
             {{- end }}
             - name: LANGFUSE_HOST
-              value: {{ include "curie.langfuse.url" . }}
+              value: {{ include "curie.langfuse.url" . | quote }}
             - name: LANGFUSE_PUBLIC_KEY
               value: {{ .Values.langfuse.init.projectPublicKey | quote }}
             - name: LANGFUSE_SECRET_KEY
@@ -463,14 +574,9 @@ spec:
               value: {{ $resumeReconcilerGrace | quote }}
             - name: RESUME_RECONCILER_BATCH_LIMIT
               value: {{ .Values.api.resumeReconciler.batchLimit | quote }}
-            # Slack bot token for the approval user-group authorizer (#420): the
-            # API resolves usergroups.users.list itself rather than trusting a
-            # caller-asserted membership claim (ADR-0034). Every Slack identity's
-            # bot token comes from the one helper dispatcher.yaml and worker.yaml
-            # also render (curie.env.slack), so the three cannot drift apart.
-            # Rendered unconditionally; a declared approver group with no token
-            # then fails closed at resolve time, which is the intended posture.
+            # Identity declarations select gateway ports without mounting provider credentials.
             {{- include "curie.env.slack" (dict "root" . "workload" "api") | trim | nindent 12 }}
+            {{- include "curie.env.channelGateway" (dict "root" . "caller" "api") | nindent 12 }}
             # Expiry sweeper cadence (#412). Rendered unconditionally, not behind
             # an optional-value guard, because the disable value 0 is falsy in Go
             # templates and would be silently dropped, leaving the app default
@@ -489,10 +595,17 @@ spec:
             # Per-thread conversation transcript cap in bytes (#3301).
             - name: TRANSCRIPT_MAX_THREAD_BYTES
               value: {{ .Values.api.transcriptMaxThreadBytes | int64 | quote }}
+            {{- if include "curie.httpIdentity.apiSecret" . }}
+            # HTTP identity operator file (HTTP-INVOCATION-EXECUTION-20).
+            - name: CURIE_HTTP_IDENTITY_DIR
+              value: /var/run/curie/http-identity
+            {{- end }}
             {{- $checksumExtraEnv | nindent 12 }}
           ports:
             - name: http
               containerPort: 8000
+            - name: https
+              containerPort: {{ $connectorProofTls.port }}
           readinessProbe:
             httpGet:
               path: /ready
@@ -505,16 +618,59 @@ spec:
             {{- toYaml .Values.api.livenessProbe | nindent 12 }}
           resources:
             {{- include "curie.api.resources" . | nindent 12 }}
-          {{- $codeHostTrust := include "curie.codeHostTrust.name" . }}
-          {{- $forgeCredentials := include "curie.factory.hasCredentials" . }}
-          {{- if or $codeHostTrust $forgeCredentials }}
+          {{- $httpIdentity := include "curie.httpIdentity.apiSecret" . }}
+          {{- $providerCa := include "curie.httpIdentity.providerCaBundle" . }}
           volumeMounts:
+            {{- if $voiceClaim }}
+            - name: factory-voice-model
+              mountPath: /var/run/curie/voice
+              readOnly: true
+            {{- end }}
+            {{- range $purpose, $ref := $connectorProofRefs }}
+            - name: connector-proof-{{ $purpose }}
+              mountPath: /var/run/curie/connector-proof/{{ $purpose }}
+              readOnly: true
+            {{- end }}
+            - name: api-connector-proof-tls
+              mountPath: /var/run/curie/api-tls
+              readOnly: true
+            {{- include "curie.channelGateway.clientMount" . | nindent 12 }}
             {{- include "curie.codeHostTrust.volumeMount" . | nindent 12 }}
             {{- include "curie.factory.credentialMount" . | nindent 12 }}
-          {{- end }}
-      {{- if or $codeHostTrust $forgeCredentials }}
+            {{- if $httpIdentity }}
+            - name: http-identity
+              mountPath: /var/run/curie/http-identity
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- if $voiceClaim }}
+        - name: factory-voice-model
+          persistentVolumeClaim:
+            claimName: {{ $voiceClaim | quote }}
+            readOnly: true
+        {{- end }}
+        {{- range $purpose, $ref := $connectorProofRefs }}
+        - name: connector-proof-{{ $purpose }}
+          secret:
+            secretName: {{ $ref.name | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ $ref.key | quote }}
+                path: keyset.json
+        {{- end }}
+        - name: api-connector-proof-tls
+          secret:
+            secretName: {{ $connectorProofTls.secretName | quote }}
+            defaultMode: 0440
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        {{- include "curie.channelGateway.clientVolume" . | nindent 8 }}
         {{- include "curie.codeHostTrust.volume" . | nindent 8 }}
         {{- include "curie.factory.credentialVolume" . | nindent 8 }}
-      {{- end }}
+        {{- if $httpIdentity }}
+        {{- include "curie.httpIdentity.volume" (dict "name" "http-identity" "secret" $httpIdentity "files" (compact (list "api-runtime.json" (ternary "provider-ca.pem" "" (eq $providerCa "true"))))) | nindent 8 }}
+        {{- end }}
 {{- end }}

@@ -16,10 +16,22 @@
       "version": "1.0"
     },
     {
+      "result": "AgentSkillInstallOutput",
+      "kind": "CliOutput",
+      "schema": "agent-skill-install.schema.json",
+      "version": "1.1"
+    },
+    {
+      "result": "AgentSkillsInstallOutput",
+      "kind": "CliOutput",
+      "schema": "agent-skills-install.schema.json",
+      "version": "1.1"
+    },
+    {
       "result": "AllTargetsDeployOutput",
       "kind": "CliOutput",
       "schema": "deploy.schema.json",
-      "version": "1.2"
+      "version": "1.3"
     },
     {
       "result": "ApplyOutput",
@@ -31,7 +43,13 @@
       "result": "ApprovalsOutput",
       "kind": "CliOutput",
       "schema": "approvals.schema.json",
-      "version": "2.4"
+      "version": "2.7"
+    },
+    {
+      "result": "RequesterIdentityOutput",
+      "kind": "CliOutput",
+      "schema": "approvals.schema.json",
+      "version": "2.7"
     },
     {
       "result": "BudgetOutput",
@@ -76,6 +94,12 @@
       "version": "1.0"
     },
     {
+      "result": "ClusterAccessOutput",
+      "kind": "CliOutput",
+      "schema": "cluster-access.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "ClusterDownOutput",
       "kind": "CliOutput",
       "schema": "cluster-down.schema.json",
@@ -91,7 +115,7 @@
       "result": "ClusterStatusOutput",
       "kind": "CliOutput",
       "schema": "cluster-status.schema.json",
-      "version": "1.6"
+      "version": "1.7"
     },
     {
       "result": "ClusterUpOutput",
@@ -106,6 +130,12 @@
       "version": "1.1"
     },
     {
+      "result": "CodingInstructionsOutput",
+      "kind": "CliOutput",
+      "schema": "coding-instructions.schema.json",
+      "version": "1.1"
+    },
+    {
       "result": "CommsOutput",
       "kind": "CliOutput",
       "schema": "comms.schema.json",
@@ -115,6 +145,12 @@
       "result": "ConnectorBuildOutput",
       "kind": "CliOutput",
       "schema": "build.schema.json",
+      "version": "1.0"
+    },
+    {
+      "result": "CoworkerTeamsBackfillOutput",
+      "kind": "CliOutput",
+      "schema": "coworker-teams-backfill.schema.json",
       "version": "1.0"
     },
     {
@@ -133,7 +169,7 @@
       "result": "DeployOutput",
       "kind": "CliOutput",
       "schema": "deploy.schema.json",
-      "version": "1.2"
+      "version": "1.3"
     },
     {
       "result": "DiffOutput",
@@ -163,25 +199,31 @@
       "result": "EvalOutput",
       "kind": "CliOutput",
       "schema": "eval.schema.json",
-      "version": "1.3"
+      "version": "1.4"
     },
     {
       "result": "FactoryAppRegistrationOutput",
       "kind": "CliOutput",
       "schema": "factory.schema.json",
-      "version": "2.0"
+      "version": "2.1"
     },
     {
       "result": "FactoryAppSetupOutput",
       "kind": "CliOutput",
       "schema": "factory.schema.json",
-      "version": "2.0"
+      "version": "2.1"
+    },
+    {
+      "result": "FactoryExplainOutput",
+      "kind": "CliOutput",
+      "schema": "factory-explain.schema.json",
+      "version": "1.0"
     },
     {
       "result": "FactoryIntakeOutput",
       "kind": "CliOutput",
       "schema": "factory.schema.json",
-      "version": "2.0"
+      "version": "2.1"
     },
     {
       "result": "GithubAppOutput",
@@ -256,10 +298,22 @@
       "version": "2.2"
     },
     {
+      "result": "MigrationOutput",
+      "kind": "CliOutput",
+      "schema": "migrate-protected-process.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "MemoryOutput",
       "kind": "CliOutput",
       "schema": "memory.schema.json",
       "version": "2.2"
+    },
+    {
+      "result": "MemoryRulesOutput",
+      "kind": "CliOutput",
+      "schema": "memory-rules.schema.json",
+      "version": "1.1"
     },
     {
       "result": "MessageDryRunOutput",
@@ -283,7 +337,7 @@
       "result": "ModelCreditOutput",
       "kind": "CliOutput",
       "schema": "model-credit.schema.json",
-      "version": "1.0"
+      "version": "1.1"
     },
     {
       "result": "ObservabilityOnlyOutput",
@@ -325,7 +379,7 @@
       "result": "OverridesOutput",
       "kind": "CliOutput",
       "schema": "overrides.schema.json",
-      "version": "3.0"
+      "version": "4.0"
     },
     {
       "result": "PreflightOutput",
@@ -344,6 +398,18 @@
       "kind": "CliOutput",
       "schema": "publication-policy.schema.json",
       "version": "1.0"
+    },
+    {
+      "result": "FactoryAutonomyOutput",
+      "kind": "CliOutput",
+      "schema": "factory-autonomy.schema.json",
+      "version": "1.0"
+    },
+    {
+      "result": "FactoryProgressOutput",
+      "kind": "CliOutput",
+      "schema": "factory-progress.schema.json",
+      "version": "1.1"
     },
     {
       "result": "QuickstartOutput",
@@ -424,6 +490,12 @@
       "version": "1.1"
     },
     {
+      "result": "SubscriptionOutput",
+      "kind": "CliOutput",
+      "schema": "subscription.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "SchedulesOutput",
       "kind": "CliOutput",
       "schema": "schedules.schema.json",
@@ -433,7 +505,7 @@
       "result": "HookFireOutput",
       "kind": "CliOutput",
       "schema": "hook-fire.schema.json",
-      "version": "1.2"
+      "version": "1.3"
     },
     {
       "result": "SreBotRenderOutput",
@@ -448,16 +520,34 @@
       "version": "1.0"
     },
     {
+      "result": "VoiceFixturesOutput",
+      "kind": "CliOutput",
+      "schema": "regenerate-voice-fixtures.schema.json",
+      "version": "1.0"
+    },
+    {
+      "result": "WakeKeyOutput",
+      "kind": "CliOutput",
+      "schema": "wake-key.schema.json",
+      "version": "1.0"
+    },
+    {
+      "result": "WorkItemRetryOutput",
+      "kind": "CliOutput",
+      "schema": "work-item-retry.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "WorkItemsOutput",
       "kind": "CliOutput",
       "schema": "work-items.schema.json",
-      "version": "2.0"
+      "version": "2.5"
     },
     {
       "result": "all_targets_deploy_failure_json",
       "kind": "builder",
       "schema": "deploy.schema.json",
-      "version": "1.2"
+      "version": "1.3"
     },
     {
       "result": "error_json",
@@ -469,7 +559,7 @@
       "result": "eval_json",
       "kind": "builder",
       "schema": "eval.schema.json",
-      "version": "1.3"
+      "version": "1.4"
     },
     {
       "result": "message_awaiting_approval_json",

@@ -239,8 +239,6 @@ def test_source_policy_additive_upgrade_preserves_existing_agent(
     _columns()
     after = sql_dicts("SELECT * FROM curie.agents WHERE id = :id", {"id": agent_id})
     assert len(before) == len(after) == 1
-    # Deploy notifications and the reviewer model, then tenant scope and bot
-    # identity (#2911).
     added = {
         "deploy_notifications": False,
         "reviewer_model": None,
@@ -250,6 +248,12 @@ def test_source_policy_additive_upgrade_preserves_existing_agent(
         "topic_policy_ref": None,
         "data_classification_ref": None,
         "retention_policy_ref": None,
+        "connector_requester_identity": False,
+        "connector_requester_identity_version": 1,
+        "factory_slack_channel": None,
+        "factory_public_slack_channel": None,
+        "factory_slack_since": None,
+        "memory_rule_proposals": False,
     }
     assert not set(added) & set(before[0])
     assert set(after[0]) == set(before[0]) | set(added)

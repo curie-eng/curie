@@ -19,8 +19,10 @@ import importlib
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import traceback
@@ -69,6 +71,7 @@ class _FakeCommands:
         self.available = True
         self.fail_stage: str | None = None
         self.head_sha = "a" * 40
+        self.chart_app_version: str | None = None
         self.clone_url = clone_url
         self.authenticated_url = clone_url.replace(
             "https://", "https://redeemed-credential-value@", 1
@@ -110,6 +113,18 @@ class _FakeCommands:
                 "\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
             )
             (checkout / "README.md").write_text("workspace ready\n")
+            if self.chart_app_version is not None:
+                chart = checkout / "charts" / "curie"
+                chart.mkdir(parents=True)
+                (chart / "Chart.yaml").write_text(
+                    f'appVersion: "{self.chart_app_version}"\n', encoding="utf-8"
+                )
+                curie_dir = checkout / ".curie"
+                curie_dir.mkdir(parents=True)
+                (curie_dir / "checkout.json").write_text(
+                    json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}),
+                    encoding="utf-8",
+                )
             return _CommandResult()
 
         if "fetch" in args:
@@ -142,8 +157,9 @@ class _FakeCommands:
 
 
 class _FakeCredentialClient:
-    def __init__(self, workspace: Any) -> None:
+    def __init__(self, workspace: Any, *, base_commit: str | None = None) -> None:
         self._workspace = workspace
+        self._base_commit = base_commit
         self.requested: list[uuid.UUID] = []
 
     def redeem(self, deployment_id: uuid.UUID, conversation_id: str) -> Any:
@@ -155,6 +171,7 @@ class _FakeCredentialClient:
             authorization_header=GIT_CREDENTIAL,
             origin="https://github.com",
             header_form="authorization_basic",
+            base_commit=self._base_commit,
         )
 
 
@@ -237,11 +254,12 @@ def _preparer(
     objects: _StreamingObjectStore | None = None,
     limits: Any | None = None,
     clock: Any | None = None,
+    credentials: _FakeCredentialClient | None = None,
 ) -> tuple[Any, _FakeCommands, _StreamingObjectStore]:
     command_port = commands or _FakeCommands()
     object_port = objects or _StreamingObjectStore()
     preparer = workspace.WorkspacePreparer(
-        credentials=_FakeCredentialClient(workspace),
+        credentials=credentials or _FakeCredentialClient(workspace),
         commands=command_port,
         objects=object_port,
         scratch_root=tmp_path / "clone-scratch",
@@ -338,6 +356,213 @@ def test_clone_is_private_full_blob_shallow_and_refuses_redirects(
     assert "http.followRedirects=false" in config_entries
     assert GIT_CREDENTIAL in config_entries
     assert stat.S_IMODE(prepared.checkout_mode) == 0o700
+
+
+def test_clone_fetches_only_the_chart_release_tag_shallowly(workspace: Any, tmp_path: Path) -> None:
+    """The clone stays tagless; exactly the chart version tag is fetched at depth 1."""
+    commands = _FakeCommands()
+    commands.chart_app_version = "0.18.5"
+    preparer, _, _ = _preparer(workspace, tmp_path, commands=commands)
+    _prepare(preparer)
+
+    clone_call = next(call for call in commands.calls if "clone" in call.get("argv", []))
+    assert "--no-tags" in clone_call["argv"]
+    tag_fetches = [
+        call
+        for call in commands.calls
+        if "fetch" in call.get("argv", []) and any("refs/tags/" in part for part in call["argv"])
+    ]
+    assert len(tag_fetches) == 1
+    assert tag_fetches[0]["argv"] == [
+        "git",
+        "fetch",
+        "--depth=1",
+        "--no-tags",
+        "origin",
+        "+refs/tags/v0.18.5:refs/tags/v0.18.5",
+    ]
+    assert GIT_CREDENTIAL in tag_fetches[0]["env"]["GIT_CONFIG_VALUE_1"]
+    assert not any(
+        "checkout" in call.get("argv", []) and any("v0.18.5" in part for part in call["argv"])
+        for call in commands.calls
+    )
+
+
+def test_missing_chart_release_tag_does_not_fail_preparation(
+    workspace: Any, tmp_path: Path
+) -> None:
+    """A version whose tag is not pushed yet prepares without the tag."""
+
+    class _MissingTagCommands(_FakeCommands):
+        def run(self, argv: Sequence[str], **kwargs: Any) -> Any:
+            if "fetch" in [str(part) for part in argv] and any(
+                "refs/tags/" in str(part) for part in argv
+            ):
+                raise workspace.GitCommandError(
+                    "fetch", 128, "fatal: couldn't find remote ref refs/tags/v0.18.5"
+                )
+            return super().run(argv, **kwargs)
+
+    commands = _MissingTagCommands()
+    commands.chart_app_version = "0.18.5"
+    preparer, _, objects = _preparer(workspace, tmp_path, commands=commands)
+    prepared = _prepare(preparer)
+
+    assert objects.objects[prepared.object_key]
+
+
+def test_malformed_chart_app_version_is_never_fetched_as_a_ref(
+    workspace: Any, tmp_path: Path
+) -> None:
+    commands = _FakeCommands()
+    commands.chart_app_version = "0.18.5:refs/heads/main"
+    preparer, _, _ = _preparer(workspace, tmp_path, commands=commands)
+    _prepare(preparer)
+
+    assert not any(
+        "fetch" in call.get("argv", []) and any("refs/tags/" in part for part in call["argv"])
+        for call in commands.calls
+    )
+    assert not any(
+        "refs/heads/main" in part for call in commands.calls for part in call.get("argv", [])
+    )
+
+
+def _pointer_checkout(root: Path, *, pointer: str = "charts/curie/Chart.yaml") -> Path:
+    checkout = root / "checkout"
+    (checkout / ".curie").mkdir(parents=True)
+    (checkout / ".curie" / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": pointer}), encoding="utf-8"
+    )
+    chart = checkout / "charts" / "curie"
+    chart.mkdir(parents=True)
+    (chart / "Chart.yaml").write_text('appVersion: "1.2.3"\n', encoding="utf-8")
+    return checkout
+
+
+def _external_chart(root: Path, relative: str = "curie/Chart.yaml") -> Path:
+    external = root / "external" / relative
+    external.parent.mkdir(parents=True, exist_ok=True)
+    external.write_text('appVersion: "9.9.9"\n', encoding="utf-8")
+    return external
+
+
+def test_chart_release_tag_follows_a_custom_valid_pointer(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = tmp_path / "checkout"
+    (checkout / ".curie").mkdir(parents=True)
+    (checkout / ".curie" / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": "deploy/custom.yaml"}), encoding="utf-8"
+    )
+    (checkout / "deploy").mkdir()
+    (checkout / "deploy" / "custom.yaml").write_text('appVersion: "1.2.3"\n', encoding="utf-8")
+
+    assert workspace._chart_release_tag(checkout) == "v1.2.3"
+
+
+def test_chart_release_tag_refuses_a_symlinked_top_level_parent(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    _external_chart(tmp_path)
+    chart_link = checkout / "charts"
+    shutil.rmtree(chart_link)
+    chart_link.symlink_to(tmp_path / "external", target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_nested_parent(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    _external_chart(tmp_path)
+    nested = checkout / "charts" / "curie"
+    shutil.rmtree(nested)
+    nested.symlink_to(tmp_path / "external" / "curie", target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_chart_leaf(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external = _external_chart(tmp_path)
+    leaf = checkout / "charts" / "curie" / "Chart.yaml"
+    leaf.unlink()
+    leaf.symlink_to(external)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_pointer_directory(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external_dir = tmp_path / "external-curie"
+    external_dir.mkdir()
+    (external_dir / "checkout.json").write_text(
+        json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}), encoding="utf-8"
+    )
+    shutil.rmtree(checkout / ".curie")
+    (checkout / ".curie").symlink_to(external_dir, target_is_directory=True)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+def test_chart_release_tag_refuses_a_symlinked_pointer_leaf(
+    workspace: Any, tmp_path: Path
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    external = tmp_path / "external-checkout.json"
+    external.write_text(
+        json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"}), encoding="utf-8"
+    )
+    pointer = checkout / ".curie" / "checkout.json"
+    pointer.unlink()
+    pointer.symlink_to(external)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+@pytest.mark.parametrize(
+    "pointer",
+    [
+        "../outside.yaml",
+        "charts/../Chart.yaml",
+        "/etc/curie-chart.yaml",
+        "charts//Chart.yaml",
+        "charts/curie/",
+        "",
+    ],
+)
+def test_chart_release_tag_refuses_unclean_pointer_paths(
+    workspace: Any, tmp_path: Path, pointer: str
+) -> None:
+    checkout = _pointer_checkout(tmp_path, pointer=pointer)
+
+    assert workspace._chart_release_tag(checkout) is None
+
+
+@pytest.mark.parametrize(
+    "config_text",
+    [
+        "not json",
+        '["charts/curie/Chart.yaml"]',
+        '{"other": "charts/curie/Chart.yaml"}',
+        '{"release_tag_from_chart": "charts/curie/Chart.yaml", "extra": true}',
+        '{"release_tag_from_chart": 3}',
+    ],
+)
+def test_chart_release_tag_refuses_malformed_checkout_pointer(
+    workspace: Any, tmp_path: Path, config_text: str
+) -> None:
+    checkout = _pointer_checkout(tmp_path)
+    (checkout / ".curie" / "checkout.json").write_text(config_text, encoding="utf-8")
+
+    assert workspace._chart_release_tag(checkout) is None
 
 
 def test_lineage_prepare_clones_the_stored_branch_at_the_exact_expected_head(
@@ -739,7 +964,7 @@ def test_quoted_prior_reply_never_selects_a_repository(workspace: Any) -> None:
     neutralizes every slash in the quoted root, so both old and new workers see
     its repository-looking tokens as inert during a rolling upgrade.
     """
-    from curie_dispatcher.thread_context import (
+    from curie_channel_gateway.slack.thread_context import (
         render_prior_reply,
         render_unavailable_notice,
     )
@@ -1716,6 +1941,55 @@ def test_headless_lineage_claim_owns_original_base_for_later_publication(
     assert "clone" in commands.events
 
 
+def test_lineage_absent_readmit_claim_pins_credential_base(
+    workspace: Any, tmp_path: Path
+) -> None:
+    """#4948: a re-admitted run whose failed lineage reads absent claims at the
+    WorkItem's re-admit base -- the credential pin, with no lineage pin above it."""
+
+    readmit_base = "b" * 40
+    commands = _FakeCommands()
+    commands.head_sha = "d" * 40
+    preparer, _, _objects = _preparer(
+        workspace,
+        tmp_path,
+        commands=commands,
+        credentials=_FakeCredentialClient(workspace, base_commit=readmit_base),
+    )
+    observed: list[dict[str, object]] = []
+
+    class Substrate(_RecordingSubstrate):
+        def claim(self, thread_key: str, **kwargs: object) -> object:
+            observed.append({"thread_key": thread_key, **kwargs})
+            return super().claim(thread_key, **kwargs)
+
+    coordinator = workspace.WorkspaceClaimCoordinator(
+        preparer=preparer,
+        substrate=Substrate(),
+    )
+
+    result = coordinator.claim_or_resume_with_handle(
+        thread_key="1700000000.000100",
+        deployment_id=DEPLOYMENT_ID,
+        repo_full_name="acme-corp/acme-bot",
+        publication_visible_outcome_revision=0,
+    )
+
+    assert result.prepared.base_sha == readmit_base
+    assert result.prepared.materialized_head == readmit_base
+    fetch_pins = [
+        call["argv"][-1] for call in commands.calls if "fetch" in call.get("argv", [])
+    ]
+    assert fetch_pins == [readmit_base]
+    checkout_pins = [
+        call["argv"][-1]
+        for call in commands.calls
+        if "checkout" in call.get("argv", []) and "--detach" in call["argv"]
+    ]
+    assert checkout_pins == [readmit_base]
+    assert observed[0]["workspace_materialized_head"] == readmit_base
+
+
 def test_late_handoff_revalidation_refusal_restores_ownership_and_old_route(
     workspace: Any, tmp_path: Path
 ) -> None:
@@ -2424,6 +2698,177 @@ def _extract_archive(payload: bytes, destination: Path) -> Path:
     return destination
 
 
+def _conflict_preparer(
+    workspace: Any, tmp_path: Path, repo: str
+) -> tuple[Any, Path, str, str, str]:
+    source = _source_repo(tmp_path, files={"rules.txt": "common\n"}, links={})
+    common = _git(source, "rev-parse", "HEAD").strip()
+    _git(source, "checkout", "-b", "feature")
+    (source / "rules.txt").write_text("feature rule\n")
+    (source / "feature.txt").write_text("feature behavior\n")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-m", "Feature")
+    head = _git(source, "rev-parse", "HEAD").strip()
+    _git(source, "checkout", "main")
+    (source / "rules.txt").write_text("base rule\n")
+    (source / "base.txt").write_text("base behavior\n")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-m", "Base change")
+    base = _git(source, "rev-parse", "HEAD").strip()
+    _git(source, "commit", "--allow-empty", "-m", "Later base advance")
+    url = f"https://github.com/{repo}.git"
+
+    class Credentials:
+        def select(self, _deployment: uuid.UUID, _thread: str, _author: str, requested: str) -> str:
+            assert requested == repo
+            return repo
+
+        def redeem(self, _deployment: uuid.UUID, _thread: str) -> Any:
+            return workspace.WorkspaceCredential(
+                repo_full_name=repo,
+                clone_url=url,
+                origin="https://github.com",
+                header_form="authorization_basic",
+                authorization_header=GIT_CREDENTIAL,
+                base_branch="main",
+                base_commit=common,
+            )
+
+    class LocalRemote(workspace.SubprocessCommands):
+        def run(self, argv: Sequence[str], **kwargs: Any) -> Any:
+            if argv[1] == "fetch":
+                argv = [
+                    "git",
+                    "-c",
+                    "protocol.version=0",
+                    "-c",
+                    f"url.{source.as_uri()}.insteadOf={url}",
+                    *argv[1:],
+                ]
+                kwargs["env"] = {**kwargs["env"], "GIT_ALLOW_PROTOCOL": "file"}
+            return super().run(argv, **kwargs)
+
+    preparer = workspace.WorkspacePreparer(
+        credentials=Credentials(),
+        commands=LocalRemote(),
+        objects=_StreamingObjectStore(),
+        scratch_root=tmp_path / "scratch",
+        limits=_limits(workspace),
+    )
+    return preparer, source, common, head, base
+
+
+def test_conflict_claim_archive_and_snapshot_retain_both_sides(
+    workspace: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+) -> None:
+    from curie_worker.publication_validation import (
+        PublicationValidationRefused,
+        validate_snapshot_against_base,
+    )
+    from curie_worker.sandbox import staging
+
+    from apps.worker.tests.test_publication_snapshot_trusted_base import _snapshot_over_http
+
+    preparer, source, common, head, base = _conflict_preparer(
+        workspace, tmp_path, "acme-corp/acme-bot"
+    )
+    coordinator = workspace.WorkspaceClaimCoordinator(
+        preparer=preparer, substrate=_RecordingSubstrate()
+    )
+    result = coordinator.claim_or_resume_with_handle(
+        thread_key="1700000000.000100",
+        deployment_id=DEPLOYMENT_ID,
+        repo_full_name="acme-corp/acme-bot",
+        lineage_branch="feature",
+        lineage_head=head,
+        conflict_workspace=workspace.ConflictWorkspace(head, base, ("rules.txt",)),
+    )
+    assert result.prepared.materialized_head == base
+    retained = coordinator.current("1700000000.000100")
+    assert retained is not None and retained.base_sha == base
+
+    def download(signed_request: Any, *, timeout: float) -> io.BytesIO:
+        assert signed_request.full_url == retained.reference.url
+        return io.BytesIO(preparer.objects.objects[retained.object_key])
+
+    monkeypatch.setattr(staging.urllib.request, "urlopen", download)
+    inputs = staging.ClaimInputStaging()
+    inputs._init_staging(
+        bundle_store={},
+        bundle_max_uncompressed_bytes=4096,
+        bundle_max_compression_ratio=10,
+        bundle_max_members=10,
+        workspace_limits=preparer.limits,
+        attachment_limits=None,
+    )
+    request.addfinalizer(lambda: inputs._cleanup_workspace("successor"))
+    boot = result.prepared.claim_env()
+    checkout = Path(
+        inputs._prepare_workspace(
+            "successor",
+            boot[workspace.WORKSPACE_REF_ENV],
+            boot[workspace.WORKSPACE_SHA256_ENV],
+        )
+    )
+    assert _git(checkout, "rev-parse", "HEAD").strip() == base
+    assert _git(checkout, "rev-parse", "refs/curie/conflict-head").strip() == head
+    assert _git(checkout, "merge-base", "HEAD", "refs/curie/conflict-head").strip() == common
+    merged = subprocess.run(
+        ["git", "merge", "--squash", "refs/curie/conflict-head"],
+        cwd=checkout,
+        env={**os.environ, **_LOCAL_GIT_ENV},
+        capture_output=True,
+        check=False,
+    )
+    assert merged.returncode == 1 and _git(checkout, "ls-files", "-u", "rules.txt")
+    (checkout / "rules.txt").write_text("base rule\nfeature rule\n")
+    _git(checkout, "add", "rules.txt")
+    candidate = _snapshot_over_http(checkout, retained.base_sha)
+    assert candidate.base_sha == base
+    assert set(candidate.changed_paths) == {"rules.txt", "feature.txt"}
+
+    def validate(protected: tuple[str, ...]) -> None:
+        validate_snapshot_against_base(
+            coordinator,
+            thread_key="1700000000.000100",
+            snapshot=candidate,
+            scratch_root=tmp_path,
+            protected_paths=protected,
+            allow_dependency_additions=False,
+            conflict_workspace=workspace.ConflictWorkspace(head, base, ("rules.txt",)),
+        )
+
+    validate(())
+    with pytest.raises(PublicationValidationRefused, match="protected"):
+        validate(("feature.txt",))
+    target = tmp_path / "reviewed-tree"
+    _git(tmp_path, "clone", str(source), str(target))
+    _git(target, "checkout", "--detach", base)
+    patch = tmp_path / "approved.patch"
+    patch.write_bytes(candidate.patch)
+    _git(target, "apply", "--index", str(patch))
+    assert (target / "rules.txt").read_text() == "base rule\nfeature rule\n"
+    assert (target / "base.txt").read_text() == "base behavior\n"
+    assert (target / "feature.txt").read_text() == "feature behavior\n"
+
+    for marker in ("<<<<<<< HEAD", "=======", ">>>>>>> feature", "||||||| base"):
+        (checkout / "rules.txt").write_text(f"resolved\n{marker}\n")
+        candidate = _snapshot_over_http(checkout, base)
+        with pytest.raises(PublicationValidationRefused, match="conflict marker"):
+            validate(())
+    (checkout / "rules.txt").write_text("Heading\n===========\ninline <<<<<<< HEAD\n")
+    candidate = _snapshot_over_http(checkout, base)
+    validate(())
+    for clean_path in ("base.txt", "feature.txt"):
+        clean = checkout / clean_path
+        original = clean.read_bytes()
+        clean.unlink()
+        candidate = _snapshot_over_http(checkout, base)
+        with pytest.raises(PublicationValidationRefused, match="outside the admitted conflict"):
+            validate(())
+        clean.write_bytes(original)
+
+
 def _workspace_warnings(caplog: pytest.LogCaptureFixture) -> list[Any]:
     return [
         record
@@ -2516,6 +2961,162 @@ def test_prepare_batches_skip_worktree_for_many_escaping_links(
         assert size <= workspace._UPDATE_INDEX_ARG_BUDGET + prefix_bytes
     assert sorted(path for argv in update_calls for path in argv[len(prefix) :]) == sorted(names)
     assert len(_workspace_warnings(caplog)) == 1
+
+
+def _schema_window_files(
+    *, revisions: list[str], candidate_head: str, graph: dict[str, list[str]]
+) -> dict[str, str]:
+    catalog = {
+        "revisions": revisions,
+        "candidate": {"schema_min": "0217", "schema_head": candidate_head},
+        "windows": {"0.18.5": {"schema_min": "0217", "schema_head": "0217"}},
+    }
+    serving = {
+        "schema_min": "0217",
+        "schema_head": candidate_head,
+        "revision_parents": graph,
+    }
+    compat = {"schema_min": "0217", "schema_head": candidate_head}
+    files = {
+        ".curie/checkout.json": json.dumps({"release_tag_from_chart": "charts/curie/Chart.yaml"})
+        + "\n",
+        "charts/curie/Chart.yaml": (
+            'apiVersion: v2\nname: curie\nversion: 0.18.5\nappVersion: "0.18.5"\n'
+        ),
+        "cli/src/application_schema_windows.json": json.dumps(catalog, indent=2) + "\n",
+        "packages/protected-hooks/src/curie_protected_hooks/schema_serving.json": (
+            json.dumps(serving, indent=2, sort_keys=True) + "\n"
+        ),
+        "apps/api/src/curie_api/schema_compat.json": json.dumps(compat) + "\n",
+        "docs/architecture-atlas/versions.json": json.dumps({"versions": [{"id": "v0.18.5"}]})
+        + "\n",
+    }
+    for revision in revisions:
+        down = None if revision == "0217" else "0217"
+        files[f"apps/api/alembic/versions/{revision}_rev.py"] = (
+            f"revision = {revision!r}\ndown_revision = {down!r}\n"
+        )
+    return files
+
+
+def _write_files(root: Path, files: dict[str, str]) -> None:
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+
+def test_shallow_sandbox_checkout_carries_the_release_tag_for_the_schema_gate(
+    workspace: Any, tmp_path: Path
+) -> None:
+    """A migration on next passes the real schema window gate in the archived checkout.
+
+    The bare remote mirrors the live shape: commit ``0217`` is tagged
+    ``v0.18.5``, main advances past it, and next adds migration ``0218`` and
+    moves only the candidate. The shallow clone is checked out at the next
+    tip, so the release tag is not HEAD and not reached at depth 1.
+    """
+    source = tmp_path / "schema-source"
+    source.mkdir()
+    _git(source, "init", "--quiet", "--initial-branch=main")
+    _write_files(
+        source,
+        _schema_window_files(revisions=["0217"], candidate_head="0217", graph={"0217": []}),
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Release 0.18.5")
+    release = _git(source, "rev-parse", "HEAD").strip()
+    _git(
+        source,
+        "-c",
+        "user.name=Workspace Test",
+        "-c",
+        "user.email=workspace-test@example.com",
+        "tag",
+        "-a",
+        "v0.18.5",
+        "-m",
+        "v0.18.5",
+    )
+    (source / "main.txt").write_text("main advances\n", encoding="utf-8")
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Main advance")
+    _git(source, "checkout", "--quiet", "-b", "next", "v0.18.5")
+    _write_files(
+        source,
+        _schema_window_files(
+            revisions=["0217", "0218"],
+            candidate_head="0218",
+            graph={"0217": [], "0218": ["0217"]},
+        ),
+    )
+    _git(source, "add", "-A")
+    _git(source, "commit", "--quiet", "-m", "Add migration 0218")
+    next_head = _git(source, "rev-parse", "HEAD").strip()
+    bare = tmp_path / "schema-bare.git"
+    _git(tmp_path, "clone", "--quiet", "--bare", str(source), str(bare))
+
+    class _BareRemoteCommands(workspace.SubprocessCommands):
+        def __init__(self) -> None:
+            self.calls: list[list[str]] = []
+
+        def run(self, argv: Sequence[str], **kwargs: Any) -> Any:
+            args = [str(part) for part in argv]
+            self.calls.append(args)
+            if len(args) > 1 and args[1] in {"clone", "fetch"}:
+                kwargs["env"] = {**(kwargs.get("env") or {}), "GIT_ALLOW_PROTOCOL": "file"}
+                argv = [
+                    "git",
+                    "-c",
+                    "protocol.version=0",
+                    "-c",
+                    "protocol.file.allow=always",
+                    "-c",
+                    f"url.{bare.as_uri()}.insteadOf={CLEAN_URL}",
+                    *args[1:],
+                ]
+            return super().run(argv, **kwargs)
+
+    class _NextCredentials:
+        def redeem(self, deployment_id: uuid.UUID, conversation_id: str) -> Any:
+            assert conversation_id == "1700000000.000100"
+            return workspace.WorkspaceCredential(
+                repo_full_name="acme-corp/acme-bot",
+                clone_url=CLEAN_URL,
+                authorization_header=GIT_CREDENTIAL,
+                origin="https://github.com",
+                header_form="authorization_basic",
+                base_branch="next",
+            )
+
+    commands = _BareRemoteCommands()
+    preparer = workspace.WorkspacePreparer(
+        credentials=_NextCredentials(),
+        commands=commands,
+        objects=_StreamingObjectStore(),
+        scratch_root=tmp_path / "clone-scratch",
+        limits=_limits(workspace),
+    )
+    prepared = _prepare(preparer)
+    checkout = _extract_archive(
+        preparer.objects.objects[prepared.object_key], tmp_path / "sandbox-checkout"
+    )
+
+    assert prepared.base_sha == next_head
+    assert _git(checkout, "rev-parse", "--is-shallow-repository").strip() == "true"
+    assert _git(checkout, "rev-parse", "HEAD").strip() == next_head
+    assert _git(checkout, "rev-parse", "--verify", "refs/tags/v0.18.5^{commit}").strip() == release
+    assert any("+refs/tags/v0.18.5:refs/tags/v0.18.5" in call for call in commands.calls)
+    checker = Path(__file__).resolve().parents[3] / "scripts" / "check-schema-window.py"
+    result = subprocess.run(
+        [sys.executable, str(checker), "--repo-root", str(checkout)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "schema-window OK" in result.stdout
+    assert "0218" in result.stdout
 
 
 def test_redact_git_diagnostic_strips_header_schemes_without_a_redeemed_credential(

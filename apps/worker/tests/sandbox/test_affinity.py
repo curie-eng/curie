@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from typing import Any
 
 import pytest
 import redis
 from curie_worker.sandbox import AffinityStore, RouteRecord, RouteState, SandboxHandle
+from curie_worker.sandbox.types import WorkItemRouteOwner
 from redis.asyncio import Redis as AsyncRedis
 
 
@@ -38,6 +40,82 @@ def test_round_trip_and_ttl(affinity: AffinityStore, redis_client: redis.Redis) 
     assert affinity.touch("T1", ttl_seconds=90)
     assert affinity.get("missing") is None
     assert not affinity.touch("missing", ttl_seconds=90)
+
+
+def test_credential_inventory_does_not_imply_retirement(affinity: AffinityStore) -> None:
+    affinity.remember_claim_credential("claim-active", "acme-agent", "acme-credential", ttl_s=60)
+    assert affinity.claim_credential("claim-active") == ("acme-agent", "acme-credential")
+    assert affinity.iter_claim_credentials() == [
+        ("claim-active", "acme-agent", "acme-credential")
+    ]
+    assert not affinity.claim_credential_retiring("claim-active")
+    assert not affinity.claim_credential_retiring("claim-absent")
+
+
+def test_retirement_is_durable_nonrenewing_and_forgotten_with_credential(
+    affinity: AffinityStore,
+    redis_client: redis.Redis,
+    pressure_redis_factory: Callable[[], AsyncRedis],
+    key_prefix: str,
+    request: pytest.FixtureRequest,
+) -> None:
+    pressure = pressure_redis_factory()
+    request.addfinalizer(lambda: asyncio.run(pressure.aclose()))
+    independent = AffinityStore(redis_client, pressure_client=pressure, key_prefix=key_prefix)
+    affinity.remember_claim_credential("claim-retiring", "acme-agent", "acme-credential", ttl_s=60)
+    credential_keys = list(redis_client.scan_iter(match=f"{key_prefix}:*"))
+    assert len(credential_keys) == 1
+    original_expiry = redis_client.pexpiretime(credential_keys[0])
+    affinity.mark_claim_credential_retiring("claim-retiring", ttl_s=10)
+    assert independent.claim_credential_retiring("claim-retiring")
+    keys = list(redis_client.scan_iter(match=f"{key_prefix}:*"))
+    assert len(keys) == 2
+    expiries = {key: redis_client.pexpiretime(key) for key in keys}
+    assert expiries[credential_keys[0]] == original_expiry
+    for _ in range(3):
+        independent.mark_claim_credential_retiring("claim-retiring", ttl_s=60)
+        assert {key: redis_client.pexpiretime(key) for key in keys} == expiries
+    assert independent.iter_claim_credentials() == [
+        ("claim-retiring", "acme-agent", "acme-credential")
+    ]
+    affinity.remember_claim_credential(
+        "claim-control", "acme-agent", "control-credential", ttl_s=60
+    )
+    independent.forget_claim_credential("claim-retiring")
+    independent.forget_claim_credential("claim-retiring")
+    assert affinity.claim_credential("claim-retiring") is None
+    assert not affinity.claim_credential_retiring("claim-retiring")
+    assert all(not redis_client.exists(key) for key in keys)
+    assert affinity.claim_credential("claim-control") == ("acme-agent", "control-credential")
+
+
+@pytest.mark.parametrize(("credential_ttl", "retirement_ttl"), [(1, 2), (2, 1)])
+def test_expired_credential_and_retirement_leave_no_inventory_or_index(
+    affinity: AffinityStore,
+    redis_client: redis.Redis,
+    key_prefix: str,
+    credential_ttl: int,
+    retirement_ttl: int,
+) -> None:
+    affinity.remember_claim_credential(
+        "claim-expiring", "acme-agent", "acme-credential", ttl_s=credential_ttl
+    )
+    affinity.mark_claim_credential_retiring("claim-expiring", ttl_s=retirement_ttl)
+    keys = list(redis_client.scan_iter(match=f"{key_prefix}:*"))
+    assert len(keys) == 2
+    assert all(0 < redis_client.pttl(key) <= 2_000 for key in keys)
+    deadline = time.monotonic() + 4
+    while any(redis_client.exists(key) for key in keys):
+        if time.monotonic() >= deadline:
+            raise RuntimeError("credential lifecycle keys did not expire")
+        time.sleep(0.01)
+    assert affinity.claim_credential("claim-expiring") is None
+    assert not affinity.claim_credential_retiring("claim-expiring")
+    assert affinity.iter_claim_credentials() == []
+    assert not list(redis_client.scan_iter(match=f"{key_prefix}:*"))
+    affinity.remember_claim_credential("claim-new", "acme-agent", "new-credential", ttl_s=60)
+    assert affinity.claim_credential("claim-new") == ("acme-agent", "new-credential")
+    assert not affinity.claim_credential_retiring("claim-new")
 
 
 def test_put_if_absent_loses_race(affinity: AffinityStore) -> None:
@@ -776,3 +854,90 @@ def test_route_replacement_after_scan_preserves_the_reused_sandbox(
             assert affinity.get("T-replaced") == replacement
 
     asyncio.run(go())
+
+
+@pytest.mark.parametrize("mode", [None, "service", "personal"])
+def test_unowned_routes_keep_the_previous_release_serialization(mode: str | None) -> None:
+    record = RouteRecord(handle=replace(_handle(), model_auth_mode=mode))
+    previous = {**asdict(record.handle), "state": record.state.value}
+    assert record.to_json() == json.dumps(previous, sort_keys=True)
+    assert RouteRecord.from_json(record.to_json()) == record
+    previous["work_item_owner"] = None
+    assert RouteRecord.from_json(json.dumps(previous)) == record
+
+
+def test_work_item_route_owner_round_trips() -> None:
+    record = RouteRecord(
+        handle=_handle(),
+        work_item_owner=WorkItemRouteOwner("example-request", 2, "acme-worker"),
+    )
+    assert RouteRecord.from_json(record.to_json()) == record
+
+
+def test_inventory_credentials_and_executor_routes_pipeline_reads(
+    redis_client: redis.Redis,
+    key_prefix: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Target 5: route_inventory, iter_claim_credentials, and executor_routes pipeline GETs."""
+
+    affinity = AffinityStore(redis_client, pressure_client=None, key_prefix=key_prefix)
+    for idx in range(5):
+        handle = replace(
+            _handle(),
+            claim_name=f"claim-pipe-{idx}",
+            sandbox_name=f"sbx-pipe-{idx}",
+            state_credential_agent=f"agent-{idx}",
+            state_credential_id=f"cred-{idx}",
+            state_token_exp=1_900_000_000 + idx,
+        )
+        assert affinity.put_if_absent(f"T-pipe-{idx}", RouteRecord(handle=handle), ttl_seconds=60)
+        affinity.remember_claim_credential(
+            f"claim-pipe-{idx}",
+            f"agent-{idx}",
+            f"cred-{idx}",
+            ttl_s=60,
+        )
+    for idx in range(3):
+        exec_handle = replace(
+            _handle(), claim_name=f"claim-exec-{idx}", sandbox_name=f"sbx-exec-{idx}"
+        )
+        assert affinity.put_if_absent(
+            f"action-exec:pipe-{idx}", RouteRecord(handle=exec_handle), ttl_seconds=60
+        )
+
+    direct_gets: list[str] = []
+    pipeline_calls: list[bool] = []
+    real_get = redis_client.get
+    real_pipeline = redis_client.pipeline
+
+    def tracking_get(name: Any, *args: Any, **kwargs: Any) -> Any:
+        direct_gets.append(str(name))
+        return real_get(name, *args, **kwargs)
+
+    def tracking_pipeline(*args: Any, **kwargs: Any) -> Any:
+        pipeline_calls.append(bool(kwargs.get("transaction", True)))
+        return real_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(redis_client, "get", tracking_get)
+    monkeypatch.setattr(redis_client, "pipeline", tracking_pipeline)
+
+    inventory = affinity.route_inventory()
+    all_claims = set().union(*inventory.values())
+    assert len(all_claims) == 8
+    assert direct_gets == [], f"route_inventory must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)
+
+    pipeline_calls.clear()
+    creds = affinity.iter_claim_credentials()
+    assert len(creds) == 5
+    assert {c[0] for c in creds} == {f"claim-pipe-{i}" for i in range(5)}
+    assert direct_gets == [], f"iter_claim_credentials must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)
+
+    pipeline_calls.clear()
+    exec_routes = affinity.executor_routes()
+    assert len(exec_routes) == 3
+    assert set(exec_routes) == {f"action-exec:pipe-{i}" for i in range(3)}
+    assert direct_gets == [], f"executor_routes must not issue N+1 GETs: {direct_gets}"
+    assert pipeline_calls and all(not tx for tx in pipeline_calls)

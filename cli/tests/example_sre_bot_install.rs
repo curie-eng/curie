@@ -540,6 +540,11 @@ for arg in "$@"; do
 done
 
 if [ "$1" = "get" ] && [ "$2" = "values" ]; then
+    if [ -f "${0%/*}/converged-helm-applied" ]; then
+        case " $* " in
+            *" --all "*) printf '%s\n' '{"agentSandbox":{"deploy":false}}'; exit 0 ;;
+        esac
+    fi
     if [ "${CURIE_TEST_HELM_VALUES:-absent}" = "absent" ]; then
         printf '%s\n' 'Error: release: not found' >&2
         exit 1
@@ -4059,7 +4064,9 @@ fn default_install_applies_one_identity_with_a_fixed_demo_namespace_ceiling() {
         "write authority must stay in the disposable namespace"
     );
     assert!(
-        !access.contains("sre-bot-writer") && !access.contains("sre-bot-scaler"),
+        !access.contains("sre-bot-writer")
+            && !access.contains("sre-bot-scaler")
+            && !access.contains("sre-bot-restarter"),
         "removed bespoke identities must not survive in rendered RBAC: {access}"
     );
 }

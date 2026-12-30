@@ -144,7 +144,11 @@ curl -X POST "$CURIE_API_URL/channels/turns" \
 - **`conversation_id`** is the thread key the platform keeps one live session
   per (an email thread id, a ticket id).
 - **`reply_ref`** is opaque and adapter-minted. The platform never parses it and
-  hands it back on every reply event. Email uses the upstream message id.
+  hands it back on every reply event for that delivery's turn, including across
+  an approval pause and resume. Each delivery gets its own `reply_ref` (reply
+  handle), so multiple deliveries on the same `conversation_id` keep separate
+  reply handles while sharing the conversation's session history. Email uses the
+  upstream message id.
 - **`attachments`** is optional and defaults to `[]`. Each entry is a file
   reference, never the bytes: a required `id` and `name`, plus optional
   `mime_type` and `size_bytes`. The `id` is yours and opaque. A reference with
@@ -214,7 +218,11 @@ There are four events, each carrying a `version` (see
 
 `conversation_id` is null for a message belonging to no conversation (a
 policy-routed approval card), and `reply_ref` is null when the channel has no
-addressable handle yet.
+addressable handle yet. When a turn carries an inbound `reply_ref`, every reply
+event for that turn (including `reply.post` for an in-thread approval card and
+the resumed `reply.update` and `turn.completed`) carries that delivery's own
+`reply_ref`, even when another delivery on the same `conversation_id` is
+admitted before the first turn finishes.
 
 In the order of a typical turn:
 
@@ -243,6 +251,53 @@ In the order of a typical turn:
 Every event above is version `"1.0"`. An adapter that decodes only 1.0 keeps
 receiving exactly the bodies it received before progress existed: a 1.1 field
 that is absent is left out of the body, never sent as null.
+
+Version `"1.5"` lets a paused `reply.update` carry `pending_approval_id`, the
+approval the requester is waiting on. When the field is present the event's
+`version` is `"1.5"`. The notice text is unchanged. The value is for
+correlation. It does not grant authority. The platform includes the field
+only when that binding's `reply_wire_version` is `"1.5"`. The setting
+applies to an HTTP channel binding, the kind whose replies the worker posts
+to the binding's own endpoint with the HTTP reply adapter. Email and any
+other private HTTP endpoint are in that set. Slack replies go through the
+Slack gateway, and github, gitlab, and jira replies go through the tracker
+sink, so the field has no effect on those bindings. Leave it unset and the
+pause notice stays on the previous wire, so a closed 1.4 model still parses
+it. Set `reply_wire_version` to `"1.5"` when you add the HTTP binding
+(`POST /agents/{id}/channels` or the channel on agent create) after your
+adapter models the field. A later move keeps the stored value. Changing it
+is a remove and an add.
+
+Version `"1.6"`
+([ADR-0309](../adr/0309-structured-approval-and-grant-status-on-reply-wire.md))
+adds structured approval state on `reply.update` as `approval_status`:
+`approval_id`, `request_id`, `approval_state` (`pending`, `approved`,
+`rejected`, `withdrawn` or `expired`), `grant_state` (only with `approved`),
+`approver_display_name` (only on `approved` and `rejected`, and null when the
+approver has no display name), `resource`, `level`, `duration` and `sequence`.
+Set the binding's `reply_wire_version` to `"1.6"` to receive it; a NULL or
+`"1.5"` binding keeps its exact prior bodies. A 1.6 `reply.update` takes one
+of two shapes:
+
+1. The **pause notice** is the 1.5 notice (`text` and `pending_approval_id`)
+   plus `approval_status` with `approval_state` `pending` and `sequence` 1. It
+   carries no `delivery_id`; dedupe a retry on `approval_id` and `sequence`.
+2. A **status-only update** reports each later transition: an answer, an
+   expiry, a withdrawal by the issuing connector, or a grant transition that
+   connector reports (`approved` with a `grant_state`). It carries a
+   `delivery_id`, `approval_status` with `sequence` 2 or more, and no answer
+   field at all (`text`, `message`, `settled` and `nav` are absent, not null).
+   It can arrive after `turn.completed`. `target.reply_ref` is the pause
+   notice's ref, or null when none was kept; then key the status on
+   `conversation_id` and `approval_id`.
+
+Branch on `approval_status` first, as on `progress`, so a status-only update
+never replaces or clears answer text. Dedupe on `delivery_id`, ignore any
+`sequence` at or below the last you applied for that approval, and answer 200
+with `{"ref": ...}`. The worker retries a failed delivery with the same
+`delivery_id` up to 5 attempts in total; a 4xx other than 408 or 429 ends it
+at once. Moving the binding back to `"1.5"` or NULL drops any update still
+owed.
 
 Version `"1.1"`
 ([ADR-0130](../adr/0130-deliberate-progress-is-bounded-durable-channel-state.md))

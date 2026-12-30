@@ -10,18 +10,28 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import time
+import json
+import logging
+import re
+import socket
 import uuid
+from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
+import redis
+import redis.asyncio as async_redis
 from curie_api.config import get_settings
+from curie_api.crud import publication_queries
+from curie_api.crud.errors import PublicationLineageConflict
+from curie_api.crud.lineages import advance_publication_lineage
 from curie_api.factory_rediscovery import issue_marker
-from curie_api.forges.config import ForgesConfig
 from curie_api.forges.errors import Ambiguous, NotFound, Unavailable
-from curie_api.forges.registry import build_registry
+from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import (
     Commit,
     FactoryPublication,
@@ -30,11 +40,36 @@ from curie_api.forges.types import (
     PullRequestState,
     RepositoryRef,
 )
-from curie_api.models import ExecutionRequest, Publication, WorkItem
+from curie_api.models import (
+    Approval,
+    ApprovalStatus,
+    ExecutionRequest,
+    Publication,
+    ThreadPublicationLineage,
+    WorkItem,
+)
+from curie_api.publication_authority import VerifiedPublicationIdentity
+from curie_api.publication_pulls import PullRequestRefused
+from curie_api.publication_verification import (
+    VerifiedPublicationCommit,
+    publication_base_ref,
+    verify_publication_commit,
+)
 from curie_api.routers import publication_code_host
+from curie_api.schemas.publications import PublicationLineageAdvance
+from curie_test_support.valkey import NO_RETRY
 from fastapi.testclient import TestClient
-from forge_fakes.github import forges_document
+from forge_fakes.github import (
+    GitHubAPI,
+    _Credentials,
+    fake_installation_tokens,
+    forges_document,
+    forges_env_json,
+    github_repository_binding,
+)
 from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.tests.test_workitem_outcomes import (  # noqa: F401 - the stack fixture
     BASE_SHA,
@@ -65,6 +100,7 @@ ROUTES = (
     ("POST", "pull-request/metadata", None),
 )
 UPDATED_AT = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40,64}")
 
 
 class _CodeHost:
@@ -74,13 +110,19 @@ class _CodeHost:
         self.head: str | None = HEAD_SHA
         self.existing: PullRequest | None = None
         self.opened: list[dict[str, Any]] = []
+        self.label_calls: list[tuple[PullRequestRef, list[str]]] = []
+        self.label_fail: Exception | None = None
         self.calls: list[str] = []
         self.publications: tuple[FactoryPublication, ...] = ()
         self.commit = Commit(sha=HEAD_SHA, parents=("0" * 40,), message="unmarked")
         self.commits: dict[str, Commit] = {}
         self.base_head: str | None = BASE_SHA
         self.default_branch = "main"
+        self.kind = "github"
+        self.host = "github.com"
         self.reads: list[str] = []
+        self.ancestry_calls: list[tuple[str, str]] = []
+        self.ancestry_fail: Exception | None = None
         self.branch_reads: list[str] = []
         self.read_delay = 0.0
         self.on_read: Any = None
@@ -121,6 +163,13 @@ class _CodeHost:
             pull_request.repository, title=self.title, body=self.body, updated_at=UPDATED_AT
         )
 
+    async def add_pull_request_labels(
+        self, pull_request: PullRequestRef, labels: list[str]
+    ) -> None:
+        self.label_calls.append((pull_request, list(labels)))
+        if self.label_fail is not None:
+            raise self.label_fail
+
     async def branch_head(self, repository: RepositoryRef, branch: str) -> str | None:
         self.calls.append("branch_head")
         self._maybe_fail()
@@ -139,10 +188,36 @@ class _CodeHost:
             raise NotFound("commit_not_found")
         return self.commits[sha]
 
+    async def is_ancestor(self, repository: RepositoryRef, ancestor: str, descendant: str) -> bool:
+        # One forge call, like a compare or merge-base request, answered from the whole graph.
+        self.ancestry_calls.append((ancestor, descendant))
+        self._maybe_fail()
+        if self.ancestry_fail is not None:
+            raise self.ancestry_fail
+        if ancestor == descendant:
+            return True
+        pending = [descendant]
+        visited: set[str] = set()
+        while pending:
+            sha = pending.pop()
+            if sha in visited:
+                continue
+            visited.add(sha)
+            commit = self.commits.get(sha)
+            if commit is None or commit.sha != sha:
+                raise Unavailable("commit_unreadable")
+            for parent in commit.parents:
+                if not _COMMIT_SHA.fullmatch(parent):
+                    raise Unavailable("commit_unreadable")
+                if parent == ancestor:
+                    return True
+                pending.append(parent)
+        return False
+
     async def resolve_repository(self, project_id: str) -> RepositoryRef:
-        assert project_id == f"path:{REPO}"
+        assert project_id == (f"path:{REPO}" if self.kind == "github" else "101")
         return RepositoryRef(
-            "github", "github.com", "101", REPO, default_branch=self.default_branch
+            self.kind, self.host, "101", REPO, default_branch=self.default_branch
         )
 
     async def find_pull_request(
@@ -163,8 +238,10 @@ class _CodeHost:
     async def open_pull_request(self, repository: RepositoryRef, **fields: Any) -> PullRequest:
         self.calls.append("open_pull_request")
         self.opened.append(fields)
+        # A pull request opens on whatever the branch holds.
         return self._pull(
             repository,
+            head_sha=self.head if self.head is not None else HEAD_SHA,
             title=fields["title"],
             body=fields["body"],
             base_ref=fields["base_ref"],
@@ -235,10 +312,48 @@ def factory_approved(
     stack: TestClient,  # noqa: F811
     auth_headers: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
-) -> Seeded:
-    config = ForgesConfig.model_validate(forges_document(api_url=get_settings().github_api_url))
-    stack.app.state.forges = build_registry(config)
-    return _seed(stack, auth_headers, monkeypatch, open_pr=False, trigger_label="curie:implement")
+    tmp_path: Path,
+) -> Iterator[Seeded]:
+    label = "curie:implement"
+    document = forges_document(
+        api_url=get_settings().github_api_url,
+        label=label,
+        bindings=[
+            github_repository_binding(repo=REPO, repo_id=101, bases=["main"], default_base="main")
+        ],
+    )
+    monkeypatch.setenv("FACTORY_BASE_LABEL_SETTLE_S", "0")
+    monkeypatch.setenv("CURIE_FORGES", forges_env_json(document, tmp_path))
+    get_settings.cache_clear()
+    stack.app.state.forges = forges_registry(get_settings())
+
+    class PublicationCredentials(_Credentials):
+        def token_for_verified_installation(self, repo: str, installation_id: int) -> str:
+            assert installation_id == 202
+            return self.token_for(repo)
+
+    fake_installation_tokens(monkeypatch, PublicationCredentials())
+    github = GitHubAPI()
+    github.repository_id = 101
+    github.labels = [label]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        response = github.handle(request)
+        if request.url.path == f"/repos/{REPO}/git/ref/heads/main":
+            # https://docs.github.com/en/rest/git/refs#get-a-reference
+            payload = response.json()
+            payload["object"]["sha"] = BASE_SHA
+            return httpx.Response(response.status_code, json=payload)
+        return response
+
+    original = stack.app.state.http_client
+    external = httpx.AsyncClient(transport=httpx.MockTransport(handle))
+    stack.app.state.http_client = external
+    try:
+        yield _seed(stack, auth_headers, monkeypatch, open_pr=False, trigger_label=label)
+    finally:
+        stack.app.state.http_client = original
+        stack.portal.call(external.aclose)
 
 
 def _matching_pull(publication: dict[str, Any], code_host: _CodeHost) -> PullRequest:
@@ -253,6 +368,225 @@ def _matching_pull(publication: dict[str, Any], code_host: _CodeHost) -> PullReq
 
 def _url(publication_id: object, suffix: str) -> str:
     return f"/v1/internal/publications/{publication_id}/{suffix}"
+
+
+Labelled = tuple[TestClient, dict[str, Any], _CodeHost, redis.Redis]
+
+
+@pytest.fixture
+def publication_labels(
+    approved: Seeded, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Labelled]:
+    client, publication, code_host = approved
+    monkeypatch.setenv(
+        "CURIE_FACTORY_PUBLICATION_LABELS", json.dumps({REPO.upper(): ["SMOKE", "ready"]})
+    )
+    get_settings.cache_clear()
+    valkey = redis.Redis.from_url(get_settings().valkey_dsn(), decode_responses=True)
+    valkey.ping()
+    try:
+        yield client, publication, code_host, valkey
+    finally:
+        ids = with_session(
+            lambda session: session.scalars(
+                select(Publication.id).where(
+                    Publication.lineage_id == uuid.UUID(publication["lineage_id"])
+                )
+            )
+        )
+        for publication_id in ids:
+            valkey.delete(f"curie:publication-labels:{publication_id}")
+        valkey.close()
+        get_settings.cache_clear()
+
+
+def _recover_labels(client: TestClient, publication: dict[str, Any], **fields: Any) -> Any:
+    return client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": False, **fields},
+        headers=WORKER_HEADERS,
+    )
+
+
+def test_publication_labels_apply_once_per_revision_and_keep_a_bounded_marker(
+    publication_labels: Labelled, auth_headers: dict[str, str]
+) -> None:
+    client, publication, code_host, valkey = publication_labels
+    first = _recover_labels(client, publication)
+
+    assert first.status_code == 200, first.text
+    assert code_host.label_calls == [
+        (
+            PullRequestRef(RepositoryRef("github", "github.com", "101", REPO), str(PR_NUMBER)),
+            ["SMOKE", "ready"],
+        )
+    ]
+    key = f"curie:publication-labels:{publication['id']}"
+    assert valkey.exists(key) == 1
+    assert 0 < valkey.ttl(key) <= 30 * 24 * 60 * 60
+    code_host.existing = _matching_pull(publication, code_host)
+
+    repeat = _recover_labels(client, publication)
+
+    assert repeat.status_code == 200, repeat.text
+    assert len(code_host.label_calls) == 1
+    _open_pr(client, publication["id"])
+    _execute(
+        "UPDATE curie.publications SET outcome_history_ready_at = now() WHERE id = :id",
+        {"id": uuid.UUID(publication["id"])},
+    )
+    deployment_id = with_session(
+        lambda session: session.scalar(
+            select(Publication.deployment_id).where(Publication.id == uuid.UUID(publication["id"]))
+        )
+    )
+    second = _publish(client, str(deployment_id), base_sha=HEAD_SHA)
+    _resolve(client, auth_headers, second["approval_id"])
+    assert second["lineage_id"] == publication["lineage_id"]
+    assert second["id"] != publication["id"]
+    code_host.existing = _matching_pull(second, code_host)
+
+    revised = _recover_labels(client, second)
+
+    assert revised.status_code == 200, revised.text
+    assert len(code_host.label_calls) == 2
+    assert valkey.exists(f"curie:publication-labels:{second['id']}") == 1
+
+
+def test_publication_labels_apply_when_adopting_an_existing_open_pull_request(
+    publication_labels: Labelled,
+) -> None:
+    client, publication, code_host, _valkey = publication_labels
+    code_host.existing = _matching_pull(publication, code_host)
+
+    response = _recover_labels(client, publication, adopt_only=True)
+
+    assert response.status_code == 200, response.text
+    assert len(code_host.label_calls) == 1
+    assert code_host.opened == []
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    ["draft", "closed", "merged", "adopt-miss", "unconfigured", "empty", "non-github"],
+)
+def test_publication_labels_exclude_ineligible_pull_requests_and_repositories(
+    publication_labels: Labelled, monkeypatch: pytest.MonkeyPatch, excluded: str
+) -> None:
+    client, publication, code_host, valkey = publication_labels
+    if excluded in {"draft", "closed", "merged"}:
+        code_host.existing = replace(
+            _matching_pull(publication, code_host),
+            draft=excluded == "draft",
+            state={"closed": PullRequestState.CLOSED, "merged": PullRequestState.MERGED}.get(
+                excluded, PullRequestState.OPEN
+            ),
+        )
+    elif excluded in {"unconfigured", "empty"}:
+        monkeypatch.setenv(
+            "CURIE_FACTORY_PUBLICATION_LABELS",
+            json.dumps({REPO: []} if excluded == "empty" else {}),
+        )
+        get_settings.cache_clear()
+    elif excluded == "non-github":
+        code_host.kind = "gitlab"
+        code_host.host = "gitlab.example.com"
+        _execute(
+            "UPDATE curie.thread_publication_lineages SET code_host_kind = 'gitlab', "
+            "code_host_host = 'gitlab.example.com', repository_project_id = '101', "
+            "code_host_pr_id = 'merge-request-example', base_ref = 'main', "
+            "pr_number = :number, pr_url = :url, head_sha = :head "
+            "WHERE id = :id",
+            {
+                "id": uuid.UUID(publication["lineage_id"]),
+                "number": PR_NUMBER,
+                "url": "https://gitlab.example.com/acme-corp/acme-bot/-/merge_requests/123",
+                "head": HEAD_SHA,
+            },
+        )
+        code_host.existing = replace(
+            _matching_pull(publication, code_host),
+            ref=PullRequestRef(
+                RepositoryRef("gitlab", "gitlab.example.com", "101", REPO), str(PR_NUMBER)
+            ),
+        )
+
+    response = _recover_labels(client, publication, adopt_only=excluded == "adopt-miss")
+
+    assert response.status_code == (204 if excluded == "adopt-miss" else 200), response.text
+    assert code_host.label_calls == []
+    assert valkey.exists(f"curie:publication-labels:{publication['id']}") == 0
+
+
+def test_publication_labels_failure_is_warned_without_a_marker_and_retries(
+    publication_labels: Labelled, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, publication, code_host, valkey = publication_labels
+    code_host.label_fail = Unavailable("private-provider-payload")
+
+    with caplog.at_level(logging.WARNING, logger=publication_code_host.__name__):
+        failed = _recover_labels(client, publication)
+
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["number"] == PR_NUMBER
+    warnings = [
+        record for record in caplog.records if record.name == publication_code_host.__name__
+    ]
+    assert len(warnings) == 1
+    assert publication["id"] in warnings[0].getMessage()
+    assert REPO in warnings[0].getMessage()
+    assert "Unavailable" in warnings[0].getMessage()
+    assert "private-provider-payload" not in caplog.text
+    assert valkey.exists(f"curie:publication-labels:{publication['id']}") == 0
+    code_host.label_fail = None
+    code_host.existing = _matching_pull(publication, code_host)
+
+    retried = _recover_labels(client, publication)
+
+    assert retried.status_code == 200, retried.text
+    assert len(code_host.label_calls) == 2
+    assert valkey.exists(f"curie:publication-labels:{publication['id']}") == 1
+
+
+def test_publication_labels_failure_when_valkey_is_unreachable_keeps_the_pull_request(
+    publication_labels: Labelled, caplog: pytest.LogCaptureFixture
+) -> None:
+    client, publication, code_host, valkey = publication_labels
+    original = client.app.state.valkey
+    with socket.socket() as unavailable:
+        unavailable.bind(("127.0.0.1", 0))
+        broken = async_redis.Redis(
+            host="127.0.0.1",
+            port=unavailable.getsockname()[1],
+            socket_connect_timeout=0.1,
+            socket_timeout=0.1,
+            retry=NO_RETRY,
+        )
+        client.app.state.valkey = broken
+        try:
+            with caplog.at_level(logging.WARNING, logger=publication_code_host.__name__):
+                response = _recover_labels(client, publication)
+        finally:
+            client.app.state.valkey = original
+            client.portal.call(broken.aclose)
+
+    assert response.status_code == 200, response.text
+    assert response.json()["number"] == PR_NUMBER
+    assert code_host.label_calls == []
+    assert valkey.exists(f"curie:publication-labels:{publication['id']}") == 0
+    warnings = [
+        record for record in caplog.records if record.name == publication_code_host.__name__
+    ]
+    assert len(warnings) == 1
+    assert publication["id"] in warnings[0].getMessage()
+    assert "ConnectionError" in warnings[0].getMessage()
+    code_host.existing = _matching_pull(publication, code_host)
+
+    recovered = _recover_labels(client, publication)
+
+    assert recovered.status_code == 200, recovered.text
+    assert len(code_host.label_calls) == 1
+    assert valkey.exists(f"curie:publication-labels:{publication['id']}") == 1
 
 
 @pytest.mark.parametrize(("method", "suffix", "body"), ROUTES)
@@ -341,18 +675,29 @@ def test_a_revision_is_verified_only_for_this_publication_and_its_marker(
 
 
 def test_a_code_host_outage_is_a_payload_free_503(
-    seeded: Seeded,
+    seeded: Seeded, caplog: pytest.LogCaptureFixture
 ) -> None:
     client, publication, code_host = seeded
     code_host.fail = Unavailable("github_rate_limited")
 
-    response = client.get(_url(publication["id"], "branch-head"), headers=WORKER_HEADERS)
+    with caplog.at_level(logging.WARNING, logger=publication_code_host.__name__):
+        response = client.get(_url(publication["id"], "branch-head"), headers=WORKER_HEADERS)
 
     assert response.status_code == 503
     assert response.json()["detail"] == {
         "code": "publication.code_host_unavailable",
         "message": "the code host answered github_rate_limited",
     }
+    warnings = [
+        record for record in caplog.records if record.name == publication_code_host.__name__
+    ]
+    assert len(warnings) == 1
+    assert warnings[0].levelno == logging.WARNING
+    assert warnings[0].getMessage() == (
+        f"Publication branch lookup failed publication_id={publication['id']} "
+        "error=Unavailable reason=github_rate_limited"
+    )
+    assert warnings[0].exc_info is None
 
 
 def test_recovery_opens_the_stored_contract_once_and_adopts_it(
@@ -404,6 +749,125 @@ def test_recovery_of_an_absent_branch_is_no_content(
 
     assert response.status_code == 204
     assert code_host.opened == []
+
+
+# A publication recovery adopts a failed predecessor's pushed commit (#5429).
+PREDECESSOR_REVISION = uuid.UUID("99999999-9999-4999-8999-999999999999")
+PREDECESSOR_HEAD = "e" * 40
+
+
+def _predecessor_pushed(code_host: _CodeHost, *, adoptable: bool, publication_id: str) -> None:
+    """The branch holds the predecessor revision's marked commit on the approved base."""
+
+    from test_publications import _arrange_adoptable_revisions
+
+    code_host.head = PREDECESSOR_HEAD
+    code_host.commits[PREDECESSOR_HEAD] = Commit(
+        sha=PREDECESSOR_HEAD,
+        parents=(BASE_SHA,),
+        message=f"Publish\n\nCurie-Revision: {PREDECESSOR_REVISION}\n",
+    )
+    if adoptable:
+        _arrange_adoptable_revisions(publication_id, [PREDECESSOR_REVISION])
+
+
+def _prior_head(publication: dict[str, Any]) -> str:
+    head = with_session(
+        lambda session: session.scalar(
+            text("SELECT expected_prior_head FROM curie.publications WHERE id = :id"),
+            {"id": uuid.UUID(publication["id"])},
+        )
+    )
+    assert isinstance(head, str)
+    return head
+
+
+@pytest.mark.parametrize(
+    ("revision", "status"),
+    [("predecessor", 200), ("own", 409), ("unrelated", 409)],
+)
+def test_a_recovery_proves_only_the_named_adoptable_revision_marker(
+    approved: Seeded, revision: str, status: int
+) -> None:
+    client, publication, code_host = approved
+    _predecessor_pushed(code_host, adoptable=True, publication_id=publication["id"])
+    revision_id = {
+        "predecessor": str(PREDECESSOR_REVISION),
+        "own": publication["id"],
+        "unrelated": str(uuid.uuid4()),
+    }[revision]
+
+    response = client.post(
+        _url(publication["id"], "revision-commit"),
+        json={
+            "commit_sha": PREDECESSOR_HEAD,
+            "revision_id": revision_id,
+            "expected_parent": _prior_head(publication),
+        },
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == status, response.text
+    if status == 200:
+        assert response.json() == {"commit_sha": PREDECESSOR_HEAD, "parent_sha": BASE_SHA}
+    else:
+        assert response.json()["detail"]["code"] == "publication.revision_mismatch"
+
+
+@pytest.mark.parametrize("existing", ["none", "matching", "mismatching"])
+def test_a_recovery_adopts_or_opens_one_pull_request_for_the_predecessor_commit(
+    approved: Seeded, existing: str
+) -> None:
+    client, publication, code_host = approved
+    _predecessor_pushed(code_host, adoptable=True, publication_id=publication["id"])
+    repository = RepositoryRef("github", "github.com", "101", REPO)
+    if existing != "none":
+        code_host.existing = code_host._pull(
+            repository,
+            head_sha=PREDECESSOR_HEAD,
+            title=publication["title"] if existing == "matching" else "Another title",
+            body=publication["body"],
+            draft=publication["open_as_draft"],
+        )
+
+    response = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": PREDECESSOR_HEAD, "adopt_only": False},
+        headers=WORKER_HEADERS,
+    )
+
+    if existing == "mismatching":
+        assert response.status_code == 409, response.text
+        assert response.json()["detail"]["code"] == "publication.pull_request_mismatch"
+        assert code_host.opened == []
+        return
+    assert response.status_code == 200, response.text
+    assert response.json()["head_sha"] == PREDECESSOR_HEAD
+    assert len(code_host.opened) == (1 if existing == "none" else 0)
+
+
+def test_an_ordinary_publication_never_adopts_a_predecessor_commit(approved: Seeded) -> None:
+    client, publication, code_host = approved
+    _predecessor_pushed(code_host, adoptable=False, publication_id=publication["id"])
+
+    refused = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": PREDECESSOR_HEAD, "adopt_only": False},
+        headers=WORKER_HEADERS,
+    )
+
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "publication.revision_mismatch"
+    assert code_host.opened == []
+    # Liveness: the same publication's own marked commit opens its pull request.
+    code_host.head = HEAD_SHA
+    own = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": False},
+        headers=WORKER_HEADERS,
+    )
+    assert own.status_code == 200, own.text
+    assert len(code_host.opened) == 1
 
 
 @pytest.mark.parametrize(
@@ -962,7 +1426,7 @@ def test_branch_context_preserves_verified_lineage_base(seeded: Seeded) -> None:
     ("branch", "source", "commit"),
     [
         ("", "default", BASE_SHA),
-        ("refs/heads/main", "default", BASE_SHA),
+        ("refs/heads//main", "default", BASE_SHA),
         ("bad..branch", "default", BASE_SHA),
         ("x" * 1025, "default", BASE_SHA),
         ("main", "default", "not-a-sha"),
@@ -1085,7 +1549,8 @@ def test_missing_execution_relation_cannot_use_repository_default(
     query = (
         "UPDATE curie.publications SET execution_request_id = :missing WHERE id = :id"
         if missing == "execution-request"
-        else "UPDATE curie.execution_requests SET work_item_id = :missing WHERE id = :request"
+        else "UPDATE curie.execution_requests SET work_item_id = :missing, "
+        "coding_instructions_selection_id = :missing WHERE id = :request"
     )
     work_item_id = with_session(
         lambda session: session.scalar(
@@ -1122,7 +1587,8 @@ def test_missing_execution_relation_cannot_use_repository_default(
                 await session.execute(text("SET LOCAL session_replication_role = replica"))
                 await session.execute(
                     text(
-                        "UPDATE curie.execution_requests SET work_item_id = :item "
+                        "UPDATE curie.execution_requests SET work_item_id = :item, "
+                        "coding_instructions_selection_id = :item "
                         "WHERE id = :request"
                     ),
                     {"item": work_item_id, "request": original},
@@ -1302,14 +1768,17 @@ def test_ancestry_read_budget_is_shared_by_both_proofs(approved: Seeded) -> None
         cursor = _graph_commit(code_host, _sha(10000 + index), cursor)
         if index == 599:
             _published_parent(publication, code_host, cursor)
+            parent = cursor
     code_host.base_head = cursor
     before = _stored_state(publication)
 
     response = _verify(client, publication)
 
-    assert response.status_code == 503, response.text
-    assert "publication_ancestry_unproved" in response.json()["detail"]["message"]
-    assert len(code_host.reads) - code_host.reads.count(HEAD_SHA) <= 1024
+    # Depth costs nothing: both relations are one forge question each (#5094).
+    assert response.status_code == 200, response.text
+    assert response.json() == {"commit_sha": HEAD_SHA, "parent_sha": parent}
+    assert code_host.reads == [HEAD_SHA]
+    assert code_host.ancestry_calls == [(BASE_SHA, parent), (parent, cursor)]
     assert _stored_state(publication) == before
     assert code_host.opened == []
     code_host.base_head = BASE_SHA
@@ -1323,17 +1792,18 @@ def test_ancestry_has_a_whole_operation_deadline_and_can_retry(approved: Seeded)
     parent = _graph_commit(code_host, _sha(60), intermediate)
     code_host.base_head = parent
     _published_parent(publication, code_host, parent)
-    code_host.read_delay = 6.0
+    # The HTTP client timeout is the bound; it surfaces from the forge as Unavailable.
+    code_host.ancestry_fail = Unavailable("github_timeout")
     before = _stored_state(publication)
-    started = time.monotonic()
 
     response = _verify(client, publication)
 
     assert response.status_code == 503, response.text
-    assert time.monotonic() - started < 11.5
+    assert response.json()["detail"]["code"] == "publication.code_host_unavailable"
     assert "publication_ancestry_unproved" in response.json()["detail"]["message"]
     assert _stored_state(publication) == before
-    code_host.read_delay = 0
+    assert code_host.opened == []
+    code_host.ancestry_fail = None
     assert _verify(client, publication).status_code == 200
 
 
@@ -1343,15 +1813,14 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
 ) -> None:
     client, publication, code_host = approved
     cursor = BASE_SHA
-    graph: set[str] = set()
     parent = BASE_SHA
     for index in range(120):
         cursor = _graph_commit(code_host, _sha(20000 + index), cursor)
-        graph.add(cursor)
         if index == 59:
             parent = cursor
     code_host.base_head = cursor
     _published_parent(publication, code_host, parent)
+    # Slow commit reads no longer matter: only the publication commit is read.
     code_host.read_delay = 0.1
     before = _stored_state(publication)
     body = (
@@ -1359,26 +1828,29 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
         if operation == "revision-commit"
         else {"expected_head_sha": HEAD_SHA, "adopt_only": False}
     )
-    started = time.monotonic()
 
     response = client.post(_url(publication["id"], operation), json=body, headers=WORKER_HEADERS)
 
-    elapsed = time.monotonic() - started
-    assert response.status_code == 503, response.text
-    assert elapsed <= 11.5, elapsed
-    assert response.json()["detail"]["code"] == "publication.code_host_unavailable"
-    assert "publication_ancestry_unproved" in response.json()["detail"]["message"]
-    assert len(code_host.reads) - code_host.reads.count(HEAD_SHA) <= 1024
-    assert code_host.opened == []
+    assert response.status_code == 200, response.text
+    assert code_host.reads == [HEAD_SHA]
+    assert len(code_host.ancestry_calls) == 2
+    if operation == "revision-commit":
+        assert response.json() == {"commit_sha": HEAD_SHA, "parent_sha": parent}
+        assert code_host.opened == []
+    else:
+        assert len(code_host.opened) == 1
     assert _stored_state(publication) == before
 
     code_host.base_head = _graph_commit(code_host, _sha(21000), BASE_SHA)
     _published_parent(publication, code_host, code_host.base_head)
     code_host.reads.clear()
+    code_host.ancestry_calls.clear()
+    code_host.opened.clear()
     paced = client.post(_url(publication["id"], operation), json=body, headers=WORKER_HEADERS)
 
     assert paced.status_code == 200, paced.text
-    assert code_host.reads == [HEAD_SHA, code_host.base_head]
+    assert code_host.reads == [HEAD_SHA]
+    assert len(code_host.ancestry_calls) == 2
     if operation == "revision-commit":
         assert paced.json() == {"commit_sha": HEAD_SHA, "parent_sha": code_host.base_head}
     else:
@@ -1389,17 +1861,59 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
     _published_parent(publication, code_host, parent)
     code_host.read_delay = 0
     code_host.reads.clear()
+    code_host.ancestry_calls.clear()
     code_host.opened.clear()
     healthy = client.post(_url(publication["id"], operation), json=body, headers=WORKER_HEADERS)
 
     assert healthy.status_code == 200, healthy.text
-    assert set(code_host.reads) == graph | {HEAD_SHA}
+    assert code_host.reads == [HEAD_SHA]
+    assert len(code_host.ancestry_calls) == 2
     if operation == "revision-commit":
         assert healthy.json() == {"commit_sha": HEAD_SHA, "parent_sha": parent}
         assert code_host.opened == []
     else:
         assert len(code_host.opened) == 1
         assert code_host.opened[0]["base_ref"] == "main"
+    assert _stored_state(publication) == before
+
+
+def test_first_publication_ancestry_is_constant_forge_calls_when_the_base_is_100_commits_ahead(
+    approved: Seeded,
+) -> None:
+    # Fix pin for #5094: a base that moved while the agent worked cost one commit read per
+    # commit, ran past the deadline on a healthy forge, and answered 503.
+    client, publication, code_host = approved
+    parent = _graph_commit(code_host, _sha(30000), BASE_SHA)
+    tip = parent
+    for index in range(1, 121):
+        side = _graph_commit(code_host, _sha(31000 + index), tip)
+        tip = _graph_commit(code_host, _sha(30000 + index), tip, side) if index % 10 == 0 else side
+    code_host.base_head = tip
+    _published_parent(publication, code_host, parent)
+    before = _stored_state(publication)
+
+    for operation in ("revision-commit", "pull-request"):
+        code_host.reads.clear()
+        code_host.ancestry_calls.clear()
+        body = (
+            {"commit_sha": HEAD_SHA, "revision_id": publication["id"], "expected_parent": BASE_SHA}
+            if operation == "revision-commit"
+            else {"expected_head_sha": HEAD_SHA, "adopt_only": False}
+        )
+
+        response = client.post(
+            _url(publication["id"], operation), json=body, headers=WORKER_HEADERS
+        )
+
+        assert response.status_code == 200, (operation, response.text)
+        assert code_host.reads == [HEAD_SHA], operation
+        assert code_host.ancestry_calls == [(BASE_SHA, parent), (parent, tip)], operation
+        if operation == "revision-commit":
+            assert response.json() == {"commit_sha": HEAD_SHA, "parent_sha": parent}
+            assert code_host.opened == []
+        else:
+            assert len(code_host.opened) == 1
+            assert code_host.opened[0]["base_ref"] == "main"
     assert _stored_state(publication) == before
 
 
@@ -1599,3 +2113,428 @@ def test_revision_response_requires_full_lowercase_commit_ids(
         ).parent_sha
         == BASE_SHA
     )
+
+
+_REPAIR_MODE = "base_conflict_merge"
+_ADMITTED_BASE = _sha(600)
+_LATER_BASE = _sha(601)
+_REPAIRED_HEAD = _sha(602)
+_FOREIGN = _sha(603)
+
+
+def _repair_graph(code_host: _CodeHost, revision_id: uuid.UUID) -> None:
+    _graph_commit(code_host, BASE_SHA)
+    _graph_commit(code_host, HEAD_SHA, BASE_SHA)
+    _graph_commit(code_host, _ADMITTED_BASE, BASE_SHA)
+    _graph_commit(code_host, _LATER_BASE, _ADMITTED_BASE)
+    _graph_commit(code_host, _FOREIGN)
+    code_host.commits[_REPAIRED_HEAD] = Commit(
+        sha=_REPAIRED_HEAD,
+        parents=(HEAD_SHA, _ADMITTED_BASE),
+        message=f"Resolve release tag conflict\n\nCurie-Revision: {revision_id}\n",
+    )
+    code_host.head = _REPAIRED_HEAD
+    code_host.base_head = _LATER_BASE
+
+
+def _in_memory_repair() -> tuple[Publication, _CodeHost, RepositoryRef]:
+    lineage = ThreadPublicationLineage(
+        id=uuid.uuid4(),
+        status="open",
+        version=4,
+        latest_revision=2,
+        pr_number=PR_NUMBER,
+        base_ref="release/stable",
+        base_sha=BASE_SHA,
+        head_sha=HEAD_SHA,
+    )
+    publication = Publication(
+        id=uuid.uuid4(),
+        status="running",
+        version=7,
+        revision_number=2,
+        publication_mode=_REPAIR_MODE,
+        expected_merge_sha=_REPAIRED_HEAD,
+        expected_prior_head=HEAD_SHA,
+        base_sha=_ADMITTED_BASE,
+        adoptable_revision_ids=[],
+        lineage_id=lineage.id,
+        lineage=lineage,
+    )
+    code_host = _CodeHost()
+    _repair_graph(code_host, publication.id)
+    repository = RepositoryRef("github", "github.com", "101", REPO, default_branch="main")
+    return publication, code_host, repository
+
+
+@pytest.mark.parametrize("tip", [_ADMITTED_BASE, _LATER_BASE], ids=["admitted-tip", "advanced"])
+def test_repair_commit_proves_both_parents_against_the_original_named_base(tip: str) -> None:
+    publication, code_host, repository = _in_memory_repair()
+    code_host.base_head = tip
+    proof = asyncio.run(
+        verify_publication_commit(
+            code_host,
+            repository,
+            publication,
+            commit_sha=_REPAIRED_HEAD,
+            base_branch="release/stable",
+            revision_ids=frozenset({publication.id}),
+        )
+    )
+
+    assert publication.lineage is not None
+    assert proof == VerifiedPublicationCommit(
+        publication_id=publication.id,
+        publication_version=7,
+        lineage_id=publication.lineage.id,
+        lineage_version=4,
+        approved_base_sha=_ADMITTED_BASE,
+        expected_prior_head=HEAD_SHA,
+        commit_sha=_REPAIRED_HEAD,
+        parent_sha=HEAD_SHA,
+        second_parent_sha=_ADMITTED_BASE,
+        base_branch="release/stable",
+        first_publication=False,
+    )
+    assert code_host.branch_reads == ["release/stable"]
+
+
+@pytest.mark.parametrize(
+    ("defect", "refusal"),
+    [
+        ("unprepared", "revision_mismatch"),
+        ("different-prepared-commit", "revision_mismatch"),
+        ("one-parent", "revision_mismatch"),
+        ("reversed-parents", "revision_mismatch"),
+        ("foreign-parent", "revision_mismatch"),
+        ("extra-parent", "revision_mismatch"),
+        ("ordinary-merge", "revision_mismatch"),
+        ("stale-lineage-head", "revision_mismatch"),
+        ("duplicate-marker", "revision_mismatch"),
+        ("extra-foreign-marker", "revision_mismatch"),
+        ("marker-suffix", "revision_mismatch"),
+        ("adopted-marker", "revision_mismatch"),
+        ("retarget", "revision_mismatch"),
+        ("foreign-lineage-base", "base_ancestry_mismatch"),
+        ("admitted-tip-off-base", "base_ancestry_mismatch"),
+        ("old-head-already-contains-base", "base_ancestry_mismatch"),
+    ],
+)
+def test_repair_commit_refuses_unproved_merge_authority(defect: str, refusal: str) -> None:
+    publication, code_host, repository = _in_memory_repair()
+    commit = code_host.commits[_REPAIRED_HEAD]
+    marker = f"Curie-Revision: {publication.id}"
+    revision_id = publication.id
+    base_branch = "release/stable"
+    if defect == "unprepared":
+        publication.expected_merge_sha = None
+    elif defect == "different-prepared-commit":
+        publication.expected_merge_sha = _FOREIGN
+    elif defect == "one-parent":
+        commit = replace(commit, parents=(HEAD_SHA,))
+    elif defect == "reversed-parents":
+        commit = replace(commit, parents=(_ADMITTED_BASE, HEAD_SHA))
+    elif defect == "foreign-parent":
+        commit = replace(commit, parents=(HEAD_SHA, _FOREIGN))
+    elif defect == "extra-parent":
+        commit = replace(commit, parents=(HEAD_SHA, _ADMITTED_BASE, _FOREIGN))
+    elif defect == "ordinary-merge":
+        publication.publication_mode = None
+    elif defect == "stale-lineage-head":
+        assert publication.lineage is not None
+        publication.lineage.head_sha = _FOREIGN
+    elif defect == "duplicate-marker":
+        commit = replace(commit, message=f"{marker}\n{marker}\n")
+    elif defect == "extra-foreign-marker":
+        commit = replace(commit, message=f"{marker}\nCurie-Revision: {uuid.uuid4()}\n")
+    elif defect == "marker-suffix":
+        commit = replace(commit, message=f"{marker} suffix\n")
+    elif defect == "adopted-marker":
+        revision_id = uuid.uuid4()
+        publication.adoptable_revision_ids = [revision_id]
+        commit = replace(commit, message=f"Curie-Revision: {revision_id}\n")
+    elif defect == "retarget":
+        base_branch = "main"
+    elif defect == "foreign-lineage-base":
+        _graph_commit(code_host, _ADMITTED_BASE, _FOREIGN)
+    elif defect == "admitted-tip-off-base":
+        _graph_commit(code_host, _LATER_BASE, BASE_SHA)
+    elif defect == "old-head-already-contains-base":
+        _graph_commit(code_host, HEAD_SHA, BASE_SHA, _ADMITTED_BASE)
+    code_host.commits[_REPAIRED_HEAD] = commit
+
+    with pytest.raises(PullRequestRefused) as exc:
+        asyncio.run(
+            verify_publication_commit(
+                code_host,
+                repository,
+                publication,
+                commit_sha=_REPAIRED_HEAD,
+                base_branch=base_branch,
+                revision_ids=frozenset({revision_id}),
+            )
+        )
+
+    assert exc.value.code == refusal
+
+
+RepairRevision = tuple[TestClient, dict[str, Any], dict[str, Any], _CodeHost]
+
+
+@pytest.fixture
+def repair_revision(seeded: Seeded) -> RepairRevision:
+    return _insert_repair_revision(seeded, patch=b"release tag conflict repair")
+
+
+def _insert_repair_revision(seeded: Seeded, *, patch: bytes | None) -> RepairRevision:
+    client, previous, code_host = seeded
+    revision_id = uuid.uuid4()
+
+    async def insert(session: AsyncSession) -> None:
+        original = await publication_queries.get_publication(
+            session, uuid.UUID(previous["id"]), tenant_id=None
+        )
+        assert original is not None and original.lineage is not None
+        lineage = original.lineage
+        approved = await session.get(Approval, original.approval_id)
+        assert approved is not None
+        approval = Approval(
+            agent_id=lineage.agent_id,
+            conversation_id=approved.conversation_id,
+            author=approved.author,
+            summary="Apply the release tag conflict repair",
+            status=ApprovalStatus.approved,
+            purpose="publication",
+            dedupe_key=f"repair-{revision_id}",
+            reply_kind=original.reply_kind,
+            reply_channel=original.reply_channel,
+            resolved_at=datetime.now(UTC).replace(tzinfo=None),
+        )
+        lineage.latest_revision += 1
+        lineage.version += 1
+        session.add(
+            Publication(
+                id=revision_id,
+                approval=approval,
+                deployment_id=original.deployment_id,
+                workspace_conversation_id=original.workspace_conversation_id,
+                lineage=lineage,
+                revision_number=lineage.latest_revision,
+                publication_mode=_REPAIR_MODE,
+                expected_prior_head=HEAD_SHA,
+                base_sha=_ADMITTED_BASE,
+                status="running",
+                lease_owner="repair-test-worker",
+                lease_expires_at=datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=1),
+                repo_full_name=REPO,
+                title=original.title,
+                body=original.body,
+                patch_bytes=patch,
+                changed_paths=["release_tag.py"],
+                reply_kind=original.reply_kind,
+                reply_channel=original.reply_channel,
+            )
+        )
+        await session.commit()
+
+    with_session(insert)
+    _repair_graph(code_host, revision_id)
+    return client, previous, {"id": str(revision_id)}, code_host
+
+
+@pytest.mark.parametrize("patch", [None, b""])
+def test_database_requires_patch_bytes_for_a_runnable_conflict_publication(
+    seeded: Seeded, patch: bytes | None
+) -> None:
+    with pytest.raises(IntegrityError, match="publications_conflict_mode_ck"):
+        _insert_repair_revision(seeded, patch=patch)
+
+
+def test_database_preserves_the_approved_patch_until_terminal_cleanup(
+    repair_revision: RepairRevision,
+) -> None:
+    _, _, repair, _ = repair_revision
+    approved = _stored_state(repair)["patch_bytes"]
+    update_patch = "UPDATE curie.publications SET patch_bytes = :patch WHERE id = :id"
+    for replacement in (b"changed", b"", None):
+        with pytest.raises(IntegrityError):
+            _execute(update_patch, {"patch": replacement, "id": repair["id"]})
+        assert _stored_state(repair)["patch_bytes"] == approved
+    _execute(
+        "UPDATE curie.publications SET status = 'failed', patch_bytes = NULL WHERE id = :id",
+        {"id": repair["id"]},
+    )
+    assert _stored_state(repair)["patch_bytes"] is None
+    with pytest.raises(IntegrityError):
+        _execute(update_patch, {"patch": approved, "id": repair["id"]})
+
+
+def _record_merge_sha(publication: dict[str, Any], sha: str | None) -> None:
+    _execute(
+        "UPDATE curie.publications SET expected_merge_sha = :sha WHERE id = :id",
+        {"sha": sha, "id": publication["id"]},
+    )
+
+
+def test_database_only_records_one_valid_merge_sha_for_a_conflict(
+    repair_revision: RepairRevision,
+) -> None:
+    _, previous, repair, _ = repair_revision
+    with pytest.raises(IntegrityError, match="publications_expected_merge_sha_ck"):
+        _record_merge_sha(previous, _REPAIRED_HEAD)
+    for invalid in (HEAD_SHA, _ADMITTED_BASE, "A" * 40, "?" * 40, "a" * 39, "a" * 65):
+        with pytest.raises(IntegrityError, match="publications_expected_merge_sha_ck"):
+            _record_merge_sha(repair, invalid)
+    assert _stored_state(repair)["publication"]["expected_merge_sha"] is None
+    prepared = "a" * 64
+    _record_merge_sha(repair, prepared)
+    _record_merge_sha(repair, prepared)
+    for changed in (_FOREIGN, None):
+        with pytest.raises(IntegrityError, match="prepared conflict merge SHA is immutable"):
+            _record_merge_sha(repair, changed)
+    assert _stored_state(repair)["publication"]["expected_merge_sha"] == prepared
+
+
+def test_repair_verification_route_requires_the_stored_second_parent(
+    repair_revision: RepairRevision,
+) -> None:
+    client, previous, repair, code_host = repair_revision
+    body = {
+        "commit_sha": _REPAIRED_HEAD,
+        "revision_id": repair["id"],
+        "expected_parent": HEAD_SHA,
+    }
+    history = _stored_state(previous)
+    url = _url(repair["id"], "revision-commit")
+    valid = {**body, "expected_second_parent": _ADMITTED_BASE}
+    unprepared = client.post(url, json=valid, headers=WORKER_HEADERS)
+    assert unprepared.status_code == 409, unprepared.text
+    assert unprepared.json()["detail"]["code"] == "publication.revision_mismatch"
+    _record_merge_sha(repair, _REPAIRED_HEAD)
+    before = _stored_state(repair)
+    for override in ({}, {"expected_second_parent": _LATER_BASE}):
+        refused = client.post(url, json={**body, **override}, headers=WORKER_HEADERS)
+        assert refused.status_code == 409, refused.text
+        assert refused.json()["detail"]["code"] == "publication.revision_mismatch"
+    ordinary = client.post(
+        _url(previous["id"], "revision-commit"),
+        json={
+            "commit_sha": HEAD_SHA,
+            "revision_id": previous["id"],
+            "expected_parent": BASE_SHA,
+            "expected_second_parent": _ADMITTED_BASE,
+        },
+        headers=WORKER_HEADERS,
+    )
+    assert ordinary.status_code == 409, ordinary.text
+    assert ordinary.json()["detail"]["code"] == "publication.revision_mismatch"
+    code_host.commits[_FOREIGN] = replace(code_host.commits[_REPAIRED_HEAD], sha=_FOREIGN)
+    foreign = client.post(url, json={**valid, "commit_sha": _FOREIGN}, headers=WORKER_HEADERS)
+    assert foreign.status_code == 409, foreign.text
+    assert foreign.json()["detail"]["code"] == "publication.revision_mismatch"
+    assert code_host.reads == []
+
+    accepted = client.post(url, json=valid, headers=WORKER_HEADERS)
+
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json() == {
+        "commit_sha": _REPAIRED_HEAD,
+        "parent_sha": HEAD_SHA,
+        "second_parent_sha": _ADMITTED_BASE,
+    }
+    assert code_host.reads == [_REPAIRED_HEAD]
+    assert _stored_state(repair) == before
+    assert _stored_state(previous) == history
+    assert not (code_host.opened or code_host.updated or code_host.label_calls)
+
+
+def test_repair_lineage_cas_requires_the_second_parent_bound_to_the_verified_snapshot(
+    repair_revision: RepairRevision,
+) -> None:
+    _, previous, repair, code_host = repair_revision
+    before = _stored_state(repair)
+    history = _stored_state(previous)
+    repair_id = uuid.UUID(repair["id"])
+    identity = VerifiedPublicationIdentity(
+        host="github.com",
+        repository_id=101,
+        installation_id=202,
+        pr_node_id="PR_example_123",
+        base_ref="main",
+    )
+    outcome = PublicationLineageAdvance(
+        expected_version=before["lineage_version"],
+        expected_head_sha=HEAD_SHA,
+        expected_publication_version=before["publication_version"],
+        lease_owner=before["lease_owner"],
+        state="open",
+        pr_number=PR_NUMBER,
+        pr_url=PR_URL,
+        head_sha=_REPAIRED_HEAD,
+        metadata_updated_at=None,
+    )
+
+    async def prove_before_rollback(session: AsyncSession) -> VerifiedPublicationCommit:
+        publication = await publication_queries.get_publication(
+            session, repair_id, tenant_id=None
+        )
+        assert publication is not None
+        publication.expected_merge_sha = _REPAIRED_HEAD
+        await session.flush()
+        repository = RepositoryRef("github", "github.com", "101", REPO, default_branch="main")
+        proof = await verify_publication_commit(
+            code_host,
+            repository,
+            publication,
+            commit_sha=_REPAIRED_HEAD,
+            base_branch=await publication_base_ref(session, code_host, publication, repository),
+            revision_ids=frozenset({repair_id}),
+        )
+        await session.rollback()
+        return proof
+
+    async def advance(
+        session: AsyncSession, proof: VerifiedPublicationCommit | None, head: str = _REPAIRED_HEAD
+    ) -> None:
+        await advance_publication_lineage(
+            session,
+            repair_id,
+            outcome.model_copy(update={"head_sha": head}),
+            github_html_base="https://github.com",
+            first_parent_proof=proof,
+            identity=identity,
+        )
+
+    proof = with_session(prove_before_rollback)
+    with pytest.raises(PublicationLineageConflict) as unprepared:
+        with_session(lambda session: advance(session, proof))
+    assert unprepared.value.code == "publication.lineage_stale"
+    assert _stored_state(repair) == before
+    _record_merge_sha(repair, _REPAIRED_HEAD)
+    before = _stored_state(repair)
+    for refusal in (
+        None,
+        replace(proof, second_parent_sha=None),
+        replace(proof, second_parent_sha=_LATER_BASE),
+    ):
+        with pytest.raises(PublicationLineageConflict) as exc:
+            with_session(lambda session, proof=refusal: advance(session, proof))
+        assert exc.value.code == "publication.lineage_stale"
+        assert _stored_state(repair) == before
+    with pytest.raises(PublicationLineageConflict) as crossed:
+        foreign_proof = replace(proof, commit_sha=_FOREIGN)
+        with_session(lambda session: advance(session, foreign_proof, _FOREIGN))
+    assert crossed.value.code == "publication.lineage_stale"
+    assert _stored_state(repair) == before
+    with_session(lambda session: advance(session, proof))
+
+    after = _stored_state(repair)
+    assert after["status"] == "succeeded"
+    assert after["head_sha"] == _REPAIRED_HEAD
+    assert after["lineage_version"] == before["lineage_version"] + 1
+    assert after["lineage"]["base_ref"] == before["lineage"]["base_ref"] == "main"
+    assert after["lineage"]["branch"] == before["lineage"]["branch"]
+    assert after["pr_number"] == before["pr_number"] == PR_NUMBER
+    assert after["lease_owner"] is None and after["patch_bytes"] is None
+    assert _stored_state(previous)["publication"] == history["publication"]
+    assert not (code_host.opened or code_host.updated or code_host.label_calls)

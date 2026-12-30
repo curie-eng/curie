@@ -13,6 +13,7 @@ WORKER_KEY_PREFIX_DEFAULT = "curie:worker"
 SANDBOX_KEY_PREFIX_DEFAULT = "curie:sandbox"
 DEDUPE_KEY_PREFIX_DEFAULT = "curie:dedupe:"
 ADMISSION_KEY_PREFIX_DEFAULT = "curie:admission:"
+DELIVERY_RETRY_KEY_PREFIX_DEFAULT = "curie:slack-delivery-retry:"
 THREAD_CONTEXT_KEY_PREFIX_DEFAULT = "curie:slack-root-context:"
 THREAD_RESET_SET = "curie:thread-reset-requests"
 THREAD_RESET_INFLIGHT_SET = "curie:thread-reset-inflight"
@@ -25,10 +26,21 @@ DEPLOY_NOTICE_DEDUPE_PREFIX = "curie:deploy-notice:dedupe:"
 CLUSTER_REPLY_KEY_PREFIX = "curie:cluster-message-replies"
 WORK_ITEM_CI_RERUN_PREFIX = "curie:work-item:ci-rerun"
 WORK_ITEM_REVIEW_FEEDBACK_PREFIX = "curie:work-item:review-feedback"
+SLACK_MENTION_RECEIPT_PREFIX = "curie:slack-mention-receipt:"
+SLACK_VOICE_SOURCE_PREFIX = "curie:slack-voice-source:"
+WORK_ITEM_CI_DEEP_PREFIX = "curie:factory-ci-deep"
 
 
 def kill_key(agent_id: uuid.UUID) -> str:
     return f"{KILL_KEY_PREFIX}{agent_id}"
+
+
+def watched_turns_key(key_prefix: str) -> str:
+    return f"{key_prefix}:turn-recovery"
+
+
+def sandbox_route_key(key_prefix: str, thread_key: str) -> str:
+    return f"{key_prefix}:route:{thread_key}"
 
 
 def done_key(key_prefix: str, event_id: str) -> str:

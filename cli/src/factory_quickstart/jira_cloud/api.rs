@@ -15,11 +15,13 @@ use anyhow::Result;
 use serde_json::Value;
 
 use super::{
-    binding_value, flags, new_jira_plan, read_token, secure_scheme, tracker_value, JiraFlags,
-    JiraPlan, StartAuthority,
+    binding_value, flags, new_tracker_plan, read_token, secure_scheme, tracker_value, JiraFlags,
+    StartAuthority, TrackerPlan,
 };
 use crate::exit::CliError;
-use crate::factory_quickstart::{forge_egress_entries, resolve_host, EgressEntry, ForgeFlags};
+use crate::factory_quickstart::{
+    forge_egress_entries, resolve_host, BindingTracker, EgressEntry, ForgeFlags,
+};
 use crate::factory_toolchain::AppPreflight;
 
 struct Jira {
@@ -155,13 +157,13 @@ impl JiraSite {
 /// `--repo`'s GitHub id with `app`'s installation token. Runs after the
 /// GitHub App preflight and before any cluster call. The plan names the site
 /// as a new instance on `release`; the run resolves it against the recorded
-/// values before planning (see `super::resolve_jira_site`).
+/// values before planning (see `super::resolve_tracker`).
 pub async fn preflight(
     forge: &ForgeFlags,
     repos: &[String],
     app: &AppPreflight,
     release: &str,
-) -> Result<JiraPlan> {
+) -> Result<TrackerPlan> {
     let site = preflight_site(flags(forge)?).await?;
     let mut ids = Vec::with_capacity(repos.len());
     for repo in repos {
@@ -179,7 +181,8 @@ pub async fn preflight(
         &ids,
         &site.flags.start,
     );
-    Ok(new_jira_plan(
+    Ok(new_tracker_plan(
+        BindingTracker::Jira,
         tracker,
         binding,
         site.egress,
@@ -190,7 +193,7 @@ pub async fn preflight(
 /// Validates the Jira flags and token against the site: its base URL and
 /// cloud id, the factory account, and who may start work. Reads only.
 pub(in crate::factory_quickstart) async fn preflight_site(flags: JiraFlags) -> Result<JiraSite> {
-    let token = read_token(&flags.token_file)?;
+    let token = read_token(&flags.token_file, BindingTracker::Jira)?;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(20))

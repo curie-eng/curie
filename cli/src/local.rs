@@ -40,6 +40,7 @@ const ISOLATION_ENV: &[&str] = &[
     "S3_ENDPOINT_URL",
     "CURIE_DOCKER_NETWORK",
     "CURIE_LOCAL_STUB_PORT",
+    "CURIE_LOCAL_GATEWAY_PORT",
     "CURIE_LOCAL_POSTGRES_HOST",
     "CURIE_LOCAL_POSTGRES_PORT",
     "CURIE_LOCAL_IMAGE_TAG",
@@ -58,6 +59,7 @@ pub struct LocalResources {
     pub s3_endpoint: String,
     pub docker_network: String,
     pub stub_port: u16,
+    pub gateway_port: u16,
     pub image_tag: String,
 }
 
@@ -75,6 +77,7 @@ impl LocalResources {
             s3_endpoint: "http://localhost:29000".to_string(),
             docker_network: DEFAULT_DOCKER_NETWORK.to_string(),
             stub_port: crate::message::DEFAULT_LOCAL_STUB_PORT,
+            gateway_port: 8081,
             image_tag: "dev".to_string(),
         }
     }
@@ -96,43 +99,69 @@ pub fn current_resources() -> Result<LocalResources> {
 /// `compose_ollama_volume_and_image_match_the_compose_file`.
 pub const COMPOSE_OLLAMA_VOLUME: &str = "curie_ollama_data";
 
+#[derive(Clone, Copy)]
+enum EndpointTier {
+    Core,
+    Ui,
+    Observability,
+}
+
 /// The service endpoints the dev stack exposes, as committed in
 /// `compose.dev.yaml`'s port mappings. Printed after `local up` so the operator
 /// has the URLs in hand. Hardcoded to match the compose file (see the
 /// `endpoints_match_compose_file` test, which asserts the file still maps them).
 ///
-/// The `core` flag marks endpoints backed by a service in the `core` profile
-/// (started under `--minimal`); the rest are `full`-only and are hidden under
-/// `--minimal` so `up` never advertises a URL for a service it did not start.
-const ENDPOINTS: &[(&str, &str, bool)] = &[
+/// Each row declares which tier starts it so `up` never advertises a URL for a
+/// service it did not start.
+const ENDPOINTS: &[(&str, &str, EndpointTier)] = &[
     // The three observability port literals live once, in `observability.rs`
     // (#460); these rows reference them so the two cannot drift. Values are
     // unchanged, so `endpoints_match_compose_file` stays green.
-    ("Curie API", crate::observability::LOCAL_API_URL, true),
+    (
+        "Curie API",
+        crate::observability::LOCAL_API_URL,
+        EndpointTier::Core,
+    ),
     (
         "Curie Console",
         crate::observability::LOCAL_CONSOLE_URL,
-        false,
+        EndpointTier::Ui,
     ),
     (
         "Langfuse UI",
         crate::observability::LOCAL_LANGFUSE_URL,
-        false,
+        EndpointTier::Observability,
     ),
-    ("Postgres", "localhost:25432", true),
-    ("Valkey", "localhost:26379", true),
-    ("ClickHouse HTTP", "localhost:28123", false),
-    ("RustFS S3", "localhost:29000", true),
-    ("RustFS console", "localhost:29001", true),
-    ("OTel gRPC", "localhost:24317", false),
-    ("OTel HTTP", "localhost:24318", false),
+    ("Postgres", "localhost:25432", EndpointTier::Core),
+    ("Valkey", "localhost:26379", EndpointTier::Core),
+    (
+        "ClickHouse HTTP",
+        "localhost:28123",
+        EndpointTier::Observability,
+    ),
+    ("RustFS S3", "localhost:29000", EndpointTier::Observability),
+    (
+        "RustFS console",
+        "localhost:29001",
+        EndpointTier::Observability,
+    ),
+    ("OTel gRPC", "localhost:24317", EndpointTier::Observability),
+    ("OTel HTTP", "localhost:24318", EndpointTier::Observability),
 ];
 
-fn advertised_endpoints(resources: &LocalResources, minimal: bool) -> Vec<(String, String)> {
+fn advertised_endpoints(
+    resources: &LocalResources,
+    minimal: bool,
+    observability: bool,
+) -> Vec<(String, String)> {
     if !resources.isolated() {
         return ENDPOINTS
             .iter()
-            .filter(|(_, _, is_core)| !minimal || *is_core)
+            .filter(|(_, _, tier)| match tier {
+                EndpointTier::Core => true,
+                EndpointTier::Ui => !minimal,
+                EndpointTier::Observability => observability,
+            })
             .map(|(label, url, _)| ((*label).to_string(), (*url).to_string()))
             .collect();
     }
@@ -212,27 +241,24 @@ pub fn fake_model_env_override(mode: ModelMode) -> Option<(String, String)> {
 }
 
 /// The other injection step every worker-restarting command shares: suppress
-/// the OTel endpoint on a `core`-only stack. `otel-collector` is a `full`-profile
-/// service, so a `--minimal` stack has no collector to export to, and every span
-/// the runner emits would pay a synchronous DNS retry against a name that cannot
-/// resolve. An empty value (not an absent one) is what does it: compose writes
-/// the endpoint as `${OTEL_EXPORTER_OTLP_ENDPOINT-...}`, whose `-` (unset-only)
-/// form substitutes its default only when the var is UNSET, so exporting it
-/// empty resolves to empty and the runner exports nothing. The host-network
-/// worker's separate override is also cleared. `false` returns no overrides,
-/// so compose's shipped collector defaults stand. This is the one place
-/// that decision is made -- `up_command` and `local comms`'s connect/disconnect
-/// commands all call it instead of each re-deriving the pair inline, the same
-/// drift that let `local comms` fall out of parity with `local up` on the fake
-/// model (issue #450).
-pub fn otel_endpoint_env_override(minimal: bool) -> Vec<(String, String)> {
-    if minimal {
+/// the OTel and Langfuse endpoints when the observability stack is not running
+/// (default `core` + `ui` or `--minimal`). `otel-collector` and `langfuse-web`
+/// belong to the `observability` / `full` profiles, so without `--observability`
+/// there is no collector or Langfuse instance to reach, and every span or read
+/// would otherwise pay a synchronous DNS retry against an absent host. An empty
+/// value (not an absent one) is what does it: compose writes the endpoints as
+/// `${VAR-...}`, whose `-` (unset-only) form substitutes its default only when
+/// the var is UNSET, so exporting them empty resolves to empty. `false` returns
+/// no overrides, so compose's shipped observability defaults stand.
+pub fn otel_endpoint_env_override(suppress: bool) -> Vec<(String, String)> {
+    if suppress {
         vec![
             ("OTEL_EXPORTER_OTLP_ENDPOINT".into(), String::new()),
             (
                 "CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT".into(),
                 String::new(),
             ),
+            ("LANGFUSE_HOST".into(), String::new()),
         ]
     } else {
         Vec::new()
@@ -322,6 +348,7 @@ pub struct LocalOpts {
     pub resources: LocalResources,
     pub dry_run: bool,
     pub minimal: bool,
+    pub observability: bool,
     pub local_model: Option<String>,
     pub slack: bool,
     /// Model mode resolved from the shell (skill-tier parity). Only `up`
@@ -364,6 +391,7 @@ impl LocalOpts {
             resources: LocalResources::shared_default(file),
             dry_run: false,
             minimal: false,
+            observability: false,
             local_model: None,
             slack: false,
             model_mode: ModelMode::DefaultFake,
@@ -403,19 +431,18 @@ fn isolation_usage(missing: &[String]) -> anyhow::Error {
     .with_fix(
         "set COMPOSE_PROJECT_NAME with COMPOSE_FILE (base compose.dev.yaml then an override) \
          and the matching CURIE_API_URL, VALKEY_HOST, VALKEY_PORT, S3_ENDPOINT_URL, \
-         CURIE_DOCKER_NETWORK, CURIE_LOCAL_STUB_PORT, CURIE_LOCAL_POSTGRES_HOST, \
+         CURIE_DOCKER_NETWORK, CURIE_LOCAL_STUB_PORT, CURIE_LOCAL_GATEWAY_PORT, CURIE_LOCAL_POSTGRES_HOST, \
          CURIE_LOCAL_POSTGRES_PORT and CURIE_LOCAL_IMAGE_TAG",
     )
     .into()
 }
 
-/// Resolve the one local resource configuration from CLI flags and env.
-pub fn resolve_local_resources(
+fn parse_local_resources(
     project_flag: Option<String>,
     file_flags: Vec<String>,
     default_file: String,
     build: bool,
-) -> Result<LocalResources> {
+) -> Result<(LocalResources, bool)> {
     let compose_file_env = env_nonempty("COMPOSE_FILE");
     let project_env = env_nonempty("COMPOSE_PROJECT_NAME");
     if compose_file_env.is_some() && project_flag.is_none() && project_env.is_none() {
@@ -441,7 +468,7 @@ pub fn resolve_local_resources(
 
     if !isolated {
         let file = files.into_iter().next().unwrap_or(default_file);
-        return Ok(LocalResources::shared_default(file));
+        return Ok((LocalResources::shared_default(file), false));
     }
 
     let project = project.ok_or_else(|| isolation_usage(&["COMPOSE_PROJECT_NAME".into()]))?;
@@ -532,14 +559,34 @@ pub fn resolve_local_resources(
         stub_port: get("CURIE_LOCAL_STUB_PORT").parse().map_err(|_| {
             crate::exit::CliError::usage("CURIE_LOCAL_STUB_PORT must be a TCP port")
         })?,
+        gateway_port: get("CURIE_LOCAL_GATEWAY_PORT").parse().map_err(|_| {
+            crate::exit::CliError::usage("CURIE_LOCAL_GATEWAY_PORT must be a TCP port")
+        })?,
         image_tag: get("CURIE_LOCAL_IMAGE_TAG"),
     };
-    validate_isolated_override(&resources, build)?;
     let _ = values;
+    Ok((resources, true))
+}
+
+/// Resolve the one local resource configuration from CLI flags and env.
+pub fn resolve_local_resources(
+    project_flag: Option<String>,
+    file_flags: Vec<String>,
+    default_file: String,
+    build: bool,
+) -> Result<LocalResources> {
+    let (resources, isolated) =
+        parse_local_resources(project_flag, file_flags, default_file, build)?;
+    if isolated {
+        validate_isolated_override(&resources, build)?;
+    }
     Ok(resources)
 }
 
-fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serde_json::Value> {
+fn build_merged_compose_config_command(
+    resources: &LocalResources,
+    build: bool,
+) -> std::process::Command {
     let mut cmd = std::process::Command::new("docker");
     cmd.arg("compose")
         .arg("--profile")
@@ -560,11 +607,10 @@ fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serd
             }
         }
     }
-    let output = cmd.output().map_err(|err| {
-        crate::exit::CliError::usage(format!(
-            "isolated compose config could not run docker compose: {err}"
-        ))
-    })?;
+    cmd
+}
+
+fn parse_merged_compose_config_output(output: std::process::Output) -> Result<serde_json::Value> {
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(crate::exit::CliError::usage(format!(
@@ -579,6 +625,29 @@ fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serd
         ))
         .into()
     })
+}
+
+/// Run a synchronous subprocess without stalling a multi-threaded Tokio worker.
+fn run_blocking_command(mut cmd: std::process::Command) -> std::io::Result<std::process::Output> {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        if matches!(
+            handle.runtime_flavor(),
+            tokio::runtime::RuntimeFlavor::MultiThread
+        ) {
+            return tokio::task::block_in_place(|| cmd.output());
+        }
+    }
+    cmd.output()
+}
+
+fn merged_compose_config(resources: &LocalResources, build: bool) -> Result<serde_json::Value> {
+    let cmd = build_merged_compose_config_command(resources, build);
+    let output = run_blocking_command(cmd).map_err(|err| {
+        crate::exit::CliError::usage(format!(
+            "isolated compose config could not run docker compose: {err}"
+        ))
+    })?;
+    parse_merged_compose_config_output(output)
 }
 
 fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<String, String> {
@@ -609,7 +678,15 @@ fn service_environment(config: &serde_json::Value, service: &str) -> BTreeMap<St
 
 fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result<()> {
     let config = merged_compose_config(resources, build)?;
-    let worker = service_environment(&config, "curie-worker");
+    validate_isolated_override_config(resources, build, &config)
+}
+
+fn validate_isolated_override_config(
+    resources: &LocalResources,
+    build: bool,
+    config: &serde_json::Value,
+) -> Result<()> {
+    let worker = service_environment(config, "curie-worker");
     let required = [
         (
             "DATABASE_URL",
@@ -620,7 +697,6 @@ fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result
         ("S3_ENDPOINT_URL", resources.s3_endpoint.clone()),
         ("CURIE_API_URL", resources.api_url.clone()),
         ("CURIE_DOCKER_NETWORK", resources.docker_network.clone()),
-        ("SLACK_API_BASE_URL", format!(":{}", resources.stub_port)),
     ];
     for (key, needle) in required {
         let value = worker.get(key).map(String::as_str).unwrap_or("");
@@ -631,10 +707,35 @@ fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result
             ))
             .with_fix(
                 "override curie-worker environment (DATABASE_URL, VALKEY_HOST, VALKEY_PORT, \
-                 S3_ENDPOINT_URL, CURIE_API_URL, SLACK_API_BASE_URL, CURIE_DOCKER_NETWORK)",
+                 S3_ENDPOINT_URL, CURIE_API_URL, CURIE_CHANNEL_GATEWAY_URL, CURIE_DOCKER_NETWORK)",
             )
             .into());
         }
+    }
+    let api = service_environment(config, "curie-api");
+    let gateway_port_matches = |env: &BTreeMap<String, String>| {
+        env.get("CURIE_CHANNEL_GATEWAY_URL")
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .and_then(|url| url.port_or_known_default())
+            == Some(resources.gateway_port)
+    };
+    if !gateway_port_matches(&worker) || !gateway_port_matches(&api) {
+        return Err(
+            crate::exit::CliError::usage("isolated callers must use their own gateway").into(),
+        );
+    }
+    let gateway = service_environment(config, "curie-channel-gateway");
+    if gateway.get("CURIE_CHANNEL_GATEWAY_PORT") != Some(&resources.gateway_port.to_string())
+        || gateway
+            .get("SLACK_API_BASE_URL")
+            .and_then(|value| reqwest::Url::parse(value).ok())
+            .and_then(|url| url.port_or_known_default())
+            != Some(resources.stub_port)
+    {
+        return Err(crate::exit::CliError::usage(
+            "isolated override must rebind the gateway listener and its Slack stub endpoint",
+        )
+        .into());
     }
     let network_name = config["networks"]["curie_runner"]["name"]
         .as_str()
@@ -652,6 +753,7 @@ fn validate_isolated_override(resources: &LocalResources, build: bool) -> Result
             "curie-api",
             "curie-worker",
             "curie-dispatcher",
+            "curie-channel-gateway",
             "curie-runner",
             "curie-ui",
         ] {
@@ -789,9 +891,9 @@ pub struct SourceImage {
 /// symmetry for its own sake. The compose profile governs the long-running
 /// dispatcher service, but `curie local message` runs a ONE-SHOT container from
 /// the same image on every invocation (`message.rs`'s
-/// `curie_dispatcher.enqueue_once`), outside any profile. Keying the build set on
+/// `curie_channel_gateway.slack.enqueue_once`), outside any profile. Keying the build set on
 /// profiles alone left the main dev-loop verb still failing with
-/// `No module named curie_dispatcher.enqueue_once` -- observed, not theorised.
+/// `No module named curie_channel_gateway.slack.enqueue_once` -- observed, not theorised.
 ///
 /// `curie-api` covers `curie-migrate` too: same image, and that one-shot is the
 /// compose upgrade phase (`python -m curie_api.schema_compat upgrade`, #2300).
@@ -1114,8 +1216,15 @@ pub fn up_command(o: &LocalOpts) -> OpsCommand {
 }
 
 fn compose_profile_args(o: &LocalOpts) -> Vec<CmdArg> {
-    let profile = if o.minimal { "core" } else { "full" };
-    let mut args = vec![plain("compose"), plain("--profile"), plain(profile)];
+    let mut args = vec![plain("compose"), plain("--profile"), plain("core")];
+    if !o.minimal {
+        args.push(plain("--profile"));
+        args.push(plain("ui"));
+    }
+    if o.observability {
+        args.push(plain("--profile"));
+        args.push(plain("observability"));
+    }
     if o.local_model.is_some() {
         args.push(plain("--profile"));
         args.push(plain("local-model"));
@@ -1163,10 +1272,10 @@ fn compose_model_env(o: &LocalOpts, model: Option<&str>) -> Vec<(String, String)
         env
     };
     // Delegate to `otel_endpoint_env_override`, the single source of truth for
-    // the `core`-profile collector suppression. This sits AFTER the branch
-    // above, not inside it, because the `--local-model` arm does not fall
-    // through to the else: `--minimal --local-model` needs suppressing too.
-    env.extend(otel_endpoint_env_override(o.minimal));
+    // suppressing collector and Langfuse endpoints when observability is off.
+    // This sits AFTER the branch above, not inside it, because `--local-model`
+    // does not fall through to the else arm.
+    env.extend(otel_endpoint_env_override(!o.observability));
     env.push(("COMPOSE_PROJECT_NAME".into(), o.resources.project.clone()));
     if !env.iter().any(|(k, _)| k == "CURIE_DOCKER_NETWORK") {
         env.push((
@@ -1265,7 +1374,14 @@ pub fn rebuild_command(o: &LocalOpts, service: &str, model: Option<&str>) -> Ops
 /// flags: a plain `local down` carries none of `--slack`/`--minimal`/
 /// `--local-model`, so gating teardown on them would orphan exactly the
 /// profile-only services this exists to reap.
-const ALL_PROFILES: &[&str] = &["core", "full", "local-model", "slack"];
+const ALL_PROFILES: &[&str] = &[
+    "core",
+    "ui",
+    "observability",
+    "full",
+    "local-model",
+    "slack",
+];
 
 /// `docker compose --profile <all> -f <file> down` (keep volumes), or
 /// `... down -v` with `--wipe` (destroy volumes). The profiles cover every
@@ -1647,7 +1763,12 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
         }
     }
     ui.note(&stack_key_note(&stack.path));
-    let endpoints = advertised_endpoints(&o.resources, o.minimal);
+    if o.observability {
+        ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume); RustFS is running for Langfuse and optional S3-backed features.");
+    } else {
+        ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume). Pass --observability to also start RustFS, ClickHouse, Langfuse, and the OTel Collector.");
+    }
+    let endpoints = advertised_endpoints(&o.resources, o.minimal, o.observability);
     Ok(LocalUpOutput::Up {
         endpoints,
         slack: o.slack,
@@ -2113,9 +2234,11 @@ mod tests {
     /// are sampled with `--slack` and `--local-model` on.
     fn up_activatable_profiles() -> std::collections::BTreeSet<String> {
         let mut profiles = std::collections::BTreeSet::new();
-        for minimal in [false, true] {
+        for (minimal, observability) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut o = opts_with_local_model(DEFAULT_COMPOSE_FILE, "qwen3:4b");
             o.minimal = minimal;
+            o.observability = observability;
             o.slack = true;
             let display = up_command(&o).display();
             let mut tokens = display.split_whitespace().peekable();
@@ -2140,7 +2263,30 @@ mod tests {
         let cmd = up_command(&opts(DEFAULT_COMPOSE_FILE));
         assert_eq!(
             cmd.display(),
-            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner docker compose --profile full -p curie -f compose.dev.yaml up -d --wait"
+            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core --profile ui -p curie -f compose.dev.yaml up -d --wait"
+        );
+    }
+
+    #[test]
+    fn up_observability_adds_observability_profile() {
+        let mut o = opts(DEFAULT_COMPOSE_FILE);
+        o.observability = true;
+        let cmd = up_command(&o);
+        assert_eq!(
+            cmd.display(),
+            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner docker compose --profile core --profile ui --profile observability -p curie -f compose.dev.yaml up -d --wait"
+        );
+    }
+
+    #[test]
+    fn up_minimal_with_observability_omits_ui_profile() {
+        let mut o = opts(DEFAULT_COMPOSE_FILE);
+        o.minimal = true;
+        o.observability = true;
+        let cmd = up_command(&o);
+        assert_eq!(
+            cmd.display(),
+            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner docker compose --profile core --profile observability -p curie -f compose.dev.yaml up -d --wait"
         );
     }
 
@@ -2164,7 +2310,7 @@ mod tests {
     fn up_local_model_uses_profile_and_env() {
         let cmd = up_command(&opts_with_local_model(DEFAULT_COMPOSE_FILE, "qwen3:4b"));
         let display = cmd.display();
-        assert!(display.contains("--profile full"), "{display}");
+        assert!(display.contains("--profile core --profile ui"), "{display}");
         assert!(display.contains("--profile local-model"), "{display}");
         assert!(display.contains("up -d --wait"), "{display}");
         assert!(cmd
@@ -2224,24 +2370,42 @@ mod tests {
             .contains(&(String::from("CURIE_MODEL"), String::from("qwen3:4b"))));
     }
 
-    /// The default (full-profile) `up` starts otel-collector, so it must NOT
-    /// suppress: leaving the var unset is what lets compose's default resolve to
-    /// `http://otel-collector:4318`.
+    /// `--observability` starts the `full` profile (including otel-collector
+    /// and langfuse-web), so it must NOT suppress their endpoints; the default
+    /// lightweight `up` (`core` + `ui`) DOES suppress them.
     #[test]
-    fn up_default_does_not_suppress_otel_endpoint() {
-        for o in [
+    fn up_observability_does_not_suppress_otel_endpoint() {
+        for mut o in [
             opts(DEFAULT_COMPOSE_FILE),
             opts_with_local_model(DEFAULT_COMPOSE_FILE, "qwen3:4b"),
         ] {
+            o.observability = true;
             let cmd = up_command(&o);
             assert!(
                 !cmd.env
                     .iter()
-                    .any(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT"),
-                "a non-minimal up must leave compose's endpoint default alone; env={:?}",
+                    .any(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT" || k == "LANGFUSE_HOST"),
+                "an --observability up must leave compose's endpoint defaults alone; env={:?}",
                 cmd.env
             );
         }
+    }
+
+    #[test]
+    fn up_default_suppresses_otel_and_langfuse_endpoints() {
+        let cmd = up_command(&opts(DEFAULT_COMPOSE_FILE));
+        assert!(
+            cmd.env
+                .contains(&(String::from("OTEL_EXPORTER_OTLP_ENDPOINT"), String::new())),
+            "default lightweight up must blank OTEL_EXPORTER_OTLP_ENDPOINT; env={:?}",
+            cmd.env
+        );
+        assert!(
+            cmd.env
+                .contains(&(String::from("LANGFUSE_HOST"), String::new())),
+            "default lightweight up must blank LANGFUSE_HOST; env={:?}",
+            cmd.env
+        );
     }
 
     /// #714: the argv shape is `up -d --build --force-recreate --no-deps
@@ -2387,6 +2551,7 @@ mod tests {
             model_credentials: vec![],
             model: None,
             minimal: false,
+            observability: false,
             stack_image_env: derived.clone(),
             stack_secret_env: Vec::new(),
         };
@@ -2778,7 +2943,7 @@ mod tests {
         let cmd = up_command(&opts);
         assert_eq!(
             cmd.display(),
-            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner docker compose --profile full --profile slack -p curie -f compose.dev.yaml up -d --wait"
+            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core --profile ui --profile slack -p curie -f compose.dev.yaml up -d --wait"
         );
     }
 
@@ -2799,7 +2964,7 @@ mod tests {
         opts.slack = true;
         let display = up_command(&opts).display();
         assert!(
-            display.contains("--profile full --profile local-model --profile slack"),
+            display.contains("--profile core --profile ui --profile local-model --profile slack"),
             "{display}"
         );
     }
@@ -2813,7 +2978,7 @@ mod tests {
         // profile starts no collector); `display` renders env before the program.
         assert_eq!(
             cmd.display(),
-            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core -p curie -f compose.dev.yaml up -d --wait"
+            "COMPOSE_PROJECT_NAME=curie CURIE_DOCKER_NETWORK=curie_runner CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= OTEL_EXPORTER_OTLP_ENDPOINT= docker compose --profile core -p curie -f compose.dev.yaml up -d --wait"
         );
     }
 
@@ -3313,7 +3478,7 @@ mod tests {
         });
         assert_eq!(
             cmd.display(),
-            "docker compose --profile core --profile full --profile local-model --profile slack -p curie -f compose.dev.yaml down"
+            "docker compose --profile core --profile ui --profile observability --profile full --profile local-model --profile slack -p curie -f compose.dev.yaml down"
         );
     }
 
@@ -3326,7 +3491,7 @@ mod tests {
         });
         assert_eq!(
             cmd.display(),
-            "docker compose --profile core --profile full --profile local-model --profile slack -p curie -f compose.dev.yaml down -v"
+            "docker compose --profile core --profile ui --profile observability --profile full --profile local-model --profile slack -p curie -f compose.dev.yaml down -v"
         );
     }
 
@@ -3344,7 +3509,14 @@ mod tests {
             yes: false,
         })
         .display();
-        for profile in ["core", "full", "local-model", "slack"] {
+        for profile in [
+            "core",
+            "ui",
+            "observability",
+            "full",
+            "local-model",
+            "slack",
+        ] {
             assert!(
                 display.contains(&format!("--profile {profile}")),
                 "down must pass --profile {profile}; got: {display}"
@@ -3375,7 +3547,7 @@ mod tests {
         });
         assert_eq!(
             down.display(),
-            "docker compose --profile core --profile full --profile local-model --profile slack -p curie -f compose.other.yaml down -v"
+            "docker compose --profile core --profile ui --profile observability --profile full --profile local-model --profile slack -p curie -f compose.other.yaml down -v"
         );
     }
 
@@ -3550,26 +3722,30 @@ mod tests {
         );
     }
 
-    /// The 8 services that must carry `profiles: *core_profiles`.
+    /// The services that must carry `profiles: *core_profiles`.
     const CORE_SERVICES: &[&str] = &[
         "postgres",
         "valkey",
-        "rustfs-perms",
-        "rustfs",
-        "rustfs-init",
         "curie-migrate",
         "curie-api",
         "curie-worker",
+        "curie-gateway-replay-perms",
+        "curie-channel-gateway",
     ];
 
-    /// The 6 services that must carry `profiles: *full_profiles`.
-    const FULL_SERVICES: &[&str] = &[
+    /// The 1 service that must carry `profiles: *ui_profiles`.
+    const UI_SERVICES: &[&str] = &["curie-ui"];
+
+    /// The 8 services that must carry `profiles: *observability_profiles`.
+    const OBSERVABILITY_SERVICES: &[&str] = &[
+        "rustfs-perms",
+        "rustfs",
+        "rustfs-init",
         "clickhouse",
         "langfuse-worker",
         "langfuse-web",
         "otel-collector-perms",
         "otel-collector",
-        "curie-ui",
     ];
 
     /// Return the YAML block for `service`: everything from its `  <service>:`
@@ -3593,7 +3769,7 @@ mod tests {
         &rest[..end]
     }
 
-    /// Assert the shared core(8)/full(6) profile binding in a compose file:
+    /// Assert the shared core/full profile binding in a compose file:
     /// the anchors are declared, the counts hold, AND each service block carries
     /// the anchor it should (so swapping a service's profile fails the test).
     fn assert_core_full_bindings(compose: &str, file: &str) {
@@ -3602,18 +3778,29 @@ mod tests {
             "{file} missing core anchor"
         );
         assert!(
-            compose.contains("x-full-profiles: &full_profiles [full]"),
-            "{file} missing full anchor"
+            compose.contains("x-ui-profiles: &ui_profiles [ui, full]"),
+            "{file} missing ui anchor"
+        );
+        assert!(
+            compose.contains(
+                "x-observability-profiles: &observability_profiles [observability, full]"
+            ),
+            "{file} missing observability anchor"
         );
         assert_eq!(
             compose.matches("profiles: *core_profiles").count(),
-            8,
+            CORE_SERVICES.len(),
             "{file} core-profile count"
         );
         assert_eq!(
-            compose.matches("profiles: *full_profiles").count(),
-            6,
-            "{file} full-profile count"
+            compose.matches("profiles: *ui_profiles").count(),
+            UI_SERVICES.len(),
+            "{file} ui-profile count"
+        );
+        assert_eq!(
+            compose.matches("profiles: *observability_profiles").count(),
+            OBSERVABILITY_SERVICES.len(),
+            "{file} observability-profile count"
         );
         for service in CORE_SERVICES {
             let block = service_block(compose, service);
@@ -3622,15 +3809,26 @@ mod tests {
                 "{file}: {service} block must bind *core_profiles"
             );
             assert!(
-                !block.contains("profiles: *full_profiles"),
-                "{file}: {service} block must not bind *full_profiles"
+                !block.contains("profiles: *observability_profiles"),
+                "{file}: {service} block must not bind *observability_profiles"
             );
         }
-        for service in FULL_SERVICES {
+        for service in UI_SERVICES {
             let block = service_block(compose, service);
             assert!(
-                block.contains("profiles: *full_profiles"),
-                "{file}: {service} block must bind *full_profiles"
+                block.contains("profiles: *ui_profiles"),
+                "{file}: {service} block must bind *ui_profiles"
+            );
+            assert!(
+                !block.contains("profiles: *observability_profiles"),
+                "{file}: {service} block must not bind *observability_profiles"
+            );
+        }
+        for service in OBSERVABILITY_SERVICES {
+            let block = service_block(compose, service);
+            assert!(
+                block.contains("profiles: *observability_profiles"),
+                "{file}: {service} block must bind *observability_profiles"
             );
             assert!(
                 !block.contains("profiles: *core_profiles"),
@@ -3639,26 +3837,39 @@ mod tests {
         }
     }
 
-    /// Lock which endpoints are advertised under `--minimal`: exactly the five
-    /// backed by a `core`-profile service. A core/full mislabel here would print
-    /// a dead URL (or hide a live one) under `--minimal`.
+    /// Lock which endpoints are advertised under `--minimal`, default (`core` +
+    /// `ui`), and `--observability`.
     #[test]
     fn minimal_advertises_only_core_endpoints() {
-        let core: Vec<&str> = ENDPOINTS
-            .iter()
-            .filter(|(_, _, is_core)| *is_core)
-            .map(|(label, _, _)| *label)
+        let resources = LocalResources::shared_default(DEFAULT_COMPOSE_FILE);
+        let minimal: Vec<String> = advertised_endpoints(&resources, true, false)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert_eq!(minimal, vec!["Curie API", "Postgres", "Valkey"]);
+        let default_ep: Vec<String> = advertised_endpoints(&resources, false, false)
+            .into_iter()
+            .map(|(label, _)| label)
             .collect();
         assert_eq!(
-            core,
-            vec![
-                "Curie API",
-                "Postgres",
-                "Valkey",
-                "RustFS S3",
-                "RustFS console",
-            ]
+            default_ep,
+            vec!["Curie API", "Curie Console", "Postgres", "Valkey"]
         );
+        let obs_ep: Vec<String> = advertised_endpoints(&resources, false, true)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert!(obs_ep.iter().any(|l| l == "Langfuse UI"));
+        assert!(obs_ep.iter().any(|l| l == "ClickHouse HTTP"));
+        assert!(obs_ep.iter().any(|l| l == "RustFS S3"));
+        assert!(obs_ep.iter().any(|l| l == "RustFS console"));
+        assert!(obs_ep.iter().any(|l| l == "Curie Console"));
+        let minimal_obs_ep: Vec<String> = advertised_endpoints(&resources, true, true)
+            .into_iter()
+            .map(|(label, _)| label)
+            .collect();
+        assert!(minimal_obs_ep.iter().any(|l| l == "Langfuse UI"));
+        assert!(!minimal_obs_ep.iter().any(|l| l == "Curie Console"));
     }
 
     #[test]
@@ -3668,12 +3879,12 @@ mod tests {
     }
 
     #[test]
-    fn compose_file_makes_worker_slack_stub_overridable() {
+    fn compose_file_makes_gateway_slack_stub_overridable() {
         let compose = read_compose("compose.dev.yaml");
         assert!(compose.contains(
-            "      - SLACK_API_BASE_URL=${SLACK_API_BASE_URL-http://localhost:8155/api/}"
+            "      SLACK_API_BASE_URL: ${SLACK_API_BASE_URL-http://localhost:8155/api/}"
         ));
-        assert!(compose.contains("      - SLACK_BOT_TOKEN=${SLACK_BOT_TOKEN:-xoxb-dev}"));
+        assert!(compose.contains("      SLACK_BOT_TOKEN: ${SLACK_BOT_TOKEN:-xoxb-dev}"));
     }
 
     /// The dev trio of trusted Slack origins (ADR-0096 D4.4) must stay on the
@@ -3800,7 +4011,7 @@ mod tests {
 
     /// Regression: keying the build set on the `slack` PROFILE left
     /// `curie local message` failing with `No module named
-    /// curie_dispatcher.enqueue_once`, because that verb runs a one-shot
+    /// curie_channel_gateway.slack.enqueue_once`, because that verb runs a one-shot
     /// container from the dispatcher image on every invocation, profile or not.
     #[test]
     fn the_dispatcher_is_built_even_without_the_slack_profile() {
@@ -3912,5 +4123,14 @@ mod tests {
         let display = up_command(&opts(DEFAULT_COMPOSE_FILE)).display();
 
         assert!(!display.contains("CURIE_RUNNER_IMAGE"), "got: {display}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_blocking_command_succeeds_inside_multithread_tokio_runtime() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "printf '{\"ok\":true}'"]);
+        let output = run_blocking_command(cmd).expect("command should succeed");
+        let parsed = parse_merged_compose_config_output(output).expect("valid JSON");
+        assert_eq!(parsed["ok"], serde_json::json!(true));
     }
 }

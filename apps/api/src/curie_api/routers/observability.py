@@ -6,7 +6,7 @@ from starlette.concurrency import run_in_threadpool
 from curie_api.schemas.observability import MetricSeries, MetricsSummary, PodLogs, RunnerPods
 
 from .. import metrics as metrics_service
-from ..auth import require_api_key
+from ..auth import CallerTenantDep, require_api_key, require_non_principal_administrator
 from ..config import get_settings
 from ..deps import LangfuseDep, PodListerDep, PodLogReaderDep
 from ..k8s import NoClusterConfigured, PodLogError
@@ -29,7 +29,11 @@ def _resolve_window(start: str | None, end: str | None) -> tuple[str, str]:
         ) from exc
 
 
-@router.get("/metrics/summary", response_model=MetricsSummary)
+@router.get(
+    "/metrics/summary",
+    response_model=MetricsSummary,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def metrics_summary(
     lf: LangfuseDep,
     start: str | None = None,
@@ -41,7 +45,11 @@ async def metrics_summary(
     return await metrics_service.summary(lf, start_iso, end_iso, environment, agent)
 
 
-@router.get("/metrics/series", response_model=MetricSeries)
+@router.get(
+    "/metrics/series",
+    response_model=MetricSeries,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def metrics_series(
     lf: LangfuseDep,
     metric: str,
@@ -62,7 +70,11 @@ async def metrics_series(
     )
 
 
-@router.get("/runners", response_model=RunnerPods)
+@router.get(
+    "/runners",
+    response_model=RunnerPods,
+    dependencies=[Depends(require_non_principal_administrator)],
+)
 async def list_runner_pods(
     lister: PodListerDep,
     namespace: str | None = None,
@@ -88,6 +100,7 @@ async def runner_logs(
     pod: str,
     reader: PodLogReaderDep,
     lister: PodListerDep,
+    tenant_id: CallerTenantDep,
     container: str | None = None,
     tail_lines: int | None = None,
     previous: bool = False,
@@ -99,19 +112,37 @@ async def runner_logs(
             f"logs are only available for the runner namespace "
             f"{settings.runner_namespace!r}",
         )
-    try:
-        runner_pods = await run_in_threadpool(
-            lister.list_runner_pods,
-            settings.runner_namespace,
-            settings.runner_pod_label_selector,
+    if tenant_id is not None:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"{pod!r} is not a runner pod in namespace "
+            f"{settings.runner_namespace!r}",
         )
+    checker = getattr(lister, "is_runner_pod", None)
+    try:
+        if callable(checker):
+            is_runner = bool(
+                await run_in_threadpool(
+                    checker,
+                    settings.runner_namespace,
+                    settings.runner_pod_label_selector,
+                    pod,
+                )
+            )
+        else:
+            runner_pods = await run_in_threadpool(
+                lister.list_runner_pods,
+                settings.runner_namespace,
+                settings.runner_pod_label_selector,
+            )
+            is_runner = pod in runner_pods
     except NoClusterConfigured as exc:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE, str(exc)
         ) from exc
     except PodLogError as exc:
         raise HTTPException(status.HTTP_502_BAD_GATEWAY, str(exc)) from exc
-    if pod not in runner_pods:
+    if not is_runner:
         raise HTTPException(
             status.HTTP_403_FORBIDDEN,
             f"{pod!r} is not a runner pod in namespace "

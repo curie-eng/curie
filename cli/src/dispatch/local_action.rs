@@ -10,6 +10,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             files,
             dry_run,
             minimal,
+            observability,
             model,
             local_model,
             pull_model,
@@ -17,8 +18,10 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             env_file,
             build,
         } => {
+            curie::personal_mode::refuse_personal_mode()?;
             let mut opts = bind_local_opts(project, files, dry_run, build).await?;
             opts.minimal = minimal;
+            opts.observability = observability;
             opts.local_model = local_model;
             opts.pull_model = pull_model;
             opts.slack = slack;
@@ -32,13 +35,16 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             files,
             dry_run,
             minimal,
+            observability,
             model,
             local_model,
             slack,
             env_file,
         } => {
+            curie::personal_mode::refuse_personal_mode()?;
             let mut opts = bind_local_opts(project, files, dry_run, false).await?;
             opts.minimal = minimal;
+            opts.observability = observability;
             opts.local_model = local_model;
             opts.slack = slack;
             opts.model_mode = local::model_mode_from_env();
@@ -81,6 +87,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             slack,
             disconnect,
             minimal,
+            observability,
             model,
             app_token,
             bot_token,
@@ -91,6 +98,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             comms::require_provider(slack)?;
             let mut model_opts = bind_local_opts(project, files, dry_run, false).await?;
             model_opts.minimal = minimal;
+            model_opts.observability = observability;
             model_opts.slack = true;
             model_opts.model_mode = local::model_mode_from_env();
             // #749: fall back to Slack tokens persisted via `curie secrets
@@ -126,6 +134,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                     model_credentials,
                     model,
                     minimal,
+                    observability,
                     stack_image_env: model_opts.stack_image_env,
                     stack_secret_env,
                 })
@@ -384,6 +393,33 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                 })
                 .await?,
             ),
+            LocalHookAction::WakeKey {
+                command,
+                agent,
+                name,
+                api_url,
+                api_key,
+                dry_run,
+            } => {
+                let (agent, name, rotate) = match command {
+                    Some(LocalWakeKeyCommand::Rotate { agent, name }) => (agent, name, true),
+                    None => {
+                        let (agent, name) = commands::require_wake_key_target(agent, name)?;
+                        (agent, name, false)
+                    }
+                };
+                emit(
+                    commands::hook_wake_key(commands::HookWakeKeyOpts {
+                        api_url,
+                        api_key,
+                        agent,
+                        name,
+                        rotate,
+                        dry_run,
+                    })
+                    .await?,
+                )
+            }
         },
         LocalAction::Memory {
             target,
@@ -409,6 +445,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             resolve,
             reject,
             note,
+            source_revision,
             mint_operator_principal,
             mint_remediation_principal,
             mint_console_login_code,
@@ -424,32 +461,51 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                     reason,
                     recovery_key,
                 },
-        } => emit(
-            commands::approvals(
-                target.into(),
-                gate,
-                clear,
-                commands::ApprovalCmd {
-                    list,
-                    resolve,
-                    reject,
-                    note,
-                    mint_operator_principal,
-                    mint_remediation_principal,
-                    mint_console_login_code,
-                    route_resolution,
-                    route_approvers,
-                    routes_from,
-                    list_routes,
-                    clear_routes,
-                    report_identity,
-                    recover,
-                    reason,
-                    recovery_key,
+            routes_version:
+                ApprovalRoutesVersionArgs {
+                    routes_expected_version,
                 },
-            )
-            .await?,
-        ),
+            requester:
+                RequesterIdentityArgs {
+                    requester_identity,
+                    expected_version,
+                },
+        } => match requester_identity {
+            // ADR 0270 decision 1: clap has already refused every gate, route,
+            // pending-record and recovery flag beside it.
+            Some(mode) => emit_boxed(
+                commands::approvals_requester_identity(target.into(), mode, expected_version)
+                    .await?,
+            ),
+            None => emit(
+                commands::approvals(
+                    target.into(),
+                    gate,
+                    clear,
+                    commands::ApprovalCmd {
+                        list,
+                        resolve,
+                        reject,
+                        note,
+                        source_revision,
+                        mint_operator_principal,
+                        mint_remediation_principal,
+                        mint_console_login_code,
+                        route_resolution,
+                        route_approvers,
+                        routes_from,
+                        list_routes,
+                        clear_routes,
+                        routes_expected_version,
+                        report_identity,
+                        recover,
+                        reason,
+                        recovery_key,
+                    },
+                )
+                .await?,
+            ),
+        },
         // @spec ACTION-EXECUTOR-23
         LocalAction::Actions { verb } => {
             let (verb, conn) = verb.into_parts();
@@ -518,6 +574,22 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                 .await?,
             )
         }
+        LocalAction::CoworkerTeams { verb } => match verb {
+            CoworkerTeamsCommand::Backfill {
+                batch_size,
+                dry_run,
+                conn,
+            } => emit(
+                commands::coworker_teams_backfill(commands::CoworkerTeamsBackfillOpts {
+                    api_url: conn.api_url,
+                    api_key: conn.api_key,
+                    tier: "local",
+                    batch_size,
+                    dry_run,
+                })
+                .await?,
+            ),
+        },
         LocalAction::Observability { query, open } => match query {
             None => emit(commands::observability(open).await?),
             Some(_) if open => Err(curie::exit::usage(
@@ -542,7 +614,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             api_key,
             dry_run,
         } => emit(
-            commands::overrides_with_memory_writes(
+            commands::overrides_with_memory_flags(
                 AgentActionOpts {
                     api_url,
                     api_key,
@@ -565,6 +637,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                     clear_runner_resources,
                 )?,
                 commands::memory_writes_flag(memory_writes.as_deref()),
+                None,
             )
             .await?,
         ),
@@ -594,6 +667,63 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             )
             .await?,
         ),
+        LocalAction::FactoryProgress {
+            agent,
+            slack_channel,
+            no_slack_channel,
+            public_slack_channel,
+            no_public_slack_channel,
+            api_url,
+            api_key,
+            dry_run,
+        } => {
+            let change = commands::FactoryProgressChange::resolve(
+                slack_channel,
+                no_slack_channel,
+                public_slack_channel,
+                no_public_slack_channel,
+            )?;
+            emit(
+                commands::factory_progress(
+                    AgentActionOpts {
+                        api_url,
+                        api_key,
+                        agent,
+                        dry_run,
+                    },
+                    "local",
+                    change,
+                )
+                .await?,
+            )
+        }
+        LocalAction::FactoryAutonomy {
+            change,
+            api_url,
+            api_key,
+            dry_run,
+        } => {
+            let (agent, flags) = change.into_parts();
+            let (change, expected_version) = commands::FactoryAutonomyChange::resolve(flags)?;
+            let connection = commands::factory_autonomy_connection_words(
+                None,
+                Some(api_url.as_str()),
+                None,
+                None,
+            );
+            let output = commands::factory_autonomy(commands::FactoryAutonomyOpts {
+                api_url,
+                api_key,
+                agent,
+                tier: "local",
+                connection,
+                change,
+                expected_version,
+                dry_run,
+            })
+            .await?;
+            commands::emit_factory_autonomy(output, ())
+        }
         LocalAction::Surfaces {
             target,
             add,

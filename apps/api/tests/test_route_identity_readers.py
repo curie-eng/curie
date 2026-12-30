@@ -100,7 +100,9 @@ def test_channel_ingress_resolves_slack_none_address_to_the_default_row(
         try:
             sessionmaker = async_sessionmaker(engine, expire_on_commit=False)
             async with sessionmaker() as session:
-                return await crud_channels.binding_for_route(session, "slack", None, "C0EXAMPLE1")
+                return await crud_channels.binding_for_route(
+                    session, "slack", None, "C0EXAMPLE1", tenant_id=None
+                )
         finally:
             await engine.dispose()
 

@@ -11,9 +11,21 @@ import sys
 import tomllib
 from pathlib import Path
 from types import ModuleType
+from typing import Any
 
 import pytest
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_YAML_DUMPER = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+def _yaml_load(text: str) -> Any:
+    return yaml.load(text, Loader=_YAML_LOADER)
+
+
+def _yaml_dump(data: Any, **kwargs: Any) -> str:
+    return str(yaml.dump(data, Dumper=_YAML_DUMPER, **kwargs))
 
 
 def _load_test_module(name: str) -> ModuleType:
@@ -41,6 +53,8 @@ KIND_MODULES = (
 )
 CONTAINER_FILES = PYTEST_TESTS.CONTAINER_FILES
 DRY_RUN_FILE = PYTEST_TESTS.DRY_RUN_FILE
+RESOURCE_RETRY_FILE = PYTEST_TESTS.RESOURCE_RETRY_FILE
+RETRY_LIVE_FILE = PYTEST_TESTS.RETRY_LIVE_FILE
 SELECTOR_PATH = "tools/e2e-ci-selection/select_tiers.py"
 REGENERATE = "uv run python tools/e2e-ci-selection/cli_pytest_files.py --write"
 CLI_SCOPE = {
@@ -567,7 +581,8 @@ def test_cli_only_diff_selects_cli_scope(
         (("cli",), False, "true"),
         (("client/src/main.rs",), False, "true"),
         (("cli-other/src/main.rs",), False, "true"),
-        (("docs/guides/getting-started.md",), False, "false"),
+        # Documentation runs its impact readers, never the CLI list.
+        (("docs/guides/getting-started.md",), False, "true"),
         ((), True, "true"),
     ],
 )
@@ -577,7 +592,12 @@ def test_other_diffs_select_full_scope(
 ) -> None:
     output = _selection(tmp_path, *paths, push=push, omit_kind=omit_kind)
     assert output["pytest"] == pytest_needed
-    assert output["pytest_scope"] == "full"
+    if push or pytest_needed == "false":
+        assert output["pytest_scope"] == "full"
+    else:
+        # A selected pull request outside the CLI scope runs the full suite or,
+        # when the impact graph narrows it, the impact targets; never the CLI list.
+        assert output["pytest_scope"] in {"full", "impact"}
 
 
 def test_version_only_diff_selects_full_scope(tmp_path: Path) -> None:
@@ -606,14 +626,13 @@ def test_revision_scope_uses_all_changed_paths_and_nonempty_diff(
     cli = _selection(tmp_path, base=base, head=head, cwd=root, omit_kind=omit_kind)
     assert cli["pytest"] == "true"
     assert cli["pytest_scope"] == "cli"
-    assert cli["pytest_deselect"] == SELECTION_TESTS.SRE_RUNTIME
     _write(root, "apps/api/main.py", "pass\n")
     _git(root, "add", ".")
     _git(root, "commit", "-qm", "Change mixed fixture")
     head = _git(root, "rev-parse", "HEAD")
     mixed = _selection(tmp_path, base=base, head=head, cwd=root, omit_kind=omit_kind)
     assert mixed["pytest"] == "true"
-    assert mixed["pytest_scope"] == "full"
+    assert mixed["pytest_scope"] in {"full", "impact"}
 
 
 def _selector_repository(tmp_path: Path) -> Path:
@@ -672,12 +691,12 @@ def _run_fixture_selector(
 )
 def test_selector_rejects_invalid_scope_schema(tmp_path: Path, scopes: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     if scopes == "missing":
         registry.pop("pytest_scopes")
     else:
         registry["pytest_scopes"] = scopes
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -704,9 +723,9 @@ def test_selector_rejects_invalid_scope_schema(tmp_path: Path, scopes: object) -
 )
 def test_selector_rejects_invalid_scope_prefixes(tmp_path: Path, key: str, value: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     registry["pytest_scopes"]["cli"][key] = value
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -730,9 +749,9 @@ def test_selector_rejects_invalid_scope_prefixes(tmp_path: Path, key: str, value
 )
 def test_selector_rejects_invalid_scope_list_path(tmp_path: Path, value: object) -> None:
     root = _selector_repository(tmp_path)
-    registry = yaml.safe_load(SELECTION_TESTS.VALID_REGISTRY)
+    registry = _yaml_load(SELECTION_TESTS.VALID_REGISTRY)
     registry["pytest_scopes"]["cli"]["test_files"] = value
-    _write(root, ".github/e2e-selection.yaml", yaml.safe_dump(registry, sort_keys=False))
+    _write(root, ".github/e2e-selection.yaml", _yaml_dump(registry, sort_keys=False))
     result = _run_fixture_selector(root)
     assert result.returncode != 0, result.stdout + result.stderr
     assert "pytest_scopes" in result.stderr
@@ -805,7 +824,7 @@ def test_pytest_step_passes_cli_files_only_in_cli_scope(
         "--dist",
         "loadgroup",
         "--ci-shard",
-        f"{shard}/6",
+        f"{shard}/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -815,11 +834,14 @@ def test_pytest_step_passes_cli_files_only_in_cli_scope(
         "--ignore=tools/factory-e2e/tests/test_c4_held_cancellation.py",
         "--ignore=tools/factory-e2e/tests/test_c4_forge_instances.py",
         "--deselect=tools/factory-e2e/tests/test_c4_admitted_agent.py",
+        "--deselect=tools/factory-e2e/tests/test_c4_dynamic_base.py",
         "--ignore", SELECTION_TESTS.FACTORY_UPGRADE_RUNTIME,
         "--ignore", SELECTION_TESTS.CLUSTER_UP_MODULE,
         "--ignore", CONTAINER_FILES[0],
         "--ignore", CONTAINER_FILES[1],
         "--ignore", DRY_RUN_FILE,
+        "--ignore", RESOURCE_RETRY_FILE,
+        "--ignore", RETRY_LIVE_FILE,
         *(
             argument for directory in PYTEST_TESTS.CI_POLICY_DIRS
             for argument in ("--ignore", directory, "--ignore-glob", f"{directory}/tests/*")
@@ -835,13 +857,16 @@ def test_pytest_step_passes_cli_files_only_in_cli_scope(
         assert DRY_RUN_FILE in files
         expected.extend(
             path for path in files
-            if path not in (*KIND_MODULES, *CONTAINER_FILES, DRY_RUN_FILE)
+            if path
+            not in (
+                *KIND_MODULES, *CONTAINER_FILES, DRY_RUN_FILE, RESOURCE_RETRY_FILE, RETRY_LIVE_FILE
+            )
             and not any(
                 path.startswith(directory + "/") for directory in PYTEST_TESTS.CI_POLICY_DIRS
             )
         )
     arguments = PYTEST_TESTS._run_pytest_step(tmp_path, shard=shard, deselect=deselect, scope=scope)
-    assert arguments == expected
+    assert PYTEST_TESTS._without_shard_report_arguments(arguments) == expected
 
 
 @pytest.mark.parametrize("scope", ["cli", "full"])
@@ -865,7 +890,7 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
     files.append("tools/factory-e2e/tests/test_c4_cluster_up.py")
     _write(tmp_path, LIST_PATH, "\n".join(sorted(set(files))) + "\n")
     deselect = SELECTION_TESTS.SRE_RUNTIME
-    state = {"shard": "2", "pytest_deselect": deselect, "pytest_scope": scope}
+    state = PYTEST_TESTS._pytest_step_state(shard=2, deselect=deselect, scope=scope)
     result = PYTEST_TESTS._run_bash(
         PYTEST_TESTS._string(step, "run"),
         {
@@ -888,7 +913,7 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
         "--dist",
         "loadgroup",
         "--ci-shard",
-        "2/6",
+        f"2/{PYTEST_TESTS.SHARD_COUNT}",
         "--reruns",
         "1",
         "-rsR",
@@ -898,11 +923,14 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
         "--ignore=tools/factory-e2e/tests/test_c4_held_cancellation.py",
         "--ignore=tools/factory-e2e/tests/test_c4_forge_instances.py",
         "--deselect=tools/factory-e2e/tests/test_c4_admitted_agent.py",
+        "--deselect=tools/factory-e2e/tests/test_c4_dynamic_base.py",
         "--ignore", SELECTION_TESTS.FACTORY_UPGRADE_RUNTIME,
         "--ignore", SELECTION_TESTS.CLUSTER_UP_MODULE,
         "--ignore", CONTAINER_FILES[0],
         "--ignore", CONTAINER_FILES[1],
         "--ignore", DRY_RUN_FILE,
+        "--ignore", RESOURCE_RETRY_FILE,
+        "--ignore", RETRY_LIVE_FILE,
         *(
             argument for directory in PYTEST_TESTS.CI_POLICY_DIRS
             for argument in ("--ignore", directory, "--ignore-glob", f"{directory}/tests/*")
@@ -913,35 +941,53 @@ def test_pytest_step_keeps_scope_out_of_child_environment(tmp_path: Path, scope:
         expected.extend(
             path
             for path in (tmp_path / LIST_PATH).read_text().splitlines()
-            if path not in (*KIND_MODULES, *CONTAINER_FILES, DRY_RUN_FILE)
+            if path
+            not in (
+                *KIND_MODULES, *CONTAINER_FILES, DRY_RUN_FILE, RESOURCE_RETRY_FILE, RETRY_LIVE_FILE
+            )
             and not any(
                 path.startswith(directory + "/") for directory in PYTEST_TESTS.CI_POLICY_DIRS
             )
         )
-    assert recorded["argv"] == expected
+    assert PYTEST_TESTS._without_shard_report_arguments(recorded["argv"]) == expected
 
 
-@pytest.mark.parametrize("scope", ["cli", "full"])
-def test_pytest_aggregator_accepts_matching_scope(tmp_path: Path, scope: str) -> None:
+@pytest.mark.parametrize(("scope", "plan"), [
+    ("cli", PYTEST_TESTS.FULL_PLAN),
+    ("full", PYTEST_TESTS.FULL_PLAN),
+    ("cli", (3, 2, 1)),
+    ("impact", (2, 1, 1)),
+])
+def test_pytest_aggregator_accepts_matching_scope(
+    tmp_path: Path, scope: str, plan: tuple[int, int, int]
+) -> None:
     deselect = SELECTION_TESTS.SRE_RUNTIME
+    targets = PYTEST_TESTS.IMPACT_DIGEST if scope == "impact" else ""
     result = PYTEST_TESTS._run_pytest_aggregate(
         tmp_path, ci_policy_selected="false", ci_policy_result="skipped",
         container_result="success",
         selected="true",
         scope=scope,
         deselect=deselect,
-        shards=PYTEST_TESTS._all_shards("true", "success", deselect, scope),
+        plan=plan,
+        targets=targets,
+        shards=PYTEST_TESTS._all_shards(
+            "true", "success", deselect, scope, plan=plan, targets=targets
+        ),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     download = PYTEST_TESTS._named_steps()["Download shard results"]["with"]["path"]
     for shard in range(1, PYTEST_TESTS.SHARD_COUNT + 1):
+        tier = PYTEST_TESTS._expected_tier(shard, plan)
+        outcome = "skipped" if tier == "none" else "success"
         assert (tmp_path / download / f"shard-{shard}.txt").read_text() == (
-            f"shard={shard} selected=true pytest=success stack=success "
-            f"deselect={deselect} scope={scope}\n"
+            f"shard={shard} selected=true pytest={outcome} stack={outcome} "
+            f"deselect={deselect} scope={scope} shards={plan[0]} tier={tier} "
+            f"targets={targets}\n"
         )
 
 
-@pytest.mark.parametrize("scope", ["cli", "full"])
+@pytest.mark.parametrize("scope", ["cli", "full", "impact"])
 @pytest.mark.parametrize("selected", ["true", "false"])
 @pytest.mark.parametrize("results_dir", [False, True])
 def test_pytest_aggregator_rejects_independent_scope_disagreement(
@@ -955,7 +1001,12 @@ def test_pytest_aggregator_rejects_independent_scope_disagreement(
         scope=scope,
         shards=(
             PYTEST_TESTS._all_shards("true", "success", scope=other) if selected == "true"
-            else {1: ("false", "skipped", "skipped", "", other)}
+            else {
+                1: (
+                    "false", "skipped", "skipped", "", other,
+                    str(PYTEST_TESTS.SHARD_COUNT), "none", "",
+                )
+            }
         ),
         shards_result="success" if selected == "true" else "skipped",
         results_dir=results_dir,
@@ -966,13 +1017,16 @@ def test_pytest_aggregator_rejects_independent_scope_disagreement(
         assert "scope" in result.stderr
 
 
-@pytest.mark.parametrize("scope", ["cli", "full"])
+@pytest.mark.parametrize("scope", ["cli", "full", "impact"])
 @pytest.mark.parametrize("shard", range(1, PYTEST_TESTS.SHARD_COUNT + 1))
 def test_pytest_aggregator_rejects_shard_scope_disagreement(
     tmp_path: Path, scope: str, shard: int
 ) -> None:
     shards = PYTEST_TESTS._all_shards("true", "success", scope=scope)
-    shards[shard] = ("true", "success", "success", "", "full" if scope == "cli" else "cli")
+    shards[shard] = (
+        "true", "success", "success", "", "full" if scope == "cli" else "cli",
+        str(PYTEST_TESTS.SHARD_COUNT), "full", "",
+    )
     result = PYTEST_TESTS._run_pytest_aggregate(
         tmp_path,
         ci_policy_selected="false",

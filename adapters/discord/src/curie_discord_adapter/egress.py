@@ -3,6 +3,7 @@
 from typing import Protocol
 
 from channel_protocol import (
+    SCOPED_REPLY_WIRE_VERSION,
     ReplyAck,
     ReplyEvent,
     ReplyPost,
@@ -44,6 +45,18 @@ class DiscordReplyService:
     async def deliver(self, event: ReplyEvent) -> ReplyAck:
         if isinstance(event, ReplyUpdate) and event.text_mode == "verbatim":
             raise ValueError("reply wire 1.2 verbatim is not supported")
+        if (
+            isinstance(event, ReplyUpdate)
+            and event.version == SCOPED_REPLY_WIRE_VERSION
+            and event.message_mode == "replace"
+        ):
+            raise ValueError("reply wire 1.3 replace edit is not supported")
+        if (
+            isinstance(event, ReplyPost)
+            and event.version == SCOPED_REPLY_WIRE_VERSION
+            and event.audience_user is not None
+        ):
+            raise ValueError("reply wire 1.3 audience post is not supported")
         if event.target.kind != "discord":
             raise ValueError(f"Discord adapter cannot render kind {event.target.kind!r}")
         if isinstance(event, TurnStatus):
@@ -70,6 +83,11 @@ class DiscordReplyService:
             return ReplyAck(ref=ref)
         if not isinstance(event, ReplyUpdate):
             raise TypeError(f"unsupported reply event {type(event).__name__}")
+        if event.approval_status is not None and event.delivery_id is not None:
+            # A reply wire 1.6 status-only update (ADR 0309) is never answer
+            # text, so it must not edit the pause notice; Discord renders no
+            # status badge, so it is acknowledged and changes nothing.
+            return ReplyAck(ref=event.target.reply_ref)
         if event.progress is not None:
             # A card edit (ADR-0130 d5) carries no answer text. It edits the card
             # and nothing else, so it never reaches the continuation logic below.

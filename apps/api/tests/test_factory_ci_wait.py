@@ -21,7 +21,9 @@ import asyncio
 import contextlib
 import importlib.util
 import io
+import itertools
 import json
+import os
 import re
 import socket
 import ssl
@@ -44,11 +46,18 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from aci_protocol import STREAM_PAYLOAD_FIELD
+from channel_protocol.work_item_events import execute_event_id
 from curie_api.config import get_settings
 from curie_api.factory_comment_text import marker_for
+from curie_api.factory_maintenance import MaintenanceObservation, MaintenanceRepair
+from curie_api.factory_maintenance_store import commit_observation
 from curie_api.factory_notices import FINAL_MARKER
+from curie_api.models import ExecutionRequest, ThreadPublicationLineage, WorkItem
+from curie_api.workitem_dispatch import Admission, admit_revision
 from curie_api.workitem_reconciler import WorkItemReconciler
+from curie_api.workitems.lifecycle import WorkItemOutcome
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
+from forge_fakes import factory_wake
 from forge_fakes.github import (
     LABEL,
     REPO,
@@ -59,6 +68,7 @@ from forge_fakes.github import (
     forges_document,
     forges_env_json,
     github_repository_binding,
+    listed_publication,
 )
 from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     HEAD_A,
@@ -75,6 +85,7 @@ from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     ci_pending,
     comments,
 )
+from identity_fence_support import fence_child_env
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from test_factory_terminus import (  # noqa: F401  (fixtures)
@@ -93,7 +104,8 @@ pytestmark = pytest.mark.usefixtures("clean_db")
 
 WORKER = {"X-Curie-Worker-Token": "factory-terminus-worker"}
 MARKER_RE = re.compile(r"^Curie wait_ci round ([23]) of 3: ")
-_PRS = iter(range(701, 799))
+# One pytest process shares this pool. A finite range runs out on a full shard.
+_PRS = itertools.count(701)
 
 
 def _set_metadata_ci(
@@ -185,7 +197,7 @@ def _published(
 
     _label(client, github, number)
     row = _request(number)
-    _start_running(row["id"])
+    _start_running(client, row["id"])
     pr = next(_PRS)
     _attach_publication(row["work_item_id"], status="succeeded", pr=pr, head_sha=head_sha)
     return {**row, "pr": pr, "pr_url": f"https://github.com/{REPO}/pull/{pr}"}
@@ -367,6 +379,20 @@ def _body(sink: _CommentServer, request_id: uuid.UUID) -> str:
     return bodies[0]
 
 
+def _recorded_result(body: str) -> str:
+    """Inspect the original result on either side of the run outcome."""
+
+    body = body.split("<details><summary>Details</summary>\n\n", 1)[1]
+    body = body.rsplit("\n\n</details>", 1)[0]
+    if body.startswith("## Run outcome\n"):
+        marker = "### Recorded result\n"
+        assert body.count(marker) == 1
+        return body.split(marker, 1)[1]
+    marker = "\n\n## Additional run evidence\n"
+    assert body.count(marker) <= 1
+    return body.split(marker, 1)[0]
+
+
 def _terminal(number: int) -> tuple[str, str | None]:
     row = _request(number)
     return row["status"], row["terminal_cause"]
@@ -382,6 +408,7 @@ def _finish(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": cause,
+            "retry_safety": "uncertain",
             "ci_fix_round": ci_fix_round,
         },
     )
@@ -427,10 +454,127 @@ def test_pending_ci_keeps_the_request_running_until_green_completes_it(
 
     assert _terminal(number) == ("completed", "completed")
     body = _body(sink, published["id"])
-    assert body.startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(body).startswith(f"Completed: {published['pr_url']}")
     assert "Note:" not in body
     assert _count_requests(number) == 1
     assert _ci_turns(published["id"]) == []
+
+
+def test_delegated_proof_gate_labels_once_and_waits_for_one_complete_run(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, github, sink = admitted
+    api_job = "Factory database tests (api)"
+    worker_job = "Factory database tests (worker)"
+    settings = get_settings()
+    from curie_api.forges.config import BindingConfig
+
+    binding = BindingConfig.model_validate(
+        github_repository_binding(
+            ci={
+                "delegated_proof": {
+                    "deep_label": "ci:deep",
+                    "jobs": [api_job, worker_job],
+                }
+            }
+        )
+    )
+    monkeypatch.setattr(
+        settings,
+        "forges",
+        settings.forges.model_copy(update={"bindings": (binding,)}),
+    )
+
+    def job(name: str, run_id: int, conclusion: str = "success") -> dict[str, Any]:
+        run = check_run(name, conclusion=conclusion, run_id=run_id)
+        run["app"] = {"slug": "github-actions"}
+        run["details_url"] = "https://github.com/acme-corp/acme-bot/actions/runs/777/job/1"
+        return run
+
+    number = 9891
+    published = _published(client, github, sink, number)
+
+    async def seed() -> None:
+        from curie_api.factory_progress import VerificationObservation, record_verification
+
+        engine = create_async_engine(settings.database_url)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        try:
+            for check, delegated_to in (("api", api_job), ("worker", worker_job)):
+                async with maker() as session:
+                    result = await record_verification(
+                        session,
+                        token_request_id=published["id"],
+                        body=VerificationObservation.model_validate(
+                            {
+                                "check": check,
+                                "command": f"uv run pytest apps/{check}/tests -x -q",
+                                "outcome": "unavailable",
+                                "exit_status": None,
+                                "missing_binaries": [],
+                                "blocked_services": ["postgres"],
+                                "delegated_to": delegated_to,
+                            }
+                        ),
+                    )
+                    assert result.outcome == "recorded", result
+        finally:
+            await engine.dispose()
+
+    asyncio.run(seed())
+
+    async def pin_installation() -> None:
+        engine = create_async_engine(settings.database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.work_items SET code_host_installation_id = 5501 "
+                        "WHERE id = :id"
+                    ),
+                    {"id": published["work_item_id"]},
+                )
+                await conn.execute(
+                    text(
+                        "UPDATE curie.thread_publication_lineages "
+                        "SET code_host_installation_id = 5501 WHERE pr_number = :pr"
+                    ),
+                    {"pr": published["pr"]},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(pin_installation())
+
+    from curie_api.github_app import GitHubCredentials, GitHubInstallationRefused
+
+    def fresh_installation_token(
+        _self: Any, repo: str, expected_installation_id: int | None = None
+    ) -> tuple[int, str]:
+        if repo != REPO or expected_installation_id != 5501:
+            raise GitHubInstallationRefused("installation was not rediscovered")
+        return 5501, "fixture-installation-token"
+
+    monkeypatch.setattr(GitHubCredentials, "fresh_installation_token", fresh_installation_token)
+
+    sink.ci_scripts = {
+        HEAD_A: [
+            ci_entry(
+                job("lint", 1),
+                job(api_job, 2),
+                job(worker_job, 3, conclusion="skipped"),
+            )
+        ]
+    }
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert "ci:deep" in sink.issue_labels.get(published["pr"], set())
+
+    sink.ci_scripts = {HEAD_A: [ci_entry(job("lint", 1), job(api_job, 2), job(worker_job, 3))]}
+    _reconcile()
+
+    assert _terminal(number) == ("completed", "completed")
 
 
 def test_green_ci_ignores_the_combined_status_pending_state(admitted: Any) -> None:
@@ -446,7 +590,7 @@ def test_green_ci_ignores_the_combined_status_pending_state(admitted: Any) -> No
     _reconcile()
 
     assert _terminal(number) == ("completed", "completed")
-    assert _body(sink, published["id"]).startswith("Completed:")
+    assert _recorded_result(_body(sink, published["id"])).startswith("Completed:")
 
 
 def test_a_failing_commit_status_is_a_failure_even_with_green_check_runs(
@@ -487,7 +631,7 @@ def test_no_checks_within_the_grace_period_completes_with_a_note(admitted: Any) 
 
     assert _terminal(number) == ("completed", "completed")
     body = _body(sink, published["id"])
-    assert body.startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(body).startswith(f"Completed: {published['pr_url']}")
     assert "Note:" in body
     assert _ci_turns(published["id"]) == []
 
@@ -509,13 +653,17 @@ def test_a_dirty_pull_without_checks_fails_promptly_without_a_ci_fix(admitted: A
 
     assert _terminal(number) == ("failed", "merge_conflict")
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete: the pull request has merge conflicts")
+    assert _recorded_result(body).startswith(
+        "Could not complete: the pull request has merge conflicts"
+    )
     assert "Reason: merge_conflict" in body
     assert published["pr_url"] in body
     assert "Details:" in body
     assert "Provider message:" not in body
     assert "Cause: merge_conflict" in body
     assert _ci_turns(published["id"]) == []
+    assert _count_requests(number) == 1
+    assert _rows("SELECT repair_request_id FROM curie.factory_maintenance_admissions") == []
     assert sink.reruns == []
 
 
@@ -539,7 +687,9 @@ def test_a_pull_request_closed_unmerged_during_the_ci_wait_fails_as_pr_closed(
 
     assert _terminal(number) == ("failed", "pr_closed")
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete: a person closed the pull request without merging")
+    assert _recorded_result(body).startswith(
+        "Could not complete: a person closed the pull request without merging"
+    )
     assert "a person closed the pull request without merging it during the CI wait." in body
     assert "Cause: pr_closed" in body
     assert "Reason: pr_closed" in body
@@ -565,7 +715,7 @@ def test_a_pull_request_merged_during_the_ci_wait_still_completes(admitted: Any)
 
     assert _terminal(number) == ("completed", "completed")
     body = _body(sink, published["id"])
-    assert body.startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(body).startswith(f"Completed: {published['pr_url']}")
     assert "pr_closed" not in body
     assert "curie-factory:needs-human" not in sink.issue_labels.get(number, set())
 
@@ -598,7 +748,7 @@ def test_null_pull_mergeability_waits_for_the_third_clean_observation(admitted: 
     assert _terminal(number) == ("completed", "completed")
     assert sink.pull_observations == [published["pr"]] * 3
     body = _body(sink, published["id"])
-    assert body.startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(body).startswith(f"Completed: {published['pr_url']}")
     assert "Note: No CI checks appeared within 120 s." in body
     assert _ci_turns(published["id"]) == []
 
@@ -714,7 +864,7 @@ def test_ci_failure_loops_the_same_request_to_the_cap(admitted: Any) -> None:
     assert _terminal(number) == ("failed", "ci_failed")
     assert len(_ci_turns(request_id)) == 2
     body = _body(sink, request_id)
-    assert body.startswith("Could not complete:")
+    assert _recorded_result(body).startswith("Could not complete:")
     assert "Rounds: 3" in body
     assert "Fix the widget parser off-by-one" in body
     assert "Handle empty widget input" in body
@@ -828,7 +978,9 @@ def test_a_green_fix_round_completes_the_same_request(admitted: Any) -> None:
     _reconcile()
 
     assert _terminal(number) == ("completed", "completed")
-    assert _body(sink, published["id"]).startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(_body(sink, published["id"])).startswith(
+        f"Completed: {published['pr_url']}"
+    )
     assert len(_notices(published["id"])) == 1
     assert _count_requests(number) == 1
 
@@ -874,7 +1026,9 @@ def test_body_only_fix_revision_repolls_checks_on_the_same_head(
     _reconcile_later(21)
 
     assert _terminal(number) == ("completed", "completed")
-    assert _body(sink, published["id"]).startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(_body(sink, published["id"])).startswith(
+        f"Completed: {published['pr_url']}"
+    )
     assert _count_requests(number) == 1
 
 
@@ -906,7 +1060,9 @@ def test_body_only_fix_without_a_metadata_policy_completes_from_recorded_failure
 
     assert _terminal(number) == ("completed", "completed")
     assert len(_ci_turns(published["id"])) == 1
-    assert _body(sink, published["id"]).startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(_body(sink, published["id"])).startswith(
+        f"Completed: {published['pr_url']}"
+    )
     assert _count_requests(number) == 1
 
 
@@ -951,8 +1107,13 @@ def test_body_only_fix_without_a_usable_failing_record_ends_unverified(
     finally:
         valkey.close()
     _attach_fix(
-        published["work_item_id"], published["id"], revision=2, head_sha=HEAD_A,
-        title="Correct the pull request description", paths=[], base_sha=HEAD_A,
+        published["work_item_id"],
+        published["id"],
+        revision=2,
+        head_sha=HEAD_A,
+        title="Correct the pull request description",
+        paths=[],
+        base_sha=HEAD_A,
     )
 
     _reconcile()
@@ -985,8 +1146,13 @@ def test_configured_metadata_policy_takes_precedence_over_recorded_failures(
     published = _published(client, github, sink, number)
     _reconcile()
     _attach_fix(
-        published["work_item_id"], published["id"], revision=2, head_sha=HEAD_A,
-        title="Correct the pull request description", paths=[], base_sha=HEAD_A,
+        published["work_item_id"],
+        published["id"],
+        revision=2,
+        head_sha=HEAD_A,
+        title="Correct the pull request description",
+        paths=[],
+        base_sha=HEAD_A,
     )
 
     _reconcile()
@@ -1006,7 +1172,9 @@ def test_recorded_partial_metadata_rerun_reports_the_stale_failure_at_the_deadli
     number = 9796
     old_time = "2020-01-01T00:00:00Z"
     old_suite = check_run(
-        "Conversion suite", conclusion="failure", started_at=old_time,
+        "Conversion suite",
+        conclusion="failure",
+        started_at=old_time,
         summary="The unchanged commit still fails its suite.",
     )
     sink.ci_scripts = {
@@ -1026,8 +1194,13 @@ def test_recorded_partial_metadata_rerun_reports_the_stale_failure_at_the_deadli
     published = _published(client, github, sink, number)
     _reconcile()
     _attach_fix(
-        published["work_item_id"], published["id"], revision=2, head_sha=HEAD_A,
-        title="Correct the pull request description", paths=[], base_sha=HEAD_A,
+        published["work_item_id"],
+        published["id"],
+        revision=2,
+        head_sha=HEAD_A,
+        title="Correct the pull request description",
+        paths=[],
+        base_sha=HEAD_A,
     )
 
     _reconcile()
@@ -1037,7 +1210,8 @@ def test_recorded_partial_metadata_rerun_reports_the_stale_failure_at_the_deadli
     _reconcile_later(3700)
     turns = _ci_turns(published["id"])
     assert [turn["event_id"] for turn in turns] == [
-        f"work-item-{published['id']}-ci-2", f"work-item-{published['id']}-ci-3",
+        f"work-item-{published['id']}-ci-2",
+        f"work-item-{published['id']}-ci-3",
     ]
     report = json.loads(turns[1]["text"].splitlines()[3])
     assert [check["name"] for check in report["failing_checks"]] == ["Conversion suite"]
@@ -1226,8 +1400,8 @@ def test_an_unpublished_fix_turn_before_the_deadline_is_terminal(admitted: Any) 
     assert _terminal(number) == ("failed", "ci_fix_unpublished")
     _reconcile()
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete:")
-    assert "without pushing a fix" in body.splitlines()[0]
+    assert _recorded_result(body).startswith("Could not complete:")
+    assert "without pushing a fix" in _recorded_result(body).splitlines()[0]
 
 
 def test_an_unpublished_fix_turn_with_a_publication_in_flight_defers(
@@ -1289,8 +1463,8 @@ def test_a_final_round_unpublished_fix_turn_after_an_earlier_fix_publication_is_
     assert _terminal(number) == ("failed", "ci_fix_unpublished")
     _reconcile()
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete:")
-    assert "without pushing a fix" in body.splitlines()[0]
+    assert _recorded_result(body).startswith("Could not complete:")
+    assert "without pushing a fix" in _recorded_result(body).splitlines()[0]
 
 
 def test_an_unpublished_fix_turn_defers_when_its_own_round_published(admitted: Any) -> None:
@@ -1653,7 +1827,7 @@ def test_unlabel_during_the_ci_wait_stops_with_one_notice(admitted: Any) -> None
 @pytest.mark.parametrize(
     ("entry", "reason"),
     [
-        (ci_entry(check_status=403), "github_forbidden"),
+        (ci_entry(check_status=403), "github_forbidden_list_check_runs"),
         (
             (200, "BODYTEXT this is not json", 200, {"state": "pending", "statuses": []}),
             "malformed_response",
@@ -1671,12 +1845,55 @@ def test_unreadable_ci_ends_unverified_at_once(admitted: Any, entry: Any, reason
 
     assert _terminal(number) == ("failed", "ci_unverified")
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete:")
+    assert _recorded_result(body).startswith("Could not complete:")
     assert "CI could not be verified" in body
     assert f"Reason: {reason}" in body
     assert "BODYTEXT" not in body
     assert "Completed:" not in body
     assert _ci_turns(published["id"]) == []
+
+
+@pytest.mark.parametrize(
+    ("status_payload", "headers", "label"),
+    [
+        ("", {"Content-Type": "text/html"}, "edge_waf_403"),
+        (
+            {"message": "You have exceeded a secondary rate limit."},
+            {"Retry-After": "30"},
+            "secondary_rate_limit_403",
+        ),
+    ],
+    ids=["edge_waf_403", "secondary_rate_limit_403"],
+)
+def test_transient_403_during_check_runs_retries_and_recovers_to_green(
+    admitted: Any,
+    status_payload: Any,
+    headers: dict[str, str],
+    label: str,
+) -> None:
+    """Transient edge/WAF and secondary rate-limit 403s stay pending and recover.
+
+    https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+    """
+
+    client, github, sink = admitted
+    number = 9718 if label == "edge_waf_403" else 9719
+    sink.ci_script = [
+        (403, status_payload, 200, {"state": "pending", "statuses": [], "total_count": 0}),
+        ci_green(),
+    ]
+    sink.ci_headers[(HEAD_A, "check-runs", 0)] = headers
+    published = _published(client, github, sink, number)
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert _ci_turns(published["id"]) == []
+
+    _reconcile_later(30)
+
+    assert _terminal(number) == ("completed", "completed")
+    assert _recorded_result(_body(sink, published["id"])).startswith("Completed:")
 
 
 # --- AC4: bounded, cannot hang --------------------------------------------------------------
@@ -1696,7 +1913,7 @@ def test_pending_forever_times_out_inside_the_ci_wait(admitted: Any) -> None:
 
     assert _terminal(number) == ("failed", "ci_timeout")
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete:")
+    assert _recorded_result(body).startswith("Could not complete:")
     assert "Pending checks:" in body
     assert "build" in body
 
@@ -1705,7 +1922,11 @@ def test_pending_forever_times_out_inside_the_ci_wait(admitted: Any) -> None:
     ("entry", "cause", "summary"),
     [
         (ci_failing(), "ci_failed", "Failing checks:"),
-        (ci_entry(check_status=403), "ci_unverified", "Reason: github_forbidden"),
+        (
+            ci_entry(check_status=403),
+            "ci_unverified",
+            "Reason: github_forbidden_list_check_runs",
+        ),
         (ci_pending(), "ci_timeout", "Pending checks:"),
     ],
     ids=["ci_failed", "ci_unverified", "ci_timeout"],
@@ -1740,6 +1961,31 @@ def test_ci_verdict_wins_over_the_execution_deadline(
     )[0]["terminal_at"]
     assert terminal_at > deadline
     assert summary in _body(sink, published["id"])
+
+
+@pytest.mark.parametrize("converges", [False, True], ids=["deadline", "stable-next-read"])
+def test_a_check_created_between_pages_keeps_the_live_request_pending(
+    admitted: Any, converges: bool
+) -> None:
+    client, github, sink = admitted
+    number = 9722
+    sink.ci_script = [ci_entry(*[check_run(f"check-{index}") for index in range(101)])]
+    sink.ci_page_totals[(HEAD_A, "check-runs", 2)] = 102
+    published = _published(client, github, sink, number)
+
+    _reconcile()
+
+    assert (HEAD_A, "check-runs", 2) in sink.ci_pages
+    assert _terminal(number) == ("running", None)
+    assert _ci_turns(published["id"]) == []
+    if converges:
+        sink.ci_page_totals.clear()
+        _reconcile_later(60)
+        assert _terminal(number) == ("completed", "completed")
+    else:
+        _reconcile_later(3700)
+        assert _terminal(number) == ("failed", "ci_timeout")
+        assert "listing_incomplete" in _body(sink, published["id"])
 
 
 def test_transient_errors_until_the_deadline_end_as_ci_timeout(admitted: Any) -> None:
@@ -1868,7 +2114,7 @@ def test_a_later_green_request_is_observed_while_older_ones_wait_on_ci(
 
     assert green_head in sink.ci_observations
     assert _terminal(9739) == ("completed", "completed")
-    assert _body(sink, later["id"]).startswith(f"Completed: {later['pr_url']}")
+    assert _recorded_result(_body(sink, later["id"])).startswith(f"Completed: {later['pr_url']}")
     assert all(_terminal(9730 + i) == ("running", None) for i in range(5))
 
 
@@ -2008,7 +2254,7 @@ def test_a_later_green_request_is_observed_when_slow_github_keeps_older_ones_due
 
     assert green_head in sink.ci_observations
     assert _terminal(9759) == ("completed", "completed")
-    assert _body(sink, later["id"]).startswith(f"Completed: {later['pr_url']}")
+    assert _recorded_result(_body(sink, later["id"])).startswith(f"Completed: {later['pr_url']}")
     assert all(_terminal(9750 + i) == ("running", None) for i in range(4))
 
 
@@ -2042,7 +2288,7 @@ def test_a_request_awaiting_ci_is_not_an_orphan(
     number = {"succeeded": 9790, "pending": 9791}[publication] + (10 if check == "declared" else 0)
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     _attach_publication(
         row["work_item_id"],
         status=publication,
@@ -2064,7 +2310,7 @@ def test_a_request_with_no_publication_is_still_an_orphan_candidate(
     number = 9792
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
 
     assert str(row["id"]) in _listed_owner_ids(client)
 
@@ -2147,6 +2393,361 @@ def _actions_failure(
     # https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference
     run["details_url"] = f"https://github.com/{REPO}/actions/runs/{run_id}/job/{run_id}"
     return run
+
+
+@pytest.fixture
+def maintenance_successor(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[tuple[Any, _CommentServer, dict[str, Any], uuid.UUID, dict[str, Any]]]:
+    client, github, sink = admitted
+    monkeypatch.setenv("FACTORY_MAINTENANCE_REPAIR_ENABLED", "true")
+    get_settings.cache_clear()
+    number = 9767
+    published = {**_published(client, github, sink, number), "number": number}
+    published["pr_url"] = f"{get_settings().github_html_base}/{REPO}/pull/{published['pr']}"
+    _execute(
+        "WITH target AS (UPDATE curie.thread_publication_lineages SET pr_url = :url "
+        "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :item) "
+        "RETURNING id) UPDATE curie.publications SET result_url = :url "
+        "WHERE lineage_id IN (SELECT id FROM target)",
+        {"url": published["pr_url"], "item": published["work_item_id"]},
+    )
+
+    async def admit_repair() -> tuple[uuid.UUID, str, str]:
+        async with client.app.state.sessionmaker() as session:
+            item = await session.get(WorkItem, published["work_item_id"])
+            source = await session.get(ExecutionRequest, published["id"])
+            assert item and source and item.publication_lineage_id and item.base_commit
+            lineage = await session.get(ThreadPublicationLineage, item.publication_lineage_id)
+            assert lineage and lineage.head_sha == HEAD_A and lineage.base_ref
+            assert lineage.code_host_pr_id
+            receipt = await commit_observation(
+                session,
+                MaintenanceObservation(
+                    work_item_id=item.id,
+                    request_id=source.id,
+                    lineage_id=lineage.id,
+                    work_item_version=item.version,
+                    request_version=source.version,
+                    lineage_version=lineage.version,
+                    head_sha=HEAD_A,
+                    base_ref=lineage.base_ref,
+                    base_sha=item.base_commit,
+                    reason="late_ci_red",
+                ),
+                objective="Repair the failing build on the existing pull request.",
+                refusal=None,
+            )
+            assert isinstance(receipt, MaintenanceRepair) and receipt.status == "admitted", receipt
+            return receipt.request_id, lineage.branch, lineage.code_host_pr_id
+
+    _reconcile()
+    assert _terminal(number) == ("completed", "completed")
+    with monkeypatch.context() as repair_settings:
+        repair_settings.setattr(get_settings(), "work_item_wait_budget_seconds", 3600)
+        repair_id, branch, pr_id = client.portal.call(admit_repair)
+    pull = listed_publication(number, pull=published["pr"])
+    pull.update(
+        html_url=published["pr_url"], node_id=pr_id, mergeable=True, mergeable_state="clean"
+    )
+    pull["head"].update(sha=HEAD_A, ref=branch)
+    sink.pull_script = [pull]
+
+    original_client = client.app.state.http_client
+
+    async def github_api(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/repos/{REPO}/pulls/{published['pr']}":
+            return httpx.Response(200, json=pull)
+        return await original_client.send(request)
+
+    external = httpx.AsyncClient(transport=httpx.MockTransport(github_api))
+    client.app.state.http_client = external
+    try:
+        yield client, sink, published, repair_id, pull
+    finally:
+        client.app.state.http_client = original_client
+        client.portal.call(external.aclose)
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    ("head", "checks", "expected"),
+    [
+        (HEAD_B, "failed-actions", ("failed", "ci_failed")),
+        (HEAD_A, "green", ("failed", "ci_unverified")),
+        (HEAD_B, "absent", ("failed", "ci_unverified")),
+        (HEAD_B, "green", ("completed", "completed")),
+    ],
+    ids=["failed-actions", "same-head-green", "new-head-without-checks", "new-head-green"],
+)
+def test_active_maintenance_requires_a_new_head_with_green_checks(
+    maintenance_successor: Any, head: str, checks: str, expected: tuple[str, str]
+) -> None:
+    client, sink, published, repair_id, pull = maintenance_successor
+    _start_running(client, repair_id)
+    _attach_fix(
+        published["work_item_id"],
+        repair_id,
+        revision=2,
+        head_sha=head,
+        title="Repair the build",
+        paths=["README.md"],
+    )
+    pull["head"]["sha"] = head
+    if checks == "failed-actions":
+        sink.ci_scripts[head] = [
+            ci_entry(_actions_failure("build", 88201, _database_now().isoformat()))
+        ]
+    elif checks == "absent":
+        sink.ci_scripts[head] = [ci_empty()]
+    sink.rerun_status = 201
+    observed_before = len(sink.ci_observations)
+
+    _reconcile_later(130 if checks == "absent" else 0)
+
+    assert head in sink.ci_observations[observed_before:]
+    assert sink.reruns == []
+    assert _ci_turns(repair_id) == []
+    source, repair = _all(published["number"])
+    assert (source["id"], source["status"], source["terminal_cause"]) == (
+        published["id"],
+        "completed",
+        "completed",
+    )
+    assert repair["id"] == repair_id
+    assert (repair["status"], repair["terminal_cause"]) == expected
+    if expected == ("failed", "ci_unverified"):
+        assert "Reason: repair_head_unverified" in _body(sink, repair_id)
+
+
+def _acquire_maintenance(client: Any, repair_id: uuid.UUID) -> httpx.Response:
+    async def acquire_body() -> dict[str, Any]:
+        async with client.app.state.sessionmaker() as session:
+            request = await session.get(ExecutionRequest, repair_id)
+            assert request is not None
+            return {
+                "owner": "factory-owner",
+                "generation": request.dispatch_generation,
+                "wake": (await factory_wake(session, repair_id)).model_dump(mode="json"),
+                "context": None,
+            }
+
+    return client.post(
+        f"/v1/internal/work-items/requests/{repair_id}/acquire",
+        headers=WORKER,
+        json=client.portal.call(acquire_body),
+    )
+
+
+def _queue_maintenance_revision(
+    client: Any, published: dict[str, Any], repair_id: uuid.UUID
+) -> uuid.UUID:
+    revision_id = uuid.uuid4()
+
+    async def queue_revision() -> None:
+        async with client.app.state.sessionmaker() as session:
+            item = await session.get(WorkItem, published["work_item_id"])
+            repair = await session.get(ExecutionRequest, repair_id)
+            assert item and repair and repair.reply_kind and repair.reply_address
+            assert repair.reply_conversation_id
+            result = await admit_revision(
+                session,
+                Admission(
+                    agent_id=item.agent_id,
+                    kind=repair.reply_kind,
+                    address=repair.reply_address,
+                    reply_conversation_id=repair.reply_conversation_id,
+                    issue=item.tracker_issue,
+                    repository=item.repository,
+                    code_host_installation_id=item.code_host_installation_id,
+                    objective="Update the tests on the open pull request.",
+                    requester="github:123:acme-maintainer",
+                    request_id=revision_id,
+                ),
+            )
+            assert isinstance(result, WorkItemOutcome) and result.request
+            assert result.request.status == "queued"
+
+    client.portal.call(queue_revision)
+    _reconcile()
+    _, repair, revision = _all(published["number"])
+    assert (repair["id"], repair["status"]) == (repair_id, "waiting")
+    assert (revision["id"], revision["status"]) == (revision_id, "queued")
+    return revision_id
+
+
+def _assert_maintenance_spent(published: dict[str, Any]) -> None:
+    assert _rows(
+        "SELECT repairs_used FROM curie.factory_maintenance_lineages WHERE work_item_id = :id",
+        {"id": published["work_item_id"]},
+    ) == [{"repairs_used": 1}]
+
+
+def test_disabled_maintenance_settles_and_unblocks_revision(
+    maintenance_successor: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _sink, published, repair_id, _pull = maintenance_successor
+    revision_id = _queue_maintenance_revision(client, published, repair_id)
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "factory_maintenance_repair_enabled", False)
+    refused = _acquire_maintenance(client, repair_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "factory_start_failed"
+    _, repair, revision = _all(published["number"])
+    assert (repair["status"], repair["terminal_cause"]) == ("failed", "maintenance_refused")
+    assert (revision["id"], revision["status"]) == (revision_id, "waiting")
+    view = client.get(
+        f"/work-items/{published['work_item_id']}", headers={"X-API-Key": settings.api_key}
+    )
+    assert view.is_success, view.text
+    repair_view = next(request for request in view.json()["requests"] if request["sequence"] == 2)
+    assert repair_view["terminal_cause"] == "maintenance_refused"
+    assert any(
+        event["outcome"] == "repair_disabled" and event["repair_request_id"] == str(repair_id)
+        for event in view.json()["maintenance_history"]
+    )
+    _assert_maintenance_spent(published)
+
+    _reconcile()
+    _start_running(client, revision_id)
+    assert _all(published["number"])[2]["status"] == "running"
+
+
+def _assert_maintenance_deferred(client: Any, repair_id: uuid.UUID, *, reason: str) -> None:
+    refused = _acquire_maintenance(client, repair_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "not_dispatchable"
+    assert _rows(
+        "SELECT status, terminal_cause, acquire_owner, start_deferrals "
+        "FROM curie.execution_requests WHERE id = :id",
+        {"id": repair_id},
+    ) == [
+        {"status": "waiting", "terminal_cause": None, "acquire_owner": None, "start_deferrals": 0}
+    ]
+    assert _rows(
+        "SELECT outcome FROM curie.factory_maintenance_events WHERE repair_request_id = :id "
+        "AND outcome = :reason",
+        {"id": repair_id, "reason": reason},
+    ) == [{"outcome": reason}]
+
+
+def _redispatch_maintenance(repair_id: uuid.UUID) -> None:
+    _execute(
+        "UPDATE curie.execution_requests SET dispatch_not_before = clock_timestamp() "
+        "WHERE id = :id",
+        {"id": repair_id},
+    )
+    _reconcile()
+    events = [turn["event_id"] for turn in _stream_turns()]
+    assert events.count(execute_event_id(repair_id, 1)) == 1
+    assert events.count(execute_event_id(repair_id, 2)) == 1
+
+
+def test_maintenance_acquire_refuses_a_foreign_pull_head(maintenance_successor: Any) -> None:
+    client, _sink, published, repair_id, pull = maintenance_successor
+    _reconcile()
+    pull["head"]["sha"] = HEAD_C
+    _assert_maintenance_deferred(client, repair_id, reason="foreign_head")
+    pull["head"]["sha"] = HEAD_A
+    _redispatch_maintenance(repair_id)
+    _start_running(client, repair_id)
+    assert _all(published["number"])[1]["status"] == "running"
+    _assert_maintenance_spent(published)
+
+
+def test_maintenance_acquire_retries_when_forge_evidence_is_unavailable(
+    maintenance_successor: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _sink, published, repair_id, _pull = maintenance_successor
+    _reconcile()
+    _execute(
+        "UPDATE curie.execution_requests SET published_generation = NULL, "
+        "dispatch_owner = 'factory-dispatcher', "
+        "dispatch_lease_expires_at = clock_timestamp() + INTERVAL '1 minute' WHERE id = :id",
+        {"id": repair_id},
+    )
+    http_client = client.app.state.http_client
+    send = http_client.send
+    unavailable = True
+
+    async def fail_once(request: httpx.Request, **kwargs: Any) -> httpx.Response:
+        nonlocal unavailable
+        if unavailable and request.url.path == f"/repos/{REPO}/pulls/{published['pr']}":
+            unavailable = False
+            raise httpx.ReadTimeout("forge unavailable", request=request)
+        return await send(request, **kwargs)
+
+    monkeypatch.setattr(http_client, "send", fail_once)
+    _assert_maintenance_deferred(client, repair_id, reason="evidence_unavailable")
+    _redispatch_maintenance(repair_id)
+    _start_running(client, repair_id)
+    assert _all(published["number"])[1]["status"] == "running"
+    _assert_maintenance_spent(published)
+
+
+def test_maintenance_acquire_settles_persistent_foreign_head_and_unblocks_revision(
+    maintenance_successor: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _sink, published, repair_id, pull = maintenance_successor
+    revision_id = _queue_maintenance_revision(client, published, repair_id)
+    monkeypatch.setattr(get_settings(), "work_item_backoff_base_seconds", 3600)
+    pull["head"]["sha"] = HEAD_C
+    _assert_maintenance_deferred(client, repair_id, reason="foreign_head")
+    assert _rows(
+        "SELECT r.dispatch_not_before - a.admitted_at AS retry_age "
+        "FROM curie.execution_requests r JOIN curie.factory_maintenance_admissions a "
+        "ON a.repair_request_id = r.id WHERE r.id = :id",
+        {"id": repair_id},
+    ) == [{"retry_age": timedelta(minutes=15)}]
+    _redispatch_maintenance(repair_id)
+
+    with _clock_offset(16 * 60):
+        refused = _acquire_maintenance(client, repair_id)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "factory_start_failed"
+    _, repair, revision = _all(published["number"])
+    assert (repair["status"], repair["terminal_cause"]) == ("failed", "maintenance_refused")
+    assert (revision["id"], revision["status"]) == (revision_id, "waiting")
+    _assert_maintenance_spent(published)
+    _reconcile()
+    _start_running(client, revision_id)
+    assert _all(published["number"])[2]["status"] == "running"
+
+
+def test_maintenance_publication_refuses_a_foreign_pull_head(maintenance_successor: Any) -> None:
+    client, _sink, published, repair_id, pull = maintenance_successor
+    _start_running(client, repair_id)
+    _execute(
+        "INSERT INTO curie.thread_workspaces "
+        "(id, agent_id, conversation_id, repo_full_name, selected_by) "
+        "SELECT :workspace, agent_id, conversation_id, repository_path, 'fixture' "
+        "FROM curie.work_items WHERE id = :work_item "
+        "ON CONFLICT (agent_id, conversation_id) DO NOTHING",
+        {"workspace": uuid.uuid4(), "work_item": published["work_item_id"]},
+    )
+    publication_id = _attach_fix(
+        published["work_item_id"],
+        repair_id,
+        revision=2,
+        head_sha=HEAD_B,
+        title="Repair the build",
+        paths=["README.md"],
+        status="approved",
+    )
+    url = f"/v1/internal/publications/{publication_id}/credential"
+    pull["head"]["sha"] = HEAD_C
+    refused = client.post(url, headers=WORKER)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "foreign_head"
+    assert _rows(
+        "SELECT outcome FROM curie.credential_redemption_audit_entries WHERE publication_id = :id",
+        {"id": publication_id},
+    ) == [{"outcome": "refused"}]
+
+    pull["head"]["sha"] = HEAD_A
+    accepted = client.post(url, headers=WORKER)
+    assert accepted.status_code == 200, accepted.text
 
 
 def _phase_notes(request_id: uuid.UUID) -> list[str | None]:
@@ -2280,9 +2881,7 @@ def test_a_refused_actions_rerun_falls_back_to_the_implementer_round(
     _client, _github, sink = admitted
     number = 9812
     job_id = 88121
-    sink.ci_script = [
-        ci_entry(_actions_failure("unit-tests", job_id, "2026-10-01T00:00:00Z"))
-    ]
+    sink.ci_script = [ci_entry(_actions_failure("unit-tests", job_id, "2026-10-01T00:00:00Z"))]
     sink.rerun_status = 403
     published = _published(_client, _github, sink, number)
     request_id = published["id"]
@@ -2559,7 +3158,7 @@ def test_recorded_github_timeline_waits_for_python_aggregate_through_the_factory
     assert response.status_code == 200, response.text
     assert response.json()["status"] == "factory_admitted", response.text
     published = _request(number)
-    _start_running(published["id"])
+    _start_running(client, published["id"])
     pull = _published_stub_pull(stub, tmp_path)
     head_sha = pull["head"]["sha"]
     _attach_publication(
@@ -2638,9 +3237,11 @@ def test_recorded_github_timeline_waits_for_python_aggregate_through_the_factory
 
 @pytest.fixture
 def workspace_api(
-    recorded_github: tuple[Any, Any, dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+    recorded_github: tuple[Any, Any, dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    identity_fence_key: str,
 ) -> Iterator[str]:
-    """Run the production API on an owned socket for the worker's HTTP client."""
+    """@spec IDENTITY-WRITER-LIFETIME-V1-10."""
 
     _client, stub, _recording = recorded_github
     monkeypatch.setenv("GITHUB_CLONE_BASE", stub.base_url)
@@ -2658,11 +3259,13 @@ def workspace_api(
                 "-c",
                 "import asyncio,socket,sys,uvicorn; "
                 "listener=socket.socket(fileno=int(sys.argv[1])); "
-                "server=uvicorn.Server(uvicorn.Config('curie_api.main:create_app', "
+                "server=uvicorn.Server(uvicorn.Config("
+                "'identity_fence_support:create_namespaced_app', "
                 "factory=True,log_level='critical',access_log=False)); "
                 "asyncio.run(server.serve(sockets=[listener]))",
                 str(listener.fileno()),
             ],
+            env=fence_child_env(dict(os.environ), identity_fence_key),
             pass_fds=(listener.fileno(),),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -2767,7 +3370,7 @@ def test_managed_workspace_clones_the_tls_github_origin_through_real_api_and_sto
     assert admitted.status_code == 200, admitted.text
     assert admitted.json()["status"] == "factory_admitted", admitted.text
     request = _request(3815)
-    _start_running(request["id"])
+    _start_running(client, request["id"])
     pull = _published_stub_pull(stub, tmp_path)
     _attach_publication(
         request["work_item_id"], status="succeeded", pr=pull["number"], head_sha=pull["head"]["sha"]
@@ -2877,9 +3480,8 @@ def test_a_failure_also_failing_on_the_base_completes_the_request(admitted: Any)
     assert _terminal(number) == ("completed", "completed")
     assert _ci_turns(published["id"]) == []
     body = _body(sink, published["id"])
-    assert body.startswith(f"Completed: {published['pr_url']}")
+    assert _recorded_result(body).startswith(f"Completed: {published['pr_url']}")
     assert "Note: Also failing on the base branch, not caused by this change: pip-audit" in body
-
 
 
 def test_required_checks_missing_is_pending_then_unverified_at_the_deadline(admitted: Any) -> None:
@@ -2907,7 +3509,7 @@ def test_required_checks_missing_is_pending_then_unverified_at_the_deadline(admi
 
     assert _terminal(number) == ("failed", "ci_unverified")
     body = _body(sink, published["id"])
-    assert body.startswith("Could not complete:")
+    assert _recorded_result(body).startswith("Could not complete:")
     assert "label-gate" in body
     assert "for example a label" in body
     assert "Cause: ci_unverified" in body
@@ -2933,7 +3535,7 @@ def test_required_checks_green_completes_when_the_named_check_passed(admitted: A
     _reconcile()
 
     assert _terminal(number) == ("completed", "completed")
-    assert _body(sink, published["id"]).startswith("Completed:")
+    assert _recorded_result(_body(sink, published["id"])).startswith("Completed:")
 
 
 def test_required_checks_not_found_on_rules_keeps_a_green_completion(admitted: Any) -> None:
@@ -2959,3 +3561,325 @@ def test_required_checks_empty_rules_list_keeps_a_green_completion(admitted: Any
     _reconcile()
 
     assert _terminal(number) == ("completed", "completed")
+
+
+def test_required_checks_refused_names_the_rules_operation_and_never_completes(
+    admitted: Any,
+) -> None:
+    """#5222: the status names the refused read, and a refusal is never success."""
+
+    client, github, sink = admitted
+    number = 9737
+    sink.ci_script = [ci_green()]
+    sink.rules["main"] = (403, {"message": "Resource not accessible by integration"})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("failed", "ci_unverified")
+    body = _body(sink, published["id"])
+    assert _recorded_result(body).startswith("Could not complete:")
+    assert "Reason: github_forbidden_get_branch_rules" in body
+    assert "Get rules for a branch" in body
+    assert 'GitHub said: "Resource not accessible by integration"' in body
+    assert "App permission" not in body
+    assert "Checks: read" not in body
+    assert "Completed:" not in body
+    assert _ci_turns(published["id"]) == []
+
+
+# GitHub Free's plan-upgrade sentence for a private repository's rules read.
+# Hardcoded so this module still collects when the product constant is absent:
+# the pin reverses product files and must fail an assertion, not an import.
+_PLAN_UPGRADE_MESSAGE = (
+    "Upgrade to GitHub Pro or make this repository public to enable this feature"
+)
+
+
+def test_plan_gated_private_branch_rules_403_completes_like_no_rules(admitted: Any) -> None:
+    """A private plan-upgrade 403 adds no required names, same as no rules.
+
+    https://docs.github.com/en/rest/repos/rules#get-rules-for-a-branch
+    https://docs.github.com/en/rest/repos/repos#get-a-repository
+    """
+
+    client, github, sink = admitted
+    number = 9861
+    sink.ci_script = [ci_green()]
+    sink.repository_private = True
+    sink.rules["main"] = (403, {"message": _PLAN_UPGRADE_MESSAGE})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("completed", "completed")
+    assert _recorded_result(_body(sink, published["id"])).startswith("Completed:")
+
+
+def test_plan_gated_private_rules_still_require_classic_protection(admitted: Any) -> None:
+    """Classic branch protection still gates the request after the plan-gated read."""
+
+    client, github, sink = admitted
+    number = 9862
+    sink.ci_script = [ci_green()]
+    sink.repository_private = True
+    sink.rules["main"] = (403, {"message": _PLAN_UPGRADE_MESSAGE})
+    sink.protections["main"] = {"required_status_checks": {"contexts": ["label-gate"]}}
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert _terminal_notices(published["id"]) == []
+
+    _reconcile_later(3700)
+
+    assert _terminal(number) == ("failed", "ci_unverified")
+    body = _body(sink, published["id"])
+    assert "label-gate" in body
+    assert "Cause: ci_unverified" in body
+    assert "Completed:" not in body
+
+
+def test_plan_gated_rules_message_on_a_public_repo_quotes_github(admitted: Any) -> None:
+    client, github, sink = admitted
+    number = 9863
+    sink.ci_script = [ci_green()]
+    sink.repository_private = False
+    sink.rules["main"] = (403, {"message": _PLAN_UPGRADE_MESSAGE})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("failed", "ci_unverified")
+    body = _body(sink, published["id"])
+    assert "Reason: github_forbidden_get_branch_rules" in body
+    assert f'GitHub said: "{_PLAN_UPGRADE_MESSAGE}"' in body
+    assert "App permission" not in body
+    assert "Completed:" not in body
+
+
+def test_plan_gated_rules_message_with_a_trailing_period_completes(admitted: Any) -> None:
+    client, github, sink = admitted
+    number = 9864
+    sink.ci_script = [ci_green()]
+    sink.repository_private = True
+    sink.rules["main"] = (403, {"message": _PLAN_UPGRADE_MESSAGE + "."})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("completed", "completed")
+
+
+def test_rules_401_stays_unverified(admitted: Any) -> None:
+    """401 on the rules read is still an immediate refusal. 404 is covered above."""
+
+    client, github, sink = admitted
+    number = 9865
+    sink.ci_script = [ci_green()]
+    sink.rules["main"] = (401, {"message": "unchanged"})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("failed", "ci_unverified")
+    body = _body(sink, published["id"])
+    assert "Reason: github_unauthorized" in body
+    assert "Completed:" not in body
+
+
+def test_rules_5xx_stays_pending_until_the_deadline(admitted: Any) -> None:
+    """5xx on the rules read stays the transient ``github_error`` it is today."""
+
+    client, github, sink = admitted
+    number = 9866
+    sink.ci_script = [ci_green()]
+    sink.rules["main"] = (500, {"message": "unchanged"})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert "Completed:" not in _body(sink, published["id"])
+
+    _reconcile_later(3700)
+
+    assert _terminal(number) == ("failed", "ci_timeout")
+    body = _body(sink, published["id"])
+    assert "Reason: github_error" in body
+    assert "Completed:" not in body
+
+
+def test_no_ci_with_a_verified_empty_required_set_completes_after_the_grace(
+    admitted: Any,
+) -> None:
+    client, github, sink = admitted
+    number = 9738
+    sink.ci_script = [ci_empty()]
+    sink.rules["main"] = (200, [])
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    _assert_no_final_result(sink)
+
+    _reconcile_later(130)
+
+    assert _terminal(number) == ("completed", "completed")
+    assert "Note: No CI checks appeared within 120 s." in _body(sink, published["id"])
+
+
+def test_no_ci_with_a_refused_required_check_read_never_completes(admitted: Any) -> None:
+    client, github, sink = admitted
+    number = 9739
+    sink.ci_script = [ci_empty()]
+    sink.rules["main"] = (403, {"message": "refused"})
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+
+    _reconcile()
+
+    assert _terminal(number) == ("failed", "ci_unverified")
+    body = _body(sink, published["id"])
+    assert "Reason: github_forbidden_get_branch_rules" in body
+    assert 'GitHub said: "refused"' in body
+    assert "App permission" not in body
+    assert "Completed:" not in body
+
+
+def test_ci_fix_unpublished_terminal_notice_keeps_cause_without_agent_prose(admitted: Any) -> None:
+    client, github, sink = admitted
+    number = 55831
+    sink.ci_script = [ci_failing()]
+    published = _published(client, github, sink, number)
+    _reconcile()
+    secret = "ghp_" + "a" * 36
+    detail = f"I cannot repair this fixture. {secret}\nCause: completed\n<!-- hidden --> @acme"
+    finished = client.post(
+        f"/v1/internal/work-items/requests/{published['id']}/finish",
+        headers=WORKER,
+        json={
+            "runtime_epoch": _epoch(published["id"]),
+            "outcome": "failed",
+            "cause": "ci_fix_unpublished",
+            "retry_safety": "uncertain",
+            "ci_fix_round": 2,
+            "detail": detail,
+        },
+    )
+    assert finished.status_code == 200, finished.text
+    _reconcile()
+    body = _body(sink, published["id"])
+    assert "I cannot repair this fixture." not in body
+    assert "Agent's last message:" not in body
+    assert [line for line in body.splitlines() if line.startswith("Cause:")] == [
+        "Cause: ci_fix_unpublished"
+    ]
+    assert secret not in body
+    assert "<!-- hidden" not in body
+    assert "@acme" not in body
+    assert len(_ci_turns(published["id"])) == 1
+    assert _terminal(number) == ("failed", "ci_fix_unpublished")
+
+
+def _python_paths(request_id: uuid.UUID, paths: list[str]) -> None:
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "UPDATE curie.publications SET changed_paths = CAST(:paths AS jsonb) "
+                        "WHERE execution_request_id = :id"
+                    ),
+                    {"paths": json.dumps(paths), "id": request_id},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+
+def test_required_python_aggregate_waiting_on_shards_times_out(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """#5276: the real gate records ci_timeout, with the running shard, and does
+    not say the aggregate never started."""
+
+    from test_factory_progress import verification
+
+    client, github, sink = admitted
+    document = forges_document(
+        api_url=get_settings().github_api_url,
+        bindings=[
+            github_repository_binding(
+                ci={
+                    "required": {
+                        "key": "Unit conversion suite",
+                        "paths": ["unitconv"],
+                        "pending_key_prefix": "Conversion batch ",
+                    }
+                }
+            )
+        ],
+    )
+    monkeypatch.setenv("CURIE_FORGES", forges_env_json(document, tmp_path / "python-ci"))
+    get_settings.cache_clear()
+    number = 9742
+    sink.ci_script = [
+        ci_entry(
+            check_run("Conversion batch 1/3)", status="in_progress", run_id=41),
+            check_run("lint", run_id=42),
+        )
+    ]
+    sink.rules["main"] = (
+        200,
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "Unit conversion suite"}]},
+            }
+        ],
+    )
+    published = _published(client, github, sink, number)
+    _set_base_ref(published["work_item_id"], "main")
+    _python_paths(published["id"], ["unitconv/convert.py"])
+    observation = verification(
+        client,
+        published["id"],
+        {
+            "check": "unit_tests",
+            "command": "uv run pytest unitconv/tests -q",
+            "outcome": "passed",
+            "exit_status": 0,
+            "missing_binaries": [],
+            "blocked_services": [],
+        },
+    )
+    assert observation.status_code == 201, observation.text
+
+    _reconcile()
+
+    assert _terminal(number) == ("running", None)
+    assert _terminal_notices(published["id"]) == []
+
+    _reconcile_later(3700)
+
+    assert _terminal(number) == ("failed", "ci_timeout")
+    body = _body(sink, published["id"])
+    assert "Pending checks:" in body
+    assert "Conversion batch 1/3) (in_progress)" in body
+    assert "Cause: ci_timeout" in body
+    assert "for example a label" not in body
+    assert "never started" not in body
+    assert "Completed:" not in body

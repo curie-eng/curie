@@ -159,7 +159,7 @@ def anyio_backend() -> str:
 # ~50ms of headroom, which a busy runner can eat. cost_known() keeps the same
 # ratio: two queries, a 400ms sequential floor against the same 400ms bound, and
 # the same one-delay concurrent time.
-_DELAY = 0.2
+_DELAY = 0.06
 
 
 @pytest.mark.anyio

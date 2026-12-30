@@ -17,6 +17,7 @@ from aci_protocol import Final, QueuedTurn, ReplyHandle, SessionStatus, TurnSour
 from aci_protocol.turn import route_identity
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from curie_test_support.channel_gateway import reply_gateway
 from curie_worker.approvals import CreatedApproval
 from curie_worker.behaviorpacks import BehaviorPacks
 from curie_worker.binding import (
@@ -25,13 +26,35 @@ from curie_worker.binding import (
     PLUGIN_DIR_ENV,
     FactoryContext,
     FactoryWake,
+    HttpIdentityBinding,
     ResolvedDeployment,
 )
 from curie_worker.config import WorkerConfig
-from curie_worker.reply_sink import ReplySinkRouter, build_reply_sink
+from curie_worker.reply_sink import ReplySinkRouter
+from curie_worker.reply_sink import build_reply_sink as production_reply_sink
 from curie_worker.workitem_dispatch import WorkItemRunning
 
 from apps.worker.tests.queue_fixtures import factory_context
+from apps.worker.tests.requester_context_doubles import AbsentRequesterContext
+
+_gateways = []
+
+
+@pytest.fixture(autouse=True)
+def owned_gateways():
+    try:
+        yield
+    finally:
+        while _gateways:
+            _gateways.pop().__exit__(None, None, None)
+
+
+def build_reply_sink(config, *, provider_tokens, base_url=""):
+    gateway = reply_gateway(provider_tokens, base_url)
+    values = gateway.__enter__()
+    _gateways.append(gateway)
+    return production_reply_sink(config.model_copy(update=values))
+
 
 DONE = SessionStatus.DONE
 AWAITING = SessionStatus.AWAITING_APPROVAL
@@ -77,6 +100,22 @@ class _Capture:
 
 class _TripleBinding:
     """Canned resolutions keyed on the route triple, like the real resolver."""
+
+    async def identity_binding(
+        self, kind: str, adapter: str | None, address: str,
+    ) -> HttpIdentityBinding | None:
+        """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+        resolved = self._routes.get((kind, route_identity(kind, adapter), address))
+        if resolved is None:
+            return None
+        agent_id = resolved.agent_id
+        return HttpIdentityBinding(
+            tenant_id=uuid.UUID("00000000-0000-4000-8000-000000000001"),
+            agent_id=agent_id,
+            binding_id=uuid.uuid5(uuid.NAMESPACE_URL, repr((kind, adapter, address))),
+            binding_generation=1, http_identity_required=False,
+        )
+
 
     def __init__(self, routes: dict[tuple[str, str | None, str], ResolvedDeployment]) -> None:
         self._routes = routes
@@ -142,11 +181,9 @@ def _qevent(text: str, *, adapter: str | None, thread: str) -> QueuedTurn:
 
 def _sink(port: int) -> ReplySinkRouter:
     return build_reply_sink(
-        WorkerConfig(
-            slack_bot_token=_DEFAULT_TOKEN,
-            slack_api_base_url=f"http://127.0.0.1:{port}/slack/api/",
-        ),
-        slack_tokens={"default": _DEFAULT_TOKEN, "ops-bot": _OPS_TOKEN},
+        WorkerConfig(),
+        base_url=f"http://127.0.0.1:{port}/slack/api/",
+        provider_tokens={"default": _DEFAULT_TOKEN, "ops-bot": _OPS_TOKEN},
     )
 
 
@@ -251,7 +288,8 @@ def test_a_turn_on_an_identity_this_worker_cannot_speak_as_is_dropped_before_it_
                 assert await h.async_redis.exists(h.config.done_key(ev.event_id))
             assert capture.requests == []
             text = "\n".join(caplog.messages)
-            assert ev.event_id in text and "'ghost'" in text
+            assert ev.event_id in text and "unconfigured" in text
+            assert "'ghost'" not in text
             assert _DEFAULT_TOKEN not in text and _OPS_TOKEN not in text
         finally:
             await server.close()
@@ -259,7 +297,7 @@ def test_a_turn_on_an_identity_this_worker_cannot_speak_as_is_dropped_before_it_
     asyncio.run(go())
 
 
-class _CiWorkItems:
+class _CiWorkItems(AbsentRequesterContext):
     """Names one already-running request, like a CI continuation's dispatch."""
 
     def __init__(self, running: uuid.UUID, *, agent_id: uuid.UUID) -> None:
@@ -293,7 +331,9 @@ class _CiWorkItems:
     async def finish(self, request_id: uuid.UUID, **kwargs: object) -> None:
         self.finishes.append((request_id, kwargs))
 
-    async def issue_read_context(self, request_id: uuid.UUID) -> tuple[str, str]:
+    async def issue_read_context(
+        self, request_id: uuid.UUID, *, publication_recovery: bool
+    ) -> tuple[str, str]:
         return "acme widgets issue 7", f"wir.capability-for-{request_id}"
 
     def __getattr__(self, name: str):  # type: ignore[no-untyped-def]

@@ -30,6 +30,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -513,12 +514,13 @@ def source_digest_of(context_dir: Path, build: ConnectorBuild) -> str:
             continue
         included.append(relative)
 
-    stream = bytearray()
+    outer = hashlib.sha256()
     for relative in sorted(included, key=lambda r: r.encode("utf-8")):
         path = root / relative
-        content = hashlib.sha256(path.read_bytes()).hexdigest()
-        executable = b"1" if path.stat().st_mode & 0o100 else b"0"
-        stream += (
+        with path.open("rb") as fh:
+            content = hashlib.file_digest(fh, "sha256").hexdigest()
+            executable = b"1" if os.fstat(fh.fileno()).st_mode & 0o100 else b"0"
+        outer.update(
             relative.encode("utf-8") + b"\0" + content.encode("ascii") + b"\0" + executable + b"\n"
         )
     canonical = json.dumps(
@@ -533,5 +535,5 @@ def source_digest_of(context_dir: Path, build: ConnectorBuild) -> str:
         separators=(",", ":"),
         ensure_ascii=False,
     )
-    stream += b"build\0" + canonical.encode("utf-8") + b"\n"
-    return "sha256:" + hashlib.sha256(bytes(stream)).hexdigest()
+    outer.update(b"build\0" + canonical.encode("utf-8") + b"\n")
+    return "sha256:" + outer.hexdigest()

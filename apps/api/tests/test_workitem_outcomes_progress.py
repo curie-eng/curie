@@ -4,7 +4,7 @@ Work items are admitted and started through the real dispatch service, then
 the status comment row and phase reports are written as the reconciler and the
 sandbox's ``report_progress`` would leave them. Every assertion reads through
 ``GET /work-items`` and ``GET /work-items/{id}`` and compares against
-``factory_progress.phase_view`` called on the same rows, so the console sees
+``factory_phase_view.phase_view`` called on the same rows, so the console sees
 exactly what the GitHub status card shows.
 """
 
@@ -13,24 +13,27 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Awaitable, Callable, Iterator
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from curie_api.config import get_settings
-from curie_api.factory_progress import phase_view
+from curie_api.coworker_policy import AdmissionSignal
 from curie_api.forges.hosts import github_issue_ref, repository_ref
 from curie_api.github_app import _RESOLVERS
 from curie_api.main import create_app
 from curie_api.models import (
     ExecutionRequest,
     ExecutionRequestPhaseReport,
+    FactoryScheduledItem,
     FactoryStatusComment,
 )
 from curie_api.workitem_dispatch import AcquireGrant, acquire, admit, finish, start
+from curie_internal.factory_phase_view import phase_view
 from curie_test_support.valkey import connect_or_skip
 from fastapi.testclient import TestClient
-from forge_fakes import factory_wake
+from forge_fakes import factory_wake, no_external_calls
 from sqlalchemy import delete, event, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
@@ -42,6 +45,11 @@ OWNER = "curie-workers-SENTINELOWNER"
 CLAIM_NAME = "curie-thread-SENTINELCLAIM"
 SANDBOX_NAME = "sbx-curie-thread-SENTINELSANDBOX"
 TITLE = "Add a temperature converter"
+_PREFLIGHT_NOTE = (
+    '{"blocked_services":[],"check":"worker","command":"env '
+    'CI_REQUIRE_POSTGRES_TESTS=1 uv run pytest apps/worker/tests -x -q",'
+    '"exit_status":0,"missing_binaries":[],"outcome":"passed"}'
+)
 
 DECLARATION: dict[str, Any] = {
     "phases": [
@@ -169,6 +177,7 @@ def _facts(agent_id: str, issue_number: int) -> SimpleNamespace:
         requester="U0REQUEST1",
         request_id=uuid.uuid4(),
         trigger_label=None,
+        admission_signal=AdmissionSignal("manual_api"),
     )
 
 
@@ -183,14 +192,16 @@ def _admit(facts: SimpleNamespace) -> uuid.UUID:
 
 def _start(request_id: uuid.UUID) -> int:
     async def body(session: AsyncSession) -> int:
-        acquired = await acquire(
-            session,
-            request_id,
-            owner=OWNER,
-            generation=1,
-            wake=await factory_wake(session, request_id),
-            context=None,
-        )
+        async with no_external_calls() as http_client:
+            acquired = await acquire(
+                session,
+                request_id,
+                owner=OWNER,
+                generation=1,
+                wake=await factory_wake(session, request_id),
+                context=None,
+                client=http_client,
+            )
         assert isinstance(acquired, AcquireGrant), acquired
         started = await start(
             session,
@@ -200,6 +211,12 @@ def _start(request_id: uuid.UUID) -> int:
             claim_name=CLAIM_NAME,
             sandbox_name=SANDBOX_NAME,
             context=acquired.context,
+            delivered_limits={
+                "memory_bytes": None,
+                "ephemeral_storage_bytes": None,
+                "scratch_bytes": {},
+                "max_turns": None,
+            },
         )
         return int(started.runtime_epoch)  # type: ignore[union-attr]
 
@@ -216,6 +233,9 @@ def _fail(request_id: uuid.UUID, epoch: int) -> None:
             cause="deadline_halted",
             detail=None,
             ci_fix_round=None,
+            retry_safety="uncertain",
+            retry_condition=None,
+            exhausted_volume=None,
         )
         assert getattr(result, "code", None) is None, result
 
@@ -419,6 +439,37 @@ def test_work_item_progress_note_is_the_latest_non_empty_note(
         assert body["progress"]["current"] == "plan"
 
 
+def test_work_item_progress_note_skips_verification_preflight(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    seeded = _running(_agent(stack, auth_headers), 4109)
+    _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
+    _report(
+        seeded.request_id,
+        [
+            ("plan", 1, "Planning the fix"),
+            ("verification_preflight", None, _PREFLIGHT_NOTE),
+        ],
+    )
+
+    for body in _both(stack, auth_headers, seeded.work_item_id):
+        assert body["progress"]["note"] == "Planning the fix"
+
+
+def test_work_item_progress_note_is_null_when_only_preflight_is_reported(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    seeded = _running(_agent(stack, auth_headers), 4110)
+    _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
+    _report(
+        seeded.request_id,
+        [("verification_preflight", None, _PREFLIGHT_NOTE)],
+    )
+
+    for body in _both(stack, auth_headers, seeded.work_item_id):
+        assert body["progress"]["note"] is None
+
+
 def test_work_item_without_status_comment_has_null_title_and_progress(
     stack: TestClient, auth_headers: dict[str, str]
 ) -> None:
@@ -511,6 +562,46 @@ def _seed_progress_items(agent_id: str, issue_numbers: range) -> None:
         seeded = _running(agent_id, issue_number)
         _set_comment(seeded.request_id, subject_title=TITLE, declaration=STAGED_DECLARATION)
         _report(seeded.request_id, KICKED_BACK)
+        if issue_number % 2 == 0:
+
+            async def add_scheduled(
+                session: AsyncSession, number: int = issue_number, item: Any = seeded
+            ) -> None:
+                session.add(
+                    FactoryScheduledItem(
+                        id=uuid.uuid4(),
+                        code_host_kind="github",
+                        code_host_host="github.com",
+                        repository_project_id="101",
+                        repository_path=REPO,
+                        work_item_key=str(number),
+                        generation=1,
+                        agent_id=uuid.UUID(agent_id),
+                        binding_id=uuid.uuid4(),
+                        request_id=item.request_id,
+                        policy_level=1,
+                        policy_version=1,
+                        policy_source="default",
+                        wrapper_workflow_id=7,
+                        wrapper_run_id=9100,
+                        wrapper_attempt=1,
+                        cron="0 3 * * *",
+                        target_ref="main",
+                        child_workflow_id=8,
+                        child_run_id=9101,
+                        child_attempt=1,
+                        job="test",
+                        assertion="check",
+                        head_sha="a" * 40,
+                        failed_at=datetime.now(UTC),
+                        failed_head_sha="a" * 40,
+                        issue_number=number,
+                        work_item_id=item.work_item_id,
+                    )
+                )
+                await session.commit()
+
+            with_session(add_scheduled)
 
 
 def test_work_item_list_statement_count_is_constant_in_item_count(
@@ -523,6 +614,7 @@ def test_work_item_list_statement_count_is_constant_in_item_count(
     _seed_progress_items(agent_id, range(5001, 5020))
     response = stack.get("/work-items", headers=auth_headers)
     assert len(response.json()["items"]) == 20
+    assert sum(item["origin"] == "ci_signal" for item in response.json()["items"]) == 10
     twenty = _list_statement_count(stack, auth_headers)
 
     assert one > 0

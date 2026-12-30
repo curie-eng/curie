@@ -18,19 +18,24 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import logging
+import ssl
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from types import TracebackType
-from typing import Any, Literal, TypeVar
+from typing import IO, Any, Literal, TypeVar
 
 import aiohttp
 from aci_protocol import Event, Final, Interrupt, OutboundEvent, parse_ndjson_line
 from aiohttp.helpers import sentinel
-from curie_telemetry import inject_trace_context, operation_span, record_metric
+from curie_internal.turn_correlation import TURN_USAGE_FRAME
+from curie_telemetry import operation_span, record_metric
 from opentelemetry.trace import SpanKind, StatusCode
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from pydantic import ValidationError
 
 # The interrupt RPC is a control-plane POST, not a streaming turn (#742, a
 # follow-up to #739): it exists only to hard-stop the live turn, never to carry
@@ -50,6 +55,9 @@ _DEFAULT_INTERRUPT_TIMEOUT_S = 5.0
 _MIN_REQUEST_TIMEOUT_S = 0.05
 _POST_FINAL_CLEANUP_TIMEOUT_S = 1.0
 _POST_FINAL_DISCARD_CHUNK_BYTES = 64 * 1024
+# The post-final usage line is one small JSON object. A longer line is not that
+# frame, so the discard path never retains more than this of an unfinished line.
+_USAGE_LINE_CAP_BYTES = 8 * 1024
 _TURN_EPOCH_HEADER = "X-Curie-Turn-Epoch"
 _CAPACITY_ADMISSION_HEADER = "X-Curie-Capacity-Admission"
 _FINAL_ANSWER_HEADER = "X-Curie-Final-Answer"
@@ -139,6 +147,16 @@ class RunnerError(Exception):
     """The runner returned an unexpected HTTP status or an unreadable stream."""
 
 
+class RunnerFrameInvalid(ValueError):
+    """A runner frame of this protocol version did not decode as any event.
+
+    The message names the rule only. The frame may carry provider text, so
+    its content is never copied into the message. It is deliberately not a
+    ``RunnerError``, so existing runner-error handlers keep treating an
+    undecodable frame as they did before.
+    """
+
+
 class FinalAnswerProtocolError(RunnerError):
     """Unsupported publication negotiation; retry cannot establish integrity."""
 
@@ -183,6 +201,20 @@ class RunnerSnapshotReadError(RunnerError):
     """The publication snapshot could not be read or validated at its boundary."""
 
 
+class RunnerCheckpointRefused(RunnerError):
+    """The runner answered ``/v1/checkpoint`` with a coded refusal.
+
+    Only a 4xx or a 504 carrying a string ``code`` is a refusal; an uncoded
+    answer, any other 5xx, a transport fault or a malformed body is a plain
+    ``RunnerError``. The message carries the code and status only.
+    """
+
+    def __init__(self, code: str, status: int) -> None:
+        super().__init__(f"/v1/checkpoint refused: {code} ({status})")
+        self.code = code
+        self.status = status
+
+
 class RunnerStreamTimeout(TimeoutError):
     """The turn exceeded its deadline during transport or frame handling.
 
@@ -213,6 +245,78 @@ class RunnerWorkspaceSnapshot:
     publication_body: str
 
 
+@dataclass(frozen=True)
+class RunnerWorkspaceCheckpoint:
+    """A recovery checkpoint read from the runner after strict boundary validation."""
+
+    base_sha: str
+    patch: bytes
+    changed_paths: tuple[str, ...]
+    manifest: bytes
+
+
+CHECKPOINT_PATCH_MAX_BYTES = 900_000
+CHECKPOINT_MANIFEST_MAX_BYTES = 1_048_576
+# Both payloads base64 encoded, plus the changed path list (bounded by the
+# manifest, which names every changed path) and the fixed fields.
+_CHECKPOINT_BODY_MAX_BYTES = (
+    4 * ((CHECKPOINT_PATCH_MAX_BYTES + 2) // 3)
+    + 4 * ((CHECKPOINT_MANIFEST_MAX_BYTES + 2) // 3)
+    + CHECKPOINT_MANIFEST_MAX_BYTES
+    + 65_536
+)
+# How long past its own budget a checkpoint call may wait for the runner's coded
+# deadline answer when the caller hands no remaining budget.
+_CHECKPOINT_GRACE_S = 5.0
+
+# The runner's UI evidence index answer (one entry per manifest image) is read
+# bounded to this many bytes.
+UI_EVIDENCE_INDEX_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _checkpoint_bytes(body: dict[str, Any], name: str, cap: int) -> bytes:
+    encoded = body[f"{name}_base64"]
+    if not isinstance(encoded, str):
+        raise TypeError(f"{name}_base64 is not a string")
+    data = base64.b64decode(encoded, validate=True)
+    if len(data) > cap:
+        raise ValueError(f"{name} exceeds {cap} raw bytes")
+    size = body[f"{name}_size_bytes"]
+    if isinstance(size, bool) or size != len(data):
+        raise ValueError(f"{name} size does not match its decoded payload")
+    if body[f"{name}_sha256"] != hashlib.sha256(data).hexdigest():
+        raise ValueError(f"{name} digest does not match its decoded payload")
+    return data
+
+
+def _parse_checkpoint(raw: bytes, base_sha: str) -> RunnerWorkspaceCheckpoint:
+    body = json.loads(raw)
+    if not isinstance(body, dict):
+        raise TypeError("checkpoint answer is not an object")
+    if body["base_sha"] != base_sha:
+        raise ValueError("checkpoint answer names another base")
+    paths = body["changed_paths"]
+    if not isinstance(paths, list) or not all(isinstance(path, str) and path for path in paths):
+        raise TypeError("changed_paths is not a string list")
+    return RunnerWorkspaceCheckpoint(
+        base_sha=base_sha,
+        patch=_checkpoint_bytes(body, "patch", CHECKPOINT_PATCH_MAX_BYTES),
+        changed_paths=tuple(paths),
+        manifest=_checkpoint_bytes(body, "manifest", CHECKPOINT_MANIFEST_MAX_BYTES),
+    )
+
+
+def _checkpoint_refusal_code(status: int, raw: bytes) -> str | None:
+    if not (400 <= status < 500 or status == 504):
+        return None
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return None
+    code = body.get("code") if isinstance(body, dict) else None
+    return code if isinstance(code, str) and code else None
+
+
 class TurnStream:
     """An open ``/v1/event`` response; capacity turns await admission."""
 
@@ -229,6 +333,10 @@ class TurnStream:
         self._response = response
         self.turn_epoch = turn_epoch
         self.verbatim_answer = verbatim_answer
+        self.channel_usage: dict[str, Any] | None = None
+        # ADR 0270 decision 3: set by the kernel when the requester token
+        # window, not the configured bound, set this stream's deadline.
+        self.requester_window_bound = False
         self._saw_final = False
         # The streaming budget this stream is running under, carried from the
         # client so the stream can NAME the budget it blew (#2011).
@@ -246,7 +354,12 @@ class TurnStream:
                 line = raw.decode("utf-8").strip()
                 if not line:
                     continue
-                frame = parse_ndjson_line(line)
+                try:
+                    frame = parse_ndjson_line(line)
+                except ValidationError as exc:
+                    # Version refusals and unparseable JSON are other error
+                    # types and pass through untouched.
+                    raise RunnerFrameInvalid("runner frame failed ACI event validation") from exc
                 if isinstance(frame, Final):
                     self._saw_final = True
                 yield frame
@@ -337,19 +450,66 @@ class TurnStream:
         fixed-size chunks and given its own short bound rather than the normal
         600-second stream timeout. Once a valid Final was observed, cleanup is
         best-effort and cannot turn that successful result into a retry.
+        The usage line is copied only while it stays within
+        ``_USAGE_LINE_CAP_BYTES``. Anything longer is dropped a chunk at a time
+        so a large tail cannot be aggregated into one string.
         """
         if not self._saw_final or self._response.content.at_eof():
             return
+        pending = ""
+        skipping = False
         try:
             async with asyncio.timeout(_POST_FINAL_CLEANUP_TIMEOUT_S):
                 while not self._response.content.at_eof():
                     chunk = await self._response.content.read(_POST_FINAL_DISCARD_CHUNK_BYTES)
                     if not chunk:
                         break
+                    if self.channel_usage is not None:
+                        continue
+                    text = chunk.decode("utf-8", errors="replace")
+                    while text and self.channel_usage is None:
+                        if skipping:
+                            newline = text.find("\n")
+                            if newline < 0:
+                                text = ""
+                                break
+                            skipping = False
+                            text = text[newline + 1 :]
+                            continue
+                        newline = text.find("\n")
+                        if newline < 0:
+                            if len(pending) + len(text) > _USAGE_LINE_CAP_BYTES:
+                                pending = ""
+                                skipping = True
+                                text = ""
+                            else:
+                                pending += text
+                                text = ""
+                            break
+                        line = pending + text[:newline]
+                        text = text[newline + 1 :]
+                        pending = ""
+                        if len(line) <= _USAGE_LINE_CAP_BYTES:
+                            self._take_usage_line(line)
+            if pending and not skipping and self.channel_usage is None:
+                self._take_usage_line(pending)
         except TimeoutError:
             return
         except Exception:  # noqa: BLE001 - post-Final cleanup is best-effort
             return
+
+    def _take_usage_line(self, line: str) -> None:
+        """Keep the one non-ACI usage line the runner writes after the final."""
+
+        text = line.strip()
+        if not text or self.channel_usage is not None:
+            return
+        try:
+            body = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(body, dict) and body.get("type") == TURN_USAGE_FRAME:
+            self.channel_usage = body
 
     def close(self) -> None:
         self._response.release()
@@ -399,9 +559,17 @@ class RunnerClient:
         interrupt_timeout_s: float = _DEFAULT_INTERRUPT_TIMEOUT_S,
         snapshot_patch_max_bytes: int = 900_000,
         session: aiohttp.ClientSession | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
+        """``ssl_context`` is the trust an ``https`` runner endpoint is verified
+        against (a static-pool shell's CA bundle); certificate and host name
+        are always checked. ``None`` keeps the platform default trust."""
         if snapshot_patch_max_bytes <= 0:
             raise ValueError("snapshot patch byte limit must be positive")
+        if ssl_context is not None and (
+            not ssl_context.check_hostname or ssl_context.verify_mode != ssl.CERT_REQUIRED
+        ):
+            raise ValueError("a runner TLS context must verify the certificate and host name")
         self._total_timeout_s = total_timeout_s
         self._own_session = session is None
         self._connect_timeout_s = connect_timeout_s
@@ -413,7 +581,10 @@ class RunnerClient:
         self._session = session or aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(
                 total=total_timeout_s, connect=connect_timeout_s, sock_read=total_timeout_s
-            )
+            ),
+            connector=(
+                None if ssl_context is None else aiohttp.TCPConnector(ssl=ssl_context)
+            ),
         )
         # A per-request override, not folded into the session default above: it
         # replaces (not merges with) the session timeout for this one call, so
@@ -493,7 +664,7 @@ class RunnerClient:
             attributes=attributes,
         ) as span:
             headers = dict(_auth_headers(token) or {})
-            inject_trace_context(headers)
+            TraceContextTextMapPropagator().inject(headers)
             try:
                 result, outcome = await request(headers or None)
             except Exception as exc:  # noqa: BLE001 - existing broad catch retained
@@ -523,6 +694,7 @@ class RunnerClient:
         remaining_s: float | None = None,
         capacity_admission: bool = False,
         progress: Mapping[str, str] | None = None,
+        turn_correlation: Mapping[str, str] | None = None,
     ) -> TurnStream:
         """Open a turn. Capacity turns need a separate post-lock grant.
 
@@ -550,6 +722,8 @@ class RunnerClient:
                 request_headers[_CAPACITY_ADMISSION_HEADER] = "wait"
             if progress:
                 request_headers.update(progress)
+            if turn_correlation:
+                request_headers.update(turn_correlation)
             resp = await self._session.post(
                 f"{base_url}/v1/event",
                 json=event.model_dump(mode="json"),
@@ -721,9 +895,13 @@ class RunnerClient:
         base_url: str,
         token: str | None = None,
         *,
+        base_sha: str,
         remaining_s: float | None = None,
     ) -> RunnerWorkspaceSnapshot:
         """Capture a bounded patch before a publication approval suspends.
+
+        ``base_sha`` is the prepared commit the worker retained for the
+        thread; the runner anchors the patch there, never at the agent's HEAD.
 
         This call is always runner-token authenticated. A missing token is a
         worker invariant violation, not a request to try the unauthenticated
@@ -735,6 +913,7 @@ class RunnerClient:
             raise RunnerError("publication snapshot requires a runner token")
         async with self._session.post(
             f"{base_url}/v1/snapshot",
+            json={"base_sha": base_sha},
             headers=_auth_headers(token),
             timeout=self._request_timeout(remaining_s),
         ) as resp:
@@ -768,12 +947,8 @@ class RunnerClient:
                 description = body["publication_body"]
                 if not isinstance(title, str) or not title.strip() or len(title) > 256:
                     raise TypeError("publication_title is not a bounded non-empty string")
-                if (
-                    not isinstance(description, str)
-                    or not description.strip()
-                    or len(description) > 65_536
-                ):
-                    raise TypeError("publication_body is not a bounded non-empty string")
+                if not isinstance(description, str) or len(description) > 65_536:
+                    raise TypeError("publication_body is not a bounded string")
                 return RunnerWorkspaceSnapshot(
                     repo_full_name=str(body["repo_full_name"]),
                     base_sha=str(body["base_sha"]),
@@ -788,6 +963,156 @@ class RunnerClient:
                     "/v1/snapshot returned an invalid bounded payload "
                     f"after {len(raw)} bytes: {type(exc).__name__}: {str(exc)[:160]}"
                 ) from exc
+
+    async def _ui_evidence_post(
+        self,
+        route: str,
+        base_url: str,
+        token: str | None,
+        payload: dict[str, object],
+        remaining_s: float | None,
+        on_chunk: Callable[[bytes], object],
+        sha256: str | None = None,
+    ) -> None:
+        """Feed a token-authenticated evidence route's body to ``on_chunk``.
+
+        Every failure raises ``RunnerError`` naming a status or class, never the body.
+        """
+
+        if not token:
+            raise RunnerError(f"{route} requires a runner token")
+        try:
+            async with self._session.post(
+                f"{base_url}{route}",
+                json=payload,
+                headers=_auth_headers(token),
+                timeout=self._request_timeout(remaining_s),
+            ) as resp:
+                if resp.status != 200:
+                    raise RunnerError(f"{route} -> {resp.status}")
+                if sha256 is not None and resp.headers.get("X-Curie-Evidence-Sha256") != sha256:
+                    raise RunnerError(f"{route} answered for another digest")
+                async for chunk in resp.content.iter_chunked(65_536):
+                    on_chunk(chunk)
+        except aiohttp.ClientError as exc:
+            if isinstance(exc, TimeoutError):
+                raise
+            raise RunnerError(f"{route} transport failed: {type(exc).__name__}") from None
+
+    async def ui_evidence_index(
+        self,
+        base_url: str,
+        token: str | None,
+        *,
+        base_sha: str,
+        budget_s: float,
+        remaining_s: float | None = None,
+    ) -> dict[str, object]:
+        """The runner's UI evidence index for ``base_sha``: a bounded JSON object."""
+
+        route = "/v1/ui-evidence/index"
+        raw = bytearray()
+
+        def take(chunk: bytes) -> None:
+            raw.extend(chunk)
+            if len(raw) > UI_EVIDENCE_INDEX_MAX_BYTES:
+                raise RunnerError(f"{route} answer exceeds its byte limit")
+
+        payload: dict[str, object] = {"base_sha": base_sha, "budget_seconds": budget_s}
+        await self._ui_evidence_post(route, base_url, token, payload, remaining_s, take)
+        try:
+            body = json.loads(raw)
+        except (ValueError, RecursionError):
+            raise RunnerError(f"{route} returned malformed JSON") from None
+        if not isinstance(body, dict):
+            raise RunnerError(f"{route} returned a non-object body")
+        return body
+
+    async def ui_evidence_image(
+        self,
+        base_url: str,
+        token: str | None,
+        *,
+        index: int,
+        sha256: str,
+        size: int,
+        sink: IO[bytes],
+        remaining_s: float | None = None,
+    ) -> None:
+        """Stream one image into ``sink``, refusing any size or sha256 mismatch.
+
+        ``sink`` may hold a partial image after a refusal; the caller discards it.
+        """
+
+        route = "/v1/ui-evidence/image"
+        digest = hashlib.sha256()
+        received = 0
+
+        def take(chunk: bytes) -> None:
+            nonlocal received
+            received += len(chunk)
+            if received > size:
+                raise RunnerError(f"{route} sent more than its size")
+            digest.update(chunk)
+            sink.write(chunk)
+
+        payload: dict[str, object] = {"index": index, "sha256": sha256}
+        await self._ui_evidence_post(route, base_url, token, payload, remaining_s, take, sha256)
+        if received != size:
+            raise RunnerError(f"{route} sent {received} of {size} bytes")
+        if digest.hexdigest() != sha256:
+            raise RunnerError(f"{route} bytes do not match their digest")
+
+    async def checkpoint(
+        self,
+        base_url: str,
+        token: str | None,
+        *,
+        base_sha: str,
+        budget_seconds: float,
+        remaining_s: float | None = None,
+    ) -> RunnerWorkspaceCheckpoint:
+        """Read a recovery checkpoint of the managed checkout against ``base_sha``.
+
+        Always runner-token authenticated, like ``snapshot``. The runner spends
+        at most ``budget_seconds``; this call waits at most ``remaining_s`` (or
+        the budget plus a short grace) and then raises ``TimeoutError``. A coded
+        refusal raises ``RunnerCheckpointRefused``; anything else unusable raises
+        ``RunnerError``. Errors name codes, statuses and sizes, never bytes.
+        """
+
+        if not token:
+            raise RunnerError("recovery checkpoint requires a runner token")
+        wait_s = remaining_s if remaining_s is not None else budget_seconds + _CHECKPOINT_GRACE_S
+        raw = bytearray()
+        try:
+            async with self._session.post(
+                f"{base_url}/v1/checkpoint",
+                headers=_auth_headers(token),
+                json={"base_sha": base_sha, "budget_seconds": budget_seconds},
+                timeout=self._request_timeout(wait_s),
+            ) as resp:
+                async for chunk in resp.content.iter_chunked(65_536):
+                    raw.extend(chunk)
+                    if len(raw) > _CHECKPOINT_BODY_MAX_BYTES:
+                        raise RunnerError("/v1/checkpoint answer exceeds its encoded byte limit")
+                status = resp.status
+        except aiohttp.ClientError as exc:
+            if isinstance(exc, TimeoutError):
+                raise
+            raise RunnerError(f"/v1/checkpoint transport failed: {type(exc).__name__}") from None
+        if status != 200:
+            code = _checkpoint_refusal_code(status, bytes(raw))
+            if code is not None:
+                raise RunnerCheckpointRefused(code, status)
+            raise RunnerError(f"/v1/checkpoint -> {status} without a refusal code")
+        try:
+            return _parse_checkpoint(bytes(raw), base_sha)
+        except (KeyError, TypeError, ValueError, binascii.Error) as exc:
+            raise RunnerError(
+                "/v1/checkpoint returned an invalid bounded payload "
+                f"after {len(raw)} bytes: {type(exc).__name__}"
+            ) from None
 
     async def status(
         self,
@@ -811,6 +1136,59 @@ class RunnerClient:
                 return data, "success"
 
         return await self._rpc("status", token, request)
+
+    async def deliver_requester_context(
+        self,
+        base_url: str,
+        envelope: bytes,
+        *,
+        token: str | None,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, object] | None]:
+        """POST the requester context envelope (ADR 0278); ``(status, JSON or None)``.
+
+        Never raises on an HTTP answer: the caller decides what a refusal means.
+        The envelope carries the pinned text, so nothing here logs a body.
+        """
+
+        return await self._post_context(
+            f"{base_url}/v1/requester-context", envelope, token=token, timeout_s=timeout_s
+        )
+
+    async def deliver_memory_rules_context(
+        self,
+        base_url: str,
+        envelope: bytes,
+        *,
+        token: str | None,
+        timeout_s: float,
+    ) -> tuple[int, dict[str, object] | None]:
+        """POST the learned rules envelope (#5798); ``(status, JSON or None)``.
+
+        Never raises on an HTTP answer: the caller decides what a refusal means.
+        The envelope carries the pinned rule text, so nothing here logs a body.
+        """
+
+        return await self._post_context(
+            f"{base_url}/v1/memory-rules-context", envelope, token=token, timeout_s=timeout_s
+        )
+
+    async def _post_context(
+        self, url: str, envelope: bytes, *, token: str | None, timeout_s: float
+    ) -> tuple[int, dict[str, object] | None]:
+        headers = dict(_auth_headers(token) or {})
+        headers["Content-Type"] = "application/json"
+        async with self._session.post(
+            url,
+            data=envelope,
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
+        ) as resp:
+            try:
+                data = await resp.json(content_type=None)
+            except (ValueError, aiohttp.ContentTypeError):
+                data = None
+            return resp.status, data if isinstance(data, dict) else None
 
     async def capacity_status(
         self,

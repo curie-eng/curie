@@ -1,34 +1,35 @@
-# Curie quickstart
+# Build your first co-worker bundle
 
-## Choose your starting point
+This guide creates a bundle and checks its first reply. For the software
+development co-worker that handles issues and pull requests, start with the
+[laptop trial](docs/guides/dark-factory-quickstart.md) or
+[team setup](docs/guides/co-worker-team-setup.md).
+
+## Choose a project
 
 Curie turns supported agents into co-workers in your team's workspaces. Choose
 the outcome you want before installing or building a bundle:
 
 | You want to | Start here |
 | --- | --- |
-| Delegate a software issue and inspect the resulting PR or merge request | [Software Factory](docs/software-factory.md), then the [factory quickstart](docs/guides/dark-factory-quickstart.md) |
+| Delegate a software issue and inspect the resulting PR or merge request | [Software development workflow](docs/software-factory.md), then the [laptop quickstart](docs/guides/dark-factory-quickstart.md) |
 | Investigate Kubernetes workloads with approved actions | [SRE co-worker](examples/sre-bot/README.md) |
 | Reuse an existing agent's skills and tools | [Bring your agent](docs/bring-your-agent.md) |
 | Evaluate the runner before connecting a workspace | Continue with the local first-reply path below |
 
-The factory is the primary path for engineering teams. Its prerequisites include
-a model credential, Kubernetes tooling, and the credentials for your chosen
-[issue tracker and code host](docs/guides/dark-factory-quickstart.md#choose-your-tracker-and-code-host). The path below
-tests a generic bundle with a scripted model; it does not implement an issue or
-prove agent answer quality. Check [capabilities and release status](docs/capabilities.md)
-before choosing an integration.
+The path below tests a generic bundle with a scripted model. It does not
+implement an issue or prove agent answer quality. Check
+[capabilities and release status](docs/capabilities.md) before choosing an
+integration.
 
 This gets you a first scripted reply with no credentials,
 no cluster, and no Slack. It runs the `skill` target only: just the runner
 container on your host Docker daemon, talking straight to the agent. Here,
 `skill` names the runner only tier. The authored skill artifact lives at
-`skills/<name>/SKILL.md`. For the
-full tour across all three tiers through to production, see the
-[CLI target guide](cli/README.md#using-different-tiers); this doc goes deeper on the `skill`
-path itself — configuring a real model, alternate providers, and example
-bundles. To go further still — a real local model, the full local/cluster
-runbooks, or working on Curie itself — see [Where to go next](#where-to-go-next).
+`skills/<name>/SKILL.md`. This guide covers the `skill` runner, a real model,
+alternate providers, and example bundles. The
+[CLI target guide](cli/README.md#using-different-tiers) documents runner,
+Compose, and Kubernetes commands for developers who need them.
 
 ## Before you start
 
@@ -142,7 +143,7 @@ bundle that ships its own tools as a stdio subprocess the harness spawns — see
 the template at
 [`examples/text-stats-engine/`](examples/text-stats-engine/README.md).
 
-## Level up: a real model
+## Use a real model
 
 The fake model returns scripted replies. For a genuine answer, drop
 `--fake-model` and export a credential first (`curie` forwards it into the

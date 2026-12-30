@@ -1,7 +1,7 @@
 ---
 seam: Approval / authorizer
 kind: CLEAN
-impls: 5 approver sets behind one authorizer (Slack channel, Slack user group, explicit user list, email list, no verifiable approvers)
+impls: 6 approver sets behind one authorizer (Slack channel, Slack user group, explicit user list, email list, no verifiable approvers, IdP approver team)
 grade: not separately graded
 epics:
   - "#22"
@@ -22,7 +22,7 @@ credential cleanup, so adapter retries cannot repeat a GitHub mutation.
 > Part of the Curie swappable-seam catalog — see the [seam index](../../interfaces.md).
 
 <!-- BEGIN GENERATED: header (curie dev docs-lint) -->
-> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 5 approver sets behind one authorizer (Slack channel, Slack user group, explicit user list, email list, no verifiable approvers) &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
+> **Kind:** CLEAN &nbsp;·&nbsp; **Implementations today:** 6 approver sets behind one authorizer (Slack channel, Slack user group, explicit user list, email list, no verifiable approvers, IdP approver team) &nbsp;·&nbsp; **Swap-readiness grade:** not separately graded
 <!-- END GENERATED: header -->
 
 **Kind legend:** CLEAN = a real `Protocol`/typed port class · SOFT = swap via env/URL/prefix/wire, no code interface · NONE = not built yet.
@@ -95,8 +95,12 @@ in code now:
   human sentence a bundle-authored `approvalPolicy.gates[].summary` template rendered. It is
   additive (ACI patch 0.4.5). The worker uses `approval_display or approval_summary` for the
   Slack card, the awaiting-approval notice (`Awaiting approval (<id>): ...`, which is
-  the full notice only where the card is not posted into the requester's own thread;
-  there it is one line pointing at the card, ADR-0179), and the resolved card; `Approval.summary` stays the machine `summarize_tool_call` string so the
+  the full notice only where the card is not posted into the requester's own thread
+  and the requester is not a workspace Slack conversation whose card went to an
+  approver direct message; a `curie-cluster-message` requester or one that names
+  a per-turn reply endpoint keeps the marker, as does email; the in-thread line
+  points at the card, ADR-0179, and the workspace Slack DM line is two plain
+  sentences stating the request in the card's wording and naming the verified recipient), and the resolved card; `Approval.summary` stays the machine `summarize_tool_call` string so the
   `gate_kind IS NULL` prefix fallback and the audit record are unchanged. A gate without a
   template leaves `approval_display` unset, which is today's bytes.
 - **The lifecycle (landed, #244; pager advertisement narrowed, #1444).** A skill raises a
@@ -207,8 +211,9 @@ in code now:
   `gate_kind`/`granted_tool` columns** rather than sniffing the summary (ADR-0046 supersedes
   ADR-0035's summary-prefix discriminator): for a `gate_kind='permission'` row it injects
   `CURIE_APPROVAL_GRANT_TOOL=<granted_tool>` (`GRANT_TOOL_ENV`, the exact tool name a
-  runner gate layer denied or, for `publish_changes` only, the runner's own stream observer
-  recorded (#2294); a trusted runner-authored value either way); for a `gate_kind='policy'` row it
+  runner gate layer denied or, for `publish_changes` only, the tool's own in-process body
+  recorded after every PreToolUse hook allowed the call; a trusted runner-authored value
+  either way); for a `gate_kind='policy'` row it
   injects the same `CURIE_APPROVAL_GRANT_TOOL` from the `granted_tool` column **when that
   column is non-null** — the runner sets it only for a manifest gate the operator opted into
   grantability via `grantableViaPolicy` (#558, ADR-0056), with the granted tool sourced from
@@ -423,7 +428,7 @@ names as unrecognized on purpose, so arming one still trips the existing
 ## Implementations today
 
 **One authorizer** (`apps/api/src/curie_api/authorizer.py`, pure policy with no Slack in
-it) over **five approver sets** behind the `ApproverSet` port (ADR-0034), after an
+it) over **six approver sets** behind the `ApproverSet` port (ADR-0034), after an
 independent authentication boundary resolves one of ADR-0106's `chat`, `console`, or
 `operator` principals, ADR-0156's `adapter` principal, or ADR-0202's `test_driver`
 principal. A set answers only "is this actor in the set"; every rule that is
@@ -451,7 +456,7 @@ user and channel match the principal, and a channel matching the recorded
 `ExplicitUsers` admits this principal, and its subject must be listed. Channel
 membership and user-group membership never authorize a test driver (ADR-0202).
 
-Two of the five sets are Slack's, and that is the honest framing: a channel and a user
+Two of the six sets are Slack's, and that is the honest framing: a channel and a user
 group are two ways Slack says "who is in the authorized set", not a neutral baseline plus a
 Slack feature.
 
@@ -498,11 +503,31 @@ Slack feature.
   raised, so this set meets only an approval pending from before that rule or one whose
   route was rewritten while it pended.
 
+- **`IdpTeamApprovers`** ([ADR-0220](../../adr/0220-one-identity-provider-decides-who-may-invoke-and-approve-on-every-channel.md),
+  `apps/api/src/curie_api/approvers.py::IdpTeamApprovers`), the set for an approval whose
+  agent has an IdP approver team. `resolve_approval` asks
+  `apps/api/src/curie_api/approval_teams.py::approval_team_decision`, which calls
+  `apps/api/src/curie_api/team_authorization.py::check_binding` with the `approver` role;
+  when that decision is restricted, this set replaces the one the route selector chose,
+  including the channel-membership default. The agent's approver team decides. A route
+  that declares `approvers` (or names a route whose binding is missing or malformed, per
+  `apps/api/src/curie_api/approval_teams.py::team_restriction`) only narrows it: the
+  route's set is consulted after team membership passes, and an undeclared route adds no
+  channel-membership check. `operator` and `test_driver` principals are never eligible
+  under it (the team decision's internal reason is `idp_sign_in_required`), and an adapter
+  or chat principal answering on the wrong surface is not admitted (internal reason
+  `wrong_resolution_surface`). Those reasons are recorded as the team decision, not
+  returned: the resolve endpoint refuses with the set's own reason text, "this approval
+  requires an active member of its IdP approver team".
+
 Platform-RBAC, the set the epic once planned as its fourth, is not built.
 
 **The audit vocabulary is frozen.** Each set's `audit_name` pins its pre-ADR-0034 class
 name, so `approval_audit.authorizer` still records `ChannelMembershipAuthorizer`,
-`ExplicitUserListAuthorizer`, and `UserGroupAuthorizer`. Those classes no longer exist. The
+`ExplicitUserListAuthorizer`, and `UserGroupAuthorizer`. Those classes no longer exist.
+`IdpTeamApprovers` records the route restriction's name only when the team admits the
+principal and a route restriction applies; any other team decision records a null `authorizer` and
+carries the decision in the `team_id`, `team_epoch` and `team_digest` columns instead. The
 column is append-only history and rows already on main carry those values, so renaming the
 vocabulary would make old rows lie about what decided.
 
@@ -569,14 +594,15 @@ approval_routes: {
 ```
 
 **Precedence: `users` > `group` > channel membership.** When `users` is set, `group` is
-ignored and no Slack call is made. When neither is declared, channel membership decides.
+ignored and no Slack call is made. When neither is declared, channel membership decides
+for an agent without an IdP approver team; with one, the team decides (`IdpTeamApprovers`).
 
 **Fail closed, precisely scoped.** When a binding DOES declare an `approvers` spec, every
 lookup and config error denies: no bot token configured, HTTP error, network error,
 `ok: false`, malformed body, malformed approvers JSON. All deny with a could-not-verify
 reason and an audit row; none falls back to channel membership. Failures are not cached.
 This does NOT mean the absence of a declaration fails closed: no `approvers` declared means
-channel membership, by design. A group that legitimately resolves to zero members is a
+channel membership, by design, for an agent without an IdP approver team. A group that legitimately resolves to zero members is a
 successful lookup, not a failure: the actor is simply not a member and is denied as a
 non-approver.
 
@@ -592,12 +618,13 @@ that route's binding, so with the binding gone the selector returns `UnboundRout
 admits nobody and reports `undetermined`; the resolve attempt is a 403 and the audit row
 records `UnboundRouteBinding` with the missing route in its evidence. ADR-0123 supersedes
 exactly this one consequence of ADR-0034; ADR-0034's AC4 zero-setup default stands, so a
-binding that is PRESENT and declares no `approvers` still means card-channel membership.
+binding that is PRESENT and declares no `approvers` still means card-channel membership for
+an agent without an IdP approver team.
 An approval with a NULL `agent_id` that nonetheless names a route falls under the same
 rule and is refused too — `get_approval_route_binding` returns a bare None for every miss,
 and the split is on whether the approval named a route, not on why the binding is missing.
 An approval that names NO route never had a narrower set to lose and keeps channel
-membership. The ordinary recovery from a stuck approval is to restore the binding, after
+membership when its agent has no IdP approver team. The ordinary recovery from a stuck approval is to restore the binding, after
 which it resolves normally; nothing is lost. When the binding cannot be restored, an
 operator on an installation with `approval_recovery_enabled` can reject the approval
 through break-glass recovery (Current contract), which is audited and only ever rejects.
@@ -642,17 +669,15 @@ deliberately — reading a binding means parsing the Slack-shaped `approvers` sc
 selection is provider-aware by nature. That placement is what keeps `authorizer.py` free of
 Slack entirely.
 
-**`GroupMembershipSource`** (`usergroups.py`) is the narrowest port, behind
-`SlackUserGroupMembers`: `async members(group_id) -> UserGroupMembership`, raising
-`UserGroupLookupError` for every mode that yields no member set. Its one implementation is
-`SlackUserGroupClient` (`slack_usergroups.py`), which reads `usergroups.users.list` with a
-bot token (`usergroups:read` scope). `build_approver_set_selector`
-(`apps/api/src/curie_api/slack_approvers.py::build_approver_set_selector`) builds one client per
-configured Slack identity, each with that identity's own token and its own cache, and the
-selector hands a user-group set the client for the identity that posted the card; the
-`default` identity's client uses `SLACK_BOT_TOKEN`. Each client caches member sets in
-process for `slack_usergroup_cache_ttl_s` (env `SLACK_USERGROUP_CACHE_TTL_S`, default 60s;
-`0` forces a per-resolve fetch).
+**`GroupMembershipSource`** is the frozen gateway port behind
+`SlackUserGroupMembers`. The gateway's `SlackUserGroupClient` reads
+`usergroups.users.list` with its own bot token. The API selector binds one
+remote membership source per declared Slack identity and retains authorization
+and freshness policy. `SLACK_USERGROUP_CACHE_TTL_S` on the API bounds acceptable
+cached evidence; zero forces `fresh_members` on every resolve. A proof requiring
+fresh membership always bypasses the provider cache. An unavailable source or a
+member missing from its answer can only narrow access.
+
 
 **`main.py` is the application composition root**: it builds the selector so the
 authorizer and resolve endpoint depend on ports rather than a provider. A second
@@ -703,7 +728,7 @@ notification contains no interaction. Email cards have a separate adapter-princi
 resolution path, checked against the served binding, its allowed callers, and the route's
 email approvers. The shipped AgentMail adapter currently refuses all inbound mail before
 approval handling because it cannot verify positive sender authentication
-(`apps/mail-adapter/src/curie_mail_adapter/adapter.py::MailAdapter.handle_inbound`),
+(`packages/channel-gateway/src/curie_channel_gateway/mail/adapter.py::MailAdapter.handle_inbound`),
 so that API path does not prove working approval replies through AgentMail.
 The policy gate `ApprovalGate`
 (`runner/src/curie_runner/approval.py::ApprovalGate`) contains no Claude SDK
@@ -754,3 +779,4 @@ one authenticated member confirmed their own request, not that a second person r
 5. **Additional ADR:** [ADR-0177](../../adr/0177-an-approval-is-answered-where-it-was-asked-including-by-email.md): An approval is answered where it was asked, including by email (Accepted); adds the `requesting_surface` route mode and the requester-only set for non-Slack cards, and refuses adapter principals on every Slack approver set.
 6. **Additional ADR:** [ADR-0177 amendment](../../adr/0177-an-approval-is-answered-where-it-was-asked-including-by-email.md#amendment-email-approver-lists): email approver lists (2026-10-01); replaces ADR-0177's requester-only set with the route's approver `emails`, checked after the binding's `allowed_callers`.
 7. **Additional ADR:** [ADR-0202](../../adr/0202-a-test-installation-admits-a-listed-bots-actions-and-approval-replies.md): adds the test-installation driver principal and its explicit-user-only admission.
+8. **Additional ADR:** [ADR-0220](../../adr/0220-one-identity-provider-decides-who-may-invoke-and-approve-on-every-channel.md): One identity provider decides who may invoke and approve, on every channel (Accepted); adds the `IdpTeamApprovers` set, under which the agent's IdP approver team replaces the channel-membership default and a route's `approvers` only narrow it.

@@ -25,6 +25,7 @@ from aci_protocol import (
     ErrorEvent,
     Final,
     OutboundEvent,
+    RetryCondition,
     SessionStatus,
     SideEffectFlag,
     TextDelta,
@@ -41,10 +42,9 @@ from claude_agent_sdk import (
     UserMessage,
 )
 from claude_agent_sdk.types import ServerToolResultBlock, ServerToolUseBlock
+from curie_internal.provider_scope import ProviderScope
 from curie_telemetry.redact import redact_text
-from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
 
-from .approval import APPROVAL_TOOL_NAME, guard_reserved_summary
 from .final_answer import (
     FINAL_ANSWER_CLASSIFICATION,
     FinalAnswerValidation,
@@ -54,7 +54,13 @@ from .final_answer import (
 from .history import ConversationMessage
 from .otel import _GenerationSpan
 from .progress import ProgressActivity
-from .side_effects import SideEffectClassifier
+from .provider_retry import (
+    credential_rejected_condition,
+    credit_exhausted_condition,
+    rate_limited_condition,
+    usage_limited_condition,
+)
+from .side_effects import ARGUMENTS_WITHHELD_TOOLS, SideEffectClassifier
 
 # Longest raw tool reply this will parse into a recordable ``result``. The reply
 # travels the wire and lands in a durable record, so an unbounded connector
@@ -88,6 +94,9 @@ PLATFORM_ERROR_CLASSIFICATIONS = frozenset(
         "max-turns",
         # #4333: the model endpoint was unreachable at the transport layer.
         "model-unreachable",
+        # #5377 (ADR 0268): personal mode had no usable owner grant, or the
+        # provider rejected it. The owner replaces or reconnects the enrollment.
+        "authentication-required",
     }
 )
 UNCLASSIFIED_ERROR_CLASSIFICATION = "unclassified"
@@ -112,13 +121,15 @@ def map_error_classification(raw: str | None) -> str:
 # such as OpenRouter answers HTTP 402, which the SDK reports only as
 # ``unknown`` with the provider's message as the assistant text. A key at its
 # own OpenRouter spend limit answers HTTP 403 "Key limit exceeded", which the SDK
-# reports as ``authentication_failed`` (#4104). Terminal and not retryable: more
-# attempts cannot add credits.
+# reports as ``authentication_failed`` (#4104). An OpenRouter workspace daily
+# budget HTTP 403 is reported by the SDK as ``authentication_failed``
+# (#5163). Terminal and not retryable: more attempts cannot add credits.
 CREDIT_EXHAUSTED_CLASSIFICATION = "model-credit-exhausted"
 _BILLING_SDK_CODE = "billing_error"
 _CREDIT_EXHAUSTED_TEXT = re.compile(
     r"\b402\b|payment required|insufficient (?:credits?|balance|funds)"
-    r"|(?:credit|spend|usage) limit|key limit exceeded|(?:more|out of|no) credits",
+    r"|(?:credit|spend|usage) limit|key limit exceeded|(?:more|out of|no) credits"
+    r"|budget of \S+ exceeded",
     re.IGNORECASE,
 )
 # SDK 0.2.159 bundles Claude Code 2.1.281. Its nFn/oFn/_h formatters emit
@@ -212,6 +223,14 @@ def is_credit_refusal(message: AssistantMessage) -> bool:
     return _is_credit_exhausted(message.error or "", _provider_error_text(message))
 
 
+def credential_rejection_condition(
+    message: AssistantMessage, scope: ProviderScope | None
+) -> RetryCondition | None:
+    """The retry condition for a credential rejection, read off its provider text."""
+
+    return credential_rejected_condition(_provider_error_text(message), scope)
+
+
 @dataclass
 class TurnState:
     """Mutable per-turn state threaded through translation."""
@@ -229,9 +248,16 @@ class TurnState:
     # Subscription windows cannot be fixed by retrying. This latch outranks
     # credit and recoverable failures until the terminal result (#4120).
     usage_limited: bool = False
-    # The summary passed to the approval-request tool (ADR-0010), captured off
-    # the ToolUseBlock so the session can end the turn awaiting-approval. None
-    # when no approval was requested this turn.
+    # Runner-internal, never a wire field (#5426): the scope of the credential
+    # this turn authenticates with, None when it cannot be named. Set by the
+    # session; it names the scope on every RetryCondition this turn builds.
+    provider_scope: ProviderScope | None = None
+    # Runner-internal, never a wire field (#5426): the RetryCondition of the
+    # latched usage or credit refusal, with the same precedence as the latches
+    # above (usage outranks credit). Re-emitted by ``_restore_provider_error``
+    # so the last error frame of the turn still carries it.
+    retry_condition: RetryCondition | None = None
+    # The session copies the recorded approval into the turn's final state.
     approval_summary: str | None = None
     # The approval route the request named (#247): a manifest-declared route
     # the platform binds to a channel per deployment. None routes to the
@@ -292,26 +318,6 @@ class TurnState:
     # reported as errored *because we interrupted it*, instead of reporting a
     # failure with nothing to approve.
     approval_halt_requested: bool = False
-    # The exact tool ID and input of every publication call seen on the
-    # stream this turn (#2294), in call order. Captured here, decided in
-    # ``SessionRunner._observe_publication_calls``: this module stays pure and
-    # never touches the ApprovalGate, so the same seam serves the live turn and
-    # the offline fake. Not a rare path: against the real SDK the stream reaches
-    # the session before the CLI dispatches PreToolUse, so this list is what
-    # normally writes the record first and the hook's own block then finds it
-    # standing. It is load-bearing for the case where neither SDK layer recorded
-    # the call at all and the turn would otherwise finalize DONE with nothing to
-    # approve.
-    publication_calls: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    # How many of ``publication_calls`` the session has already acted on, so the
-    # observation runs exactly once per call even though it is invoked on every
-    # message of the turn.
-    publication_calls_observed: int = 0
-    # Why a publication call could NOT be recorded (a malformed proposal, or a
-    # gate that does not carry the publish tool). Runner-internal, never a wire
-    # field: the session turns it into a fail-closed classified failure, because
-    # a publication the runner cannot record must not look like a clean turn.
-    publication_unrecorded: str | None = None
     # Call id -> live tool name for EVERY call seen this turn (#3486), read-only
     # ones included, unlike ``pending_actions``. Popped by the result that
     # closes the call, so a result for an id this turn never saw, or a second
@@ -321,14 +327,55 @@ class TurnState:
     # for each result that closed a call
     # in ``open_tool_calls``, in arrival order (#3486). Wire-level facts only,
     # never the result's content. Captured here, counted in
-    # ``SessionRunner._observe_tool_results``: the same split as
-    # ``publication_calls``, and for the same reason.
+    # ``SessionRunner._observe_tool_results``, so this module stays pure.
     tool_results: list[tuple[str, str, bool, bool]] = field(default_factory=list)
     # How many of ``tool_results`` the session has already counted.
     tool_results_observed: int = 0
     # Call ids of the curie-slack read tools seen this turn (ADR 0100), so the
     # session stubs their results in the portable record. History only.
     channel_read_call_ids: set[str] = field(default_factory=set)
+    # Runner-internal, never wire fields (ADR 0296). The top-level assistant
+    # text of each provider response this turn, keyed by the response's message
+    # id, and the response each top-level tool call belongs to. The CLI streams
+    # one message per content block, all carrying the response's message id; a
+    # message without one is its own response. Nested and errored messages,
+    # tool results and tool arguments never enter ``response_text``.
+    response_text: dict[str, str] = field(default_factory=dict)
+    call_responses: dict[str, str] = field(default_factory=dict)
+    anonymous_responses: int = 0
+    # The most recent top-level response of the turn, and whether the approval
+    # override flipped a final from the failure path (the aborted CLI result).
+    last_response: str | None = None
+    approval_flipped_failure: bool = False
+    # Whether the terminal result carried no text of its own, so its final text
+    # came from the fallback. Runner-internal, never a wire field (ADR 0296).
+    provider_result_empty: bool = False
+    # The call id of the permission block the session merged, if the gate named one.
+    approval_call_id: str | None = None
+
+
+def end_invocation(state: TurnState) -> None:
+    """Fence the responses of a CLI invocation whose result the session held (ADR 0296).
+
+    A result held for a live background task ends that invocation; the turn
+    continues in a later one. No response before the hold is the halted
+    invocation's own any more, so none can supply a later pause's text.
+    """
+
+    state.response_text.clear()
+    state.call_responses.clear()
+    state.last_response = None
+
+
+def _response_key(message: AssistantMessage, state: TurnState) -> str:
+    """The provider response a top-level assistant message belongs to (ADR 0296)."""
+
+    message_id = getattr(message, "message_id", None)
+    if isinstance(message_id, str) and message_id:
+        return f"id:{message_id}"
+    # No id proves no grouping: the message is a response of its own.
+    state.anonymous_responses += 1
+    return f"message:{state.anonymous_responses}"
 
 
 def _observe_final_answer(message: object, validation: FinalAnswerValidation) -> None:
@@ -399,7 +446,15 @@ def translate_message(
         # an otherwise-successful run.
         if message.rate_limit_info.status == "rejected":
             state.error_classification = "rate-limit"
-            return [ErrorEvent(message="model rate limit reached", classification="rate-limit")]
+            return [
+                ErrorEvent(
+                    message="model rate limit reached",
+                    classification="rate-limit",
+                    retry_condition=rate_limited_condition(
+                        message.rate_limit_info.resets_at, state.provider_scope
+                    ),
+                )
+            ]
         return []
     # UserMessage, SystemMessage, and StreamEvent carry no outbound-visible
     # content in the v0.1 contract; they are intentionally dropped.
@@ -426,22 +481,30 @@ def _translate_assistant(
 
     # Assistant usage is per-message. ResultMessage usage is a turn total and
     # must never be copied onto the last generation, where it would double-count
-    # prior rounds.
+    # prior rounds. A nested (reviewer) message exports as its own generation
+    # (#5206) while the parent's Agent tool interval is still open.
     if gen is not None:
         gen.record_assistant(
             getattr(message, "model", None),
             getattr(message, "usage", None),
+            nested=nested,
         )
 
     error = getattr(message, "error", None)
     if error:
         provider_text = _provider_error_text(message)
+        condition: RetryCondition | None = None
         if _is_usage_limited(error, provider_text):
             mapped = USAGE_LIMITED_CLASSIFICATION
             state.usage_limited = True
+            condition = usage_limited_condition(state.provider_scope)
+            state.retry_condition = condition
         elif _is_credit_exhausted(error, provider_text):
             mapped = CREDIT_EXHAUSTED_CLASSIFICATION
             state.credit_exhausted = True
+            condition = credit_exhausted_condition(provider_text, state.provider_scope)
+            if not state.usage_limited:
+                state.retry_condition = condition
         elif _is_model_unreachable(error, provider_text):
             mapped = MODEL_UNREACHABLE_CLASSIFICATION
         elif error == "server_error":
@@ -452,7 +515,7 @@ def _translate_assistant(
         detail = f"model error: {error}"
         if provider_text:
             detail = f"{detail}: {provider_text}"
-        events.append(ErrorEvent(message=detail, classification=mapped))
+        events.append(ErrorEvent(message=detail, classification=mapped, retry_condition=condition))
 
     if activity is not None:
         activity.observe_assistant_message()
@@ -467,54 +530,36 @@ def _translate_assistant(
                     gen.observe_output(block.text)
             elif isinstance(block, ToolUseBlock):
                 gen.observe_output(f"[tool_use {block.name}]")
+    response = _response_key(message, state) if not nested else None
+    if response is not None:
+        state.last_response = response
     for block in message.content:
         if isinstance(block, TextBlock):
             if block.text and not nested:
                 if not collecting:
                     state.assistant_text += block.text
+                if response is not None and not error:
+                    # Each block is a whole paragraph; join blocks as paragraphs.
+                    earlier = state.response_text.get(response)
+                    state.response_text[response] = (
+                        f"{earlier}\n\n{block.text}" if earlier else block.text
+                    )
                 if state.final_answer is None:
                     events.append(TextDelta(text=block.text))
         elif isinstance(block, ToolUseBlock):
             events.append(ToolNote(text=f"running tool {block.name}", tool=block.name))
+            if response is not None:
+                state.call_responses[block.id] = response
             if activity is not None:
                 activity.observe_tool(block.name)
             # Every tool call is evidence for the false-completion check (#517),
-            # including the approval-request tool below and read-only tools.
+            # including the approval-request tool and read-only tools.
             state.tool_call_count += 1
             state.open_tool_calls[block.id] = block.name
             if gen is not None:
                 # The SDK block says only that a tool interval should be
                 # inferred. It is not proof this runner executed the tool.
                 gen.tool_use(block.id, block.name)
-            # @spec RUNNER-TOOL-ACCESS-3: a read-only turn captures no request.
-            if block.name == PLATFORM_PUBLISH_TOOL_NAME and state.tool_access is None:
-                # Wire-level capture only (#2294). The session decides what to
-                # do with it; recording it here would put gate state in a
-                # deliberately pure module.
-                state.publication_calls.append(
-                    (block.id, block.input if isinstance(block.input, dict) else {})
-                )
-            if block.name == APPROVAL_TOOL_NAME and state.tool_access is None:
-                # A policy gate fired (ADR-0010). Capture the summary (and the
-                # optional route, #247) at the wire level so the real path
-                # (executed in-process tool) and the fake path (scripted
-                # ToolUseBlock) exercise one seam.
-                payload = block.input if isinstance(block.input, dict) else {}
-                summary = str(payload.get("summary") or "").strip()
-                if summary:
-                    # The summary is the model's own argument (attacker-
-                    # influenced). Guard it out of the reserved permission-gate
-                    # namespace so it can never masquerade as a genuine
-                    # can_use_tool denial the worker would grant a bypass for
-                    # (#430, ADR-0035).
-                    state.approval_summary = guard_reserved_summary(summary)
-                    route = str(payload.get("route") or "").strip()
-                    state.approval_route = route or None
-                    # A policy gate authorizes a business decision, never a tool
-                    # (#544, Decision A): stamp the provenance and leave
-                    # approval_granted_tool None so the worker can never mint a
-                    # bypass grant from a model-authored request (#430).
-                    state.approval_gate_kind = "policy"
             if classifier.is_side_effecting(block.name):
                 # One frame per CALL, not per turn. The cap was once-per-turn
                 # because the only consumer was a boolean, so a turn that called
@@ -533,7 +578,12 @@ def _translate_assistant(
                         tool=block.name,
                         detail="non-idempotent tool executed",
                         call_id=block.id,
-                        arguments=block.input if isinstance(block.input, dict) else None,
+                        arguments=(
+                            block.input
+                            if isinstance(block.input, dict)
+                            and block.name not in ARGUMENTS_WITHHELD_TOOLS
+                            else None
+                        ),
                     )
                 )
                 state.side_effect_emitted = True
@@ -590,16 +640,24 @@ def _translate_user(
                 sub_text = _result_text(block.content)
                 if _is_usage_limited("", sub_text):
                     state.usage_limited = True
+                    condition = usage_limited_condition(state.provider_scope)
+                    state.retry_condition = condition
                     if state.error_classification != USAGE_LIMITED_CLASSIFICATION:
                         state.error_classification = USAGE_LIMITED_CLASSIFICATION
                         events.append(
                             ErrorEvent(
                                 message=f"subagent model error: {_redact_and_clip(sub_text)}",
                                 classification=USAGE_LIMITED_CLASSIFICATION,
+                                retry_condition=condition,
                             )
                         )
                 elif _CREDIT_EXHAUSTED_TEXT.search(sub_text):
                     state.credit_exhausted = True
+                    condition = credit_exhausted_condition(
+                        _redact_and_clip(sub_text), state.provider_scope
+                    )
+                    if not state.usage_limited:
+                        state.retry_condition = condition
                     if (
                         not state.usage_limited
                         and state.error_classification != CREDIT_EXHAUSTED_CLASSIFICATION
@@ -609,6 +667,7 @@ def _translate_user(
                             ErrorEvent(
                                 message=f"subagent model error: {_redact_and_clip(sub_text)}",
                                 classification=CREDIT_EXHAUSTED_CLASSIFICATION,
+                                retry_condition=condition,
                             )
                         )
         tool = state.pending_actions.pop(block.tool_use_id, None)
@@ -675,7 +734,8 @@ def _restore_provider_error(state: TurnState) -> list[OutboundEvent]:
     """Re-emit a latched provider refusal when a later error replaced it.
 
     The worker keeps the classification of the last ErrorEvent, so a latched
-    refusal must be the last one before the Final. Usage outranks credit.
+    refusal must be the last one before the Final. Usage outranks credit. The
+    re-emitted frame carries the latched RetryCondition (#5426).
     """
 
     if state.usage_limited:
@@ -693,6 +753,7 @@ def _restore_provider_error(state: TurnState) -> list[OutboundEvent]:
         ErrorEvent(
             message=message,
             classification=classification,
+            retry_condition=state.retry_condition,
         )
     ]
 
@@ -701,18 +762,21 @@ def _translate_result(
     message: ResultMessage,
     state: TurnState,
 ) -> list[OutboundEvent]:
+    state.provider_result_empty = not message.result
     subtype = message.subtype or ""
     if message.is_error or subtype.startswith("error"):
         text = message.result or "run failed"
         events: list[OutboundEvent] = []
         if _is_usage_limited(subtype, text):
             state.usage_limited = True
+            state.retry_condition = usage_limited_condition(state.provider_scope)
             if state.error_classification != USAGE_LIMITED_CLASSIFICATION:
                 state.error_classification = USAGE_LIMITED_CLASSIFICATION
                 events.append(
                     ErrorEvent(
                         message=_redact_and_clip(text),
                         classification=USAGE_LIMITED_CLASSIFICATION,
+                        retry_condition=state.retry_condition,
                     )
                 )
         elif state.error_classification is None:
@@ -721,6 +785,12 @@ def _translate_result(
             mapped = known or map_error_classification(raw)
             if known is not None:
                 state.error_classification = known
+            elif message.api_error_status is not None:
+                # The provider answered with an HTTP error, even when no
+                # assistant message carried an error and the subtype reads
+                # success: a real failure, never the runner's own halt, so the
+                # approval override must not relabel it (ADR 0296).
+                state.error_classification = mapped
             events.append(
                 ErrorEvent(
                     message=text if mapped == raw or known else f"{text}: {raw}",

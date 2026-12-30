@@ -18,10 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from curie_mail_adapter.adapter import MailAdapter
-from curie_mail_adapter.agentmail import AgentMailClient
-from curie_mail_adapter.config import MailAdapterConfig
-from curie_mail_adapter.egress import make_server
+from curie_channel_gateway.mail.adapter import MailAdapter
+from curie_channel_gateway.mail.agentmail import AgentMailClient
+from curie_channel_gateway.mail.config import MailAdapterConfig
+from curie_channel_gateway.mail.egress import make_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -102,7 +102,7 @@ def make_config(
             "channel_token": CHANNEL_TOKEN,
             "egress_secret": EGRESS_SECRET,
             "ingress_enabled": True,
-            "poll_interval_seconds": 0.05,
+            "poll_interval_seconds": 0.02,
             "ingress_retry_delay_seconds": 0.01,
             "port": 0,
             "allowed_senders": (ALLOWED_SENDER,),
@@ -138,7 +138,7 @@ def serve_egress() -> Iterator[Callable[[MailAdapter], str]]:
         server = make_server(instance, 0)
         server.daemon_threads = True
         threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+            target=server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True
         ).start()
         servers.append(server)
         return f"http://127.0.0.1:{server.server_address[1]}"

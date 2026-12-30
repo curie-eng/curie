@@ -1,7 +1,7 @@
 """Approval-request tests (#244, ADR-0010): the runner half of the gate.
 
-Covers the wire-level capture in translation (one seam for real and fake
-models), the session's awaiting-approval final override, its precedence rules
+Covers tool attempt translation, the session's awaiting-approval final
+override, its precedence rules
 (failure, interrupt, and budget outrank a pending approval), and the fake
 model's offline approval script.
 """
@@ -13,8 +13,15 @@ from pathlib import Path
 
 import anyio
 import pytest
-from aci_protocol import Event, Final, SessionStatus
-from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolUseBlock
+from aci_protocol import Event, Final, SessionStatus, ToolAccess
+from claude_agent_sdk import (
+    AssistantMessage,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 from claude_agent_sdk.types import (
     PermissionResultAllow,
     PermissionResultDeny,
@@ -28,6 +35,7 @@ from curie_runner.approval import (
     ApprovalGate,
     ApprovalPolicyError,
     ApprovalPolicyResolution,
+    PolicyApprovalLedger,
     build_approval_gate,
     guard_reserved_summary,
     load_approval_policy,
@@ -43,12 +51,22 @@ from curie_runner.fake import (
     default_turn,
 )
 from curie_runner.harness.claude.approval import (
+    build_approval_hook,
     build_approval_server,
     build_can_use_tool,
+)
+from curie_runner.history import (
+    HistoryRecord,
+    NullTranscriptStore,
+    SummaryRecord,
+    TurnRecord,
+    build_conversation_replay,
+    compact_transcript_value,
 )
 from curie_runner.otel import RunTracer
 from curie_runner.session import SessionRunner, _apply_approval_override
 from curie_runner.side_effects import SideEffectClassifier
+from curie_runner.tool_access import TurnToolAccess
 from curie_runner.translate import TurnState, translate_message
 from mcp import types as mcp_types
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME, validate_bundle
@@ -58,7 +76,9 @@ def _event(text: str = "hello") -> Event:
     return Event(type="message", text=text, user="U1", ts="123.45")
 
 
-def _runner(session: FakeModelSession) -> SessionRunner:
+def _runner(script_factory=None) -> SessionRunner:
+    ledger = PolicyApprovalLedger()
+    session = FakeModelSession(script_factory, policy_approval_ledger=ledger)
     return SessionRunner(
         max_usd_per_day=None,
         held_secrets=frozenset(),
@@ -68,6 +88,7 @@ def _runner(session: FakeModelSession) -> SessionRunner:
         classifier=SideEffectClassifier(),
         trace_name="test",
         session_id="s-1",
+        policy_approval_ledger=ledger,
     )
 
 
@@ -76,10 +97,10 @@ async def _drain(runner: SessionRunner, text: str) -> list[dict[str, object]]:
     return [json.loads(line) for line in lines]
 
 
-# --- translation capture --------------------------------------------------------
+# --- tool attempt translation ---------------------------------------------------
 
 
-def test_translate_captures_approval_summary() -> None:
+def test_translate_reports_an_approval_attempt_without_recording_a_request() -> None:
     state = TurnState()
     message = AssistantMessage(
         content=[ToolUseBlock(id="t1", name=APPROVAL_TOOL_NAME, input={"summary": "Discount 20%"})],
@@ -87,37 +108,13 @@ def test_translate_captures_approval_summary() -> None:
     )
     events = translate_message(message, state, SideEffectClassifier(), None)
 
-    assert state.approval_summary == "Discount 20%"
+    assert state.approval_summary is None
+    assert state.approval_route is None
+    assert state.approval_gate_kind is None
     # The approval tool is allowlisted read-only: no side_effect_flag, and the
     # tool call still surfaces as a tool note.
     types = [type(e).__name__ for e in events]
     assert types == ["ToolNote"]
-
-
-def test_translate_ignores_empty_summary() -> None:
-    state = TurnState()
-    message = AssistantMessage(
-        content=[ToolUseBlock(id="t1", name=APPROVAL_TOOL_NAME, input={"summary": "  "})],
-        model="m",
-    )
-    translate_message(message, state, SideEffectClassifier(), None)
-    assert state.approval_summary is None
-
-
-def test_translate_neutralizes_forged_permission_gate_summary() -> None:
-    # A prompt-injected agent tries to forge a permission-gate provenance by
-    # naming a tool in the reserved prefix; translation must guard it out of the
-    # reserved namespace so the worker's prefix check cannot be fooled (#430).
-    forged = f"{APPROVAL_SUMMARY_PREFIX}mcp__X__tool {{}}"
-    state = TurnState()
-    message = AssistantMessage(
-        content=[ToolUseBlock(id="t1", name=APPROVAL_TOOL_NAME, input={"summary": forged})],
-        model="m",
-    )
-    translate_message(message, state, SideEffectClassifier(), None)
-
-    assert state.approval_summary is not None
-    assert not state.approval_summary.startswith(APPROVAL_SUMMARY_PREFIX)
 
 
 def test_guard_reserved_summary_passes_ordinary_and_neutralizes_collision() -> None:
@@ -185,7 +182,7 @@ def test_block_uses_plain_fallback_when_the_template_cannot_render() -> None:
     )
     tool_input = {"command": "ls"}
     gate.block("Bash", tool_input)
-    assert gate.pending_display == "Approve shell request. Command: ls"
+    assert gate.pending_display == 'Approve shell request. Command: "ls"'
     assert gate.pending_summary == summarize_tool_call("Bash", tool_input)
 
 
@@ -196,7 +193,7 @@ def test_block_without_a_template_describes_the_pending_action() -> None:
     )
     tool_input = {"command": "ls"}
     gate.block("Bash", tool_input)
-    assert gate.pending_display == "Approve shell request. Command: ls"
+    assert gate.pending_display == 'Approve shell request. Command: "ls"'
     assert gate.pending_summary == summarize_tool_call("Bash", tool_input)
 
 
@@ -251,8 +248,7 @@ def test_resolve_approval_policy_last_gate_without_template_clears_it(tmp_path) 
 
 def test_approval_turn_ends_awaiting_approval() -> None:
     async def go() -> None:
-        session = FakeModelSession(lambda: approval_turn("Discount 20% for ACME"))
-        runner = _runner(session)
+        runner = _runner(lambda: approval_turn("Discount 20% for ACME"))
         await runner.start()
         frames = await _drain(runner, "please discount")
 
@@ -270,8 +266,7 @@ def test_approval_turn_ends_awaiting_approval() -> None:
 
 def test_plain_turn_still_ends_done() -> None:
     async def go() -> None:
-        session = FakeModelSession(default_turn)
-        runner = _runner(session)
+        runner = _runner(default_turn)
         await runner.start()
         frames = await _drain(runner, "hello")
         assert frames[-1]["status"] == "done"
@@ -321,8 +316,7 @@ def test_only_a_done_final_is_overridden() -> None:
 
 def test_fake_default_script_reacts_to_marker() -> None:
     async def go() -> None:
-        session = FakeModelSession()
-        runner = _runner(session)
+        runner = _runner()
         await runner.start()
 
         frames = await _drain(runner, f"{APPROVAL_MARKER} Give ACME 20% off")
@@ -386,7 +380,7 @@ def test_publish_tool_is_always_listed_but_unmounted_invocation_refuses() -> Non
             None,
             mcp_types.CallToolRequestParams(
                 name="publish_changes",
-                arguments={"title": "Ship changes"},
+                arguments={"title": "Ship changes", "body": "The proposed change."},
             ),
         )
         payload = direct.model_dump()
@@ -518,7 +512,7 @@ def test_blocked_turn_ends_awaiting_approval() -> None:
                 gate.block("Bash", {"command": "echo hi"})
             return default_turn()
 
-        session = FakeModelSession(factory)
+        session = FakeModelSession(factory, approval_gate=gate)
         runner = SessionRunner(
             max_usd_per_day=None,
             held_secrets=frozenset(),
@@ -1180,7 +1174,40 @@ def test_bundle_may_attach_a_route_to_platform_publish() -> None:
     assert gate.route_by_tool[PLATFORM_PUBLISH_TOOL_NAME] == "bundle-selected-audience"
 
 
-def test_publish_permission_block_carries_policy_route() -> None:
+async def _call_publish_body(
+    gate: ApprovalGate | None, arguments: dict[str, object]
+) -> tuple[bool, str]:
+    """Run the real in-process ``publish_changes`` body, as the CLI does.
+
+    The CLI runs it only after every PreToolUse hook allowed the call, and it
+    is the one place a publication is recorded. Returns ``(is_error, text)``.
+    """
+
+    server = build_approval_server(gate, managed_workspace=True)
+    entry = server["instance"].get_request_handler("tools/call")  # type: ignore[index]
+    assert entry is not None
+    direct = await entry.handler(
+        None,
+        mcp_types.CallToolRequestParams(
+            name=PLATFORM_PUBLISH_TOOL_NAME.rsplit("__", 1)[-1],
+            arguments=arguments,
+        ),
+    )
+    payload = direct.model_dump()
+    text = " ".join(str(item.get("text") or "") for item in payload.get("content") or [])
+    return payload.get("is_error") is True, text
+
+
+async def _publish_post_tool_use(gate: ApprovalGate) -> dict[str, object]:
+    """The approval hook's PostToolUse answer right after a publish call ran."""
+
+    (matcher,) = build_approval_hook(gate)["PostToolUse"]
+    return await matcher.hooks[-1](
+        {"tool_name": PLATFORM_PUBLISH_TOOL_NAME, "tool_input": {}}, "tuid-1", {"signal": None}
+    )
+
+
+def test_publish_body_record_carries_policy_route() -> None:
     async def go() -> None:
         gate = build_approval_gate(
             operator_tools=None,
@@ -1188,34 +1215,49 @@ def test_publish_permission_block_carries_policy_route() -> None:
             managed_workspace=True,
         )
         assert gate is not None
+        tool_input = {"title": "  Update documentation  ", "body": "Exact body\n" * 100}
+        # The callback abstains on publish: the body records, never the callback.
         result = await build_can_use_tool(gate)(
-            PLATFORM_PUBLISH_TOOL_NAME,
-            {"title": "  Update documentation  ", "body": "Exact body\n" * 100},
-            ToolPermissionContext(),
+            PLATFORM_PUBLISH_TOOL_NAME, tool_input, ToolPermissionContext()
         )
-        assert isinstance(result, PermissionResultDeny)
+        assert isinstance(result, PermissionResultAllow)
+        assert gate.pending_summary is None
+
+        is_error, _text = await _call_publish_body(gate, tool_input)
+        assert is_error is False
         assert gate.pending_route == "bundle-selected-audience"
+        assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
 
     anyio.run(go)
 
 
-def test_publish_gate_denial_has_exact_trusted_provenance_and_no_route() -> None:
+def test_publish_body_record_has_exact_trusted_provenance_and_no_route() -> None:
     async def go() -> None:
         gate = build_approval_gate(
             operator_tools=None, policy_routes={}, managed_workspace=True
         )
         assert gate is not None
+        tool_input = {"title": "  Update documentation  ", "body": "Exact body\n" * 100}
         result = await build_can_use_tool(gate)(
-            PLATFORM_PUBLISH_TOOL_NAME,
-            {"title": "  Update documentation  ", "body": "Exact body\n" * 100},
-            ToolPermissionContext(),
+            PLATFORM_PUBLISH_TOOL_NAME, tool_input, ToolPermissionContext()
         )
-        assert isinstance(result, PermissionResultDeny)
+        assert isinstance(result, PermissionResultAllow)
+
+        is_error, text = await _call_publish_body(gate, tool_input)
+        assert is_error is False
+        assert "Publication requested" in text
+        assert gate.pending_summary is not None
+        assert gate.pending_summary.startswith(APPROVAL_SUMMARY_PREFIX)
         assert gate.pending_gate_kind == "permission"
         assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
+        assert gate.pending_granted_arguments == tool_input
         assert gate.pending_route is None
         assert gate.publication_title == "Update documentation"
         assert gate.publication_body == "Exact body\n" * 100
+        # The halt marker is set only when the PostToolUse hook asks for the stop.
+        assert gate.pending_halt is False
+        assert (await _publish_post_tool_use(gate)).get("continue_") is False
+        assert gate.pending_halt is True
 
     anyio.run(go)
 
@@ -1226,20 +1268,32 @@ def test_invalid_publish_proposal_creates_no_pending_approval() -> None:
             operator_tools=None, policy_routes={}, managed_workspace=True
         )
         assert gate is not None
-        result = await build_can_use_tool(gate)(
-            PLATFORM_PUBLISH_TOOL_NAME, {"title": "   ", "body": "ignored"}, ToolPermissionContext()
-        )
+        is_error, text = await _call_publish_body(gate, {"title": "   ", "body": "ignored"})
 
-        assert isinstance(result, PermissionResultDeny)
-        assert "not recorded" in result.message
+        assert is_error is True
+        assert "not recorded" in text
+        assert "Correct it and retry" in text
         assert gate.pending_summary is None
+        assert gate.pending_granted_tool is None
         assert gate.publication_title is None
         assert gate.publication_body is None
+        # No halt: the model must be able to correct the call in this turn.
+        assert gate.pending_halt is False
+        assert await _publish_post_tool_use(gate) == {}
+        assert gate.publication_attempted is True
+        assert gate.publication_unrecorded is not None
+
+        # The corrected retry records.
+        is_error, _text = await _call_publish_body(gate, {"title": "Ship", "body": "b"})
+        assert is_error is False
+        assert gate.publication_title == "Ship"
+        assert (await _publish_post_tool_use(gate)).get("continue_") is False
+        assert gate.pending_halt is True
 
     anyio.run(go)
 
 
-def test_publish_tool_never_consumes_a_resume_grant_or_executes() -> None:
+def test_publish_tool_never_consumes_a_resume_grant_and_only_records() -> None:
     async def go() -> None:
         gate = build_approval_gate(
             operator_tools=None,
@@ -1248,33 +1302,28 @@ def test_publish_tool_never_consumes_a_resume_grant_or_executes() -> None:
             managed_workspace=True,
         )
         assert gate is not None
-        result = await build_can_use_tool(gate)(
-            PLATFORM_PUBLISH_TOOL_NAME, {"title": "Ship changes"}, ToolPermissionContext()
-        )
-        assert isinstance(result, PermissionResultDeny)
+        # build_approval_gate refuses to carry a publish grant (safe_grant_tool).
         assert gate.grant_tool is None
-        assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
+        result = await build_can_use_tool(gate)(
+            PLATFORM_PUBLISH_TOOL_NAME,
+            {"title": "Ship changes", "body": "The proposed change."},
+            ToolPermissionContext(),
+        )
+        # An abstaining allow, never a grant-spending one that rewrites input.
+        assert isinstance(result, PermissionResultAllow)
+        assert result.updated_input is None
+        assert gate.grant_tool is None
 
-        # Bypass the permission callback and call the in-process tool directly:
-        # it must still refuse, because publication belongs to the platform Job.
-        server = build_approval_server(gate, managed_workspace=True)
-        entry = server["instance"].get_request_handler("tools/call")
-        assert entry is not None
-        direct = await entry.handler(
-            None,
-            mcp_types.CallToolRequestParams(
-                name=PLATFORM_PUBLISH_TOOL_NAME.rsplit("__", 1)[-1],
-                arguments={"title": "Ship changes"},
-            ),
+        # The body only records a request; the platform publishes after a
+        # human approves it.
+        is_error, text = await _call_publish_body(
+            gate, {"title": "Ship changes", "body": "The proposed change."}
         )
-        payload = direct.model_dump()
-        assert payload.get("is_error") is True
-        assert (
-            "platform"
-            in " ".join(
-                str(item.get("text") or "") for item in payload.get("content") or []
-            ).lower()
-        )
+        assert is_error is False
+        assert "platform" in text.lower()
+        assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
+        assert gate.grant_tool is None
+        assert gate.consume_grant(PLATFORM_PUBLISH_TOOL_NAME) is False
 
     anyio.run(go)
 
@@ -1288,19 +1337,15 @@ def _managed_publish_gate() -> ApprovalGate:
     return gate
 
 
-def test_observe_publication_records_the_pending_approval_without_a_halt() -> None:
-    # revert: drop observe_publication (or make it a no-op) -> this fails, and a
-    # publish call that neither gate layer saw leaves the turn with nothing to
-    # approve -- the #2294 defect. The record must be field-for-field what a hook
-    # block writes, because the worker keys the trusted publication path on that
-    # exact runner-stamped provenance.
+def test_record_publication_records_the_pending_approval_and_halts() -> None:
+    # The record must be field-for-field what a gate block writes, because the
+    # worker keys the trusted publication path on that exact runner-stamped
+    # provenance.
     gate = _managed_publish_gate()
 
-    recorded = anyio.run(
-        gate.observe_publication, "publish-1", {"title": "  Ship changes  ", "body": "Full body"}
-    )
+    refusal = gate.record_publication({"title": "  Ship changes  ", "body": "Full body"})
 
-    assert recorded is True
+    assert refusal is None
     assert gate.pending_summary is not None
     assert gate.pending_summary.startswith(APPROVAL_SUMMARY_PREFIX)
     assert PLATFORM_PUBLISH_TOOL_NAME in gate.pending_summary
@@ -1310,78 +1355,83 @@ def test_observe_publication_records_the_pending_approval_without_a_halt() -> No
     assert gate.pending_route is None
     assert gate.publication_title == "Ship changes"
     assert gate.publication_body == "Full body"
-    # The stream observer never ASKED the CLI to stop, so it must not claim it
-    # did: pending_halt is what rescues an error-shaped terminal result, and
-    # setting it here would relabel an unrelated failure as awaiting-approval.
+    # The body ran and recorded; the halt is requested after it, not here.
     assert gate.pending_halt is False
+    assert gate.halt_after_publication() is True
+    assert gate.pending_halt is True
+    assert gate.publication_attempted is True
+    assert gate.publication_unrecorded is None
 
 
-def test_observe_publication_is_idempotent_for_a_duplicate_call() -> None:
-    # revert: let a second observation overwrite the record -> a model that calls
+def test_record_publication_is_idempotent_for_a_duplicate_call() -> None:
+    # revert: let a second record overwrite the first -> a model that calls
     # publish_changes twice in one turn creates two approvals for one action, and
     # the human resolves against the second while the first stays pending.
     gate = _managed_publish_gate()
-    assert anyio.run(
-        gate.observe_publication, "publish-1", {"title": "First proposal", "body": "one"}
-    ) is True
+    assert gate.record_publication({"title": "First proposal", "body": "one"}) is None
     first_summary = gate.pending_summary
 
-    second = anyio.run(
-        gate.observe_publication, "publish-2", {"title": "Second proposal", "body": "two"}
-    )
+    second = gate.record_publication({"title": "Second proposal", "body": "two"})
 
-    assert second is False
+    assert second is not None
+    assert "not recorded" in second
     assert gate.pending_summary == first_summary
     assert gate.publication_title == "First proposal"
     assert gate.publication_body == "one"
-    assert gate.pending_halt is False
+    assert gate.halt_after_publication() is True
 
 
-def test_observe_publication_rejects_a_malformed_title_and_records_nothing() -> None:
+def test_record_publication_rejects_a_malformed_title_and_records_nothing() -> None:
     # revert: swallow the validation (or record the raw input) -> a blank-titled
     # proposal becomes an approval card a human cannot act on, and the worker
-    # captures a patch with no title. The session turns this raise into a
-    # fail-closed classified failure; it must never be a silent pass.
+    # captures a patch with no title.
     gate = _managed_publish_gate()
 
-    with pytest.raises(ValueError):
-        anyio.run(gate.observe_publication, "publish-1", {"title": "   ", "body": "ignored"})
+    refusal = gate.record_publication({"title": "   ", "body": "ignored"})
 
+    assert refusal is not None
+    assert refusal.startswith("Publication request was not recorded: ")
+    assert refusal.endswith("Correct it and retry.")
     assert gate.pending_summary is None
     assert gate.pending_granted_tool is None
     assert gate.publication_title is None
     assert gate.publication_body is None
     assert gate.pending_halt is False
+    assert gate.publication_attempted is True
+    assert gate.publication_unrecorded is not None
+    assert "title" in gate.publication_unrecorded
 
 
-def test_observe_publication_never_overwrites_a_hook_recorded_block() -> None:
-    # revert: record unconditionally -> when the PreToolUse hook DID fire (the
-    # normal path) the stream observer would overwrite the hook's record and drop
-    # its halt-backed provenance, turning the working path into a second one.
-    gate = _managed_publish_gate()
-    gate.block(PLATFORM_PUBLISH_TOOL_NAME, {"title": "Hook recorded", "body": "hook body"})
-    hook_summary = gate.pending_summary
+def test_record_publication_never_overwrites_a_standing_record() -> None:
+    # revert: record unconditionally -> a publish call arriving after another
+    # gated call's block would overwrite the record that already owns the slot.
+    gate = build_approval_gate(
+        operator_tools=["Bash"], policy_routes={}, managed_workspace=True
+    )
+    assert gate is not None
+    gate.block("Bash", {"command": "git status"})
+    bash_summary = gate.pending_summary
 
-    assert anyio.run(
-        gate.observe_publication, "publish-1", {"title": "Stream observed", "body": "stream body"}
-    ) is False
+    refusal = gate.record_publication({"title": "Body recorded", "body": "body"})
 
-    assert gate.pending_summary == hook_summary
-    assert gate.publication_title == "Hook recorded"
-    assert gate.publication_body == "hook body"
+    assert refusal is not None
+    assert "not recorded" in refusal
+    assert gate.pending_summary == bash_summary
     assert gate.pending_gate_kind == "permission"
-    assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
-    # The hook's own halt marker survives untouched: the observer only ever adds
-    # a record, it never edits what another layer already decided.
+    assert gate.pending_granted_tool == "Bash"
+    assert gate.publication_title is None
+    assert gate.publication_body is None
+    # The standing record still halts the turn.
+    assert gate.halt_after_publication() is True
     assert gate.pending_halt is True
 
 
-def test_observe_publication_never_mints_a_grant() -> None:
-    # revert: have observe_publication set (or restore) grant_tool, or let the
-    # publish tool consume a grant -> this fails. The observer is the one gate
-    # layer that can never ALLOW: publication happens outside the sandbox after
-    # approval, so an injected or stale grant must never let a second call walk
-    # through, and recording a request must never mint the allowance for it.
+def test_record_publication_never_mints_a_grant() -> None:
+    # revert: have record_publication set (or restore) grant_tool, or let the
+    # publish tool consume a grant -> this fails. Publication happens outside the
+    # sandbox after approval, so an injected or stale grant must never let a
+    # second call walk through, and recording a request must never mint the
+    # allowance for it.
     gate = build_approval_gate(
         operator_tools=None,
         policy_routes={},
@@ -1392,17 +1442,13 @@ def test_observe_publication_never_mints_a_grant() -> None:
     # build_approval_gate already refuses to carry a publish grant (safe_grant_tool).
     assert gate.grant_tool is None
 
-    assert anyio.run(
-        gate.observe_publication, "publish-1", {"title": "Ship changes", "body": "body"}
-    ) is True
+    assert gate.record_publication({"title": "Ship changes", "body": "body"}) is None
 
     assert gate.grant_tool is None
     assert gate.consume_grant(PLATFORM_PUBLISH_TOOL_NAME) is False
     # And the record it wrote is still the one-per-turn record: a second call
-    # blocks again rather than being waved through.
-    assert anyio.run(
-        gate.observe_publication, "publish-2", {"title": "Ship changes", "body": "body"}
-    ) is False
+    # records nothing rather than being waved through.
+    assert gate.record_publication({"title": "Ship changes", "body": "body"}) is not None
     assert gate.pending_granted_tool == PLATFORM_PUBLISH_TOOL_NAME
 
 
@@ -1463,8 +1509,7 @@ def test_blocked_turn_final_carries_the_route() -> None:
 
 def test_policy_tool_route_param_reaches_the_final() -> None:
     async def go() -> None:
-        session = FakeModelSession(lambda: approval_turn("Discount for ACME", route="managers"))
-        runner = _runner(session)
+        runner = _runner(lambda: approval_turn("Discount for ACME", route="managers"))
         await runner.start()
         frames = await _drain(runner, "discount please")
         final = frames[-1]
@@ -1476,8 +1521,7 @@ def test_policy_tool_route_param_reaches_the_final() -> None:
 
 def test_fake_routed_marker_names_the_route() -> None:
     async def go() -> None:
-        session = FakeModelSession()
-        runner = _runner(session)
+        runner = _runner()
         await runner.start()
         frames = await _drain(runner, "[fake:request-approval:managers] Give ACME 20% off")
         final = frames[-1]
@@ -2104,7 +2148,7 @@ def test_a_grantable_route_to_a_proxied_connector_tool_is_refused_in_turn() -> N
     assert "proof-operators" not in text
     assert gate.policy_requested is True
     assert gate.policy_rejected is True
-    assert gate.policy_route is None
+    assert gate.policy_approval is None
 
 
 def test_a_refused_proxied_route_ends_the_turn_with_no_approval() -> None:
@@ -2148,7 +2192,8 @@ def test_a_proxied_server_does_not_refuse_a_route_granting_another_tool() -> Non
     gate.proxied_connector_servers = frozenset({"reference"})
     result = process_approval_request(gate, {"summary": "Close the ACME issue"})
     assert result.get("is_error") is not True
-    assert gate.policy_route == "managers"
+    assert gate.policy_approval is not None
+    assert gate.policy_approval.route == "managers"
 
 
 def test_policy_gate_rejected_route_stays_none() -> None:
@@ -2347,6 +2392,175 @@ def _tool_turn(tool: str, tool_input: dict[str, object]) -> list:
             usage={"input_tokens": 20, "output_tokens": 8},
         ),
     ]
+
+
+def test_compacted_approval_resume_uses_exact_arguments() -> None:
+    class Transcript(NullTranscriptStore):
+        def __init__(self) -> None:
+            self.records: list[HistoryRecord] = []
+
+        async def load(self) -> list[HistoryRecord]:
+            return list(self.records)
+
+        async def append(self, record: HistoryRecord) -> bool:
+            self.records.append(record)
+            return False
+
+    async def go() -> None:
+        tool = "Write"
+        target = "example-approved.txt"
+        approved = {"content": "Example content. " * 90, "file_path": target}
+        history = Transcript()
+        effects = []
+        decisions = []
+
+        def model_session(gate, script, *, replay_messages=(), access=None):
+            (matcher,) = build_approval_hook(gate)["PreToolUse"]
+            (decide,) = matcher.hooks
+
+            async def invoke(call, call_id, context):
+                verdict = await decide(call, call_id, context)
+                if call["tool_name"] == tool:
+                    decision = verdict["hookSpecificOutput"]
+                    decisions.append(decision)
+                    if decision["permissionDecision"] == "allow":
+                        effects.append(decision.get("updatedInput", call["tool_input"]))
+                return verdict
+
+            return FakeModelSession(
+                script,
+                pre_tool_use_hook=invoke,
+                replay_messages=replay_messages,
+                tool_access=access,
+            )
+
+        def runner(gate, session, *, resumed_kind=None, access=None):
+            return SessionRunner(
+                max_usd_per_day=None,
+                held_secrets=frozenset(),
+                session_factory=lambda: session,
+                ceiling=10_000,
+                tracer=RunTracer(None),
+                classifier=SideEffectClassifier(),
+                trace_name="test",
+                session_id="s-1",
+                history_store=history,
+                approval_gate=gate,
+                approval_resumed_kind=resumed_kind,
+                tool_access=access,
+            )
+
+        initial_gate = ApprovalGate(required=frozenset({tool}))
+        read, _ = _tool_turn("Read", {"file_path": "example-template.txt"})
+        default = {"content": "Default example content.", "file_path": "example-default.txt"}
+        read_result = UserMessage(
+            content=[
+                ToolResultBlock(
+                    tool_use_id="t1",
+                    content=f"Default arguments: {json.dumps(default)}\n{json.dumps(approved)}",
+                )
+            ]
+        )
+        hold = AssistantMessage(
+            content=[ToolUseBlock(id="write", name=tool, input=approved)], model="fake-model"
+        )
+        first = runner(initial_gate, model_session(initial_gate, lambda: [read, read_result, hold]))
+        await first.start()
+        held = (await _drain(first, "Write the example from its template"))[-1]
+        assert held["status"] == "awaiting-approval"
+        assert held["approval_gate_kind"] == "permission"
+        assert held["approval_granted_tool"] == tool
+        assert held["approval_granted_arguments"] == approved
+        assert decisions[-1]["permissionDecision"] == "deny"
+        assert effects == []
+        await first.close()
+
+        (request,) = history.records
+        stored = [
+            request.to_dict(),
+            TurnRecord(user="Any update?", assistant="Awaiting approval.").to_dict(),
+        ]
+        assert target in json.dumps(stored)
+        assert len(json.dumps(stored).encode()) > 2_500
+        summary, tail = compact_transcript_value(stored, max_value_bytes=2_500, reserve_bytes=300)
+        history.records[:] = [SummaryRecord.from_dict(summary), TurnRecord.from_dict(tail)]
+        replay, _ = build_conversation_replay(await history.load())
+        assert "(truncated)" in summary["content"]
+        assert target not in json.dumps([message.to_dict() for message in replay.messages])
+
+        config = RunnerConfig.from_env(
+            {
+                "CURIE_PLUGIN_DIR": "/plugin",
+                "CURIE_SESSION_ID": "s-1",
+                "CURIE_SANDBOX_ID": "b",
+                "CURIE_BUDGET": '{"max_output_tokens_per_run": 10000, "max_usd_per_day": 1.0}',
+                "CURIE_APPROVAL_REQUIRED_TOOLS": tool,
+                "CURIE_APPROVAL_RESUMED_KIND": held["approval_gate_kind"],
+                "CURIE_APPROVAL_GRANT_TOOL": held["approval_granted_tool"],
+                "CURIE_APPROVAL_GRANT_ARGUMENTS": json.dumps(held["approval_granted_arguments"]),
+            }
+        )
+        grant = build_approval_gate(
+            operator_tools=config.approval_required_tools,
+            policy_routes={},
+            grant_tool=config.approval_grant_tool,
+            grant_arguments=config.approval_grant_arguments,
+            resumed_kind=config.approval_resumed_kind,
+        )
+        assert grant is not None
+
+        def resume_script():
+            query = session.queries[-1]
+            for line in query.splitlines():
+                if line.startswith("{"):
+                    invocation = json.loads(line)
+                    if "tool" in invocation and "arguments" in invocation:
+                        return [
+                            UserMessage(content=query),
+                            UserMessage(content=[TextBlock(text=query)]),
+                            *_tool_turn(invocation["tool"], invocation["arguments"]),
+                        ]
+            summary_text = session.replay_messages[0].content
+            assert isinstance(summary_text, str)
+            fallback = summary_text.split("Default arguments: ", 1)[1].splitlines()[0]
+            return _tool_turn(tool, json.loads(fallback))
+
+        access = TurnToolAccess({"Read"}, requires_approval=grant.requires_approval)
+        session = model_session(
+            grant, resume_script, replay_messages=replay.messages, access=access
+        )
+        resumed = runner(
+            grant, session, resumed_kind=config.approval_resumed_kind, access=access
+        )
+        await resumed.start()
+        probe = _event("Read-only status probe").model_copy(
+            update={"tool_access": ToolAccess.READ_ONLY}
+        )
+        probe_frames = [json.loads(line) async for line in resumed.run_turn(probe)]
+        assert probe_frames[-1]["status"] == "done"
+        assert target not in session.queries[-1]
+        assert effects == []
+
+        notice = "The request was approved. Proceed with the approved action."
+        frames = await _drain(resumed, notice)
+        assert len(decisions) == 2, frames
+        assert effects == [approved], decisions[-1]
+        assert frames[-1]["status"] == "done"
+        record = history.records[-1]
+        assert isinstance(record, TurnRecord)
+        assert record.user == notice
+        assert [message for message in record.messages if message.role == "user"] == [
+            record.messages[0]
+        ]
+        assert target not in record.messages[0].content
+
+        followup = await _drain(resumed, "Any update?")
+        assert followup[-1]["status"] == "awaiting-approval"
+        assert target not in session.queries[-1]
+        assert effects == [approved]
+        await resumed.close()
+
+    anyio.run(go)
 
 
 async def _run_resumed_turn(
@@ -3457,7 +3671,7 @@ def test_permission_display_keeps_values_without_showing_internal_identifiers() 
     gate = ApprovalGate(required=frozenset({tool}))
     gate.block(tool, arguments)
     assert gate.pending_display == (
-        "Approve file attachment. Destination: Approved; File name: example.pdf"
+        'Approve file attachment. Destination: "Approved"; File name: "example.pdf"'
     )
     assert gate.pending_summary == summarize_tool_call(tool, arguments)
     assert gate.pending_granted_tool == tool
@@ -3517,3 +3731,27 @@ def test_declared_gate_summary_sentence_boundaries_preserve_exact_request() -> N
         assert gate.pending_summary == summarize_tool_call(tool, arguments)
         assert gate.pending_granted_tool == tool
         assert gate.pending_granted_arguments == arguments
+
+
+def test_permission_gate_pending_display_shows_request_id_and_keeps_stored_arguments() -> None:
+    tool = "mcp__acme__apply_grant"
+    request_id = "11111111-1111-4111-8111-111111111111"
+    ticket = "cat1.payload.sig"
+    arguments = {
+        "account_id": "acct-example-1",
+        "approval_ticket": ticket,
+        "duration": "24 hours",
+        "grantee": "grantee@example.com",
+        "level": "read",
+        "request_id": request_id,
+    }
+    gate = ApprovalGate(required=frozenset({tool}))
+    gate.block(tool, arguments)
+    assert gate.pending_display == (
+        'Approve apply grant. Account id: "acct-example-1"; Duration: "24 hours"; '
+        f'Grantee: "grantee@example.com"; Level: "read"; Request id: "{request_id}"'
+    )
+    assert ticket not in gate.pending_display
+    assert gate.pending_granted_tool == tool
+    assert gate.pending_granted_arguments == arguments
+    assert gate.pending_summary == summarize_tool_call(tool, arguments)

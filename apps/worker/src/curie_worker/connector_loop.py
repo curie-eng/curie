@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 import uuid
 from dataclasses import dataclass
@@ -56,6 +57,7 @@ from .connector_agent import (
     reconcile_agent,
 )
 from .connector_apply import ConnectorClient
+from .connector_proxy_identity import ProxyIdentitySpec
 
 if TYPE_CHECKING:
     from .connector_probe import ProbeTrigger
@@ -136,23 +138,74 @@ class HttpManifestSource:
         namespace: str,
         app_name: str,
         timeout: float = 30.0,
+        client: httpx.Client | None = None,
     ) -> None:
         self._base = api_base_url.rstrip("/")
         self._headers = {"X-API-Key": api_key} if api_key else {}
         self._params = {"release": release, "namespace": namespace, "app_name": app_name}
         self._timeout = timeout
+        self._client: httpx.Client | None = client
+        self._owns_client = client is None
+        self._client_lock = threading.Lock()
+
+    def _http(self) -> httpx.Client:
+        client = self._client
+        if client is not None:
+            return client
+        with self._client_lock:
+            if self._client is None:
+                self._client = httpx.Client(timeout=self._timeout)
+            return self._client
+
+    def close(self) -> None:
+        with self._client_lock:
+            client = self._client
+            if client is not None and self._owns_client:
+                self._client = None
+                client.close()
 
     def rendered(self, *, agent_id: str, version_id: str) -> RenderedConnectors:
         url = f"{self._base}/agents/{agent_id}/versions/{version_id}/connectors"
-        with httpx.Client(timeout=self._timeout) as client:
-            response = client.get(url, params=self._params, headers=self._headers)
+        response = self._http().get(url, params=self._params, headers=self._headers)
         response.raise_for_status()
         body: dict[str, Any] = response.json()
         return RenderedConnectors(
             manifests=list(body.get("manifests") or []),
             owned_secret_name=str(body.get("owned_secret_name") or ""),
             owned_secret_keys=list(body.get("owned_secret_keys") or []),
+            proxy_identities=[
+                ProxyIdentitySpec.from_api(item)
+                for item in (body.get("proxy_identities") or [])
+            ],
         )
+
+    def register_peer_credential(
+        self, *, agent_id: str, connector: str, credential_sha256: str
+    ) -> None:
+        url = f"{self._base}/agents/{agent_id}/connectors/{connector}/peer-credential"
+        response = self._http().put(
+            url, json={"credential_sha256": credential_sha256}, headers=self._headers
+        )
+        response.raise_for_status()
+
+    def register_proxy_public_key(
+        self,
+        *,
+        agent_id: str,
+        connector: str,
+        key_generation: int,
+        proxy_public_key: str,
+    ) -> None:
+        url = f"{self._base}/agents/{agent_id}/connectors/{connector}/proxy-key"
+        response = self._http().put(
+            url,
+            json={
+                "key_generation": key_generation,
+                "proxy_public_key": proxy_public_key,
+            },
+            headers=self._headers,
+        )
+        response.raise_for_status()
 
 
 class _ObservingClient:

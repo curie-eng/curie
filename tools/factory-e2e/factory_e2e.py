@@ -35,10 +35,10 @@ comment must name the exact pull request URL. A failure comment must state
 `Could not complete:` followed by a reason.
 
 `revision --issue-file <file> [--revision-file <file>]` waits for that run to
-open a pull request and post its final issue comment, posts an ordinary PR
-comment (it must be ignored), then a mention comment, and judges that the
-mention adds a second request to the same WorkItem that pushes a new commit to
-the same pull request and gets one linked App reply. `cancel-waiting` installs
+open a pull request and post its final issue comment, posts one plain PR
+conversation comment (no mention), and judges that it adds exactly one request
+to the same WorkItem that pushes one new commit to the same pull request and
+gets one linked App reply. `cancel-waiting` installs
 with a sandbox pod quota of 0 so
 the request waits on capacity, removes the label, and judges a direct
 `cancelled` with cause `issue_cancelled`. `cancel-running [--issue-file]`
@@ -128,8 +128,8 @@ log shows a TLS verification failure.
 
 `repo-runner` (repo_runner.py) installs the operator's three repository
 bindings, two with runners and one without, in its own namespace under release
-`factory-tools` on the cluster named by an explicit --context (for example
-k8-scratch). A local scripted Messages endpoint requests the image tool
+`factory-tools` on the cluster named by an explicit --context <context>.
+A local scripted Messages endpoint requests the image tool
 manifest on each of seven turns: X and Y on their runners, the unconfigured
 repository on the agent image, Y refused with workspace.selection_conflict on
 X's thread, X after a runner change on that thread, and both refusal faults on
@@ -148,6 +148,52 @@ non-opted control, the runner upgrade, required checks green on the first
 head, a two-service Compose project built and reached on the run's daemon, and
 the skill rung of the e2e ladder against a runner image built there. It needs
 no credentials or cluster contact.
+
+`curie dev factory-e2e run --scenario docker --context <context>` (docker_driver.py)
+collects that envelope live on the cluster the explicit context names (or
+CURIE_FACTORY_KUBE_CONTEXT); there is no default. CURIE_LOCAL_STUB_HOST is the
+routable IPv4 the GitHub stub and the scripted model bind; any model credential or
+model route in the environment, `--model-base-url`, `--candidate-images build` and a
+`--candidate` other than the worktree HEAD are refused. It owns fd-docker-<nonce>
+(namespace and release), fd-docker-d-<nonce> and fd-docker-c-<nonce>, labelled
+owner=factory-tools, and builds every image from the HEAD snapshot into a run-owned
+registry container. The production catalog rebuild always builds linux/amd64 and
+linux/arm64, so the run creates its own docker-container buildx builder
+fd-builder-<nonce> on the default engine and removes it at teardown; that engine's
+host needs linux/arm64 emulation (binfmt). Phases: install as daemon_lifecycle.py
+does, two concurrent Docker runs whose turns run the probe, compose and skill-rung
+collectors, the lifecycle scenarios, an upgrade through `curie cluster upgrade` that
+rebuilds a catalog repository's runner and a turn on the custom repository, CI from
+the stub, then teardown proved object by object. It exits 0 only when
+docker_scenario.py's judge finds nothing and teardown is verified. Live use is the
+w2 waypoint and acceptance.
+
+`live-github-chain` (live_github_chain.py, judged by live_github_chain_judge.py, #5808)
+runs the whole GitHub product flow on the preflight's install: questions on
+ticket A, a plain answer, a submitted review that revises the pull request and
+becomes a proposed rule after the merge, a reader refused and the writer
+accepting it, ticket B carrying the rule over a conflicting personal
+instruction, its removal before ticket C, and the retired triage path. Before
+any lock or kubectl call it checks that every blocker of #5808 has a closing
+pull request merged into next whose merge commit is in the candidate, and it
+needs CURIE_FACTORY_READER_ACCOUNT_ID (the numeric id of a public account other
+than the actor). It opens its own tickets, so no seed issue is labelled. It
+installs a disposable Dex for two OIDC principals, links them to the actor and
+the reader, and writes evidence and logs only through the judge's sanitizer.
+`--stop-after links` stops after the session probe and the links, before any
+ticket exists, so it needs no model key and makes no model request; the full
+run needs CURIE_FACTORY_MODEL_API_KEY. `--live-chain-attempt N` (1 or 2) records
+which of the at most two attempts this is. Both flags are refused for any
+other scenario.
+
+`one-ticket --forge jira_cloud --answer-file <file> [--issue-file <file>]`
+(one_ticket_live.py, #5793) runs the one-ticket flow on a real Jira Cloud site
+with a real model: the labeller opens and labels the ticket, the factory asks,
+the driver posts the plain answer only once the question ending has settled,
+and the answered run's pull request is merged. It judges each beat against its
+bound, the Jira status id before and after, at most two requests and the
+factory's own usage total, and writes evidence and logs only through its
+anonymizer. `--answer-file` is required and refused for any other scenario.
 
 The App, fixture repository, mention author and model credentials come only
 from operator files or environment variables; nothing here names a real one.
@@ -260,6 +306,32 @@ CANDIDATE_SEARCH_DEPTH = 30
 # How often --hold checks that the install is still usable.
 HOLD_TICK_SECONDS = 60
 LOCK_DIR = Path.home() / ".cache" / "curie-factory-e2e"
+MAINTENANCE_CONTROLS = {
+    "active": (),
+    "recovery": (),
+    "late": (
+        "repair",
+        "later-publication",
+        "failed-repair",
+        "no-ci",
+        "foreign-head",
+        "base-red",
+        "cancelled",
+        "closed",
+        "expiry",
+    ),
+    "conflict": (
+        "completed",
+        "active",
+        "human-before-push",
+        "protected",
+        "incompatible",
+        "exhausted",
+        "closed",
+        "recover-push-without-job",
+        "refuse-foreign-merge",
+    ),
+}
 FACTORY_AGENT = "factory-e2e"
 DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 REFERENCE_MODEL_DEFAULT = "anthropic/claude-sonnet-4.5"
@@ -325,6 +397,7 @@ TERMINUS_CAUSES = (
     "capacity_wait_expired",
     "execution_deadline",
     "issue_cancelled",
+    "issue_deleted",
     "owner_lost",
     "runner_escalated",
     "unclassified",
@@ -396,6 +469,14 @@ class PreflightFailed(Exception):
     """A live step did not produce the expected observation."""
 
 
+class InstallationPermissionMissing(PreflightFailed):
+    """The App installation lacks a permission the run needs; ``missing`` names each."""
+
+    def __init__(self, message: str, missing: Sequence[str]) -> None:
+        super().__init__(message)
+        self.missing = tuple(missing)
+
+
 # --------------------------------------------------------------------------
 # Scenario hooks. Each driver receives the live Preflight after its own
 # assertions pass and runs inside the same teardown. None means "not written
@@ -415,9 +496,13 @@ SCENARIOS: dict[str, ScenarioDriver | None] = {
     "github-loop": None,
     "tls-code-host": None,  # bound at the bottom from tls_code_host.py
     "repo-runner": None,  # bound at the bottom from repo_runner.py
+    "docker": None,  # bound at the bottom from docker_driver.py
+    "live-github-chain": None,  # bound at the bottom from live_github_chain.py
+    "one-ticket": None,  # bound at the bottom from one_ticket_live.py
 }
 SCENARIO_NAMES = tuple(SCENARIOS)
-WHOLE_FLOW_SCENARIOS = frozenset({"tls-code-host", "repo-runner"})
+LIVE_CHAIN_SCENARIO = "live-github-chain"
+WHOLE_FLOW_SCENARIOS = frozenset({"tls-code-host", "repo-runner", "docker"})
 
 
 def resolve_scenario(name: str) -> ScenarioDriver:
@@ -431,18 +516,65 @@ def resolve_scenario(name: str) -> ScenarioDriver:
 
 
 # The loop scenarios and the forge each one fixes; None means `--forge` names it.
-LOOP_SCENARIOS: dict[str, str | None] = {"forge-loop": None, "github-loop": "github"}
+LOOP_SCENARIOS: dict[str, str | None] = {
+    "forge-loop": None,
+    "github-loop": "github",
+    "one-ticket": "jira_cloud",
+}
+ONE_TICKET_SCENARIO = "one-ticket"
+ONE_TICKET_ISSUE_FILE = Path(__file__).resolve().parent / "fixtures" / "one-ticket-jira-issue.md"
+
+
+# Scenarios that open every ticket they judge themselves.
+OWN_TICKET_SCENARIOS = frozenset({"evaluation", "live-github-chain"})
 
 
 def scenario_opens_seed_issue(name: str | None) -> bool:
-    """The preflight seed issue is for every mode except evaluation and the loops.
+    """The preflight seed issue is for every mode except the ones that open their own.
 
     Evaluation opens one issue per case itself. A seed issue would admit a
-    second, unjudged run beside the first case. A loop opens its ticket
-    through its forge driver.
+    second, unjudged run beside the first case. live-github-chain opens its own
+    tickets: a seed issue would start an unjudged paid run and add a pull
+    request before ticket A. A loop opens its ticket through its forge driver.
     """
 
-    return name != "evaluation" and name not in LOOP_SCENARIOS and name not in WHOLE_FLOW_SCENARIOS
+    return (
+        name not in OWN_TICKET_SCENARIOS
+        and name not in LOOP_SCENARIOS
+        and name not in WHOLE_FLOW_SCENARIOS
+    )
+
+
+ValuesTransform = Callable[[dict[str, Any]], dict[str, Any]]
+
+
+@dataclasses.dataclass(frozen=True)
+class ScenarioHooks:
+    """Optional calls a scenario adds around the shared preflight.
+
+    ``before_run`` is the first statement of ``Preflight.run``, before any tool
+    check, lock, kubectl or helm call. ``install_values`` runs after the
+    namespace exists and before the install; its transformer is applied to
+    every values build, so the install and each upgrade carry it. ``finish``
+    runs in ``main`` after the teardown and before the evidence is written;
+    False fails the run. ``ensure_label`` replaces the shared intake label
+    step. ``private_binary`` keeps the CLI binary's path out of the log and
+    the evidence (its version is still recorded), and the completion line
+    names the evidence file by its basename only.
+    """
+
+    before_run: Callable[[Preflight], None] | None = None
+    install_values: Callable[[Preflight], ValuesTransform] | None = None
+    finish: Callable[[Preflight, list[dict[str, Any]]], bool] | None = None
+    ensure_label: Callable[[Preflight], None] | None = None
+    private_binary: bool = False
+
+
+SCENARIO_HOOKS: dict[str, ScenarioHooks] = {}
+
+
+def scenario_hooks(name: str | None) -> ScenarioHooks:
+    return SCENARIO_HOOKS.get(name or "", ScenarioHooks())
 
 
 # --------------------------------------------------------------------------
@@ -545,8 +677,16 @@ _CI_READ_PERMISSIONS = (
 )
 
 
-def missing_ci_read_permissions(installation: Any) -> list[str]:
-    """Labels for Checks and Commit statuses reads the installation lacks."""
+# Scheduled repair dispatches the exact-head nightly, which needs Actions write.
+ACTIONS_WRITE_LABEL = "Actions: Read and write"
+
+
+def missing_ci_read_permissions(installation: Any, *, scheduled_repair: bool = False) -> list[str]:
+    """Labels for the CI permissions the installation lacks.
+
+    Checks and Commit statuses need at least read. With ``scheduled_repair``,
+    Actions must be write, because only write lets the nightly be dispatched.
+    """
 
     granted = installation.get("permissions") if isinstance(installation, dict) else None
     if not isinstance(granted, dict):
@@ -555,6 +695,8 @@ def missing_ci_read_permissions(installation: Any) -> list[str]:
     for key, label in _CI_READ_PERMISSIONS:
         if granted.get(key) not in ("read", "write"):
             missing.append(label)
+    if scheduled_repair and granted.get("actions") != "write":
+        missing.append(ACTIONS_WRITE_LABEL)
     return missing
 
 
@@ -1091,16 +1233,50 @@ def parse_issue_file(path: Path) -> tuple[str, str]:
     """The scenario ticket: first non-blank line is the title (a leading
     Markdown heading marker is dropped), the rest is the body. Both required."""
 
+    # The file is named by its basename only: this runs before any log filter
+    # is installed, and a caller's directory can name their environment.
     try:
         text = path.read_text()
     except OSError as exc:
-        raise ConfigError(f"cannot read the issue file {path}: {exc.strerror}") from None
+        raise ConfigError(f"cannot read the issue file {path.name}: {exc.strerror}") from None
     lines = text.strip().splitlines()
     title = lines[0].lstrip("#").strip() if lines else ""
     body = "\n".join(lines[1:]).strip()
     if not title or not body:
-        raise ConfigError(f"the issue file {path} needs a title line followed by a non-empty body")
+        raise ConfigError(
+            f"the issue file {path.name} needs a title line followed by a non-empty body"
+        )
     return title, body
+
+
+# A mention in plain text: `@name` at a word start, or Jira's `[~accountid:...]` form.
+_ANSWER_MENTION = re.compile(r"(?:^|[^\w.+-])@\w|\[~")
+
+
+def read_answer_file(path: Path | None) -> str:
+    """The one-ticket answer: the labeller's plain text, stripped, with no mention.
+
+    Refused before anything is installed: a missing flag, an unreadable or
+    empty file, or text that mentions anyone (the answer must start the next
+    request as a plain answer, not as a mention). Every message names the file
+    by its basename only: this runs before any log filter is installed.
+    """
+
+    if path is None:
+        raise ConfigError(
+            f"{ONE_TICKET_SCENARIO} needs --answer-file <file>: the labeller's plain answer"
+        )
+    try:
+        text = path.read_text().strip()
+    except OSError as exc:
+        raise ConfigError(f"cannot read the answer file {path.name}: {exc.strerror}") from None
+    if not text:
+        raise ConfigError(f"the answer file {path.name} is empty")
+    if _ANSWER_MENTION.search(text):
+        raise ConfigError(
+            f"the answer file {path.name} mentions someone; the answer must be plain text"
+        )
+    return text
 
 
 def validate_namespace(name: str) -> str:
@@ -1177,7 +1353,7 @@ def last_label_event_id(events: list[Any], label: str) -> int | None:
 
 
 def revision_request_id(repository_id: int, comment_id: int) -> uuid.UUID:
-    """The execution request id the api derives for a PR mention revision.
+    """The execution request id the api derives for a PR conversation comment revision.
 
     Mirrors UnverifiedFeedback.event_id in github_review_events.py and the
     request id _admit derives from it in github_factory_review.py.
@@ -1655,23 +1831,18 @@ def judge_cli_state(
 
 
 def judge_revision(obs: Mapping[str, Any]) -> list[str]:
-    """Every way a PR mention revision falls short. Empty means it passed. Pure."""
+    """Every way a plain PR comment revision falls short. Empty means it passed. Pure."""
 
     failures: list[str] = []
-    if obs.get("ordinary_delivery_api_status") != "factory_ignored":
+    if obs.get("comment_delivery_status_code") != 200:
+        failures.append(f"the comment delivery got HTTP {obs.get('comment_delivery_status_code')}")
+    if obs.get("comment_delivery_api_status") != "factory_admitted":
         failures.append(
-            "the ordinary PR comment was not ignored: api status "
-            f"{obs.get('ordinary_delivery_api_status')!r}"
+            f"the comment was not admitted: api status {obs.get('comment_delivery_api_status')!r}"
         )
-    if obs.get("ordinary_new_requests") != 0:
+    if obs.get("comment_new_requests") != 1:
         failures.append(
-            f"the ordinary PR comment created {obs.get('ordinary_new_requests')} request(s)"
-        )
-    if obs.get("mention_delivery_status_code") != 200:
-        failures.append(f"the mention delivery got HTTP {obs.get('mention_delivery_status_code')}")
-    if obs.get("mention_delivery_api_status") != "factory_admitted":
-        failures.append(
-            f"the mention was not admitted: api status {obs.get('mention_delivery_api_status')!r}"
+            f"the comment added {obs.get('comment_new_requests')} request(s), expected exactly 1"
         )
     if not obs.get("work_item_id") or obs.get("revision_request_work_item_id") != obs.get(
         "work_item_id"
@@ -1690,19 +1861,25 @@ def judge_revision(obs: Mapping[str, Any]) -> list[str]:
         failures.append(f"the pull request changed: #{before} before, #{after} after")
     if not obs.get("head_sha_after") or obs.get("head_sha_after") == obs.get("head_sha_before"):
         failures.append("the pull request head did not move")
-    if int(obs.get("commits_after") or 0) <= int(obs.get("commits_before") or 0):
-        failures.append("the pull request gained no commit")
+    gained = int(obs.get("commits_after") or 0) - int(obs.get("commits_before") or 0)
+    if gained != 1:
+        failures.append(f"the pull request gained {gained} commit(s), expected exactly 1")
     replies = list(obs.get("revision_replies") or [])
     if len(replies) != 1:
         failures.append(f"{len(replies)} App replies carry the revision marker, expected one")
-    elif not obs.get("mention_comment_url") or not re.search(
-        rf"(?m)^In response to {re.escape(str(obs['mention_comment_url']))}\s*$",
+    elif not obs.get("comment_url") or not re.search(
+        rf"(?m)^In response to {re.escape(str(obs['comment_url']))}\s*$",
         str(replies[0].get("body") or ""),
     ):
-        failures.append("the revision reply does not link the mention comment")
-    if obs.get("app_comments_after_ordinary") != 1:
+        failures.append("the revision reply does not link the plain comment")
+    if int(obs.get("revision_replies_on_other_pull_requests") or 0) != 0:
         failures.append(
-            f"{obs.get('app_comments_after_ordinary')} App comments followed the ordinary "
+            f"{obs.get('revision_replies_on_other_pull_requests')} revision reply(ies) landed "
+            "on another pull request"
+        )
+    if obs.get("app_comments_after_comment") != 1:
+        failures.append(
+            f"{obs.get('app_comments_after_comment')} App comments followed the plain "
             "comment, expected only the revision reply"
         )
     if obs.get("default_branch_moved"):
@@ -1795,6 +1972,23 @@ def judge_cancel_running(obs: Mapping[str, Any]) -> list[str]:
 
 def _now_iso() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+
+
+def jira_created_epoch(value: Any) -> float | None:
+    """A Jira ``created`` timestamp (``2026-11-20T08:15:30.123+0000``) as epoch seconds.
+
+    None when it cannot be parsed. Pure. Shared by the Jira Cloud forge driver
+    and the one-ticket live driver.
+    """
+
+    if not isinstance(value, str):
+        return None
+    for shape in ("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"):
+        try:
+            return dt.datetime.strptime(value, shape).timestamp()
+        except ValueError:
+            continue
+    return None
 
 
 def _parse_time(value: Any) -> dt.datetime | None:
@@ -1898,9 +2092,22 @@ class Teardown:
 # --------------------------------------------------------------------------
 
 
+# Filters every logged line and printed error passes through, in order. A
+# scenario that must not print raw identifiers installs its sanitizer here.
+LOG_FILTERS: list[Callable[[str], str]] = []
+
+
+def filtered(text: str) -> str:
+    for apply in LOG_FILTERS:
+        text = apply(text)
+    return text
+
+
 def log(message: str) -> None:
     print(
-        f"[factory-e2e {dt.datetime.now(dt.UTC):%H:%M:%S}] {message}", file=sys.stderr, flush=True
+        f"[factory-e2e {dt.datetime.now(dt.UTC):%H:%M:%S}] {filtered(message)}",
+        file=sys.stderr,
+        flush=True,
     )
 
 
@@ -1912,7 +2119,10 @@ def run(argv: list[str], *, check: bool = True, input_text: str | None = None) -
     return result.stdout
 
 
-def resolve_curie_binary(binary: str) -> tuple[str, str]:
+def resolve_curie_binary(binary: str, *, show_path: bool = True) -> tuple[str, str]:
+    """The resolved binary and its version; ``show_path`` False never prints the path."""
+
+    named = repr(binary) if show_path else "(path withheld)"
     try:
         if os.path.dirname(binary):
             path = Path(binary)
@@ -1920,10 +2130,11 @@ def resolve_curie_binary(binary: str) -> tuple[str, str]:
         else:
             resolved = shutil.which(binary)
         if resolved is None:
-            raise ConfigError(f"CURIE_BIN {binary!r} cannot be resolved to an executable")
+            raise ConfigError(f"CURIE_BIN {named} cannot be resolved to an executable")
         curie_bin = str(Path(resolved).resolve())
     except (OSError, RuntimeError):
-        raise ConfigError(f"CURIE_BIN {binary!r} cannot be resolved to an executable") from None
+        raise ConfigError(f"CURIE_BIN {named} cannot be resolved to an executable") from None
+    shown = repr(curie_bin) if show_path else "(path withheld)"
     try:
         result = subprocess.run(
             [curie_bin, "--version"],
@@ -1933,14 +2144,15 @@ def resolve_curie_binary(binary: str) -> tuple[str, str]:
             timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired, UnicodeError):
-        raise ConfigError(f"CURIE_BIN {curie_bin!r} could not run --version") from None
+        raise ConfigError(f"CURIE_BIN {shown} could not run --version") from None
     if result.returncode:
-        raise ConfigError(f"CURIE_BIN {curie_bin!r} failed --version (exit {result.returncode})")
+        raise ConfigError(f"CURIE_BIN {shown} failed --version (exit {result.returncode})")
     lines = result.stdout.splitlines()
     version = lines[0] if lines else ""
     if not version.strip():
-        raise ConfigError(f"CURIE_BIN {curie_bin!r} did not report a version")
-    print(f"factory-e2e: curie binary {curie_bin} ({version})", file=sys.stderr, flush=True)
+        raise ConfigError(f"CURIE_BIN {shown} did not report a version")
+    where = f"{curie_bin} " if show_path else ""
+    print(f"factory-e2e: curie binary {where}({version})", file=sys.stderr, flush=True)
     return curie_bin, version
 
 
@@ -2125,6 +2337,9 @@ class Preflight:
         self.issue_spec = issue_spec
         self.scenario_name = scenario_name
         self.revision_text = revision_text
+        if scenario_name == "revision" and revision_text:
+            # Refuse before any cluster or GitHub work, not at the post.
+            plain_comment_text(revision_text)
         self.expect = expect
         self.expect_causes = frozenset(expect_causes)
         self.expect_reasons = tuple(expect_reasons)
@@ -2180,6 +2395,16 @@ class Preflight:
         self._issue_token_minted = 0.0
         self._fixture_restore_pushed = False
         self._loop_driver: ForgeDriver | None = None
+        # Scenario hook state: the install values transformer, the evidence
+        # serializer (None writes plain JSON) and the scenario's CLI options.
+        self.values_transform: ValuesTransform | None = None
+        self.evidence_serializer: Callable[[dict[str, Any]], str] | None = None
+        self.scenario_options: dict[str, Any] = {}
+        # True once the serializer refused the evidence: main fails the run.
+        self.evidence_refused = False
+        # The bundle directory the last deploy_bundle uploaded (the private
+        # copy build_runner_layer returns, or the source bundle).
+        self.deployed_bundle: Path | None = None
 
     # --- small wrappers -------------------------------------------------
 
@@ -2273,7 +2498,12 @@ class Preflight:
             )
         self.step("candidate images published", tag=tag)
 
-    def check_app(self) -> None:
+    def check_app(self, *, scheduled_repair: bool = False) -> None:
+        """Check the App installation and the actor before any admission.
+
+        ``scheduled_repair`` also requires Actions: Read and write, which the
+        scheduled repair needs to dispatch the exact-head nightly.
+        """
         status, installation = self.as_app(
             "GET", f"/app/installations/{self.config.installation_id}"
         )
@@ -2282,14 +2512,20 @@ class Preflight:
                 f"the App JWT could not read installation {self.config.installation_id} "
                 f"(HTTP {status}); check CURIE_FACTORY_APP_ID and the private key"
             )
-        missing = missing_ci_read_permissions(installation)
+        missing = missing_ci_read_permissions(installation, scheduled_repair=scheduled_repair)
         if missing:
             named = " and ".join(missing)
-            raise PreflightFailed(
+            reads = [label for label in missing if label != ACTIONS_WRITE_LABEL]
+            steps = []
+            if reads:
+                steps.append("set the missing permission to Read")
+            if ACTIONS_WRITE_LABEL in missing:
+                steps.append("set Actions to Read and write")
+            raise InstallationPermissionMissing(
                 f"the GitHub App installation is missing {named}. "
-                "On the GitHub App, open Permissions and events, set the missing "
-                "permission to Read, save, then accept the permission update on "
-                "the installation."
+                f"On the GitHub App, open Permissions and events, {' and '.join(steps)}, "
+                "save, then accept the permission update on the installation.",
+                missing,
             )
         status, body = self.as_actor("GET", f"/repos/{self.config.repo}")
         if status != 200 or not isinstance(body, dict):
@@ -2781,6 +3017,8 @@ class Preflight:
             forge=self.install_forge,
         )
         values["priorityClasses"] = priority_class_values(config.priority_classes, self.release)
+        if self.values_transform is not None:
+            values = self.values_transform(values)
         return values
 
     def install(
@@ -2808,18 +3046,31 @@ class Preflight:
                 ).strip()
             ):
                 self.created_crds.append(match.group(1))
-                # Created here, already carrying the owner label, so no crash
-                # can leave an unmarked CRD; helm skips a CRD that exists.
-                labelled = self.kubectl(
-                    "label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "yaml"
+                labelled = json.loads(
+                    self.kubectl("label", "--local", "-f", str(manifest), OWNER_LABEL, "-o", "json")
                 )
+                labelled["metadata"].setdefault("annotations", {})[RUN_ANNOTATION] = self.run_id
                 run(
                     ["kubectl", "--context", self.config.kube_context, "create", "-f", "-"],
-                    input_text=labelled,
+                    input_text=json.dumps(labelled),
                 )
         # Helm skips existing CRDs and applies their custom resources at once,
-        # so each one must be served before the install starts.
+        # so each one must be served before the install starts. A fresh CRD is
+        # served with status.conditions: null until the naming controller
+        # writes status.acceptedNames and NamesAccepted in one status update,
+        # and kubectl --for=condition exits on that null instead of waiting
+        # (#5128). acceptedNames.plural is "" until that same update, so a
+        # jsonpath wait on it keeps waiting through the null state: await the
+        # accepted plural first, then the Established condition. The plural is
+        # the CRD name up to its first dot, the same correction as the chart
+        # CI script (#5125).
         for crd in self.created_crds:
+            self.kubectl(
+                "wait",
+                f"--for=jsonpath={{.status.acceptedNames.plural}}={crd.split('.', 1)[0]}",
+                f"crd/{crd}",
+                "--timeout=120s",
+            )
             self.kubectl("wait", "--for=condition=Established", f"crd/{crd}", "--timeout=120s")
         if self.uses_github_app:
             key_file = str(self.config.private_key_file)
@@ -2886,20 +3137,24 @@ class Preflight:
         )
 
     def egress_cidrs(self) -> list[str]:
-        """Model egress for the sandbox: OpenRouter, with a real model. GitHub
-        is forge egress, reached through factory.sandboxEgress (#4397)."""
+        """Model provider egress; GitHub uses factory.sandboxEgress (#4397)."""
 
         return self.model_provider_cidrs()
 
     def model_provider_cidrs(self) -> list[str]:
-        """OpenRouter's current IPv4 addresses with a real model, else none."""
+        """Resolve the model provider's current IPv4 addresses, or none for a fake model."""
 
         if not self.config.model_api_key:
             return []
+        host = (
+            "api.anthropic.com"
+            if self.config.model_api_key.startswith("sk-ant-")
+            else OPENROUTER_HOST
+        )
         try:
-            infos = socket.getaddrinfo(OPENROUTER_HOST, 443, socket.AF_INET, socket.SOCK_STREAM)
+            infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
         except OSError as exc:
-            raise PreflightFailed(f"could not resolve {OPENROUTER_HOST}: {exc}") from None
+            raise PreflightFailed(f"could not resolve {host}: {exc}") from None
         return [f"{address}/32" for address in sorted({str(info[4][0]) for info in infos})]
 
     def port_forward(self) -> None:
@@ -2947,7 +3202,11 @@ class Preflight:
         self.worker_token = base64.b64decode(data["internalWorkerToken"]).decode()
         self.step("api reachable")
 
-    def bind_agent(self, *, github_token: bool = True) -> None:
+    def bind_agent(self, *, github_token: bool = True, bundle: bool = True) -> None:
+        """Bind the factory agent to the fixture repository and, unless
+        ``bundle`` is False, deploy the default bundle onto it. A case that
+        starts no execution needs only the binding."""
+
         status, body = self.api(
             "POST",
             "/agents",
@@ -2974,7 +3233,8 @@ class Preflight:
                 f"setting the agent execution deadline failed (HTTP {status}): {patched}"
             )
         self.step("factory agent execution deadline set", seconds=EXECUTION_BOUND_SECONDS)
-        self.deploy_bundle(github_token=github_token)
+        if bundle:
+            self.deploy_bundle(github_token=github_token)
 
     def _write_kubeconfig(self) -> Path:
         result = subprocess.run(
@@ -3029,7 +3289,7 @@ class Preflight:
         return token
 
     def _curie(self, args: list[str], env: Mapping[str, str], secrets: list[str | None]) -> None:
-        # --context is an option of `curie cluster`, so it follows that word.
+        # `--context` is an option of `curie cluster`, so it follows that word.
         argv = [self.config.curie_bin, args[0], "--context", self.config.kube_context, *args[1:]]
         result = subprocess.run(
             argv, capture_output=True, text=True, env={**os.environ, **env}, check=False
@@ -3096,6 +3356,7 @@ class Preflight:
 
         assert self.chart_dir is not None, "install() extracts the chart first"
         bundle = self.build_runner_layer(self.config.bundle_dir)
+        self.deployed_bundle = bundle
         manifest = json.loads((bundle / ".claude-plugin" / "plugin.json").read_text())
         kubeconfig = self._write_kubeconfig()
         token = self._issue_read_token() if github_token else ""
@@ -3170,6 +3431,14 @@ class Preflight:
             bundle=f"{manifest.get('name')}@{manifest.get('version')}",
             publication_policy="auto",
         )
+        if self.config.model_base_url:
+            reviewer = os.environ.get("CURIE_FACTORY_REVIEWER_MODEL") or "claude-opus-5-5"
+            self._curie(
+                ["cluster", "overrides", FACTORY_AGENT, "--reviewer-model", reviewer, *common],
+                env,
+                secrets,
+            )
+            self.step("factory reviewer model set", reviewer_model=reviewer)
 
     def tunnel(self) -> None:
         if self._tunnel_proc is not None:
@@ -3320,11 +3589,15 @@ class Preflight:
             raise PreflightFailed("the fixture repository did not read back as reset") from None
         return {"closed": closed, "branches_deleted": deleted, "verified_clean": True}
 
-    def ensure_label(self) -> None:
+    def ensure_label(self, *, on_create: Callable[[], None] | None = None) -> None:
+        """Create the intake label when it is missing; ``on_create`` runs just before."""
+
         repo = f"/repos/{self.config.repo}"
         name = urllib.parse.quote(self.config.label, safe="")
         status, _ = self.as_actor("GET", f"{repo}/labels/{name}")
         if status == 404:
+            if on_create is not None:
+                on_create()
             status, _ = self.as_actor(
                 "POST", f"{repo}/labels", {"name": self.config.label, "color": "5319e7"}
             )
@@ -3775,6 +4048,9 @@ class Preflight:
         return self._loop_driver
 
     def run(self, scenario: ScenarioDriver | None) -> None:
+        hooks = scenario_hooks(self.scenario_name)
+        if hooks.before_run is not None:
+            hooks.before_run(self)
         if scenario is not None and self.scenario_name in WHOLE_FLOW_SCENARIOS:
             # Each whole-flow driver owns setup and observation in this teardown.
             self.evidence["scenario"] = scenario(self)
@@ -3797,6 +4073,8 @@ class Preflight:
             self.build_candidate_images()
         self.sweep_stale_namespaces()
         self.create_namespace()
+        if hooks.install_values is not None:
+            self.values_transform = hooks.install_values(self)
         self.install()
         self.port_forward()
         if setup is None:
@@ -3811,7 +4089,10 @@ class Preflight:
         for name, step in driver.teardowns() if driver is not None else ():
             self.teardown.push(name, step)
         if github:
-            self.ensure_label()
+            if hooks.ensure_label is not None:
+                hooks.ensure_label(self)
+            else:
+                self.ensure_label()
             self.tunnel()
             self.point_card_at_tunnel()
             self.repoint_webhook()
@@ -3842,7 +4123,7 @@ class Preflight:
     def model_usage(self) -> float | None:
         """OpenRouter's cumulative USD usage for the model key, or None."""
 
-        if not self.config.model_api_key:
+        if not self.config.model_api_key or not self.config.model_api_key.startswith("sk-or-"):
             return None
         try:
             status, body = http_json(
@@ -4067,10 +4348,24 @@ class Preflight:
 
     def write_evidence(self) -> None:
         self.evidence_path.parent.mkdir(parents=True, exist_ok=True)
+        if self.evidence_serializer is None:
+            text = json.dumps(self.evidence, indent=2, default=str) + "\n"
+        else:
+            try:
+                text = self.evidence_serializer(self.evidence)
+            except ValueError as exc:
+                # The serializer refused (a raw identifier it could not
+                # replace); write only that it refused, never the evidence.
+                refusal = {
+                    "schema": self.evidence.get("schema"),
+                    "result": "failed",
+                    "error": f"evidence refused by the scenario serializer: {exc}",
+                }
+                text = json.dumps(refusal, indent=2) + "\n"
+                self.evidence_refused = True
         fd = os.open(self.evidence_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as handle:
-            json.dump(self.evidence, handle, indent=2, default=str)
-            handle.write("\n")
+            handle.write(text)
 
 
 # --------------------------------------------------------------------------
@@ -4635,7 +4930,6 @@ SCENARIOS["issue-to-pr"] = issue_to_pr
 # Scenarios: revision, cancel-waiting, cancel-running
 # --------------------------------------------------------------------------
 
-REVISION_QUIET_SECONDS = 60
 CANCEL_QUIET_SECONDS = 180
 CANCEL_SETTLE_SECONDS = 600
 WAITING_HOLD_SECONDS = 300
@@ -4665,6 +4959,31 @@ def revision_comment_text(text: str | None, mention: str) -> str:
 
     body = (text or DEFAULT_REVISION_TEXT).strip()
     return body if f"@{mention}" in body else f"@{mention} {body}"
+
+
+# Any @login token, as mentions_login in apps/api/src/curie_api/github_factory_events.py
+# bounds one: an address inside a word (ops@example.com) is not a mention.
+_ANY_MENTION = re.compile(r"(?<![A-Za-z0-9-])@[A-Za-z0-9][A-Za-z0-9-]*")
+
+
+def plain_comment_text(text: str | None) -> str:
+    """The plain comment body: the operator text, not addressed to anyone.
+
+    Refuses text that mentions any login. A mention of the factory (its
+    configured mention, its App slug, or an alias the driver cannot see when
+    the App is configured from the environment alone) would pass against a
+    mention-required factory and prove nothing. Pure.
+    """
+
+    body = (text or DEFAULT_REVISION_TEXT).strip()
+    found = _ANY_MENTION.search(body)
+    if found is not None:
+        raise ConfigError(
+            f"the revision text mentions {found.group(0)}; the revision scenario must prove "
+            "that a plain comment (no mention) starts a revision, so remove the mention "
+            "from the revision file"
+        )
+    return body
 
 
 def _timeline(obs: dict[str, Any], event: str, **facts: Any) -> None:
@@ -4755,8 +5074,8 @@ def _new_obs(p: Preflight) -> dict[str, Any]:
 
 
 def revision(p: Preflight) -> dict[str, Any]:
-    """The labelled run opens a PR; an ordinary PR comment is ignored; a
-    mention revises the same PR under the same WorkItem."""
+    """The labelled run opens a PR; one plain PR comment revises the same PR
+    under the same WorkItem."""
 
     obs = _new_obs(p)
     work_item_id = obs["work_item_id"]
@@ -4828,37 +5147,22 @@ def revision(p: Preflight) -> dict[str, Any]:
     )
     requests_before = len(detail.get("requests") or [])
 
-    # An ordinary comment on the owned PR: ignored, no request, no reply.
+    # One plain comment on the owned PR: one revision request on the same WorkItem.
     since = time.time()
-    ordinary = p.post_pr_comment(
-        pr_number, "Noting for the record: the change reads fine so far. No action needed."
+    comment = p.post_pr_comment(
+        pr_number, plain_comment_text(p.revision_text)
     )
-    obs["ordinary_comment_id"] = ordinary.get("id")
-    obs["ordinary_comment_created_at"] = ordinary.get("created_at")
-    _timeline(obs, "ordinary comment posted", comment_id=ordinary.get("id"))
-    delivery = _await_comment_delivery(p, int(ordinary["id"]), since)
-    obs["ordinary_delivery_id"] = delivery.get("guid")
-    obs["ordinary_delivery_status_code"] = delivery.get("status_code")
-    obs["ordinary_delivery_api_status"] = delivery_api_status(delivery)
-    _timeline(obs, "ordinary comment delivered", api_status=obs["ordinary_delivery_api_status"])
-    log(f"revision: quiet window {REVISION_QUIET_SECONDS}s after the ordinary comment")
-    time.sleep(REVISION_QUIET_SECONDS)
-    quiet = p.work_item_detail(work_item_id) or {}
-    obs["ordinary_new_requests"] = len(quiet.get("requests") or []) - requests_before
-
-    # The mention: one revision request on the same WorkItem.
-    since = time.time()
-    mention = p.post_pr_comment(pr_number, revision_comment_text(p.revision_text, p.config.mention))
-    mention_id = int(mention["id"])
-    obs["mention_comment_id"] = mention_id
-    obs["mention_comment_url"] = mention.get("html_url")
-    _timeline(obs, "mention posted", comment_id=mention_id)
-    delivery = _await_comment_delivery(p, mention_id, since)
-    obs["mention_delivery_id"] = delivery.get("guid")
-    obs["mention_delivery_status_code"] = delivery.get("status_code")
-    obs["mention_delivery_api_status"] = delivery_api_status(delivery)
-    _timeline(obs, "mention delivered", api_status=obs["mention_delivery_api_status"])
-    revision_id = str(revision_request_id(p.repository_id, mention_id))
+    comment_id = int(comment["id"])
+    obs["comment_id"] = comment_id
+    obs["comment_url"] = comment.get("html_url")
+    obs["comment_created_at"] = comment.get("created_at")
+    _timeline(obs, "plain comment posted", comment_id=comment_id)
+    delivery = _await_comment_delivery(p, comment_id, since)
+    obs["comment_delivery_id"] = delivery.get("guid")
+    obs["comment_delivery_status_code"] = delivery.get("status_code")
+    obs["comment_delivery_api_status"] = delivery_api_status(delivery)
+    _timeline(obs, "plain comment delivered", api_status=obs["comment_delivery_api_status"])
+    revision_id = str(revision_request_id(p.repository_id, comment_id))
     obs["revision_request_id"] = revision_id
     try:
         request = _wait(
@@ -4897,6 +5201,7 @@ def revision(p: Preflight) -> dict[str, Any]:
     obs["pr_number_after"] = pr_after.get("number") if pr_after else None
     obs["work_item_state_after"] = detail.get("state")
     obs["request_statuses"] = _ordered_statuses(detail)
+    obs["comment_new_requests"] = len(detail.get("requests") or []) - requests_before
     obs["publication"] = detail.get("publication")
     obs["head_sha_after"], obs["commits_after"] = p.pr_head(pr_number)
     obs["pull_request_numbers"] = _scenario_pr_numbers(p)
@@ -4907,13 +5212,16 @@ def revision(p: Preflight) -> dict[str, Any]:
     obs["revision_replies"] = [
         {**r, "body": record_agent_text(r["body"], known)[0]} for r in replies
     ]
-    ordinary_at = _parse_time(obs.get("ordinary_comment_created_at"))
-    obs["app_comments_after_ordinary"] = sum(
+    obs["revision_replies_on_other_pull_requests"] = sum(
+        len(replies_on(number)) for number in obs["pull_request_numbers"] if number != pr_number
+    )
+    comment_at = _parse_time(obs.get("comment_created_at"))
+    obs["app_comments_after_comment"] = sum(
         1
         for c in pr_comments
         if _app_authored(c, p.config.mention, p.config.app_id)
-        and ordinary_at is not None
-        and (_parse_time(c.get("created_at")) or ordinary_at) >= ordinary_at
+        and comment_at is not None
+        and (_parse_time(c.get("created_at")) or comment_at) >= comment_at
     )
     obs["default_branch_moved"] = p.default_branch_head() != p.head_before
     _timeline(obs, "revision ended", terminal=terminal, head_sha=obs["head_sha_after"])
@@ -6110,7 +6418,8 @@ def loop_forge(scenario: str, requested: str | None) -> str | None:
 
     if scenario not in LOOP_SCENARIOS:
         if requested is not None:
-            raise ConfigError(f"--forge applies only to {' and '.join(LOOP_SCENARIOS)}")
+            *rest, last = LOOP_SCENARIOS
+            raise ConfigError(f"--forge applies only to {', '.join(rest)} and {last}")
         return None
     fixed = LOOP_SCENARIOS[scenario]
     if fixed is not None and requested not in (None, fixed):
@@ -6575,10 +6884,14 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         parents=[common],
         help="preflight, then one scenario driver",
         description=(
-            "repo-runner: needs an explicit --context (a throwaway cluster such as "
-            "k8-scratch), release factory-tools, local scripted model. Set "
+            "repo-runner: needs an explicit --context <context> for a throwaway cluster, "
+            "release factory-tools, local scripted model. Set "
             "CURIE_FACTORY_REPO_RUNNER_PLAN (three chart bindings and seven turns) and "
-            "CURIE_LOCAL_STUB_HOST."
+            "CURIE_LOCAL_STUB_HOST. docker: run --scenario docker --context <context> with "
+            "CURIE_LOCAL_STUB_HOST and no model credential; builds the worktree HEAD into a "
+            "run-owned registry, needs linux/arm64 emulation on the Docker engine host (the "
+            "catalog rebuild builds both platforms), and exits 0 only when the docker judge "
+            "passes and teardown is verified."
         ),
     )
     scenario.add_argument("--scenario", required=True, choices=tuple(SCENARIOS))
@@ -6592,8 +6905,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--forge",
         choices=tuple(FORGES),
         help=(
-            "forge-loop (required) and github-loop (github only): the forge entry under "
-            "tools/factory-e2e/forges/ whose driver the loop observes through"
+            "forge-loop (required), github-loop (github only) and one-ticket (jira_cloud "
+            "only): the forge entry under tools/factory-e2e/forges/ whose driver the loop "
+            "observes through"
         ),
     )
     scenario.add_argument(
@@ -6607,9 +6921,18 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         "--issue-file",
         type=Path,
         help=(
-            "issue-to-pr, revision (required), cancel-running and quiesce (optional): "
-            "Markdown "
+            "issue-to-pr, revision (required), cancel-running, quiesce, the loops and "
+            "one-ticket (optional; one-ticket defaults to "
+            "tools/factory-e2e/fixtures/one-ticket-jira-issue.md): Markdown "
             "ticket, first line the title, the rest the body"
+        ),
+    )
+    scenario.add_argument(
+        "--answer-file",
+        type=Path,
+        help=(
+            "one-ticket (required): the labeller's plain answer to the factory's question, "
+            "posted on the Jira issue once the question ending has settled; no mention"
         ),
     )
     scenario.add_argument(
@@ -6619,6 +6942,25 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "revision, forge-loop and github-loop: the mention or review text (default: a small "
             "follow-up change)"
         ),
+    )
+    scenario.add_argument(
+        "--stop-after",
+        choices=("links",),
+        help=(
+            "live-github-chain: stop after the session probe and the code host links, before "
+            "any ticket exists, so no model request is possible"
+        ),
+    )
+    scenario.add_argument(
+        "--live-chain-attempt",
+        type=int,
+        choices=(1, 2),
+        help="live-github-chain: which of the at most two attempts this run is (default 1)",
+    )
+    scenario.add_argument(
+        "--non-metered",
+        action="store_true",
+        help="live-github-chain: record USD usage as unknown for a non-metered model proxy",
     )
     scenario.add_argument(
         "--expect",
@@ -6639,9 +6981,44 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         default=[],
         help="issue-to-pr: a case-insensitive regex the agent's stated reason must match",
     )
+    maintenance = sub.add_parser(
+        "maintenance",
+        help="run PR maintenance against a disposable candidate install",
+        description="Set CURIE_C4_CANDIDATE_CLI to the compiled candidate binary and "
+        "CURIE_C4_CANDIDATE_IMAGES to a pullable image template containing {component}. "
+        "Use --context <context> or CURIE_FACTORY_KUBE_CONTEXT to name a disposable cluster. "
+        "The driver creates and removes a fresh namespace and Helm release.",
+    )
+    maintenance.add_argument("--case", required=True, choices=MAINTENANCE_CONTROLS)
+    maintenance.add_argument("--context", help="explicit throwaway Kubernetes context")
+    maintenance.add_argument(
+        "--control",
+        action="append",
+        help="select a control for late CI or conflict; repeat to select several. "
+        "Omit to run all controls for the case (late CI expiry takes 24h).",
+    )
     scripted = sub.add_parser(
         "scripted",
         help="kind-rung factory scenario with the GitHub stub and a scripted model",
+    )
+    scripted.add_argument(
+        "--scenario",
+        choices=(
+            "publication",
+            "facts",
+            "jira-one-ticket",
+            "learned-rules",
+            "slack-steering",
+            "slack-voice",
+        ),
+        required=True,
+        help=(
+            "run issue-to-PR (with the one-ticket flow and the Slack progress card on the "
+            "same install), admission facts, the one-ticket flow on a Jira-tracked ticket "
+            "(the Jira stub as tracker), or the learned rule chain over three tickets "
+            "(--transcript names the ticket A file; its -b and -c siblings sit beside it), "
+            "or Slack guidance on one pull request through text or a confirmed local voice clip"
+        ),
     )
     scripted.add_argument(
         "--transcript",
@@ -6670,7 +7047,17 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     pairing.add_argument("--revision-file", type=Path, help="the review text")
     scripted.add_argument("--build-images", action="store_true")
     scripted.add_argument("--record", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.mode == "maintenance":
+        allowed = MAINTENANCE_CONTROLS[args.case]
+        for control in args.control or ():
+            if control not in allowed:
+                choices = ", ".join(allowed) or "none"
+                maintenance.error(
+                    f"--case {args.case} does not accept {control!r}. Controls: {choices}"
+                )
+        args.control = args.control or list(allowed)
+    return args
 
 
 def _acceptance_module() -> Any:
@@ -6685,6 +7072,20 @@ def _repo_root() -> Path:
 
 def _images_published(commit: str) -> bool:
     return not unpublished_images(f"sha-{commit}")
+
+
+def _head_candidate(repo_root: Path, requested: str | None) -> str:
+    """The worktree HEAD commit; the docker scenario builds from it and nothing else."""
+
+    head = run(["git", "-C", str(repo_root), "rev-parse", "--verify", "HEAD^{commit}"]).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", head):
+        raise ConfigError(f"cannot read the worktree HEAD commit: {head!r}")
+    if requested not in (None, "HEAD", head):
+        raise ConfigError(
+            "docker builds its candidate from the worktree HEAD; check out "
+            f"{requested!r} and pass --candidate HEAD (or omit it)"
+        )
+    return head
 
 
 def _resolve_candidate(
@@ -7133,6 +7534,13 @@ def main(argv: list[str] | None = None) -> int:
         return int(load_repo_runner().main(["judge", str(args.observation)]))
     if args.mode == "judge-docker":
         return int(load_docker_scenario().main(["judge", str(args.envelope)]))
+    if args.mode == "maintenance":
+        driver_module = _load_by_path("maintenance", Path(__file__).with_name("maintenance.py"))
+        try:
+            return int(driver_module.main(args))
+        except ConfigError as exc:
+            print(f"factory-e2e: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
     if args.mode == "scripted":
         import importlib.util
 
@@ -7156,9 +7564,26 @@ def main(argv: list[str] | None = None) -> int:
     revision_text: str | None = None
     forge: str | None = None
     forge_target: str | None = None
+    answer_text: str | None = None
     try:
         if args.mode == "run":
             driver = resolve_scenario(args.scenario)
+            if args.scenario != LIVE_CHAIN_SCENARIO:
+                for flag, value in (
+                    ("--stop-after", args.stop_after),
+                    ("--live-chain-attempt", args.live_chain_attempt),
+                ):
+                    if value is not None:
+                        raise ConfigError(f"{flag} applies only to {LIVE_CHAIN_SCENARIO}")
+            if args.non_metered:
+                if args.scenario != LIVE_CHAIN_SCENARIO or args.stop_after is not None:
+                    raise ConfigError(
+                        f"--non-metered applies only to a full {LIVE_CHAIN_SCENARIO} run"
+                    )
+                if not args.model_base_url:
+                    raise ConfigError("--non-metered requires --model-base-url")
+            if args.scenario != ONE_TICKET_SCENARIO and args.answer_file is not None:
+                raise ConfigError(f"--answer-file applies only to {ONE_TICKET_SCENARIO}")
             forge = loop_forge(args.scenario, args.forge)
             forge_target = loop_forge_target(forge, args.forge_target)
             if args.scenario == "issue-to-pr":
@@ -7194,6 +7619,9 @@ def main(argv: list[str] | None = None) -> int:
                         raise ConfigError(
                             f"cannot read the revision file {args.revision_file}: {exc.strerror}"
                         ) from None
+            elif args.scenario == ONE_TICKET_SCENARIO:
+                issue_spec = parse_issue_file(args.issue_file or ONE_TICKET_ISSUE_FILE)
+                answer_text = read_answer_file(args.answer_file)
             elif args.scenario in LOOP_SCENARIOS:
                 issue_spec = (
                     parse_issue_file(args.issue_file)
@@ -7214,25 +7642,45 @@ def main(argv: list[str] | None = None) -> int:
                     else DEFAULT_CANCEL_RUNNING_ISSUE
                 )
         whole_flow = args.mode == "run" and args.scenario in WHOLE_FLOW_SCENARIOS
+        show_path = not scenario_hooks(args.scenario if args.mode == "run" else None).private_binary
         # Whole-flow input refusal must precede even a local binary command.
         # Ordinary preflight checks its binary before loading factory actions.
         if not whole_flow:
-            curie_bin, curie_version = resolve_curie_binary(os.environ.get("CURIE_BIN") or "curie")
+            curie_bin, curie_version = resolve_curie_binary(
+                os.environ.get("CURIE_BIN") or "curie", show_path=show_path
+            )
         if whole_flow:
             if args.scenario == "repo-runner" and args.model_base_url:
                 raise ConfigError("repo-runner refuses an external model endpoint")
-            loaders = {
-                "tls-code-host": load_tls_code_host().load_tls_config,
-                "repo-runner": load_repo_runner().load_repo_runner_config,
-            }
-            config = loaders[args.scenario](os.environ, context=args.context)
+            if args.scenario == "docker":
+                if args.model_base_url:
+                    raise ConfigError("docker refuses an external model endpoint")
+                if args.candidate_images == "build":
+                    raise ConfigError(
+                        "docker builds its own images into a run-owned registry; "
+                        "drop --candidate-images build"
+                    )
+                config = load_docker_driver().load_docker_config(os.environ, context=args.context)
+            else:
+                loaders = {
+                    "tls-code-host": load_tls_code_host().load_tls_config,
+                    "repo-runner": load_repo_runner().load_repo_runner_config,
+                }
+                config = loaders[args.scenario](os.environ, context=args.context)
         else:
             config = load_config(os.environ, context=args.context)
         if args.model_base_url:
             config = dataclasses.replace(config, model_base_url=args.model_base_url)
+        if (
+            args.mode == "run"
+            and args.non_metered
+            and (config.model_api_key or "").startswith("sk-or-")
+        ):
+            raise ConfigError("--non-metered refuses an OpenRouter model key")
         if args.mode == "run" and (
             args.scenario in ("revision", "cancel-running", "evaluation", "quiesce")
             or args.scenario in LOOP_SCENARIOS
+            or (args.scenario == LIVE_CHAIN_SCENARIO and args.stop_after is None)
         ):
             if not config.model_api_key:
                 raise ConfigError(
@@ -7247,14 +7695,17 @@ def main(argv: list[str] | None = None) -> int:
                     "CURIE_FACTORY_MODEL"
                 )
         if whole_flow:
-            curie_bin, curie_version = resolve_curie_binary(os.environ.get("CURIE_BIN") or "curie")
+            curie_bin, curie_version = resolve_curie_binary(
+                os.environ.get("CURIE_BIN") or "curie", show_path=show_path
+            )
         config = dataclasses.replace(config, curie_bin=curie_bin)
         repo_root = _repo_root()
-        candidate = (
-            _resolve_candidate(repo_root, args.candidate, published=lambda _commit: True)
-            if args.candidate_images == "build"
-            else _resolve_candidate(repo_root, args.candidate)
-        )
+        if args.mode == "run" and args.scenario == "docker":
+            candidate = _head_candidate(repo_root, args.candidate)
+        elif args.candidate_images == "build":
+            candidate = _resolve_candidate(repo_root, args.candidate, published=lambda _c: True)
+        else:
+            candidate = _resolve_candidate(repo_root, args.candidate)
         namespace = (
             validate_namespace(args.namespace) if args.namespace else default_namespace(candidate)
         )
@@ -7282,13 +7733,23 @@ def main(argv: list[str] | None = None) -> int:
         candidate_images=args.candidate_images,
         kind_cluster=args.kind_cluster,
     )
-    preflight.evidence.update(curie_bin=curie_bin, curie_version=curie_version)
+    if show_path:
+        preflight.evidence["curie_bin"] = curie_bin
+    preflight.evidence["curie_version"] = curie_version
     if args.mode == "run":
         preflight.evidence["mode"] = f"run:{args.scenario}"
     if forge is not None:
         preflight.evidence["forge"] = forge
     if forge_target is not None:
         preflight.evidence["forge_target"] = forge_target
+    if args.mode == "run" and args.scenario == LIVE_CHAIN_SCENARIO:
+        preflight.scenario_options.update(
+            stop_after=args.stop_after, attempt=args.live_chain_attempt or 1
+        )
+        if args.non_metered:
+            preflight.scenario_options["non_metered_proxy"] = True
+    if answer_text is not None:
+        preflight.scenario_options["answer_text"] = answer_text
 
     def _terminate(signum: int, _frame: Any) -> None:
         raise SystemExit(128 + signum)
@@ -7316,14 +7777,18 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as exc:
         preflight.evidence["result"] = "refused"
         preflight.evidence["error"] = str(exc)
-        print(f"factory-e2e: {exc}", file=sys.stderr)
+        print(f"factory-e2e: {filtered(str(exc))}", file=sys.stderr)
         code = EXIT_CONFIG
     except BaseException as exc:  # noqa: BLE001 - always tear down
         preflight.evidence["result"] = "failed"
         preflight.evidence["error"] = f"{type(exc).__name__}: {exc}"
         if not isinstance(exc, (PreflightFailed, KeyboardInterrupt, SystemExit)):
-            traceback.print_exc()
-        print(f"factory-e2e: FAILED: {exc}", file=sys.stderr)
+            if LOG_FILTERS:
+                # A raw traceback can carry identifiers; print the filtered text.
+                print(filtered(traceback.format_exc()), file=sys.stderr, end="")
+            else:
+                traceback.print_exc()
+        print(f"factory-e2e: FAILED: {filtered(str(exc))}", file=sys.stderr)
         code = EXIT_FAILED
     finally:
         log("teardown")
@@ -7332,6 +7797,17 @@ def main(argv: list[str] | None = None) -> int:
         preflight.evidence["teardown_clean"] = all(r["ok"] for r in results)
         # By step name, so a check can name one step by a dotted evidence path.
         preflight.evidence["teardown_ok"] = {r["step"]: r["ok"] for r in results}
+        finish = scenario_hooks(preflight.scenario_name).finish
+        if finish is not None:
+            try:
+                finished = finish(preflight, results)
+            except Exception as exc:  # noqa: BLE001 - a crashed finish fails the run
+                preflight.evidence["finish_error"] = f"{type(exc).__name__}: {exc}"
+                finished = False
+            if not finished:
+                if preflight.evidence.get("result") == "passed":
+                    preflight.evidence["result"] = "failed"
+                code = code or EXIT_FAILED
         preflight.evidence["finished_at"] = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         shutil.rmtree(preflight.workdir, ignore_errors=True)
         preflight.write_evidence()
@@ -7341,7 +7817,14 @@ def main(argv: list[str] | None = None) -> int:
     if not preflight.evidence["teardown_clean"]:
         print("factory-e2e: teardown incomplete; see the evidence file", file=sys.stderr)
         code = code or EXIT_FAILED
-    print(f"factory-e2e: {preflight.evidence['result']}; evidence {evidence_path}", file=sys.stderr)
+    if preflight.evidence_refused:
+        print("factory-e2e: the evidence serializer refused the evidence", file=sys.stderr)
+        code = code or EXIT_FAILED
+    shown_evidence = evidence_path if show_path else evidence_path.name
+    print(
+        filtered(f"factory-e2e: {preflight.evidence['result']}; evidence {shown_evidence}"),
+        file=sys.stderr,
+    )
     return code
 
 
@@ -7384,6 +7867,85 @@ def load_docker_scenario() -> Any:
     """Load the docker scenario offline judge once."""
 
     return _load_by_path("docker_scenario", Path(__file__).with_name("docker_scenario.py"))
+
+
+def load_docker_driver() -> Any:
+    """Load the docker scenario's live driver once."""
+
+    return _load_by_path("docker_driver", Path(__file__).with_name("docker_driver.py"))
+
+
+def _drive_docker(p: Preflight) -> dict[str, Any]:
+    # Loaded at call time: docker_driver subclasses daemon_lifecycle.Lifecycle, and
+    # daemon_lifecycle imports this module, so an eager load here could see it half built.
+    return cast(dict[str, Any], load_docker_driver().drive(p))
+
+
+SCENARIOS["docker"] = _drive_docker
+
+
+def load_live_github_chain() -> Any:
+    """Load the live-github-chain driver once (live_github_chain.py, #5808)."""
+
+    return _load_by_path("live_github_chain", Path(__file__).with_name("live_github_chain.py"))
+
+
+def _drive_live_github_chain(p: Preflight) -> dict[str, Any]:
+    # Loaded at call time: live_github_chain imports this module.
+    return cast(dict[str, Any], load_live_github_chain().drive(p))
+
+
+def _live_chain_before_run(p: Preflight) -> None:
+    load_live_github_chain().before_run(p)
+
+
+def _live_chain_install_values(p: Preflight) -> ValuesTransform:
+    return cast(ValuesTransform, load_live_github_chain().install_values(p))
+
+
+def _live_chain_finish(p: Preflight, results: list[dict[str, Any]]) -> bool:
+    return bool(load_live_github_chain().finish(p, results))
+
+
+def _live_chain_ensure_label(p: Preflight) -> None:
+    load_live_github_chain().ensure_label(p)
+
+
+SCENARIOS[LIVE_CHAIN_SCENARIO] = _drive_live_github_chain
+SCENARIO_HOOKS[LIVE_CHAIN_SCENARIO] = ScenarioHooks(
+    before_run=_live_chain_before_run,
+    install_values=_live_chain_install_values,
+    finish=_live_chain_finish,
+    ensure_label=_live_chain_ensure_label,
+    private_binary=True,
+)
+
+
+def load_one_ticket_live() -> Any:
+    """Load the one-ticket live driver once (one_ticket_live.py, #5793)."""
+
+    return _load_by_path("one_ticket_live", Path(__file__).with_name("one_ticket_live.py"))
+
+
+def _drive_one_ticket(p: Preflight) -> dict[str, Any]:
+    # Loaded at call time, like the other scenario modules that import this one.
+    return cast(dict[str, Any], load_one_ticket_live().drive(p))
+
+
+def _one_ticket_before_run(p: Preflight) -> None:
+    load_one_ticket_live().before_run(p)
+
+
+def _one_ticket_finish(p: Preflight, results: list[dict[str, Any]]) -> bool:
+    return bool(load_one_ticket_live().finish(p, results))
+
+
+SCENARIOS[ONE_TICKET_SCENARIO] = _drive_one_ticket
+SCENARIO_HOOKS[ONE_TICKET_SCENARIO] = ScenarioHooks(
+    before_run=_one_ticket_before_run,
+    finish=_one_ticket_finish,
+    private_binary=True,
+)
 
 
 if __name__ == "__main__":

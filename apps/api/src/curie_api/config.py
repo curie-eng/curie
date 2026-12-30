@@ -11,9 +11,11 @@ production deployments.
 """
 
 import json
+import re
 from functools import lru_cache
-from typing import Annotated, Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from pathlib import Path
+from typing import Annotated, Any, Literal, Self
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 from aci_protocol import (
     DEAD_LETTER_STREAM_ENV,
@@ -24,6 +26,7 @@ from aci_protocol import (
     derive_dead_letter_stream_name,
 )
 from aci_protocol.slack_identities import SLACK_IDENTITIES_ENV, SlackIdentities
+from curie_channel_gateway.token_custody import refuse_slack_tokens
 from curie_internal.driver_declaration import (
     PUBLISHED_DEFAULT_API_KEY,
     PUBLISHED_DEFAULT_APPROVAL_CHAT_ATTESTER_SECRET,
@@ -37,13 +40,23 @@ from curie_internal.driver_declaration import (
 )
 from curie_internal.keyspace import SANDBOX_KEY_PREFIX_DEFAULT, WORKER_KEY_PREFIX_DEFAULT
 from curie_upgrade_pause import authoritative_key
-from plugin_format.connector_render import ConnectorProxy
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from plugin_format.connector_render import ConnectorProxy, GrantStore, is_service_account_name
+from pydantic import (
+    AliasChoices,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from .e2e_connector import E2EInstall
 from .forges import types as forge_types
 from .forges.config import ForgesConfig
+from .repo_full_name import normalize_repo_full_name
 from .workspace_policy import valid_allowlist_entry
 
 # Dev-only default secrets. The production boot gate refuses to start when any of
@@ -53,6 +66,99 @@ _DEV_DEFAULT_WEBHOOK_SECRET = "dev-webhook-secret"
 _DEV_DEFAULT_INTERNAL_WORKER_TOKEN = PUBLISHED_DEFAULT_INTERNAL_WORKER_TOKEN
 _DEV_DEFAULT_APPROVAL_CHAT_ATTESTER_SECRET = PUBLISHED_DEFAULT_APPROVAL_CHAT_ATTESTER_SECRET
 _DEV_DEFAULT_REMEDIATION_AUTHORITY_KEY = PUBLISHED_DEFAULT_REMEDIATION_AUTHORITY_KEY
+# A Kubernetes namespace name, the shape personal_claude_custody_namespace_ck pins.
+_DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?")
+
+# The key of the chart Secret that holds the Valkey password, the same key the
+# API, worker and dispatcher read VALKEY_PASSWORD from (#5550).
+GRANT_STORE_SECRET_KEY = "valkeyPassword"
+
+
+class ScheduledPilot(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    target_ref: str = Field(min_length=1)
+    job: str = Field(min_length=1)
+    test_step: str = Field(min_length=1)
+    dispatch_job: str = Field(min_length=1)
+    verify_job: str = Field(min_length=1)
+
+    @field_validator("target_ref", "job", "test_step", "dispatch_job", "verify_job")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("must be non-empty text without surrounding whitespace")
+        return value
+
+
+class ScheduledSourceSetting(BaseModel):
+    """One configured scheduled CI source (ADR 0299 decision 2, #6065).
+
+    The wrapper workflow fires on ``cron`` in ``repository`` (its immutable id
+    is ``repository_id``; the path is for display) and dispatches the child
+    workflow on ``target_ref``; a failure of ``test_step`` in ``job`` is the
+    signal. Every field is required and unknown fields are refused.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    repository: str = Field(min_length=3)
+    repository_id: int = Field(gt=0)
+    wrapper_workflow_id: int = Field(gt=0)
+    cron: str = Field(min_length=1)
+    target_ref: str = Field(min_length=1)
+    child_workflow_id: int = Field(gt=0)
+    job: str = Field(min_length=1)
+    test_step: str = Field(min_length=1)
+
+    @field_validator("repository")
+    @classmethod
+    def _repository(cls, value: str) -> str:
+        return normalize_repo_full_name(value)
+
+    @field_validator("cron", "target_ref", "job", "test_step")
+    @classmethod
+    def _text(cls, value: str) -> str:
+        if not value.strip() or value != value.strip():
+            raise ValueError("must be non-empty text without surrounding whitespace")
+        return value
+
+
+def parse_scheduled_sources(value: object) -> tuple[ScheduledSourceSetting, ...]:
+    """FACTORY_SCHEDULED_SOURCES: a JSON list of sources; empty turns intake off.
+
+    A malformed value refuses boot. Two sources with the same repository id,
+    wrapper workflow would settle each other's runs (one source decides every run
+    of its wrapper, whatever the cron), so they are refused.
+    """
+
+    if isinstance(value, str):
+        try:
+            value = json.loads(value) if value.strip() else []
+        except ValueError:
+            raise ValueError("FACTORY_SCHEDULED_SOURCES must be a JSON list") from None
+    if isinstance(value, tuple):
+        value = list(value)
+    if not isinstance(value, list):
+        raise ValueError("FACTORY_SCHEDULED_SOURCES must be a JSON list")
+    sources: list[ScheduledSourceSetting] = []
+    for index, entry in enumerate(value):
+        if isinstance(entry, ScheduledSourceSetting):
+            sources.append(entry)
+            continue
+        try:
+            sources.append(ScheduledSourceSetting.model_validate(entry))
+        except ValidationError as exc:
+            fields = sorted({".".join(str(p) for p in error["loc"]) for error in exc.errors()})
+            raise ValueError(
+                f"FACTORY_SCHEDULED_SOURCES[{index}] is invalid: {', '.join(fields) or 'entry'}"
+            ) from None
+    keys = [(s.repository_id, s.wrapper_workflow_id) for s in sources]
+    if len(set(keys)) != len(keys):
+        raise ValueError(
+            "FACTORY_SCHEDULED_SOURCES names one repository and wrapper workflow twice"
+        )
+    return tuple(sources)
 
 
 class Settings(BaseSettings):
@@ -71,6 +177,48 @@ class Settings(BaseSettings):
     # of Langfuse's own tables on the same database.
     database_url: str = "postgresql+asyncpg://postgres:postgres@localhost:25432/postgres"
     db_schema: str = "curie"
+    # Bounds on the API's database connections (#5995), applied by db.py to the
+    # main and liveness pools. Without them one stuck holder can keep a pooled
+    # connection for as long as the process lives. How long a caller waits for
+    # a main pool connection before its request fails.
+    db_pool_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    # How long opening one connection may take.
+    db_connect_timeout_seconds: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    # Client side bound on one database call, for a server that never answers
+    # (a dead TCP flow). Above the statement timeout on purpose: on a healthy
+    # connection the server's own timeout fires first and the connection stays
+    # reusable. 0 disables it.
+    db_command_timeout_seconds: float = Field(default=75.0, ge=0, allow_inf_nan=False)
+    # Postgres statement_timeout, lock_timeout and
+    # idle_in_transaction_session_timeout for every API session. 0 leaves the
+    # server's own setting in place. The idle transaction bound is deliberately
+    # long: API paths hold an open transaction across slow external calls. The
+    # server ends the session of any transaction idle that long, and the
+    # request holding it fails on its next database call.
+    db_statement_timeout_seconds: float = Field(default=60.0, ge=0, allow_inf_nan=False)
+    db_lock_timeout_seconds: float = Field(default=30.0, ge=0, allow_inf_nan=False)
+    db_idle_in_transaction_timeout_seconds: float = Field(default=900.0, ge=0, allow_inf_nan=False)
+    # TCP keepalive on both ends of each database connection, so a dead peer is
+    # noticed and the server releases a dead client's locks. With an idle of 0
+    # the API sets neither side, so the operating system's and the server's own
+    # settings stay in effect. The user timeout bounds unacknowledged sent data,
+    # which keepalive does not cover; with 0 the API does not set it.
+    db_tcp_keepalive_idle_seconds: int = Field(default=30, ge=0)
+    db_tcp_keepalive_interval_seconds: int = Field(default=10, gt=0)
+    db_tcp_keepalive_count: int = Field(default=3, gt=0)
+    db_tcp_user_timeout_seconds: int = Field(default=60, ge=0)
+    # The main pool watch (db_pool_watch.py): how often it samples the pool (0
+    # disables it), how long its probe checkout may wait, and how long nothing,
+    # the probe included, may be handed a connection before /ready fails and,
+    # with the database still answering, before /health fails so the kubelet
+    # restarts the process. A restart threshold of 0 disables the /health part.
+    db_pool_watch_interval_seconds: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+    db_pool_probe_timeout_seconds: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    db_pool_ready_starved_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    db_pool_restart_starved_seconds: float = Field(default=120.0, ge=0, allow_inf_nan=False)
+    # One deadline over the identity fence's advisory lock wait and its Valkey
+    # acknowledgement; expiry answers identity_writer_unavailable.
+    identity_fence_acquire_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
     # Single shared API key. Dev-only default; override in any shared deployment.
     api_key: str = "curie-dev-key"
@@ -167,6 +315,37 @@ class Settings(BaseSettings):
     attachment_sandbox_key_prefix: str = SANDBOX_KEY_PREFIX_DEFAULT
     attachment_transfer_timeout_seconds: int = Field(default=300, ge=1, le=3600)
 
+    workspace_recovery_enabled: bool = Field(
+        default=False, validation_alias="CURIE_WORKSPACE_RECOVERY_ENABLED"
+    )
+    workspace_bucket: str = Field(
+        default="curie-workspaces", min_length=1, validation_alias="CURIE_WORKSPACE_BUCKET"
+    )
+    workspace_reference_ttl_seconds: int = Field(
+        default=300, ge=1, validation_alias="CURIE_WORKSPACE_REFERENCE_TTL_SECONDS"
+    )
+    workspace_recovery_max_bytes: int | None = Field(
+        default=None, gt=0, validation_alias="CURIE_WORKSPACE_RECOVERY_MAX_BYTES"
+    )
+    workspace_max_archive_bytes: int = Field(
+        default=268435456, gt=0, validation_alias="CURIE_WORKSPACE_MAX_ARCHIVE_BYTES"
+    )
+    # Private publication candidates (#5428): on by default. A disabled ledger
+    # refuses new captures and readers but still drains through collection.
+    # The chart renders this off when managed workspaces are off.
+    publication_candidates_enabled: bool = Field(
+        default=True, validation_alias="CURIE_PUBLICATION_CANDIDATES_ENABLED"
+    )
+    publication_candidate_max_bytes: int = Field(
+        default=1073741824, gt=0, validation_alias="CURIE_PUBLICATION_CANDIDATE_MAX_BYTES"
+    )
+
+    @model_validator(mode="after")
+    def _validate_workspace_recovery(self) -> "Settings":
+        if self.workspace_recovery_enabled and self.workspace_recovery_max_bytes is None:
+            raise ValueError("workspace recovery requires a positive installation byte cap")
+        return self
+
     # Separate trust boundary for credential redemption. The operator/CLI API
     # key can administer deployments but cannot redeem the GitHub identity.
     internal_worker_token: str = Field(
@@ -221,6 +400,9 @@ class Settings(BaseSettings):
     # brand the app. Overridable via ORG_NAME for a white-labeled deployment.
     org_name: str = "Curie"
 
+    # Runner template's model when an agent has no per-agent override.
+    default_model: str = Field(default="", validation_alias="CURIE_DEFAULT_MODEL")
+
     # Level for this service's own loggers (#1270). The API has no entry point
     # of its own -- uvicorn imports the app -- and uvicorn configures only its
     # own three loggers with no root entry, so without this every
@@ -231,6 +413,12 @@ class Settings(BaseSettings):
     langfuse_host: str = "http://localhost:23000"
     langfuse_public_key: str = "pk-lf-curie-dev"
     langfuse_secret_key: str = "sk-lf-curie-dev"
+    # Which Langfuse read API generation to call. "v3" uses the legacy traces /
+    # observations / metrics endpoints (the compose and chart pin, and every
+    # self-hosted v3). "v4" uses Observations API v2 and Metrics API v2, the
+    # only read path on Langfuse Cloud from 2026-11-16, when Langfuse removes the
+    # legacy read APIs there.
+    langfuse_api_version: Literal["v3", "v4"] = "v3"
 
     # RustFS / S3 for immutable plugin bundles (compose stack RustFS on 29000).
     # The credentials default to EMPTY on purpose (#1559): an empty credential
@@ -247,6 +435,14 @@ class Settings(BaseSettings):
     s3_secret_key: str = ""
     s3_region: str = "us-east-1"
     bundle_bucket: str = "curie-bundles"
+    object_store: Literal["s3", "filesystem"] = Field(
+        default="s3",
+        validation_alias="CURIE_OBJECT_STORE",
+    )
+    object_store_path: str = Field(
+        default="",
+        validation_alias="CURIE_OBJECT_STORE_PATH",
+    )
     # Bundle ingestion bounds (ADR-0059 decision 3). Three independent caps:
     # - bundle_upload_max_bytes gates the raw upload body, enforced before it
     #   is fully read into memory (routers/bundles.py's `_read_bounded_upload`,
@@ -305,9 +501,31 @@ class Settings(BaseSettings):
     # mounted file it names and refuses an inline secret. A dict passed in code
     # (tests) is validated directly.
     factory_enabled: bool = False
+    factory_maintenance_repair_enabled: bool = False
     # Polling is the default intake (#3745). Webhook mode is opt-in and keeps
     # the missed-label backstop. The poll interval is the GitHub tracker's.
     factory_intake: Literal["poll", "webhook"] = "poll"
+    # Personal GitHub labels use the linked requester and normal owner validation.
+    factory_model_auth_mode: Literal["service", "personal"] = "service"
+    factory_github_app_client_id: str = ""
+    factory_github_app_client_secret: SecretStr = SecretStr("")
+    # ADR 0278 (#5592): the worker and runner deliver, validate and acknowledge
+    # the pinned document, so admission selects it by default.
+    requester_coding_instructions_apply: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("CURIE_REQUESTER_CODING_INSTRUCTIONS_APPLY"),
+    )
+    factory_base_label_settle_s: int = Field(default=60, ge=0)
+    # Scheduled CI intake (ADR 0299 decision 2, #6065): the configured wrapper
+    # workflows whose scheduled failures admit work without a label. Empty is
+    # off. Each poll pass reads completed wrapper runs created within the
+    # lookback; a run still unsettled when it leaves it is recorded unresolved.
+    factory_scheduled_sources: Annotated[tuple[ScheduledSourceSetting, ...], NoDecode] = Field(
+        default=(),
+        validation_alias=AliasChoices("FACTORY_SCHEDULED_SOURCES", "factory_scheduled_sources"),
+    )
+    factory_scheduled_pilot: ScheduledPilot | None = None
+    factory_scheduled_lookback_s: float = Field(default=172800.0, ge=0, allow_inf_nan=False)
     # A failed label delivery is never redelivered by GitHub (#3081). The work
     # item reconciler lists labeled open issues this often and admits any with
     # no WorkItem once its label is older than the grace, so a delivery still
@@ -320,9 +538,19 @@ class Settings(BaseSettings):
     # lineage, to record one merged or closed outside a publication (#3831).
     # Runs with the work item reconciler and factory ingress; 0 disables it.
     factory_lineage_reconcile_interval_s: float = Field(default=60, ge=0, allow_inf_nan=False)
+    # How often the API settles learned rule candidates (ADR 0287, #5796) of a
+    # pull request an older replica recorded merged or closed without settling.
+    # It runs whatever the reconciler and factory switches say, so it has no
+    # off value: no setting may strand a candidate.
+    memory_rule_settlement_interval_s: float = Field(default=60, gt=0, allow_inf_nan=False)
+    # How often the API publishes optional UI evidence a worker uploaded for a
+    # recorded publication, as one marked pull request comment. It reads the
+    # code publication and never changes it; 0 disables it.
+    ui_evidence_reconcile_interval_s: float = Field(default=10, ge=0, allow_inf_nan=False)
     # How long a published factory run waits on its pull request's CI, from the
-    # push (#3162). The execution deadline still caps it; at most 10800 s, the
-    # longest execution deadline (ADR 0171).
+    # push (#3162). The execution deadline still caps it; the wait stays at most
+    # 10800 s, a separate bound from the execution deadline, which ADR 0249
+    # raised to 43200 s.
     factory_ci_wait_s: int = Field(
         default=3600,
         gt=0,
@@ -376,6 +604,12 @@ class Settings(BaseSettings):
     # Empty is fail-closed: enabling workspace capability alone grants no
     # repository access.
     github_repo_allowlist: tuple[str, ...] = ()
+    factory_publication_labels: Annotated[dict[str, list[str]], NoDecode] = Field(
+        default_factory=dict,
+        validation_alias=AliasChoices(
+            "CURIE_FACTORY_PUBLICATION_LABELS", "factory_publication_labels"
+        ),
+    )
     # Commit polling (issue #1239). A self-hosted cluster that accepts no
     # inbound traffic cannot receive a GitHub webhook, so without this it has
     # no push-to-deploy at all. Outbound always works, so the API asks GitHub
@@ -430,6 +664,12 @@ class Settings(BaseSettings):
     valkey_port: int = 26379
     valkey_tls: bool = False
     valkey_url: str | None = None
+    # Socket bounds for every Valkey client the API process builds (#5995), so
+    # a server that stops answering cannot hold a caller, or a database
+    # connection the caller holds, forever. No API command blocks on the
+    # server by design, so a client wide read timeout is safe.
+    valkey_socket_timeout_seconds: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    valkey_socket_connect_timeout_seconds: float = Field(default=2.0, gt=0, allow_inf_nan=False)
     # Terminal review reconciliation reads the worker's completion/dead-letter
     # keyspace. Match WorkerConfig's actual legacy environment contract:
     # KEY_PREFIX overrides it; CURIE_KEY_PREFIX deliberately does not.
@@ -438,6 +678,37 @@ class Settings(BaseSettings):
     # (#2374, mirrored from WorkerConfig.installation_id). Blank is standalone
     # or Compose, which use the legacy release-wide key.
     installation_id: str = Field(default="", validation_alias="CURIE_INSTALLATION_ID")
+    connector_proof_key_dir: Path = Field(
+        default=Path("/var/run/curie/connector-proof"),
+        validation_alias="CURIE_CONNECTOR_PROOF_KEY_DIR",
+    )
+    # Optional internal HTTPS listener for connector proof JWKS and exchange
+    # endpoints (ADR 0297). Served alongside the existing HTTP port when set.
+    api_tls_port: int | None = Field(
+        default=None,
+        ge=1,
+        le=65535,
+        validation_alias="CURIE_API_TLS_PORT",
+    )
+    api_tls_cert_file: str = Field(default="", validation_alias="CURIE_API_TLS_CERT_FILE")
+    api_tls_key_file: str = Field(default="", validation_alias="CURIE_API_TLS_KEY_FILE")
+    # HTTPS origin (no path/query) and public-only CA ConfigMap rendered to
+    # hosted connectors when workload proof is required (ADR 0297 Run 2a).
+    connector_proof_jwks_origin: str = Field(
+        default="", validation_alias="CURIE_CONNECTOR_PROOF_JWKS_ORIGIN"
+    )
+    connector_proof_ca_configmap_name: str = Field(
+        default="", validation_alias="CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_NAME"
+    )
+    connector_proof_ca_configmap_key: str = Field(
+        default="ca.crt", validation_alias="CURIE_CONNECTOR_PROOF_CA_CONFIGMAP_KEY"
+    )
+    # Cluster-wide operator toggle enforcing workload proof on hosted connectors.
+    connector_proof_required: bool = Field(
+        default=False, validation_alias="CURIE_CONNECTOR_PROOF_REQUIRED"
+    )
+
+    connector_proof_issuer: str = Field(default="", validation_alias="CURIE_CONNECTOR_PROOF_ISSUER")
 
     # The runs stream approval resolutions enqueue resume turns onto (#244).
     # Must match the worker's CURIE_STREAM (its consumer side) -- which is why
@@ -491,6 +762,9 @@ class Settings(BaseSettings):
     # resumes their stranded sessions. Values <= 0 disable the sweeper (the
     # operator kill lever and the fully-inert-app escape hatch for tests).
     approval_sweep_interval_s: float = 30.0
+    approval_reminders_enabled: bool = Field(
+        default=False, validation_alias="CURIE_APPROVAL_REMINDERS_ENABLED"
+    )
     # Publication patches are private control-plane inputs. The ingress bound
     # and terminal retention are operator-owned, and the periodic approval
     # sweeper also reaps terminal bytes after this retention window.
@@ -529,6 +803,11 @@ class Settings(BaseSettings):
     # boot refuses it (#3725). enabled is the off-switch, not this field.
     resume_reconciler_interval_seconds: int = Field(default=30, gt=0)
     resume_reconciler_grace_seconds: int = 900
+    # An owed wake resolved longer ago than this is settled without a wake
+    # (#6310): past the worker's done-marker retention (``idempotency_ttl_s``,
+    # one day) a replay of a turn that ran and lost its mark would run again.
+    # Keep it at or below that retention and above the grace.
+    resume_reconciler_max_age_seconds: int = Field(default=86400, gt=0)
     resume_reconciler_batch_limit: int = 100
 
     # Dead-lettered resume backstop (#532): each reconciler pass first scans the
@@ -624,6 +903,17 @@ class Settings(BaseSettings):
             "WORK_ITEM_BACKOFF_MAX_SECONDS",
         ),
     )
+    # How often a retry gated on a raised resource limit is offered again
+    # (#5427): the dispatch delay after its admission and after every
+    # ``resource_gate_unmet`` defer, which is never counted as a start.
+    work_item_resource_gate_probe_seconds: int = Field(
+        default=300,
+        gt=0,
+        validation_alias=AliasChoices(
+            "CURIE_WORK_ITEM_RESOURCE_GATE_PROBE_SECONDS",
+            "WORK_ITEM_RESOURCE_GATE_PROBE_SECONDS",
+        ),
+    )
     work_item_start_deferral_limit: int = Field(
         default=5,
         gt=0,
@@ -646,15 +936,20 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("CURIE_CONSUMER_GROUP", "RUNS_CONSUMER_GROUP"),
     )
 
-    # The Slack bot token the API uses for its OWN user-group lookups (#420),
-    # rather than trusting a caller's claim about who is in a group. The same
-    # token the dispatcher and worker already hold; empty is the normal state
-    # for a Slack-free install. Empty does NOT relax anything: a route that
-    # declares an approvers group then fails closed at resolve time, while
-    # channel and user-list authorizers are unaffected. Left out of the #57 prod
-    # boot gate deliberately -- Slack is optional, and that resolve-time denial
-    # is the enforcement.
-    slack_bot_token: str = ""
+    # Provider credentials stay in the gateway; this is the API caller capability.
+    channel_gateway_url: str = Field(default="", validation_alias="CURIE_CHANNEL_GATEWAY_URL")
+    channel_gateway_token: str = Field(
+        default="", validation_alias="CURIE_CHANNEL_GATEWAY_TOKEN", repr=False
+    )
+    channel_gateway_allow_insecure: bool = Field(
+        default=False, validation_alias="CURIE_CHANNEL_GATEWAY_ALLOW_INSECURE"
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_slack_credentials(cls, values: object) -> object:
+        return refuse_slack_tokens(values)
+
     # The Slack identities the chart declares (ADR-0168 decision 1), which
     # `identities.declared_identities` checks a binding against; see
     # `aci_protocol.slack_identities.declared_slack_identity_names` for what
@@ -674,12 +969,61 @@ class Settings(BaseSettings):
     # cluster; when unset the API tries in-cluster config, and if neither is
     # available the logs endpoint degrades to 503 rather than crashing.
     kube_config_path: str | None = None
+
+    # Personal Claude enrollment custody (#5377, ADR 0268 section 4). The
+    # dedicated namespace that holds each enrollment generation's immutable
+    # grant Secret. Empty leaves custody unconfigured: the owner mutations answer
+    # 503 custody_unconfigured and write nothing, and no custody reconciler runs.
+    # The custody client is private to custody and reads kube_config_path, or
+    # in-cluster config when that is unset.
+    personal_grant_namespace: str = Field(
+        default="", validation_alias=AliasChoices("CURIE_PERSONAL_GRANT_NAMESPACE")
+    )
+    # The custody cleanup loop (personal_custody_reconciler.py). It runs only
+    # when the grant namespace is set, and never depends on factory enablement.
+    personal_custody_reconciler_enabled: bool = Field(
+        default=True, validation_alias=AliasChoices("CURIE_PERSONAL_CUSTODY_RECONCILER_ENABLED")
+    )
+    personal_custody_reconcile_interval_seconds: int = Field(
+        default=30,
+        gt=0,
+        validation_alias=AliasChoices("CURIE_PERSONAL_CUSTODY_RECONCILE_INTERVAL_SECONDS"),
+    )
+    # How long a staged custody row may wait for its writer to publish before a
+    # reclaim may abandon it. Far above one Secret create plus two transactions.
+    personal_custody_stage_lease_seconds: int = Field(
+        default=300,
+        gt=0,
+        validation_alias=AliasChoices("CURIE_PERSONAL_CUSTODY_STAGE_LEASE_SECONDS"),
+    )
+    # Bound on one custody Secret request. The client never retries.
+    personal_custody_kube_timeout_seconds: float = Field(
+        default=10,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices("CURIE_PERSONAL_CUSTODY_KUBE_TIMEOUT_SECONDS"),
+    )
+    # Hold personal enrollment writes and personal trusted admission while the
+    # API replicas of this installation run different pod templates (#5377): an
+    # older replica would expire a personal transcript a fenced run must keep.
+    # Single-instance stacks and the test suite set it false explicitly.
+    personal_rollout_hold: bool = Field(
+        default=True, validation_alias=AliasChoices("CURIE_PERSONAL_ROLLOUT_HOLD")
+    )
     metrics_default_window_hours: int = 168  # 7 days
     # Durable state store size caps (#248). A hard non-goal of the store is that
     # it never becomes a database product, so a single value and a whole
     # namespace are both bounded. Sizes are the serialized-JSON byte length.
     state_max_value_bytes: int = 64 * 1024  # 64 KiB per value
     state_max_namespace_bytes: int = 1024 * 1024  # 1 MiB per (agent, namespace)
+    # Hosted connector durable state limits (ADR 0311). Each hosted connector
+    # gets one isolated namespace backed by the same JSONB table, with a larger
+    # per-namespace byte budget and a per-registration Valkey request rate cap.
+    state_connector_max_namespace_bytes: int = Field(
+        default=16 * 1024 * 1024, gt=0
+    )  # 16 MiB per (agent, connector) namespace
+    state_connector_rate_limit: int = Field(default=120, gt=0)
+    state_connector_rate_window_seconds: int = Field(default=60, gt=0)
     # Conversation transcripts (ADR-0170, #3070) live in their own table, capped
     # per thread with no agent-wide total, so many threads never share a budget.
     # The runner bounds each turn to this cap less its append reserve and
@@ -793,6 +1137,21 @@ class Settings(BaseSettings):
     protected_runtime_dir: str | None = Field(
         default=None, validation_alias="CURIE_PROTECTED_RUNTIME_DIR"
     )
+    # The operator directory holding api-runtime.json (HTTP-INVOCATION-EXECUTION-20).
+    # Unset is the unconfigured install; any value must initialize completely.
+    http_identity_dir: str | None = Field(
+        default=None, validation_alias="CURIE_HTTP_IDENTITY_DIR"
+    )
+    # How long one identity lookup waits for a free concurrency slot before its
+    # two second exchange budget starts. The slot cap stays two. Exceeding this
+    # wait, or the caller's remaining capacity budget, refuses the turn before
+    # enqueue. Default matches http_transport.ADMISSION_WAIT_SECONDS (3 seconds).
+    http_identity_admission_wait_seconds: float = Field(
+        default=3.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias="CURIE_HTTP_IDENTITY_ADMISSION_WAIT_SECONDS",
+    )
     channel_binding_backlog_limit: int = 64
     channel_binding_backlog_window_s: int = Field(default=60, gt=0)
     # Sandbox ResourceQuota hard limits (#3209). The chart sets all four when
@@ -853,6 +1212,35 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices(
             "CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS", "connector_proxy_image_pull_secrets"
+        ),
+    )
+    # The Secret holding the Valkey password (#5550). The chart renders the
+    # name it gives VALKEY_PASSWORD's own secretKeyRef, so the caller proxy
+    # reads the password by reference and no rendered object holds it.
+    connector_grant_store_secret_name: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME", "connector_grant_store_secret_name"
+        ),
+    )
+    # The operator's ServiceAccount for one agent's hosted connector, as the
+    # JSON list the chart renders from `connectorServiceAccounts`. Contract:
+    # docs/interfaces/connector-host/INTERFACE.md, "A connector's own
+    # ServiceAccount". Validated at boot by `_validate_connector_service_accounts`.
+    connector_service_accounts: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "CURIE_CONNECTOR_SERVICE_ACCOUNTS", "connector_service_accounts"
+        ),
+    )
+    # The PriorityClass every rendered connector Deployment carries
+    # (ADR-0059 decision 5). The chart passes `priorityClasses.platform.name`,
+    # so a hosted connector outranks the sandboxes whose turns depend on it.
+    # Empty leaves the pod template without a class, as before.
+    connector_priority_class: str = Field(
+        default="",
+        validation_alias=AliasChoices(
+            "CURIE_CONNECTOR_PRIORITY_CLASS", "connector_priority_class"
         ),
     )
     e2e_connector_enabled: bool = Field(
@@ -954,6 +1342,98 @@ class Settings(BaseSettings):
             ),
         )
 
+    def _connector_service_account_map(self) -> dict[tuple[str, str], str]:
+        """``(agent, connector) -> ServiceAccount`` from the operator's list.
+
+        Raises ``ValueError`` naming ``CURIE_CONNECTOR_SERVICE_ACCOUNTS`` on any
+        entry the renderer could not use.
+        """
+
+        env = "CURIE_CONNECTOR_SERVICE_ACCOUNTS"
+        raw = self.connector_service_accounts.strip()
+        if not raw:
+            return {}
+        try:
+            entries = json.loads(raw)
+        except json.JSONDecodeError:
+            raise ValueError(f"{env} is not valid JSON") from None
+        if not isinstance(entries, list):
+            raise ValueError(f"{env} must be a JSON list of entries")
+        keys = {"agent", "connector", "serviceAccountName"}
+        mapping: dict[tuple[str, str], str] = {}
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict) or set(entry) != keys:
+                raise ValueError(
+                    f"{env} entry {index} must be an object with exactly the keys "
+                    "agent, connector and serviceAccountName"
+                )
+            if not all(isinstance(entry[key], str) and entry[key].strip() for key in keys):
+                raise ValueError(f"{env} entry {index} has an empty or non-string value")
+            account = entry["serviceAccountName"]
+            if not is_service_account_name(account):
+                raise ValueError(
+                    f"{env} entry {index} serviceAccountName {account!r} is not a Kubernetes "
+                    "ServiceAccount name (a DNS-1123 subdomain of at most 253 characters)"
+                )
+            pair = (entry["agent"], entry["connector"])
+            if pair in mapping:
+                raise ValueError(
+                    f"{env} names agent {pair[0]!r} connector {pair[1]!r} more than once"
+                )
+            mapping[pair] = account
+        return mapping
+
+    def connector_service_accounts_for(self, agent: str) -> dict[str, str]:
+        """The operator-named ServiceAccount of each of ``agent``'s connectors
+        that has one, keyed by connector name."""
+
+        return {
+            connector: account
+            for (owner, connector), account in self._connector_service_account_map().items()
+            if owner == agent
+        }
+
+    def connector_grant_store(self) -> GrantStore:
+        """Where the caller proxy spends grants: a credential-free address and
+        the Secret reference its password arrives by (#5550).
+
+        The address is ``valkey_dsn()`` without its password. A ``VALKEY_URL``
+        whose password is not ``VALKEY_PASSWORD`` is refused: the proxy reads
+        the password from the chart Secret, so it would authenticate with the
+        wrong one. No message here carries a password or the URL.
+        """
+
+        secret_name = self.connector_grant_store_secret_name.strip()
+        if not secret_name:
+            raise ValueError(
+                "hosted_connector_requires_grant_store_secret: a hosted connector's caller "
+                "proxy reads the Valkey password from a Secret, and no Secret is named; "
+                "the chart sets CURIE_CONNECTOR_GRANT_STORE_SECRET_NAME on the API"
+            )
+        if self.valkey_url:
+            try:
+                parts = urlsplit(self.valkey_url)
+                password = parts.password
+            except ValueError:
+                raise ValueError("VALKEY_URL is not a parsable URL") from None
+            if password and unquote(password) != self.valkey_password:
+                raise ValueError(
+                    "grant_store_password_not_in_secret: VALKEY_URL carries a password "
+                    "that differs from VALKEY_PASSWORD, and the caller proxy reads only "
+                    "the Secret behind VALKEY_PASSWORD"
+                )
+            userinfo, at, hostport = parts.netloc.rpartition("@")
+            username = userinfo.split(":", 1)[0] if at else ""
+            netloc = f"{username}@{hostport}" if username else hostport
+            address = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        else:
+            # The same scheme choice as valkey_dsn(): the scheme carries valkey_tls.
+            scheme = "rediss" if self.valkey_tls else "redis"
+            address = f"{scheme}://{self.valkey_host}:{self.valkey_port}/0"
+        return GrantStore(
+            address=address, secret_name=secret_name, secret_key=GRANT_STORE_SECRET_KEY
+        )
+
     def e2e_install(self) -> E2EInstall:
         return E2EInstall(
             enabled=self.e2e_connector_enabled,
@@ -984,7 +1464,19 @@ class Settings(BaseSettings):
         # `rediss://` alone, so this one character is what carries valkey_tls
         # through from_url to the pool (#2315).
         scheme = "rediss" if self.valkey_tls else "redis"
-        return f"{scheme}://:{self.valkey_password}@{self.valkey_host}:{self.valkey_port}/0"
+        password = quote(self.valkey_password, safe="")
+        return f"{scheme}://:{password}@{self.valkey_host}:{self.valkey_port}/0"
+
+    def valkey_client_options(self) -> dict[str, Any]:
+        """Socket bounds every API Valkey client is built with (#5995).
+
+        Only options every redis-py connection class accepts: a unix:// URL
+        builds a connection that rejects socket_keepalive.
+        """
+        return {
+            "socket_timeout": self.valkey_socket_timeout_seconds,
+            "socket_connect_timeout": self.valkey_socket_connect_timeout_seconds,
+        }
 
     def upgrade_quiesce_key(self) -> str:
         return authoritative_key(self.worker_key_prefix, self.installation_id)
@@ -1018,6 +1510,47 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_api_tls(self) -> "Settings":
+        """Require complete TLS listener settings when any TLS option is set."""
+        cert = self.api_tls_cert_file.strip()
+        key = self.api_tls_key_file.strip()
+        present = [self.api_tls_port is not None, bool(cert), bool(key)]
+        if any(present) and not all(present):
+            raise ValueError(
+                "CURIE_API_TLS_PORT, CURIE_API_TLS_CERT_FILE and CURIE_API_TLS_KEY_FILE "
+                "must be set together"
+            )
+        if cert and not Path(cert).is_absolute():
+            raise ValueError("CURIE_API_TLS_CERT_FILE must be an absolute path")
+        if key and not Path(key).is_absolute():
+            raise ValueError("CURIE_API_TLS_KEY_FILE must be an absolute path")
+        return self
+
+    def validated_connector_proof_origin(self) -> str:
+        """Return the validated HTTPS JWKS/exchange origin without a trailing slash."""
+        raw = self.connector_proof_jwks_origin.strip()
+        if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+            raise ValueError("CURIE_CONNECTOR_PROOF_JWKS_ORIGIN must be an HTTPS origin")
+        parts = urlsplit(raw)
+        _ = parts.port
+        if (
+            parts.scheme != "https"
+            or not parts.hostname
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path not in ("", "/")
+            or parts.query
+            or parts.fragment
+            or "#" in raw
+            or "?" in raw
+        ):
+            raise ValueError(
+                "CURIE_CONNECTOR_PROOF_JWKS_ORIGIN must be an https:// origin "
+                "with no path, query, fragment or credentials"
+            )
+        return raw.rstrip("/")
+
+    @model_validator(mode="after")
     def _validate_connector_proxy(self) -> "Settings":
         # At boot, not at the first render: a key the proxy cannot use would
         # otherwise surface as a 500 on every connector deploy.
@@ -1036,6 +1569,13 @@ class Settings(BaseSettings):
         return self
 
     @model_validator(mode="after")
+    def _validate_connector_service_accounts(self) -> "Settings":
+        # At boot, not at the first render: a list the renderer cannot use
+        # would otherwise surface as a 500 on every connector deploy.
+        self._connector_service_account_map()
+        return self
+
+    @model_validator(mode="after")
     def _validate_runs_stream_agrees_with_curie_stream(self) -> "Settings":
         # The worker and dispatcher read only CURIE_STREAM (#3565).
         if self.curie_stream and self.curie_stream != self.runs_stream:
@@ -1046,6 +1586,37 @@ class Settings(BaseSettings):
                 "no worker consumes; set one, or set both to the same value"
             )
         return self
+
+    @field_validator("factory_publication_labels", mode="before")
+    @classmethod
+    def _validate_factory_publication_labels(cls, value: object) -> dict[str, list[str]]:
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                raise ValueError("CURIE_FACTORY_PUBLICATION_LABELS must be a JSON object") from None
+        if not isinstance(value, dict):
+            raise ValueError("CURIE_FACTORY_PUBLICATION_LABELS must be a JSON object")
+        normalized: dict[str, list[str]] = {}
+        for repository, labels in value.items():
+            try:
+                key = normalize_repo_full_name(repository).casefold()
+            except ValueError:
+                raise ValueError(
+                    f"CURIE_FACTORY_PUBLICATION_LABELS key {repository!r} "
+                    "must be exactly owner/repository"
+                ) from None
+            if (
+                not isinstance(labels, list)
+                or len(labels) > 10
+                or any(not isinstance(label, str) or not 1 <= len(label) <= 50 for label in labels)
+            ):
+                raise ValueError(
+                    f"CURIE_FACTORY_PUBLICATION_LABELS key {repository!r} "
+                    "must have at most 10 label strings of 1 to 50 characters"
+                )
+            normalized[key] = labels
+        return normalized
 
     @model_validator(mode="after")
     def _validate_github_repo_allowlist(self) -> "Settings":
@@ -1136,6 +1707,15 @@ class Settings(BaseSettings):
     def oidc_enabled(self) -> bool:
         """Whether generic OIDC login is configured (the issuer is the switch)."""
         return bool(self.oidc_issuer.strip())
+
+    @field_validator("personal_grant_namespace")
+    @classmethod
+    def _check_personal_grant_namespace(cls, value: str) -> str:
+        """Empty, or a namespace name custody rows can record (migration 0160's CHECK)."""
+
+        if value and not _DNS_LABEL.fullmatch(value):
+            raise ValueError("CURIE_PERSONAL_GRANT_NAMESPACE must be a Kubernetes namespace name")
+        return value
 
     @field_validator("oidc_required_claims", mode="before")
     @classmethod
@@ -1230,6 +1810,26 @@ class Settings(BaseSettings):
             )
         return self
 
+    @field_validator("factory_scheduled_sources", mode="before")
+    @classmethod
+    def _parse_factory_scheduled_sources(cls, value: object) -> object:
+        return parse_scheduled_sources(value)
+
+    @model_validator(mode="after")
+    def _check_scheduled_pilot(self) -> Self:
+        if self.factory_scheduled_sources and self.factory_scheduled_pilot is None:
+            raise ValueError("FACTORY_SCHEDULED_PILOT is required for scheduled sources")
+        pilot = self.factory_scheduled_pilot
+        if pilot is not None:
+            for source in self.factory_scheduled_sources:
+                if (source.target_ref, source.job, source.test_step) != (
+                    pilot.target_ref,
+                    pilot.job,
+                    pilot.test_step,
+                ):
+                    raise ValueError("scheduled source is outside the configured pilot")
+        return self
+
     @field_validator("test_installation_drivers", mode="before")
     @classmethod
     def _parse_test_installation_drivers(cls, value: object) -> object:
@@ -1300,6 +1900,53 @@ class Settings(BaseSettings):
                 "in production."
             )
         return self
+
+    # Cron claim lease. The chart's 10800 budget is a deployment value. Unset
+    # here, the process default matches the worker: 600 seconds. A set lease
+    # must cover that budget. Empty is not a lease.
+    delivery_budget_s: float = Field(
+        default=600.0,
+        ge=60.0,
+        le=43200.0,
+        validation_alias="CURIE_DELIVERY_BUDGET_S",
+    )
+    hook_claim_lease_s: float | None = Field(
+        default=None,
+        gt=0,
+        validation_alias="CURIE_HOOK_CLAIM_LEASE_S",
+    )
+
+    @model_validator(mode="after")
+    def _filesystem_object_store_requires_path(self) -> "Settings":
+        """Fail closed when filesystem bundle storage has no root directory."""
+        if self.object_store == "filesystem" and not self.object_store_path.strip():
+            raise ValueError(
+                "CURIE_OBJECT_STORE=filesystem requires a non-empty CURIE_OBJECT_STORE_PATH"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _hook_claim_lease_covers_the_budget(self) -> "Settings":
+        """Fail at construction if a cron claim's lease is shorter than a turn."""
+        lease = self.hook_claim_lease_s
+        if lease is not None and lease < self.delivery_budget_s:
+            raise ValueError(
+                f"CURIE_HOOK_CLAIM_LEASE_S ({lease!r}) must be at least "
+                f"CURIE_DELIVERY_BUDGET_S ({self.delivery_budget_s!r}): a shorter "
+                "lease reclaims a scheduled turn that is still running"
+            )
+        return self
+
+    @property
+    def effective_hook_claim_lease_s(self) -> float:
+        """The cron claim lease; the delivery budget when none is configured."""
+        if self.hook_claim_lease_s is None:
+            return self.delivery_budget_s
+        return self.hook_claim_lease_s
+
+    factory_voice_enabled: bool = False
+    factory_voice_model_path: Path = Path("/var/run/curie/voice/ggml-base.en.bin")
+    factory_voice_draft_ttl_seconds: int = Field(default=900, gt=0)
 
 
 @lru_cache

@@ -122,3 +122,62 @@ def test_reply_post_model_cannot_be_constructed_as_wire_1_2() -> None:
             message={"version": "1.0", "text": "x"},
             requested_by="U0EXAMPLE1",
         )  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("event", ["reply.update", "reply.post"])
+def test_plain_wire_round_trips_and_requires_plain_shape(event: str) -> None:
+    body = {"version": "1.4", "event": event, "target": _TARGET, "text_mode": "plain"}
+    if event == "reply.update":
+        body["text"] = "safe <!channel> [x](https://example.com)"
+    else:
+        body["message"] = {"version": "1.0", "text": "safe <!channel>"}
+        body["requested_by"] = ""
+    parsed = _decode(body)
+    assert parsed.version == "1.4"
+    assert parsed.text_mode == "plain"
+    assert _decode(json.loads(parsed.model_dump_json())) == parsed
+    for bad in (body | {"text_mode": None}, body | {"version": "1.0"}):
+        with pytest.raises(ValidationError):
+            _decode(bad)
+
+
+def test_plain_post_refuses_interaction_and_links() -> None:
+    body = {
+        "version": "1.4",
+        "event": "reply.post",
+        "target": _TARGET,
+        "requested_by": "",
+        "text_mode": "plain",
+        "message": {
+            "version": "1.0",
+            "text": "x",
+            "links": [{"label": "x", "url": "https://example.com"}],
+        },
+    }
+    with pytest.raises(ValidationError):
+        _decode(body)
+
+
+def test_plain_notice_keeps_verified_mention_separate_from_untrusted_text() -> None:
+    notice = {"before": "Review <!channel> ", "user_id": "U0EXAMPLE1", "after": " decides"}
+    body = {
+        "version": "1.4",
+        "event": "reply.update",
+        "target": _TARGET,
+        "text_mode": "plain",
+        "plain_notice": notice,
+        "text": "**Answer**\n\nReview <!channel> <@U0EXAMPLE1> decides",
+    }
+    parsed = _decode(body)
+    assert isinstance(parsed, ReplyUpdate)
+    assert parsed.plain_notice is not None
+    assert parsed.plain_notice.user_id == "U0EXAMPLE1"
+    assert _decode(json.loads(parsed.model_dump_json())) == parsed
+    for bad in (
+        body | {"text": "different text"},
+        body | {"plain_notice": notice | {"user_id": "<!channel>"}},
+        body | {"version": "1.0"},
+        body | {"version": "1.2", "text_mode": "verbatim", "delivery_id": _ID},
+    ):
+        with pytest.raises(ValidationError):
+            _decode(bad)

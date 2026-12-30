@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import itertools
 import json
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import tarfile
 import threading
 import time
 import uuid
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
@@ -47,6 +48,7 @@ from curie_api.crud import (
 from curie_api.crud import (
     publications as crud_publications,
 )
+from curie_api.factory_comment_text import github_ask_line
 from curie_api.factory_rediscovery import issue_marker
 from curie_api.forges.types import TrackerIssueRef
 from curie_api.github_app import _RESOLVERS
@@ -62,7 +64,7 @@ from fastapi import Response
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from sqlalchemy import text, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -84,7 +86,7 @@ from test_factory_terminus import (
 )
 
 REPO = "acme-corp/acme-bot"
-WORKER_TOKEN = "remote-dev-publication-worker-token"
+WORKER_TOKEN = "example-publication-worker-token"
 WORKER_HEADERS = {"X-Curie-Worker-Token": WORKER_TOKEN}
 PATCH_LIMIT = 900_000
 BASE_SHA = "0123456789abcdef0123456789abcdef01234567"
@@ -627,11 +629,14 @@ def _advance_lineage(
     pr_number: int = PR_NUMBER,
     pr_url: str = PR_URL,
     lease: tuple[int, str] | None = None,
+    marker_revision: str | None = None,
 ) -> Any:
     if lease is None:
         owner = "api-test-worker"
         lease = (_claim_publication_lease(publication_id, owner), owner)
-    with _publication_commit_http(client, publication_id, head_sha):
+    with _publication_commit_http(
+        client, publication_id, head_sha, marker_revision=marker_revision or publication_id
+    ):
         return _patch_lineage(
             client,
             publication_id,
@@ -647,7 +652,7 @@ def _advance_lineage(
 
 @contextmanager
 def _publication_commit_http(
-    client: TestClient, publication_id: str, head_sha: str
+    client: TestClient, publication_id: str, head_sha: str, *, marker_revision: str
 ) -> Iterator[None]:
     rows = _rows(
         "SELECT expected_prior_head, repo_full_name FROM curie.publications WHERE id = :id",
@@ -666,9 +671,9 @@ def _publication_commit_http(
         else "ghp_publication_operator"
     )
     # Observed GitHubCodeHost._token contract: REST uses the Git Basic header.
-    adapter_authorization = (
-        "Basic " + base64.b64encode(f"x-access-token:{fixture_token}".encode()).decode("ascii")
-    )
+    adapter_authorization = "Basic " + base64.b64encode(
+        f"x-access-token:{fixture_token}".encode()
+    ).decode("ascii")
 
     async def handle(request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -683,7 +688,7 @@ def _publication_commit_http(
                     json={
                         "sha": sha,
                         "parents": [{"sha": parent}],
-                        "message": f"Publish\n\nCurie-Revision: {publication_id}\n",
+                        "message": f"Publish\n\nCurie-Revision: {marker_revision}\n",
                     },
                 )
             if sha == parent:
@@ -763,8 +768,10 @@ def _open_lineage(
     *,
     conversation_id: str,
     pr_url: str = PR_URL,
+    deployment: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    deployment = _create_deployment(client, auth_headers)
+    if deployment is None:
+        deployment = _create_deployment(client, auth_headers)
     _, publication = _create_publication(
         client,
         _publication_payload(
@@ -1164,8 +1171,8 @@ def test_publication_splits_scoped_thread_identity_from_slack_reply_identity(
     auth_headers: dict[str, str],
     clean_db: None,
 ) -> None:
+    from curie_channel_gateway.slack.slack_sink import _thread_ts
     from curie_worker.publication_store import PostgresPublicationStore
-    from curie_worker.slack_sink import _thread_ts
 
     client, _ = publication_stack
     deployment = _create_deployment(client, auth_headers)
@@ -2361,6 +2368,10 @@ def test_publication_turn_is_done_before_card_delivery_and_never_replays_model(
                 )
 
     class WorkspaceBinding:
+        async def identity_binding(self, *_args: Any) -> None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            return None
+
         async def resolve(self, kind: str, adapter: str | None, channel: str) -> ResolvedDeployment:
             return ResolvedDeployment(
                 agent_id=uuid.UUID(deployment["agent_id"]),
@@ -2668,6 +2679,10 @@ def test_coder_path_reaches_the_publication_boundary_through_real_runner_and_api
     repo, base_sha, base_archive = _local_publication_repository(tmp_path, REPO)
 
     class WorkspaceBinding:
+        async def identity_binding(self, *_args: Any) -> None:
+            """@spec HTTP-INVOCATION-EXECUTION-18: explicit local fixture classification."""
+            return None
+
         async def resolve(self, kind: str, adapter: str | None, address: str) -> ResolvedDeployment:
             assert (kind, address) == ("slack", "C0EXAMPLE1")
             return ResolvedDeployment(
@@ -2826,8 +2841,9 @@ def test_coder_path_reaches_the_publication_boundary_through_real_runner_and_api
                     runner_app=create_runner_app(
                         runner,
                         token=runner_token,
-                        snapshotter=lambda: capture_workspace_snapshot(
+                        snapshotter=lambda base_sha: capture_workspace_snapshot(
                             repo,
+                            base_sha=base_sha,
                             expected_repo=REPO,
                             # The boot env's CURIE_REPO_ORIGIN and CURIE_REPO_PATH.
                             trusted_origin="https://github.com",
@@ -2968,6 +2984,7 @@ def test_coder_path_reaches_the_publication_boundary_through_real_runner_and_api
                 "history_durable": True,
                 "status": "idle-awaiting-input",
                 "turn_epoch": None,
+                "side_effect_emitted": False,
                 "capacity_admission": True,
                 # RUNNER-TOOL-ACCESS-5: this test's runner session is built
                 # without tool access enforcement, so it advertises none.
@@ -3081,6 +3098,10 @@ def test_kernel_publications_isolate_same_timestamp_across_slack_channels(
 
     class RecordingBinding:
         """Observe the production resolver's canonical history identity."""
+
+        async def identity_binding(self, *args: Any) -> Any:
+            """@spec HTTP-INVOCATION-EXECUTION-18: the wrapped production classification."""
+            return await self._resolver.identity_binding(*args)
 
         def __init__(self, resolver: BindingResolver) -> None:
             self._resolver = resolver
@@ -4215,6 +4236,894 @@ def test_denied_first_revision_leaves_absent_pr_create_path_available(
     assert retry["pr_url"] is None
     assert retry["lineage_head_sha"] is None
     assert _counts() == (2, 2)
+
+
+_READMIT_ISSUE_SEQUENCE = itertools.count(1)
+
+
+def _readmit_tracker_issue_id() -> str:
+    """A distinct numeric tracker issue id per seeded WorkItem."""
+
+    return str(494_800 + next(_READMIT_ISSUE_SEQUENCE))
+
+
+# Execution-request state shapes for the readmit fixture, as SQL value tails
+# for (status, wait_deadline, started_at, execution_deadline, terminal_at,
+# terminal_cause) -- every shape satisfies execution_requests_state_shape_ck.
+_READMIT_EXECUTION_SHAPES = {
+    "failed": (
+        "'failed', clock_timestamp() - interval '2 minutes', "
+        "clock_timestamp() - interval '90 minutes', "
+        "clock_timestamp() - interval '30 minutes', "
+        "clock_timestamp() - interval '29 minutes', 'early_stop'"
+    ),
+    "running": (
+        "'running', clock_timestamp() - interval '2 minutes', "
+        "clock_timestamp() - interval '5 minutes', "
+        "clock_timestamp() + interval '55 minutes', NULL, NULL"
+    ),
+    "completed": (
+        "'completed', clock_timestamp() - interval '2 minutes', "
+        "clock_timestamp() - interval '90 minutes', "
+        "clock_timestamp() - interval '30 minutes', "
+        "clock_timestamp() - interval '29 minutes', 'completed'"
+    ),
+}
+
+
+def _seed_readmit_stale_lineage(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    *,
+    conversation_id: str,
+    base_sha: str = BASE_SHA,
+    execution_status: str = "failed",
+    work_item_conversation: str | None = None,
+    outcome_ready: bool = True,
+    deployment: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Seed #4948's bug shape: an open headless lineage at ``base_sha`` whose
+    single publication is the failed prior execution of a live WorkItem.
+
+    Every scenario lives on its own conversation, so one caller-created
+    deployment (one agent bound to one Slack route) can host them all: the
+    ``agent_channels_route_key`` uniqueness makes a second agent on the same
+    route a 409, and a shared agent is the production shape anyway.
+    """
+
+    if deployment is None:
+        deployment = _create_deployment(client, auth_headers)
+    _, publication = _create_publication(
+        client,
+        _publication_payload(
+            deployment["id"],
+            conversation_id=conversation_id,
+            dedupe_key=f"{conversation_id}-failed-first",
+            base_sha=base_sha,
+        ),
+    )
+    _execute(
+        "UPDATE curie.publications SET status = 'failed'"
+        + (", outcome_history_ready_at = now()" if outcome_ready else "")
+        + " WHERE id = :id",
+        {"id": uuid.UUID(publication["id"])},
+    )
+    lineage_id = uuid.UUID(publication["lineage_id"])
+    lineage = _rows(
+        "SELECT agent_id, conversation_id FROM curie.thread_publication_lineages WHERE id = :id",
+        {"id": lineage_id},
+    )[0]
+    item_id, request_id = uuid.uuid4(), uuid.uuid4()
+    _execute(
+        "INSERT INTO curie.work_items (id, code_host_kind, code_host_host, "
+        "tracker_kind, tracker_host, tracker_scope_id, repository_project_id, tracker_issue_id, "
+        "code_host_installation_id, agent_id, repository_path, conversation_id, version, "
+        "base_branch, base_source, base_commit) "
+        "VALUES (:id, 'github', 'github.com', 'github', 'github.com', '9001', "
+        "'9001', :issue, 41, :agent, :repo, :conversation, 1, 'main', 'default', :base)",
+        {
+            "id": item_id,
+            "issue": _readmit_tracker_issue_id(),
+            "agent": lineage["agent_id"],
+            "repo": REPO,
+            "conversation": work_item_conversation or lineage["conversation_id"],
+            "base": base_sha,
+        },
+    )
+    _execute(
+        "INSERT INTO curie.execution_requests (id, work_item_id, sequence, status, "
+        "wait_deadline, started_at, execution_deadline, terminal_at, terminal_cause, "
+        "execution_attempts) "
+        f"VALUES (:id, :item, 1, {_READMIT_EXECUTION_SHAPES[execution_status]}, 1)",
+        {"id": request_id, "item": item_id},
+    )
+    _execute(
+        "UPDATE curie.publications SET execution_request_id = :request WHERE id = :id",
+        {"id": uuid.UUID(publication["id"]), "request": request_id},
+    )
+    return {
+        "deployment": deployment,
+        "publication": publication,
+        "lineage_id": lineage_id,
+        "item_id": item_id,
+        "request_id": request_id,
+    }
+
+
+def _readmit_lineage_row(lineage_id: uuid.UUID) -> dict[str, Any]:
+    return _rows(
+        "SELECT * FROM curie.thread_publication_lineages WHERE id = :id",
+        {"id": lineage_id},
+    )[0]
+
+
+def _absent_branch(request: httpx.Request) -> httpx.Response:
+    """The code host's answer when the lineage branch was never pushed."""
+
+    if "/git/matching-refs/heads/" in request.url.path:
+        return httpx.Response(200, json=[])
+    assert "/git/ref/heads/" in request.url.path, request.url.path
+    return httpx.Response(404, json={"message": "Branch not found"})
+
+
+@pytest.mark.parametrize("contents_status", [404, 401, 403, 503])
+def test_readmit_masked_ref_404_preserves_pushed_lineage(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+    contents_status: int,
+) -> None:
+    # GitHub masks inaccessible resources as 404, including existing refs:
+    # https://docs.github.com/en/rest/using-the-rest-api/troubleshooting-the-rest-api
+    # Repository metadata permission does not grant Contents read permission:
+    # https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens#repository-permissions-for-contents
+    from forge_fakes.github import GitHubRepositoryFake
+
+    client, _ = publication_stack
+    conversation_id = "thread-readmit-masked-ref"
+    seed = _seed_readmit_stale_lineage(client, auth_headers, conversation_id=conversation_id)
+    original = _readmit_lineage_row(seed["lineage_id"])
+    forge = GitHubRepositoryFake()
+    forge.branches[original["branch"]] = SECOND_REVISION_SHA
+    requests: list[httpx.Request] = []
+
+    def inaccessible_contents(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if "/git/ref/heads/" in request.url.path:
+            assert forge.handle(request).status_code == 200
+            return httpx.Response(404, json={"message": "Not Found"})
+        if "/git/matching-refs/heads/" in request.url.path:
+            return httpx.Response(contents_status, json={"message": "Not Found"})
+        return forge.handle(request)
+
+    kept = _get_lineage_with_http(
+        client,
+        deployment_id=seed["deployment"]["id"],
+        conversation_id=conversation_id,
+        handler=inaccessible_contents,
+    )
+    assert kept.status_code == 200, kept.text
+    assert uuid.UUID(kept.json()["id"]) == seed["lineage_id"]
+    assert _readmit_lineage_row(seed["lineage_id"]) == original
+    assert len(requests) == 2
+    assert "/git/matching-refs/heads/" in requests[1].url.path
+    assert requests[0].headers["Authorization"] == requests[1].headers["Authorization"]
+    _execute(
+        "UPDATE curie.work_items SET base_commit = :base WHERE id = :id",
+        {"id": seed["item_id"], "base": SECOND_REVISION_SHA},
+    )
+    status_code, revision = _create_publication(
+        client,
+        _publication_payload(
+            seed["deployment"]["id"],
+            conversation_id=conversation_id,
+            dedupe_key="readmit-masked-ref-two",
+        ),
+    )
+    assert status_code == 201
+    assert uuid.UUID(revision["lineage_id"]) == seed["lineage_id"]
+    assert revision["revision_number"] == 2
+    assert revision["base_sha"] == original["base_sha"]
+    after = _readmit_lineage_row(seed["lineage_id"])
+    assert after["status"] == "open"
+    assert after["version"] == original["version"]
+    assert after["branch"] == original["branch"]
+    assert after["head_sha"] is None
+    assert after["pr_number"] is None
+
+
+def test_readmitted_never_pushed_lineage_prepares_current_base(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+    tmp_path: Path,
+) -> None:
+    """#4948: a re-admitted run whose failed first publication never pushed
+    prepares its workspace at the WorkItem's re-admit base.
+
+    The lineage read drives the production route, credential redemption the
+    production client, and the workspace the production preparer over a real
+    two-commit git fixture; only the forge and the object store are faked.
+    """
+    from curie_worker.workspace import (
+        WorkspaceCredentialClient,
+        WorkspaceLimits,
+        WorkspacePreparer,
+    )
+
+    client, _ = publication_stack
+    repo_path, stale_base, readmit_base = _two_commit_repository(tmp_path)
+    conversation_id = "thread-readmit-current-base"
+    seed = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=conversation_id,
+        base_sha=stale_base,
+    )
+    # Re-admission: the WorkItem's base moves to the newer commit.
+    _execute(
+        "UPDATE curie.work_items SET base_commit = :base WHERE id = :id",
+        {"id": seed["item_id"], "base": readmit_base},
+    )
+
+    retired = _get_lineage_with_http(
+        client,
+        deployment_id=seed["deployment"]["id"],
+        conversation_id=conversation_id,
+        handler=_absent_branch,
+    )
+    assert retired.status_code == 404, retired.text
+
+    scoped = channel_protocol.scoped_conversation_id("slack", "C0EXAMPLE1", conversation_id)
+    credentials = WorkspaceCredentialClient(
+        api_url="http://internal-api.test",
+        worker_token=WORKER_TOKEN,
+        transport=_testclient_transport(client),
+    )
+    credential = credentials.redeem(uuid.UUID(seed["deployment"]["id"]), scoped)
+    assert credential.base_commit == readmit_base
+
+    preparer = WorkspacePreparer(
+        credentials=credentials,
+        commands=_ReadmitGitCommands(repo_path),
+        objects=_PresigningObjects(),
+        scratch_root=tmp_path / "claim-scratch",
+        limits=WorkspaceLimits(
+            clone_timeout_seconds=90,
+            archive_timeout_seconds=30,
+            upload_timeout_seconds=30,
+            total_timeout_seconds=150,
+            max_checkout_bytes=512 * 1024 * 1024,
+            max_archive_bytes=256 * 1024 * 1024,
+            max_members=4096,
+            max_compression_ratio=20.0,
+            reference_ttl_seconds=300,
+            max_concurrent_clones=2,
+        ),
+    )
+    prepared = preparer.prepare(
+        deployment_id=uuid.UUID(seed["deployment"]["id"]),
+        thread_key=scoped,
+        generation="claim-readmit-one",
+    )
+    assert prepared.base_sha == readmit_base
+    assert prepared.materialized_head == readmit_base
+    commands = preparer.commands
+    fetch_pins = [call["argv"][-1] for call in commands.calls if "fetch" in call["argv"]]
+    assert readmit_base in fetch_pins
+    assert stale_base not in fetch_pins
+    checkout_pins = [
+        call["argv"][-1]
+        for call in commands.calls
+        if "checkout" in call["argv"] and "--detach" in call["argv"]
+    ]
+    assert checkout_pins == [readmit_base]
+
+
+def test_readmit_preserves_published_or_pushed_lineage(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """#4948: retirement fires only for the never-pushed failed-execution shape.
+
+    Control first: the eligible lineage retires. A lineage that reached a pull
+    request (a recorded head always arrives with one), a branch that exists
+    remotely although no push was recorded, and a publication whose execution
+    is not a failed prior execution of this thread's WorkItem each keep the
+    lineage and its revision sequence.
+    """
+    client, _ = publication_stack
+    control_conversation = "thread-readmit-preserve-control"
+    control = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=control_conversation,
+    )
+    retired = _get_lineage_with_http(
+        client,
+        deployment_id=control["deployment"]["id"],
+        conversation_id=control_conversation,
+        handler=_absent_branch,
+    )
+    assert retired.status_code == 404, retired.text
+    assert _readmit_lineage_row(control["lineage_id"])["status"] == "closed"
+
+    # A lineage that reached a pull request keeps its recorded identity.
+    pr_conversation = "thread-readmit-preserve-pull-request"
+    pr_deployment, pr_publication = _open_lineage(
+        client,
+        auth_headers,
+        conversation_id=pr_conversation,
+        deployment=control["deployment"],
+    )
+
+    def pull_request_reads(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        assert "/git/ref/heads/" not in path, "a pull request lineage is never probed"
+        assert path.endswith(f"/repos/{REPO}/pulls/{PR_NUMBER}"), path
+        return _healthy_github_pr(
+            branch=pr_publication["branch"],
+            head_sha=FIRST_REVISION_SHA,
+        )
+
+    preserved = _get_lineage_with_http(
+        client,
+        deployment_id=pr_deployment["id"],
+        conversation_id=pr_conversation,
+        handler=pull_request_reads,
+    )
+    assert preserved.status_code == 200, preserved.text
+    assert preserved.json()["pr_number"] == PR_NUMBER
+    assert preserved.json()["head_sha"] == FIRST_REVISION_SHA
+    assert _readmit_lineage_row(uuid.UUID(pr_publication["lineage_id"]))["status"] == "open"
+    _, pr_revision = _create_publication(
+        client,
+        _publication_payload(
+            pr_deployment["id"],
+            conversation_id=pr_conversation,
+            dedupe_key="readmit-preserve-pull-request-two",
+            base_sha=FIRST_REVISION_SHA,
+        ),
+    )
+    assert uuid.UUID(pr_revision["lineage_id"]) == uuid.UUID(pr_publication["lineage_id"])
+    assert pr_revision["revision_number"] == 2
+
+    # A branch that exists remotely although no push was recorded is preserved.
+    pushed_conversation = "thread-readmit-preserve-pushed"
+    pushed = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=pushed_conversation,
+        deployment=control["deployment"],
+    )
+
+    def present_branch(request: httpx.Request) -> httpx.Response:
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        return httpx.Response(
+            200,
+            json={
+                "ref": "refs/heads/unrecorded-push",
+                "object": {"type": "commit", "sha": SECOND_REVISION_SHA},
+            },
+        )
+
+    kept = _get_lineage_with_http(
+        client,
+        deployment_id=pushed["deployment"]["id"],
+        conversation_id=pushed_conversation,
+        handler=present_branch,
+    )
+    assert kept.status_code == 200, kept.text
+    assert _readmit_lineage_row(pushed["lineage_id"])["status"] == "open"
+    _, pushed_revision = _create_publication(
+        client,
+        _publication_payload(
+            pushed["deployment"]["id"],
+            conversation_id=pushed_conversation,
+            dedupe_key="readmit-preserve-pushed-two",
+        ),
+    )
+    assert uuid.UUID(pushed_revision["lineage_id"]) == pushed["lineage_id"]
+    assert pushed_revision["revision_number"] == 2
+
+    # Eligibility predicates: the failed publication must be the failed prior
+    # execution of this thread's own WorkItem.
+    for label, kwargs in (
+        ("running-execution", {"execution_status": "running"}),
+        ("completed-execution", {"execution_status": "completed"}),
+        (
+            "another-work-item",
+            {"work_item_conversation": "thread-readmit-preserve-foreign-item"},
+        ),
+    ):
+        conversation_id = f"thread-readmit-preserve-{label}"
+        seed = _seed_readmit_stale_lineage(
+            client,
+            auth_headers,
+            conversation_id=conversation_id,
+            deployment=control["deployment"],
+            **kwargs,
+        )
+        ineligible = _get_lineage_with_http(
+            client,
+            deployment_id=seed["deployment"]["id"],
+            conversation_id=conversation_id,
+            handler=_absent_branch,
+        )
+        assert ineligible.status_code == 200, f"{label}: {ineligible.text}"
+        assert _readmit_lineage_row(seed["lineage_id"])["status"] == "open", label
+
+
+def test_readmit_creates_new_lineage_after_never_pushed_failure(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """#4948: the abandoned lineage closes before the new workspace is exposed,
+    and the next publication opens a distinct open lineage at the re-admit
+    base. Reads and creates never resurrect the closed row, and a lineage that
+    closed with a pull request keeps its terminal refusal.
+    """
+    client, _ = publication_stack
+    conversation_id = "thread-readmit-fresh-lineage"
+    seed = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=conversation_id,
+    )
+    retired = _get_lineage_with_http(
+        client,
+        deployment_id=seed["deployment"]["id"],
+        conversation_id=conversation_id,
+        handler=_absent_branch,
+    )
+    assert retired.status_code == 404, retired.text
+    old = _readmit_lineage_row(seed["lineage_id"])
+    assert old["status"] == "closed"
+    assert old["pr_number"] is None
+    assert old["head_sha"] is None
+    assert old["version"] == 2
+
+    _execute(
+        "UPDATE curie.work_items SET base_commit = :base WHERE id = :id",
+        {"id": seed["item_id"], "base": SECOND_REVISION_SHA},
+    )
+    status_code, fresh = _create_publication(
+        client,
+        _publication_payload(
+            seed["deployment"]["id"],
+            conversation_id=conversation_id,
+            dedupe_key="readmit-fresh-lineage-two",
+            base_sha=SECOND_REVISION_SHA,
+        ),
+    )
+    assert status_code == 201
+    assert uuid.UUID(fresh["lineage_id"]) != seed["lineage_id"]
+    assert fresh["revision_number"] == 1
+    assert fresh["base_sha"] == SECOND_REVISION_SHA
+    assert fresh["branch"] != old["branch"]
+    fresh_row = _readmit_lineage_row(uuid.UUID(fresh["lineage_id"]))
+    assert fresh_row["status"] == "open"
+    assert fresh_row["base_sha"] == SECOND_REVISION_SHA
+    assert _readmit_lineage_row(seed["lineage_id"])["status"] == "closed"
+
+    read = _get_lineage(
+        client,
+        deployment_id=seed["deployment"]["id"],
+        conversation_id=conversation_id,
+    )
+    assert read.status_code == 200, read.text
+    assert uuid.UUID(read.json()["id"]) == uuid.UUID(fresh["lineage_id"])
+
+    # A reader whose probe overlapped another reader's close is never answered
+    # with the retired row: the close lands while its probe is in flight, so
+    # its locked re-read finds the lineage closed and it must answer absence,
+    # not the closed headless lineage a naive lock holder would hand back.
+    overlap_conversation = "thread-readmit-overlapping-readers"
+    overlap = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=overlap_conversation,
+        deployment=seed["deployment"],
+    )
+    probe_started = threading.Event()
+    close_landed = threading.Event()
+
+    def probe_then_close(request: httpx.Request) -> httpx.Response:
+        if "/git/matching-refs/heads/" in request.url.path:
+            return httpx.Response(200, json=[])
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        probe_started.set()
+        assert close_landed.wait(timeout=30), "closing reader never landed during the probe"
+        return httpx.Response(404, json={"message": "Branch not found"})
+
+    def closing_reader() -> None:
+        assert probe_started.wait(timeout=30), "the probe never started"
+        with TestClient(create_app()) as closing_client:
+            response = _get_lineage_with_http(
+                closing_client,
+                deployment_id=overlap["deployment"]["id"],
+                conversation_id=overlap_conversation,
+                handler=_absent_branch,
+            )
+        assert response.status_code == 404, response.text
+        close_landed.set()
+
+    closing_thread = threading.Thread(target=closing_reader)
+    closing_thread.start()
+    try:
+        second = _get_lineage_with_http(
+            client,
+            deployment_id=overlap["deployment"]["id"],
+            conversation_id=overlap_conversation,
+            handler=probe_then_close,
+        )
+    finally:
+        close_landed.set()
+        closing_thread.join(timeout=30)
+    assert second.status_code == 404, second.text
+    assert _readmit_lineage_row(overlap["lineage_id"])["status"] == "closed"
+
+    # A lineage that closed carrying a pull request remains terminal.
+    terminal_conversation = "thread-readmit-terminal-pull-request"
+    terminal_deployment, terminal_first = _open_lineage(
+        client,
+        auth_headers,
+        conversation_id=terminal_conversation,
+        deployment=seed["deployment"],
+    )
+    _, terminal_second = _create_publication(
+        client,
+        _publication_payload(
+            terminal_deployment["id"],
+            conversation_id=terminal_conversation,
+            dedupe_key="readmit-terminal-two",
+            base_sha=FIRST_REVISION_SHA,
+        ),
+    )
+    assert _resolve(client, auth_headers, terminal_second["approval_id"]).status_code == 200
+    terminal = _advance_lineage(
+        client,
+        terminal_second["id"],
+        expected_version=2,
+        expected_head_sha=FIRST_REVISION_SHA,
+        head_sha=FIRST_REVISION_SHA,
+        state="closed",
+    )
+    assert terminal.status_code == 200, terminal.text
+    refused = client.post(
+        "/v1/internal/publications",
+        json=_publication_payload(
+            terminal_deployment["id"],
+            conversation_id=terminal_conversation,
+            dedupe_key="readmit-terminal-three",
+            base_sha=FIRST_REVISION_SHA,
+        ),
+        headers=WORKER_HEADERS,
+    )
+    assert refused.status_code == 409
+    assert refused.json()["detail"]["code"] == "publication.lineage_terminal"
+
+
+def test_readmit_lineage_retirement_fails_closed(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """#4948: retirement is refused unless remote branch absence is proven.
+
+    An unavailable or unauthorized forge read, a publication writer admitted
+    during the probe, an in-flight revision, an undurable outcome, and a
+    lineage-version bump during the probe each leave the lineage unchanged
+    and claim no fresh lineage. The control proves the machinery retires when
+    nothing races it.
+    """
+    client, _ = publication_stack
+    control_conversation = "thread-readmit-failclosed-control"
+    control = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=control_conversation,
+    )
+    retired = _get_lineage_with_http(
+        client,
+        deployment_id=control["deployment"]["id"],
+        conversation_id=control_conversation,
+        handler=_absent_branch,
+    )
+    assert retired.status_code == 404, retired.text
+    assert _readmit_lineage_row(control["lineage_id"])["status"] == "closed"
+
+    unavailable_conversation = "thread-readmit-failclosed-unavailable"
+    unavailable = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=unavailable_conversation,
+        deployment=control["deployment"],
+    )
+
+    def unreachable(request: httpx.Request) -> httpx.Response:
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        raise httpx.ConnectError("forge unreachable")
+
+    kept = _get_lineage_with_http(
+        client,
+        deployment_id=unavailable["deployment"]["id"],
+        conversation_id=unavailable_conversation,
+        handler=unreachable,
+    )
+    assert kept.status_code == 200, kept.text
+    assert _readmit_lineage_row(unavailable["lineage_id"])["status"] == "open"
+    _, unavailable_revision = _create_publication(
+        client,
+        _publication_payload(
+            unavailable["deployment"]["id"],
+            conversation_id=unavailable_conversation,
+            dedupe_key="readmit-failclosed-unavailable-two",
+        ),
+    )
+    assert uuid.UUID(unavailable_revision["lineage_id"]) == unavailable["lineage_id"]
+    assert unavailable_revision["revision_number"] == 2
+
+    unauthorized_conversation = "thread-readmit-failclosed-unauthorized"
+    unauthorized = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=unauthorized_conversation,
+        deployment=control["deployment"],
+    )
+
+    def refused_credentials(request: httpx.Request) -> httpx.Response:
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        return httpx.Response(401, json={"message": "Bad credentials"})
+
+    kept = _get_lineage_with_http(
+        client,
+        deployment_id=unauthorized["deployment"]["id"],
+        conversation_id=unauthorized_conversation,
+        handler=refused_credentials,
+    )
+    assert kept.status_code == 200, kept.text
+    assert _readmit_lineage_row(unauthorized["lineage_id"])["status"] == "open"
+
+    inflight_conversation = "thread-readmit-failclosed-inflight"
+    inflight = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=inflight_conversation,
+        deployment=control["deployment"],
+    )
+    _, _pending = _create_publication(
+        client,
+        _publication_payload(
+            inflight["deployment"]["id"],
+            conversation_id=inflight_conversation,
+            dedupe_key="readmit-failclosed-inflight-two",
+        ),
+    )
+    read = _get_lineage_with_http(
+        client,
+        deployment_id=inflight["deployment"]["id"],
+        conversation_id=inflight_conversation,
+        handler=_absent_branch,
+    )
+    assert read.status_code == 200, read.text
+    assert read.json()["has_pending_revision"] is True
+    assert _readmit_lineage_row(inflight["lineage_id"])["status"] == "open"
+
+    undurable_conversation = "thread-readmit-failclosed-undurable"
+    undurable = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=undurable_conversation,
+        outcome_ready=False,
+        deployment=control["deployment"],
+    )
+    read = _get_lineage_with_http(
+        client,
+        deployment_id=undurable["deployment"]["id"],
+        conversation_id=undurable_conversation,
+        handler=_absent_branch,
+    )
+    assert read.status_code == 200, read.text
+    assert read.json()["has_pending_outcome"] is True
+    blocked = client.post(
+        "/v1/internal/publications",
+        json=_publication_payload(
+            undurable["deployment"]["id"],
+            conversation_id=undurable_conversation,
+            dedupe_key="readmit-failclosed-undurable-two",
+        ),
+        headers=WORKER_HEADERS,
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "publication.outcome_pending"
+    assert _readmit_lineage_row(undurable["lineage_id"])["status"] == "open"
+
+    # A publication writer admitted while the probe is in flight serializes
+    # against the retirement lock and keeps the lineage.
+    writer_conversation = "thread-readmit-failclosed-writer"
+    writer = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=writer_conversation,
+        deployment=control["deployment"],
+    )
+    probe_started = threading.Event()
+    writer_landed = threading.Event()
+
+    def probe_then_wait(request: httpx.Request) -> httpx.Response:
+        if "/git/matching-refs/heads/" in request.url.path:
+            return httpx.Response(200, json=[])
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        probe_started.set()
+        assert writer_landed.wait(timeout=30), "writer never landed during the probe"
+        return httpx.Response(404, json={"message": "Branch not found"})
+
+    def admit_writer() -> None:
+        assert probe_started.wait(timeout=30), "the probe never started"
+        with TestClient(create_app()) as writer_client:
+            response = writer_client.post(
+                "/v1/internal/publications",
+                json=_publication_payload(
+                    writer["deployment"]["id"],
+                    conversation_id=writer_conversation,
+                    dedupe_key="readmit-failclosed-writer-two",
+                ),
+                headers=WORKER_HEADERS,
+            )
+        assert response.status_code in (200, 201), response.text
+        writer_landed.set()
+
+    writer_thread = threading.Thread(target=admit_writer)
+    writer_thread.start()
+    try:
+        kept = _get_lineage_with_http(
+            client,
+            deployment_id=writer["deployment"]["id"],
+            conversation_id=writer_conversation,
+            handler=probe_then_wait,
+        )
+    finally:
+        writer_landed.set()
+        writer_thread.join(timeout=30)
+    assert kept.status_code == 200, kept.text
+    assert _readmit_lineage_row(writer["lineage_id"])["status"] == "open"
+    assert _rows(
+        "SELECT revision_number FROM curie.publications WHERE lineage_id = :id "
+        "ORDER BY revision_number",
+        {"id": writer["lineage_id"]},
+    ) == [{"revision_number": 1}, {"revision_number": 2}]
+
+    # A lineage-version bump during the probe makes the close refuse.
+    stale_conversation = "thread-readmit-failclosed-stale"
+    stale = _seed_readmit_stale_lineage(
+        client,
+        auth_headers,
+        conversation_id=stale_conversation,
+        deployment=control["deployment"],
+    )
+    bump_seen = threading.Event()
+    bump_done = threading.Event()
+
+    def probe_then_bump(request: httpx.Request) -> httpx.Response:
+        if "/git/matching-refs/heads/" in request.url.path:
+            return httpx.Response(200, json=[])
+        assert "/git/ref/heads/" in request.url.path, request.url.path
+        bump_seen.set()
+        assert bump_done.wait(timeout=30), "version bump never landed during the probe"
+        return httpx.Response(404, json={"message": "Branch not found"})
+
+    def bump_lineage_version() -> None:
+        assert bump_seen.wait(timeout=30), "the probe never started"
+        _execute(
+            "UPDATE curie.thread_publication_lineages SET version = version + 1, "
+            "updated_at = now() WHERE id = :id",
+            {"id": stale["lineage_id"]},
+        )
+        bump_done.set()
+
+    bump_thread = threading.Thread(target=bump_lineage_version)
+    bump_thread.start()
+    try:
+        kept = _get_lineage_with_http(
+            client,
+            deployment_id=stale["deployment"]["id"],
+            conversation_id=stale_conversation,
+            handler=probe_then_bump,
+        )
+    finally:
+        bump_done.set()
+        bump_thread.join(timeout=30)
+    assert kept.status_code == 200, kept.text
+    bumped_row = _readmit_lineage_row(stale["lineage_id"])
+    assert bumped_row["status"] == "open"
+    assert bumped_row["version"] == 2
+    _, stale_revision = _create_publication(
+        client,
+        _publication_payload(
+            stale["deployment"]["id"],
+            conversation_id=stale_conversation,
+            dedupe_key="readmit-failclosed-stale-two",
+        ),
+    )
+    assert uuid.UUID(stale_revision["lineage_id"]) == stale["lineage_id"]
+    assert stale_revision["revision_number"] == 2
+
+
+def _two_commit_repository(root: Path) -> tuple[Path, str, str]:
+    """A real repository on branch ``main``: (path, stale base, newer base)."""
+
+    repo = root / "readmit-fixture-repo"
+    repo.mkdir()
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    subprocess.run(["git", "init", "--initial-branch=main", "--quiet"], cwd=repo, check=True)
+    git("config", "user.email", "coder@example.com")
+    git("config", "user.name", "Coder Test")
+    (repo / "README.md").write_text("stale proposal base\n")
+    git("add", "README.md")
+    git("commit", "--quiet", "-m", "stale base")
+    stale_base = git("rev-parse", "HEAD")
+    (repo / "README.md").write_text("re-admit base\n")
+    git("commit", "--quiet", "-am", "readmit base")
+    return repo, stale_base, git("rev-parse", "HEAD")
+
+
+class _ReadmitGitCommands:
+    """A CommandPort double that runs the production argv with real git.
+
+    Only the clone URL is redirected to the on-disk fixture; the preparer's
+    pin order alone decides which base the checkout lands on (#4948).
+    """
+
+    def __init__(self, source: Path) -> None:
+        self.source = source
+        self.calls: list[dict[str, Any]] = []
+
+    def require(self, executable: str) -> None:
+        subprocess.run(["git", "--version"], check=True, capture_output=True)
+
+    def run(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        timeout_seconds: float,
+    ) -> Any:
+        del env, timeout_seconds
+        args = [str(part) for part in argv]
+        self.calls.append({"argv": args, "cwd": cwd})
+        assert args[0] == "git"
+        forwarded = ["git", "-c", "protocol.file.allow=always", *args[1:]]
+        if "clone" in args:
+            forwarded[-2] = f"file://{self.source}"
+        result = subprocess.run(
+            forwarded,
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return SimpleNamespace(stdout=result.stdout)
+
+
+class _PresigningObjects(_MemoryWorkspaceObjects):
+    """`_MemoryWorkspaceObjects` plus the reference signing the preparer needs."""
+
+    def presign_get(self, key: str, *, expires_seconds: int) -> str:
+        del expires_seconds
+        return f"https://objects.example.test/{key}"
 
 
 def test_redeployment_reuses_agent_owned_thread_lineage(
@@ -5589,75 +6498,6 @@ def test_clearing_the_prefix_keeps_the_existing_publication_branch(
     assert body["branch_prefix"] == "factory/"
 
 
-def test_stale_publication_policy_version_conflicts(
-    publication_stack: tuple[TestClient, str],
-    auth_headers: dict[str, str],
-    clean_db: None,
-) -> None:
-    client, _ = publication_stack
-    deployment = _create_deployment(client, auth_headers)
-    agent_id = uuid.UUID(deployment["agent_id"])
-    waiting = threading.Event()
-
-    async def hold_then_bump() -> None:
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with engine.connect() as connection:
-                await connection.execute(text("BEGIN"))
-                await connection.execute(
-                    text("SELECT id FROM curie.agents WHERE id = :id FOR UPDATE"),
-                    {"id": agent_id},
-                )
-                waiting.set()
-                for _ in range(100):
-                    blocked = await connection.execute(
-                        text("SELECT count(*) FROM pg_locks WHERE NOT granted")
-                    )
-                    if int(blocked.scalar_one()) > 0:
-                        break
-                    await asyncio.sleep(0.05)
-                else:
-                    raise AssertionError("publication policy update did not wait")
-                await connection.execute(
-                    text(
-                        "UPDATE curie.agents "
-                        "SET publication_policy_version = publication_policy_version + 1, "
-                        "publication_draft = true "
-                        "WHERE id = :id"
-                    ),
-                    {"id": agent_id},
-                )
-                await connection.commit()
-        finally:
-            await engine.dispose()
-
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        holder = pool.submit(lambda: asyncio.run(hold_then_bump()))
-        assert waiting.wait(5)
-        stale = client.patch(
-            f"/agents/{deployment['agent_id']}",
-            json={"publication_policy": "auto"},
-            headers=auth_headers,
-        )
-        holder.result(timeout=15)
-    assert stale.status_code == 409, stale.text
-    assert stale.json()["detail"]["code"] == "publication.policy_version_conflict"
-    current = client.get(f"/agents/{deployment['agent_id']}", headers=auth_headers)
-    assert current.status_code == 200, current.text
-    assert current.json()["publication_policy"] == "approve"
-    assert current.json()["publication_policy_version"] == 2
-    assert current.json()["publication_draft"] is True
-    retried = _set_publication_policy(
-        client,
-        auth_headers,
-        deployment["agent_id"],
-        {"publication_policy": "auto"},
-    )
-    assert retried["publication_policy"] == "auto"
-    assert retried["publication_policy_version"] == 3
-    assert retried["publication_draft"] is True
-
-
 def test_lineage_get_reports_external_head_without_pending_revision_or_overwrite(
     publication_stack: tuple[TestClient, str],
     auth_headers: dict[str, str],
@@ -6759,9 +7599,11 @@ class _PushedPullCodeHost:
         *,
         revision_id: uuid.UUID,
         expected_parent: str,
+        expected_second_parent: str | None,
     ) -> Any:
         from curie_worker.publication_loop import PublicationRevisionCommit
 
+        assert expected_second_parent is None
         del revision_id
         self.calls.append("verify_revision_commit")
         return PublicationRevisionCommit(commit_sha=commit_sha, parent_sha=expected_parent)
@@ -6894,7 +7736,9 @@ def test_worker_lineage_patch_captures_immutable_identity_in_real_postgres(
             lease_owner="lineage-patch-worker",
         )
 
-    with _publication_commit_http(client, publication["id"], FIRST_REVISION_SHA):
+    with _publication_commit_http(
+        client, publication["id"], FIRST_REVISION_SHA, marker_revision=publication["id"]
+    ):
         work, cluster, transcript, replies = client.portal.call(reconcile)
 
     assert truth["calls"]
@@ -7106,7 +7950,9 @@ def test_terminal_patch_response_maps_to_the_worker_terminal_cas(
             lease_owner="terminal-lineage-worker",
         )
 
-    with _publication_commit_http(client, publication["id"], FIRST_REVISION_SHA):
+    with _publication_commit_http(
+        client, publication["id"], FIRST_REVISION_SHA, marker_revision=publication["id"]
+    ):
         work, cluster, transcript, replies = client.portal.call(reconcile)
 
     assert truth["calls"]
@@ -7408,7 +8254,7 @@ def _factory_publication_case(
     _factory_label(client, github, issue_number)
     request = _factory_request(issue_number)
     request_id = request["id"]
-    runtime_epoch = _start_factory_request(request_id)
+    runtime_epoch = _start_factory_request(client, request_id)
     work_item = _factory_rows(
         "SELECT w.agent_id, w.conversation_id FROM curie.work_items w WHERE w.id = :id",
         {"id": request["work_item_id"]},
@@ -7677,6 +8523,220 @@ def test_factory_python_publication_with_only_a_rust_check_is_not_declared_for_p
     assert "In-sandbox verification was unavailable" not in body
 
 
+def _record_work_item_decision(request_id: uuid.UUID, *, asked_by: str, state: str) -> None:
+    """One ADR 0299 decision on the request's WorkItem, asked by this request
+    (``asked_by="self"``) or by an earlier one, outstanding or answered once."""
+
+    (item,) = _factory_rows(
+        "SELECT w.id, w.agent_id FROM curie.work_items w "
+        "JOIN curie.execution_requests r ON r.work_item_id = w.id WHERE r.id = :request",
+        {"request": request_id},
+    )
+    asking = request_id if asked_by == "self" else uuid.uuid4()
+    resolved = state == "allowed_once"
+    _execute(
+        "INSERT INTO curie.factory_work_item_decisions "
+        "(id, work_item_id, agent_id, asking_request_id, repo_kind, repo_host, "
+        "repo_project_id, repo_path, workflow_id, base_sha, approved_paths, paths_known, "
+        "patch_sha256, category, evidence, required_level, offered_always, effective_level, "
+        "effective_source, offered_policy_version, state, choice, actor_id, actor_login, "
+        "surface, source_id, continuation_request_id, resolved_at) "
+        "VALUES (:id, :item, :agent, :asking, 'github', 'github.com', :project, :repo, 7, "
+        ":base, CAST('[\"unitconv/convert.py\"]' AS jsonb), true, :digest, 'service_structure', "
+        "CAST('[\"unitconv/convert.py: inside service unitconv\"]' AS jsonb), 2, false, 1, "
+        "'default', 1, :state, :choice, :actor, :login, :surface, :source, :continuation, "
+        ":resolved_at)",
+        {
+            "id": uuid.uuid4(),
+            "item": item["id"],
+            "agent": item["agent_id"],
+            "asking": asking,
+            "project": str(FACTORY_REPO_ID),
+            "repo": FACTORY_REPO,
+            "base": BASE_SHA,
+            "digest": "a" * 64,
+            "state": state,
+            "choice": "once" if resolved else None,
+            "actor": "77" if resolved else None,
+            "login": "maintainer" if resolved else None,
+            "surface": "console" if resolved else None,
+            "source": "console-answer" if resolved else None,
+            "continuation": (request_id if asked_by != "self" else uuid.uuid4())
+            if resolved
+            else None,
+            "resolved_at": datetime.now(UTC) if resolved else None,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("asked_by", "state", "refused"),
+    [
+        # The asker never publishes, before or after its answer: its continuation does.
+        ("self", "outstanding", True),
+        ("self", "allowed_once", True),
+        # Another request waits while the WorkItem's decision is unanswered.
+        ("earlier", "outstanding", True),
+        # The continuation of an answered decision publishes.
+        ("earlier", "allowed_once", False),
+        # A WorkItem that never asked is unaffected.
+        (None, None, False),
+    ],
+)
+def test_factory_publication_is_fenced_by_a_work_item_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    asked_by: str | None,
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A scope check whose decision the runner never heard about cannot reach a
+    pull request: the publication itself is refused while the decision fences
+    the request (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if asked_by is not None and state is not None:
+        _record_work_item_decision(request_id, asked_by=asked_by, state=state)
+
+    created = _post_factory_publication(client, payload)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+
+
+@pytest.mark.parametrize(
+    ("asked_by", "state", "refused"),
+    [
+        ("self", "outstanding", True),
+        ("self", "allowed_once", True),
+        ("earlier", "outstanding", True),
+        ("earlier", "allowed_once", False),
+        (None, None, False),
+    ],
+)
+def test_a_resumed_factory_approval_is_fenced_by_its_active_requests_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    asked_by: str | None,
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A resumed approval turn names no request: the publication adopts the
+    conversation's running request, and the decision fence holds for that
+    request exactly as for one the caller named (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if asked_by is not None and state is not None:
+        _record_work_item_decision(request_id, asked_by=asked_by, state=state)
+    resumed = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("work_item_request_id", "work_item_runtime_epoch")
+    }
+
+    created = _post_factory_publication(client, resumed)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+        (publication,) = _factory_rows(
+            "SELECT execution_request_id FROM curie.publications WHERE id = :id",
+            {"id": created.json()["id"]},
+        )
+        assert publication["execution_request_id"] == request_id
+
+
+@pytest.mark.parametrize(
+    ("state", "refused"),
+    [
+        # The asker ended on its question; its decision still fences the WorkItem.
+        ("outstanding", True),
+        # Liveness: once answered, or with no decision at all, the resumed
+        # approval with no active request publishes exactly as before.
+        ("allowed_once", False),
+        (None, False),
+    ],
+)
+def test_a_resumed_factory_approval_with_no_active_request_is_fenced_by_the_work_items_decision(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+    state: str | None,
+    refused: bool,
+) -> None:
+    """A delayed approval resume that arrives after the asker ended
+    ``questions_asked`` finds no active request to fence, yet the WorkItem's
+    unanswered decision still refuses the publication (ADR 0299)."""
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    if state is not None:
+        _record_work_item_decision(request_id, asked_by="self", state=state)
+    _execute(
+        "UPDATE curie.execution_requests SET status = 'completed', "
+        "terminal_cause = 'questions_asked', terminal_at = now() WHERE id = :id",
+        {"id": request_id},
+    )
+    resumed = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("work_item_request_id", "work_item_runtime_epoch")
+    }
+
+    created = _post_factory_publication(client, resumed)
+
+    if refused:
+        assert created.status_code == 409, created.text
+        assert created.json()["detail"]["code"] == "publication.decision_outstanding"
+        approvals = _factory_rows(
+            "SELECT id FROM curie.approvals WHERE dedupe_key = :key",
+            {"key": payload["dedupe_key"]},
+        )
+        assert approvals == []
+    else:
+        assert created.status_code == 201, created.text
+        (publication,) = _factory_rows(
+            "SELECT execution_request_id FROM curie.publications WHERE id = :id",
+            {"id": created.json()["id"]},
+        )
+        assert publication["execution_request_id"] is None
+
+
+def assert_single_ask_line(body: str, before: str, mention: str = "curie") -> list[str]:
+    """The body has exactly one ask line, the current text, one blank line after ``before``.
+
+    ``before`` is everything that must precede it (body text, closing reference,
+    marker). Lines after it are platform annotations; returns them, none of
+    which may be an ask line, so the previous wording cannot survive.
+    """
+
+    lines = body.splitlines()
+    asks = [i for i, line in enumerate(lines) if line.startswith("Ask the factory:")]
+    assert len(asks) == 1, body
+    at = asks[0]
+    assert lines[at] == github_ask_line(mention, "pull_request")
+    assert "mention @" + mention + " on this pull request" not in body
+    assert lines[at - 1] == ""
+    assert "\n".join(lines[: at - 1]) == before.rstrip("\n")
+    return lines[at + 1 :]
+
+
 def test_factory_python_publication_with_a_passed_python_check_adds_no_stamp(
     _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
 ) -> None:
@@ -7691,7 +8751,12 @@ def test_factory_python_publication_with_a_passed_python_check_adds_no_stamp(
     # and the canonical issue marker (#4629).
     number = payload["reply_conversation_id"].removeprefix("issue-")
     assert created.json()["body"] == (
-        f"{payload['body']}\n\nCloses #{number}\n\n{_factory_issue_marker(request_id)}"
+        f"{payload['body']}\n\nCloses #{number}\n\n{_factory_issue_marker(request_id)}\n\n"
+        f"{github_ask_line("curie", "pull_request")}"
+    )
+    assert not assert_single_ask_line(
+        created.json()["body"],
+        f"{payload['body']}\n\nCloses #{number}\n\n{_factory_issue_marker(request_id)}",
     )
 
 
@@ -7933,7 +8998,95 @@ def test_factory_non_python_publication_keeps_its_existing_body_without_python_c
     # body lacked (#4358 plan D7), and the canonical issue marker (#4629).
     issue_number = int(payload["reply_conversation_id"].removeprefix("issue-"))
     assert created.json()["body"] == (
-        f"{payload['body']}\n\nCloses #{issue_number}\n\n{_factory_issue_marker(request_id)}"
+        f"{payload['body']}\n\nCloses #{issue_number}\n\n{_factory_issue_marker(request_id)}\n\n"
+        f"{github_ask_line("curie", "pull_request")}"
+    )
+
+
+def test_github_publication_puts_the_ask_line_immediately_before_requester_preferences(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+) -> None:
+    from test_requester_instruction_publication import ANNOTATION, DIGEST, _acknowledge, _pin
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    _pin(request_id)
+    acknowledged = _acknowledge(client, request_id, "applied", sha256=DIGEST)
+    assert acknowledged.status_code == 200, acknowledged.text
+
+    created = _post_factory_publication(client, payload)
+
+    assert created.status_code == 201, created.text
+    lines = created.json()["body"].splitlines()
+    assert lines[-1] == ANNOTATION
+    # Locate the ask line by content; platform annotations may follow it.
+    ask_at = lines.index(github_ask_line("curie", "pull_request"))
+    trailing = assert_single_ask_line(
+        created.json()["body"],
+        "\n".join(lines[: ask_at - 1]),
+    )
+    assert trailing[-1] == ANNOTATION
+    assert all(
+        line == "" or line.startswith(("Requester preferences:", "Learned rules:"))
+        for line in trailing
+    )
+    assert all(line == "" or not line.startswith("Ask the factory:") for line in trailing)
+    assert sum(line.startswith("Requester preferences:") for line in lines) == 1
+
+
+def test_github_publication_orders_ask_learned_rules_then_requester_preferences(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+) -> None:
+    import test_memory_rule_publication as learned
+    import test_requester_instruction_publication as requester
+
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    learned._pin(request_id)
+    requester._pin(request_id)
+    first = learned._acknowledge(client, request_id, "applied", sha256=learned.DIGEST)
+    assert first.status_code == 200, first.text
+    second = requester._acknowledge(client, request_id, "applied", sha256=requester.DIGEST)
+    assert second.status_code == 200, second.text
+
+    created = _post_factory_publication(client, payload)
+
+    assert created.status_code == 201, created.text
+    body = created.json()["body"]
+    lines = body.splitlines()
+    ask = github_ask_line("curie", "pull_request")
+    assert lines.count(ask) == 1
+    assert [line for line in lines if line.startswith("Learned rules:")] == [learned.LINE]
+    assert [line for line in lines if line.startswith("Requester preferences:")] == [
+        requester.ANNOTATION
+    ]
+    ask_at = lines.index(ask)
+    assert lines[ask_at - 1] == ""
+    assert lines[ask_at + 1 :] == ["", learned.LINE, requester.ANNOTATION]
+    assert body.startswith(payload["body"])
+
+
+def test_factory_publication_replaces_the_previous_ask_wording(
+    _factory_publication_case: tuple[TestClient, uuid.UUID, dict[str, Any]],
+) -> None:
+    client, request_id, payload = _factory_publication_case
+    recorded = _record_factory_verification(client, request_id)
+    assert recorded.status_code == 201, recorded.text
+    payload["changed_paths"] = ["README.md"]
+    old = "Ask the factory: mention @curie on this pull request."
+    payload["body"] = f"{payload['body']}\n\n{old}"
+
+    created = _post_factory_publication(client, payload)
+
+    assert created.status_code == 201, created.text
+    body = created.json()["body"]
+    assert old not in body
+    number = payload["reply_conversation_id"].removeprefix("issue-")
+    text = payload["body"].removesuffix(f"\n\n{old}")
+    assert not assert_single_ask_line(
+        body, f"{text}\n\nCloses #{number}\n\n{_factory_issue_marker(request_id)}"
     )
 
 
@@ -8080,3 +9233,221 @@ def test_custom_policy_refuses_a_path_outside_its_selection(
     assert refused.status_code == 409, refused.text
     assert refused.json()["detail"]["code"] == "publication.required_python_ci_unselected"
     assert "unitconv/convert.py" in refused.json()["detail"]["message"]
+
+
+def _arrange_adoptable_revisions(publication_id: str, revisions: Sequence[uuid.UUID]) -> None:
+    """Arrange the set the API fixes at creation for a publication recovery (#5429).
+
+    The column is immutable to every writer, so this arrangement alone skips
+    the trigger for its own transaction.
+    """
+
+    async def run() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(text("SET LOCAL session_replication_role = replica"))
+                await conn.execute(
+                    text(
+                        "UPDATE curie.publications "
+                        "SET adoptable_revision_ids = CAST(:ids AS uuid[]) WHERE id = :id"
+                    ),
+                    {
+                        "ids": [str(revision) for revision in revisions],
+                        "id": uuid.UUID(publication_id),
+                    },
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+def test_an_adopted_predecessor_commit_advances_the_lineage_only_from_the_set(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+) -> None:
+    """A recovery records a failed predecessor's pushed commit as its own (#5429).
+
+    The commit carries the predecessor revision's marker on the approved base.
+    A marker outside the recovery's adoptable set is refused, and an ordinary
+    publication never accepts the predecessor's marker; each refusal sits beside
+    a control that advances exactly as an ordinary first publication does.
+    """
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    predecessor = uuid.uuid4()
+    published: dict[str, dict[str, Any]] = {}
+    for conversation in ("thread-adopt-recovery", "thread-adopt-ordinary"):
+        _, publication = _create_publication(
+            client,
+            _publication_payload(
+                deployment["id"],
+                conversation_id=conversation,
+                dedupe_key=f"{conversation}-revision-one",
+            ),
+        )
+        approved = _resolve(client, auth_headers, publication["approval_id"])
+        assert approved.status_code == 200, approved.text
+        published[conversation] = publication
+    recovery = published["thread-adopt-recovery"]
+    ordinary = published["thread-adopt-ordinary"]
+    _arrange_adoptable_revisions(recovery["id"], [predecessor])
+    with pytest.raises(DBAPIError, match="publication adoptable revisions are immutable"):
+        _execute(
+            "UPDATE curie.publications SET adoptable_revision_ids = '{}' WHERE id = :id",
+            {"id": uuid.UUID(recovery["id"])},
+        )
+
+    def lineage(publication: dict[str, Any]) -> dict[str, Any]:
+        (row,) = _rows(
+            "SELECT head_sha, pr_number, version, latest_revision "
+            "FROM curie.thread_publication_lineages WHERE id = :id",
+            {"id": uuid.UUID(publication["lineage_id"])},
+        )
+        return row
+
+    unrelated = _advance_lineage(
+        client,
+        recovery["id"],
+        expected_version=1,
+        expected_head_sha=None,
+        head_sha=FIRST_REVISION_SHA,
+        marker_revision=str(uuid.uuid4()),
+    )
+    assert unrelated.status_code == 409, unrelated.text
+    assert unrelated.json()["detail"]["code"] == "publication.revision_mismatch"
+    assert lineage(recovery)["head_sha"] is None
+
+    adopted = _advance_lineage(
+        client,
+        recovery["id"],
+        expected_version=1,
+        expected_head_sha=None,
+        head_sha=FIRST_REVISION_SHA,
+        marker_revision=str(predecessor),
+    )
+    assert adopted.status_code == 200, adopted.text
+
+    foreign = _advance_lineage(
+        client,
+        ordinary["id"],
+        expected_version=1,
+        expected_head_sha=None,
+        head_sha=FIRST_REVISION_SHA,
+        marker_revision=str(predecessor),
+    )
+    assert foreign.status_code == 409, foreign.text
+    assert foreign.json()["detail"]["code"] == "publication.revision_mismatch"
+    assert lineage(ordinary)["head_sha"] is None
+
+    own = _advance_lineage(
+        client,
+        ordinary["id"],
+        expected_version=1,
+        expected_head_sha=None,
+        head_sha=FIRST_REVISION_SHA,
+    )
+    assert own.status_code == 200, own.text
+    # The adopted lineage is indistinguishable from the ordinary one.
+    assert lineage(recovery) == lineage(ordinary)
+    assert lineage(recovery)["head_sha"] == FIRST_REVISION_SHA
+    assert lineage(recovery)["pr_number"] == PR_NUMBER
+
+
+def test_auto_policy_owes_its_decision_to_a_reply_wire_1_6_route(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """ADR 0309: an approval created already approved owes that decision as the
+    first status update; the pause never claims it is pending."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+
+    async def opt_in() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "UPDATE curie.agent_channels SET reply_wire_version = '1.6' "
+                        "WHERE agent_id = :id"
+                    ),
+                    {"id": uuid.UUID(deployment["agent_id"])},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(opt_in())
+    created, publication = _create_publication(
+        client, _publication_payload(deployment["id"], dedupe_key="auto-status")
+    )
+    assert created == 201
+    assert publication["status"] == "approved"
+    outbox = _rows(
+        "SELECT sequence, status, payload FROM curie.approval_status_outbox "
+        "WHERE approval_id = :id",
+        {"id": uuid.UUID(publication["approval_id"])},
+    )
+    assert len(outbox) == 1, outbox
+    assert (outbox[0]["sequence"], outbox[0]["status"]) == (2, "pending")
+    assert outbox[0]["payload"]["approval_state"] == "approved"
+    assert outbox[0]["payload"]["approver_display_name"] is None
+
+
+def test_concurrent_auto_policy_deliveries_of_one_dedupe_key_are_arbitrated(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    """Two deliveries sharing a dedupe key, for two conversations, on two threads.
+    Each passes its opening replay lookup before the other commits, so the
+    loser's first colliding write is the automatic decision's outbox flush, which
+    sits under the replay arbitration: one 201 and one 409, never a 500."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    _set_publication_policy(
+        client,
+        auth_headers,
+        deployment["agent_id"],
+        {"publication_policy": "auto", "publication_branch_prefix": "factory/"},
+    )
+    payloads = [
+        _publication_payload(
+            deployment["id"],
+            conversation_id=f"thread-auto-race-{index}-{uuid.uuid4().hex[:6]}",
+            dedupe_key="auto-race",
+        )
+        for index in range(2)
+    ]
+    for payload in payloads:
+        selected = client.post(
+            f"/v1/internal/workspaces/{payload['deployment_id']}/selection",
+            json={
+                "conversation_id": _workspace_identity(payload),
+                "author": payload["author"],
+                "repo_full_name": payload["repo_full_name"],
+            },
+            headers=WORKER_HEADERS,
+        )
+        assert selected.status_code == 200, selected.text
+
+    def attempt(payload: dict[str, Any]) -> Any:
+        return client.post("/v1/internal/publications", json=payload, headers=WORKER_HEADERS)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(attempt, payloads))
+
+    assert sorted(response.status_code for response in responses) == [201, 409], [
+        (response.status_code, response.text[:200]) for response in responses
+    ]

@@ -4,19 +4,29 @@ import { C } from "../../tokens";
 import { Card, SectionTitle, EmptyState, Notice, Button, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
-import { ApiError, getWorkItem, listWorkItems, type WorkItemOutcome } from "../../api/client";
-import { issueRef } from "./factoryParts";
+import {
+  ApiError,
+  getWorkItem,
+  listMemoryRules,
+  listWorkItems,
+  type MemoryRule,
+  type WorkItemOutcome,
+} from "../../api/client";
+import { OriginChip, issueRef } from "./factoryParts";
+import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Factory outcomes console (#2577): the GitHub-issue-driven agent's queue of
 // work items, one row per issue it took on. State and cause strings come
 // straight from the API and are rendered verbatim — the console never
 // re-derives them (D1).
 
-export function WiredWorkItems() {
+export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } = {}) {
   const { state } = useStore();
   const { agents } = useWired();
   const queryClient = useQueryClient();
-  const [agentId, setAgentId] = useState("");
+  const [pickedAgentId, setAgentId] = useState("");
+  // A caller that owns the agent selector (Factory) passes the agent in.
+  const agentId = fixedAgentId ?? pickedAgentId;
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const listQuery = useQuery({
@@ -48,20 +58,22 @@ export function WiredWorkItems() {
   return (
     <div>
       <div style={{ display: "flex", alignItems: "center", marginBottom: 20 }}>
-        <div>
-          <SectionTitle
-            title="Work items"
-            sub="Issues the factory agent has taken on, and where each one stands."
-            right={
-              <CliHint command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")} />
-            }
-          />
-        </div>
+        {fixedAgentId === undefined ? (
+          <div>
+            <SectionTitle
+              title="Work items"
+              sub="Issues the coworker has taken on, and where each one stands."
+              right={
+                <CliHint command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")} />
+              }
+            />
+          </div>
+        ) : null}
         <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>
-          <label htmlFor="work-items-agent-filter" style={{ fontSize: 12, color: C.muted }}>
+          {fixedAgentId === undefined ? <label htmlFor="work-items-agent-filter" style={{ fontSize: 12, color: C.muted }}>
             Agent
-          </label>
-          <select
+          </label> : null}
+          {fixedAgentId === undefined ? <select
             id="work-items-agent-filter"
             aria-label="Agent"
             value={agentId}
@@ -87,7 +99,7 @@ export function WiredWorkItems() {
                 {a.name}
               </option>
             ))}
-          </select>
+          </select> : null}
           <Button label="Refresh" variant="secondary" size="sm" onClick={refresh} />
         </div>
       </div>
@@ -104,7 +116,7 @@ export function WiredWorkItems() {
       {listQuery.isPending ? <Notice>Loading work items…</Notice> : null}
       {listQuery.error ? <Notice>{`Could not load work items: ${String(listQuery.error)}`}</Notice> : null}
       {!listQuery.isPending && !listQuery.error && items.length === 0 ? (
-        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
+        <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
 
       {items.length > 0 ? (
@@ -122,7 +134,7 @@ export function WiredWorkItems() {
           {detailQuery.isPending ? <Notice>Loading work item…</Notice> : null}
           {detailQuery.error ? <Notice>{`Could not load work item: ${String(detailQuery.error)}`}</Notice> : null}
           {detailQuery.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
-          {detailQuery.data?.item ? <WorkItemDetail item={detailQuery.data.item} /> : null}
+          {detailQuery.data?.item ? <WorkItemDetail item={detailQuery.data.item} onChanged={refresh} /> : null}
         </div>
       ) : null}
     </div>
@@ -142,8 +154,10 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
       style={{
         display: "flex",
         alignItems: "center",
-        gap: 16,
+        flexWrap: "wrap",
+        gap: "6px 16px",
         width: "100%",
+        minWidth: 0,
         textAlign: "left",
         background: "none",
         border: "none",
@@ -175,9 +189,10 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
       >
         {issueRef(item)}
       </a>
-      <span style={{ fontSize: 13, color: C.text2, flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+      <span style={{ fontSize: 13, color: C.text2, flex: "1 1 160px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
         {item.actionable_cause}
       </span>
+      <OriginChip item={item} />
       {item.pr ? (
         <a
           href={item.pr.url}
@@ -195,7 +210,63 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
   );
 }
 
-function WorkItemDetail({ item }: { item: WorkItemOutcome }) {
+// The pinned rules are named by number and digest on the work item; the text
+// is read from the agent's rule list (every state, so a rule removed after
+// admission still resolves). A rule matches on the repository scope the work
+// item froze at admission plus its number, since numbers repeat across scopes.
+function repositoryScopeKey(repo: WorkItemOutcome["repository"]): string {
+  return `${repo.code_host_kind}:${repo.host}:${repo.project_id}`;
+}
+
+function PinnedRules({ item }: { item: WorkItemOutcome }) {
+  const pinned = item.memory_rules;
+  const numbers = pinned?.rule_numbers ?? [];
+  const rulesQuery = useQuery({
+    queryKey: ["memoryRules", item.agent_id],
+    enabled: numbers.length > 0,
+    queryFn: () => listMemoryRules(item.agent_id),
+  });
+  if (!pinned || pinned.state !== "selected" || numbers.length === 0) return null;
+  const scopeKey = repositoryScopeKey(item.repository);
+  const byNumber = new Map<number, MemoryRule>();
+  for (const rule of rulesQuery.data?.rules ?? []) {
+    if (rule.scope_kind === "repository" && rule.scope_key === scopeKey) byNumber.set(rule.number, rule);
+  }
+  return (
+    <div data-testid="work-item-learned-rules">
+      <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>learned rules</div>
+      <div style={{ color: C.muted, fontSize: 12, marginBottom: 6 }}>
+        {`${pinned.count} pinned when this work item was admitted`}
+        {pinned.sha256 ? (
+          <>
+            {" · "}
+            <span style={{ fontFamily: C.mono }} title={pinned.sha256}>
+              sha256 {pinned.sha256.slice(0, 12)}
+            </span>
+          </>
+        ) : null}
+      </div>
+      <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+        {numbers.map((n) => {
+          const rule = byNumber.get(n);
+          return (
+            <div key={n} data-testid="work-item-learned-rule" style={{ display: "flex", gap: 10, alignItems: "baseline" }}>
+              <span style={{ fontFamily: C.mono, fontSize: 12, color: C.text2 }}>{`R${n}`}</span>
+              <span>
+                {rule ? rule.text : <span style={{ color: C.muted }}>{rulesQuery.isPending ? "Loading rule text…" : "Rule text unavailable."}</span>}
+                {rule && rule.state !== "accepted" ? (
+                  <span style={{ color: C.muted, fontSize: 12 }}>{` (${rule.state} since)`}</span>
+                ) : null}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function WorkItemDetail({ item, onChanged }: { item: WorkItemOutcome; onChanged: () => void }) {
   return (
     <Card>
       <div data-testid="work-item-detail" style={{ display: "flex", flexDirection: "column", gap: 12, fontSize: 13 }}>
@@ -221,6 +292,15 @@ function WorkItemDetail({ item }: { item: WorkItemOutcome }) {
             <span style={{ fontSize: 13, color: C.muted }}>no PR</span>
           )}
         </div>
+        {item.decision ? (
+          <WorkItemDecisionCard
+            key={item.decision.id}
+            agentId={item.agent_id}
+            workItemId={item.id}
+            decision={item.decision}
+            onChanged={onChanged}
+          />
+        ) : null}
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>state</div>
           <div style={{ fontFamily: C.mono }}>{item.state}</div>
@@ -260,6 +340,7 @@ function WorkItemDetail({ item }: { item: WorkItemOutcome }) {
             </div>
           </div>
         ) : null}
+        <PinnedRules item={item} />
         {item.requests.length > 0 ? (
           <div>
             <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>requests</div>

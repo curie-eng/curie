@@ -18,6 +18,7 @@ from forge_fakes.contract_harness import (
     GitHubHarness,
     InMemoryHarness,
     JiraGitHubHarness,
+    LinearGitHubHarness,
 )
 from forge_fakes.gitlab_harness import GitLabHarness
 
@@ -30,6 +31,7 @@ HARNESSES: list[object] = [
     pytest.param(lambda _patch: InMemoryHarness(minimal=True), id="memory-minimal"),
     pytest.param(GitHubHarness, id="github"),
     pytest.param(JiraGitHubHarness, id="jira-github"),
+    pytest.param(LinearGitHubHarness, id="linear-github"),
     pytest.param(BitbucketCloudHarness, id="memory-tracker+bitbucket-cloud"),
     pytest.param(BitbucketDcHarness, id="memory-tracker+bitbucket-dc"),
     pytest.param(GitLabHarness, id="gitlab"),

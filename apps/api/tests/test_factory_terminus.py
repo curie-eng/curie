@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import sys
 import uuid
@@ -30,16 +31,23 @@ from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from curie_api.config import get_settings
 from curie_api.factory_comment_text import marker_for
-from curie_api.factory_notices import FINAL_MARKER, cause_text, result_section
+from curie_api.factory_notices import (
+    FINAL_MARKER,
+    STATE_LABELS,
+    cause_text,
+    result_section,
+)
 from curie_api.forges.registry import forges_registry
-from curie_api.workitem_dispatch import DispatchConflict, acquire, start
+from curie_api.workitem_dispatch import DispatchConflict, acquire, get_request, start
 from curie_api.workitem_reconciler import WorkItemReconciler
+from curie_api.workitems import lifecycle
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
 from forge_fakes import factory_wake
 from forge_fakes.github import INSTALLATION_ID, LABEL, REPO, REPO_ID, GitHubAPI, _issue_event, _post
@@ -52,10 +60,22 @@ from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
     admitted,
     comments,
 )
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 pytestmark = pytest.mark.usefixtures("clean_db")
+
+
+def _recorded_result(body: str) -> str:
+    body = body.split("<details><summary>Details</summary>\n\n", 1)[1]
+    body = body.rsplit("\n\n</details>", 1)[0]
+    if body.startswith("## Run outcome\n"):
+        marker = "### Recorded result\n"
+        assert body.count(marker) == 1
+        return body.split(marker, 1)[1]
+    marker = "\n\n## Additional run evidence\n"
+    assert body.count(marker) <= 1
+    return body.split(marker, 1)[0]
 
 
 def test_completed_issue_comment_body_requires_pull_request_url() -> None:
@@ -99,7 +119,11 @@ def test_failed_comment_leads_with_a_plain_sentence_not_the_cause_code() -> None
         "revision_unchanged",
         "execution_deadline",
         "capacity_wait_expired",
+        "retry_condition_expired",
+        "runner_error",
         "owner_lost",
+        "enrollment_fenced",
+        "authentication_required",
         "issue_cancelled",
         "publication_denied",
         "publication_expired",
@@ -109,6 +133,7 @@ def test_failed_comment_leads_with_a_plain_sentence_not_the_cause_code() -> None
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",
+        "nightly_dispatch_refused",
         "pr_closed",
         "ci_fix_unpublished",
     ],
@@ -328,41 +353,47 @@ def _observe_termination(client: Any, request_id: uuid.UUID) -> None:
         headers=headers,
         json={
             "runtime_epoch": claimed.json()["runtime_epoch"],
+            "expected_request_version": claimed.json()["request_version"],
             "observation": "runtime stopped",
         },
     )
     assert recorded.status_code == 200, recorded.text
 
 
-def _start_running(request_id: uuid.UUID) -> int:
+def _start_running(client: Any, request_id: uuid.UUID) -> int:
     async def go() -> int:
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with AsyncSession(engine) as session:
-                acquired = await acquire(
-                    session,
-                    request_id,
-                    owner="factory-owner",
-                    generation=1,
-                    wake=await factory_wake(session, request_id),
-                    context=None,
-                )
-                assert not isinstance(acquired, DispatchConflict), acquired
-                started = await start(
-                    session,
-                    request_id,
-                    owner="factory-owner",
-                    generation=1,
-                    claim_name="claim-factory",
-                    sandbox_name="sbx-factory",
-                    context=acquired.context,
-                )
-                assert not isinstance(started, DispatchConflict), started
-                return int(started.runtime_epoch)
-        finally:
-            await engine.dispose()
+        async with client.app.state.sessionmaker() as session:
+            request = await get_request(session, request_id)
+            assert request is not None
+            acquired = await acquire(
+                session,
+                request_id,
+                owner="factory-owner",
+                generation=request.dispatch_generation,
+                wake=await factory_wake(session, request_id),
+                context=None,
+                client=client.app.state.http_client,
+            )
+            assert not isinstance(acquired, DispatchConflict), acquired
+            started = await start(
+                session,
+                request_id,
+                owner="factory-owner",
+                generation=acquired.generation,
+                claim_name="claim-factory",
+                sandbox_name="sbx-factory",
+                context=acquired.context,
+                delivered_limits={
+                    "memory_bytes": None,
+                    "ephemeral_storage_bytes": None,
+                    "scratch_bytes": {},
+                    "max_turns": None,
+                },
+            )
+            assert not isinstance(started, DispatchConflict), started
+            return int(started.runtime_epoch)
 
-    return asyncio.run(go())
+    return int(client.portal.call(go))
 
 
 def test_capacity_wait_expiry_posts_one_comment(admitted: Any) -> None:
@@ -378,7 +409,7 @@ def test_capacity_wait_expiry_posts_one_comment(admitted: Any) -> None:
     assert notices[0]["posted_at"] is not None
     assert sink.posts == 1
     body = sink.comments[0]["body"]
-    assert body.startswith("Could not complete:")
+    assert _recorded_result(body).startswith("Could not complete:")
     assert "Cause: capacity_wait_expired" in body
     assert marker_for(row["id"]) in body
     assert FINAL_MARKER in body
@@ -386,6 +417,121 @@ def test_capacity_wait_expiry_posts_one_comment(admitted: Any) -> None:
     _reconcile()
     assert sink.posts == 1
     assert len(_notices(row["id"])) == 1
+
+
+@pytest.mark.parametrize("capacity_first", [False, True])
+def test_admission_unavailable_deferral_preserves_deadline_and_neutral_surfaces(
+    admitted: Any,
+    capacity_first: bool,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    client, github, sink = admitted
+    number = 5296
+    _label(client, github, number)
+    row = _request(number)
+    request_id = row["id"]
+    original = _rows(
+        "SELECT wait_deadline FROM curie.execution_requests WHERE id=:id",
+        {"id": request_id},
+    )[0]["wait_deadline"]
+
+    deferrals = ([("capacity", True)] if capacity_first else []) + [
+        ("admission_unavailable", False)
+    ] * 6
+    for generation, (reason, capacity) in enumerate(deferrals, start=1):
+
+        async def acquire_waiting(current_generation: int) -> Any:
+            async with client.app.state.sessionmaker() as session:
+                return await acquire(
+                    session,
+                    request_id,
+                    owner="factory-owner",
+                    generation=current_generation,
+                    wake=await factory_wake(session, request_id),
+                    context=None,
+                    client=client.app.state.http_client,
+                )
+
+        acquired = client.portal.call(acquire_waiting, generation)
+        assert not isinstance(acquired, DispatchConflict), acquired
+        response = client.post(
+            f"/v1/internal/work-items/requests/{request_id}/defer",
+            headers={"X-Curie-Worker-Token": "factory-terminus-worker"},
+            json={
+                "owner": "factory-owner",
+                "generation": generation,
+                "reason": reason,
+                "capacity": capacity,
+                "start_failure_detail": None,
+            },
+        )
+        assert response.status_code == 200, response.text
+        persisted = _rows(
+            "SELECT status, wait_deadline, capacity_deferrals, start_deferrals, "
+            "execution_attempts, last_deferral_reason FROM curie.execution_requests WHERE id=:id",
+            {"id": request_id},
+        )[0]
+        assert persisted["status"] == "waiting"
+        assert persisted["wait_deadline"] == original
+        assert persisted["capacity_deferrals"] == int(capacity_first)
+        assert persisted["start_deferrals"] == 0
+        assert persisted["execution_attempts"] == 0
+        assert persisted["last_deferral_reason"] == reason
+        view = client.get(
+            f"/work-items/{row['work_item_id']}",
+            headers={"X-API-Key": get_settings().api_key},
+        )
+        assert view.status_code == 200, view.text
+        assert view.json()["state"] == "waiting"
+        if capacity:
+            assert "waiting for sandbox capacity" in view.json()["actionable_cause"]
+        else:
+            assert "admission observations" in view.json()["actionable_cause"]
+            assert "capacity" not in view.json()["actionable_cause"]
+
+    with caplog.at_level(logging.WARNING, logger="curie_api.workitem_reconciler"):
+        _reconcile_later(31)
+    expiry_logs = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "curie_api.workitem_reconciler"
+        and "expired waiting" in record.getMessage()
+    ]
+    assert expiry_logs == [
+        f"work item request {request_id} expired waiting for sandbox admission "
+        f"after {int(capacity_first)} capacity deferrals"
+    ]
+    expired = _request(number)
+    assert expired["status"] == "expired"
+    assert expired["terminal_cause"] == "capacity_wait_expired"
+    final_row = _rows(
+        "SELECT wait_deadline, capacity_deferrals FROM curie.execution_requests WHERE id=:id",
+        {"id": request_id},
+    )[0]
+    assert final_row["wait_deadline"] == original
+    assert final_row["capacity_deferrals"] == int(capacity_first)
+    notices = _notices(request_id)
+    assert len(notices) == 1
+    assert notices[0]["posted_at"] is not None
+    body = sink.comments[0]["body"]
+    neutral = "sandbox admission did not complete before the wait expired."
+    assert _recorded_result(body).startswith(f"Could not complete: {neutral}")
+    assert "Cause: capacity_wait_expired" in body
+    assert "no runner capacity" not in body
+    assert "no sandbox capacity" not in body
+    view = client.get(
+        f"/work-items/{row['work_item_id']}",
+        headers={"X-API-Key": get_settings().api_key},
+    )
+    assert view.status_code == 200, view.text
+    assert "sandbox admission did not complete" in view.json()["actionable_cause"]
+    card = client.get(f"/v1/factory/cards/{notices[0]['card_token']}.svg")
+    assert card.status_code == 200, card.text
+    assert neutral in card.text
+    assert "no runner capacity" not in card.text
+    assert "no sandbox capacity" not in card.text
+    _reconcile()
+    assert sink.posts == 1
 
 
 def test_label_removal_posts_one_comment(admitted: Any) -> None:
@@ -411,19 +557,29 @@ def test_runner_escalation_posts_one_comment_and_completed_needs_a_pull_request(
     number = 9203
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     headers = {"X-Curie-Worker-Token": "factory-terminus-worker"}
     refused = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers=headers,
-        json={"runtime_epoch": epoch, "outcome": "completed", "cause": "completed"},
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "completed",
+            "cause": "completed",
+            "retry_safety": "uncertain",
+        },
     )
     assert refused.status_code == 409, refused.text
     assert _request(number)["status"] == "running"
     failed = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers=headers,
-        json={"runtime_epoch": epoch, "outcome": "failed", "cause": "runner_escalated"},
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "runner_escalated",
+            "retry_safety": "uncertain",
+        },
     )
     assert failed.status_code == 200, failed.text
     terminal = _request(number)
@@ -541,7 +697,7 @@ def test_an_unadopted_pr_notice_names_the_database_selected_conversation_pr(
     number = 9300
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     # The comments fixture configures this HTTP server as the forge API. Its
     # canonical HTML origin is that same configured origin, as required by
     # #3562, rather than public github.com.
@@ -577,6 +733,7 @@ def test_an_unadopted_pr_notice_names_the_database_selected_conversation_pr(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "pull_request_not_adopted",
+            "retry_safety": "uncertain",
             "detail": f"Continue this pull request: {worker_url}",
         },
     )
@@ -613,7 +770,7 @@ def test_approval_create_failure_posts_terminal_issue_notice_and_clears_running_
     number = 9294
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     sink.issue_labels.setdefault(number, set()).add("curie:running")
 
     failed = client.post(
@@ -623,6 +780,7 @@ def test_approval_create_failure_posts_terminal_issue_notice_and_clears_running_
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "approval_create_failed",
+            "retry_safety": "uncertain",
         },
     )
     assert failed.status_code == 200, failed.text
@@ -630,7 +788,7 @@ def test_approval_create_failure_posts_terminal_issue_notice_and_clears_running_
 
     assert _request(number)["terminal_cause"] == "approval_create_failed"
     assert sink.posts == 1
-    assert sink.comments[0]["body"].startswith("Could not complete:")
+    assert _recorded_result(sink.comments[0]["body"]).startswith("Could not complete:")
     assert "curie:running" not in sink.issue_labels[number]
     assert "curie-factory:needs-human" in sink.issue_labels[number]
 
@@ -642,7 +800,7 @@ def test_approval_create_failure_after_first_publication_ends_ci_fix_round(
     number = 9295
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     _attach_publication(row["work_item_id"], status="succeeded", pr=4295)
     sink.issue_labels.setdefault(number, set()).add("curie:running")
 
@@ -653,13 +811,14 @@ def test_approval_create_failure_after_first_publication_ends_ci_fix_round(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "approval_create_failed",
+            "retry_safety": "uncertain",
         },
     )
     assert failed.status_code == 200, failed.text
     _reconcile()
 
     assert _request(number)["terminal_cause"] == "approval_create_failed"
-    assert sink.comments[0]["body"].startswith("Could not complete:")
+    assert _recorded_result(sink.comments[0]["body"]).startswith("Could not complete:")
     assert "curie:running" not in sink.issue_labels[number]
 
 
@@ -670,7 +829,7 @@ def test_credit_exhausted_finish_comments_the_redacted_provider_message(
     number = 9213
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     key = "sk-or-v1-" + "0123456789abcdef" * 4
     failed = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
@@ -679,6 +838,7 @@ def test_credit_exhausted_finish_comments_the_redacted_provider_message(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "model_credit_exhausted",
+            "retry_safety": "uncertain",
             "detail": f"model error: unknown: API Error: 402 requires more credits {key}",
         },
     )
@@ -689,7 +849,7 @@ def test_credit_exhausted_finish_comments_the_redacted_provider_message(
     _reconcile()
     assert sink.posts == 1
     body = sink.comments[0]["body"]
-    assert body.startswith("Could not complete: the model provider refused")
+    assert _recorded_result(body).startswith("Could not complete: the model provider refused")
     assert "Provider message: model error: unknown: API Error: 402 requires more credits" in body
     assert key not in body
 
@@ -698,21 +858,27 @@ def test_credit_exhausted_finish_comments_the_redacted_provider_message(
     ("number", "cause"),
     [(9291, "early_stop"), (9292, "no_pull_request"), (9300, "revision_unchanged")],
 )
-def test_an_unpublished_finish_comments_the_agents_redacted_last_message(
+def test_an_unpublished_finish_stores_the_agents_redacted_last_message(
     admitted: Any, number: int, cause: str
 ) -> None:
-    """#3128: the agent's final message survives on the notice row and the comment."""
+    """#3128: the final survives on the row; the issue presents platform facts."""
 
     client, github, sink = admitted
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     key = "sk-or-v1-" + "0123456789abcdef" * 4
     detail = f"I read the issue and stopped. <!-- curie-status:final --> @octocat {key}"
     finished = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers={"X-Curie-Worker-Token": "factory-terminus-worker"},
-        json={"runtime_epoch": epoch, "outcome": "failed", "cause": cause, "detail": detail},
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": cause,
+            "retry_safety": "uncertain",
+            "detail": detail,
+        },
     )
     assert finished.status_code == 200, finished.text
     terminal = _request(number)
@@ -725,9 +891,9 @@ def test_an_unpublished_finish_comments_the_agents_redacted_last_message(
     _reconcile()
     assert sink.posts == 1
     body = sink.comments[0]["body"]
-    assert body.startswith("Could not complete:")
-    assert "Agent's last message:" in body
-    assert "I read the issue and stopped." in body
+    assert _recorded_result(body).startswith("Could not complete:")
+    assert "Agent's last message:" not in body
+    assert "I read the issue and stopped." not in body
     assert key not in body
     assert f"Cause: {cause}" in body
     # The model's copy of the final marker is broken; the platform's own is the
@@ -744,7 +910,7 @@ def test_an_early_stop_finish_defers_to_an_in_flight_publication(admitted: Any, 
     number = 9293
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     _attach_publication(row["work_item_id"], status="pending", pr=None)
 
     finished = client.post(
@@ -754,6 +920,7 @@ def test_an_early_stop_finish_defers_to_an_in_flight_publication(admitted: Any, 
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": cause,
+            "retry_safety": "uncertain",
             "detail": "stopping",
         },
     )
@@ -781,7 +948,7 @@ def _relabelled_after_publication(
 
     _label(client, github, number)
     first = _request(number)
-    _start_running(first["id"])
+    _start_running(client, first["id"])
     if published:
         _attach_publication(first["work_item_id"], status="succeeded", pr=number)
     github.labels = []
@@ -793,7 +960,7 @@ def _relabelled_after_publication(
     first_row, second = _requests(number)
     assert first_row["id"] == first["id"]
     assert (first_row["status"], first_row["terminal_cause"]) == ("cancelled", "issue_cancelled")
-    _start_running(second["id"])
+    _start_running(client, second["id"])
     return second
 
 
@@ -814,6 +981,7 @@ def _finish_unpublished(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": cause,
+            "retry_safety": "uncertain",
             "detail": detail,
         },
     )
@@ -913,7 +1081,7 @@ def test_a_request_whose_own_publication_succeeded_defers_an_unpublished_finish(
     number = 9298
     _label(client, github, number)
     row = _request(number)
-    _start_running(row["id"])
+    _start_running(client, row["id"])
     _attach_publication(row["work_item_id"], status="succeeded", pr=number)
 
     finished = _finish_unpublished(
@@ -979,7 +1147,7 @@ def test_a_running_cancellation_comments_only_after_the_runtime_is_observed(
     number = 9207
     _label(client, github, number)
     row = _request(number)
-    _start_running(row["id"])
+    _start_running(client, row["id"])
     github.labels = []
     removed = _post(client, "issues", _issue_event("unlabeled", number, label={"name": LABEL}))
     assert removed.json()["status"] == "factory_cancellation_requested"
@@ -999,6 +1167,7 @@ def test_a_running_cancellation_comments_only_after_the_runtime_is_observed(
         headers=headers,
         json={
             "runtime_epoch": claimed.json()["runtime_epoch"],
+            "expected_request_version": claimed.json()["request_version"],
             "observation": "runtime stopped after the issue was unlabelled",
         },
     )
@@ -1016,7 +1185,7 @@ def test_execution_deadline_posts_one_comment(admitted: Any) -> None:
     number = 9210
     _label(client, github, number)
     row = _request(number)
-    _start_running(row["id"])
+    _start_running(client, row["id"])
     _reconcile_later(1900)
     requested = _request(number)
     assert (requested["status"], requested["terminal_cause"]) == (
@@ -1044,7 +1213,7 @@ def test_owner_lost_posts_one_comment(admitted: Any) -> None:
     number = 9211
     _label(client, github, number)
     row = _request(number)
-    _start_running(row["id"])
+    _start_running(client, row["id"])
 
     async def lapse_heartbeat() -> None:
         engine = create_async_engine(get_settings().database_url)
@@ -1086,7 +1255,7 @@ def test_owner_lost_posts_one_comment(admitted: Any) -> None:
     _reconcile()
     final = _assert_one_final_comment([c["body"] for c in sink.comments], row["id"])
     assert "Cause: owner_lost" in final
-    assert "(attempt 2 of 3)" in final
+    assert "admitted automatic retry 1 of 2 as a new run" in final
 
 
 def test_runner_failure_posts_one_comment(admitted: Any) -> None:
@@ -1094,11 +1263,16 @@ def test_runner_failure_posts_one_comment(admitted: Any) -> None:
     number = 9212
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     failed = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers={"X-Curie-Worker-Token": "factory-terminus-worker"},
-        json={"runtime_epoch": epoch, "outcome": "failed", "cause": "runner_failed"},
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "runner_failed",
+            "retry_safety": "uncertain",
+        },
     )
     assert failed.status_code == 200, failed.text
     terminal = _request(number)
@@ -1115,7 +1289,7 @@ def test_publication_expiry_and_failure_each_post_one_comment(admitted: Any) -> 
     for number, status, _cause in cases:
         _label(client, github, number)
         row = _request(number)
-        _start_running(row["id"])
+        _start_running(client, row["id"])
         _attach_publication(row["work_item_id"], status=status, pr=None)
     _reconcile()
     assert sink.posts == 2
@@ -1130,6 +1304,92 @@ def test_publication_expiry_and_failure_each_post_one_comment(admitted: Any) -> 
             assert f"Could not complete: {_PUBLICATION_FAILED_SENTENCE}" in body
 
 
+def test_publication_failed_comment_shows_fixed_detail_without_stored_error(
+    admitted: Any,
+) -> None:
+    client, github, sink = admitted
+    credential = "ghp_FakeCredentialForTestOnly1234567890"
+    private_url = "https://internal.example.invalid/private-project"
+    unknown_marker = "worker-diag-marker-unknown-xyz"
+    cases = (
+        (
+            9220,
+            "fatal: could not read remote\n"
+            f"Authorization: Bearer {credential}\n"
+            f"remote: {private_url}",
+        ),
+        (9221, unknown_marker),
+        (9222, ""),
+        (9223, None),
+    )
+    publications: list[tuple[int, uuid.UUID]] = []
+    for number, error in cases:
+        _label(client, github, number)
+        row = _request(number)
+        _start_running(client, row["id"])
+        publication_id = _attach_publication(
+            row["work_item_id"], status="failed", pr=None, error=error
+        )
+        publications.append((number, publication_id))
+    _reconcile()
+    assert sink.posts == len(cases)
+    bodies = [comment["body"] for comment in sink.comments]
+    details: set[str] = set()
+    for number, publication_id in publications:
+        row = _request(number)
+        assert (row["status"], row["terminal_cause"]) == ("failed", "publication_failed")
+        body = _assert_one_final_comment(bodies, row["id"])
+        line = f"Details: The reason is recorded for publication {publication_id}.\n"
+        assert line in body
+        assert "Cause: publication_failed\n" in body
+        details.add(line.replace(str(publication_id), "<publication-id>"))
+        for raw in (credential, private_url, unknown_marker, "Authorization: Bearer"):
+            assert raw not in body
+    assert details == {"Details: The reason is recorded for publication <publication-id>.\n"}
+
+
+def test_publication_settlement_read_never_selects_stored_error(admitted: Any) -> None:
+    client, github, _sink = admitted
+    number = 9225
+    _label(client, github, number)
+    row = _request(number)
+    _start_running(client, row["id"])
+    credential = "ghp_FakeCredentialForTestOnly1234567890"
+    private_url = "https://internal.example.invalid/private-project"
+    publication_id = _attach_publication(
+        row["work_item_id"],
+        status="failed",
+        pr=None,
+        error=f"Authorization: Bearer {credential}\nremote: {private_url}",
+    )
+    statements: list[str] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        statements.append(statement)
+
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        event.listen(engine.sync_engine, "before_cursor_execute", capture)
+        try:
+            maker = async_sessionmaker(engine, expire_on_commit=False)
+            async with maker() as session:
+                settlement = await lifecycle.claim_publication_settlement(
+                    session, exclude=frozenset()
+                )
+                await session.rollback()
+                assert settlement is not None
+                assert settlement.cause == "publication_failed"
+                assert settlement.subject.id == publication_id
+        finally:
+            event.remove(engine.sync_engine, "before_cursor_execute", capture)
+            await engine.dispose()
+
+    asyncio.run(go())
+    publication_queries = [statement for statement in statements if "publications" in statement]
+    assert publication_queries
+    assert all("publications.error" not in statement for statement in publication_queries)
+
+
 def test_failure_and_opened_pull_request_each_post_one_final_comment(
     admitted: Any,
 ) -> None:
@@ -1140,8 +1400,8 @@ def test_failure_and_opened_pull_request_each_post_one_final_comment(
     _label(client, github, opened_number)
     denied = _request(denied_number)
     opened = _request(opened_number)
-    _start_running(denied["id"])
-    _start_running(opened["id"])
+    _start_running(client, denied["id"])
+    _start_running(client, opened["id"])
     _attach_publication(denied["work_item_id"], status="denied", pr=None)
     _attach_publication(opened["work_item_id"], status="succeeded", pr=77)
     _reconcile()
@@ -1164,9 +1424,15 @@ def test_failure_and_opened_pull_request_each_post_one_final_comment(
 
 
 def _attach_publication(
-    work_item_id: uuid.UUID, *, status: str, pr: int | None, head_sha: str = HEAD_A
-) -> None:
-    async def go() -> None:
+    work_item_id: uuid.UUID,
+    *,
+    status: str,
+    pr: int | None,
+    head_sha: str = HEAD_A,
+    bind_lineage: bool = True,
+    error: str | None = None,
+) -> uuid.UUID:
+    async def go() -> uuid.UUID:
         engine = create_async_engine(get_settings().database_url)
         try:
             async with engine.begin() as conn:
@@ -1174,7 +1440,9 @@ def _attach_publication(
                     (
                         await conn.execute(
                             text(
-                                "SELECT agent_id, conversation_id, repository_path, version "
+                                "SELECT agent_id, conversation_id, repository_path, version, "
+                                "base_branch, base_commit, code_host_kind, code_host_host, "
+                                "repository_project_id, code_host_installation_id "
                                 "FROM curie.work_items WHERE id = :id"
                             ),
                             {"id": work_item_id},
@@ -1232,9 +1500,11 @@ def _attach_publication(
                         "INSERT INTO curie.thread_publication_lineages "
                         "(id, agent_id, deployment_id, conversation_id, repo_full_name, "
                         "base_sha, branch, pr_number, pr_url, head_sha, status, version, "
-                        "latest_revision) VALUES "
+                        "latest_revision, code_host_kind, code_host_host, repository_project_id, "
+                        "code_host_installation_id, code_host_pr_id, base_ref) VALUES "
                         "(:id, :agent, :deployment, :conversation, :repo, :base, "
-                        ":branch, :pr, :url, :head, 'open', 1, 1)"
+                        ":branch, :pr, :url, :head, 'open', 1, 1, :kind, :host, :project, "
+                        ":installation, :node_id, :base_ref)"
                     ),
                     {
                         "id": lineage_id,
@@ -1242,11 +1512,19 @@ def _attach_publication(
                         "deployment": deployment_id,
                         "conversation": item["conversation_id"],
                         "repo": item["repository_path"],
-                        "base": "0123456789abcdef0123456789abcdef01234567",
+                        "base": item["base_commit"],
                         "branch": f"curie/publication-{lineage_id.hex}",
                         "pr": pr,
                         "url": pr_url,
                         "head": head_sha if pr is not None else None,
+                        "kind": item["code_host_kind"] if pr is not None else None,
+                        "host": item["code_host_host"] if pr is not None else None,
+                        "project": item["repository_project_id"] if pr is not None else None,
+                        "installation": (
+                            item["code_host_installation_id"] if pr is not None else None
+                        ),
+                        "node_id": f"PR_fixture_{work_item_id.hex}" if pr is not None else None,
+                        "base_ref": item["base_branch"] if pr is not None else None,
                     },
                 )
                 await conn.execute(
@@ -1272,12 +1550,12 @@ def _attach_publication(
                         "(id, approval_id, deployment_id, workspace_conversation_id, "
                         "lineage_id, execution_request_id, revision_number, repo_full_name, "
                         "status, base_sha, changed_paths, title, body, reply_kind, "
-                        "reply_channel, result_url, terminal_at) "
+                        "reply_channel, result_url, error, terminal_at) "
                         "VALUES (:id, :approval, :deployment, :conversation, :lineage, "
                         ":request_id, 1, :repo, :status, :base, "
                         "CAST('[\"README.md\"]' AS jsonb), "
                         "'Update README', 'Approved platform publication.', 'github', "
-                        ":channel, :result, clock_timestamp())"
+                        ":channel, :result, :error, clock_timestamp())"
                     ),
                     {
                         "id": publication_id,
@@ -1288,30 +1566,33 @@ def _attach_publication(
                         "request_id": request["id"],
                         "repo": item["repository_path"],
                         "status": status,
-                        "base": "0123456789abcdef0123456789abcdef01234567",
+                        "base": item["base_commit"],
                         "channel": item["repository_path"],
                         "result": pr_url,
+                        "error": error,
                     },
                 )
-                changed = await conn.execute(
-                    text(
-                        "UPDATE curie.work_items SET publication_lineage_id = :lineage, "
-                        "version = version + 1 WHERE id = :id AND version = :version"
-                    ),
-                    {
-                        "lineage": lineage_id,
-                        "id": work_item_id,
-                        "version": item["version"],
-                    },
-                )
-                if changed.rowcount != 1:
-                    raise AssertionError(f"work item {work_item_id} was not linked")
+                if pr is not None and bind_lineage:
+                    changed = await conn.execute(
+                        text(
+                            "UPDATE curie.work_items SET publication_lineage_id = :lineage, "
+                            "version = version + 1 WHERE id = :id AND version = :version"
+                        ),
+                        {
+                            "lineage": lineage_id,
+                            "id": work_item_id,
+                            "version": item["version"],
+                        },
+                    )
+                    if changed.rowcount != 1:
+                        raise AssertionError(f"work item {work_item_id} was not linked")
                 if request["id"] is None:
                     raise AssertionError("running request is missing")
+                return publication_id
         finally:
             await engine.dispose()
 
-    asyncio.run(go())
+    return asyncio.run(go())
 
 
 def _set_base_ref(work_item_id: uuid.UUID, base_ref: str) -> None:
@@ -1415,7 +1696,12 @@ def _work_item_row(work_item_id: uuid.UUID) -> dict[str, Any]:
 
 
 def _revision_reply(pr: int, fragment: str) -> dict[str, str | None]:
-    """The typed reply target admission stores for this feedback (#3831)."""
+    """The typed reply target admission stores for this feedback (#3831).
+
+    Since #5794 admission stores a review thread target only for a mention in
+    an approved or dismissed review; every other review is answered in the
+    pull request conversation. The reply side is the same for both.
+    """
 
     url = f"https://github.com/{REPO}/pull/{pr}#{fragment}"
     thread = fragment.removeprefix("discussion_r") if fragment.startswith("discussion_r") else None
@@ -1558,6 +1844,54 @@ def _attach_revision_publication(
     asyncio.run(go())
 
 
+def _acknowledge_publication_history(client: Any, published: dict[str, Any]) -> None:
+    from curie_worker.publication_clients import PublicationTranscriptClient
+    from curie_worker.publication_store import PostgresPublicationStore
+
+    publication = _rows(
+        "SELECT id FROM curie.publications WHERE execution_request_id = :id",
+        {"id": published["id"]},
+    )[0]
+
+    async def acknowledge() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        store = PostgresPublicationStore(
+            engine, schema="curie", lease_owner="factory-ci-history"
+        )
+        try:
+            cleanup = await store.claim_pending_cleanup()
+            assert cleanup is not None and cleanup.publication_id == publication["id"]
+            await store.mark_cleanup_completed(cleanup.publication_id)
+            result = await store.pending_result(publication["id"])
+            assert result is not None
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=client.app), base_url="http://api.example.com"
+            ) as state_client:
+                transcript = PublicationTranscriptClient(
+                    api_base_url="http://api.example.com",
+                    api_key=get_settings().api_key,
+                    client=state_client,
+                )
+                await transcript.record_result(
+                    result.agent_id,
+                    result.workspace_conversation_id,
+                    result.publication_id,
+                    f"Published the approved changes: {result.pr_url}",
+                )
+            await store.mark_outcome_history_ready(result.publication_id)
+        finally:
+            await engine.dispose()
+
+    client.portal.call(acknowledge)
+    acknowledged = _rows(
+        "SELECT status, outcome_history_ready_at FROM curie.publications WHERE id = :id",
+        {"id": publication["id"]},
+    )[0]
+    assert acknowledged["status"] == "succeeded"
+    assert acknowledged["outcome_history_ready_at"] is not None
+
+
+
 def _published_issue(client: Any, github: GitHubAPI, sink: _CommentServer) -> tuple[int, int, Any]:
     """An issue whose first run opened a PR and posted its one final comment."""
 
@@ -1565,7 +1899,7 @@ def _published_issue(client: Any, github: GitHubAPI, sink: _CommentServer) -> tu
     pr = next(_REVISION_PR)
     _label(client, github, number)
     first = _request(number)
-    _start_running(first["id"])
+    _start_running(client, first["id"])
     _attach_publication(first["work_item_id"], status="succeeded", pr=pr)
     _reconcile()
     done = _request(number)
@@ -1595,7 +1929,7 @@ def _complete_revision(
         _revision_objective(pr, fragment),
         _revision_reply(pr, fragment),
     )
-    _start_running(revision)
+    _start_running(client, revision)
     _attach_revision_publication(first["work_item_id"], revision)
     _reconcile()
     status = _rows(
@@ -1643,7 +1977,7 @@ def test_a_mention_with_no_changes_completes_naming_the_open_pull_request(
     sink.ci_observations.clear()
     objective = _follow_up_objective(number, 88120)
     revision = _insert_revision(first["work_item_id"], number, objective, ISSUE_REPLY)
-    _start_running(revision)
+    _start_running(client, revision)
     detail = f"{padding}No changes needed: the existing tests already cover this request."
 
     finished = _finish_unpublished(client, revision, cause=cause, detail=detail)
@@ -1668,12 +2002,17 @@ def test_a_mention_with_no_changes_completes_naming_the_open_pull_request(
     path = f"/repos/{REPO}/issues/{number}/comments"
     assert [posted_path for posted_path, _body in posts] == [path]
     body = _assert_one_final_comment([comment["body"] for comment in sink.lists[path]], revision)
-    assert "Status: SUCCEEDED" in body
+    assert "Status: ANSWERED" in body
     assert (
         "No changes needed: the open pull request already covers this request: "
         f"https://github.com/{REPO}/pull/{pr}"
     ) in body
-    assert detail.strip() in body
+    # No structured handoff was posted (#5832 decision 4): the lead keeps only
+    # the recorded facts and names the owner and action unknown.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
+    assert detail.strip() not in body
     assert "Could not complete:" not in body
     assert "NEEDS HUMAN" not in body
     assert "Cause:" not in body
@@ -1685,6 +2024,114 @@ def test_a_mention_with_no_changes_completes_naming_the_open_pull_request(
     assert len(_posts(sink)) == 1
     assert len(_notices(revision)) == 1
     assert sink.ci_observations == []
+
+
+def _assert_lead_in_unchanged_completion(
+    client: Any,
+    github: GitHubAPI,
+    sink: _CommentServer,
+    detail: str,
+    cause: str,
+) -> None:
+    """Row, comment, and label outcome shared with the first-line no-change test."""
+
+    sink.by_path = True
+    number, pr, first = _published_issue(client, github, sink)
+    sink.requests.clear()
+    sink.ci_observations.clear()
+    objective = _follow_up_objective(number, 88120)
+    revision = _insert_revision(first["work_item_id"], number, objective, ISSUE_REPLY)
+    _start_running(client, revision)
+
+    finished = _finish_unpublished(client, revision, cause=cause, detail=detail)
+
+    assert finished.status_code == 200, finished.text
+    terminal = {row["id"]: row for row in _requests(number)}[revision]
+    assert (terminal["status"], terminal["terminal_cause"]) == ("completed", "completed")
+    notices = _notices(revision)
+    assert len(notices) == 1
+    assert notices[0]["terminal_cause"] == "completed"
+    assert notices[0]["detail"].strip() == detail.strip()
+    assert (
+        _rows(
+            "SELECT count(*) AS count FROM curie.publications WHERE execution_request_id = :id",
+            {"id": revision},
+        )[0]["count"]
+        == 0
+    )
+
+    _reconcile()
+    posts = _posts(sink)
+    path = f"/repos/{REPO}/issues/{number}/comments"
+    assert [posted_path for posted_path, _body in posts] == [path]
+    body = _assert_one_final_comment([comment["body"] for comment in sink.lists[path]], revision)
+    assert "Status: ANSWERED" in body
+    assert (
+        "No changes needed: the open pull request already covers this request: "
+        f"https://github.com/{REPO}/pull/{pr}"
+    ) in body
+    assert "Agent's last message:" not in body
+    # No structured handoff was posted, so the lead (#5832 decision 4) keeps
+    # only the recorded facts and names the owner and action unknown; the
+    # bounded agent answer is not reconstructed from the final message.
+    assert "- **Delivered:** no change — the existing pull request" in body
+    assert "- **Next owner:** unknown (nothing reported)" in body
+    assert "- **Next action:** unknown (nothing reported)" in body
+    assert "**Agent-reported answer:**" not in body
+    assert "The recorded decision already covers this request." not in body
+    assert "Could not complete:" not in body
+    assert "NEEDS HUMAN" not in body
+    assert "Cause:" not in body
+    assert "curie-factory:pr-open" in sink.issue_labels[number]
+    assert "curie-factory:needs-human" not in sink.issue_labels[number]
+    assert _notices(revision)[0]["posted_at"] is not None
+    assert sink.ci_observations == []
+    _reconcile()
+    assert len(_posts(sink)) == 1
+    assert len(_notices(revision)) == 1
+    assert sink.ci_observations == []
+
+
+@pytest.mark.parametrize("cause", ["no_pull_request", "early_stop", "revision_unchanged"])
+def test_a_lead_in_before_the_no_change_marker_completes(admitted: Any, cause: str) -> None:
+    """#5727 AC1: a later line that starts with the marker completes as unchanged."""
+
+    client, github, sink = admitted
+    detail = (
+        "The recorded decision already covers this request.\n"
+        "\n"
+        "No changes needed: the existing tests already cover this request."
+    )
+    _assert_lead_in_unchanged_completion(client, github, sink, detail, cause)
+
+
+@pytest.mark.parametrize("cause", ["no_pull_request", "early_stop", "revision_unchanged"])
+def test_a_blockquote_no_change_marker_completes(admitted: Any, cause: str) -> None:
+    """#5727 AC3: a blockquote line that starts with the marker completes as unchanged."""
+
+    client, github, sink = admitted
+    detail = (
+        "The recorded decision already covers this request.\n"
+        "\n"
+        "> No changes needed: the existing tests already cover this request."
+    )
+    _assert_lead_in_unchanged_completion(client, github, sink, detail, cause)
+
+
+@pytest.mark.parametrize(
+    "marker_line",
+    [
+        "**No changes needed:** the existing tests already cover this request.",
+        "_No changes needed: the existing tests already cover this request.",
+    ],
+)
+@pytest.mark.parametrize("cause", ["no_pull_request", "early_stop", "revision_unchanged"])
+def test_a_emphasis_no_change_marker_completes(admitted: Any, cause: str, marker_line: str) -> None:
+    """#5727 AC4: an emphasis line that starts with the marker completes as unchanged."""
+
+    client, github, sink = admitted
+    detail = f"The recorded decision already covers this request.\n\n{marker_line}"
+    _assert_lead_in_unchanged_completion(client, github, sink, detail, cause)
 
 
 @pytest.mark.parametrize("cause", ["no_pull_request", "early_stop", "revision_unchanged"])
@@ -1701,7 +2148,7 @@ def test_a_review_revision_with_no_changes_completes_in_its_thread(
     revision = _insert_revision(
         first["work_item_id"], number, objective, _revision_reply(pr, "discussion_r88121")
     )
-    _start_running(revision)
+    _start_running(client, revision)
     detail = "No changes needed: this helper already has the requested name."
 
     finished = _finish_unpublished(client, revision, cause=cause, detail=detail)
@@ -1714,8 +2161,8 @@ def test_a_review_revision_with_no_changes_completes_in_its_thread(
     path = f"/repos/{REPO}/pulls/{pr}/comments/88121/replies"
     assert [posted_path for posted_path, _body in posts] == [path]
     body = posts[0][1] or ""
-    assert "Status: SUCCEEDED" in body
-    assert "No changes needed: this pull request already covers the requested revision." in body
+    assert "Status: ANSWERED" in body
+    assert "No changes needed: this pull request is unchanged." in body
     assert f"In response to https://github.com/{REPO}/pull/{pr}#discussion_r88121" in body
     assert "Agent's last message:" in body
     assert detail in body
@@ -1770,7 +2217,7 @@ def test_a_no_change_reply_outside_an_open_follow_up_still_fails(
             if case == "mismatched_pr"
             else ISSUE_REPLY,
         )
-    _start_running(request_id)
+    _start_running(client, request_id)
     sink.requests.clear()
     if case == "could_not_complete":
         detail = "Could not complete: the requested change needs a design decision."
@@ -1788,9 +2235,16 @@ def test_a_no_change_reply_outside_an_open_follow_up_still_fails(
             try:
                 async with engine.begin() as conn:
                     assignment = {
-                        "merged": "status = 'merged'",
+                        # The merge write stamps updated_at, as
+                        # mark_publication_lineage_terminal does.
+                        "merged": "status = 'merged', updated_at = now()",
                         "closed": "status = 'closed'",
-                        "missing_pr_url": "pr_number = NULL, pr_url = NULL",
+                        "missing_pr_url": (
+                            "pr_number = NULL, pr_url = NULL, code_host_kind = NULL, "
+                            "code_host_host = NULL, repository_project_id = NULL, "
+                            "code_host_installation_id = NULL, code_host_pr_id = NULL, "
+                            "base_ref = NULL"
+                        ),
                         "empty_pr_url": "pr_url = '   '",
                     }[case]
                     changed = await conn.execute(
@@ -1821,8 +2275,12 @@ def test_a_no_change_reply_outside_an_open_follow_up_still_fails(
     assert "Status: NEEDS HUMAN" in body
     assert "Could not complete:" in body
     assert f"Cause: {cause}" in body
-    assert "curie-factory:needs-human" in sink.issue_labels[number]
-    assert "curie-factory:pr-open" not in sink.issue_labels[number]
+    if case == "merged":
+        assert not set(STATE_LABELS) & sink.issue_labels.get(number, set())
+        assert f"Pull request: https://github.com/{REPO}/pull/{pr} (merged)" in body
+    else:
+        assert "curie-factory:needs-human" in sink.issue_labels[number]
+        assert "curie-factory:pr-open" not in sink.issue_labels[number]
 
 
 @pytest.mark.parametrize("cause", ["no_pull_request", "early_stop", "revision_unchanged"])
@@ -1852,7 +2310,7 @@ def test_a_relabel_with_no_changes_on_an_adopted_pull_request_completes(
     body = _assert_one_final_comment(
         [comment["body"] for comment in sink.lists[path]], second["id"]
     )
-    assert "Status: SUCCEEDED" in body
+    assert "Status: ANSWERED" in body
     assert (
         "No changes needed: the open pull request already covers this request: "
         f"https://github.com/{REPO}/pull/{number}"
@@ -1890,7 +2348,9 @@ def test_a_relabel_outside_an_adopted_pull_request_still_fails(admitted: Any, ca
         detail = "Could not complete: the requested change needs a design decision."
     statement = {
         "merged": (
-            "UPDATE curie.thread_publication_lineages SET status = 'merged' WHERE id = "
+            # The merge write stamps updated_at, as mark_publication_lineage_terminal does.
+            "UPDATE curie.thread_publication_lineages SET status = 'merged', updated_at = now() "
+            "WHERE id = "
             "(SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)"
         ),
         "closed": (
@@ -1898,7 +2358,9 @@ def test_a_relabel_outside_an_adopted_pull_request_still_fails(admitted: Any, ca
             "(SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)"
         ),
         "missing_pr_url": (
-            "UPDATE curie.thread_publication_lineages SET pr_number = NULL, pr_url = NULL "
+            "UPDATE curie.thread_publication_lineages SET pr_number = NULL, pr_url = NULL, "
+            "code_host_kind = NULL, code_host_host = NULL, repository_project_id = NULL, "
+            "code_host_installation_id = NULL, code_host_pr_id = NULL, base_ref = NULL "
             "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)"
         ),
         "earlier_publication_failed": (
@@ -1934,7 +2396,11 @@ def test_a_relabel_outside_an_adopted_pull_request_still_fails(admitted: Any, ca
         [comment["body"] for comment in sink.lists[path]], second["id"]
     )
     assert "Status: NEEDS HUMAN" in body
-    assert "curie-factory:needs-human" in sink.issue_labels[number]
+    if case == "merged":
+        assert not set(STATE_LABELS) & sink.issue_labels.get(number, set())
+        assert f"Pull request: https://github.com/{REPO}/pull/{number} (merged)" in body
+    else:
+        assert "curie-factory:needs-human" in sink.issue_labels[number]
 
 
 def test_a_relabel_revision_on_an_adopted_pull_request_settles_through_the_ci_gate(
@@ -1969,7 +2435,8 @@ def test_a_relabel_revision_on_an_adopted_pull_request_settles_through_the_ci_ga
     assert settled is not None
     assert settled.request_id == second["id"]
     assert settled.cause == "completed"
-    assert settled.publication_id == publication_id
+    assert isinstance(settled.subject, workitems.PublicationCISubject)
+    assert settled.subject.id == publication_id
     assert {row["id"]: row for row in _requests(number)}[second["id"]]["status"] == "running"
 
 
@@ -1984,7 +2451,7 @@ def test_a_no_change_follow_up_defers_to_its_in_flight_publication(
     number, _pr, first = _published_issue(client, github, sink)
     objective = _follow_up_objective(number, 88123)
     revision = _insert_revision(first["work_item_id"], number, objective, ISSUE_REPLY)
-    _start_running(revision)
+    _start_running(client, revision)
     _attach_revision_publication(first["work_item_id"], revision, status="pending")
 
     finished = _finish_unpublished(
@@ -2058,7 +2525,7 @@ def test_a_no_change_follow_up_preserves_stale_version_fencing(
     number, _pr, first = _published_issue(client, github, sink)
     objective = _follow_up_objective(number, 88125)
     revision = _insert_revision(first["work_item_id"], number, objective, ISSUE_REPLY)
-    _start_running(revision)
+    _start_running(client, revision)
     versions = _rows(
         "SELECT w.version AS work_version, r.version AS request_version "
         "FROM curie.work_items w JOIN curie.execution_requests r "
@@ -2081,6 +2548,10 @@ def test_a_no_change_follow_up_preserves_stale_version_fencing(
                     detail="No changes needed: the request is already covered.",
                     ci_fix_round=None,
                     extra_where=(),
+                    retry_safety=None,
+                    retry_condition=None,
+                    exhausted_volume=None,
+                    finisher="worker",
                 )
                 assert isinstance(result, WorkItemConflict), result
                 assert result.code == "stale_version"
@@ -2203,7 +2674,7 @@ def test_a_marker_already_on_the_pull_request_is_not_posted_again(
             + f"\n{marker_for(revision)}\n",
         }
     ]
-    _start_running(revision)
+    _start_running(client, revision)
     _attach_revision_publication(first["work_item_id"], revision)
     _reconcile()
     assert _posts(sink) == []
@@ -2245,7 +2716,7 @@ def test_a_lost_thread_reply_response_rescans_every_list(admitted: Any) -> None:
     ]
     reply_path = f"/repos/{REPO}/pulls/{pr}/comments/88109/replies"
     sink.lost_response_paths.add(reply_path)
-    _start_running(revision)
+    _start_running(client, revision)
     _attach_revision_publication(first["work_item_id"], revision)
 
     _reconcile()
@@ -2286,7 +2757,7 @@ def test_factory_notices_publication_unrecorded_finish_comments_its_details_once
     number = 9216
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     detail = "The publication record did not match the requested repository."
     finished = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
@@ -2295,6 +2766,7 @@ def test_factory_notices_publication_unrecorded_finish_comments_its_details_once
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "publication_unrecorded",
+            "retry_safety": "uncertain",
             "detail": detail,
         },
     )
@@ -2313,7 +2785,9 @@ def test_factory_notices_publication_unrecorded_finish_comments_its_details_once
 
     assert sink.posts == 1
     body = _assert_one_final_comment([comment["body"] for comment in sink.comments], row["id"])
-    assert body.startswith(f"Could not complete: {_PUBLICATION_UNRECORDED_SENTENCE}\n")
+    assert _recorded_result(body).startswith(
+        f"Could not complete: {_PUBLICATION_UNRECORDED_SENTENCE}\n"
+    )
     assert f"Details: {detail}" in body
     assert "Provider message:" not in body
     assert "Cause: publication_unrecorded" in body
@@ -2327,7 +2801,7 @@ def test_factory_notices_usage_limited_finish_posts_the_reset_remedy_once(
     number = 9214
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     finished = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers={"X-Curie-Worker-Token": "factory-terminus-worker"},
@@ -2335,6 +2809,7 @@ def test_factory_notices_usage_limited_finish_posts_the_reset_remedy_once(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "model_usage_limited",
+            "retry_safety": "uncertain",
             "detail": "You've hit your session limit · resets 3pm (UTC)",
         },
     )
@@ -2358,7 +2833,7 @@ def test_factory_notices_model_unreachable_finish_comments_the_network_remedy(
     number = 9215
     _label(client, github, number)
     row = _request(number)
-    epoch = _start_running(row["id"])
+    epoch = _start_running(client, row["id"])
     finished = client.post(
         f"/v1/internal/work-items/requests/{row['id']}/finish",
         headers={"X-Curie-Worker-Token": "factory-terminus-worker"},
@@ -2366,6 +2841,7 @@ def test_factory_notices_model_unreachable_finish_comments_the_network_remedy(
             "runtime_epoch": epoch,
             "outcome": "failed",
             "cause": "model_unreachable",
+            "retry_safety": "uncertain",
             "detail": "model error: server_error: API Error: Connection refused (ECONNREFUSED)",
         },
     )

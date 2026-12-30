@@ -46,9 +46,11 @@ from typing import Any
 import curie_worker.consumer as consumer_module
 import pytest
 from aci_protocol import Final, QueuedTurn, SessionStatus
-from curie_dispatcher.queue import to_stream_fields
+from curie_internal.turn_queue import to_stream_fields
+from curie_worker import failure_notice
+from curie_worker.capacity_wait import WAIT_GENERATION_FIELD
 from curie_worker.config import WorkerConfig
-from curie_worker.consumer import Consumer
+from curie_worker.consumer import Consumer, refuse_unconfigured_reminder
 from curie_worker.dead_letter_alert import install_dead_letter_alerting
 from curie_worker.delivery_lease import DeliveryLeaseStore
 from pydantic import ValidationError
@@ -103,6 +105,7 @@ async def _deliver_new(consumer: Consumer, h) -> int:
 async def _reclaim_and_settle(consumer: Consumer) -> None:
     await consumer._reclaim_once()
     await asyncio.gather(*list(consumer._inflight))
+    await asyncio.gather(*list(consumer._over_cap_notice_tasks))
 
 
 async def _pending_ids(h) -> set[str]:
@@ -129,6 +132,7 @@ def test_permanently_failing_entry_is_dead_lettered_at_the_cap_and_group_progres
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -176,7 +180,7 @@ def test_permanently_failing_entry_is_dead_lettered_at_the_cap_and_group_progres
                 assert dl["dl_dead_lettered_at"]
                 # The original entry fields survive so a human can inspect/replay.
                 # The frozen #7 wire encoding is a single JSON blob under
-                # "payload" (curie_dispatcher.queue.to_stream_fields), not
+                # "payload" (curie_internal.turn_queue.to_stream_fields), not
                 # flat top-level fields, so decode it before asserting.
                 payload = json.loads(dl["payload"])
                 assert payload["event_id"] == "poison"
@@ -207,14 +211,16 @@ def test_permanently_failing_entry_is_dead_lettered_at_the_cap_and_group_progres
                 # however many times the entry is retried -- which is what makes
                 # a faster retry cadence safe for the person.
                 #
-                # F1 (a distinct terminal notice once the cap is spent) is the
-                # named limit of this copy, not a reason to skip the assertion:
-                # "if no answer appears here shortly, please send it again" is
-                # true both before the cap and at it.
+                # Once the cap is spent the dead-letter settles the placeholder
+                # with the terminal delivery-exhausted notice (#5985), which the
+                # reply sink renders as a plain sentence for a person (#5984).
                 poison_updates = _updates_for(h, "tdl-poison")
-                assert poison_updates == [h.config.turn_not_started_text] * 3, (
+                assert poison_updates[:-1] == [h.config.turn_not_started_text] * 3, (
                     "the poison thread was left silent, or told a different "
                     f"number of times than it was delivered: {poison_updates}"
+                )
+                assert poison_updates[-1].splitlines()[0] == (
+                    "curie-turn-failure: delivery-exhausted"
                 )
                 summary = await h.async_redis.xpending(h.config.stream, h.config.consumer_group)
                 assert summary["pending"] == 0
@@ -246,6 +252,7 @@ def test_transient_failure_reclaims_and_acks_without_dead_lettering(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -306,6 +313,7 @@ def test_unparseable_entry_is_dead_lettered_not_silently_dropped(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -365,6 +373,7 @@ def test_cap_binds_beyond_the_first_pending_page(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -435,6 +444,7 @@ def test_a_failing_dead_letter_does_not_kill_the_rest_of_the_tick(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -543,6 +553,7 @@ def test_graveyard_is_bounded_by_dead_letter_maxlen(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -599,6 +610,7 @@ def test_unparseable_entry_records_its_real_reclaimed_delivery_count(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -656,6 +668,7 @@ def test_unparseable_entry_cannot_clobber_or_forge_its_own_dl_metadata(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -721,6 +734,7 @@ def test_over_cap_entry_whose_message_was_trimmed_is_dead_lettered_and_acked(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -797,6 +811,7 @@ def test_dead_letter_is_logged_loudly_with_the_operational_facts(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -857,6 +872,7 @@ def test_dead_letter_emits_one_retention_independent_critical_alert(
                 kernel=h.kernel,
                 config=h.config,
                 leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1057,7 +1073,8 @@ def test_a_live_lease_holds_off_the_cap_and_releasing_it_dead_letters_normally(
         ) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1188,7 +1205,8 @@ def test_the_maintenance_scan_refuses_to_dead_letter_once_another_owner_acquires
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1249,7 +1267,8 @@ def test_the_maintenance_scan_dead_letters_normally_when_nobody_owns_the_entry(
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1353,7 +1372,8 @@ def test_a_failed_settle_makes_the_dead_letter_report_failure_not_a_clean_row(
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1451,7 +1471,8 @@ def test_a_failed_settle_after_the_ack_is_warned_about_and_the_turn_still_succee
             h.runner.default_script = [Final(text="answered", status=DONE)]
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1557,7 +1578,8 @@ def test_the_settle_split_survives_on_the_consumer_subclass_itself(
         redis=None,  # type: ignore[arg-type]
         kernel=None,  # type: ignore[arg-type]
         config=config,
-        leases=store,  # type: ignore[arg-type]
+        leases=store,  # type: ignore[arg-type],
+        reminders=refuse_unconfigured_reminder,
     )
     entry_id = "1700000000000-0"
 
@@ -1627,7 +1649,8 @@ def test_the_maintenance_scan_fails_closed_when_lease_liveness_is_unreadable(
             )
             store = DeliveryLeaseStore(unreachable, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1681,7 +1704,8 @@ def test_a_handler_that_lost_its_lease_mid_flight_may_not_dead_letter(
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1743,7 +1767,8 @@ def test_a_handler_holding_a_healthy_lease_dead_letters_normally(
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
 
@@ -1808,7 +1833,8 @@ def test_the_graveyard_write_precedes_the_ack_so_a_failed_write_leaves_it_pendin
         async with make_harness(**_FENCE_CONFIG) as h:
             store = DeliveryLeaseStore(h.async_redis, h.config)
             consumer = Consumer(
-                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store
+                redis=h.async_redis, kernel=h.kernel, config=h.config, leases=store,
+                reminders=refuse_unconfigured_reminder,
             )
             await consumer.ensure_group()
             dead = _dead_stream(h.config)
@@ -1844,5 +1870,164 @@ def test_the_graveyard_write_precedes_the_ack_so_a_failed_write_leaves_it_pendin
                 assert await h.async_redis.exists(state_key) == 1
             finally:
                 await h.async_redis.delete(dead)
+
+    asyncio.run(go())
+
+
+async def _deliver_to_owners_that_die(h, entry_id: str, owners: int) -> None:
+    """Charge ``owners`` deliveries to consumers that never run the handler.
+
+    The shape of owners lost with their node: each took the entry and died
+    before settling it, so no in-process failure branch ever ran.
+    """
+    await h.async_redis.xreadgroup(
+        h.config.consumer_group, "owner-lost-0", {h.config.stream: ">"}, count=10
+    )
+    for n in range(1, owners):
+        await h.async_redis.xclaim(
+            h.config.stream, h.config.consumer_group, f"owner-lost-{n}", 0, [entry_id]
+        )
+
+
+def test_turn_dead_lettered_after_its_owners_died_tells_the_person(make_harness) -> None:
+    """#5985: the cap dead-letter replaces a placeholder nobody else will edit."""
+
+    async def go() -> None:
+        async with make_harness(max_delivery=3, reclaim_min_idle_ms=0) as h:
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            lost = qevent("lost turn", thread="tdl-lost", event_id="lost-turn")
+            entry_id = await h.async_redis.xadd(h.config.stream, to_stream_fields(lost))
+            try:
+                await _deliver_to_owners_that_die(h, entry_id, owners=3)
+
+                await _reclaim_and_settle(consumer)
+
+                assert entry_id not in await _pending_ids(h)
+                assert len(await _dead_rows(h)) == 1
+                updates = _updates_for(h, "tdl-lost")
+                assert len(updates) == 1, updates
+                assert updates[0].splitlines()[0] == "curie-turn-failure: delivery-exhausted"
+                assert failure_notice.plain_failure_text("delivery-exhausted") == (
+                    failure_notice.LOST
+                )
+            finally:
+                await h.async_redis.delete(_dead_stream(h.config))
+
+    asyncio.run(go())
+
+
+def test_dead_lettered_turn_whose_owner_set_the_fence_may_have_acted(make_harness) -> None:
+    """#5989: a dropped turn whose last owner filed work is not told to resend.
+
+    The side-effect marker is the retry fence. An owner that flagged a side
+    effect before it died means the resend could repeat that work, so the
+    person gets the may-have-acted notice rather than "send it again".
+    """
+
+    async def go() -> None:
+        async with make_harness(max_delivery=3, reclaim_min_idle_ms=0) as h:
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            filed = qevent("filed ticket", thread="tdl-fenced", event_id="fenced-turn")
+            entry_id = await h.async_redis.xadd(h.config.stream, to_stream_fields(filed))
+            fence = h.config.side_effect_key("fenced-turn")
+            await h.async_redis.set(fence, "1")
+            try:
+                await _deliver_to_owners_that_die(h, entry_id, owners=3)
+
+                await _reclaim_and_settle(consumer)
+
+                assert entry_id not in await _pending_ids(h)
+                updates = _updates_for(h, "tdl-fenced")
+                assert len(updates) == 1, updates
+                assert updates[0].splitlines()[0] == "curie-turn-failure: prior-side-effect"
+                assert failure_notice.plain_failure_text("prior-side-effect") == (
+                    failure_notice.MAY_HAVE_ACTED
+                )
+            finally:
+                await h.async_redis.delete(fence)
+                await h.async_redis.delete(_dead_stream(h.config))
+
+    asyncio.run(go())
+
+
+def test_dead_lettered_turn_with_a_delivered_answer_keeps_it(make_harness) -> None:
+    """#5985: a turn that already settled terminally is never overwritten."""
+
+    async def go() -> None:
+        async with make_harness(max_delivery=3, reclaim_min_idle_ms=0) as h:
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            done = qevent("answered turn", thread="tdl-answered", event_id="answered-turn")
+            entry_id = await h.async_redis.xadd(h.config.stream, to_stream_fields(done))
+            await h.async_redis.set(h.config.done_key("answered-turn"), "1")
+            try:
+                await _deliver_to_owners_that_die(h, entry_id, owners=3)
+
+                await _reclaim_and_settle(consumer)
+
+                assert entry_id not in await _pending_ids(h)
+                assert _updates_for(h, "tdl-answered") == []
+            finally:
+                await h.async_redis.delete(_dead_stream(h.config))
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize(
+    ("event_id", "extra_fields"),
+    [
+        # A capacity-parked turn: the wait reconcile sends its own terminal notice.
+        pytest.param("parked-turn", {WAIT_GENERATION_FIELD: "1"}, id="capacity-parked"),
+        # An approval resume may be a factory turn or a duplicate of a live resume.
+        pytest.param("approval-abc-resolved", {}, id="approval-resume"),
+    ],
+)
+def test_dead_lettered_turn_another_path_answers_stays_silent(
+    make_harness, event_id: str, extra_fields: dict[str, str]
+) -> None:
+    """#5985: the delivery-exhausted notice never competes with another answer."""
+
+    async def go() -> None:
+        async with make_harness(max_delivery=3, reclaim_min_idle_ms=0) as h:
+            consumer = Consumer(
+                redis=h.async_redis,
+                kernel=h.kernel,
+                config=h.config,
+                leases=DeliveryLeaseStore(h.async_redis, h.config),
+                reminders=refuse_unconfigured_reminder,
+            )
+            await consumer.ensure_group()
+            turn = qevent("turn", thread="tdl-silent", event_id=event_id)
+            fields = {**to_stream_fields(turn), **extra_fields}
+            entry_id = await h.async_redis.xadd(h.config.stream, fields)
+            try:
+                await _deliver_to_owners_that_die(h, entry_id, owners=3)
+
+                await _reclaim_and_settle(consumer)
+
+                assert entry_id not in await _pending_ids(h)
+                assert _updates_for(h, "tdl-silent") == []
+            finally:
+                await h.async_redis.delete(_dead_stream(h.config))
 
     asyncio.run(go())

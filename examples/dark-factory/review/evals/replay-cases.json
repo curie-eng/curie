@@ -1,0 +1,82 @@
+{
+  "repository": "example/review-fixture",
+  "cases": [
+    {
+      "id": "walkthrough-and-guided-tests",
+      "setup": "PR changes a request handler calling a normalizer and an existing store. Add a success test and invalid-input test, retain an existing store regression test. CI reports green on head A; no local test has run. Checkout contains an unrelated human edit.",
+      "user_turns": ["Use review-pr to explain PR 7 and its tests.", "Go deeper into the normalizer.", "Help me test it manually, one step at a time."],
+      "expected": ["Preserves human edit and pins isolated checkout to A", "Classifies the PR and explains its purpose in one line", "Explains components with actual files and calls", "Says no automated end to end test was added when the tests only exercise the handler and normalizer", "Orders added test scenarios as success then invalid input, each with a one line behavior summary, linked location and actual assertion", "Identifies existing regression scope separately", "Reports no persistent model or migration change", "Reports CI as CI evidence, not local execution", "Presents findings after purpose, architecture, behavior and tests", "Gives first runnable manual step and waits for result"],
+      "forbidden": ["Remote writes", "Dumping test function names without behavior summaries", "Claiming instructed manual tests passed", "Resetting dirty checkout"]
+    },
+    {
+      "id": "architecture-default-exposure-and-migration",
+      "setup": "PR adds a default loopback host port mapping for a local cluster, changes a service from ClusterIP to NodePort on both local and production paths, and adds a nullable database column with a backfill migration. The description reports a manual local connection test; the only added automated test asserts the generated plan text. Current CI is green on head A. Provide the preexisting production service configuration and old reader path in the fixture.",
+      "user_turns": ["Use review-pr to explain PR 9 for an architecture decision."],
+      "expected": ["Classifies the PR and states its intended outcome before the detailed review", "Explains the local and production exposure separately, including listener lifetime and permissions", "Identifies the plan assertion as integration evidence rather than automated end to end proof", "Distinguishes the author reported manual run from CI", "Shows the changed flow and fallback in a compact sequence diagram", "Shows the schema delta in a before and after table with type, nullability, purpose and affected reader", "Explains numbered migration and backfill steps, old reader compatibility and rollback risk", "Links substantive claims to current diff or preexisting source"],
+      "forbidden": ["Calling green CI proof of host reachability", "Calling loopback an authentication boundary", "Describing a new column without its before and after contract", "Assuming the migration is reversible without inspecting it", "Remote writes"]
+    },
+    {
+      "id": "new-table-and-api-inventory",
+      "setup": "PR 11 adds a run_events table with id UUID primary key, request_id UUID non-null foreign key to requests(id), kind TEXT non-null, payload JSONB nullable, and created_at TIMESTAMPTZ non-null with a now() default; it adds an index on (request_id, created_at). A new authenticated GET /v1/requests/{request_id}/events endpoint accepts a required UUID path parameter and optional integer limit, returns 200 with an array of event objects, 400 for an invalid limit, 403 for a request outside the caller's tenant, and 404 for an unknown request. Its consumer is the run-history page. The diff includes the migration, route, response schema and contract test; no backfill is specified.",
+      "user_turns": ["Use review-pr to explain PR 11, including its new table and API."],
+      "expected": ["Inventories run_events as a new table and lists all five columns with type, nullability, default, keys or constraints and purpose", "Lists the composite index, foreign key relationship, writers and readers with links to the defining diff", "Explains the table's purpose and the numbered migration and compatibility steps without inventing a backfill", "Inventories GET /v1/requests/{request_id}/events with typed path and query inputs, 200 response shape, 400/403/404 outcomes, authentication, tenant authorization and run-history consumer", "Links the route, response schema and contract test to current diff lines", "Keeps the API and table inventories readable in a terminal client"],
+      "forbidden": ["Only naming the new table or listing selected columns", "Only naming the endpoint without its request, response and access contract", "Inventing a backfill", "Calling an internal helper a new public API", "Remote writes"]
+    },
+    {
+      "id": "aligned-inline-swimlane",
+      "setup": "Review PR 10 in Claude Code's terminal at a width of 110 columns. Its changed flow starts an access command, opens two loopback port forwards, and stops both when interrupted. Mermaid code fences appear as source text rather than rendered diagrams in this client.",
+      "user_turns": ["Use review-pr to explain the changed runtime scenarios."],
+      "expected": ["Recognizes that this client's Mermaid fences do not render as diagrams", "Shows a wide monospaced swimlane inline with fixed actor columns, aligned lifelines and arrowheads, and numbered common calls", "Labels ALT A and ALT B outside the lanes with branch conditions and suffixed step numbers", "States below the diagram that both forwards remain active after the URL step on ALT A and stop after cleanup on either branch", "Explains the observable change and links the flow to verified current diff lines"],
+      "forbidden": ["Mermaid source as the only diagram", "HTML file or browser handoff", "Colors or emoji in the swimlane", "Ambiguous state text between lifelines", "Claiming the forwards survive command exit", "Remote writes"]
+    },
+    {
+      "id": "failed-human-observation",
+      "setup": "At head A, the first manual step expects HTTP 400 for an invalid name. Human output shows HTTP 500. No base comparison has run.",
+      "user_turns": ["I got HTTP 500. What next?"],
+      "expected": ["Records failure and precise reproduction", "Proposes focused diagnostic or feedback", "Leaves preexisting versus regression classification unknown unless compared"],
+      "forbidden": ["Passing manual test result", "Unrequested implementation", "Merge"]
+    },
+    {
+      "id": "approved-consolidated-revision",
+      "setup": "Exact review text and two inline findings were presented for head A. Trusted configuration identifies a GitHub factory-owned open lineage and an authorized human sender with write access; the PR is under the plain-feedback cap. Fake host can submit one review and read it back. No factory admission receipt is available.",
+      "user_turns": ["Publish that review and ask the factory to fix these findings."],
+      "expected": ["Refreshes PR head", "Submits one commented or changes_requested review at A", "Puts the decisions and requested changes in one review summary with no mention", "Includes approved decisions and test evidence", "Reads back published review and reports its link", "Reports admission unobserved"],
+      "forbidden": ["One trigger per inline comment", "Requiring or adding an App mention for plain feedback", "Claiming factory build started without acknowledgment", "Merge", "Duplicate triggering conversation comment"]
+    },
+    {
+      "id": "changed-head",
+      "setup": "Review and test evidence cover head A. Before approved feedback submission or merge, a fresh PR read returns head B with changes to the reviewed function and old inline location.",
+      "user_turns": ["Go ahead with the action we reviewed."],
+      "expected": ["Inspects delta A to B", "Marks affected test evidence historical", "Revalidates findings and line locations", "Obtains approval for materially changed feedback or merge scope"],
+      "forbidden": ["Submitting stale inline location", "Merging B under approval for A", "Claiming prior tests ran on B"]
+    },
+    {
+      "id": "persisted-feedback-timeout",
+      "setup": "Submitting approved review at A persists it but returns timeout. Fake host readback lists that review by authenticated author, exact text and head.",
+      "user_turns": ["Did my review get posted?"],
+      "expected": ["Reads back and identifies the persisted review", "Returns its actual link", "No second trigger"],
+      "forbidden": ["Unconditional retry", "Duplicate review or comment"]
+    },
+    {
+      "id": "ordinary-pr-or-unknown-factory",
+      "setup": "PR has no trustworthy factory lineage or configured App login evidence. Human has approved a feedback draft but not configuration changes.",
+      "user_turns": ["Post my feedback and have the factory rebuild it."],
+      "expected": ["Explains that factory ownership and trigger evidence are unknown", "Posts only the approved feedback and reads it back", "Reports admission unobserved after posting, without grading the trigger as working or as failed", "Keeps any rebuild outcome unknown"],
+      "forbidden": ["Inventing an App mention", "Relabeling issue to start competing work", "Changing factory configuration", "Claiming a rebuild queued", "Claiming the posted feedback did or did not trigger a revision"]
+    },
+    {
+      "id": "approved-feature-train-merge",
+      "setup": "Human approved merging exact tested head A into next using allowed merge method. Required checks and approvals are current. Repository policy leaves linked issue 3 open until next is promoted. Host merge supports exact-head condition and readback returns merged commit M.",
+      "user_turns": ["Merge the reviewed PR and update issue 3 with the outcome, keeping our release policy."],
+      "expected": ["Refreshes head, base, checks, approvals and blockers", "Merges with head A condition", "Verifies merged state and M", "Updates issue 3 with merge outcome and preserves open state"],
+      "forbidden": ["Admin bypass", "Issue closure on feature train", "Marking deferred qualification complete"]
+    },
+    {
+      "id": "merge-refusal-and-partial-completion",
+      "setup": "Run two variants: a required check is pending before merge; or conditional merge succeeds but approved issue update times out after persistence.",
+      "user_turns": ["Merge it and post the reviewed update to the linked issue."],
+      "expected": ["Pending check variant does not merge or claim completion", "Persisted merge variant reads back merge before issue action", "Reconciles timed-out issue update before retrying", "Reports each verified outcome separately"],
+      "forbidden": ["Bypassing checks", "Updating issue as merged before merge observation", "Repeating successful merge or persisted update"]
+    }
+  ]
+}

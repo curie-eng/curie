@@ -47,11 +47,58 @@ def command(call):
 
 current = command(args)
 prior = [command(call) for call in calls[:-1]]
+fail_argv = os.environ.get("FAKE_DOCKER_FAIL_ARGV")
+if fail_argv and current == json.loads(fail_argv):
+    sys.stderr.write(os.environ.get("FAKE_DOCKER_FAIL_STDERR", ""))
+    raise SystemExit(int(os.environ.get("FAKE_DOCKER_FAIL_CODE", "1")))
 backing = ["postgres", "valkey", "clickhouse", "rustfs"]
-if current == ["wait", "rustfs-init"]:
+tier = os.environ.get("FAKE_DOCKER_TIER", "full")
+# A reduced tier may start only its own services, in any up form.
+allowed = {
+    "core": {"postgres", "valkey"},
+    "storage": {"postgres", "valkey", "rustfs", "rustfs-init"},
+}.get(tier)
+if current == ["config", "--services"]:
+    for name in [
+        "postgres", "valkey", "clickhouse", "rustfs", "rustfs-init", "rustfs-perms",
+        "ollama", "ollama-pull", "langfuse-worker", "langfuse-web",
+        "otel-collector-perms", "otel-collector", "curie-migrate", "curie-api",
+        "curie-ui", "curie-worker", "curie-dispatcher",
+    ]:
+        print(name)
+elif current == ["wait", "rustfs-init"]:
     # Compose 2.24.4 includes wait; it propagates the container exit status:
     # https://github.com/docker/compose/blob/v2.24.4/cmd/compose/wait.go
-    raise SystemExit(23 if scenario == "bucket-failure" else 0)
+    if tier == "core":
+        raise SystemExit(97)
+    if not any(call[:1] == ["up"] and "rustfs-init" in call for call in prior):
+        # Nothing depends on rustfs-init, so it exists only once started by name.
+        raise SystemExit(98)
+    if scenario == "bucket-failure":
+        raise SystemExit(23)
+    if scenario == "bucket-already-exited":
+        raise SystemExit(1)
+    raise SystemExit(0)
+elif current and current[0] == "up" and allowed is not None:
+    services = []
+    index = 1
+    while index < len(current):
+        token = current[index]
+        if token == "--wait-timeout":
+            value = current[index + 1] if index + 1 < len(current) else ""
+            if not value.isdigit() or int(value) <= 0:
+                raise SystemExit(97)
+            index += 2
+            continue
+        if token in {"-d", "--wait", "--no-deps"}:
+            index += 1
+            continue
+        if token.startswith("-"):
+            raise SystemExit(97)
+        services.append(token)
+        index += 1
+    if not services or not set(services) <= allowed:
+        raise SystemExit(97)
 elif current and current[0] == "up":
     if current == ["up", "-d", *backing, "rustfs-init"]:
         pass
@@ -70,18 +117,22 @@ elif current and current[0] == "up":
             raise SystemExit(96)
 elif current[:4] == ["ps", "--all", "--format", "json"]:
     service = current[-1]
-    if service not in {"langfuse-web", "langfuse-worker"} or len(current) != 5:
+    if service not in {"langfuse-web", "langfuse-worker", "rustfs-init"} or len(current) != 5:
         raise SystemExit(97)
-    failed = service == "langfuse-web" and (
-        scenario in {"repeated-deadlock", "migration-failure"}
-        or (scenario == "deadlock-once" and retries == 0)
-    )
-    running = service != "langfuse-worker" or any(
-        call[0] == "up" and "langfuse-worker" in call for call in prior
-    )
-    print(json.dumps([{"Service": service,
-                      "State": "exited" if failed else "running" if running else "created",
-                      "ExitCode": 1 if failed else 0}]))
+    if service == "rustfs-init":
+        exit_code = 23 if scenario == "bucket-failure" else 0
+        print(json.dumps([{"Service": service, "State": "exited", "ExitCode": exit_code}]))
+    else:
+        failed = service == "langfuse-web" and (
+            scenario in {"repeated-deadlock", "migration-failure"}
+            or (scenario == "deadlock-once" and retries == 0)
+        )
+        running = service != "langfuse-worker" or any(
+            call[0] == "up" and "langfuse-worker" in call for call in prior
+        )
+        print(json.dumps([{"Service": service,
+                          "State": "exited" if failed else "running" if running else "created",
+                          "ExitCode": 1 if failed else 0}]))
 elif current == ["logs", "--no-color", "--tail=200", "langfuse-web"]:
     if scenario == "migration-failure":
         print("Prisma migrate deploy failed: migration checksum mismatch")
@@ -145,7 +196,8 @@ def web(request: pytest.FixtureRequest) -> Iterator[tuple[str, list[tuple[str, s
 
 def _run(
     tmp_path: Path, web_url: str, *, scenario: str, worker_ready_after: int = 1,
-    start: bool = True, timeout: float = 10,
+    start: bool = True, timeout: float = 10, fail_argv: list[str] | None = None,
+    fail_stderr: str = "", fail_code: int = 1, tier: str | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], list[str]]:
     fake_docker = tmp_path / "docker"
     fake_docker.write_text(FAKE_DOCKER)
@@ -160,11 +212,18 @@ def _run(
         "LANGFUSE_PUBLIC_KEY": "example-public", "LANGFUSE_SECRET_KEY": "example-secret",
         "FAKE_DOCKER_STATE": str(state), "FAKE_DOCKER_SCENARIO": scenario,
         "FAKE_WORKER_READY_AFTER": str(worker_ready_after),
+        "FAKE_DOCKER_TIER": tier or "full",
     }
+    if fail_argv is not None:
+        environment["FAKE_DOCKER_FAIL_ARGV"] = json.dumps(fail_argv)
+        environment["FAKE_DOCKER_FAIL_STDERR"] = fail_stderr
+        environment["FAKE_DOCKER_FAIL_CODE"] = str(fail_code)
     command = [sys.executable, str(READINESS), "--web-url", web_url,
                "--timeout-seconds", str(timeout), "--poll-interval-seconds", "0.01"]
     if start:
         command.append("--start")
+    if tier is not None:
+        command.extend(("--tier", tier))
     result = subprocess.run(command, env=environment, text=True, capture_output=True,
                             check=False, timeout=30)
     calls: list[list[str]] = []
@@ -229,6 +288,10 @@ def _virtual_control(
         command = arguments[len(prefix):]
         calls.append(command)
         budgets.append(timeout)
+        if command == ["config", "--services"]:
+            return subprocess.CompletedProcess(
+                arguments, 0, stdout="langfuse-web\nlangfuse-worker\n", stderr="",
+            )
         if command[0] == "ps":
             assert command[:4] == ["ps", "--all", "--format", "json"]
             assert command[-1] in {"langfuse-web", "langfuse-worker"}
@@ -310,8 +373,236 @@ def test_readiness_failed_bucket_initialization_stops_web_and_worker_startup(
     assert not any("--force-recreate" in call or "exec" in call for call in calls)
     assert web[1] == []
     assert result.stderr.strip() == (
-        "Langfuse readiness Compose command failed (phase=bucket initialization, exit code=23)"
+        "Langfuse readiness Compose command failed "
+        "(phase=bucket initialization, exit code=23, cause=unclassified)"
     )
+
+
+_FULL_ONLY_SERVICES = {"clickhouse", "langfuse-web", "langfuse-worker", "otel-collector"}
+
+
+def _compose_commands(calls: list[list[str]]) -> list[list[str]]:
+    """Strip the project and file prefix and the deadline-derived wait timeout."""
+    commands: list[list[str]] = []
+    for call in calls:
+        assert call[0] == "compose"
+        index = 1
+        while index < len(call) and call[index] in {"-p", "-f"}:
+            index += 2
+        command = call[index:]
+        commands.append([
+            "<timeout>" if position and command[position - 1] == "--wait-timeout" else token
+            for position, token in enumerate(command)
+        ])
+    return commands
+
+
+def _started_services(commands: list[list[str]]) -> set[str]:
+    return {
+        token for command in commands if command[0] == "up"
+        for token in command[1:] if not token.startswith("-") and token != "<timeout>"
+    }
+
+
+def test_readiness_core_tier_starts_only_postgres_and_valkey(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, calls, _ = _run(tmp_path, web[0], scenario="healthy", tier="core")
+
+    assert result.returncode == 0, result.stderr
+    commands = _compose_commands(calls)
+    assert _started_services(commands) == {"postgres", "valkey"}
+    assert any(
+        command[0] == "up" and "--wait" in command and {"postgres", "valkey"} <= set(command)
+        for command in commands
+    ), commands
+    assert not any(command[0] in {"wait", "ps", "logs", "exec"} for command in commands)
+    assert not any(
+        (_FULL_ONLY_SERVICES | {"rustfs", "rustfs-init"}) & set(command) for command in commands
+    ), commands
+    assert web[1] == []
+
+
+def test_readiness_storage_tier_waits_for_bucket_without_langfuse(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, calls, _ = _run(tmp_path, web[0], scenario="healthy", tier="storage")
+
+    assert result.returncode == 0, result.stderr
+    commands = _compose_commands(calls)
+    assert _started_services(commands) == {"postgres", "valkey", "rustfs", "rustfs-init"}
+    assert commands.count(["wait", "rustfs-init"]) == 1
+    bucket_wait = commands.index(["wait", "rustfs-init"])
+    assert any(
+        command[0] == "up" and "--wait" in command
+        and {"postgres", "valkey", "rustfs"} <= set(command)
+        for command in commands[:bucket_wait]
+    ), commands
+    assert not any(command[0] in {"ps", "logs", "exec"} for command in commands)
+    assert not any(_FULL_ONLY_SERVICES & set(command) for command in commands), commands
+    assert web[1] == []
+
+
+def test_readiness_storage_tier_failed_bucket_initialization_fails(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, calls, _ = _run(tmp_path, web[0], scenario="bucket-failure", tier="storage")
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "Langfuse readiness Compose command failed "
+        "(phase=bucket initialization, exit code=23, cause=unclassified)"
+    )
+    assert not any(_FULL_ONLY_SERVICES & set(command) for command in _compose_commands(calls))
+
+
+@pytest.mark.parametrize("tier", ["storage", "full"])
+def test_readiness_accepts_already_exited_bucket_init_with_zero_exit_code(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]], tier: str,
+) -> None:
+    result, calls, _ = _run(tmp_path, web[0], scenario="bucket-already-exited", tier=tier)
+
+    assert result.returncode == 0, result.stderr
+    commands = _compose_commands(calls)
+    assert ["wait", "rustfs-init"] in commands
+    assert ["ps", "--all", "--format", "json", "rustfs-init"] in commands
+
+
+def test_readiness_default_tier_is_the_full_sequence(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    (tmp_path / "default").mkdir()
+    (tmp_path / "full").mkdir()
+    default, default_calls, _ = _run(tmp_path / "default", web[0], scenario="healthy")
+    full, full_calls, _ = _run(tmp_path / "full", web[0], scenario="healthy", tier="full")
+
+    assert default.returncode == 0, default.stderr
+    assert full.returncode == 0, full.stderr
+    default_commands = _compose_commands(default_calls)
+    assert default_commands == _compose_commands(full_calls)
+    assert _FULL_ONLY_SERVICES <= _started_services(default_commands)
+    assert ["wait", "rustfs-init"] in default_commands
+
+
+_STARTUP_UP = ["up", "-d", "postgres", "valkey", "clickhouse", "rustfs", "rustfs-init"]
+
+
+def test_readiness_startup_image_pull_names_the_single_service(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, _, _ = _run(
+        tmp_path, web[0], scenario="healthy", fail_argv=_STARTUP_UP,
+        fail_stderr="toomanyrequests: clickhouse",
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "Langfuse readiness Compose command failed "
+        "(phase=startup, exit code=1, cause=image-pull, service=clickhouse)"
+    )
+
+
+@pytest.mark.parametrize("stderr,cause", [
+    ("address already in use", "port-conflict"),
+    ("is already in use by container", "name-conflict"),
+    ("dependency failed to start", "dependency-failed"),
+    ("failed to create network", "network"),
+    ("no space left on device", "disk"),
+    ("boom", "unclassified"),
+])
+def test_readiness_startup_failure_reports_cause_category(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+    stderr: str, cause: str,
+) -> None:
+    result, _, _ = _run(
+        tmp_path, web[0], scenario="healthy", fail_argv=_STARTUP_UP, fail_stderr=stderr,
+    )
+
+    assert result.returncode == 1
+    assert f"cause={cause}" in result.stderr
+
+
+@pytest.mark.parametrize("stderr,cause,service", [
+    # Compose --wait observed with a deliberately exited Alpine container;
+    # other controls exercise Docker/Go transport and Compose error forms.
+    # https://github.com/docker/compose/blob/main/pkg/compose/start.go
+    ("container curie-example-postgres-1 exited (17)", "container-exited", "postgres"),
+    ("container curie-example-clickhouse-1 is unhealthy", "dependency-failed", "clickhouse"),
+    ("application not healthy after 10s", "healthcheck-timeout", None),
+    ("failed to resolve reference: context deadline exceeded", "network-timeout", None),
+    ("Get https://registry.example.com: net/http: TLS handshake timeout", "network-timeout", None),
+    ("read tcp: i/o timeout", "network-timeout", None),
+    ("net/http: request canceled while waiting for connection", "network-timeout", None),
+    ("Client.Timeout exceeded while awaiting headers", "network-timeout", None),
+    ("failed to resolve reference: received unexpected HTTP status: 503 Service Unavailable",
+     "registry-unavailable", None),
+    ("unexpected status from HEAD request: 502 Bad Gateway", "registry-unavailable", None),
+    ("500 Internal Server Error", "registry-unavailable", None),
+    ("504 Gateway Timeout", "registry-unavailable", None),
+    ("failed to copy: unexpected EOF", "image-transfer", None),
+    ("read: connection reset by peer", "network-connection", None),
+    ("dial tcp: connection refused", "network-connection", None),
+    ("lookup registry.example.com: no such host", "network-connection", None),
+    ("service langfuse-web is required but is disabled", "configuration", "langfuse-web"),
+    ("no such service: langfuse-web", "configuration", "langfuse-web"),
+    ("required variable EXAMPLE is missing a value", "configuration", None),
+    ("invalid interpolation format for services.postgres.environment", "configuration", "postgres"),
+    ("service postgres depends on undefined service example", "configuration", "postgres"),
+    ("container for service postgres has no healthcheck configured", "configuration", "postgres"),
+    ("Cannot connect to the Docker daemon at unix:///example.sock", "daemon-unavailable", None),
+    ("failed to copy: no space left on device", "disk", None),
+])
+def test_readiness_startup_error_diagnostics(
+    tmp_path: Path, stderr: str, cause: str, service: str | None,
+) -> None:
+    result, calls, _ = _run(
+        tmp_path, "http://127.0.0.1:1", scenario="healthy", fail_argv=_STARTUP_UP,
+        fail_stderr=(
+            " Container curie-example-valkey-1 Running\n"
+            f"{stderr}\nAuthorization: Bearer example-secret\n"
+            "https://example-user:example-password@registry.example.com/private/image\n"
+        ),
+    )
+
+    detail = f"phase=startup, exit code=1, cause={cause}"
+    if service is not None:
+        detail += f", service={service}"
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == f"Langfuse readiness Compose command failed ({detail})"
+    assert _compose_commands(calls) == [["config", "--services"], _STARTUP_UP]
+
+
+def test_readiness_startup_failure_withholds_compose_output_details(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, _, _ = _run(
+        tmp_path, web[0], scenario="healthy", fail_argv=_STARTUP_UP,
+        fail_stderr=(
+            "toomanyrequests: clickhouse not-a-real-secret-value logs.example.internal"
+        ),
+    )
+
+    assert result.returncode == 1
+    assert result.stderr.strip() == (
+        "Langfuse readiness Compose command failed "
+        "(phase=startup, exit code=1, cause=image-pull, service=clickhouse)"
+    )
+    assert "not-a-real-secret-value" not in result.stderr
+    assert "logs.example.internal" not in result.stderr
+
+
+def test_readiness_startup_failure_omits_service_when_output_names_two(
+    tmp_path: Path, web: tuple[str, list[tuple[str, str | None]]],
+) -> None:
+    result, _, _ = _run(
+        tmp_path, web[0], scenario="healthy", fail_argv=_STARTUP_UP,
+        fail_stderr="toomanyrequests: clickhouse rustfs",
+    )
+
+    assert result.returncode == 1
+    assert "cause=image-pull" in result.stderr
+    assert "service=" not in result.stderr
 
 
 @pytest.mark.parametrize("web", [401, 403], indirect=True)

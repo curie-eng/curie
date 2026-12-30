@@ -13,11 +13,13 @@ No response ever carries a provider payload or a credential.
 
 from __future__ import annotations
 
+import logging
 import uuid
-from collections.abc import Awaitable, Callable
-from typing import NoReturn
+from collections.abc import Awaitable, Callable, Sequence
+from typing import NoReturn, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from redis.exceptions import RedisError
 from sqlalchemy import select
 
 from curie_api.crud import publication_queries as crud_publication_queries
@@ -26,7 +28,13 @@ from curie_api.forges.errors import ForgeError, NotFound
 from curie_api.forges.hosts import resolve_stored
 from curie_api.forges.ports import CodeHost
 from curie_api.forges.trackers import tracker_for_work_item
-from curie_api.forges.types import GITHUB, PullRequest, PullRequestRef, RepositoryRef
+from curie_api.forges.types import (
+    GITHUB,
+    PullRequest,
+    PullRequestRef,
+    PullRequestState,
+    RepositoryRef,
+)
 from curie_api.publication_pulls import (
     PullRequestContract,
     PullRequestRefused,
@@ -36,6 +44,7 @@ from curie_api.publication_pulls import (
 from curie_api.publication_verification import (
     forge_failure,
     publication_base_ref,
+    publication_revision_ids,
     verify_publication_commit,
 )
 from curie_api.schemas.publications import (
@@ -59,7 +68,16 @@ router = APIRouter(
     dependencies=[Depends(require_internal_worker_token)],
 )
 
+logger = logging.getLogger(__name__)
+
 _ACTIVE = frozenset({"approved", "launching", "running"})
+_PUBLICATION_LABELS_TTL_S = 30 * 24 * 60 * 60
+
+
+class _PullRequestLabels(Protocol):
+    async def add_pull_request_labels(
+        self, pull_request: PullRequestRef, labels: Sequence[str]
+    ) -> None: ...
 
 
 def _refuse(code: str, message: str) -> NoReturn:
@@ -73,7 +91,9 @@ def _refuse(code: str, message: str) -> NoReturn:
 async def _stored(
     session: SessionDep, publication_id: uuid.UUID
 ) -> tuple[Publication, ThreadPublicationLineage]:
-    publication = await crud_publication_queries.get_publication(session, publication_id)
+    publication = await crud_publication_queries.get_publication(
+        session, publication_id, tenant_id=None
+    )
     if publication is None or publication.lineage is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,
@@ -125,6 +145,8 @@ async def read_publication_pull_request(
         pull = await code_host.read_pull_request(PullRequestRef(repository, str(pr_number)))
     except ForgeError as exc:
         raise forge_failure(exc) from None
+    if publication.publication_mode == "base_conflict_merge" and pull.base_ref != lineage.base_ref:
+        _refuse("lineage_stale", "the pull request target changed after conflict admission")
     return _out(pull)
 
 
@@ -144,11 +166,21 @@ async def read_publication_branch_head(
         base_branch = await publication_base_ref(session, code_host, publication, repository)
         head = await code_host.branch_head(repository, lineage.branch)
     except ForgeError as exc:
+        logger.warning(
+            "Publication branch lookup failed publication_id=%s error=%s reason=%s",
+            publication.id,
+            type(exc).__name__,
+            str(exc) or type(exc).__name__,
+        )
         raise forge_failure(exc) from None
     return PublicationBranchHeadOut(head_sha=head, base_branch=base_branch)
 
 
-@router.post("/{publication_id}/revision-commit", response_model=PublicationRevisionOut)
+@router.post(
+    "/{publication_id}/revision-commit",
+    response_model=PublicationRevisionOut,
+    response_model_exclude_none=True,
+)
 async def verify_publication_revision(
     publication_id: uuid.UUID,
     data: PublicationRevisionVerify,
@@ -156,12 +188,21 @@ async def verify_publication_revision(
     session: SessionDep,
     response: Response,
 ) -> PublicationRevisionOut:
-    """Prove the marked revision and its authoritative publication parent."""
+    """Prove the marked revision and its authoritative publication parent.
+
+    The named revision is the publication's own, or for a publication recovery
+    one of the earlier failed revisions it may adopt (#5429). Only that one
+    revision's marker is accepted, so a caller proving its own push never
+    accepts a predecessor's commit by accident.
+    """
 
     response.headers["Cache-Control"] = "no-store"
     publication, lineage = await _stored(session, publication_id)
-    if data.revision_id != publication.id or data.expected_parent != (
-        publication.expected_prior_head
+    if (
+        data.revision_id not in publication_revision_ids(publication)
+        or data.expected_parent != publication.expected_prior_head
+        or data.expected_second_parent
+        != (publication.base_sha if publication.publication_mode == "base_conflict_merge" else None)
     ):
         _refuse("revision_mismatch", "the verification names another publication revision")
     code_host, repository = await _code_host(request, session, lineage)
@@ -173,12 +214,17 @@ async def verify_publication_revision(
             publication,
             commit_sha=data.commit_sha,
             base_branch=base_branch,
+            revision_ids=frozenset({data.revision_id}),
         )
     except PullRequestRefused as refused:
         _refuse(refused.code, refused.message)
     except ForgeError as exc:
         raise forge_failure(exc) from None
-    return PublicationRevisionOut(commit_sha=verified.commit_sha, parent_sha=verified.parent_sha)
+    return PublicationRevisionOut(
+        commit_sha=verified.commit_sha,
+        parent_sha=verified.parent_sha,
+        second_parent_sha=verified.second_parent_sha,
+    )
 
 
 def _no_other_publication(
@@ -248,6 +294,34 @@ def _no_other_publication(
     return check
 
 
+async def _apply_publication_labels(
+    request: Request,
+    publication: Publication,
+    code_host: CodeHost,
+    repository: RepositoryRef,
+    pull: PullRequest,
+) -> None:
+    if repository.kind != GITHUB or pull.state != PullRequestState.OPEN or pull.draft:
+        return
+    labels = get_settings().factory_publication_labels.get(repository.path.casefold())
+    if not labels:
+        return
+    marker = f"curie:publication-labels:{publication.id}"
+    try:
+        valkey = request.app.state.valkey
+        if await valkey.exists(marker):
+            return
+        await cast(_PullRequestLabels, code_host).add_pull_request_labels(pull.ref, labels)
+        await valkey.set(marker, "1", ex=_PUBLICATION_LABELS_TTL_S)
+    except (ForgeError, RedisError) as exc:
+        logger.warning(
+            "Publication labels failed publication_id=%s repository=%s error=%s",
+            publication.id,
+            repository.path,
+            type(exc).__name__,
+        )
+
+
 @router.post(
     "/{publication_id}/pull-request",
     response_model=PublicationPullRequestOut,
@@ -294,6 +368,7 @@ async def recover_publication_pull_request(
                 publication,
                 commit_sha=data.expected_head_sha,
                 base_branch=base_branch,
+                revision_ids=publication_revision_ids(publication),
             )
         contract = PullRequestContract(
             branch=lineage.branch,
@@ -307,7 +382,7 @@ async def recover_publication_pull_request(
             repository,
             contract,
             expected_head_sha=data.expected_head_sha,
-            adopt_only=data.adopt_only,
+            adopt_only=data.adopt_only or publication.publication_mode == "base_conflict_merge",
             before_open=_no_other_publication(request, session, publication, lineage, code_host),
         )
     except PullRequestRefused as refused:
@@ -316,6 +391,7 @@ async def recover_publication_pull_request(
         raise forge_failure(exc) from None
     if pull is None:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    await _apply_publication_labels(request, publication, code_host, repository, pull)
     return _out(pull)
 
 
@@ -341,7 +417,7 @@ async def update_publication_pull_request_metadata(
         _refuse("not_approved", "the publication is not approved for a pull request")
     if lineage.status != "open":
         _refuse("lineage_terminal", "the pull request for this thread is merged or closed")
-    if publication.patch_bytes != b"":
+    if publication.publication_mode == "base_conflict_merge" or publication.patch_bytes != b"":
         # A patch is pushed by the Job; a purged revision has nothing to apply.
         _refuse("not_metadata_only", "the publication is not a metadata-only revision")
     if (

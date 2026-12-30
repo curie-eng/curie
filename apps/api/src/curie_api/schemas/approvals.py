@@ -1,21 +1,29 @@
+import base64
+import re
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, ClassVar, Literal, cast
 
 from aci_protocol.turn import DEFAULT_IDENTITY, SLACK_KIND
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
+    GetJsonSchemaHandler,
     SerializerFunctionWrapHandler,
     field_validator,
     model_serializer,
     model_validator,
 )
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 from .. import adapter_principal
 from .channels import (
+    BUILTIN_CLUSTER_MESSAGE_ADAPTER,
     CALLER_MAX_CHARS,
+    CHANNEL_KIND,
     EMAIL_CALLER,
     EMAIL_KIND,
     MAX_ALLOWED_CALLERS,
@@ -45,9 +53,19 @@ class _StoredWithoutNulls(BaseModel):
     dumped shape differ from the validated one.
     """
 
+    _explicit_null_fields: ClassVar[frozenset[str]] = frozenset()
+
     @model_serializer(mode="wrap")
     def _dump_without_nulls(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        return {k: v for k, v in handler(self).items() if v is not None}
+        return {
+            k: v
+            for k, v in handler(self).items()
+            if v is not None or k in self._explicit_null_fields & self.model_fields_set
+        }
+
+
+def oidc_approval_user(issuer: str, subject: str) -> str:
+    return f"oidc:{issuer} {subject}"
 
 
 class ApprovalApprovers(_StoredWithoutNulls):
@@ -109,7 +127,13 @@ class ApprovalApprovers(_StoredWithoutNulls):
             # ever expire.
             raise ValueError("approvers users, when present, must contain at least one user ID")
         for user in value:
-            if not SLACK_USER_ID.match(user):
+            if user.startswith("oidc:"):
+                issuer, separator, subject = user.removeprefix("oidc:").partition(" ")
+                if not separator or not issuer or not subject:
+                    raise ValueError("OIDC approver entries require an exact issuer and subject")
+                _issuer_text(issuer)
+                _ticket_text(subject)
+            elif not SLACK_USER_ID.match(user):
                 raise ValueError(
                     f"approvers user {user!r} is not a Slack user ID: pass the "
                     "ID (e.g. U0123ABCD, or W0123ABCD on enterprise grid), not "
@@ -198,6 +222,38 @@ class ApprovalRequestingSurfaceTarget(BaseModel):
     mode: Literal["requesting_surface"]
 
 
+APPROVER_DM_MODE = "approver_dm"
+
+
+class ApprovalApproverDmTarget(BaseModel):
+    """Deliver the one card to the selected approver's DM (ADR 0272 decision 1).
+
+    The third form of a route's ``resolution``. ``identity`` names the Slack
+    bot identity (the same lowercase slug as a notification target's
+    ``adapter``; ``default`` is the default app and is stored as written) whose
+    installation posts the card to the one canonical person an approver ticket
+    selected. Valid only on a route that also registers ``approver_ticket``, and
+    never with a ``notification``; the route writer checks the first and that
+    the identity has a registered receiver. Strict, like the requesting-surface
+    form: no ``kind``, ``address`` or recipient may ride beside it.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["approver_dm"]
+    identity: str
+
+    @field_validator("identity")
+    @classmethod
+    def _identity_slug(cls, value: str) -> str:
+        if not CHANNEL_KIND.match(value) or value == BUILTIN_CLUSTER_MESSAGE_ADAPTER:
+            raise ValueError(
+                "approver_dm identity must name a configured Slack bot identity as a "
+                "lowercase slug, for example default"
+            )
+        return value
+
+
 class ApprovalNotificationTarget(ChannelRouteWrite, _StoredWithoutNulls):
     """A visibility-only approval ping target and its server-side transport.
 
@@ -226,22 +282,228 @@ class ApprovalNotificationTarget(ChannelRouteWrite, _StoredWithoutNulls):
         return self
 
 
-class ApprovalRouteBinding(_StoredWithoutNulls):
-    """One strict workspace binding for a declared approval route (#1460).
+MAX_TICKET_TEXT_BYTES = 256
+MAX_ISSUER_BYTES = 2048
+MAX_ROLE_POLICY_VERSION = 2_147_483_647
+_BASE64URL = re.compile(r"[A-Za-z0-9_-]+")
 
-    ``resolution`` is the single verified-identity action surface: a fixed
-    Slack channel, or the conversation that asked (ADR-0177).
-    ``notification`` may make the pending request visible elsewhere, but its
-    message carries no interaction. ``approvers`` continues to narrow WHO may
-    act through the resolution card path and is never inferred from notification
-    recipients.
+
+def _clean_ticket_text(value: str, limit: int) -> str:
+    """The frozen ticket contract's text hygiene (ADR 0271): bounded UTF-8, no
+    surrounding whitespace and no control characters, so a registered value
+    compares byte for byte with the signed ticket claim."""
+
+    if value != value.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value):
+        raise ValueError("must carry no surrounding whitespace or control characters")
+    if not 1 <= len(value.encode("utf-8")) <= limit:
+        raise ValueError(f"must be 1 to {limit} UTF-8 bytes")
+    return value
+
+
+def _ticket_text(value: str) -> str:
+    return _clean_ticket_text(value, MAX_TICKET_TEXT_BYTES)
+
+
+def _issuer_text(value: str) -> str:
+    return _clean_ticket_text(value, MAX_ISSUER_BYTES)
+
+
+TicketText = Annotated[str, AfterValidator(_ticket_text)]
+
+
+class ApproverTicketCeilingUser(_StoredWithoutNulls):
+    """One exact canonical person the operator allows inside the pinned role."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    issuer: Annotated[str, AfterValidator(_issuer_text)]
+    subject: TicketText
+
+
+class ApproverTicketCeiling(_StoredWithoutNulls):
+    """The operator ceiling a selector chooses inside (ADR 0271 decision 1).
+
+    ``approver_role_version`` names the agent access-policy version whose
+    approver role the operator approves. ``approver_role`` is server-owned: the
+    platform pins that role's canonical JSON on write and returns it on
+    readback, and a write may echo it back unchanged or omit it.
     """
 
     model_config = ConfigDict(extra="forbid")
 
-    resolution: ApprovalResolutionTarget | ApprovalRequestingSurfaceTarget
+    approver_role_version: Annotated[int, Field(strict=True, ge=1, le=MAX_ROLE_POLICY_VERSION)]
+    users: (
+        Annotated[list[ApproverTicketCeilingUser], Field(min_length=1, max_length=128)] | None
+    ) = None
+    approver_role: Annotated[str, Field(strict=True, min_length=2)] | None = None
+
+    @field_validator("users")
+    @classmethod
+    def _unique_users(
+        cls, value: list[ApproverTicketCeilingUser] | None
+    ) -> list[ApproverTicketCeilingUser] | None:
+        if value is not None and len({(u.issuer, u.subject) for u in value}) != len(value):
+            raise ValueError("ceiling users must name each issuer and subject once")
+        return value
+
+
+class _TicketSigner(_StoredWithoutNulls):
+    """One hosted connector tool and the Ed25519 key its preparation tickets carry."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    connector: TicketText
+    tool: TicketText
+    key_id: TicketText
+    public_key: str
+
+    @field_validator("connector")
+    @classmethod
+    def _hosted_connector(cls, value: str) -> str:
+        # The live name is mcp__<connector>__<tool>, split once on the first
+        # "__"; a plugin server is never a hosted connector.
+        if "__" in value or value.startswith("plugin_"):
+            raise ValueError(
+                "connector must be a declared hosted connector name: no '__' and no "
+                "'plugin_' prefix"
+            )
+        return value
+
+    @field_validator("public_key")
+    @classmethod
+    def _ed25519_public_key(cls, value: str) -> str:
+        if _BASE64URL.fullmatch(value):
+            try:
+                raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+            except ValueError:
+                raw = b""
+            if len(raw) == 32 and base64.urlsafe_b64encode(raw).rstrip(b"=").decode() == value:
+                return value
+        raise ValueError("public_key must be the unpadded base64url of a 32-byte Ed25519 key")
+
+    def public_key_bytes(self) -> bytes:
+        return base64.urlsafe_b64decode(self.public_key + "=" * (-len(self.public_key) % 4))
+
+
+class ApproverTicketRegistration(_TicketSigner):
+    """A selector registered on one approval route (ADR 0271 decision 1).
+
+    One hosted connector and one exact upstream tool, the Ed25519 public key
+    (unpadded base64url of 32 bytes) and key id its tickets are verified with,
+    and the mandatory ceiling. The private key never reaches the platform.
+    """
+
+    ceiling: ApproverTicketCeiling
+
+
+class SourceTicketSignerRegistration(_TicketSigner):
+    """A provenance-only preparation signer on an explicit-users route (ADR 0297).
+
+    The same connector, tool, key id and public key as ``approver_ticket``, and
+    no ceiling: the route's ``approvers.users`` list decides who resolves. Its
+    ``cat2`` tickets carry an empty ``approvers`` array and the signed source
+    provenance an approver must acknowledge. It enables neither dynamic
+    selection nor requester exclusion, and is mutually exclusive with an
+    ``approver_ticket`` registration for the same connector tool.
+    """
+
+
+class ApprovalExemptGroup(_StoredWithoutNulls):
+    """The one identity provider group exempt from requester exclusion (ADR 0271).
+
+    Named by canonical issuer and stable group id, compared byte for byte with
+    the requester's current directory groups at answer time.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    issuer: Annotated[str, AfterValidator(_issuer_text)]
+    id: TicketText
+
+
+class ApprovalSeparation(_StoredWithoutNulls):
+    """Requester exclusion on an approval route (ADR 0271 decision 6).
+
+    On a route that registers an ``approver_ticket`` selector, omitting it
+    stores ``{"exclude_requester": true}`` and ``false`` is the audited opt-out.
+    On any other route it is stored as written: ``true`` enables static
+    exclusion, and omitting it keeps ordinary ADR 0106 self-confirmation.
+    ``exempt_group`` is valid only beside ``exclude_requester: true``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    exclude_requester: Annotated[bool, Field(strict=True)]
+    exempt_group: ApprovalExemptGroup | None = None
+
+    @model_validator(mode="after")
+    def _exemption_needs_exclusion(self) -> "ApprovalSeparation":
+        if self.exempt_group is not None and not self.exclude_requester:
+            raise ValueError(
+                "exempt_group applies only with exclude_requester true: an exemption "
+                "without requester exclusion is invalid (ADR 0271 decision 6)"
+            )
+        return self
+
+
+class ApprovalRouteBinding(_StoredWithoutNulls):
+    """One strict workspace binding for a declared approval route (#1460).
+
+    ``resolution`` is the single verified-identity action surface: a fixed
+    Slack channel, the conversation that asked (ADR-0177), or the one selected
+    approver's DM (ADR 0272).
+    ``notification`` may make the pending request visible elsewhere, but its
+    message carries no interaction. ``approvers`` continues to narrow WHO may
+    act through the resolution card path and is never inferred from notification
+    recipients. ``approver_ticket`` registers a per-request approver selector and
+    ``separation`` the route's requester exclusion, with or without a selector
+    (ADR 0271).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    _explicit_null_fields = frozenset({"expires_in_seconds"})
+
+    resolution: (
+        ApprovalResolutionTarget | ApprovalRequestingSurfaceTarget | ApprovalApproverDmTarget
+    )
     notification: ApprovalNotificationTarget | None = None
     approvers: ApprovalApprovers | None = None
+    expires_in_seconds: int | None = Field(default=None, strict=True, gt=0, le=315_360_000)
+    remind_every_s: int | None = Field(default=None, strict=True, gt=0, le=2**31 - 1)
+    proof_required_tools: list[str] | None = Field(default=None, min_length=1, max_length=256)
+
+    @field_validator("proof_required_tools")
+    @classmethod
+    def _proof_tools_are_connector_tools(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and (
+            len(value) != len(set(value))
+            or any(re.fullmatch(r"mcp__(?!plugin_)[^_].*?__.+", tool) is None for tool in value)
+        ):
+            raise ValueError("proof_required_tools must list distinct MCP connector tools")
+        return value
+
+    approver_ticket: ApproverTicketRegistration | None = None
+    source_ticket_signer: SourceTicketSignerRegistration | None = None
+    separation: ApprovalSeparation | None = None
+
+    @model_validator(mode="after")
+    def _source_signer_needs_explicit_users(self) -> "ApprovalRouteBinding":
+        # ADR 0297: the provenance-only path resolves through the explicit users
+        # list, and one route registers one signing authority.
+        if self.source_ticket_signer is None:
+            return self
+        if self.approver_ticket is not None:
+            raise ValueError(
+                "source_ticket_signer and approver_ticket are mutually exclusive: a "
+                "connector tool has one signing authority"
+            )
+        if self.approvers is None or not self.approvers.users:
+            raise ValueError(
+                "source_ticket_signer needs an explicit approvers.users list: the "
+                "provenance-only route resolves only through listed users"
+            )
+        return self
 
     @model_validator(mode="after")
     def _emails_need_the_requesting_surface(self) -> "ApprovalRouteBinding":
@@ -262,6 +524,14 @@ class ApprovalRouteBinding(_StoredWithoutNulls):
 
     @model_validator(mode="after")
     def _targets_must_differ(self) -> "ApprovalRouteBinding":
+        if isinstance(self.resolution, ApprovalApproverDmTarget):
+            if self.notification is not None:
+                # ADR 0272 decision 1: one card in one DM, and nothing else.
+                raise ValueError(
+                    "approver_dm_notification: an approver_dm resolution cannot carry a "
+                    "notification; the card goes only to the selected approver's DM"
+                )
+            return self
         if isinstance(self.resolution, ApprovalRequestingSurfaceTarget):
             if self.notification is not None:
                 # ADR-0177 decision 1: the card already joins the thread that
@@ -307,10 +577,13 @@ class ApprovalTargetOut(ChannelBindingOut):
     # not a place a caller starts a turn; excluded for the same reason as
     # `adapter` above, so this read shape stays exactly as it was.
     allowed_callers: list[str] | None = Field(default=None, exclude=True)
+    allowed_approvers: list[str] | None = Field(default=None, exclude=True)
     # A tracker surface's trigger label (#4361), inherited from
     # `ChannelBindingOut`, starts no work on an approval target; excluded so
     # this read shape stays exactly as it was.
     trigger_label: str | None = Field(default=None, exclude=True)
+    # Reply wire opt-in is a channel binding column, not part of a card target.
+    reply_wire_version: str | None = Field(default=None, exclude=True)
 
 
 class ApprovalApproversOut(BaseModel):
@@ -335,14 +608,134 @@ class ApprovalRequestingSurfaceTargetOut(BaseModel):
     mode: str
 
 
-class ApprovalRouteBindingOut(BaseModel):
-    """The required resolution plus optional, redacted visibility policy."""
+class ApprovalApproverDmTargetOut(BaseModel):
+    """Read projection of ``ApprovalApproverDmTarget`` (ADR 0272); tolerant for repair."""
 
     model_config = ConfigDict(extra="ignore")
 
-    resolution: ApprovalTargetOut | ApprovalRequestingSurfaceTargetOut
+    mode: Literal["approver_dm"]
+    identity: str
+
+
+class ApproverTicketCeilingUserOut(BaseModel):
+    """Read projection of one ceiling user; tolerant for repair."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    issuer: str | None = None
+    subject: str | None = None
+
+
+class ApproverTicketCeilingOut(BaseModel):
+    """Read projection of a registration ceiling, including the server-owned pin."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    approver_role_version: int | None = None
+    approver_role: str | None = None
+    users: list[ApproverTicketCeilingUserOut] | None = None
+
+
+class ApproverTicketOut(BaseModel):
+    """Read projection of a selector registration (ADR 0271). The public key is
+    public material and reads back so a readback can be written back."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    connector: str | None = None
+    tool: str | None = None
+    key_id: str | None = None
+    public_key: str | None = None
+    ceiling: ApproverTicketCeilingOut | None = None
+
+
+class SourceTicketSignerOut(BaseModel):
+    """Read projection of a source-ticket signer registration (ADR 0297). The
+    public key is public material and reads back so a readback can be written
+    back."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    connector: str | None = None
+    tool: str | None = None
+    key_id: str | None = None
+    public_key: str | None = None
+
+
+class ApprovalExemptGroupOut(BaseModel):
+    """Read projection of a stored exempt group; tolerant for repair."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    issuer: str | None = None
+    id: str | None = None
+
+
+class ApprovalSeparationOut(BaseModel):
+    """Read projection of the stored, effective requester exclusion.
+
+    ``exempt_group`` is omitted, not null, when the route stores none, so a
+    route without one reads back exactly as before.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    exclude_requester: bool | None = None
+    exempt_group: ApprovalExemptGroupOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+
+
+class ApprovalRouteBindingOut(BaseModel):
+    """The required resolution plus optional, redacted visibility policy.
+
+    ``approver_ticket``, ``source_ticket_signer`` and ``separation`` are
+    omitted, not null, on a route without them, so every existing route reads
+    back exactly as before.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    resolution: (
+        ApprovalTargetOut | ApprovalApproverDmTargetOut | ApprovalRequestingSurfaceTargetOut
+    )
     notification: ApprovalTargetOut | None = None
     approvers: ApprovalApproversOut | None = None
+    expires_in_seconds: int | None = None
+    remind_every_s: int | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_deadline_presence(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result: dict[str, Any] = handler(self)
+        if "expires_in_seconds" not in self.model_fields_set:
+            result.pop("expires_in_seconds", None)
+        if self.remind_every_s is None:
+            result.pop("remind_every_s", None)
+        return result
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: CoreSchema, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        return handler(
+            cast(
+                CoreSchema,
+                {key: value for key, value in core_schema.items() if key != "serialization"},
+            )
+        )
+
+    proof_required_tools: list[str] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    approver_ticket: ApproverTicketOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    source_ticket_signer: SourceTicketSignerOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    separation: ApprovalSeparationOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
 
 class ApprovalResolve(BaseModel):
@@ -353,6 +746,19 @@ class ApprovalResolve(BaseModel):
 
     decision: Literal["approved", "rejected"]
     note: str | None = None
+    # ADR 0297: the source revision the approver verified, required to approve
+    # an approval whose signed preparation flags AI-transcribed content. The
+    # CLI and console send the revision; the Slack control sends its SHA-256.
+    source_revision: Annotated[str, AfterValidator(_ticket_text)] | None = None
+    source_revision_sha256: (
+        Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None
+    ) = None
+
+    @model_validator(mode="after")
+    def _one_acknowledgement(self) -> "ApprovalResolve":
+        if self.source_revision is not None and self.source_revision_sha256 is not None:
+            raise ValueError("send source_revision or source_revision_sha256, not both")
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -516,6 +922,8 @@ class AdapterPrincipalMint(BaseModel):
 class AdapterPrincipalRotate(BaseModel):
     """Self-rotation request: only the next credential's lifetime is chosen."""
 
+    model_config = ConfigDict(extra="forbid")
+
     ttl_s: int = Field(
         default=adapter_principal.DEFAULT_TTL_SECONDS,
         gt=0,
@@ -561,6 +969,10 @@ class ApprovalOut(BaseModel):
     resolution_note: str | None
     created_at: datetime
     resolved_at: datetime | None
+    # ADR 0297: the signed source revision an approver must verify and submit
+    # to approve, when the preparation flagged AI-transcribed content. Omitted,
+    # not null, on every other row, so those read back exactly as before.
+    source_revision: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class ApprovalCreateOut(ApprovalOut):

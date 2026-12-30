@@ -4,7 +4,7 @@ import re
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -15,10 +15,12 @@ from curie_api.schemas.publications import PublicationLineageAdvance, ReviewRevi
 from ..config import get_settings
 from ..forges.errors import Unavailable
 from ..forges.types import GITHUB
+from ..memory_rule_lifecycle import lock_rule_owner, settle_lineage_rule_candidates
 from ..models import (
     AgentChannel,
     Deployment,
     ExecutionRequest,
+    FactoryBaseTransition,
     Publication,
     PublicationReviewReservation,
     ThreadPublicationLineage,
@@ -94,7 +96,7 @@ async def _bind_running_work_item_lineage(
             ),
         )
     )
-    await session.execute(
+    bound_id = await session.scalar(
         update(WorkItem)
         .where(*predicates)
         .values(
@@ -102,7 +104,12 @@ async def _bind_running_work_item_lineage(
             version=WorkItem.version + 1,
             updated_at=func.clock_timestamp(),
         )
+        .returning(WorkItem.id)
     )
+    if bound_id is not None:
+        from ..factory_notices import mark_status_comment_stale
+
+        await mark_status_comment_stale(session, bound_id)
 
 
 async def select_thread_publication_lineage(
@@ -119,6 +126,17 @@ async def select_thread_publication_lineage(
             ThreadPublicationLineage.agent_id == agent_id,
             ThreadPublicationLineage.conversation_id == conversation_id,
             ThreadPublicationLineage.repo_full_name == repo_full_name,
+            # A retired never-pushed lineage is absent (#4948): its closed row
+            # pins nothing, so ordinary lookup and the next publication treat
+            # it as gone and open a fresh lineage at the re-admit base. A row
+            # that closed carrying a pull request is NOT filtered -- it stays
+            # terminal for every reader and writer.
+            not_(
+                and_(
+                    ThreadPublicationLineage.status == "closed",
+                    ThreadPublicationLineage.pr_number.is_(None),
+                )
+            ),
         )
         .order_by(ThreadPublicationLineage.created_at.desc())
         .limit(1)
@@ -127,6 +145,148 @@ async def select_thread_publication_lineage(
         statement = statement.with_for_update().execution_options(populate_existing=True)
     lineage: ThreadPublicationLineage | None = await session.scalar(statement)
     return lineage
+
+
+async def readmit_retirement_eligible(
+    session: AsyncSession,
+    lineage: ThreadPublicationLineage,
+) -> bool:
+    """Whether a re-admitted run may retire this never-pushed lineage (#4948).
+
+    True only when every fact that could still make the lineage matter is
+    absent: it is open and headless, it carried at least one publication, every
+    publication ended ``failed`` with its outcome already durable thread
+    history, and every one was the failed prior execution -- a terminal-failed
+    request of one specific live WorkItem on this thread's repository. A
+    pending or in-flight revision, an undurable outcome, an unknown or
+    non-failed execution, a cancelled WorkItem, a WorkItem of another thread,
+    or a mismatched repository each keeps the lineage in place.
+    """
+
+    if lineage.status != "open" or lineage.head_sha is not None or lineage.pr_number is not None:
+        return False
+    publications = (
+        await session.execute(
+            select(
+                Publication.status,
+                Publication.outcome_history_ready_at,
+                Publication.execution_request_id,
+            ).where(Publication.lineage_id == lineage.id)
+        )
+    ).all()
+    if not publications:
+        return False
+    request_ids: set[uuid.UUID] = set()
+    for status, outcome_ready_at, request_id in publications:
+        if status != "failed" or outcome_ready_at is None or request_id is None:
+            return False
+        request_ids.add(request_id)
+    executions = {
+        execution.id: execution
+        for execution in await session.scalars(
+            select(ExecutionRequest).where(ExecutionRequest.id.in_(request_ids))
+        )
+    }
+    if len(executions) != len(request_ids):
+        return False
+    item_ids: set[uuid.UUID] = set()
+    for execution in executions.values():
+        if execution.status != "failed" or execution.terminal_at is None:
+            return False
+        item_ids.add(execution.work_item_id)
+    if len(item_ids) != 1:
+        return False
+    item = await session.get(WorkItem, item_ids.pop())
+    if item is None or item.cancelled_at is not None:
+        return False
+    if item.agent_id != lineage.agent_id:
+        return False
+    if item.conversation_id not in await thread_key_forms(
+        session, lineage.agent_id, lineage.conversation_id
+    ):
+        return False
+    return item.repository_path.casefold() == lineage.repo_full_name.casefold()
+
+
+async def retire_abandoned_headless_lineage(
+    session: AsyncSession,
+    lineage: ThreadPublicationLineage,
+) -> ThreadPublicationLineage | None:
+    """Close one eligible never-pushed lineage under the writer's row lock (#4948).
+
+    The caller proves remote branch absence first. This re-proves eligibility
+    under the same ``FOR UPDATE`` lock `create_publication` takes, so a
+    publication writer admitted meanwhile serializes here and blocks the
+    close, and the close's compare-and-set refuses when the lineage version
+    moved at all during the remote read. Returns the row to answer with:
+    None when the lineage is now absent (the caller answers 404), otherwise
+    the current row, unchanged — or, when another reader retired the lineage
+    while we probed, whatever the filtered lookup answers with instead.
+    """
+
+    # Capture the version the caller read before the remote probe: the locked
+    # re-read below refreshes this very identity-mapped instance, so comparing
+    # against ``lineage.version`` after it would always match the fresh value
+    # and silently accept any concurrent bump.
+    expected_version = lineage.version
+    # Capture the lookup keys too: the rollback on a compare-and-set miss
+    # expires every persistent instance in this session, and touching an
+    # expired attribute afterwards would trigger implicit sync database I/O
+    # that the async session cannot run.
+    expected_agent_id = lineage.agent_id
+    expected_conversation_id = lineage.conversation_id
+    expected_repo_full_name = lineage.repo_full_name
+    # Agent first, as every terminal lineage writer (memory_rule_lifecycle).
+    await lock_rule_owner(session, expected_agent_id)
+    locked = await session.scalar(
+        select(ThreadPublicationLineage)
+        .where(ThreadPublicationLineage.id == lineage.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if locked is None:
+        return None
+    if locked.status == "closed" and locked.pr_number is None:
+        # Another reader retired this never-pushed lineage while we probed.
+        # The retired row must read as absent (#4948), never as an answer, so
+        # the filtered lookup decides: a fresh replacement lineage, or None.
+        return await select_thread_publication_lineage(
+            session,
+            agent_id=expected_agent_id,
+            conversation_id=expected_conversation_id,
+            repo_full_name=expected_repo_full_name,
+        )
+    if not await readmit_retirement_eligible(session, locked):
+        return locked
+    changed = await session.execute(
+        update(ThreadPublicationLineage)
+        .where(
+            ThreadPublicationLineage.id == locked.id,
+            ThreadPublicationLineage.status == "open",
+            ThreadPublicationLineage.version == expected_version,
+            ThreadPublicationLineage.head_sha.is_(None),
+            ThreadPublicationLineage.pr_number.is_(None),
+        )
+        .values(
+            status="closed",
+            version=ThreadPublicationLineage.version + 1,
+            updated_at=func.now(),
+        )
+        .returning(ThreadPublicationLineage.id)
+    )
+    if changed.scalar_one_or_none() is None:
+        await session.rollback()
+        return await select_thread_publication_lineage(
+            session,
+            agent_id=expected_agent_id,
+            conversation_id=expected_conversation_id,
+            repo_full_name=expected_repo_full_name,
+        )
+    # Every terminal lineage write settles its rule candidates (#5796). A
+    # never-pushed lineage has no pull request, so it holds none in practice.
+    await settle_lineage_rule_candidates(session, locked.id, "closed")
+    await session.commit()
+    return None
 
 
 async def get_thread_publication_lineage(
@@ -138,7 +298,7 @@ async def get_thread_publication_lineage(
 ) -> ThreadPublicationLineage | None:
     """Read one authorized thread lineage without exposing credentials."""
 
-    deployment = await get_deployment(session, deployment_id)
+    deployment = await get_deployment(session, deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     selected = await get_thread_workspace(
@@ -184,7 +344,29 @@ async def publication_lineage_has_pending_revision(
         )
         .limit(1)
     )
-    return pending_id is not None
+    moving = await session.scalar(
+        select(FactoryBaseTransition.id)
+        .where(
+            FactoryBaseTransition.lineage_id == lineage.id,
+            or_(
+                FactoryBaseTransition.phase.in_(
+                    ("pending", "prepared", "pushed", "retargeted", "ci_prepared", "ci_pushed")
+                ),
+                and_(
+                    FactoryBaseTransition.phase.in_(("conflict", "refused")),
+                    FactoryBaseTransition.request_id.in_(
+                        select(ExecutionRequest.id).where(
+                            ExecutionRequest.status.in_(
+                                ("waiting", "running", "cancellation_requested")
+                            )
+                        )
+                    ),
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    return pending_id is not None or moving is not None
 
 
 async def _publication_lineage_has_reserved_review(
@@ -223,7 +405,16 @@ async def publication_lineage_has_pending_outcome(
         )
         .limit(1)
     )
-    return pending_id is not None
+    moving = await session.scalar(
+        select(FactoryBaseTransition.id)
+        .where(
+            FactoryBaseTransition.lineage_id == lineage.id,
+            FactoryBaseTransition.outcome_ready_at.is_(None),
+            FactoryBaseTransition.phase == "applied",
+        )
+        .limit(1)
+    )
+    return pending_id is not None or moving is not None
 
 
 async def publication_lineage_visible_outcome_revision(
@@ -321,6 +512,9 @@ async def mark_publication_lineage_terminal(
 
     if state not in ("merged", "closed"):
         raise ValueError("terminal publication lineage state is invalid")
+    # The agent row before the lineage row, the order agent deletion takes, so
+    # the settlement below never deadlocks with it (memory_rule_lifecycle).
+    await lock_rule_owner(session, lineage.agent_id)
     changed = await session.execute(
         update(ThreadPublicationLineage)
         .where(
@@ -353,6 +547,11 @@ async def mark_publication_lineage_terminal(
             "publication.lineage_stale",
             "pull request lineage changed while its terminal state was refreshed",
         )
+    from ..factory_notices import mark_lineage_status_comment_stale
+
+    # Same transaction as the terminal write (#5796, ADR 0287 decision 5).
+    await settle_lineage_rule_candidates(session, lineage.id, state)
+    await mark_lineage_status_comment_stale(session, lineage.id)
     await session.commit()
     refreshed = await session.get(ThreadPublicationLineage, lineage.id)
     assert refreshed is not None
@@ -421,6 +620,12 @@ def publication_lineage_outcome_conflict(
         return PublicationLineageConflict(
             "publication.revision_not_approved",
             "publication revision must be approved before advancing its lineage",
+        )
+    if publication.publication_mode == "base_conflict_merge" and (
+        publication.expected_merge_sha != data.head_sha
+    ):
+        return PublicationLineageConflict(
+            "publication.lineage_stale", "the head differs from the prepared conflict merge"
         )
     needs_metadata_timestamp = data.state == "open" and not publication.patch_bytes
     if needs_metadata_timestamp != (data.metadata_updated_at is not None):
@@ -514,9 +719,10 @@ async def advance_publication_lineage(
             "publication.lineage_stale", "stored publication lineage is incomplete"
         )
     first_publication = lineage.head_sha is None and lineage.pr_number is None
-    if first_publication and first_parent_proof is None:
+    conflict_repair = publication.publication_mode == "base_conflict_merge"
+    if (first_publication or conflict_repair) and first_parent_proof is None:
         raise PublicationLineageConflict(
-            "publication.lineage_stale", "first publication requires a verified commit proof"
+            "publication.lineage_stale", "publication requires a verified commit proof"
         )
     base_values: dict[str, str] = {}
     if first_parent_proof is not None:
@@ -531,6 +737,8 @@ async def advance_publication_lineage(
             or proof.expected_prior_head != publication.expected_prior_head
             or proof.commit_sha != data.head_sha
             or proof.first_publication != first_publication
+            or proof.second_parent_sha != (publication.base_sha if conflict_repair else None)
+            or (conflict_repair and (first_publication or proof.parent_sha != lineage.head_sha))
             or re.fullmatch(r"[0-9a-f]{40,64}", proof.parent_sha) is None
             or proof.parent_sha == proof.commit_sha
             or (identity is not None and identity.base_ref != proof.base_branch)
@@ -662,6 +870,12 @@ async def advance_publication_lineage(
             "publication.lineage_stale",
             "publication revision changed before its lineage could advance",
         )
+    from ..factory_notices import mark_lineage_status_comment_stale
+
+    if terminal_state:
+        # Same transaction as the terminal write (#5796, ADR 0287 decision 5).
+        await settle_lineage_rule_candidates(session, lineage.id, data.state)
+    await mark_lineage_status_comment_stale(session, lineage.id)
     if not terminal_state:
         await _bind_running_work_item_lineage(
             session,
@@ -669,10 +883,8 @@ async def advance_publication_lineage(
             lineage=lineage,
         )
     await session.commit()
-    refreshed = await session.get(ThreadPublicationLineage, lineage.id)
-    assert refreshed is not None
-    await session.refresh(refreshed)
-    return refreshed
+    await session.refresh(lineage)
+    return lineage
 
 
 async def require_current_lineage_workspace(

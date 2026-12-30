@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aci_protocol import (
     QueuedTurn,
@@ -15,11 +15,18 @@ from channel_protocol import (
     scoped_conversation_id,
 )
 from channel_protocol.reply import (
+    APPROVAL_STATUS_REPLY_WIRE_VERSION,
+    PENDING_APPROVAL_REPLY_WIRE_VERSION,
+    PLAIN_REPLY_WIRE_VERSION,
     REPLY_WIRE_VERSION,
+    ApprovalStatusUpdate,
     NavAffordance,
+    PlainNotice,
     ReplyAck,
     ReplyTarget,
     ReplyUpdate,
+    ReplyWireVersion,
+    TurnCompleted,
 )
 
 from ..api_retry import DEFAULT_BUDGET_S
@@ -50,7 +57,7 @@ from ..workitem_dispatch import (
 if TYPE_CHECKING:
     from .core import Kernel
 
-from . import approval_key, constants, log
+from . import approval_key, constants, failures, log
 from .log import logger
 
 
@@ -236,10 +243,8 @@ class _RouteResult:
     steered: bool
     handle: SandboxHandle | None = None
     turn: TurnStream | None = None
-    # An enabled greeting/help pack matched a provably-fresh thread (no existing
-    # route) under the route lock: the canned reply to deliver instead of
-    # claiming a sandbox or starting a model turn. None on every other path.
     canned_reply: str | None = None
+    canned_reply_from_pack: bool = False
     # Set only on the new-turn return, when this message's own repository fact
     # selected a workspace the route snapshot taken under the lock did not
     # already carry (#2659). The reply announces it; None on every other path.
@@ -287,6 +292,10 @@ async def _reply_for(
     *,
     best_effort_unreachable: bool = False,
     terminal: bool = True,
+    plain_text: bool = False,
+    plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """Deliver platform-authored text for this turn, adopting any minted ref.
 
@@ -322,6 +331,10 @@ async def _reply_for(
         route,
         text,
         best_effort_unreachable=best_effort_unreachable,
+        plain_text=plain_text,
+        plain_notice=plain_notice,
+        pending_approval_id=pending_approval_id,
+        approval_status=approval_status,
     )
     self._adopt_ref(qevent, ack)
     return ack
@@ -339,6 +352,92 @@ async def _drop_with_message(
     drop for an unmapped channel or a paused agent, never a crash)."""
     await self._reply_for(qevent, route, message)
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
+
+
+async def _settle_relay_after_refusal(self: Kernel, qevent: QueuedTurn) -> None:
+    """Tell a cluster message relay waiter that its turn was refused (#5518).
+
+    HTTP-INVOCATION-EXECUTION-31. A definitive identity refusal otherwise
+    posts nothing (criterion 18), which left ``curie cluster message`` and
+    ``curie cluster eval`` polling their relay bucket until the deadline.
+    Only a turn whose replies go to the platform-owned relay adapter gets
+    this notice: that adapter posts to the platform's own API, which only an
+    operator holding the API key can read, never to Slack or any other
+    surface a person sees. Every other refused turn stays silent, except the
+    ADR 0288 notice for a refused approval ticket (``_notice_after_refusal``),
+    which the relay never gets.
+
+    Called after the done marker, and best effort: a lost notice leaves the
+    waiter on its deadline as before and never changes the terminal outcome.
+
+    Args:
+        qevent: The refused turn.
+    """
+    handle = qevent.reply_handle
+    if handle is None or handle.adapter != CLUSTER_MESSAGE_ADAPTER:
+        return
+    route = _route_from_handle(qevent)
+    target = _target_for(qevent)
+    try:
+        await self._reply(
+            target,
+            route,
+            failures.turn_failure_reply(
+                constants.IDENTITY_REFUSED_FAILURE_CLASS,
+                constants.IDENTITY_REFUSED_RELAY_NOTICE,
+            ),
+            best_effort_unreachable=True,
+        )
+        await self._sink.emit(
+            TurnCompleted(
+                version=REPLY_WIRE_VERSION,
+                event="turn.completed",
+                target=target,
+                event_id=qevent.event_id,
+                outcome="dropped",
+            ),
+            route=route,
+            best_effort_unreachable=True,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a best-effort notice after the terminal marker
+        logger.warning(
+            "the identity refusal notice for event %s could not reach its relay: %s",
+            qevent.event_id,
+            type(exc).__name__,
+        )
+
+
+async def _notice_after_refusal(self: Kernel, qevent: QueuedTurn, text: str) -> None:
+    """Tell the requester that a prepared approval ticket was refused (ADR 0288).
+
+    Called after the done marker, so a lost lease has already stopped this
+    owner and a redelivery of the settled event is skipped before it can post a
+    second notice. Best effort: a failure is logged by class and never changes
+    the terminal outcome. The relay adapter is excluded because
+    ``_settle_relay_after_refusal`` owns that waiter's one reply, and a
+    targetless or factory turn posts nothing through ``_reply_for``.
+
+    Args:
+        qevent: The refused turn.
+        text: The fixed sentence carried by the refusal.
+    """
+    handle = qevent.reply_handle
+    if handle is None or handle.adapter == CLUSTER_MESSAGE_ADAPTER:
+        return
+    try:
+        await self._reply_for(
+            qevent, _route_from_handle(qevent), text, best_effort_unreachable=True
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - a best-effort notice after the terminal marker
+        logger.warning(
+            "the approval ticket refusal notice for event %s was not delivered: %s",
+            qevent.event_id,
+            type(exc).__name__,
+        )
 
 
 async def _drop_ambiguous_route(
@@ -404,6 +503,32 @@ async def _drop_sibling_turn(
     await self._complete(qevent, route, "dropped", telemetry_outcome="interrupted", lease=lease)
 
 
+def _accepts_approval_status(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared reply wire 1.6 (ADR 0309).
+
+    A sink without the declaration, or a binding on an earlier wire, never
+    receives approval_status: its closed reply model rejects the field.
+    """
+
+    check = getattr(self._sink, "accepts_approval_status", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
+def _accepts_pending_approval_id(self: Kernel, kind: str, route: TargetRoute) -> bool:
+    """Whether this route's adapter declared support for the pause approval id.
+
+    A sink without the declaration is a previous-release adapter. Its closed
+    reply model rejects an unknown field, so the id stays off the body.
+    """
+
+    check = getattr(self._sink, "accepts_pending_approval_id", None)
+    if check is None:
+        return False
+    return bool(check(kind, route))
+
+
 async def _reply(
     self: Kernel,
     target: ReplyTarget,
@@ -411,14 +536,45 @@ async def _reply(
     text: str,
     *,
     best_effort_unreachable: bool = False,
+    plain_text: bool = False,
+    plain_notice: PlainNotice | None = None,
+    pending_approval_id: str | None = None,
+    approval_status: ApprovalStatusUpdate | None = None,
 ) -> ReplyAck:
     """One ``reply.update`` carrying platform-authored text."""
+    # Adapters on wire 1.4 and earlier use closed models. Omit the id unless
+    # this route's sink declares that its adapter accepts the field.
+    if pending_approval_id is not None and not _accepts_pending_approval_id(
+        self, target.kind, route,
+    ):
+        pending_approval_id = None
+    if approval_status is not None and (
+        pending_approval_id is None or not _accepts_approval_status(self, target.kind, route)
+    ):
+        approval_status = None
+    version: ReplyWireVersion
+    if approval_status is not None:
+        version = APPROVAL_STATUS_REPLY_WIRE_VERSION
+    elif pending_approval_id is not None:
+        version = PENDING_APPROVAL_REPLY_WIRE_VERSION
+    elif plain_text:
+        version = PLAIN_REPLY_WIRE_VERSION
+    else:
+        version = REPLY_WIRE_VERSION
+    # Only a 1.6 body names approval_status at all; an older wire refuses even a null.
+    status_field: dict[str, Any] = (
+        {} if approval_status is None else {"approval_status": approval_status}
+    )
     return await self._sink.emit(
         ReplyUpdate(
-            version=REPLY_WIRE_VERSION,
+            version=version,
             event="reply.update",
             target=target,
             text=text,
+            text_mode="plain" if plain_text else None,
+            plain_notice=plain_notice,
+            pending_approval_id=pending_approval_id,
+            **status_field,
         ),
         route=route,
         best_effort_unreachable=best_effort_unreachable,

@@ -15,7 +15,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
@@ -23,28 +23,60 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
-import redis
-from curie_dispatcher.approval_actions import ResolveOutcome
-from curie_dispatcher.config import DispatcherConfig
-from curie_test_support.valkey import (
-    VALKEY_HOST as _VALKEY_HOST,
-)
-from curie_test_support.valkey import (
-    VALKEY_PORT as _VALKEY_PORT,
-)
-from curie_test_support.valkey import (
-    VALKEY_PW as _VALKEY_PW,
-)
-from curie_test_support.valkey import (
-    connect_or_skip,
-)
-from slack_bolt.authorization import AuthorizeResult
-from slack_sdk.socket_mode.builtin import client as builtin_socket_mode_client
+
+# Deferred to first fixture use (see _lazy_imports): redis, the slack gateway
+# config/delivery modules, the valkey helper, and slack_bolt/sdk socket-mode.
+# Pure unit tests here (heartbeat, config) never request a redis fixture, so a
+# worker holding only those must not pay this import graph at collection.
+redis: Any = None
+ResolveOutcome: Any = None
+DispatcherConfig: Any = None
+stop_delivery_retry_workers: Any = None
+_VALKEY_HOST: Any = None
+_VALKEY_PORT: Any = None
+_VALKEY_PW: Any = None
+connect_or_skip: Any = None
+AuthorizeResult: Any = None
+builtin_socket_mode_client: Any = None
+_lazy_done = False
 
 
-def _authorize(**_kwargs: Any) -> AuthorizeResult:
+def _lazy_imports() -> None:
+    global _lazy_done, redis, ResolveOutcome, DispatcherConfig
+    global stop_delivery_retry_workers, _VALKEY_HOST, _VALKEY_PORT, _VALKEY_PW
+    global connect_or_skip, AuthorizeResult, builtin_socket_mode_client
+    if _lazy_done:
+        return
+    import redis as _redis
+    from curie_channel_gateway.slack.approval_actions import ResolveOutcome as _RO
+    from curie_channel_gateway.slack.config import DispatcherConfig as _DC
+    from curie_channel_gateway.slack.delivery_retry import (
+        stop_delivery_retry_workers as _stop,
+    )
+    from curie_test_support.valkey import VALKEY_HOST as _VH
+    from curie_test_support.valkey import VALKEY_PORT as _VP
+    from curie_test_support.valkey import VALKEY_PW as _VW
+    from curie_test_support.valkey import connect_or_skip as _connect
+    from slack_bolt.authorization import AuthorizeResult as _AR
+    from slack_sdk.socket_mode.builtin import client as _builtin
+
+    redis = _redis
+    ResolveOutcome = _RO
+    DispatcherConfig = _DC
+    stop_delivery_retry_workers = _stop
+    _VALKEY_HOST = _VH
+    _VALKEY_PORT = _VP
+    _VALKEY_PW = _VW
+    connect_or_skip = _connect
+    AuthorizeResult = _AR
+    builtin_socket_mode_client = _builtin
+    _lazy_done = True
+
+
+def _authorize(**_kwargs: Any) -> Any:
     """Shared authorization stub: Bolt's ``authorize`` callback resolved to a
     fixed bot identity, so Socket Mode tests skip the real auth.test call."""
+    _lazy_imports()
     return AuthorizeResult(
         enterprise_id=None,
         team_id="T1",
@@ -56,6 +88,7 @@ def _authorize(**_kwargs: Any) -> AuthorizeResult:
 
 def _set_run_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """Clear ambient dispatcher config and install only public test values."""
+    _lazy_imports()
     for name, field in DispatcherConfig.model_fields.items():
         alias = field.validation_alias
         monkeypatch.delenv(
@@ -84,6 +117,8 @@ def person_rooted_thread(**kwargs: Any) -> dict[str, Any]:
 
 class _TestTelemetry:
     """A telemetry stand-in for ``run.main`` tests: ``shutdown`` is a no-op."""
+
+    logger_provider = None
 
     def shutdown(self) -> None:
         pass
@@ -174,6 +209,11 @@ class FakeAdmissionApi:
     delay_s: float = 0.0
     requests: list[dict[str, Any]] = dataclass_field(default_factory=list)
     headers: list[str | None] = dataclass_field(default_factory=list)
+    mapped_roots: set[tuple[str, str, str]] = dataclass_field(default_factory=set)
+    mapped_root_requests: list[dict[str, Any]] = dataclass_field(default_factory=list)
+    mapped_root_headers: list[str | None] = dataclass_field(default_factory=list)
+    mapped_root_status: int = 200
+    mapped_root_body: bytes | None = None
 
 
 @contextmanager
@@ -186,6 +226,19 @@ def fake_admission_api() -> Iterator[FakeAdmissionApi]:
         def do_POST(self) -> None:  # noqa: N802 - stdlib handler API
             length = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(length) or b"{}")
+            if self.path == "/channels/factory-slack/mapped-root":
+                state.mapped_root_requests.append(body)
+                state.mapped_root_headers.append(self.headers.get("X-API-Key"))
+                scope = (body.get("channel_identity"), body.get("channel"), body.get("root_ts"))
+                payload = state.mapped_root_body
+                if payload is None:
+                    payload = json.dumps(scope in state.mapped_roots).encode()
+                self.send_response(state.mapped_root_status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             state.requests.append(body)
             state.headers.append(self.headers.get("X-API-Key"))
             if self.path != "/channels/admission":
@@ -229,7 +282,9 @@ def fake_admission_api() -> Iterator[FakeAdmissionApi]:
             """Keep the test server out of the process's terminal log."""
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     host, port = server.server_address[:2]
     state.url = f"http://{host!s}:{port}"
@@ -253,7 +308,8 @@ def admission_api() -> Iterator[FakeAdmissionApi]:
 
 
 @pytest.fixture
-def redis_client() -> Iterator[redis.Redis]:
+def redis_client() -> Iterator[Any]:
+    _lazy_imports()
     client = connect_or_skip(decode_responses=True)
     yield client
     client.close()
@@ -261,11 +317,12 @@ def redis_client() -> Iterator[redis.Redis]:
 
 @pytest.fixture
 def config(
-    redis_client: redis.Redis, admission_api: FakeAdmissionApi
-) -> Iterator[DispatcherConfig]:
+    redis_client: Any, admission_api: FakeAdmissionApi
+) -> Iterator[Any]:
     """A config with a per-test-unique stream and dedupe prefix so tests do not
     collide, cleaned up afterwards. Its platform API is the per-test
     `admission_api`, so the caller-list check (ADR 0175) has something to ask."""
+    _lazy_imports()
     token = uuid.uuid4().hex
     cfg = DispatcherConfig(
         slack_app_token="xapp-test",
@@ -287,11 +344,14 @@ def config(
         # test gets its own prefix: tests reuse the same example channel, bot
         # and timestamps, and must never read each other's cached roots.
         thread_context_cache_prefix=f"test:curie:thread-context:{token}:",
+        delivery_retry_prefix=f"test:curie:delivery-retry:{token}:",
     )
     yield cfg
+    stop_delivery_retry_workers(prefix=cfg.delivery_retry_prefix)
     keys = list(redis_client.scan_iter(f"test:curie:dedupe:{token}:*"))
     keys.extend(redis_client.scan_iter(f"test:curie:admission:{token}:*"))
     keys.extend(redis_client.scan_iter(f"test:curie:thread-context:{token}:*"))
+    keys.extend(redis_client.scan_iter(f"test:curie:delivery-retry:{token}:*"))
     keys.append(cfg.stream)
     if keys:
         redis_client.delete(*keys)
@@ -300,7 +360,7 @@ def config(
 class ScriptedResolver:
     """Stands in for the platform API: returns a scripted outcome per call."""
 
-    def __init__(self, outcome: ResolveOutcome) -> None:
+    def __init__(self, outcome: Any) -> None:
         self.outcome = outcome
         self.calls: list[dict[str, Any]] = []
 
@@ -309,26 +369,29 @@ class ScriptedResolver:
         approval_id: str,
         *,
         decision: str,
-        attested_user: str,
-        attested_channel: str,
+        actor: str,
+        actor_channel: str,
         note: str | None = None,
         test_driver: bool = False,
-        slack: dict[str, Any] | None = None,
-    ) -> ResolveOutcome:
+        evidence: Mapping[str, object] | None = None,
+        source_revision_sha256: str | None = None,
+    ) -> Any:
         # `note` is recorded, not ignored: the dialog path's whole point is that
         # the approver's reason reaches the record, and a stand-in that dropped
         # it would let that regress silently (#1053).
         call: dict[str, Any] = {
             "approval_id": approval_id,
             "decision": decision,
-            "attested_user": attested_user,
-            "attested_channel": attested_channel,
+            "actor": actor,
+            "actor_channel": actor_channel,
             "note": note,
         }
         if test_driver:
             call["test_driver"] = True
-        if slack is not None:
-            call["slack"] = dict(slack)
+        if evidence is not None:
+            call["slack"] = dict(evidence)
+        if source_revision_sha256 is not None:
+            call["source_revision_sha256"] = source_revision_sha256
         self.calls.append(call)
         return self.outcome
 
@@ -383,6 +446,7 @@ class SlackSocketStandIn:
 def offline_socket_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fake only the Socket Mode transport: the websocket, and the
     ``apps.connections.open`` call that issues its URL."""
+    _lazy_imports()
     monkeypatch.setattr(builtin_socket_mode_client, "Connection", SlackSocketStandIn)
     monkeypatch.setattr(
         builtin_socket_mode_client.SocketModeClient,
@@ -440,7 +504,7 @@ def offline_identity_client(monkeypatch: pytest.MonkeyPatch) -> IdentityClientBu
         return None
 
     monkeypatch.setattr(
-        "curie_dispatcher.handlers.build_identity_client", _offline_build, raising=False
+        "curie_channel_gateway.slack.handlers.build_identity_client", _offline_build, raising=False
     )
     return builds
 
@@ -468,6 +532,6 @@ def offline_installation_reports(monkeypatch: pytest.MonkeyPatch) -> Installatio
         return []
 
     monkeypatch.setattr(
-        "curie_dispatcher.run.start_installation_reports", _offline_start, raising=False
+        "curie_channel_gateway.slack.run.start_installation_reports", _offline_start, raising=False
     )
     return starts

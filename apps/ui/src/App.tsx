@@ -6,8 +6,9 @@ import { Topbar, DevBanner } from "./components/Topbar";
 import { ModalHost } from "./components/ModalHost";
 import { Confetti } from "./components/Confetti";
 import { Notice, Toast } from "./primitives";
+import { TeamProvider } from "./state/team";
+import { TeamOverview, TeamConnections, TeamMemory } from "./views/wired/TeamPages";
 
-import { WiredOverview } from "./views/wired/WiredOverview";
 
 const Observability = lazy(() =>
   import("./views/Observability").then((m) => ({ default: m.Observability })),
@@ -18,14 +19,14 @@ const WiredAgents = lazy(() =>
 const WiredAgentDetail = lazy(() =>
   import("./views/wired/WiredAgentDetail").then((m) => ({ default: m.WiredAgentDetail })),
 );
-const WiredWorkItems = lazy(() =>
-  import("./views/wired/WiredWorkItems").then((m) => ({ default: m.WiredWorkItems })),
-);
 const WiredFactory = lazy(() =>
   import("./views/wired/WiredFactory").then((m) => ({ default: m.WiredFactory })),
 );
-const WiredConnections = lazy(() =>
-  import("./views/wired/WiredStubs").then((m) => ({ default: m.WiredConnections })),
+const WiredWork = lazy(() =>
+  import("./views/wired/WiredWork").then((m) => ({ default: m.WiredWork })),
+);
+const WiredTeamSetup = lazy(() =>
+  import("./views/wired/WiredTeamSetup").then((m) => ({ default: m.WiredTeamSetup })),
 );
 const WiredSettings = lazy(() =>
   import("./views/wired/WiredStubs").then((m) => ({ default: m.WiredSettings })),
@@ -35,6 +36,9 @@ const WiredEvals = lazy(() =>
 );
 const WiredVersions = lazy(() =>
   import("./views/wired/WiredVersions").then((m) => ({ default: m.WiredVersions })),
+);
+const RealCost = lazy(() =>
+  import("./views/obs/RealCost").then((m) => ({ default: m.RealCost })),
 );
 
 // The console is always backed by the live API. Each nav renders its
@@ -47,13 +51,26 @@ function Main() {
   if (state.agentDetail) return <WiredAgentDetail />;
   switch (state.nav) {
     case "overview":
-      return <WiredOverview />;
+      return <TeamOverview />;
     case "agents":
       return <WiredAgents />;
     case "work-items":
-      return <WiredWorkItems />;
     case "factory":
       return <WiredFactory />;
+    case "work":
+      return <WiredWork />;
+    case "autonomy":
+      return <WiredTeamSetup mode="autonomy" />;
+    case "co-workers":
+      return <WiredTeamSetup mode="coworkers" />;
+    case "cost":
+      return <><h1 style={{ fontSize: 23, margin: "0 0 18px" }}>Co-worker costs</h1><RealCost /></>;
+    case "team":
+      return <WiredTeamSetup />;
+    case "memory":
+      return <TeamMemory />;
+    case "communication":
+      return <TeamConnections />;
     case "evals":
       return <WiredEvals />;
     case "observability":
@@ -61,24 +78,25 @@ function Main() {
     case "versions":
       return <WiredVersions />;
     case "connections":
-      return <WiredConnections />;
+      return <TeamConnections />;
     case "settings":
       return <WiredSettings />;
     default:
-      return <WiredOverview />;
+      return <TeamOverview />;
   }
 }
 
 export function App() {
   const { envDev } = useStore();
   return (
+    <TeamProvider>
     <div style={{ fontFamily: C.sans, color: C.text, minHeight: "100vh", background: C.page }}>
-      <div style={{ display: "flex", minHeight: "100vh" }}>
+      <div className="app-shell" style={{ display: "flex", minHeight: "100vh" }}>
         <Sidebar />
         <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column" }}>
           <Topbar />
           {envDev ? <DevBanner /> : null}
-          <div style={{ flex: 1, padding: "28px 36px", maxWidth: 1280, width: "100%", margin: "0 auto" }}>
+          <div className="app-main" style={{ flex: 1, padding: "28px 36px", maxWidth: 1280, width: "100%", margin: "0 auto" }}>
             <Suspense fallback={<Notice>Loading…</Notice>}>
               <Main />
             </Suspense>
@@ -89,5 +107,6 @@ export function App() {
       <Toast />
       <Confetti />
     </div>
+    </TeamProvider>
   );
 }

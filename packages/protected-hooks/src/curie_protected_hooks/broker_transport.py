@@ -145,6 +145,14 @@ class _Watchdog:
         self._timer.daemon = True
         self._timer.start()
 
+    def expired(self) -> bool:
+        """Whether the watchdog fired or was released, @spec PROTECTED-HOOK-SOURCE-9.
+
+        Either state means there is no live session left to QUIT: firing shut
+        the socket down, and release only happens once disconnect ran.
+        """
+        return self._done
+
     def remaining(self) -> float:
         """Seconds left, refusing once spent or released, @spec PROTECTED-HOOK-SOURCE-9."""
         left = self._deadline - time.monotonic()
@@ -271,6 +279,34 @@ def _get(connection: _PinnedConnection, key: str) -> bytes | None:
     return raw
 
 
+def _quit_quietly(sock: socket) -> None:
+    """Ask the broker to end the session before the socket closes.
+
+    QUIT is exempt from ACLs, so it also ends an unauthenticated session.
+    The broker frees the client when it processes QUIT, while a socket
+    close alone is only processed whenever the broker next runs. Every
+    failure is ignored because the caller is disconnecting anyway.
+    @spec PROTECTED-HOOK-LANE-2/3 @spec PROTECTED-HOOK-SOURCE-6.
+    """
+    try:
+        timeout = sock.gettimeout()
+        deadline = time.monotonic() + (2.0 if timeout is None else timeout)
+        sock.settimeout(max(0.0, deadline - time.monotonic()))
+        sock.sendall(b"QUIT\r\n")
+        reply = b""
+        while b"\r\n" not in reply and len(reply) < 64:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            sock.settimeout(remaining)
+            chunk = sock.recv(64)
+            if not chunk:
+                break
+            reply += chunk
+    except Exception:  # noqa: BLE001  Disconnecting anyway, so QUIT is best effort.
+        pass
+
+
 def _observe(connection: _PinnedConnection, run_id: str) -> BrokerObservation:
     """Broker TIME on the verified connection, @spec PROTECTED-HOOK-LANE-2/3."""
     connection.send_command("TIME", check_health=False)
@@ -325,6 +361,21 @@ class _PinnedConnection(SSLConnection):
             maint_notifications_config=MaintNotificationsConfig(enabled=False),
         )
 
+    def __repr__(self) -> str:
+        """The broker endpoint stays out of logs, @spec PROTECTED-HOOK-LANE-2/3.
+
+        redis-py 8.2 renders the live connection into its debug failure log.
+        """
+        return "PinnedConnection()"
+
+    def _host_error(self) -> str:
+        """Exception text names no endpoint, @spec PROTECTED-HOOK-LANE-2/3."""
+        return "broker"
+
+    def extract_connection_details(self) -> str:
+        """Debug failure detail names no endpoint, @spec PROTECTED-HOOK-LANE-2/3."""
+        return "broker connection"
+
     def _wrap_socket_with_ssl(self, sock: socket) -> ssl.SSLSocket:
         """@spec PROTECTED-HOOK-LANE-2/3 @spec PROTECTED-HOOK-SOURCE-9."""
         if self._watchdog is not None:
@@ -346,6 +397,8 @@ class _PinnedConnection(SSLConnection):
                 raise BrokerMetadataUnavailable()
             return secured
         except Exception:  # noqa: BLE001  Credential-bearing transport errors must stay redacted.
+            if self._watchdog is None or not self._watchdog.expired():
+                _quit_quietly(secured)
             secured.close()
             raise ConnectionError("Broker metadata unavailable") from None
 
@@ -359,8 +412,13 @@ class _PinnedConnection(SSLConnection):
         super().send_command(*args, **kwargs)  # type: ignore[no-untyped-call]
 
     def disconnect(self, *args: Any, **kwargs: Any) -> None:
-        """A disconnected budgeted reader never reconnects, @spec PROTECTED-HOOK-SOURCE-9."""
+        """End the broker session, then close, @spec PROTECTED-HOOK-SOURCE-9.
+
+        A disconnected budgeted reader never reconnects.
+        """
         try:
+            if self._sock is not None and (self._watchdog is None or not self._watchdog.expired()):
+                _quit_quietly(self._sock)
             super().disconnect(*args, **kwargs)  # type: ignore[no-untyped-call]
         finally:
             if self._watchdog is not None:

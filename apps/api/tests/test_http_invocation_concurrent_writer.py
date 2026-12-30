@@ -1,0 +1,244 @@
+"""Another identity writer committing mid-composition restarts it, within a bound.
+
+@spec HTTP-INVOCATION-EXECUTION-4 HTTP-INVOCATION-EXECUTION-8.
+A lifecycle advance from another writer restarts the composition. An unchanged
+principal observation does not advance that generation; this writer does.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import threading
+import time
+import uuid
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+import redis
+import redis.asyncio as redis_async
+from curie_api import identity_fence, principal_authority
+from curie_api.config import get_settings
+from curie_api.identity import http_invocation
+from curie_api.identity.http_transport import HttpIdentityClient
+from curie_api.main import create_app
+from curie_api.schemas.http_identity import FactsRefusal
+from curie_internal.identity_authority import IDENTITY_CALLER_WAIT_SECONDS
+from fastapi.testclient import TestClient
+from role_policy_support import run
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from apps.api.tests import test_http_invocation_membership as membership
+from apps.api.tests import test_http_turn_authority as turn_authority
+from apps.api.tests.test_http_invocation_membership import synthetic_provider as synthetic_provider
+
+
+def another_writer(scope: dict[str, Any]) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-4: commit a lifecycle advance as a real fenced writer."""
+
+    async def advance(factory: async_sessionmaker[AsyncSession]) -> None:
+        """@spec HTTP-INVOCATION-EXECUTION-4."""
+        client = redis_async.Redis.from_url(get_settings().valkey_dsn())
+        try:
+            async with identity_fence.mutation(factory, client) as writer, writer.begin():
+                _, row = await principal_authority.lock_scope(writer, uuid.UUID(scope["tenant"]))
+                assert row is not None
+                row.lifecycle_generation += 1
+        finally:
+            await client.aclose()
+
+    run(advance)
+
+
+def writers(scope: dict[str, Any], *, times: int | None) -> tuple[Callable[[], None], list[int]]:
+    """@spec HTTP-INVOCATION-EXECUTION-4: commit up to ``times`` writers, one per call."""
+    committed: list[int] = []
+
+    def write() -> None:
+        """@spec HTTP-INVOCATION-EXECUTION-4."""
+        if times is None or len(committed) < times:
+            another_writer(scope)
+            committed.append(1)
+
+    return write, committed
+
+
+# A short injected composition budget keeps these deadline tests fast; the
+# production path reads the same module setting on every composition.
+BUDGET = 1.5
+SLOW = 0.6
+# Monotonic slack for the event loop to deliver the deadline and fail closed.
+SLACK = 0.3
+
+
+def timed(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, float]]:
+    """@spec HTTP-INVOCATION-EXECUTION-4: elapsed time from composition entry to its outcome."""
+    spans: list[tuple[str, float]] = []
+    original = http_invocation.current_source_authority
+
+    @asynccontextmanager
+    async def measured(*args: Any, **kwargs: Any) -> AsyncIterator[Any]:
+        """@spec HTTP-INVOCATION-EXECUTION-4."""
+        start = time.monotonic()
+        settled = False
+        try:
+            async with original(*args, **kwargs) as current:
+                spans.append(("yielded", time.monotonic() - start))
+                settled = True
+                yield current
+        finally:
+            if not settled:
+                spans.append(("failed", time.monotonic() - start))
+
+    monkeypatch.setattr(http_invocation, "current_source_authority", measured)
+    return spans
+
+
+def slow(then: Callable[[], None] | None = None) -> Callable[[], None]:
+    """@spec HTTP-INVOCATION-EXECUTION-4: a slow provider answer with fresh valid facts."""
+
+    def respond() -> None:
+        """@spec HTTP-INVOCATION-EXECUTION-4."""
+        time.sleep(SLOW)
+        if then is not None:
+            then()
+
+    return respond
+
+
+def holder(scope: dict[str, Any], seconds: float) -> tuple[threading.Thread, threading.Event]:
+    """@spec HTTP-INVOCATION-EXECUTION-4: an identity writer that holds the fence lock."""
+    held = threading.Event()
+
+    async def hold(factory: async_sessionmaker[AsyncSession]) -> None:
+        """@spec HTTP-INVOCATION-EXECUTION-4."""
+        client = redis_async.Redis.from_url(get_settings().valkey_dsn())
+        try:
+            async with identity_fence.mutation(factory, client) as writer, writer.begin():
+                _, row = await principal_authority.lock_scope(writer, uuid.UUID(scope["tenant"]))
+                assert row is not None
+                held.set()
+                await asyncio.sleep(seconds)
+        finally:
+            await client.aclose()
+
+    return threading.Thread(target=run, args=(hold,), name="synthetic-lock-holder"), held
+
+
+def test_a_composition_reaching_revalidation_late_in_its_budget_still_queues(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-4: shared fixture facts outlive the composition budget.
+
+    The API revalidates provider facts against the wall clock after the writer
+    phase. A loaded runner can reach that point seconds after the provider's
+    observation while still inside the composition budget, so the synthetic
+    source must stay fresh for the whole budget or an in-time turn reads as
+    identity_authority_unavailable. The clock is advanced, not slept.
+    """
+    provider = synthetic_provider
+    late = timedelta(seconds=http_invocation._COMPOSITION_BUDGET_SECONDS)
+
+    class LateClock(datetime):
+        """@spec HTTP-INVOCATION-EXECUTION-4: revalidation at the end of the budget."""
+
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+            """@spec HTTP-INVOCATION-EXECUTION-4."""
+            return datetime.now(tz) + late
+
+    with turn_authority.queued_invocation(provider, valkey, runs_stream) as invocation:
+        token = membership._credential(invocation.client, invocation.scope)
+        monkeypatch.setattr(http_invocation, "datetime", LateClock)
+        accepted = membership._post(
+            invocation.client, token, *membership._submission(invocation.scope),
+        )
+        assert accepted.status_code == 200, accepted.text
+        assert len(valkey.xrange(runs_stream)) == 2
+
+
+def test_production_composition_budget_is_below_the_caller_wait() -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-4: derived from the shared caller wait, not retyped."""
+    assert 0 < http_invocation._COMPOSITION_BUDGET_SECONDS < IDENTITY_CALLER_WAIT_SECONDS
+
+
+def test_unavailable_lookups_exhaust_the_composition_attempts(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-4: unavailable lookups exhaust the three attempts."""
+    provider = synthetic_provider
+    scope = membership._scope(provider.url)
+    scope["trusted"] = ()
+    module = membership._runtime_api()
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    calls: list[int] = []
+
+    async def lookup(client: HttpIdentityClient, **kwargs: Any) -> Any:
+        """@spec HTTP-INVOCATION-EXECUTION-4: refuse without calling the provider."""
+        calls.append(1)
+        return FactsRefusal(code="unavailable")
+
+    monkeypatch.setattr(HttpIdentityClient, "lookup", lookup)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(module, scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            before = turn_authority.delivery_state(valkey, runs_stream, scope["binding"])
+            refused = membership._post(client, credential, *membership._submission(scope))
+            assert refused.status_code == 503, refused.text
+            assert refused.json() == {"detail": "identity_authority_unavailable"}
+            assert len(calls) == 3
+            assert turn_authority.delivery_state(
+                valkey, runs_stream, scope["binding"],
+            ) == before
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)
+
+
+def test_non_unavailable_lookup_refusal_is_not_retried(
+    clean_db: None, valkey: redis.Redis, runs_stream: str,
+    synthetic_provider: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """@spec HTTP-INVOCATION-EXECUTION-4: a non-unavailable lookup refusal is not retried."""
+    provider = synthetic_provider
+    scope = membership._scope(provider.url)
+    scope["trusted"] = ()
+    module = membership._runtime_api()
+    identity_client = HttpIdentityClient(tls_context=provider.tls)
+    calls: list[int] = []
+
+    async def lookup(client: HttpIdentityClient, **kwargs: Any) -> Any:
+        """@spec HTTP-INVOCATION-EXECUTION-4: refuse without calling the provider."""
+        calls.append(1)
+        return FactsRefusal(code="identity_stale")
+
+    monkeypatch.setattr(HttpIdentityClient, "lookup", lookup)
+    try:
+        with TestClient(create_app(
+            http_identity_runtime=membership._runtime(module, scope),
+            http_identity_client=identity_client,
+        )) as client:
+            credential = membership._credential(client, scope)
+            before = turn_authority.delivery_state(valkey, runs_stream, scope["binding"])
+            refused = membership._post(client, credential, *membership._submission(scope))
+            assert refused.status_code == 503, refused.text
+            assert refused.json() == {"detail": "identity_authority_unavailable"}
+            assert len(calls) == 1
+            assert turn_authority.delivery_state(
+                valkey, runs_stream, scope["binding"],
+            ) == before
+        assert identity_client.close_status().state == "closed"
+    finally:
+        keys = membership._keys(valkey, scope["binding"])
+        if keys:
+            valkey.delete(*keys)

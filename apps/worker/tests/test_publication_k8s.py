@@ -94,6 +94,7 @@ def _payload(module: Any, patch: bytes = b"diff --git a/a b/a\n") -> Any:
         branch=LINEAGE_BRANCH,
         title="Update repository",
         transport=_transport(module),
+        adoptable_revision_ids=(),
     )
 
 
@@ -429,12 +430,15 @@ def test_lineage_revision_job_marks_one_commit_and_uses_exact_head_occupancy_cas
     assert "--force-with-lease=refs/heads/$BRANCH:$EXPECTED_REMOTE_HEAD" in script
     assert "git push --force " not in script
     assert f"publication-{PUBLICATION_ID.hex}" not in LINEAGE_BRANCH
+    # The recovery adoption proof (#5429) is a function defined before the head
+    # check; the ordinary path is ordered after it.
     head_check = script.index('git_with_timeout ls-remote origin "refs/heads/$BRANCH"')
-    apply = script.index('git_with_timeout apply --binary "$patch_path"')
-    commit = script.index("commit \\\n")
+    apply = script.index('git_with_timeout apply --binary "$patch_path"', head_check)
+    commit = script.index("commit \\\n", head_check)
     push = script.index("git_with_timeout push")
     success = script.index('echo "CURIE_COMMIT_SHA=$commit_sha"')
     assert head_check < apply < commit < push < success
+    assert script.index("git_with_timeout push") > head_check
     assert script.rstrip().endswith('echo "CURIE_COMMIT_SHA=$commit_sha"')
 
 
@@ -787,7 +791,7 @@ def test_job_transport_round_trips_what_the_builder_wrote(
 
     assert publication_k8s.job_transport(resources.job) == transport
     # The real client hands back a V1Job model, not a dict.
-    model = ApiClient().deserialize(SimpleNamespace(data=json.dumps(resources.job)), "V1Job")
+    model = ApiClient().deserialize(json.dumps(resources.job), "V1Job", "application/json")
     assert isinstance(model, V1Job)
     assert publication_k8s.job_transport(model) == transport
     # The rebuilt resources match the adopted Job exactly.
@@ -997,6 +1001,7 @@ def _publication_resources_for_commit(
     patch: bytes,
     transport: Any | None = None,
     repo_full_name: str = "acme-corp/acme-bot",
+    adoptable_revision_ids: tuple[uuid.UUID, ...] = (),
 ) -> Any:
     transport = transport or _transport(module)
     return module.build_publication_resources(
@@ -1014,6 +1019,7 @@ def _publication_resources_for_commit(
             branch=LINEAGE_BRANCH,
             title="Update repository",
             transport=transport,
+            adoptable_revision_ids=adoptable_revision_ids,
         ),
         credential=BASIC_TEST_CREDENTIAL,
         settings=_settings(module),
@@ -1096,6 +1102,249 @@ def _assert_no_publication(remote: Path, result: subprocess.CompletedProcess[str
     )
     assert ref.returncode == 128 or ref.returncode == 1
     assert ref.stdout == ""
+
+
+def _conflict_payload(module: Any, tmp_path: Path) -> tuple[Path, Any]:
+    remote, lineage_base = _seed_remote(tmp_path)
+    seed = tmp_path / "seed"
+    _repo_git(seed, "switch", "-c", LINEAGE_BRANCH)
+    (seed / "README.md").write_text("proposed\n")
+    _repo_git(seed, "commit", "-am", "Proposed change")
+    _repo_git(seed, "push", "origin", LINEAGE_BRANCH)
+    prior = _branch_head(remote)
+    _repo_git(seed, "switch", "main")
+    target = _advance_seed(seed, "README.md", "target\n")
+    patch = _approved_patch(seed)
+    payload = replace(
+        _payload(module, patch),
+        revision_number=2,
+        publication_mode="base_conflict_merge",
+        expected_remote_head=prior,
+        expected_prior_head=prior,
+        base_sha=target,
+        lineage_base_sha=lineage_base,
+    )
+    prepare = module.build_publication_resources(
+        payload, credential=BASIC_TEST_CREDENTIAL, settings=_settings(module), prepare_merge=True
+    )
+    prepared = _run_generated_publish_script(tmp_path, prepare, remote=remote, ordinal="prepare")
+    assert prepared.returncode == 0, prepared.stderr
+    markers = re.findall(r"^CURIE_PREPARED_MERGE_SHA=([0-9a-f]{40,64})$", prepared.stdout, re.M)
+    assert len(markers) == 1
+    assert _branch_head(remote) == prior
+    return remote, replace(payload, expected_merge_sha=markers[0])
+
+
+def test_conflict_job_publishes_exact_merge_and_adopts_it_after_a_lost_response(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    later = _advance_seed(tmp_path / "seed", "later.txt", "not admitted\n")
+    resources = _build(publication_k8s, payload)
+    pushed = _run_generated_publish_script(tmp_path, resources, remote=remote, ordinal="push")
+    assert pushed.returncode == 0, pushed.stderr
+    head = _branch_head(remote)
+    assert _repo_git(remote, "rev-list", "--parents", "-n1", head).split() == [
+        head,
+        payload.expected_prior_head,
+        payload.base_sha,
+    ]
+    assert _repo_git(
+        remote, "diff", "--binary", payload.base_sha, head
+    ) == payload.patch.decode().rstrip("\n")
+    assert _commit_message(remote, head).splitlines().count(f"Curie-Revision: {REVISION_ID}") == 1
+    assert _repo_git(remote, "rev-parse", "refs/heads/main") == later
+    updates = _record_pushes(remote)
+    retried = _run_generated_publish_script(tmp_path, resources, remote=remote, ordinal="retry")
+    assert retried.returncode == 0, retried.stderr
+    assert f"CURIE_COMMIT_SHA={head}" in retried.stdout
+    assert updates.read_text() == ""
+
+
+def test_empty_conflict_patch_is_refused_before_any_push(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    updates = _record_pushes(remote)
+    with pytest.raises(publication_k8s.PublicationResourceError, match="non-empty patch"):
+        _build(publication_k8s, replace(payload, patch=b""))
+
+    resources = _build(publication_k8s, payload)
+    refused = _run_publish_script(
+        tmp_path,
+        script_text=resources.config_map["data"]["publish.sh"],
+        patch_bytes=b"",
+        job_env=_job_env(resources),
+        remote=remote,
+        ordinal="empty",
+    )
+    assert refused.returncode != 0
+    assert "non-empty patch" in refused.stderr
+    assert "CURIE_COMMIT_SHA=" not in refused.stdout
+    assert _branch_head(remote) == payload.expected_prior_head
+    assert updates.read_text() == ""
+
+
+def test_conflict_push_refuses_a_recorded_sha_that_differs_from_prepare(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    updates = _record_pushes(remote)
+    wrong_sha = "f" * 40
+    assert wrong_sha != payload.expected_merge_sha
+    resources = _build(publication_k8s, replace(payload, expected_merge_sha=wrong_sha))
+    result = _run_generated_publish_script(tmp_path, resources, remote=remote, ordinal="mismatch")
+    assert result.returncode != 0
+    assert "prepared merge SHA does not match" in result.stderr
+    assert _branch_head(remote) == payload.expected_prior_head
+    assert updates.read_text() == ""
+    with pytest.raises(publication_k8s.PublicationResourceError, match="recorded merge SHA"):
+        _build(publication_k8s, replace(payload, expected_merge_sha=None))
+    matching = _build(publication_k8s, payload)
+    assert _job_env(matching)["EXPECTED_MERGE_SHA"] == payload.expected_merge_sha
+    with pytest.raises(publication_k8s.PublicationResourceError, match="contract mismatch"):
+        publication_k8s.validate_adopted_resource("Job", matching.job, resources.job)
+
+
+@pytest.mark.parametrize("interrupt", ["lost_response", "moved_head"])
+def test_conflict_push_handles_the_exact_lease_and_an_ambiguous_response(
+    publication_k8s: Any, tmp_path: Path, interrupt: str
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    # Intercept the git transport boundary once. All reads, writes and
+    # lease checks still run against the bare origin.
+    wrapper_dir = tmp_path / "transport"
+    wrapper_dir.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        """#!/bin/bash
+set -eu
+for arg in "$@"; do
+  if [[ "$arg" == push ]]; then
+    if [[ "$TEST_INTERRUPT" == moved_head ]]; then
+      "$TEST_GIT" -C "$TEST_ORIGIN" update-ref "refs/heads/$BRANCH" "$BASE_SHA"
+    else
+      "$TEST_GIT" "$@"
+      exit 1
+    fi
+    break
+  fi
+done
+exec "$TEST_GIT" "$@"
+"""
+    )
+    wrapper.chmod(0o755)
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        _build(publication_k8s, payload),
+        remote=remote,
+        ordinal=interrupt,
+        path_prefix=wrapper_dir,
+        extra_env={"TEST_GIT": _git(), "TEST_INTERRUPT": interrupt, "TEST_ORIGIN": str(remote)},
+    )
+    head = _branch_head(remote)
+    if interrupt == "lost_response":
+        assert result.returncode == 0, result.stderr
+        assert f"CURIE_COMMIT_SHA={head}" in result.stdout
+        assert updates.read_text().splitlines() == [
+            f"{payload.expected_prior_head} {head} refs/heads/{LINEAGE_BRANCH}"
+        ]
+    else:
+        assert result.returncode != 0
+        assert "CURIE_COMMIT_SHA=" not in result.stdout
+        assert updates.read_text() == ""
+        assert head == payload.base_sha
+
+
+def test_conflict_job_refuses_predecessor_adoption_without_pushing(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    pushed = _run_generated_publish_script(
+        tmp_path, _build(publication_k8s, payload), remote=remote, ordinal="predecessor"
+    )
+    assert pushed.returncode == 0, pushed.stderr
+    head = _branch_head(remote)
+    updates = _record_pushes(remote)
+    successor = replace(
+        payload, publication_id=uuid.uuid4(), revision_id=uuid.uuid4(), revision_number=3
+    )
+    with pytest.raises(publication_k8s.PublicationResourceError, match="cannot adopt predecessor"):
+        _build(publication_k8s, replace(successor, adoptable_revision_ids=(payload.revision_id,)))
+    refused = _run_generated_publish_script(
+        tmp_path, _build(publication_k8s, successor), remote=remote, ordinal="refused"
+    )
+    assert refused.returncode != 0
+    assert "CURIE_COMMIT_SHA=" not in refused.stdout
+    assert _branch_head(remote) == head
+    assert updates.read_text() == ""
+
+
+def test_conflict_title_cannot_add_a_revision_marker_before_push(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    title = f"Update repository\n\nCurie-Revision: {payload.revision_id}"
+    updates = _record_pushes(remote)
+    with pytest.raises(publication_k8s.PublicationResourceError, match="title contains"):
+        _build(publication_k8s, replace(payload, title=title))
+    refused = _run_generated_publish_script(
+        tmp_path,
+        _build(publication_k8s, payload),
+        remote=remote,
+        ordinal="duplicate-marker",
+        extra_env={"COMMIT_TITLE": title},
+    )
+    assert refused.returncode != 0
+    assert "exactly one revision marker" in refused.stderr
+    assert "CURIE_COMMIT_SHA=" not in refused.stdout
+    assert _branch_head(remote) == payload.expected_prior_head
+    assert updates.read_text() == ""
+
+
+@pytest.mark.parametrize(
+    "violation", ["foreign_tree", "wrong_parents", "lineage", "rewind", "already_contains"]
+)
+def test_conflict_job_refuses_unapproved_head_or_ancestry_without_push(
+    publication_k8s: Any, tmp_path: Path, violation: str
+) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    seed = tmp_path / "seed"
+    prior = payload.expected_prior_head
+    if violation in {"foreign_tree", "wrong_parents"}:
+        parents = (
+            [prior, payload.base_sha] if violation == "foreign_tree" else [payload.base_sha, prior]
+        )
+        foreign = _repo_git(
+            seed,
+            "commit-tree",
+            f"{prior}^{{tree}}",
+            "-p",
+            parents[0],
+            "-p",
+            parents[1],
+            "-m",
+            payload.title,
+            "-m",
+            f"Curie-Revision: {REVISION_ID}",
+        )
+        _repo_git(seed, "push", "origin", f"{foreign}:refs/heads/{LINEAGE_BRANCH}")
+    elif violation == "lineage":
+        payload = replace(payload, lineage_base_sha=prior)
+    elif violation == "rewind":
+        _repo_git(remote, "update-ref", "refs/heads/main", payload.lineage_base_sha)
+    else:
+        payload = replace(payload, base_sha=payload.lineage_base_sha)
+    original = _branch_head(remote)
+    updates = _record_pushes(remote)
+    refused = _run_generated_publish_script(
+        tmp_path, _build(publication_k8s, payload), remote=remote, ordinal="refused"
+    )
+    assert refused.returncode != 0
+    assert "CURIE_COMMIT_SHA=" not in refused.stdout
+    assert _branch_head(remote) == original
+    assert updates.read_text() == ""
 
 
 def test_moved_base_first_publication_pushes_approved_patch_on_current_tip(
@@ -1698,6 +1947,243 @@ def test_generated_publish_script_refuses_an_unexpected_remote_head_before_commi
     assert _branch_head(remote) == head
 
 
+# A publication recovery adopts an earlier failed revision's pushed commit only
+# with proof (#5429).
+
+_PREDECESSOR_PUBLICATION = uuid.UUID("88888888-8888-4888-8888-888888888888")
+_PREDECESSOR_REVISION = uuid.UUID("99999999-9999-4999-8999-999999999999")
+_RECOVERY_PUBLICATION = uuid.UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+_RECOVERY_REVISION = uuid.UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+_UNRELATED_REVISION = uuid.UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+_OTHER_PATCH = (
+    b"diff --git a/README.md b/README.md\n"
+    b"--- a/README.md\n+++ b/README.md\n"
+    b"@@ -1 +1,2 @@\n base\n+other\n"
+)
+
+
+def _record_pushes(remote: Path) -> Path:
+    """Log every ref update the bare remote receives from now on."""
+
+    log = remote.parent / f"{remote.name}.pushes"
+    hook = remote / "hooks" / "pre-receive"
+    hook.write_text(f"#!/bin/sh\ncat >> '{log}'\n")
+    hook.chmod(0o755)
+    log.write_text("")
+    return log
+
+
+def _push_predecessor(
+    module: Any, tmp_path: Path, remote: Path, base_sha: str, *, patch: bytes = _FIRST_PATCH
+) -> str:
+    """The predecessor revision's Job pushes; its publication later fails."""
+
+    pushed = _run_generated_publish_script(
+        tmp_path,
+        _publication_resources_for_commit(
+            module,
+            publication_id=_PREDECESSOR_PUBLICATION,
+            revision_id=_PREDECESSOR_REVISION,
+            revision_number=1,
+            base_sha=base_sha,
+            expected_remote_head=None,
+            patch=patch,
+        ),
+        remote=remote,
+        ordinal="predecessor",
+    )
+    assert pushed.returncode == 0, pushed.stderr
+    return _branch_head(remote)
+
+
+def _run_recovery(
+    module: Any,
+    tmp_path: Path,
+    remote: Path,
+    base_sha: str,
+    *,
+    ordinal: str,
+    adoptable: tuple[uuid.UUID, ...] = (_PREDECESSOR_REVISION,),
+    patch: bytes = _FIRST_PATCH,
+) -> subprocess.CompletedProcess[str]:
+    return _run_generated_publish_script(
+        tmp_path,
+        _publication_resources_for_commit(
+            module,
+            publication_id=_RECOVERY_PUBLICATION,
+            revision_id=_RECOVERY_REVISION,
+            revision_number=2,
+            base_sha=base_sha,
+            expected_remote_head=None,
+            patch=patch,
+            adoptable_revision_ids=adoptable,
+        ),
+        remote=remote,
+        ordinal=ordinal,
+    )
+
+
+def _assert_adopted(
+    result: subprocess.CompletedProcess[str], remote: Path, head: str, pushes: Path
+) -> None:
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-2:] == [
+        f"CURIE_ADOPTED_REVISION={_PREDECESSOR_REVISION}",
+        f"CURIE_COMMIT_SHA={head}",
+    ]
+    assert _branch_head(remote) == head
+    assert pushes.read_text() == ""
+
+
+def _assert_refused(
+    result: subprocess.CompletedProcess[str], remote: Path, head: str, pushes: Path
+) -> None:
+    assert result.returncode == 1
+    assert "publication branch head conflict" in result.stderr
+    assert "CURIE_COMMIT_SHA=" not in result.stdout
+    assert "CURIE_ADOPTED_REVISION=" not in result.stdout
+    assert _branch_head(remote) == head
+    assert pushes.read_text() == ""
+
+
+def test_recovery_job_adopts_a_proven_predecessor_commit_without_pushing(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    head = _push_predecessor(publication_k8s, tmp_path, remote, base_sha)
+    pushes = _record_pushes(remote)
+
+    adopted = _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="recovery")
+
+    _assert_adopted(adopted, remote, head, pushes)
+    resources = _publication_resources_for_commit(
+        publication_k8s,
+        publication_id=_RECOVERY_PUBLICATION,
+        revision_id=_RECOVERY_REVISION,
+        revision_number=2,
+        base_sha=base_sha,
+        expected_remote_head=None,
+        patch=_FIRST_PATCH,
+        adoptable_revision_ids=(_PREDECESSOR_REVISION,),
+    )
+    assert _job_env(resources)["ADOPTABLE_REVISION_IDS"] == str(_PREDECESSOR_REVISION)
+
+
+def test_recovery_job_adopts_a_predecessor_replayed_onto_a_moved_base(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, original = _seed_remote(tmp_path)
+    seed = tmp_path / "seed"
+    tip = _advance_seed(seed, "NOTES.md", "moved\n")
+    head = _push_predecessor(publication_k8s, tmp_path, remote, original)
+    assert _repo_git(remote, "rev-list", "--parents", "-n", "1", head).split() == [head, tip]
+    pushes = _record_pushes(remote)
+
+    adopted = _run_recovery(publication_k8s, tmp_path, remote, original, ordinal="recovery")
+
+    _assert_adopted(adopted, remote, head, pushes)
+
+
+def test_ordinary_publication_still_refuses_a_matching_predecessor_commit(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    head = _push_predecessor(publication_k8s, tmp_path, remote, base_sha)
+    pushes = _record_pushes(remote)
+
+    refused = _run_recovery(
+        publication_k8s, tmp_path, remote, base_sha, ordinal="ordinary", adoptable=()
+    )
+    _assert_refused(refused, remote, head, pushes)
+    # Liveness: the same Job with the predecessor adoptable adopts it.
+    _assert_adopted(
+        _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="control"),
+        remote,
+        head,
+        pushes,
+    )
+
+
+def test_recovery_job_refuses_a_marker_outside_its_adoptable_set(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    head = _push_predecessor(publication_k8s, tmp_path, remote, base_sha)
+    pushes = _record_pushes(remote)
+
+    refused = _run_recovery(
+        publication_k8s,
+        tmp_path,
+        remote,
+        base_sha,
+        ordinal="outside",
+        adoptable=(_UNRELATED_REVISION,),
+    )
+    _assert_refused(refused, remote, head, pushes)
+    _assert_adopted(
+        _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="control"),
+        remote,
+        head,
+        pushes,
+    )
+
+
+def test_recovery_job_refuses_a_predecessor_commit_with_a_different_tree(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    head = _push_predecessor(publication_k8s, tmp_path, remote, base_sha)
+    pushes = _record_pushes(remote)
+
+    refused = _run_recovery(
+        publication_k8s, tmp_path, remote, base_sha, ordinal="tree", patch=_OTHER_PATCH
+    )
+    _assert_refused(refused, remote, head, pushes)
+    _assert_adopted(
+        _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="control"),
+        remote,
+        head,
+        pushes,
+    )
+
+
+def test_recovery_job_refuses_a_marked_merge_commit(publication_k8s: Any, tmp_path: Path) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    head = _push_predecessor(publication_k8s, tmp_path, remote, base_sha)
+    seed = tmp_path / "seed"
+    side = _advance_seed(seed, "SIDE.md", "side\n")
+    # The predecessor's exact tree and marked message, on two parents.
+    merge = _repo_git(
+        remote,
+        # The bare origin has no configured identity of its own.
+        "-c",
+        "user.name=Predecessor",
+        "-c",
+        "user.email=predecessor@example.com",
+        "commit-tree",
+        f"{head}^{{tree}}",
+        "-p",
+        base_sha,
+        "-p",
+        side,
+        "-m",
+        _commit_message(remote, head).rstrip("\n"),
+    )
+    _repo_git(remote, "update-ref", f"refs/heads/{LINEAGE_BRANCH}", merge)
+    pushes = _record_pushes(remote)
+
+    refused = _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="merge")
+    _assert_refused(refused, remote, merge, pushes)
+    # Liveness: the single-parent commit with the same tree and marker adopts.
+    _repo_git(remote, "update-ref", f"refs/heads/{LINEAGE_BRANCH}", head)
+    _assert_adopted(
+        _run_recovery(publication_k8s, tmp_path, remote, base_sha, ordinal="control"),
+        remote,
+        head,
+        pushes,
+    )
+
+
 _AUTH_CAPTURE_WRAPPER = """#!/usr/bin/env python3
 import os
 import shutil
@@ -1960,6 +2446,7 @@ class _FakeCoreApi:
         }
         self.secrets: dict[str, dict[str, Any]] = {}
         self.created: list[tuple[str, str]] = []
+        self.config_map_deletes: list[tuple[str, dict[str, Any]]] = []
         self.secret_deletes: list[tuple[str, dict[str, Any]]] = []
 
     def _read(self, rows: dict[str, dict[str, Any]], name: str) -> dict[str, Any]:
@@ -1988,6 +2475,12 @@ class _FakeCoreApi:
         }
         self.secrets[body["metadata"]["name"]] = value
         self.created.append(("Secret", body["metadata"]["name"]))
+
+    def delete_namespaced_config_map(
+        self, name: str, namespace: str, *, body: dict[str, Any]
+    ) -> None:
+        self.config_map_deletes.append((name, deepcopy(body)))
+        del self.config_maps[name]
 
     def delete_namespaced_secret(self, name: str, namespace: str, *, body: dict[str, Any]) -> None:
         self.secret_deletes.append((name, deepcopy(body)))
@@ -2177,7 +2670,7 @@ def test_observe_reports_the_transport_the_existing_job_was_built_with(
     live = deepcopy(resources.job)
     live["metadata"]["uid"] = "job-uid-live"
     live["status"] = {"active": 1}
-    model = ApiClient().deserialize(SimpleNamespace(data=json.dumps(live)), "V1Job")
+    model = ApiClient().deserialize(json.dumps(live), "V1Job", "application/json")
     cluster = object.__new__(publication_k8s.KubernetesPublicationCluster)
     cluster.namespace = "curie"
     cluster._batch = SimpleNamespace(read_namespaced_job=lambda *_args: model)
@@ -2377,7 +2870,7 @@ def test_publication_payload_requires_an_explicit_base_branch(publication_k8s: A
         publication_k8s.PublicationPayload(**fields)
 
 
-@pytest.mark.parametrize("base_branch", ["main", "next", "release/example"])
+@pytest.mark.parametrize("base_branch", ["main", "next", "release/example", "refs/heads/main"])
 def test_base_branch_is_bound_to_every_immutable_resource_and_job_environment(
     publication_k8s: Any, base_branch: str
 ) -> None:
@@ -2422,9 +2915,7 @@ def test_adopted_job_cannot_supply_or_change_the_api_authoritative_base_branch(
     assert (core.created, batch.created) == creates
 
 
-@pytest.mark.parametrize(
-    "base_branch", ["", "refs/heads/main", "../main", "main\nnext", "-main", "a" * 1025]
-)
+@pytest.mark.parametrize("base_branch", ["", "../main", "main\nnext", "-main", "a" * 1025])
 def test_builder_refuses_an_invalid_base_branch(publication_k8s: Any, base_branch: str) -> None:
     with pytest.raises(publication_k8s.PublicationResourceError):
         _build(publication_k8s, replace(_payload(publication_k8s), base_branch=base_branch))
@@ -2797,9 +3288,9 @@ def test_rejected_job_quiescence_uses_exact_uid_terminal_condition_and_stopped_p
     cluster = _quiescence_cluster(publication_k8s, job=job, pods=[stopped, foreign])
     if as_model:
         api = ApiClient()
-        job_model = api.deserialize(SimpleNamespace(data=json.dumps(job)), "V1Job")
+        job_model = api.deserialize(json.dumps(job), "V1Job", "application/json")
         pod_models = api.deserialize(
-            SimpleNamespace(data=json.dumps({"items": [stopped, foreign]})), "V1PodList"
+            json.dumps({"items": [stopped, foreign]}), "V1PodList", "application/json"
         )
         cluster._batch = SimpleNamespace(read_namespaced_job=lambda *_args: job_model)
         cluster._core = SimpleNamespace(list_namespaced_pod=lambda *_args, **_kwargs: pod_models)
@@ -2819,7 +3310,7 @@ def test_rejected_job_quiescence_refuses_same_name_foreign_uid_pod(
     cluster = _quiescence_cluster(publication_k8s, pods=pods)
     if as_model:
         pod_models = ApiClient().deserialize(
-            SimpleNamespace(data=json.dumps({"items": pods})), "V1PodList"
+            json.dumps({"items": pods}), "V1PodList", "application/json"
         )
         cluster._core = SimpleNamespace(list_namespaced_pod=lambda *_args, **_kwargs: pod_models)
 
@@ -2972,3 +3463,431 @@ def test_rejected_job_quiescence_rereads_the_uid_after_the_pod_inventory(
 
     assert cluster.rejected_job_quiescent("publication-job", "rejected-job-uid") is False
     assert reads == ["rejected-job-uid", "replacement-job-uid"]
+
+
+def _connect_failure_transport(
+    tmp_path: Path, *, name: str, mode: str, failure: str = "rejected_push"
+) -> tuple[Path, dict[str, str]]:
+    """A fake git that records pushes and can fail connections after clone."""
+
+    wrapper_dir = tmp_path / f"transport-{name}"
+    wrapper_dir.mkdir()
+    state = tmp_path / f"state-{name}"
+    state.mkdir()
+    wrapper = wrapper_dir / "git"
+    wrapper.write_text(
+        """#!/bin/bash
+set -eu
+subcommand=
+skip_next=0
+for arg in "$@"; do
+  if (( skip_next )); then
+    skip_next=0
+    continue
+  fi
+  case "$arg" in
+    -c|-C|--git-dir|--work-tree|--namespace|--exec-path|--config-env) skip_next=1 ;;
+    -*) ;;
+    *) subcommand=$arg; break ;;
+  esac
+done
+if [[ "$subcommand" == push ]]; then
+  printf '%s\\n' "${BRANCH:-branch}" >> "$TEST_STATE/pushes"
+fi
+case "$subcommand" in
+  clone|fetch|ls-remote|push) ;;
+  *) exec "$TEST_GIT" "$@" ;;
+esac
+if [[ "$subcommand" == clone ]]; then
+  "$TEST_GIT" "$@"
+  status=$?
+  if [[ $status -eq 0 ]]; then
+    : >"$TEST_STATE/cloned"
+  fi
+  exit $status
+fi
+if [[ ! -f "$TEST_STATE/cloned" ]]; then
+  exec "$TEST_GIT" "$@"
+fi
+emit_connect_failure() {
+  printf '== Info:   Trying 203.0.113.7:443...\\n' >"${GIT_TRACE_CURL:-/dev/null}"
+  local abort="fatal: unable to access 'https://github.com/acme-corp/acme-bot.git/':"
+  abort+=" Failed to connect to github.com port 443 after 5 ms: Couldn't connect to server"
+  echo "$abort" >&2
+  exit 1
+}
+case "$TEST_MODE" in
+  recover-once)
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      emit_connect_failure
+    fi
+    ;;
+  never-connect)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/connect-attempts"
+    emit_connect_failure
+    ;;
+  stall-once)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      printf '== Info:   Trying 203.0.113.7:443...\\n' >"${GIT_TRACE_CURL:-/dev/null}"
+      exec sleep 30
+    fi
+    ;;
+  post-connect-timeout)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    {
+      printf '== Info:   Trying 203.0.113.7:443...\\n'
+      printf '== Info: Connected to github.com (203.0.113.7) port 443\\n'
+    } >"${GIT_TRACE_CURL:-/dev/null}"
+    exec sleep 30
+    ;;
+  ambiguous-timeout)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    exec sleep 30
+    ;;
+  multi-address-stall)
+    printf '%s\\n' "$subcommand" >> "$TEST_STATE/network-attempts"
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      {
+        printf '== Info:   Trying [2606:50c0::1]:443...\\n'
+        printf '== Info: connect to 2606:50c0::1 port 443 failed: Connection refused\\n'
+        printf '== Info:   Trying 203.0.113.7:443...\\n'
+      } >"${GIT_TRACE_CURL:-/dev/null}"
+      exec sleep 30
+    fi
+    ;;
+  terminal-after-recovery)
+    if [[ ! -f "$TEST_STATE/connect-failed" ]]; then
+      : >"$TEST_STATE/connect-failed"
+      emit_connect_failure
+    fi
+    if [[ "$subcommand" == push ]]; then
+      if [[ "$TEST_FAILURE" == rejected_push ]]; then
+        echo " ! [remote rejected] HEAD -> ${BRANCH:-branch} (protected branch hook declined)" >&2
+        echo "error: failed to push some refs to 'https://github.com/acme-corp/acme-bot.git'" >&2
+      else
+        echo "fatal: Authentication failed for 'https://github.com/acme-corp/acme-bot.git/'" >&2
+      fi
+      exit 1
+    fi
+    ;;
+esac
+exec "$TEST_GIT" "$@"
+"""
+    )
+    wrapper.chmod(0o755)
+    # A post-failure lookup would find this address, not the one Git tried.
+    getent = wrapper_dir / "getent"
+    getent.write_text('#!/bin/sh\nprintf "198.51.100.99 STREAM %s\\n" "$2"\n')
+    getent.chmod(0o755)
+    return wrapper_dir, {
+        "TEST_GIT": _git(),
+        "TEST_STATE": str(state),
+        "TEST_MODE": mode,
+        "TEST_FAILURE": failure,
+    }
+
+
+def _retry_resources(module: Any, tmp_path: Path) -> tuple[Path, Any]:
+    remote, base_sha = _seed_remote(tmp_path)
+    patch = _approved_patch(tmp_path / "seed")
+    resources = _publication_resources_for_commit(
+        module,
+        publication_id=PUBLICATION_ID,
+        revision_id=REVISION_ID,
+        revision_number=1,
+        base_sha=base_sha,
+        expected_remote_head=None,
+        patch=patch,
+    )
+    return remote, resources
+
+
+def test_publish_retries_connect_failure_then_pushes_once(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="recover", mode="recover-once"
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="recover",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    pushes = (tmp_path / "state-recover" / "pushes").read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert f"CURIE_COMMIT_SHA={_branch_head(remote)}" in result.stdout
+
+
+def test_publish_stops_after_connect_attempts_and_logs_host_and_attempted_address(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="never", mode="never-connect"
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="never",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode != 0
+    attempts = (tmp_path / "state-never" / "connect-attempts").read_text().splitlines()
+    assert attempts == ["ls-remote", "ls-remote", "ls-remote"]
+    assert not (tmp_path / "state-never" / "pushes").exists()
+    assert updates.read_text() == ""
+    assert "CURIE_COMMIT_SHA=" not in result.stdout
+    assert "host=github.com" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+    assert "198.51.100.99" not in result.stderr
+
+
+@pytest.mark.parametrize("failure", ["rejected_push", "authentication"])
+def test_publish_does_not_retry_terminal_push_failures(
+    publication_k8s: Any, tmp_path: Path, failure: str
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path,
+        name=f"terminal-{failure}",
+        mode="terminal-after-recovery",
+        failure=failure,
+    )
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal=f"terminal-{failure}",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    _assert_no_publication(remote, result)
+    pushes = (
+        tmp_path / f"state-terminal-{failure}" / "pushes"
+    ).read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert updates.read_text() == ""
+
+
+def test_publish_retries_confirmed_connect_stall_within_deadline(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="stall", mode="stall-once"
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="stall",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    attempts = (tmp_path / "state-stall" / "network-attempts").read_text().splitlines()
+    assert attempts.count("ls-remote") == 2
+    pushes = (tmp_path / "state-stall" / "pushes").read_text().splitlines()
+    assert pushes == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert "host=github.com" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+    assert "198.51.100.99" not in result.stderr
+
+
+@pytest.mark.parametrize("mode", ["post-connect-timeout", "ambiguous-timeout"])
+def test_publish_does_not_retry_post_connect_or_ambiguous_timeout(
+    publication_k8s: Any, tmp_path: Path, mode: str
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name=mode, mode=mode
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal=mode,
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode != 0
+    assert (tmp_path / f"state-{mode}" / "network-attempts").read_text().splitlines() == [
+        "ls-remote"
+    ]
+    assert not (tmp_path / f"state-{mode}" / "pushes").exists()
+    assert updates.read_text() == ""
+    assert "CURIE_COMMIT_SHA=" not in result.stdout
+
+
+def test_publish_logs_every_attempted_address_from_a_multi_address_stall(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, resources = _retry_resources(publication_k8s, tmp_path)
+    wrapper_dir, extra_env = _connect_failure_transport(
+        tmp_path, name="multi", mode="multi-address-stall"
+    )
+    extra_env = {**extra_env, "GIT_TIMEOUT_SECONDS": "1"}
+    updates = _record_pushes(remote)
+    result = _run_generated_publish_script(
+        tmp_path,
+        resources,
+        remote=remote,
+        ordinal="multi",
+        path_prefix=wrapper_dir,
+        extra_env=extra_env,
+    )
+
+    assert result.returncode == 0, result.stderr
+    attempts = (tmp_path / "state-multi" / "network-attempts").read_text().splitlines()
+    assert attempts.count("ls-remote") == 2
+    assert (tmp_path / "state-multi" / "pushes").read_text().splitlines() == [LINEAGE_BRANCH]
+    assert len(updates.read_text().splitlines()) == 1
+    assert "host=github.com" in result.stderr
+    assert "address=[2606:50c0::1]" in result.stderr
+    assert "address=203.0.113.7" in result.stderr
+
+
+def _register_previous_script(
+    monkeypatch: pytest.MonkeyPatch,
+    module: Any,
+    expected_script: str,
+    previous_script: str,
+) -> None:
+    expected_digest = hashlib.sha256(expected_script.encode()).hexdigest()
+    previous_digest = hashlib.sha256(previous_script.encode()).hexdigest()
+    monkeypatch.setitem(
+        module._PUBLICATION_SCRIPT_PREDECESSORS, expected_digest, frozenset({previous_digest})
+    )
+
+
+def test_prepare_resources_tolerate_only_an_immutable_script_upgrade(
+    publication_k8s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = replace(
+        _payload(publication_k8s),
+        publication_mode="base_conflict_merge",
+        base_sha="c" * 40,
+        expected_prior_head=PRIOR_HEAD,
+        expected_remote_head=PRIOR_HEAD,
+        lineage_base_sha="f" * 40,
+    )
+    resources = publication_k8s.build_publication_resources(
+        payload,
+        credential=WRITE_CREDENTIAL,
+        settings=_settings(publication_k8s),
+        prepare_merge=True,
+    )
+    cluster, core, batch = _fake_cluster(publication_k8s)
+    cluster.apply(resources)
+    observed = core.config_maps[resources.names.config_map]
+    previous_script = "#!/bin/bash\n# previous Curie release\n"
+    observed["data"]["publish.sh"] = previous_script
+
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.validate_existing_prepare(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+
+    _register_previous_script(
+        monkeypatch,
+        publication_k8s,
+        publication_k8s._CONFLICT_PREPARE_SCRIPT,
+        previous_script,
+    )
+    with pytest.raises(publication_k8s.PublicationScriptMismatch):
+        cluster.validate_existing(resources)
+    cluster.validate_existing_prepare(resources)
+
+    batch.jobs[resources.names.job]["spec"]["backoffLimit"] = 1
+    with pytest.raises(publication_k8s.PublicationResourceError, match="spec mismatch"):
+        cluster.validate_existing_prepare(resources)
+    batch.jobs[resources.names.job]["spec"]["backoffLimit"] = 0
+
+    observed["binaryData"]["changes.patch"] = base64.b64encode(b"tampered").decode()
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.validate_existing_prepare(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+
+
+def test_apply_replaces_validated_predecessor_configmap_without_job_and_keeps_checks(
+    publication_k8s: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cluster, core, batch = _fake_cluster(publication_k8s)
+    resources = _resources(publication_k8s)
+    cluster.apply(resources)
+    config_name = resources.names.config_map
+    secret_name = resources.names.secret
+    job_name = resources.names.job
+    old_script = "#!/bin/bash\n# previous Curie release\n"
+    old_config_map = core.config_maps[config_name]
+    old_config_map["data"]["publish.sh"] = old_script
+    old_config_map_uid = old_config_map["metadata"]["uid"]
+    old_secret = core.secrets[secret_name]
+    old_secret_uid = old_secret["metadata"]["uid"]
+    old_secret["data"]["credential"] = base64.b64encode(b"old-credential").decode()
+    del batch.jobs[job_name]
+    created_before = (list(core.created), list(batch.created))
+
+    with pytest.raises(publication_k8s.PublicationResourceError, match="payload mismatch") as exc:
+        cluster.apply(resources)
+    assert not isinstance(exc.value, publication_k8s.PublicationScriptMismatch)
+    assert core.config_map_deletes == []
+    assert core.secret_deletes == []
+    assert (core.created, batch.created) == created_before
+
+    _register_previous_script(
+        monkeypatch,
+        publication_k8s,
+        publication_k8s._PUBLISH_SCRIPT,
+        old_script,
+    )
+    original_owner_uid = old_config_map["metadata"]["ownerReferences"][0]["uid"]
+    old_config_map["metadata"]["ownerReferences"][0]["uid"] = "foreign-owner-uid"
+    with pytest.raises(publication_k8s.PublicationResourceError, match="metadata contract"):
+        cluster.apply(resources)
+    assert core.config_map_deletes == []
+    assert core.secret_deletes == []
+    assert (core.created, batch.created) == created_before
+    old_config_map["metadata"]["ownerReferences"][0]["uid"] = original_owner_uid
+
+    cluster.apply(resources)
+
+    assert core.config_map_deletes == [
+        (config_name, {"preconditions": {"uid": old_config_map_uid}})
+    ]
+    assert core.secret_deletes == [
+        (secret_name, {"preconditions": {"uid": old_secret_uid}})
+    ]
+    assert (
+        core.config_maps[config_name]["data"]["publish.sh"]
+        == resources.config_map["data"]["publish.sh"]
+    )
+    assert (
+        base64.b64decode(core.secrets[secret_name]["data"]["credential"]).decode()
+        == WRITE_CREDENTIAL
+    )
+    assert batch.created == [job_name, job_name]

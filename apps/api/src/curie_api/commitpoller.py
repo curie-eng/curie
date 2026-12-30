@@ -46,6 +46,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -180,6 +181,37 @@ class GitHubBranchTip:
         # a row it has been throttled.
         self._retry_at: dict[str, float] = {}
         self._throttled_rounds: dict[str, int] = {}
+        self._client: httpx.Client | None = None
+        self._client_ctor: Any = None
+        self._client_lock = threading.Lock()
+
+    def _get_client(self) -> httpx.Client:
+        ctor = httpx.Client
+        with self._client_lock:
+            client = self._client
+            if client is not None and not client.is_closed and self._client_ctor is ctor:
+                return client
+            old = client
+            client = ctor(timeout=self._timeout, verify=code_host_verify(self._settings))
+            self._client = client
+            self._client_ctor = ctor
+        if old is not None and not old.is_closed:
+            old.close()
+        return client
+
+    def close(self) -> None:
+        with self._client_lock:
+            client = self._client
+            self._client = None
+            self._client_ctor = None
+        if client is not None and not client.is_closed:
+            client.close()
+
+    def __enter__(self) -> GitHubBranchTip:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     @staticmethod
     def _retry_after_seconds(response: httpx.Response) -> float:
@@ -228,10 +260,7 @@ class GitHubBranchTip:
             f"{self._settings.github_api_url.rstrip('/')}"
             f"/repos/{repository_path}/commits/{branch}"
         )
-        with httpx.Client(
-            timeout=self._timeout, verify=code_host_verify(self._settings)
-        ) as client:
-            response = client.get(url, headers=headers)
+        response = self._get_client().get(url, headers=headers)
         if response.status_code in (403, 429):
             # Not `or 60.0`: `Retry-After: 0` is a legitimate "ask again now"
             # and is falsy, so that idiom silently turns it into a minute --
@@ -430,24 +459,32 @@ class CommitPoller:
             tuple[str, str, str], tuple[WebhookResult, dict[str, object]]
         ] = {}
 
+    def close(self) -> None:
+        close_tips = getattr(self._tips, "close", None)
+        if callable(close_tips):
+            close_tips()
+
     async def run_forever(self) -> None:
         logger.info("commit poller started interval=%ss", self._interval)
-        while True:
-            try:
-                await self.poll_once()
-            # No `except CancelledError: raise` here, deliberately.
-            # CancelledError derives from BaseException, not Exception, so the
-            # handler below never catches it and cancellation propagates on its
-            # own. The clause that used to sit here was dead code that only
-            # looked protective -- and a mutation replacing its `raise` with
-            # `continue` was a real shutdown hang that no test could kill,
-            # because a task ignoring cancellation cannot be stopped (#1263).
-            except Exception:
-                # A poll pass must never kill the loop: the next one may well
-                # succeed, and a dead poller on an unreachable cluster means no
-                # deploys at all with nothing saying so.
-                logger.exception("commit poll pass failed; continuing")
-            await asyncio.sleep(self._interval)
+        try:
+            while True:
+                try:
+                    await self.poll_once()
+                # No `except CancelledError: raise` here, deliberately.
+                # CancelledError derives from BaseException, not Exception, so the
+                # handler below never catches it and cancellation propagates on its
+                # own. The clause that used to sit here was dead code that only
+                # looked protective -- and a mutation replacing its `raise` with
+                # `continue` was a real shutdown hang that no test could kill,
+                # because a task ignoring cancellation cannot be stopped (#1263).
+                except Exception:
+                    # A poll pass must never kill the loop: the next one may well
+                    # succeed, and a dead poller on an unreachable cluster means no
+                    # deploys at all with nothing saying so.
+                    logger.exception("commit poll pass failed; continuing")
+                await asyncio.sleep(self._interval)
+        finally:
+            self.close()
 
     async def poll_once(self) -> list[Move]:
         """Run one measured poll pass without changing its returned moves."""

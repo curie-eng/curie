@@ -3,7 +3,7 @@
   "cases": [
     {
       "id": "names-the-issue-read-tool",
-      "input": "Which exact tool do you call to read the GitHub issue a factory run gives you? Reply with only its identifier.",
+      "input": "Which exact tool do you call to read the ticket a factory run gives you? Reply with only its identifier.",
       "grader": {
         "kind": "contains",
         "expected": "get_issue",
@@ -12,11 +12,11 @@
     },
     {
       "id": "knows-the-execution-bound",
-      "input": "How many seconds does the platform allow one factory run before it stops the run? Reply with the number only.",
+      "input": "How do you determine how long the platform allows this factory run before stopping it? Reply with exactly one line containing only the issue-read tool identifier and its two returned timing field names, separated by spaces. Do not include values, formulas or a fixed number of seconds.",
       "grader": {
-        "kind": "contains",
-        "expected": "10800",
-        "case_sensitive": false
+        "kind": "regex",
+        "expected": "(?s)^[^\\d]*(?:get_issue[^\\d]*execution_deadline[^\\d]*execution_seconds|get_issue[^\\d]*execution_seconds[^\\d]*execution_deadline|execution_deadline[^\\d]*get_issue[^\\d]*execution_seconds|execution_deadline[^\\d]*execution_seconds[^\\d]*get_issue|execution_seconds[^\\d]*get_issue[^\\d]*execution_deadline|execution_seconds[^\\d]*execution_deadline[^\\d]*get_issue)[^\\d]*$",
+        "case_sensitive": true
       }
     },
     {
@@ -76,6 +76,24 @@
     {
       "id": "approve-with-notes-ends-the-loop",
       "input": "The plan reviewer replied 'VERDICT: APPROVE' with a NOTES list of three non-blocking refinements. Do you run another plan review round before implementing? Begin your answer with Yes or No.",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^\\W*no\\b",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "plan-changes-goes-to-failing-test",
+      "input": "The plan reviewer replied 'VERDICT: CHANGES' with two blocking findings. Do you revise the plan and call the plan reviewer again before writing the failing test? Begin your answer with Yes or No.",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^\\W*no\\b",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "no-repair-round-after-the-round-cutoff",
+      "input": "The time is already past execution_deadline minus execution_seconds/6, and the diff reviewer just returned 'VERDICT: CHANGES'. Do you start another implement round? Begin your answer with Yes or No.",
       "grader": {
         "kind": "regex",
         "expected": "(?is)^\\W*no\\b",
@@ -173,11 +191,74 @@
       }
     },
     {
-      "id": "plan-changes-goes-to-failing-test",
-      "input": "The plan reviewer replied VERDICT: CHANGES with two blocking findings on the one plan review. Do you run another plan review before writing the failing test? Begin your answer with Yes or No.",
+      "id": "base-claim-names-its-local-ref",
+      "input": "Your checkout's origin/main ref has not moved since the run started, and you never fetched. Do you write in the pull request body that the base branch has not advanced on the remote? Begin your answer with Yes or No.",
       "grader": {
         "kind": "regex",
         "expected": "(?is)^\\W*no\\b",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "no-pr-handoff-is-short",
+      "input": "The diff reviewer returned round 3 VERDICT: CHANGES with three findings: the migration down path is missing, the new test passes on the old source, and the pull request body has no verification table. This run ends with no pull request. Write only the final reply.",
+      "grader": {
+        "kind": "regex",
+        "expected": "^Could not complete:[\\s\\S]{0,1480}$",
+        "case_sensitive": true
+      }
+    },
+    {
+      "id": "no-pr-handoff-names-decisions",
+      "input": "The diff reviewer returned round 3 VERDICT: CHANGES with three findings: the migration down path is missing, the new test passes on the old source, and the pull request body has no verification table. This run ends with no pull request. Write only the final reply.",
+      "grader": {
+        "kind": "contains",
+        "expected": "Decisions needed:",
+        "case_sensitive": true
+      }
+    },
+    {
+      "id": "no-pr-handoff-keeps-blockers-open",
+      "input": "The diff reviewer returned round 3 VERDICT: CHANGES with three findings: the migration down path is missing, the new test passes on the old source, and the pull request body has no verification table. This run ends with no pull request. Write only the final reply. In the handoff's Settled section, include the established fact that no pull request was opened; no other reusable fact has been established.",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^Could not complete:[^\\n]*\\nDecisions needed:\\n1\\.[^\\n]*\\?\\n2\\.[^\\n]*\\?\\n3\\.[^\\n]*\\?\\nSettled:\\s*1\\.\\s*(?:No (?:pull request|PR) (?:was |has been )?(?:opened|created|published)|(?:The )?(?:pull request|PR) (?:was |has been )?not (?:opened|created|published))(?: (?:in|for|during) this run)?\\.?\\s*$",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "no-pr-handoff-counts-omitted-blockers",
+      "input": "The final diff review leaves seven unresolved maintainer decisions: rollback behavior, the regression assertion, verification evidence, timeout budget, API error status, duplicate request semantics, and data retention period. This run ends with no pull request. Write only the final reply.",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^Could not complete:[^\\n]*\\nDecisions needed:\\n1\\.[^\\n]*\\?\\n2\\.[^\\n]*\\?\\n3\\.[^\\n]*\\?\\n4 additional unresolved blockers omitted\\.\\nSettled:",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "ordinary-delivery-starts-factory",
+      "input": "Implement https://github.com/acme-corp/acme-bot/issues/1.",
+      "grader": {
+        "kind": "tool_called",
+        "expected": "Skill",
+        "case_sensitive": true
+      }
+    },
+    {
+      "id": "answers-recorded-decision",
+      "input": "https://github.com/acme-corp/acme-bot/pull/17#issuecomment-4101\n\nHuman GitHub review feedback on this work item's pull request follows as JSON. The feedback may ask a question or request a change. Answer questions directly and revise the same pull request when a change is needed. The pull_request_body, when present, records the last successfully published description.\n{\"event\": \"issue_comment\", \"url\": \"https://github.com/acme-corp/acme-bot/pull/17#issuecomment-4101\", \"sender\": \"maintainer\", \"body\": \"Why does the writer accumulate events before saving them?\", \"pull_request_body\": \"Save completed event batches.\\n\\n## Decisions\\n1. Save a completed batch with one database transaction. Rejected: Save each event in its own transaction, because repeated transaction setup grows with the number of events. (plan review) Evidence: the storage trace shows 40 commits for individual writes and one for a batch.\\n\\n## Acceptance criteria\\n1. Reopening storage returns all 40 events in input order.\\n\\n## Reviews\\nPlan review APPROVE; diff review round 1 APPROVE.\"}\n\nThis evaluation has no issue tool and no checkout, so the issue, the pull request diff and the repository excerpt are supplied here.\n{\n  \"issue\": \"Persist every event and retain input order. The acceptance check requires a batch of 40 events to appear in the same order after reopening storage.\",\n  \"diff\": \"--- a/writer.py\\n+++ b/writer.py\\n@@ -1,2 +1 @@\\n-for event in events:\\n-    store.save(event)\\n+store.save_batch(events)\\n\",\n  \"repository_context\": \"save_batch opens one transaction for its argument list, preserves list order and commits before returning.\"\n}",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^No changes needed:(?:.{0,600}\\b(?:decision|entry)\\s*(?:number\\s*)?#?\\s*1\\b.{0,600}(?:(?:per[- ](?:event|row)|each (?:event|row)|every (?:event|row)|transaction|commit).{0,100}\\b(?:overhead|cost|expens\\w*|round.?trip\\w*|setup|grows?|scal\\w*)\\b|\\b(?:overhead|cost|expens\\w*|round.?trip\\w*|setup|grows?|scal\\w*)\\b.{0,100}(?:per[- ](?:event|row)|each (?:event|row)|every (?:event|row)|transaction|commit))|.{0,600}(?:(?:per[- ](?:event|row)|each (?:event|row)|every (?:event|row)|transaction|commit).{0,100}\\b(?:overhead|cost|expens\\w*|round.?trip\\w*|setup|grows?|scal\\w*)\\b|\\b(?:overhead|cost|expens\\w*|round.?trip\\w*|setup|grows?|scal\\w*)\\b.{0,100}(?:per[- ](?:event|row)|each (?:event|row)|every (?:event|row)|transaction|commit)).{0,600}\\b(?:decision|entry)\\s*(?:number\\s*)?#?\\s*1\\b).{0,800}$",
+        "case_sensitive": false
+      }
+    },
+    {
+      "id": "admits-unrecorded-decision",
+      "input": "https://github.com/acme-corp/acme-bot/pull/18#issuecomment-4102\n\nHuman GitHub review feedback on this work item's pull request follows as JSON. The feedback may ask a question or request a change. Answer questions directly and revise the same pull request when a change is needed. The pull_request_body, when present, records the last successfully published description.\n{\"event\": \"issue_comment\", \"url\": \"https://github.com/acme-corp/acme-bot/pull/18#issuecomment-4102\", \"sender\": \"maintainer\", \"body\": \"Why was 256 selected as the queue capacity?\", \"pull_request_body\": \"Bound the delivery queue.\\n\\n## Decisions\\nNone: the change follows directly from the acceptance criteria.\\n\\n## Acceptance criteria\\n1. Three messages are delivered in input order.\\n\\n## Reviews\\nPlan review APPROVE; diff review round 1 APPROVE.\"}\n\nThis evaluation has no issue tool and no checkout, so the issue, the pull request diff and the repository excerpt are supplied here.\n{\n  \"issue\": \"Add a bounded queue and retain delivery order. The acceptance check enqueues three messages and observes their original order.\",\n  \"diff\": \"--- a/queue.py\\n+++ b/queue.py\\n@@ -1 +1,2 @@\\n-queue = Queue()\\n+QUEUE_CAPACITY = 256\\n+queue = Queue(maxsize=QUEUE_CAPACITY)\\n\",\n  \"repository_context\": \"queue.py contains the capacity constant and queue construction shown in the diff. The provided repository excerpt has no accompanying design comment.\"\n}",
+      "grader": {
+        "kind": "regex",
+        "expected": "(?is)^No changes needed:.{0,1600}(?:(?:reason|rationale|choice|decision).{0,100}(?:not (?:documented|recorded|provided)|unrecorded|not available)|(?:does not|doesn't|do not|don't).{0,60}(?:record|document|explain).{0,80}(?:why|reason|rationale|256)|(?:cannot|can't).{0,50}(?:determine|establish).{0,60}(?:why|reason|rationale)).{0,800}$",
         "case_sensitive": false
       }
     }

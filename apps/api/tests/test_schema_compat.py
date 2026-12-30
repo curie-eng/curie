@@ -59,7 +59,57 @@ CONTRACT = "0041"
 # channel and WorkItem reads carry the trigger label of 0105 (#4361).
 # The 0108 join requires both stable reply selectors (0106) and identity links (0107).
 # The join requires both start diagnostics (0123) and attachment catalogs (0130).
-APP_SCHEMA_MIN = "0131"
+# The API writes the twelve-hour execution deadlines only 0136 and 0140 admit (#5067).
+# @spec AGENT-ROLE-PERSISTENCE-V1-9: policy ORM reads require the 0133 column.
+# @spec HTTP-APPROVAL-CONTINUITY-5: approval ORM reads require the 0137 column.
+# @spec HTTP-INVOCATION-EXECUTION-21: Grid reports write the 0139 namespace kind.
+# Factory base transition ORM reads require the 0144 transition table.
+# The 0145 join requires both the stable deadline backport (0140) and 0144.
+# The UI evidence tables and deleted-issue cancellation meet at 0148.
+# @spec CONNECTOR-REQUESTER-1: agent ORM reads require the 0151 columns.
+# Approval ORM reads require the 0153 dynamic approval selection columns, and
+# dynamic approval answers require the 0156 answer gate. The factory Slack
+# progress loop reads the 0157 thread tables. GitHub host namespaces require
+# 0158; owner tuple reads require 0159; personal custody reads and the
+# enrollment_fenced cause require 0160; factory CI observations require the
+# 0163 table, cached facts and request delivery require the 0164 tables, and
+# Slack kickoff thread origin reads require 0166.
+# Owner coding profiles and tenant policies require 0165, which stays below
+# this floor. Intake notice storage requires 0168, which stays below this floor.
+# Requester selection columns require 0169, which stays below this floor.
+# Refusal posts require 0170, which stays below this floor.
+# Factory retry allowance columns require 0172, which stays below this floor.
+# Factory resource gate columns require 0174, which stays below this floor.
+# Publication recovery requests require 0175, which stays below this floor.
+# Operator retry records require 0176.
+# Enrollment inactive intake notices require 0177.
+# The factory Slack progress card requires 0178.
+# GitHub account link states and display labels require 0179.
+# Slack account display labels require 0180.
+# Guarded automatic retry dispatch times require 0182.
+# Grant notices require 0183.
+# Factory question rounds require 0184.
+# Learned memory rules require 0185.
+# The plain feedback cap requires 0186.
+# The triage schema removal, a contract revision, requires 0188, the floor.
+# Connector decision facts require the 0198 schema.
+# Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
+# Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
+# Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
+# Reading sealed execution input requires schema revision 0195.
+# Maintenance refusal settlement requires 0197.
+# The 0203 merge revision joins both chains.
+# Factory autonomy policy (ADR 0299) requires 0204.
+# Scheduled CI intake (ADR 0299) requires 0205.
+# Addressed factory question rounds require 0209.
+# Reply wire 1.5 opt-in reads require 0210.
+# HTTP answer policy versioning requires 0211.
+# Channel turn records require 0212.
+# Co-worker teams and work types (ADR 0307) require 0213 and 0214.
+# Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
+# The Linear tracker kind and text status comment ids require 0216.
+# Hosted connector state token generation (ADR 0311) requires 0217.
+APP_SCHEMA_MIN = "0217"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -92,6 +142,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
+    assert HEAD == "0217"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -99,8 +150,33 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     assert kinds["0102"] == KIND_EXPAND
     assert kinds["0070"] == KIND_CONTRACT
     assert kinds[REVIEW_SCHEMA_MIN] == KIND_CONTRACT
-    if HEAD != APP_SCHEMA_MIN:
-        assert kinds[HEAD] == KIND_EXPAND
+    assert kinds["0162"] == KIND_EXPAND
+    assert kinds["0163"] == KIND_EXPAND
+    assert kinds["0164"] == KIND_EXPAND
+    assert kinds["0165"] == KIND_EXPAND
+    assert kinds["0166"] == KIND_EXPAND
+    assert kinds["0167"] == KIND_EXPAND
+    assert kinds["0168"] == KIND_EXPAND
+    assert kinds["0169"] == KIND_EXPAND
+    assert kinds["0170"] == KIND_EXPAND
+    assert kinds["0171"] == KIND_EXPAND
+    assert kinds["0172"] == KIND_EXPAND
+    assert kinds["0173"] == KIND_EXPAND
+    assert kinds["0174"] == KIND_EXPAND
+    assert kinds["0175"] == KIND_EXPAND
+    assert kinds["0176"] == KIND_EXPAND
+    assert kinds["0177"] == KIND_EXPAND
+    assert kinds["0178"] == KIND_EXPAND
+    assert kinds["0179"] == KIND_EXPAND
+    assert kinds["0180"] == KIND_EXPAND
+    assert kinds["0182"] == KIND_EXPAND
+    assert kinds["0183"] == KIND_EXPAND
+    assert kinds["0184"] == KIND_EXPAND
+    assert kinds["0185"] == KIND_EXPAND
+    assert kinds["0186"] == KIND_EXPAND
+    assert kinds["0188"] == KIND_CONTRACT
+    assert kinds["0189"] == KIND_EXPAND
+    assert kinds["0191"] == KIND_EXPAND
     assert kinds[PREV] == KIND_EXPAND
     assert kinds["0016"] == KIND_IRREVERSIBLE
 
@@ -152,6 +228,82 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0123",
             "0130",
             "0131",
+            "0136",
+            "0132",
+            "0133",
+            "0137",
+            "0138",
+            "0139",
+            "0140",
+            "0141",
+            "0143",
+            "0144",
+            "0145",
+            "0146",
+            "0147",
+            "0148",
+            "0149",
+            "0151",
+            "0152",
+            "0153",
+            "0154",
+            "0156",
+            "0157",
+            "0158",
+            "0159",
+            "0160",
+            "0162",
+            "0163",
+            "0164",
+            "0165",
+            "0166",
+            "0167",
+            "0168",
+            "0169",
+            "0170",
+            "0171",
+            "0172",
+            "0173",
+            "0174",
+            "0175",
+            "0176",
+            "0177",
+            "0178",
+            "0179",
+            "0180",
+            "0182",
+            "0183",
+            "0184",
+            "0185",
+            "0186",
+            "0188",
+            "0189",
+            "0196",
+            "0191",
+            "0194",
+            "0195",
+            "0193",
+            "0197",
+            "0198",
+            "0199",
+            "0200",
+            "0201",
+            "0202",
+            "0203",
+            "0204",
+            "0205",
+            "0206",
+            "0207",
+            "0208",
+            "0209",
+            "0210",
+            "0211",
+            "0212",
+            "0213",
+            "0214",
+            "0215",
+            "0216",
+            "0217",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -174,8 +326,84 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0123",
             "0130",
             "0131",
+            "0136",
+            "0132",
+            "0133",
+            "0137",
+            "0138",
+            "0139",
+            "0140",
+            "0141",
+            "0143",
+            "0144",
+            "0145",
+            "0146",
+            "0147",
+            "0148",
+            "0149",
+            "0151",
+            "0152",
+            "0153",
+            "0154",
+            "0156",
+            "0157",
+            "0158",
+            "0159",
+            "0160",
+            "0162",
+            "0163",
+            "0164",
+            "0165",
+            "0166",
+            "0167",
+            "0168",
+            "0169",
+            "0170",
+            "0171",
+            "0172",
+            "0173",
+            "0174",
+            "0175",
+            "0176",
+            "0177",
+            "0178",
+            "0179",
+            "0180",
+            "0182",
+            "0183",
+            "0184",
+            "0185",
+            "0186",
+            "0188",
+            "0189",
+            "0196",
+            "0191",
+            "0194",
+            "0195",
+            "0193",
+            "0197",
+            "0198",
+            "0199",
+            "0200",
+            "0201",
+            "0202",
+            "0203",
+            "0204",
+            "0205",
+            "0206",
+            "0207",
+            "0208",
+            "0209",
+            "0210",
+            "0211",
+            "0212",
+            "0213",
+            "0214",
+            "0215",
+            "0216",
+            "0217",
         }
-    assert current_revision() == "0131"
+    assert current_revision() == "0217"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -190,8 +418,21 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
         ("execution_requests", "owner_lost_retry"),
         ("execution_requests", "start_deferrals"),
         ("factory_terminal_notices", "sync_owner"),
+        ("work_items", "base_resolved_request_id"),
+        ("work_items", "readmit_base_settle_until"),
+        ("work_items", "base_selection_fingerprint"),
+        ("work_items", "base_requested_branch"),
+        ("work_items", "base_requested_source"),
+        ("execution_requests", "base_settle_until"),
+        ("factory_base_transitions", "ci_request_id"),
         ("remediation_nominations", "execution_code"),
         ("remediation_nominations", "approval_reason"),
+        ("publication_ui_evidence", "status"),
+        ("publication_ui_evidence", "candidate_tree"),
+        ("publication_ui_evidence_images", "content"),
+        ("publication_ui_evidence_images", "sha256"),
+        ("publication_lineage_ui_evidence", "ref_commit_sha"),
+        ("publication_lineage_ui_evidence", "comment_revision"),
     } <= columns
 
 
@@ -258,9 +499,124 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # The directory and connect ORM requires the new identity tables/columns.
     # Migration expand compatibility for older images does not mean this image
     # can serve an older database.
-    for revision in sorted(known - {"0131"}):
+    # Factory base transition reads require the 0144 table, and the 0145 join
+    # also requires the stable deadline backport (0140). The 0148 join
+    # includes UI evidence and deleted-issue cancellation.
+    # 0149 stores webhook provenance and a wake-key generation. Agent ORM
+    # reads require the 0151 connector requester identity columns, and
+    # Approval ORM reads require the 0153 approval selection columns, and
+    # dynamic approval answers require the 0156 answer gate. Factory Slack
+    # progress reads the 0157 tables. GitHub host namespaces require 0158,
+    # execution owner reads require 0159, personal custody reads and
+    # enrollment fences require 0160, factory CI observations require the 0163
+    # table, cached facts and request delivery require the 0164 tables, and
+    # Slack kickoff thread origin reads require 0166.
+    # Owner coding profiles and tenant policies require 0165, which stays below
+    # this floor. Intake notice storage requires 0168, which stays below this
+    # floor. Requester selection columns require 0169, which stays below this
+    # floor. Refusal posts require 0170, which stays below this floor.
+    # Factory retry allowance columns require 0172, which stays below this
+    # floor. Factory resource gate columns require 0174, which stays below this
+    # floor. Publication recovery requests require 0175, which stays below this
+    # floor. Operator retry records require 0176.
+    # Enrollment inactive intake notices require 0177.
+    # The factory Slack progress card requires 0178.
+    # GitHub account link states and display labels require 0179.
+    # Slack account display labels require 0180.
+    # Guarded automatic retry dispatch times require 0182.
+    # Grant notices require 0183.
+    # Factory question rounds require 0184.
+    # Learned memory rules require 0185.
+    # The plain feedback cap requires 0186.
+    # The triage schema removal, a contract revision, requires 0188, the floor.
+    # Connector decision facts require the 0198 schema.
+    # Hosted connector registrations (ADR 0297 Run 2a) require the 0199 schema.
+    # Hosted connector peer configuration (ADR 0297 Run 6) requires the 0201 schema.
+    # Source-ticket provenance (ADR 0297 Run 5) requires the 0202 schema.
+    # Reading sealed execution input requires schema revision 0195.
+    # Maintenance refusal settlement requires 0197.
+    # The 0203 merge revision joins both chains.
+    # Factory autonomy policy (ADR 0299) requires 0204.
+    # Scheduled CI intake (ADR 0299) requires 0205.
+    # Addressed factory question rounds require 0209.
+    # Reply wire 1.5 opt-in reads require 0210.
+    # HTTP answer policy versioning requires 0211.
+    # Channel turn records require 0212.
+    # Co-worker teams and work types (ADR 0307) require 0213 and 0214.
+    # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
+    # The Linear tracker kind and text status comment ids require 0216.
+    # Hosted connector state token generation (ADR 0311) requires 0217.
+    for revision in sorted(known - {"0217"}):
         assert can_serve(revision, window, known) is False
-    assert can_serve("0131", window, known) is True
+    assert can_serve("0140", window, known) is False
+    assert can_serve("0141", window, known) is False
+    assert can_serve("0143", window, known) is False
+    assert can_serve("0144", window, known) is False
+    assert can_serve("0145", window, known) is False
+    assert can_serve("0146", window, known) is False
+    assert can_serve("0147", window, known) is False
+    assert can_serve("0148", window, known) is False
+    assert can_serve("0149", window, known) is False
+    assert can_serve("0151", window, known) is False
+    assert can_serve("0152", window, known) is False
+    assert can_serve("0153", window, known) is False
+    assert can_serve("0154", window, known) is False
+    assert can_serve("0156", window, known) is False
+    assert can_serve("0157", window, known) is False
+    assert can_serve("0158", window, known) is False
+    assert can_serve("0159", window, known) is False
+    assert can_serve("0160", window, known) is False
+    assert can_serve("0162", window, known) is False
+    assert can_serve("0163", window, known) is False
+    assert can_serve("0164", window, known) is False
+    assert can_serve("0165", window, known) is False
+    assert can_serve("0166", window, known) is False
+    assert can_serve("0167", window, known) is False
+    assert can_serve("0168", window, known) is False
+    assert can_serve("0169", window, known) is False
+    assert can_serve("0170", window, known) is False
+    assert can_serve("0171", window, known) is False
+    assert can_serve("0172", window, known) is False
+    assert can_serve("0173", window, known) is False
+    assert can_serve("0174", window, known) is False
+    assert can_serve("0175", window, known) is False
+    assert can_serve("0176", window, known) is False
+    assert can_serve("0177", window, known) is False
+    assert can_serve("0178", window, known) is False
+    assert can_serve("0179", window, known) is False
+    assert can_serve("0180", window, known) is False
+    assert can_serve("0182", window, known) is False
+    assert can_serve("0183", window, known) is False
+    assert can_serve("0184", window, known) is False
+    assert can_serve("0185", window, known) is False
+    assert can_serve("0186", window, known) is False
+    assert can_serve("0188", window, known) is False
+    assert can_serve("0189", window, known) is False
+    assert can_serve("0196", window, known) is False
+    assert can_serve("0191", window, known) is False
+    assert can_serve("0194", window, known) is False
+    assert can_serve("0195", window, known) is False
+    assert can_serve("0193", window, known) is False
+    assert can_serve("0197", window, known) is False
+    assert can_serve("0198", window, known) is False
+    assert can_serve("0199", window, known) is False
+    assert can_serve("0200", window, known) is False
+    assert can_serve("0201", window, known) is False
+    assert can_serve("0202", window, known) is False
+    assert can_serve("0203", window, known) is False
+    assert can_serve("0204", window, known) is False
+    assert can_serve("0205", window, known) is False
+    assert can_serve("0206", window, known) is False
+    assert can_serve("0208", window, known) is False
+    assert can_serve("0209", window, known) is False
+    assert can_serve("0210", window, known) is False
+    assert can_serve("0211", window, known) is False
+    assert can_serve("0212", window, known) is False
+    assert can_serve("0213", window, known) is False
+    assert can_serve("0214", window, known) is False
+    assert can_serve("0215", window, known) is False
+    assert can_serve("0216", window, known) is False
+    assert can_serve("0217", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:
@@ -761,10 +1117,11 @@ def _capture_pause_client(
     return tasks
 
 
-async def _repoint_pause_client(client: AsyncRedis, port: int) -> None:
+async def _repoint_pause_client(client: AsyncRedis, host: str, port: int) -> None:
     # The installed redis-py pool reset clears cached connections after disconnect.
     # Source: https://redis.readthedocs.io/en/stable/_modules/redis/asyncio/connection.html
     await client.connection_pool.disconnect()
+    client.connection_pool.connection_kwargs["host"] = host
     client.connection_pool.connection_kwargs["port"] = port
     client.connection_pool.reset()
 
@@ -986,12 +1343,13 @@ def test_initial_real_valkey_connection_failure_never_grants_permission_to_probe
 
         def from_url(cls: type[AsyncRedis], url: str, **kwargs: Any) -> AsyncRedis:
             client = original_factory(url, **kwargs)
+            client.connection_pool.connection_kwargs["host"] = unreachable.getsockname()[0]
             client.connection_pool.connection_kwargs["port"] = unreachable.getsockname()[1]
 
             async def restore() -> None:
                 nonlocal recovered
                 await asyncio.sleep(0.05)
-                await _repoint_pause_client(client, VALKEY_PORT)
+                await _repoint_pause_client(client, VALKEY_HOST, VALKEY_PORT)
                 recovered = True
 
             if recover:
@@ -1040,15 +1398,15 @@ def test_real_valkey_transport_failure_respects_the_last_confirmation_deadline(
                 await asyncio.sleep(0.01)
             if mode == "stall":
                 client.connection_pool.connection_kwargs["socket_timeout"] = 15
-            await _repoint_pause_client(client, outage.getsockname()[1])
+            await _repoint_pause_client(client, *outage.getsockname())
             interrupted = True
             if mode == "recover":
                 await renewals["transport_failed"].wait()
                 await asyncio.sleep(_PAUSE_TEST_INTERVAL_S / 10)
-                await _repoint_pause_client(client, VALKEY_PORT)
+                await _repoint_pause_client(client, VALKEY_HOST, VALKEY_PORT)
             elif mode == "late_recover":
                 await renewals["deadline_expired"].wait()
-                await _repoint_pause_client(client, VALKEY_PORT)
+                await _repoint_pause_client(client, VALKEY_HOST, VALKEY_PORT)
 
         tasks = _capture_pause_client(monkeypatch, interrupt)
         assert schema_compat.main(["upgrade"]) == (0 if mode == "recover" else 1)
@@ -1135,3 +1493,414 @@ def test_moved_postgres_wait_extracts_ssl_without_forwarding_it_as_a_server_sett
         assert kwargs == {"timeout": 2, "ssl": "disable"}
     finally:
         get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("deleted_rows", [False, True])
+def test_deleted_issue_migration_refuses_to_discard_cancellation_records(
+    isolated_migration_db: IsolatedMigrationDb, deleted_rows: bool
+) -> None:
+    isolated_migration_db.at("0145")
+    original_shape = sql_rows(
+        "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+        "WHERE conrelid = 'curie.execution_requests'::regclass "
+        "AND conname = 'execution_requests_state_shape_ck'"
+    )
+    command.upgrade(alembic_config(), "0147")
+    if deleted_rows:
+
+        agent_id, item_id, request_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+        _exec(
+            "INSERT INTO curie.agents (id, name) VALUES (:id, 'acme-deleted-issue')",
+            {"id": agent_id},
+        )
+        _exec(
+            "INSERT INTO curie.work_items (id, tracker_kind, tracker_host, tracker_scope_id, "
+            "tracker_issue_id, code_host_kind, code_host_host, repository_project_id, "
+            "code_host_installation_id, agent_id, repository_path, conversation_id) "
+            "VALUES (:id, 'github', 'github.com', '101', '2573', 'github', 'github.com', "
+            "'101', 202, :agent, 'acme-corp/acme-bot', 'acme-deleted-issue')",
+            {"id": item_id, "agent": agent_id},
+        )
+        _exec(
+            "INSERT INTO curie.execution_requests "
+            "(id, work_item_id, sequence, status, wait_deadline, terminal_at, terminal_cause) "
+            "VALUES (:id, :item, 1, 'cancelled', clock_timestamp() + interval '1 hour', "
+            "clock_timestamp(), 'issue_deleted')",
+            {"id": request_id, "item": item_id},
+        )
+        assert sql_rows(
+            "SELECT terminal_cause FROM curie.execution_requests WHERE id = :id",
+            {"id": request_id},
+        ) == [("issue_deleted",)]
+        with pytest.raises(RuntimeError, match="cannot downgrade"):
+            command.downgrade(alembic_config(), "0145")
+        assert current_revision() == "0147"
+    else:
+        command.downgrade(alembic_config(), "0145")
+        assert current_revision() == "0145"
+        assert (
+            sql_rows(
+                "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = 'curie.execution_requests'::regclass "
+                "AND conname = 'execution_requests_state_shape_ck'"
+            )
+            == original_shape
+        )
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_deleted_issue_migration_refuses_an_unrecognized_state_shape(
+    isolated_migration_db: IsolatedMigrationDb, missing: bool
+) -> None:
+    isolated_migration_db.at("0145")
+    _exec("ALTER TABLE curie.execution_requests DROP CONSTRAINT execution_requests_state_shape_ck")
+    if not missing:
+        _exec(
+            "ALTER TABLE curie.execution_requests "
+            "ADD CONSTRAINT execution_requests_state_shape_ck CHECK (true)"
+        )
+    with pytest.raises(RuntimeError, match="state shape"):
+        command.upgrade(alembic_config(), "0147")
+    assert current_revision() == "0145"
+
+
+def test_upgrade_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused(
+    isolated_migration_db: IsolatedMigrationDb,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, 'acme-upgrade-phase1')",
+        {"id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-upgrade')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 3, 4)",
+        {"id": agent_id},
+    )
+    calls: list[str] = []
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def observe_phase1(sessions: Any) -> Phase1Result:
+        calls.append("called")
+        return await real_phase1(sessions)
+
+    monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", observe_phase1)
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    assert len(calls) == 1
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "applied"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    assert sql_rows(
+        "SELECT t.default_autonomy_level, t.policy_version, t.legacy_policy_version, "
+        "t.seeded_selected_work_type_id IS NOT NULL, t.seeded_ci_work_type_id IS NOT NULL "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    ) == [(3, 4, 4, True, True)]
+
+    # Simulate a crash between DDL and Phase 1: DB is already_at_head with no marker.
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert len(calls) == 2
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    # Refused upgrade must not invoke Phase 1.
+    calls.clear()
+    _pause_probe(isolated_migration_db, tmp_path, monkeypatch, kind=KIND_CONTRACT)
+    assert schema_compat.main(["upgrade"]) == 2
+    assert calls == []
+
+
+def test_upgrade_with_pause_runs_phase1_on_applied_and_already_at_head_and_skips_on_refused(
+    isolated_migration_db: IsolatedMigrationDb,
+    pause_config: dict[str, str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey: Redis,
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    key = pause_config["authoritative"]
+    valkey.set(key, '{"revision":17}', px=30_000)
+
+    calls: list[str] = []
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def observe_phase1(sessions: Any) -> Phase1Result:
+        calls.append("called")
+        return await real_phase1(sessions)
+
+    monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", observe_phase1)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    assert len(calls) == 1
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    assert len(calls) == 2
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+
+    calls.clear()
+    _pause_probe(isolated_migration_db, tmp_path, monkeypatch, kind=KIND_CONTRACT)
+    assert schema_compat.main(["upgrade"]) == 2
+    assert calls == []
+
+
+@pytest.mark.parametrize("with_pause", [False, True])
+def test_upgrade_phase1_failure_redacts_output_exits_one_and_recovers_on_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    valkey: Redis,
+    capsys: pytest.CaptureFixture[str],
+    with_pause: bool,
+) -> None:
+    from curie_api import coworker_backfill
+    from curie_api.coworker_backfill import Phase1Result
+
+    isolated_migration_db.at(HEAD)
+    prefix = f"test:phase1-fail:{uuid.uuid4().hex}"
+    auth_key = f"{prefix}:upgrade:quiesce:acme-test"
+    if with_pause:
+        monkeypatch.delenv("VALKEY_URL", raising=False)
+        for name, value in {
+            "VALKEY_HOST": VALKEY_HOST,
+            "VALKEY_PORT": str(VALKEY_PORT),
+            "VALKEY_PASSWORD": VALKEY_PW,
+            "VALKEY_TLS": "false",
+            "CURIE_INSTALLATION_ID": "acme-test",
+            "CURIE_UPGRADE_REVISION": "17",
+            "CURIE_UPGRADE_LEGACY_QUIESCE": "false",
+            "KEY_PREFIX": prefix,
+        }.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.setattr(schema_compat, "PAUSE_LEASE_S", _PAUSE_TEST_LEASE_S)
+        monkeypatch.setattr(schema_compat, "PAUSE_RENEW_INTERVAL_S", _PAUSE_TEST_INTERVAL_S)
+        get_settings.cache_clear()
+        valkey.set(auth_key, '{"revision":17}', px=30_000)
+    else:
+        for name in schema_compat._PAUSE_ENV:
+            monkeypatch.delenv(name, raising=False)
+
+    real_phase1 = coworker_backfill.backfill_agents_phase1
+
+    async def failing_phase1(_sessions: Any) -> Phase1Result:
+        raise RuntimeError("postgresql+asyncpg://curie:EXAMPLE_NOT_A_SECRET@db/curie")
+
+    try:
+        monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", failing_phase1)
+        assert schema_compat.main(["upgrade"]) == 1
+        captured = capsys.readouterr()
+        assert json.loads(captured.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+        err_lines = [line for line in captured.err.splitlines() if "Phase 1" in line]
+        assert len(err_lines) == 1
+        assert "RuntimeError" in err_lines[0]
+        assert "EXAMPLE_NOT_A_SECRET" not in captured.out + captured.err
+        assert "postgresql" not in captured.out + captured.err
+
+        monkeypatch.setattr(coworker_backfill, "backfill_agents_phase1", real_phase1)
+        assert schema_compat.main(["upgrade"]) == 0
+        assert sql_rows(
+            "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+        ) == [(True,)]
+    finally:
+        if with_pause:
+            valkey.delete(auth_key)
+            get_settings.cache_clear()
+
+
+@pytest.mark.parametrize("locked_table", ["agent", "policy"])
+def test_upgrade_phase1_lock_timeout_fails_redacted_and_recovers_on_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    locked_table: str,
+) -> None:
+    assert schema_compat.PHASE1_BACKFILL_LOCK_TIMEOUT_MS == 15_000
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, 'acme-lock-timeout')",
+        {"id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-lock-timeout')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 2, 3)",
+        {"id": agent_id},
+    )
+
+    monkeypatch.setattr(schema_compat, "PHASE1_BACKFILL_LOCK_TIMEOUT_MS", 200)
+    lock_sql = (
+        "SELECT 1 FROM curie.agents WHERE id = :id FOR UPDATE"
+        if locked_table == "agent"
+        else "SELECT 1 FROM curie.factory_autonomy_policies WHERE agent_id = :id FOR UPDATE"
+    )
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+    holder_errors: list[BaseException] = []
+    database_url = get_settings().database_url
+
+    def hold_row_lock() -> None:
+        async def run() -> None:
+            engine = create_async_engine(database_url, pool_size=1, max_overflow=0)
+            try:
+                async with engine.begin() as conn:
+                    await conn.execute(text(lock_sql), {"id": agent_id})
+                    lock_acquired.set()
+                    await asyncio.to_thread(release_lock.wait, 15.0)
+            finally:
+                await engine.dispose()
+
+        try:
+            asyncio.run(run())
+        except BaseException as exc:  # noqa: BLE001
+            holder_errors.append(exc)
+            lock_acquired.set()
+
+    holder = threading.Thread(target=hold_row_lock, daemon=True)
+    holder.start()
+    try:
+        assert lock_acquired.wait(timeout=10.0)
+        assert holder_errors == []
+
+        started = time.monotonic()
+        exit_code = schema_compat.main(["upgrade"])
+        elapsed = time.monotonic() - started
+        assert exit_code == 1
+        assert elapsed < 5.0
+        captured = capsys.readouterr()
+        assert json.loads(captured.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+        err_lines = [line for line in captured.err.splitlines() if "Phase 1" in line]
+        assert len(err_lines) == 1
+        assert "DBAPIError" in err_lines[0]
+        assert "lock timeout" not in (captured.out + captured.err).lower()
+        assert "postgresql" not in captured.out + captured.err
+        assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(0,)]
+        assert sql_rows(
+            "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+        ) in ([], [(False,)])
+    finally:
+        release_lock.set()
+        holder.join(timeout=10.0)
+    assert holder_errors == []
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    assert sql_rows(
+        "SELECT t.default_autonomy_level, t.policy_version "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    ) == [(2, 3)]
+
+
+def test_upgrade_phase1_handles_121_char_agent_name_and_clean_retry(
+    isolated_migration_db: IsolatedMigrationDb,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for name in schema_compat._PAUSE_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+    isolated_migration_db.at(HEAD)
+    command.downgrade(alembic_config(), "0212")
+
+    long_name = "acme-" + ("a" * 116)
+    assert len(long_name) == 121
+    agent_id = uuid.uuid4()
+    _exec(
+        "INSERT INTO curie.agents (id, name) VALUES (:id, :name)",
+        {"id": agent_id, "name": long_name},
+    )
+    _exec(
+        "INSERT INTO curie.agent_channels (id, agent_id, kind, address) "
+        "VALUES (:cid, :id, 'github', 'acme-corp/acme-long-name')",
+        {"cid": uuid.uuid4(), "id": agent_id},
+    )
+    _exec(
+        "INSERT INTO curie.factory_autonomy_policies (agent_id, default_level, version) "
+        "VALUES (:id, 2, 1)",
+        {"id": agent_id},
+    )
+
+    assert schema_compat.main(["upgrade"]) == 0
+    assert current_revision() == HEAD
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "applied"
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]
+    rows = sql_rows(
+        "SELECT t.name, t.seeded_selected_work_type_id IS NOT NULL, "
+        "t.seeded_ci_work_type_id IS NOT NULL "
+        "FROM curie.coworker_teams t "
+        "JOIN curie.coworker_team_members m ON m.team_id = t.id "
+        "WHERE m.agent_id = :id",
+        {"id": agent_id},
+    )
+    assert len(rows) == 1
+    team_name, has_selected, has_ci = rows[0]
+    assert isinstance(team_name, str)
+    assert 1 <= len(team_name) <= 120
+    assert team_name == long_name[:120]
+    assert has_selected is True
+    assert has_ci is True
+
+    # Retry at head is a clean idempotent no-op, including after a cleared marker.
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+
+    _exec("DELETE FROM curie.coworker_team_backfill_state")
+    assert schema_compat.main(["upgrade"]) == 0
+    out = capsys.readouterr()
+    assert json.loads(out.out.strip().splitlines()[-1])["outcome"] == "already_at_head"
+    assert sql_rows("SELECT count(*) FROM curie.coworker_teams") == [(1,)]
+    assert sql_rows(
+        "SELECT phase1_completed_at IS NOT NULL FROM curie.coworker_team_backfill_state"
+    ) == [(True,)]

@@ -15,7 +15,7 @@ the plugin root the runner sees matches the root the API validated on upload.
 
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from aci_protocol.s3 import build_s3_client
@@ -57,15 +57,21 @@ class BundleStore:
     env names line up; a second backend is a drop-in ``BundleReader``.
     """
 
-    def __init__(self, config: WorkerConfig) -> None:
+    def __init__(self, config: WorkerConfig, *, client: S3Client | None = None) -> None:
         self._bucket = config.bundle_bucket
         # The one shared path-style construction (#501), also used by the API's
         # write path, so reader and writer cannot drift on addressing/creds.
-        self._client: S3Client = build_s3_client(
-            endpoint_url=config.s3_endpoint_url,
-            access_key=config.s3_access_key,
-            secret_key=config.s3_secret_key,
-            region=config.s3_region,
+        # Callers wiring multiple subsystems in one worker process pass a shared
+        # client so botocore's service model and connection pool are allocated once.
+        self._client: S3Client = (
+            client
+            if client is not None
+            else build_s3_client(
+                endpoint_url=config.s3_endpoint_url,
+                access_key=config.s3_access_key,
+                secret_key=config.s3_secret_key,
+                region=config.s3_region,
+            )
         )
 
     def get(self, key: str) -> bytes:
@@ -90,6 +96,37 @@ class BundleStore:
                 ExpiresIn=expires_seconds,
             )
         )
+
+
+def _resolve_bundle_path(bucket_root: Path, key: str) -> Path:
+    """Resolve an immutable bundle key safely beneath ``bucket_root``."""
+    if not key or key.startswith("/") or "\\" in key or "\x00" in key:
+        raise ValueError(f"invalid bundle key: {key!r}")
+    rel = PurePosixPath(key)
+    if any(part in ("", ".", "..") for part in rel.parts):
+        raise ValueError(f"invalid bundle key: {key!r}")
+    resolved_root = bucket_root.resolve()
+    resolved_target = (resolved_root / rel).resolve()
+    if resolved_target == resolved_root or not resolved_target.is_relative_to(resolved_root):
+        raise ValueError(f"bundle key escapes storage root: {key!r}")
+    return resolved_target
+
+
+class LocalFilesystemBundleReader:
+    """Local filesystem backing for the worker's ``BundleReader`` slice."""
+
+    def __init__(self, root: str | Path, bucket: str) -> None:
+        self._bucket_root = Path(root).resolve() / bucket
+
+    def get(self, key: str) -> bytes:
+        return _resolve_bundle_path(self._bucket_root, key).read_bytes()
+
+
+def build_bundle_reader(config: WorkerConfig, *, client: S3Client | None = None) -> BundleReader:
+    """Construct the configured ``BundleReader`` implementation."""
+    if config.object_store == "filesystem":
+        return LocalFilesystemBundleReader(config.object_store_path, config.bundle_bucket)
+    return BundleStore(config, client=client)
 
 
 def extract_bundle(

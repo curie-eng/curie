@@ -38,7 +38,7 @@ unchanged.
 
 For the wired proof, start a task-owned full backing stack and the candidate API
 with its schema applied. Follow the repository's
-[concurrent verification instructions](../../AGENTS.md#concurrent-local-verification)
+[concurrent verification instructions](../../docs/local-verification.md#concurrent-local-verification)
 for isolated ports, endpoints, and cleanup. Export `CURIE_API_TARGET` for that API,
 an unused loopback `PW_PORT`, and `CURIE_API_KEY` matching the API's `API_KEY`
 setting. The platform key is used only by the Node harness to mint a login code;
@@ -56,8 +56,7 @@ platform key values. It verifies the session cookie and requires successful
 protected API calls. The login exchange must post only the code and return only
 identity and expiry fields. An unauthenticated request from the fresh Playwright
 context through the preview's `/api/agents` proxy must receive 401. It uses the
-real API without route interception and does not need the existing wiring spec's
-OTLP trace seed.
+real API without route interception.
 
 Verify the assertions with a local negative control: temporarily reintroduce a
 platform-key query path, rebuild, and run the same proof. The run must fail on a
@@ -68,10 +67,11 @@ proof specs pass before retaining the change.
 
 Build from the repository root with `docker build -f apps/ui/Dockerfile .`.
 The build stage retains the repository-relative paths of the generated ACI types
-and `tests/vectors/user-action-wording.json`. TypeScript checks the action wording
-tests against that shared vector during `pnpm build`, so the container context
-must include the same vector as a checkout build. Admit only that vector from the
-root tests directory; other test fixtures stay outside the UI build context.
+and the shared vectors `tests/vectors/user-action-wording.json` and
+`tests/vectors/personal-enrollment-token.json`. TypeScript checks the unit tests
+against those vectors during `pnpm build`, so the container context must include
+the same vectors as a checkout build. Admit only those vectors from the root tests
+directory; other test fixtures stay outside the UI build context.
 
 ## Structure
 
@@ -86,15 +86,14 @@ root tests directory; other test fixtures stay outside the UI build context.
   modal (`modals/`).
 - `src/views/` — the wired views: `wired/*` (Overview, Agents, AgentDetail,
   Versions, Evals, and the `ComingSoon`/stub views in `WiredStubs.tsx`), `Observability.tsx`
-  and its `obs/*` panels (RealTraces, RealMetrics, RealLogs, RealCost,
-  RealApprovals, RealMemory).
+  (the sidebar's Approvals page) and its `obs/*` panels (RealCost, RealApprovals), and `wired/WiredMemoryPage.tsx` (the left navigation Memory page).
 - `e2e/` — Playwright specs. `design-review/` — committed side-by-side fidelity
   screenshots (impl vs the design canon).
 
 ## Backend wiring
 
 Every view is backed by the live API. Surfaces without a backend yet render an
-honest `ComingSoon` stub (Usage, Settings).
+honest `ComingSoon` stub (the Workspace section of Settings).
 
 **Wired (real API):**
 - Create agent + Deploy: the create-agent modal POSTs `/agents` and
@@ -108,18 +107,7 @@ honest `ComingSoon` stub (Usage, Settings).
   patch). The declarative settings pack is schema-only today, so its declared
   knobs are shown read-only and round-tripped unchanged. Edits apply at the
   agent's next bind, not mid-turn.
-- Runs tab (Observability > Traces): reads `GET /langfuse/traces` and
-  `/langfuse/traces/{id}` through the proxy and renders the real span tree.
-- Metrics tab (Observability > Metrics): summary stat cards from
-  `GET /observability/metrics/summary` plus a selectable time-series chart from
-  `/observability/metrics/series` (metric x granularity). Langfuse-backed, five
-  metrics (runs, latency p95, tokens, cost, error rate). See the divergence note
-  below.
-- Logs tab (Observability > Logs): the runner-pod log viewer over
-  `GET /observability/runners/{namespace}/{pod}/logs`, with designed distinct
-  states for 503 (no cluster), 404 (pod not found), and 502 (other cluster
-  error).
-- Cost tab (Observability > Cost): agent-scoped (an agent selector, since
+- Cost tab (Approvals > Cost): agent-scoped (an agent selector, since
   the cost endpoints are per agent). Total spend + daily chart from
   `GET /agents/{id}/cost` (honest empty state when the series is all zero, e.g. a
   fresh agent); budget display + edit against `GET/PUT /agents/{id}/budget`
@@ -128,14 +116,16 @@ honest `ComingSoon` stub (Usage, Settings).
   an emergency stop with confirm-before-kill and an unmistakable red killed-state
   banner. The wired Cost view is per-agent panels rather than the fixture fleet
   table (the API is per agent).
-- Memory tab (Observability > Memory): agent-scoped (an agent selector, since
-  the memory endpoint is per agent). Lists an agent's learned memory with its
-  provenance (session + source traces) from `GET /agents/{id}/memory`, and lets
-  an operator correct an entry against `PUT /agents/{id}/memory/{index}` or remove
-  one with `DELETE /agents/{id}/memory/{index}`; edits/deletes take effect at the
-  agent's next session boot. Reuses the same `WiredAgentMemory` panel the agent
-  detail page consumes (the endpoint was already live and consumed there).
-- Approvals tab (Observability > Approvals): the operator visibility + resolve
+- Memory page (left navigation, after Factory): agent-scoped (an agent selector,
+  since the endpoints are per agent). Learned rules sub-tab: the proposed and
+  in force rules of one repository from `GET /agents/{id}/memory/rules`, with
+  Accept, Dismiss and Remove against `POST .../rules/{rule_id}/{accept,reject,remove}`
+  (each sends the rule's `version` as `expected_version`, then reloads), refusals
+  shown on the rule's card, and the order of authority. Facts sub-tab: the
+  `WiredAgentMemory` panel (`GET /agents/{id}/memory`, `PUT` and `DELETE /agents/{id}/memory/{index}`) that the
+  Observability Memory tab used to carry; edits/deletes take effect at the
+  agent's next session boot.
+- Approvals tab (Approvals > Approvals): the operator visibility + resolve
   surface for durable approvals (#867). Lists approvals (pending by default,
   with a status filter) from `GET /approvals`; a row opens a detail with the
   audit trail (`GET /approvals/{id}/audit`) and, for a pending record, drives
@@ -155,21 +145,17 @@ honest `ComingSoon` stub (Usage, Settings).
   assertion-era rows remain visibly unauthenticated. Read + resolve only -- it
   never creates approvals (that is the worker's job).
 
-**Metrics divergence (deliberate).** The design canon's Metrics tab is a
-Prometheus/PromQL surface (a `rate(...)` query bar, a request-rate hero, and
-p50/tool-calls/active-sessions panels). The real API is Langfuse aggregates over
-five metrics with no Prometheus, so the wired view keeps the card-grid +
-hero-chart layout but drops the PromQL bar (replaced by an honest `langfuse {...}`
-descriptor) and shows only the five API-backed metrics. The per-agent filter is a
-trace-name substring server-side, so it is presented as a plain "name contains"
-filter, not exact matching. Runs, latency p95 and error rate count agent runs
-only (traces named `curie-run:...`), so the platform's own request and
-background traces never show up as runs; tokens and cost sum every model call
-outside eval traces.
+**Not wired yet (honest stubs, no demo data):** the Workspace section of
+Settings renders a `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). It
+states plainly what is not wired yet rather than showing fictional data.
 
-**Not wired yet (honest stubs, no demo data):** Usage and Settings
-render a `ComingSoon` placeholder (`src/views/wired/WiredStubs.tsx`). These state
-plainly what is not wired yet rather than showing fictional data.
+**Settings paths.** The console has no router. Settings has two sections with paths:
+`/settings` (Workspace) and `/settings/claude-plan` (Claude plan, the frozen route other
+tickets link to). The store pushes the path when the section changes and restores it on
+`popstate` (`src/state/route.ts`). The Claude plan section (`WiredClaudePlan.tsx`) drives
+`GET`, `PUT` and `DELETE /personal-claude/enrollment` with the principal session; it holds
+the pasted token only in component state until the request settles and keeps it out of
+every cache, storage and log.
 
 **API access.** The console never holds the platform key (ADR-0083).
 - A login screen exchanges a code from `curie local console login` or
@@ -190,16 +176,15 @@ plainly what is not wired yet rather than showing fictional data.
   has no CORS middleware, so the browser must reach it same-origin.
 
 **Client layer.** `src/api/`: `client.ts` (typed calls + `BundleValidationError`,
-the observability calls `getMetricsSummary`/`getMetricSeries`/`getRunnerLogs`,
+the metrics call `getMetricsSummary`,
 and the cost calls `getCost`/`getBudget`/`putBudget`/`getKillState`/`killAgent`/
 `resumeAgent`/`getAgents`, and the behavior-packs calls
 `getBehaviorPacks`/`putBehaviorPacks`), `bundle.ts` (jszip packaging + the testable
-`bundleFileTree`), `hooks.ts` (`useTraces`/`useTrace`/`useMetricsSummary`/
-`useMetricSeries`/`useAgents`/`useCost`), `config.ts` (same-origin API prefix). Deploy
+`bundleFileTree`), `hooks.ts` (`useTraces`/`useMetricsSummary`/
+`useAgents`/`useCost`), `config.ts` (same-origin API prefix). Deploy
 failures flow through the store reducer actions `deployFailedValidation` /
-`deployFailed`. Observability lives in `src/views/obs/Real*.tsx`
-(`RealTraces`, `RealMetrics`, `RealLogs`, `RealCost`, `RealApprovals`),
-dispatched by tab in `Observability.tsx`.
+`deployFailed`. The Approvals page lives in `src/views/obs/Real*.tsx`
+(`RealCost`, `RealApprovals`), dispatched by tab in `Observability.tsx`.
 
 **Integration E2E (needs the live stack).** With the compose dev stack up and
 apps/api on 8000:
@@ -211,17 +196,23 @@ apps/api on 8000:
 PW_INTEGRATION=1 CURIE_API_TARGET=http://localhost:8000 pnpm exec playwright test --project=integration
 ```
 
-The integration spec (`e2e/integration/`) seeds a real OTLP (OpenTelemetry
-Protocol) trace (`seed_trace.py`, run via `uv run`), drives create -> Deploy -> verifies the
+Organization sign-in (`e2e/integration/console-principal-session.spec.ts`) is
+not started by a driver in this repo. The caller sets `PW_BASE_URL` to the
+console origin and four variables. `CURIE_OIDC_ISSUER_HOST` is the identity
+provider hostname in the authorize redirect. `CURIE_OIDC_ISSUER_MAP` is the
+Chromium host-resolver target, an address or an address and port.
+`CURIE_OIDC_TEST_EMAIL` is the password user, default `owner-a@example.com`.
+`CURIE_OIDC_TEST_PASSWORD` is that user's password, default the public fixture
+password. The redirect URI for the run is the console origin plus
+`/api/console/oidc/callback`.
+
+The integration spec (`e2e/integration/`) drives create -> Deploy -> verifies the
 version + stored bundle via the API, checks the malformed-skill.md validator
-error inline, and asserts the Runs list + span-tree drill-in. The default
+error inline. The default
 `pnpm exec playwright test` excludes it, so stackless CI stays green.
 
-The wired Metrics/Logs are covered in the **stackless** suite
-(`e2e/observability-wired.spec.ts`) by running the app in `?api=1` mode and
-stubbing the observability endpoints with real-shaped responses via Playwright
-route interception (200 metrics, 503 no-cluster logs, 200 logs) — no backend
-needed. Approvals are covered the same way (`e2e/approvals-wired.spec.ts`):
+The wired Approvals page is covered in the **stackless** suite (`e2e/approvals-wired.spec.ts`,
+and `e2e/cost-kill-wired.spec.ts` for the Cost tab and kill switch):
 stubbed `GET /approvals`/`/audit` and Console session exchange plus a
 `POST /resolve` interceptor asserting the immutable subject, cookie-authenticated
 decision/note payload, authenticated-versus-historical audit proof, and the 409
@@ -233,17 +224,16 @@ Config reference: `.env.example`.
 
 ## Wiring the rest
 
-- The remaining `ComingSoon` stubs (Usage, Settings) each bind to their
+- The remaining `ComingSoon` stub (Workspace settings) binds to its
   API endpoint once it exists; until then they must stay honest stubs, never
   demo data.
-- The Runs path renders the API's `ObservationNode` tree directly.
 
 ## Scope notes
 
 - Onboarding uses the classic create-agent modal (template picker + skill.md
   editor + Deploy), not the interview wizard (deferred).
-- The Observability Memory tab is wired to `GET/PUT/DELETE /agents/{id}/memory`
-  (#869), reusing the `WiredAgentMemory` panel from the agent detail page behind
+- The Memory page's Facts sub-tab is wired to `GET /agents/{id}/memory` and
+  `PUT`/`DELETE /agents/{id}/memory/{index}` (#869), reusing the `WiredAgentMemory` panel from the agent detail page behind
   an agent selector. The ACI (Agent Container Interface) `memory_ref` seam
   stays in the contract.
 

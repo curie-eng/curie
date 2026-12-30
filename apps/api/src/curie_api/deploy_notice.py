@@ -142,10 +142,10 @@ class DeployNoticeQueue:
             # Rejected after the push resolved its target: that agent alone.
             # One repository builds several agents (ADR-0091), and a sibling's
             # channel can be a different audience.
-            agent = await crud_agents.get_agent(session, result.agent_id)
+            agent = await crud_agents.get_agent(session, result.agent_id, tenant_id=None)
             agents = [agent] if agent is not None else []
         elif result.status == "rejected":
-            agents = await crud_agents.get_agents_by_repo(session, full_name)
+            agents = await crud_agents.get_agents_by_repo(session, full_name, tenant_id=None)
             if not agents and any(
                 error.get("code") == "git.repository_case_mismatch"
                 for error in (result.errors or [])
@@ -156,7 +156,7 @@ class DeployNoticeQueue:
                 return 0
             if not await _changes_the_active_version(session, result):
                 return 0
-            agent = await crud_agents.get_agent(session, result.agent_id)
+            agent = await crud_agents.get_agent(session, result.agent_id, tenant_id=None)
             agents = [agent] if agent is not None else []
 
         environment = result.environment or environment_for_ref(ref, settings)

@@ -6,14 +6,23 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from aci_protocol.turn import DEFAULT_IDENTITY, SLACK_KIND, route_identity
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from curie_api.schemas.channels import BUILTIN_CLUSTER_MESSAGE_ADAPTER
 from curie_api.schemas.publications import PublicationCreate
 
+from .. import factory_decisions, factory_publication_scope
+from ..approval_status_outbox import enqueue_approval_status
 from ..config import get_settings
+from ..factory_conflict_authority import (
+    ConflictAuthorityMismatch,
+    conflict_snapshot_authority,
+    is_conflict_successor,
+)
+from ..identity.http_invocation import HttpInvocationRuntime
+from ..identity.writer_selection import http_selected_scope
 from ..models import (
     Approval,
     ApprovalAuditEntry,
@@ -21,7 +30,9 @@ from ..models import (
     CredentialRedemptionAuditEntry,
     Deployment,
     ExecutionRequest,
+    FactoryBaseTransition,
     Publication,
+    PublicationCandidate,
     PublicationReviewReservation,
     ThreadPublicationLineage,
     ThreadWorkspace,
@@ -42,7 +53,11 @@ from .agents import get_agent
 from .approvals import get_approval_by_dedupe_key
 from .channels import AmbiguousRoute, binding_for_route, normalized_reply_identity
 from .deployments import get_deployment
-from .errors import PublicationLineageConflict, PublicationReplayConflict
+from .errors import (
+    PublicationAuthorityExpired,
+    PublicationLineageConflict,
+    PublicationReplayConflict,
+)
 from .lineages import require_review_binding, select_thread_publication_lineage
 from .publication_queries import get_publication_by_approval
 from .workspaces import get_thread_workspace
@@ -63,7 +78,15 @@ async def _adopt_publication_replay(
         raise PublicationReplayConflict(
             "publication dedupe key belongs to a non-publication approval"
         )
-    deployment = await get_deployment(session, data.deployment_id)
+    if (
+        data.work_item_request_id is not None
+        and data.work_item_request_id != publication.execution_request_id
+    ) or (
+        publication.publication_mode == "base_conflict_merge"
+        and (data.work_item_request_id is None or data.work_item_runtime_epoch is None)
+    ):
+        raise PublicationReplayConflict("publication replay has a different execution request")
+    deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     review_origin = await session.scalar(
@@ -96,6 +119,7 @@ async def _adopt_publication_replay(
             approval.reply_kind, approval.reply_adapter, approval.reply_identity
         )
         != normalized_reply_identity(data.reply_kind, data.reply_adapter, data.reply_identity)
+        or approval.card_channel != (data.card_channel or data.reply_channel)
         or publication.deployment_id != data.deployment_id
         or publication.repo_full_name.casefold() != data.repo_full_name.casefold()
         or publication.base_sha != data.base_sha
@@ -153,7 +177,7 @@ async def _require_current_publication_workspace(
     """Authorize the request against current deployment and thread policy."""
 
     if deployment is None:
-        deployment = await get_deployment(session, data.deployment_id)
+        deployment = await get_deployment(session, data.deployment_id, tenant_id=None)
     if deployment is None:
         raise LookupError("deployment not found")
     thread_workspace = await get_thread_workspace(
@@ -248,6 +272,32 @@ async def publication_cancellation_conflict(
     )
 
 
+async def _require_new_publication_runtime(
+    session: AsyncSession, request: ExecutionRequest | None
+) -> None:
+    """Refuse a new proposal from a running request without lease authority.
+
+    ADR 0174: a running request publishes only while it holds its runtime
+    owner, an unexpired heartbeat lease and an unexpired execution deadline,
+    read against the database clock. A heartbeat renewal before the deadline
+    restores authority, so this is the live lease, not the owner-loss lapse.
+    """
+
+    if request is None or request.status != "running":
+        return
+    # The pending Approval and Publication must not flush on the clock read.
+    with session.no_autoflush:
+        now = (await session.execute(select(func.clock_timestamp()))).scalar_one()
+    if (
+        not request.runtime_owner
+        or request.runtime_heartbeat_expires_at is None
+        or request.runtime_heartbeat_expires_at <= now
+        or request.execution_deadline is None
+        or request.execution_deadline <= now
+    ):
+        raise PublicationAuthorityExpired
+
+
 async def _refuse_fenced_work_item(
     session: AsyncSession,
     *,
@@ -276,6 +326,20 @@ async def _refuse_fenced_work_item(
         .execution_options(populate_existing=True)
     )
     if active is None:
+        if request_id is not None or runtime_epoch is not None:
+            raise PublicationLineageConflict(
+                "publication.work_item_stale_owner",
+                "the publication has no active work item request",
+            )
+        # A delayed approval resume after the asker ended has no request to
+        # fence, but the WorkItem's unanswered decision (ADR 0299) still holds
+        # every publication of it. The WorkItem row is held FOR SHARE here, so
+        # the answer that clears the decision commits before or after this read.
+        if await factory_decisions.has_outstanding_decision(session, work_item.id):
+            raise PublicationLineageConflict(
+                "publication.decision_outstanding",
+                "A factory decision fences this work item, so only its continuation may publish.",
+            )
         return None
     if active.status == "cancellation_requested":
         raise PublicationLineageConflict(
@@ -285,15 +349,82 @@ async def _refuse_fenced_work_item(
     # A resumed approval turn does not carry the execute event id. The only
     # running request for this conversation owns the publication.
     if request_id is None and runtime_epoch is None:
+        await _require_new_publication_runtime(session, active)
         return active
-    if active.status == "running" and (
-        request_id != active.id or runtime_epoch != active.runtime_epoch
+    if (
+        active.status != "running"
+        or request_id != active.id
+        or runtime_epoch != active.runtime_epoch
     ):
         raise PublicationLineageConflict(
             "publication.work_item_stale_owner",
             "the publication is not owned by the running work item request",
         )
+    await _require_new_publication_runtime(session, active)
     return active
+
+
+async def _decision_outstanding(session: AsyncSession, request: ExecutionRequest) -> bool:
+    """Whether a work-item decision (ADR 0299) fences ``request``'s publication.
+
+    ``request`` is the one `_refuse_fenced_work_item` resolved and locked, so
+    a resumed approval that names no request is fenced like one that does.
+    The request that asked a decision never publishes, whatever its answer:
+    the answer's continuation request does. Any request of a WorkItem whose
+    decision is still outstanding waits for that answer too. The policy stop
+    locks the asking request row before it records a decision, so a stop
+    either committed before this read or waits until this transaction ends.
+    """
+
+    if await factory_decisions.request_asked_decision(session, request.id):
+        return True
+    return await factory_decisions.has_outstanding_decision(session, request.work_item_id)
+
+
+async def adoptable_revision_ids(
+    session: AsyncSession, request: ExecutionRequest | None, lineage_id: uuid.UUID
+) -> list[uuid.UUID]:
+    """The earlier failed revisions a new publication of ``request`` may adopt (#5429).
+
+    Only a publication recovery request has any. Its candidate's ownership
+    chain is the request that captured it and every recovery request admitted
+    for it, since ownership moves only to a recovery successor. A failed
+    publication those requests created on the same lineage may have pushed its
+    commit before it failed; the recovery's Job adopts that commit only with
+    proof that it is this patch on an expected parent, and the API accepts its
+    marker. Denied, expired and succeeded revisions are never adoptable.
+    """
+
+    if request is None or request.execution_kind != "publication_recovery":
+        return []
+    origin_request_id = await session.scalar(
+        select(PublicationCandidate.origin_request_id).where(
+            PublicationCandidate.id == request.recovery_candidate_id,
+            PublicationCandidate.work_item_id == request.work_item_id,
+        )
+    )
+    if origin_request_id is None:
+        raise PublicationLineageConflict(
+            "publication.recovery_candidate_unavailable",
+            "the publication recovery request names no retained candidate",
+        )
+    owners = select(ExecutionRequest.id).where(
+        ExecutionRequest.work_item_id == request.work_item_id,
+        or_(
+            ExecutionRequest.id == origin_request_id,
+            ExecutionRequest.recovery_candidate_id == request.recovery_candidate_id,
+        ),
+    )
+    rows = await session.scalars(
+        select(Publication.id)
+        .where(
+            Publication.lineage_id == lineage_id,
+            Publication.execution_request_id.in_(owners),
+            Publication.status == "failed",
+        )
+        .order_by(Publication.revision_number, Publication.id)
+    )
+    return list(rows)
 
 
 async def create_publication(
@@ -303,8 +434,13 @@ async def create_publication(
     patch: bytes,
     metadata_check: Callable[[], Awaitable[None]],
     traceparent: str | None = None,
+    identity_runtime: HttpInvocationRuntime | None = None,
+    record_scope: Callable[[uuid.UUID, str], Awaitable[None]] | None = None,
 ) -> tuple[Publication, bool]:
     """Atomically create the durable approval and its private publication.
+
+    ``identity_runtime`` is the app's HTTP invocation runtime, which the approval
+    scope is classified with (HTTP-APPROVAL-CONTINUITY-14).
 
     ``dedupe_key`` belongs to Approval, so the replay lookup starts there. An
     exact replay adopts both rows; a changed patch or snapshot fact is a hard
@@ -315,6 +451,14 @@ async def create_publication(
     if existing is not None:
         await session.refresh(existing, ["lineage"])
         return existing, False
+    if (
+        not patch
+        and data.work_item_request_id is not None
+        and await is_conflict_successor(session, data.work_item_request_id)
+    ):
+        raise PublicationLineageConflict(
+            "publication.conflict_patch_required", "a conflict repair requires a non-empty patch"
+        )
     await metadata_check()
     if bool(patch) != bool(data.changed_paths):
         raise PublicationLineageConflict(
@@ -336,17 +480,57 @@ async def create_publication(
         data,
         conversation_id=workspace_conversation_id,
     )
-    agent = await get_agent(session, deployment.agent_id)
+    agent = await get_agent(session, deployment.agent_id, tenant_id=None)
     if agent is None:
         raise LookupError("agent not found")
     auto = agent.publication_policy == POLICY_AUTO
+    # Before any lineage or reservation change. @spec HTTP-APPROVAL-CONTINUITY-1/14.
+    if await http_selected_scope(
+        session,
+        Approval(
+            agent_id=deployment.agent_id,
+            reply_kind=data.reply_kind,
+            reply_channel=data.reply_channel,
+            reply_adapter=data.reply_adapter,
+            reply_identity=normalized_reply_identity(
+                data.reply_kind, data.reply_adapter, data.reply_identity
+            ),
+        ),
+        runtime=identity_runtime,
+    ):
+        raise PublicationLineageConflict(
+            "publication.unsupported_approval",
+            "publication approvals are not supported for an HTTP-selected scope",
+        )
 
+    if record_scope is not None:
+        await record_scope(deployment.agent_id, workspace_conversation_id)
+    conversations = fence_key_forms(workspace_conversation_id)
+    await factory_publication_scope.lock_scope_agent(
+        session,
+        agent_id=deployment.agent_id,
+        conversations=conversations,
+        request_id=data.work_item_request_id,
+    )
     owned_request = await _refuse_fenced_work_item(
         session,
         agent_id=deployment.agent_id,
         conversation_id=workspace_conversation_id,
         request_id=data.work_item_request_id,
         runtime_epoch=data.work_item_runtime_epoch,
+    )
+    if owned_request is not None and await _decision_outstanding(session, owned_request):
+        raise PublicationLineageConflict(
+            "publication.decision_outstanding",
+            "A factory decision fences this request, so only its continuation may publish.",
+        )
+    await factory_publication_scope.require_scope_verdict(
+        session,
+        request=owned_request,
+        agent_id=deployment.agent_id,
+        conversations=conversations,
+        base_sha=data.base_sha,
+        patch=patch,
     )
     lineage = await select_thread_publication_lineage(
         session,
@@ -355,6 +539,13 @@ async def create_publication(
         repo_full_name=thread_workspace.repo_full_name,
         for_update=True,
     )
+    try:
+        conflict = await conflict_snapshot_authority(session, owned_request, lineage, data)
+    except ConflictAuthorityMismatch as exc:
+        raise PublicationLineageConflict(
+            "publication.conflict_authority_stale",
+            "the repair no longer owns the admitted pull request and patch base",
+        ) from exc
     if not patch and (lineage is None or lineage.pr_number is None):
         raise PublicationLineageConflict(
             "publication.metadata_requires_pull",
@@ -384,6 +575,7 @@ async def create_publication(
                 data.reply_channel,
                 agent_id=deployment.agent_id,
                 for_update=True,
+                tenant_id=agent.tenant_id,
             )
         except AmbiguousRoute:
             binding = None
@@ -447,7 +639,7 @@ async def create_publication(
                 "the previous publication outcome is not yet durable in thread history",
             )
         expected_prior_head = lineage.head_sha or lineage.base_sha
-        if data.base_sha != expected_prior_head:
+        if conflict is None and data.base_sha != expected_prior_head:
             raise PublicationLineageConflict(
                 "publication.lineage_stale",
                 "the managed checkout is not at the current pull request head",
@@ -510,6 +702,37 @@ async def create_publication(
         lineage.latest_revision = revision_number
         lineage.updated_at = func.now()
 
+    moving_base = await session.scalar(
+        select(FactoryBaseTransition.id)
+        .where(
+            FactoryBaseTransition.lineage_id == lineage.id,
+            or_(
+                FactoryBaseTransition.phase.in_(
+                    ("pending", "prepared", "pushed", "retargeted", "ci_prepared", "ci_pushed")
+                ),
+                and_(
+                    FactoryBaseTransition.phase == "applied",
+                    FactoryBaseTransition.outcome_ready_at.is_(None),
+                ),
+                and_(
+                    FactoryBaseTransition.phase.in_(("conflict", "refused")),
+                    FactoryBaseTransition.request_id.in_(
+                        select(ExecutionRequest.id).where(
+                            ExecutionRequest.status.in_(
+                                ("waiting", "running", "cancellation_requested")
+                            )
+                        )
+                    ),
+                ),
+            ),
+        )
+        .limit(1)
+    )
+    if moving_base is not None:
+        raise PublicationLineageConflict(
+            "publication.base_transition_pending", "a base change owns this lineage"
+        )
+
     if (
         auto
         and agent.publication_branch_prefix
@@ -520,7 +743,7 @@ async def create_publication(
             "the publication branch does not carry the operator branch prefix",
         )
 
-    expected_prior_head = lineage.head_sha or lineage.base_sha
+    expected_prior_head = conflict.head_sha if conflict else lineage.head_sha or lineage.base_sha
     expires_at = None
     if data.expires_in_seconds is not None:
         expires_at = datetime.now(UTC).replace(tzinfo=None) + timedelta(
@@ -544,9 +767,11 @@ async def create_publication(
         dedupe_key=data.dedupe_key,
         traceparent=traceparent,
         route=data.route,
-        card_channel=data.reply_channel,
+        # A route's fixed Slack target, else the reply route (ADR 0177, #5542).
+        card_channel=data.card_channel or data.reply_channel,
         gate_kind="permission",
         granted_tool="mcp__curie__publish_changes",
+        granted_arguments=conflict.approval_arguments(patch) if conflict else None,
         purpose="publication",
         expires_at=expires_at,
         status=ApprovalStatus.approved if auto else ApprovalStatus.pending,
@@ -562,6 +787,7 @@ async def create_publication(
         policy_version=agent.publication_policy_version if auto else None,
     )
     session.add(approval)
+    adoptable = await adoptable_revision_ids(session, owned_request, lineage.id)
     publication = Publication(
         id=reservation.id if reservation is not None else uuid.uuid4(),
         approval=approval,
@@ -570,6 +796,8 @@ async def create_publication(
         lineage=lineage,
         revision_number=revision_number,
         expected_prior_head=expected_prior_head,
+        publication_mode=conflict.publication_mode if conflict else None,
+        adoptable_revision_ids=adoptable,
         repo_full_name=thread_workspace.repo_full_name,
         status="approved" if auto else "pending",
         open_as_draft=bool(auto and agent.publication_draft),
@@ -580,7 +808,7 @@ async def create_publication(
         ),
         approval_card_reported_at=resolved_at,
         version=1,
-        base_sha=data.base_sha,
+        base_sha=conflict.base_sha if conflict else data.base_sha,
         patch_bytes=patch,
         changed_paths=data.changed_paths,
         observed_title_sha256=(
@@ -626,6 +854,22 @@ async def create_publication(
             )
         )
     try:
+        if auto:
+            # Created already decided: the decision is the approval's first
+            # owed status update on a reply wire 1.6 route (ADR 0309). Its
+            # flush is the first write a racing delivery can collide on, so it
+            # sits under the same replay arbitration as the commit.
+            await session.flush()
+            await enqueue_approval_status(session, approval.id, approval_state="approved")
+        if owned_request is not None:
+            # Lock waits above, the writes just made included, can outlast the
+            # lease, so recheck the database clock last, right before commit.
+            # The request row stays locked FOR UPDATE since the fence.
+            try:
+                await _require_new_publication_runtime(session, owned_request)
+            except PublicationAuthorityExpired:
+                await session.rollback()
+                raise
         await session.commit()
     except IntegrityError as exc:
         # The dedupe key and active-revision indexes arbitrate deliveries that

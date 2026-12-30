@@ -14,6 +14,7 @@ import base64
 import json
 import shutil
 import subprocess
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
@@ -131,8 +132,13 @@ def test_secrets_stay_out_of_repr(tmp_path: Path) -> None:
 def test_cli_exits_2_with_clear_message_when_credentials_missing(
     tmp_path: Path, candidate_curie: Path
 ) -> None:
+    # sys.executable, not "python3": the restricted PATH below is the point
+    # (the CLI must report missing credentials, never find them), so the
+    # interpreter cannot come from it. A bare "python3" only resolves where
+    # /usr/bin/python3 exists; sys.executable is the interpreter already
+    # running this suite, on every machine.
     result = subprocess.run(
-        ["python3", str(REPO_ROOT / "tools/factory-e2e/factory_e2e.py"), "preflight"],
+        [sys.executable, str(REPO_ROOT / "tools/factory-e2e/factory_e2e.py"), "preflight"],
         env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "CURIE_BIN": str(candidate_curie)},
         capture_output=True,
         text=True,
@@ -658,6 +664,61 @@ def test_model_base_url_without_a_key_dials_the_proxy(tmp_path: Path) -> None:
     assert values["worker"]["extraEnv"][0]["name"] == "CURIE_MODEL_BASE_URL"
 
 
+@pytest.mark.parametrize(
+    "proxy,api_key,configured,reviewer",
+    [
+        (True, None, None, "claude-opus-5-5"),
+        (True, None, "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        (True, "key", None, "claude-opus-5-5"),
+        (False, "key", None, None),
+    ],
+)
+def test_proxy_deploy_pins_reviewer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    proxy: bool,
+    api_key: str | None,
+    configured: str | None,
+    reviewer: str | None,
+) -> None:
+    env = {"CURIE_FACTORY_MODEL_BASE_URL": "http://10.1.2.3:8080"} if proxy else {}
+    if api_key:
+        env["CURIE_FACTORY_MODEL_API_KEY"] = api_key
+    config = _config(tmp_path, **env)
+    p = fe.Preflight(
+        config,
+        repo_root=REPO_ROOT,
+        candidate="a" * 40,
+        namespace="test",
+        evidence_path=tmp_path / "evidence.json",
+        admission_timeout=1,
+    )
+    bundle = tmp_path / "bundle"
+    (bundle / ".claude-plugin").mkdir(parents=True)
+    (bundle / ".claude-plugin" / "plugin.json").write_text('{"name":"test","version":"1"}')
+    p.chart_dir = tmp_path
+    if configured:
+        monkeypatch.setenv("CURIE_FACTORY_REVIEWER_MODEL", configured)
+    else:
+        monkeypatch.delenv("CURIE_FACTORY_REVIEWER_MODEL", raising=False)
+    monkeypatch.setattr(p, "build_runner_layer", lambda _: bundle)
+    monkeypatch.setattr(p, "_write_kubeconfig", lambda: tmp_path / "kubeconfig")
+    monkeypatch.setattr(p, "_curie_config_dir", lambda: tmp_path)
+    calls: list[list[str]] = []
+    monkeypatch.setattr(p, "_curie", lambda args, env, secrets: calls.append(args))
+    try:
+        p.deploy_bundle(github_token=False)
+        overrides = [call for call in calls if call[:2] == ["cluster", "overrides"]]
+        if reviewer:
+            assert len(overrides) == 1
+            assert overrides[0][2:5] == [fe.FACTORY_AGENT, "--reviewer-model", reviewer]
+            assert p.evidence["steps"][-1]["reviewer_model"] == reviewer
+        else:
+            assert overrides == []
+    finally:
+        shutil.rmtree(p.workdir)
+
+
 def test_model_base_url_hostname_is_refused(tmp_path: Path) -> None:
     config = _config(tmp_path, CURIE_FACTORY_MODEL_BASE_URL="http://model.example.com:8080")
     with pytest.raises(fe.ConfigError, match="proxy pod IP"):
@@ -1103,6 +1164,53 @@ def test_chart_renders_the_real_model_from_install_values(tmp_path: Path) -> Non
     assert f"- name: CURIE_MODEL\n              value: {json.dumps(config.model)}" in template
 
 
+@pytest.mark.parametrize("key", [None, "sk-ant-oat-example", "unrecognized-key"])
+def test_model_usage_does_not_send_non_openrouter_credentials(
+    key: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+
+    def refuse_request(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("non-OpenRouter credentials must not be sent to OpenRouter")
+
+    monkeypatch.setattr(fe, "http_json", refuse_request)
+    assert preflight.model_usage() is None
+
+
+def test_model_usage_reads_openrouter_usage(monkeypatch: pytest.MonkeyPatch) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": "sk-or-example"})()
+    requests: list[tuple[str, str, dict[str, str]]] = []
+
+    def fake_request(method: str, url: str, *, headers: dict[str, str]) -> tuple[int, Any]:
+        requests.append((method, url, headers))
+        return 200, {"data": {"usage": 1.25}}
+
+    monkeypatch.setattr(fe, "http_json", fake_request)
+    assert preflight.model_usage() == 1.25
+    assert requests == [("GET", fe.OPENROUTER_KEY_URL, {"Authorization": "Bearer sk-or-example"})]
+
+
+@pytest.mark.parametrize(
+    ("key", "expected_host"),
+    [("sk-or-example", "openrouter.ai"), ("sk-ant-oat-example", "api.anthropic.com")],
+)
+def test_model_egress_resolves_the_credential_provider(
+    key: str, expected_host: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    preflight = object.__new__(fe.Preflight)
+    preflight.config = type("Config", (), {"model_api_key": key})()
+    hosts: list[str] = []
+
+    def resolve(host: str, *_args: Any) -> list[Any]:
+        hosts.append(host)
+        return [(None, None, None, None, ("192.0.2.4", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    assert preflight.model_provider_cidrs() == ["192.0.2.4/32"]
+    assert hosts == [expected_host]
+
 def test_usage_record_waits_for_the_counter_and_reports_a_positive_delta() -> None:
     readings = iter([10.0, 10.0, 10.25])
     record = fe.usage_record(10.0, lambda: next(readings), has_key=True, attempts=3, pause=0)
@@ -1495,7 +1603,7 @@ def test_evaluation_report_rejects_a_skipped_pull_request_check() -> None:
 
 def test_helm_upgrade_reuses_values_so_the_agent_pool_survives() -> None:
     argv = fe.helm_upgrade_command(
-        context="k8",
+        context="scratch-cluster",
         release="curie",
         chart="/chart",
         namespace="ns",
@@ -1530,7 +1638,7 @@ def test_quota_hard_pods_reads_the_sandbox_quota() -> None:
 
 def test_real_model_install_declares_the_gateway_context_window(tmp_path: Path) -> None:
     config = fe.FactoryConfig(
-        kube_context="k8",
+        kube_context="scratch-cluster",
         app_id="1",
         installation_id=1,
         private_key_file=tmp_path / "app.pem",
@@ -1756,10 +1864,9 @@ def test_run_parses_revision_file_and_cancel_running_issue_file_optional() -> No
 
 def _revision_obs(**overrides: Any) -> dict[str, Any]:
     obs: dict[str, Any] = {
-        "ordinary_delivery_api_status": "factory_ignored",
-        "ordinary_new_requests": 0,
-        "mention_delivery_status_code": 200,
-        "mention_delivery_api_status": "factory_admitted",
+        "comment_delivery_status_code": 200,
+        "comment_delivery_api_status": "factory_admitted",
+        "comment_new_requests": 1,
         "work_item_id": "w1",
         "revision_request_work_item_id": "w1",
         "request_statuses": ["completed", "completed"],
@@ -1775,9 +1882,10 @@ def _revision_obs(**overrides: Any) -> dict[str, Any]:
                 "body": "The requested revision is pushed.\nIn response to https://github.com/acme/fixture/pull/7#issuecomment-555\n"
             }
         ],
-        "mention_comment_id": 555,
-        "mention_comment_url": "https://github.com/acme/fixture/pull/7#issuecomment-555",
-        "app_comments_after_ordinary": 1,
+        "comment_id": 555,
+        "comment_url": "https://github.com/acme/fixture/pull/7#issuecomment-555",
+        "revision_replies_on_other_pull_requests": 0,
+        "app_comments_after_comment": 1,
         "default_branch_moved": False,
         "cli_failures": [],
     }
@@ -1792,7 +1900,7 @@ def _revision_obs(**overrides: Any) -> dict[str, Any]:
         "In response to https://github.com/acme/fixture/pull/7#issuecomment-5550\n",
     ],
 )
-def test_judge_revision_requires_the_exact_mention_link(body: str) -> None:
+def test_judge_revision_requires_the_exact_comment_link(body: str) -> None:
     assert fe.judge_revision(_revision_obs(revision_replies=[{"body": body}])) != []
 
 
@@ -1801,27 +1909,124 @@ def test_judge_revision_passes_the_clean_fixture() -> None:
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    ("overrides", "message"),
     [
-        {"ordinary_delivery_api_status": "factory_admitted"},
-        {"ordinary_new_requests": 1},
-        {"mention_delivery_status_code": 500},
-        {"mention_delivery_api_status": "factory_ignored"},
-        {"revision_request_work_item_id": "w2"},
-        {"request_statuses": ["completed"]},
-        {"pull_request_numbers": [7, 8]},
-        {"pr_number_after": 8},
-        {"head_sha_after": "a" * 40},
-        {"commits_after": 1},
-        {"revision_replies": []},
-        {"revision_replies": [{"body": "no reference here"}]},
-        {"app_comments_after_ordinary": 2},
-        {"default_branch_moved": True},
-        {"cli_failures": ["work-items exit 1"]},
+        ({"comment_delivery_status_code": 500}, "the comment delivery got HTTP 500"),
+        (
+            {"comment_delivery_api_status": "factory_ignored"},
+            "the comment was not admitted: api status 'factory_ignored'",
+        ),
+        (
+            {"revision_request_work_item_id": "w2"},
+            "the revision request does not belong to the original WorkItem",
+        ),
+        (
+            {"pull_request_numbers": [7, 8]},
+            "2 pull requests were opened, expected exactly one",
+        ),
+        ({"pr_number_after": 8}, "the pull request changed: #7 before, #8 after"),
+        ({"head_sha_after": "a" * 40}, "the pull request head did not move"),
+        ({"commits_after": 1}, "the pull request gained 0 commit(s), expected exactly 1"),
+        ({"commits_after": 3}, "the pull request gained 2 commit(s), expected exactly 1"),
+        ({"revision_replies": []}, "0 App replies carry the revision marker, expected one"),
+        (
+            {"revision_replies": [{"body": "no reference here"}]},
+            "the revision reply does not link the plain comment",
+        ),
+        (
+            {"app_comments_after_comment": 2},
+            "2 App comments followed the plain comment, expected only the revision reply",
+        ),
+        ({"default_branch_moved": True}, "the default branch moved during the run"),
+        ({"cli_failures": ["work-items exit 1"]}, "cli: work-items exit 1"),
     ],
 )
-def test_judge_revision_fails_one_rule_at_a_time(overrides: dict[str, Any]) -> None:
-    assert fe.judge_revision(_revision_obs(**overrides)) != []
+def test_judge_revision_fails_one_rule_at_a_time(overrides: dict[str, Any], message: str) -> None:
+    assert message in fe.judge_revision(_revision_obs(**overrides))
+
+
+def test_judge_revision_rejects_zero_requests() -> None:
+    failures = fe.judge_revision(
+        _revision_obs(comment_new_requests=0, request_statuses=["completed"], commits_after=1)
+    )
+    assert "the comment added 0 request(s), expected exactly 1" in failures
+    assert "the WorkItem has 1 request(s), expected 2" in failures
+
+
+def test_judge_revision_rejects_two_requests() -> None:
+    failures = fe.judge_revision(
+        _revision_obs(
+            comment_new_requests=2, request_statuses=["completed", "completed", "completed"]
+        )
+    )
+    assert "the comment added 2 request(s), expected exactly 1" in failures
+    assert "the WorkItem has 3 request(s), expected 2" in failures
+
+
+def test_judge_revision_rejects_a_reply_on_a_second_pull_request() -> None:
+    failures = fe.judge_revision(
+        _revision_obs(
+            pull_request_numbers=[7, 8],
+            revision_replies=[],
+            revision_replies_on_other_pull_requests=1,
+        )
+    )
+    assert "1 revision reply(ies) landed on another pull request" in failures
+    assert "2 pull requests were opened, expected exactly one" in failures
+
+
+def _revision_preflight(tmp_path: Path, text: str) -> fe.Preflight:
+    env = {**_env(_app_dir(tmp_path)), "CURIE_FACTORY_MENTION": "acme-bot"}
+    config = fe.load_config(env, context=None, gh_token=_no_gh)
+    return fe.Preflight(
+        config,
+        repo_root=REPO_ROOT,
+        candidate="c" * 40,
+        namespace="test-factory-unit",
+        evidence_path=tmp_path / "evidence" / "e.json",
+        admission_timeout=1,
+        scenario_name="revision",
+        revision_text=text,
+    )
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "please @acme-bot add a test",
+        "please @ACME-BOT add a test",
+        "please @example-factory add a test",
+        "@example-factory[bot] add a test",
+        # An alias the driver cannot see when the App comes from the
+        # environment alone, with no app.json slug.
+        "please @another-app-alias add a test",
+    ],
+)
+def test_revision_file_that_mentions_any_login_is_refused_before_any_post(
+    tmp_path: Path, text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    posted: list[str] = []
+    monkeypatch.setattr(
+        fe.Preflight, "post_pr_comment", lambda self, n, body: posted.append(body) or {}
+    )
+    with pytest.raises(fe.ConfigError, match="plain comment"):
+        _revision_preflight(tmp_path, text)
+    assert posted == []
+
+
+def test_revision_file_without_a_mention_is_accepted(tmp_path: Path) -> None:
+    text = "  add a test; mail ops@acme-bot.example, see #12 \n"
+    preflight = _revision_preflight(tmp_path, text)
+    assert preflight.revision_text == text
+    assert (
+        fe.plain_comment_text(text)
+        == text.strip()
+    )
+
+
+def test_plain_comment_text_is_not_addressed_to_the_factory() -> None:
+    assert fe.plain_comment_text("  add a test \n") == "add a test"
+    assert "@" not in fe.plain_comment_text(None)
 
 
 def _cancel_waiting_obs(**overrides: Any) -> dict[str, Any]:
@@ -2404,15 +2609,20 @@ def test_install_creates_the_crds_it_adds_already_labelled_before_helm(
 
     def kubectl(*args: str, check: bool = True) -> str:
         if args[0] == "label":
-            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "yaml")
-            return "labelled-crd-yaml"
+            assert args[1:] == ("--local", "-f", str(manifest), fe.OWNER_LABEL, "-o", "json")
+            return json.dumps({"metadata": {"labels": dict([fe.OWNER_LABEL.split("=", 1)])}})
         if args[0] == "wait":
-            order.append(f"wait {args[2]}")
+            # Both waits name the same resource; args[1] tells them apart.
+            order.append(f"wait {args[1]} {args[2]}")
         return ""
 
     def fake_run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> str:
         if "create" in argv:
-            assert input_text == "labelled-crd-yaml"
+            assert input_text is not None
+            assert json.loads(input_text)["metadata"] == {
+                "labels": dict([fe.OWNER_LABEL.split("=", 1)]),
+                "annotations": {fe.RUN_ANNOTATION: preflight.run_id},
+            }
             order.append("create crd")
         if "install" in argv:
             order.append("helm install")
@@ -2427,10 +2637,83 @@ def test_install_creates_the_crds_it_adds_already_labelled_before_helm(
         preflight.install()
     assert order == [
         "create crd",
-        "wait crd/sandboxes.agents.x-k8s.io",
+        "wait --for=jsonpath={.status.acceptedNames.plural}=sandboxes"
+        " crd/sandboxes.agents.x-k8s.io",
+        "wait --for=condition=Established crd/sandboxes.agents.x-k8s.io",
         "helm install",
     ]
     assert preflight.created_crds == ["sandboxes.agents.x-k8s.io"]
+
+
+def test_install_waits_for_each_created_crds_accepted_plural_before_the_established_condition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A fresh CRD is served with status.conditions: null until the naming
+    # controller writes status.acceptedNames and NamesAccepted in one status
+    # update, and kubectl --for=condition exits on that null instead of
+    # waiting (#5128). acceptedNames.plural is "" until that same update, so a
+    # jsonpath wait on it keeps waiting through the null state: awaiting the
+    # accepted plural before the Established condition is what makes the null
+    # first read harmless. The plural is the CRD name up to its first dot,
+    # the same correction as the chart CI script (#5125).
+    preflight = _preflight(tmp_path)
+    chart = tmp_path / "chart"
+    (chart / "crds").mkdir(parents=True)
+    # Filenames, not CRD names, pick the order: production sorts the manifest
+    # paths, so a-sandboxes.yaml is installed before b-sandboxclaims.yaml.
+    (chart / "crds" / "a-sandboxes.yaml").write_text(
+        "metadata:\n  name: sandboxes.agents.x-k8s.io\n"
+    )
+    (chart / "crds" / "b-sandboxclaims.yaml").write_text(
+        "metadata:\n  name: sandboxclaims.extensions.agents.x-k8s.io\n"
+    )
+    waits: list[list[str]] = []
+
+    def kubectl(*args: str, check: bool = True) -> str:
+        if args[0] == "wait":
+            waits.append(list(args))
+        if args[0] == "label":
+            assert args[-2:] == ("-o", "json")
+            return json.dumps({"metadata": {"labels": dict([fe.OWNER_LABEL.split("=", 1)])}})
+        return ""
+
+    def fake_run(argv: list[str], *, check: bool = True, input_text: str | None = None) -> str:
+        if "install" in argv:
+            raise fe.PreflightFailed("helm install stopped by the test")
+        return ""
+
+    monkeypatch.setattr(preflight, "extract_chart", lambda: chart)
+    monkeypatch.setattr(preflight, "egress_cidrs", lambda: [])
+    monkeypatch.setattr(preflight, "kubectl", kubectl)
+    monkeypatch.setattr(fe, "run", fake_run)
+    with pytest.raises(fe.PreflightFailed, match="helm install stopped by the test"):
+        preflight.install()
+    assert waits == [
+        [
+            "wait",
+            "--for=jsonpath={.status.acceptedNames.plural}=sandboxes",
+            "crd/sandboxes.agents.x-k8s.io",
+            "--timeout=120s",
+        ],
+        [
+            "wait",
+            "--for=condition=Established",
+            "crd/sandboxes.agents.x-k8s.io",
+            "--timeout=120s",
+        ],
+        [
+            "wait",
+            "--for=jsonpath={.status.acceptedNames.plural}=sandboxclaims",
+            "crd/sandboxclaims.extensions.agents.x-k8s.io",
+            "--timeout=120s",
+        ],
+        [
+            "wait",
+            "--for=condition=Established",
+            "crd/sandboxclaims.extensions.agents.x-k8s.io",
+            "--timeout=120s",
+        ],
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2521,7 +2804,7 @@ def _install_until_helm(
                 raise controller
             return controller
         if args[0] == "label":
-            return "labelled-crd-yaml"
+            return json.dumps({"metadata": {}})
         if "create" in args:
             order.append("create secret")
         return ""
@@ -2583,7 +2866,7 @@ def test_install_stops_before_any_mutation_when_the_controller_read_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     error = fe.PreflightFailed(
-        "kubectl --context failed: Error from server (Forbidden): deployments.apps "
+        "kubectl failed: Error from server (Forbidden): deployments.apps "
         '"agent-sandbox-controller" is forbidden'
     )
     preflight, order, captured = _install_until_helm(tmp_path, monkeypatch, error)
@@ -2705,9 +2988,56 @@ def test_check_app_names_a_missing_ci_permission(
     assert "accept the permission update" in message
 
 
+@pytest.mark.parametrize("actions", ["read", None], ids=["actions_read", "actions_absent"])
+def test_check_app_scheduled_repair_names_missing_actions_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, actions: str | None
+) -> None:
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_OPERATOR_LOGIN"] = "operator"
+    preflight = _preflight(tmp_path, env)
+    granted = {"checks": "read", "statuses": "read"}
+    if actions is not None:
+        granted["actions"] = actions
+    monkeypatch.setattr(
+        preflight, "as_app", lambda method, path, body=None: (200, {"permissions": granted})
+    )
+
+    def refuse_actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        raise AssertionError("actor checks run only after CI permissions pass")
+
+    monkeypatch.setattr(preflight, "as_actor", refuse_actor)
+    with pytest.raises(fe.PreflightFailed, match="Actions: Read and write") as raised:
+        preflight.check_app(scheduled_repair=True)
+    message = str(raised.value)
+    assert "Checks: read" not in message
+    assert "Commit statuses: read" not in message
+    assert "set Actions to Read and write" in message
+    assert "accept the permission update" in message
+
+    # Without the flag the same installation passes the CI permission check:
+    # Actions write is required only for scheduled repair.
+    actor_calls: list[str] = []
+
+    def actor(method: str, path: str, body: Any = None) -> tuple[int, Any]:
+        actor_calls.append(path)
+        if path == "/user":
+            return 200, {"login": "factory-actor"}
+        return 200, {"id": 7, "default_branch": "main", "permissions": {"push": True}}
+
+    monkeypatch.setattr(preflight, "as_actor", actor)
+    preflight.check_app()
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+    # With Actions write, the scheduled repair preflight passes too.
+    granted["actions"] = "write"
+    actor_calls.clear()
+    preflight.check_app(scheduled_repair=True)
+    assert actor_calls[:2] == [f"/repos/{preflight.config.repo}", "/user"]
+
+
 def test_only_the_default_model_gets_a_context_window_by_default(tmp_path: Path) -> None:
     config = fe.FactoryConfig(
-        kube_context="k8",
+        kube_context="scratch-cluster",
         app_id="1",
         installation_id=1,
         private_key_file=tmp_path / "app.pem",
@@ -2768,6 +3098,9 @@ def _early_stop_comment(message: str) -> str:
         card_url=None,
         pill_label="FAILED",
         phase_view=None,
+        final=True,
+        pr_url=None,
+        awaiting_answer=False,
         result=result_section("early_stop", pr_url=None, detail=message),
     )
 
@@ -3160,7 +3493,7 @@ def test_quiesce_is_a_registered_scenario() -> None:
 
 def test_helm_upgrade_command_passes_the_timeout() -> None:
     argv = fe.helm_upgrade_command(
-        context="k8",
+        context="scratch-cluster",
         release="curie",
         chart="/chart",
         namespace="ns",
@@ -3342,3 +3675,16 @@ def test_egress_cidrs_keeps_only_model_egress(
     env["CURIE_FACTORY_MODEL_API_KEY"] = "model-key-value"
     preflight = _preflight(tmp_path, env)
     assert preflight.egress_cidrs() == ["104.18.2.9/32", "104.18.3.9/32"]
+
+
+def test_subscription_model_egress_resolves_anthropic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def resolve(host: str, port: int, *args: Any) -> list[Any]:
+        assert (host, port) == ("api.anthropic.com", 443)
+        return [(None, None, None, "", ("192.0.2.10", 443))]
+
+    monkeypatch.setattr(fe.socket, "getaddrinfo", resolve)
+    env = _env(_app_dir(tmp_path))
+    env["CURIE_FACTORY_MODEL_API_KEY"] = "sk-ant-oat-example"
+    assert _preflight(tmp_path, env).egress_cidrs() == ["192.0.2.10/32"]

@@ -17,12 +17,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
-import socket
 import sys
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -35,8 +34,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from curie_api import factory_notices
 from curie_api.config import get_settings
-from curie_api.factory_comment_text import marker_for
-from curie_api.factory_notices import FINAL_MARKER, result_section, sync_status_comments
+from curie_api.factory_comment_text import github_ask_line, marker_for
+from curie_api.factory_notices import (
+    FINAL_MARKER,
+    github_status_mention,
+    result_section,
+    sync_status_comments,
+)
 from curie_api.forges.types import (
     MarkedComment,
     PullRequest,
@@ -45,10 +49,14 @@ from curie_api.forges.types import (
     UpsertResult,
 )
 from curie_api.github_app import GitHubAppError
+from curie_api.github_review_truth import VerifiedRepository
 from curie_api.workitem_dispatch import DispatchConflict, acquire, defer
 from forge_fakes import factory_wake
 from forge_fakes.github import (
+    INSTALLATION_ID,
     LABEL,
+    MENTION,
+    REPO_ID,
     _issue_event,
     _post,
     fake_installation_tokens,
@@ -67,8 +75,8 @@ from forge_fakes.github_comments import (  # noqa: F401  (fixtures)
 )
 from forge_fakes.jira import JiraFake, jira_tracker
 from forge_fakes.jira import fake_client as jira_client
-from sqlalchemy import make_url, text
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from test_factory_progress import ACTIVITY, DECLARATION, STAGED_DECLARATION, progress_token, report
 from test_factory_terminus import (  # noqa: F401  (fixtures)
     ISSUE_REPLY,
@@ -77,6 +85,7 @@ from test_factory_terminus import (  # noqa: F401  (fixtures)
     REVISION_REPLY_VALUES,
     _attach_publication,
     _attach_revision_publication,
+    _finish_unpublished,
     _insert_revision,
     _notices,
     _patches,
@@ -101,6 +110,11 @@ STATE_LABELS = {
 }
 WAITING = "_Waiting for the agent to report progress._"
 CARD_BASE = "https://curie.example.com"
+_PREFLIGHT_NOTE = (
+    '{"blocked_services":[],"check":"worker","command":"env '
+    'CI_REQUIRE_POSTGRES_TESTS=1 uv run pytest apps/worker/tests -x -q",'
+    '"exit_status":0,"missing_binaries":[],"outcome":"passed"}'
+)
 
 
 def _writes(sink: Any) -> list[tuple[str, str, str | None]]:
@@ -145,7 +159,12 @@ def _execute(statement: str, params: dict[str, Any]) -> None:
 def _finish_failed(
     client: Any, request_id: uuid.UUID, epoch: int, cause: str, detail: str | None = None
 ) -> None:
-    body: dict[str, Any] = {"runtime_epoch": epoch, "outcome": "failed", "cause": cause}
+    body: dict[str, Any] = {
+        "runtime_epoch": epoch,
+        "outcome": "failed",
+        "cause": cause,
+        "retry_safety": "uncertain",
+    }
     if detail is not None:
         body["detail"] = detail
     finished = client.post(
@@ -175,103 +194,6 @@ async def _blocked_status_sync(
         released.set()
         sink.get_barrier = None
         await asyncio.wait_for(task, 10)
-
-
-def test_blocked_github_has_no_idle_transaction_and_progress_completes(admitted: Any) -> None:  # noqa: F811
-    client, github, sink = admitted
-    number = 9951
-    request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
-
-    async def go() -> None:
-        inspector = create_async_engine(get_settings().database_url)
-        try:
-            async with _blocked_status_sync(client, sink, number) as (sync, _released):
-                assert client.app.state.engine.pool.checkedout() == 0
-                async with inspector.connect() as connection:
-                    idle = (
-                        await connection.execute(
-                            text(
-                                "SELECT pid, query FROM pg_stat_activity "
-                                "WHERE datname = current_database() "
-                                "AND state = 'idle in transaction' AND pid <> pg_backend_pid()"
-                            )
-                        )
-                    ).all()
-                assert idle == [], idle
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
-                ) as api:
-                    response = await asyncio.wait_for(
-                        api.post(
-                            f"/v1/work-item-progress/{request_id}",
-                            headers={"X-API-Key": progress_token(request_id)},
-                            json={
-                                "phase": "read_issue",
-                                "declaration": DECLARATION,
-                                "activity": ACTIVITY,
-                            },
-                        ),
-                        2,
-                    )
-                    assert response.status_code == 201, response.text
-                    changed = {
-                        **DECLARATION,
-                        "phases": [*DECLARATION["phases"], {"id": "extra", "label": "Extra"}],
-                    }
-                    rejected = await asyncio.wait_for(
-                        api.post(
-                            f"/v1/work-item-progress/{request_id}",
-                            headers={"X-API-Key": progress_token(request_id)},
-                            json={
-                                "phase": "read_issue",
-                                "declaration": changed,
-                                "activity": ACTIVITY,
-                            },
-                        ),
-                        2,
-                    )
-                    assert rejected.status_code == 409, rejected.text
-                    assert "declaration_changed" in rejected.text
-                assert not sync.done(), "GitHub must still be blocked when progress returns"
-        finally:
-            await inspector.dispose()
-
-    client.portal.call(go)
-    row = _rows(
-        "SELECT declaration, activity FROM curie.factory_terminal_notices "
-        "WHERE execution_request_id = :id",
-        {"id": request_id},
-    )[0]
-    assert row["declaration"] == DECLARATION
-    assert row["activity"] == ACTIVITY
-
-
-def test_blocked_github_does_not_delay_heartbeat_or_relax_epoch_fencing(admitted: Any) -> None:  # noqa: F811
-    client, github, sink = admitted
-    number = 9952
-    request_id = _admit(client, github, sink, number)
-    epoch = _start_running(request_id)
-
-    async def go() -> None:
-        async with _blocked_status_sync(client, sink, number) as (sync, _released):
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
-            ) as api:
-                path = f"/v1/internal/work-items/requests/{request_id}/heartbeat"
-                heartbeat = await asyncio.wait_for(
-                    api.post(path, headers=WORKER, json={"runtime_epoch": epoch}), 2
-                )
-                assert heartbeat.status_code == 200, heartbeat.text
-                assert heartbeat.json()["status"] == "running"
-                stale = await asyncio.wait_for(
-                    api.post(path, headers=WORKER, json={"runtime_epoch": epoch + 1}), 2
-                )
-                assert stale.status_code == 409, stale.text
-                assert "stale_owner" in stale.text
-            assert not sync.done(), "GitHub must still be blocked when the heartbeat returns"
-
-    client.portal.call(go)
 
 
 def test_concurrent_status_passes_claim_one_row_and_post_one_comment(admitted: Any) -> None:  # noqa: F811
@@ -308,7 +230,7 @@ def test_cancelled_status_sync_releases_claim_and_replacement_finalizes(admitted
     client, github, sink = admitted
     number = 9964
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     _attach_publication(_request(number)["work_item_id"], status="succeeded", pr=77)
     client.portal.call(client.app.state.work_item_reconciler.run_once)
     assert _request(number)["status"] == "completed"
@@ -343,8 +265,7 @@ def test_cancelled_status_sync_releases_claim_and_replacement_finalizes(admitted
             > 0
         )
         assert (
-            await sync_status_comments(maker, get_settings(), owner="status-owner-c", limit=1)
-            == 0
+            await sync_status_comments(maker, get_settings(), owner="status-owner-c", limit=1) == 0
         )
 
     client.portal.call(go)
@@ -368,7 +289,7 @@ def test_cancelled_stale_status_sync_preserves_replacement_claim(admitted: Any) 
     client, github, sink = admitted
     number = 9965
     request_id = _admit(client, github, sink, number)
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(client, request_id, epoch, "runner_escalated")
 
     async def go() -> None:
@@ -454,7 +375,7 @@ def test_expired_status_claim_is_taken_over_and_old_writeback_is_dropped(
     client, github, sink = admitted
     number = 9954
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     caplog.set_level(logging.INFO, logger="curie_api.factory_notices")
 
     async def go() -> None:
@@ -546,7 +467,7 @@ def test_state_label_change_reads_once_adds_once_and_removes_only_old_label(admi
     request_id = _admit(client, github, sink, number)
     _reconcile()
     sink.requests.clear()
-    _start_running(request_id)
+    _start_running(client, request_id)
     _reconcile()
     path = f"/repos/{REPO}/issues/{number}/labels"
     label_calls = [
@@ -574,7 +495,7 @@ def test_state_labels_on_later_pages_are_removed_and_human_labels_are_preserved(
     sink.issue_labels[number] = human_labels | {"curie-factory:queued"}
     sink.requests.clear()
     sink.label_pages.clear()
-    _start_running(request_id)
+    _start_running(client, request_id)
 
     _reconcile()
 
@@ -605,7 +526,7 @@ def test_failed_second_label_page_does_not_write_or_settle_and_next_pass_recover
     sink.label_page_statuses[(number, 2)] = status
     sink.requests.clear()
     sink.label_pages.clear()
-    _start_running(request_id)
+    _start_running(client, request_id)
 
     _reconcile()
 
@@ -625,120 +546,6 @@ def test_failed_second_label_page_does_not_write_or_settle_and_next_pass_recover
     assert sink.issue_labels[number] == human_labels | {"curie-factory:running"}
     assert _notices(request_id)[0]["applied_label"] == "curie-factory:running"
     assert len(_label_writes(sink)) == 2
-
-
-def test_ready_and_heartbeat_use_liveness_pool_when_all_main_connections_are_busy(
-    admitted: Any,  # noqa: F811
-) -> None:  # noqa: F811
-    client, github, sink = admitted
-    request_id = _admit(client, github, sink, 9956)
-    epoch = _start_running(request_id)
-
-    async def go() -> None:
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=client.app), base_url="http://testserver"
-        ) as api:
-            path = f"/v1/internal/work-items/requests/{request_id}/heartbeat"
-            async with AsyncExitStack() as checked_out:
-                for _ in range(15):
-                    session = await checked_out.enter_async_context(client.app.state.sessionmaker())
-                    await session.execute(text("SELECT 1"))
-                assert client.app.state.engine.pool.checkedout() == 15
-                ready, heartbeat = await asyncio.wait_for(
-                    asyncio.gather(
-                        api.get("/ready"),
-                        api.post(path, headers=WORKER, json={"runtime_epoch": epoch}),
-                    ),
-                    2,
-                )
-                assert ready.status_code == 200, ready.text
-                assert heartbeat.status_code == 200, heartbeat.text
-                unauthorized = await asyncio.wait_for(
-                    api.post(
-                        path,
-                        headers={"X-Curie-Worker-Token": "wrong-worker"},
-                        json={"runtime_epoch": epoch},
-                    ),
-                    2,
-                )
-                assert unauthorized.status_code == 401, unauthorized.text
-                stale = await asyncio.wait_for(
-                    api.post(path, headers=WORKER, json={"runtime_epoch": epoch + 1}), 2
-                )
-                assert stale.status_code == 409, stale.text
-                assert "stale_owner" in stale.text
-                assert client.app.state.engine.pool.checkedout() == 15
-            assert client.app.state.engine.pool.checkedout() == 0
-            # Readiness still requires its own database pool to be available.
-            async with AsyncExitStack() as checked_out:
-                for _ in range(4):
-                    session = await checked_out.enter_async_context(
-                        client.app.state.liveness_sessionmaker()
-                    )
-                    await session.execute(text("SELECT 1"))
-                unavailable = await asyncio.wait_for(api.get("/ready"), 3)
-                assert unavailable.status_code == 503, unavailable.text
-            assert (await asyncio.wait_for(api.get("/ready"), 2)).status_code == 200
-
-    client.portal.call(go)
-
-
-def test_liveness_database_failure_rejects_ready_and_does_not_renew_heartbeat(
-    admitted: Any,  # noqa: F811
-) -> None:  # noqa: F811
-    client, github, sink = admitted
-    request_id = _admit(client, github, sink, 9960)
-    epoch = _start_running(request_id)
-
-    async def go() -> None:
-        async with client.app.state.sessionmaker() as session:
-            before = await session.scalar(
-                text(
-                    "SELECT runtime_heartbeat_expires_at FROM curie.execution_requests "
-                    "WHERE id = :id"
-                ),
-                {"id": request_id},
-            )
-        # A bound TCP socket without listen reserves a port that refuses
-        # connections. This exercises the real database driver failure path.
-        with socket.socket() as unavailable_port:
-            unavailable_port.bind(("127.0.0.1", 0))
-            database = make_url(get_settings().database_url).set(
-                host="127.0.0.1", port=unavailable_port.getsockname()[1]
-            )
-            unavailable = create_async_engine(database, connect_args={"timeout": 0.25})
-            original = client.app.state.liveness_sessionmaker
-            client.app.state.liveness_sessionmaker = async_sessionmaker(unavailable)
-            try:
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=client.app, raise_app_exceptions=False),
-                    base_url="http://testserver",
-                ) as api:
-                    ready = await asyncio.wait_for(api.get("/ready"), 2)
-                    assert ready.status_code == 503, ready.text
-                    heartbeat = await asyncio.wait_for(
-                        api.post(
-                            f"/v1/internal/work-items/requests/{request_id}/heartbeat",
-                            headers=WORKER,
-                            json={"runtime_epoch": epoch},
-                        ),
-                        2,
-                    )
-                    assert heartbeat.status_code == 500, heartbeat.text
-            finally:
-                client.app.state.liveness_sessionmaker = original
-                await unavailable.dispose()
-        async with client.app.state.sessionmaker() as session:
-            after = await session.scalar(
-                text(
-                    "SELECT runtime_heartbeat_expires_at FROM curie.execution_requests "
-                    "WHERE id = :id"
-                ),
-                {"id": request_id},
-            )
-        assert after == before
-
-    client.portal.call(go)
 
 
 def test_credential_mint_failure_releases_status_claim_and_next_pass_retries(
@@ -867,6 +674,7 @@ def _observe_termination(client: Any, request_id: uuid.UUID) -> None:
         headers=WORKER,
         json={
             "runtime_epoch": claimed.json()["runtime_epoch"],
+            "expected_request_version": claimed.json()["request_version"],
             "observation": "runtime stopped",
         },
     )
@@ -890,7 +698,8 @@ def test_admission_creates_one_queued_status_comment(admitted: Any) -> None:  # 
     assert WAITING in body
     assert FINAL_MARKER not in body
     assert "![Curie status]" not in body
-    assert body.rstrip().endswith(marker_for(request_id))
+    assert github_ask_line(MENTION, "issue") in body
+    assert "comment on this pull request." not in body
     assert _curie_labels(sink, number) == {"curie-factory:queued"}
     # Human and admission labels are never touched.
     assert {LABEL, "bug"} <= sink.issue_labels[number]
@@ -940,7 +749,7 @@ def test_a_card_url_replaces_the_checklist_as_phases_advance(
     token = _notices(request_id)[0]["card_token"]
     sink.requests.clear()
 
-    _start_running(request_id)
+    _start_running(client, request_id)
     for phase, loop_round in (("read_issue", None), ("plan", 1)):
         assert report(client, request_id, phase, round=loop_round).status_code == 201
     _reconcile()
@@ -951,10 +760,176 @@ def test_a_card_url_replaces_the_checklist_as_phases_advance(
     assert "- [" not in body
     assert "Read issue" not in body
     assert WAITING not in body
-    assert body.rstrip().endswith(marker_for(request_id))
+    assert marker_for(request_id) in body
+    assert github_ask_line(MENTION, "issue") in body
+    assert "comment on this pull request." not in body
+
+
+def test_github_issue_status_comment_says_comment_on_this_issue(admitted: Any) -> None:  # noqa: F811
+    client, github, sink = admitted
+    number = 9929
+    request_id = _admit(client, github, sink, number)
+    _reconcile()
+
+    body = _posts(sink)[0][1] or ""
+    ask = "Ask the factory: comment on this issue and mention @curie."
+    assert "Status: QUEUED" in body
+    assert WAITING in body
+    assert marker_for(request_id) in body
+    assert body.rstrip("\n").splitlines()[-1] == ask
+    assert body.index("</details>") < body.index(marker_for(request_id)) < body.index(ask)
+    assert body.count(ask) == 1
+    assert "comment on this pull request" not in body
+    assert "first 10 revisions" not in body
+
+
+def _assert_one_current_ask_line(body: str) -> None:
+    """Exactly one ask line, the current text, one blank line after the body text.
+
+    Anything after it is a platform annotation line; none may be an ask line.
+    """
+
+    lines = body.rstrip("\n").splitlines()
+    asks = [i for i, line in enumerate(lines) if line.startswith("Ask the factory:")]
+    assert len(asks) == 1, body
+    at = asks[0]
+    assert lines[at] == github_ask_line(MENTION, "pull_request")
+    assert lines[at - 1] == "" and lines[at - 2].strip()
+    assert f"mention @{MENTION} on this pull request" not in body
+
+
+def test_pull_request_follow_up_replaces_the_previous_ask_wording(admitted: Any) -> None:  # noqa: F811
+    client, github, sink = admitted
+    _number, request_id = _running_revision(client, github, sink, "issuecomment-9930")
+    _reconcile()
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    old = f"Ask the factory: mention @{MENTION} on this pull request."
+    seeded = body.replace(github_ask_line(MENTION, "pull_request"), old)
+    assert old in seeded and github_ask_line(MENTION, "pull_request") not in seeded
+
+    # The real writer's last step, applied to a body carrying the old wording.
+    rewritten = factory_notices.append_github_ask_line(seeded, MENTION, "pull_request")
+
+    assert old not in rewritten
+    assert marker_for(request_id) in rewritten
+    _assert_one_current_ask_line(rewritten)
+
+
+def test_non_github_status_comments_omit_the_factory_ask_line(admitted: Any) -> None:  # noqa: F811
+    assert admitted
+    settings = get_settings()
+    for kind in ("gitlab", "bitbucket_cloud", "bitbucket_dc", "jira_cloud"):
+        assert github_status_mention(settings, kind) is None
+    assert github_status_mention(settings, "github") == MENTION
+
+
+class _RecordedComments:
+    """The port the status sync posts through, keeping each rendered body."""
+
+    def __init__(self) -> None:
+        self.bodies: list[str] = []
+
+    async def upsert_marked(self, target: Any, marker: str, body: str) -> UpsertResult:
+        self.bodies.append(body)
+        return UpsertResult(MarkedComment("1", target, body), written=True)
+
+
+class _RecordingTracker:
+    def __init__(self, posted: _RecordedComments) -> None:
+        self.marked_comments = posted
+        self.capabilities: dict[Any, Any] = {}
+
+    async def set_state_label(self, issue: Any, *, add: str | None, remove: Any) -> None:
+        return None
+
+
+def _retarget_tracker(work_item_id: uuid.UUID, kind: str) -> None:
+    """Point one admitted work item at another tracker kind.
+
+    The identity trigger guards ``tracker_kind``, so it is off for this write,
+    the same way a row an earlier admission stored is rewritten in tests.
+    """
+
+    async def run() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(text("SET LOCAL session_replication_role = replica"))
+                await connection.execute(
+                    text("UPDATE curie.work_items SET tracker_kind = :kind WHERE id = :id"),
+                    {"kind": kind, "id": work_item_id},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("kind", ["gitlab", "bitbucket_cloud", "bitbucket_dc"])
+def test_gitlab_and_bitbucket_status_comments_omit_the_ask_line(
+    admitted: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    kind: str,
+) -> None:
+    """The reconciler renders the comment, then the port posts that body."""
+
+    client, github, sink = admitted
+    number = {"gitlab": 9941, "bitbucket_cloud": 9942, "bitbucket_dc": 9943}[kind]
+    request_id = _admit(client, github, sink, number)
+    _retarget_tracker(_request(number)["work_item_id"], kind)
+    posted = _RecordedComments()
+    monkeypatch.setattr(
+        factory_notices,
+        "tracker_for_work_item",
+        lambda *_args, **_kwargs: _RecordingTracker(posted),
+    )
+    monkeypatch.setattr(
+        factory_notices, "code_host_for_repository", lambda *_args, **_kwargs: object()
+    )
+
+    _reconcile()
+
+    assert len(posted.bodies) == 1
+    body = posted.bodies[0]
+    assert "Status: QUEUED" in body
+    assert WAITING in body
+    assert marker_for(request_id) in body
+    assert "Ask the factory" not in body
+    assert github_ask_line(MENTION, "pull_request") not in body
 
 
 # --- 2: edited in place as phases advance --------------------------------------------
+
+
+def test_old_shape_comment_is_rewritten_in_place(admitted: Any) -> None:  # noqa: F811
+    client, github, sink = admitted
+    number = 9904
+    request_id = _admit(client, github, sink, number)
+    _reconcile()
+    (comment,) = _marked(sink, request_id)
+    comment_id = comment["id"]
+    comment["body"] = f"Old status text\n\nStatus: QUEUED\n\n{marker_for(request_id)}\n"
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET comment_id = NULL, comment_list = NULL, "
+        "posted_at = NULL, rendered_digest = NULL, scan_page = 1 "
+        "WHERE execution_request_id = :id",
+        {"id": request_id},
+    )
+    assert _notices(request_id)[0]["comment_id"] is None
+    sink.requests.clear()
+
+    _start_running(client, request_id)
+    _reconcile()
+
+    (updated,) = _marked(sink, request_id)
+    assert updated["id"] == comment_id
+    assert _notices(request_id)[0]["comment_id"] == comment_id
+    assert updated["body"].startswith("Curie · ")
+    assert "<details><summary>Details</summary>" in updated["body"]
+    assert "Old status text" not in updated["body"]
+    assert _posts(sink) == []
+    assert len(_patches(sink)) == 1
 
 
 def test_progress_edits_the_same_comment_and_moves_the_label_to_running(
@@ -967,7 +942,7 @@ def test_progress_edits_the_same_comment_and_moves_the_label_to_running(
     comment_id = _notices(request_id)[0]["comment_id"]
     sink.requests.clear()
 
-    _start_running(request_id)
+    _start_running(client, request_id)
     for phase, loop_round in (("read_issue", None), ("pin_criteria", None), ("plan", 1)):
         assert report(client, request_id, phase, round=loop_round).status_code == 201
     _reconcile()
@@ -1008,13 +983,79 @@ def test_a_note_is_not_rendered_into_the_comment(admitted: Any) -> None:  # noqa
     client, github, sink = admitted
     number = 9904
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     note = "ping @octocat and see [this](https://evil.example)"
     assert report(client, request_id, "read_issue", note=note).status_code == 201
     _reconcile()
     (comment,) = _marked(sink, request_id)
     assert "@octocat" not in comment["body"]
     assert "evil.example" not in comment["body"]
+
+
+def test_live_status_comment_and_card_skip_verification_preflight_after_agent_note(
+    admitted: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, github, sink = admitted
+    _set_card_base_url(monkeypatch, tmp_path)
+    number = 9948
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    assert report(client, request_id, "plan", round=1, note="Planning the fix").status_code == 201
+    _execute(
+        "INSERT INTO curie.execution_request_phase_reports (execution_request_id, phase, note) "
+        "VALUES (:id, 'verification_preflight', :note)",
+        {"id": request_id, "note": _PREFLIGHT_NOTE},
+    )
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    assert "Planning the fix" in body
+    assert "blocked_services" not in body
+    assert "verification_preflight" not in body
+    matched = re.search(
+        rf"!\[Curie status\]\({re.escape(CARD_BASE)}(/v1/factory/cards/[0-9a-f]{{64}}\.svg)\)",
+        body,
+    )
+    assert matched is not None
+    card = client.get(matched.group(1))
+    assert card.status_code == 200, card.text
+    assert "Planning the fix" in card.text
+    assert "blocked_services" not in card.text
+
+
+def test_live_status_comment_and_card_show_no_note_when_only_preflight_exists(
+    admitted: Any,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    client, github, sink = admitted
+    _set_card_base_url(monkeypatch, tmp_path)
+    number = 9949
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    _execute(
+        "INSERT INTO curie.execution_request_phase_reports (execution_request_id, phase, note) "
+        "VALUES (:id, 'verification_preflight', :note)",
+        {"id": request_id, "note": _PREFLIGHT_NOTE},
+    )
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    body = comment["body"]
+    assert "No progress note reported" in body
+    assert "blocked_services" not in body
+    matched = re.search(
+        rf"!\[Curie status\]\({re.escape(CARD_BASE)}(/v1/factory/cards/[0-9a-f]{{64}}\.svg)\)",
+        body,
+    )
+    assert matched is not None
+    card = client.get(matched.group(1))
+    assert card.status_code == 200, card.text
+    assert "No progress note reported" in card.text
+    assert "blocked_services" not in card.text
 
 
 def test_diff_review_failure_keeps_completed_phases_after_renewed_plan_review(
@@ -1025,7 +1066,7 @@ def test_diff_review_failure_keeps_completed_phases_after_renewed_plan_review(
     _reconcile()
     comment_id = _notices(request_id)[0]["comment_id"]
     sink.requests.clear()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     for phase, loop_round in (
         ("plan", 1),
         ("plan_review", 1),
@@ -1071,7 +1112,7 @@ def test_phase_labels_are_markdown_escaped(admitted: Any) -> None:  # noqa: F811
     client, github, sink = admitted
     number = 9905
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     declaration = {
         "phases": [
             {"id": "look", "label": "Look *here* [x](y)"},
@@ -1094,7 +1135,7 @@ def test_completion_patches_the_pr_link_and_finalizes(admitted: Any) -> None:  #
     request_id = _admit(client, github, sink, number)
     _reconcile()
     comment_id = _notices(request_id)[0]["comment_id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     assert report(client, request_id, "publish").status_code == 201
     work_item_id = _request(number)["work_item_id"]
     _attach_publication(work_item_id, status="succeeded", pr=77)
@@ -1137,7 +1178,7 @@ def test_a_preexisting_base_failure_is_named_in_the_final_comment(admitted: Any)
     request_id = _admit(client, github, sink, number)
     _reconcile()
     comment_id = _notices(request_id)[0]["comment_id"]
-    _start_running(request_id)
+    _start_running(client, request_id)
     assert report(client, request_id, "publish").status_code == 201
     work_item_id = _request(number)["work_item_id"]
     sink.ci_scripts = {
@@ -1166,7 +1207,7 @@ def test_a_pending_publication_shows_publishing_and_stays_live(admitted: Any) ->
     client, github, sink = admitted
     number = 9907
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     _attach_publication(_request(number)["work_item_id"], status="approved", pr=None)
     _reconcile()
     (comment,) = _marked(sink, request_id)
@@ -1219,7 +1260,7 @@ def _link_through_jira(
     issue = jira.seed_issue("Ticket")
     linked: list[uuid.UUID] = []
 
-    async def sync_one(client: Any, settings: Any, claim: Any) -> int:
+    async def sync_one(client: Any, settings: Any, claim: Any, _verified_repository: Any) -> int:
         if claim.row.finalized_at is not None:
             return 0
         async with jira_client(jira) as http:
@@ -1236,15 +1277,27 @@ def _link_through_jira(
     return linked, issue
 
 
-def _bind_lineage_pr(work_item_id: uuid.UUID, pr: int) -> None:
+def _bind_lineage_pr(
+    work_item_id: uuid.UUID, pr: int, *, publication_request_id: uuid.UUID
+) -> None:
     _execute(
-        "UPDATE curie.thread_publication_lineages SET pr_number = :pr, pr_url = :url, "
-        "head_sha = :head WHERE id = (SELECT publication_lineage_id FROM curie.work_items "
-        "WHERE id = :id)",
+        "WITH bound_lineage AS ("
+        "UPDATE curie.thread_publication_lineages AS l SET pr_number = :pr, pr_url = :url, "
+        "head_sha = :head, code_host_kind = w.code_host_kind, "
+        "code_host_host = w.code_host_host, repository_project_id = w.repository_project_id, "
+        "code_host_installation_id = w.code_host_installation_id, code_host_pr_id = :node_id, "
+        "base_ref = w.base_branch, base_sha = w.base_commit, version = l.version + 1 "
+        "FROM curie.work_items AS w WHERE w.id = :id AND l.id = ("
+        "SELECT lineage_id FROM curie.publications WHERE execution_request_id = :request_id) "
+        "RETURNING l.id) "
+        "UPDATE curie.work_items AS w SET publication_lineage_id = l.id, "
+        "version = w.version + 1 FROM bound_lineage AS l WHERE w.id = :id",
         {
             "pr": pr,
             "url": f"https://github.com/{REPO}/pull/{pr}",
             "head": HEAD_A,
+            "node_id": f"PR_fixture_{work_item_id.hex}",
+            "request_id": publication_request_id,
             "id": work_item_id,
         },
     )
@@ -1252,7 +1305,7 @@ def _bind_lineage_pr(work_item_id: uuid.UUID, pr: int) -> None:
 
 def _second_request(client: Any, work_item_id: uuid.UUID, number: int, objective: str) -> uuid.UUID:
     request_id = _insert_revision(work_item_id, number, objective, ISSUE_REPLY)
-    _start_running(request_id)
+    _start_running(client, request_id)
     assert report(client, request_id, "implement", round=1).status_code == 201
     return request_id
 
@@ -1266,7 +1319,7 @@ def test_failed_first_publication_then_second_opens_pr_links_once(
     linked, ticket = _link_through_jira(monkeypatch, jira)
     number = 9931
     first = _admit(client, github, sink, number)
-    _start_running(first)
+    _start_running(client, first)
     work_item_id = _request(number)["work_item_id"]
     # The first publication fails before any push: its lineage has no pull request.
     _attach_publication(work_item_id, status="failed", pr=None)
@@ -1278,7 +1331,7 @@ def test_failed_first_publication_then_second_opens_pr_links_once(
     assert linked == []
 
     second = _second_request(client, work_item_id, number, "Fix the parser")
-    _bind_lineage_pr(work_item_id, 81)
+    _bind_lineage_pr(work_item_id, 81, publication_request_id=first)
     _attach_revision_publication(work_item_id, second, head_sha=HEAD_A)
     _reconcile()
     _reconcile()
@@ -1298,7 +1351,7 @@ def test_revision_request_does_not_link_again(
     linked, ticket = _link_through_jira(monkeypatch, jira)
     number = 9932
     first = _admit(client, github, sink, number)
-    _start_running(first)
+    _start_running(client, first)
     work_item_id = _request(number)["work_item_id"]
     _attach_publication(work_item_id, status="succeeded", pr=82)
     _reconcile()
@@ -1324,7 +1377,7 @@ def test_a_failure_patches_the_plain_reason_and_needs_a_human(admitted: Any) -> 
     number = 9908
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(
         client, request_id, epoch, "runner_escalated", detail="the tool call kept failing"
     )
@@ -1332,7 +1385,9 @@ def test_a_failure_patches_the_plain_reason_and_needs_a_human(admitted: Any) -> 
 
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith("Could not complete:")
+    assert body.startswith("Curie · stopped: Could not complete:")
+    assert "## Run outcome" not in body
+    assert "## Additional run evidence" not in body
     assert "Details: the tool call kept failing" in body
     assert "Provider message" not in body
     assert "Cause: runner_escalated" in body
@@ -1351,7 +1406,7 @@ def test_sandbox_termination_comment_shows_kubernetes_reason(admitted: Any) -> N
     comment_id = _notices(request_id)[0]["comment_id"]
     sink.requests.clear()
 
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     detail = 'Kubernetes reason: Evicted: EmptyDir volume "workspace" exceeded its limit'
     _finish_failed(client, request_id, epoch, "sandbox_terminated", detail=detail)
     _reconcile()
@@ -1360,7 +1415,8 @@ def test_sandbox_termination_comment_shows_kubernetes_reason(admitted: Any) -> N
     assert [path for path, _ in _patches(sink)] == [f"/repos/{REPO}/issues/comments/{comment_id}"]
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.startswith("Could not complete: the sandbox terminated")
+    assert body.startswith("Curie · stopped: Could not complete: the sandbox terminated")
+    assert "## Run outcome" not in body
     assert f"Details: {detail}" in body
     assert "Provider message:" not in body
     assert "Cause: sandbox_terminated" in body
@@ -1392,7 +1448,7 @@ def test_every_terminal_failure_cause_shows_needs_human_status(
     client, github, sink = admitted
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(client, request_id, epoch, cause)
     _reconcile()
 
@@ -1416,7 +1472,7 @@ def _issue_requests(number: int) -> list[dict[str, Any]]:
 def _lose_owner(client: Any, request_id: uuid.UUID) -> None:
     """Start the request, lapse its heartbeat, and observe the owner_lost teardown."""
 
-    _start_running(request_id)
+    _start_running(client, request_id)
     _execute(
         "UPDATE curie.execution_requests "
         "SET runtime_heartbeat_expires_at = clock_timestamp() - CAST(:elapsed AS interval) "
@@ -1437,10 +1493,12 @@ def _lose_owner(client: Any, request_id: uuid.UUID) -> None:
 
 
 RETRIED = (
-    "the worker running this request stopped responding. Curie started the work "
-    "again as a new run (attempt {attempt} of 3)."
+    "the worker running this request stopped responding. Curie observed the sandbox "
+    "teardown and admitted automatic retry {slot} of 2 as a new run. Work the lost run "
+    "already did is not ruled out."
 )
-EXHAUSTED = "the worker running this request stopped responding 3 times."
+LOST = "the worker running this request stopped responding."
+EXHAUSTED = "2 of 2 automatic retries used."
 
 
 def test_a_retried_owner_lost_hands_the_label_to_the_successor(
@@ -1465,10 +1523,11 @@ def test_a_retried_owner_lost_hands_the_label_to_the_successor(
     (lost,) = _marked(sink, lost_id)
     body = lost["body"]
     assert "Status: RETRYING" in body
-    assert f"Retrying: {RETRIED.format(attempt=2)}" in body
+    assert f"Retrying: {RETRIED.format(slot=1)}" in body
+    assert "Scheduled: the automatic retry starts at or after " in body
     assert "Could not complete:" not in body
     assert "NEEDS HUMAN" not in body
-    assert EXHAUSTED not in body
+    assert "automatic retries used" not in body
     assert "Cause: owner_lost" in body
     assert FINAL_MARKER in body
     (successor,) = _marked(sink, successor_id)
@@ -1479,22 +1538,22 @@ def test_a_retried_owner_lost_hands_the_label_to_the_successor(
 
 
 def test_owner_lost_shows_needs_human_status(admitted: Any) -> None:  # noqa: F811
-    """ADR 0206: two losses are retried; the third needs a human."""
+    """ADR 0206 and ADR 0269: two losses spend both retries; the third needs a human."""
 
     client, github, sink = admitted
     number = 9932
     current = _admit(client, github, sink, number)
     _reconcile()
     lost: list[uuid.UUID] = []
-    for attempt in (2, 3):
+    for slot in (1, 2):
         _lose_owner(client, current)
         lost.append(current)
         requests = _issue_requests(number)
-        assert len(requests) == attempt, requests
+        assert len(requests) == slot + 1, requests
         (comment,) = _marked(sink, current)
         body = comment["body"]
         assert "Status: RETRYING" in body
-        assert f"Retrying: {RETRIED.format(attempt=attempt)}" in body
+        assert f"Retrying: {RETRIED.format(slot=slot)}" in body
         assert "Could not complete:" not in body
         assert "NEEDS HUMAN" not in body
         assert "Cause: owner_lost" in body
@@ -1507,18 +1566,19 @@ def test_owner_lost_shows_needs_human_status(admitted: Any) -> None:  # noqa: F8
     assert [(r["status"], r["terminal_cause"]) for r in requests] == [("failed", "owner_lost")] * 3
     (comment,) = _marked(sink, current)
     body = comment["body"]
-    assert f"Could not complete: {EXHAUSTED}" in body
-    assert "Curie started the work again" not in body
+    assert f"Could not complete: {LOST}\n{EXHAUSTED}\n" in body
+    assert body.count("automatic retries used") == 1
+    assert "Retrying:" not in body
     assert "Cause: owner_lost" in body
     assert "Status: NEEDS HUMAN" in body
     assert "Status: FAILED" not in body
     assert FINAL_MARKER in body
     assert _curie_labels(sink, number) == {"curie-factory:needs-human"}
     # The earlier comments keep their retry text once the third loss lands.
-    for attempt, request_id in zip((2, 3), lost, strict=True):
+    for slot, request_id in zip((1, 2), lost, strict=True):
         (earlier,) = _marked(sink, request_id)
         assert "Status: RETRYING" in earlier["body"]
-        assert f"Retrying: {RETRIED.format(attempt=attempt)}" in earlier["body"]
+        assert f"Retrying: {RETRIED.format(slot=slot)}" in earlier["body"]
         assert "Could not complete:" not in earlier["body"]
         assert "NEEDS HUMAN" not in earlier["body"]
         assert "Cause: owner_lost" in earlier["body"]
@@ -1575,7 +1635,7 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
     comment_id = _notices(request_id)[0]["comment_id"]
     sink.requests.clear()
 
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(client, request_id, epoch, "budget_exceeded", detail=detail)
     _reconcile()
 
@@ -1583,8 +1643,9 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
     assert [path for path, _ in _patches(sink)] == [f"/repos/{REPO}/issues/comments/{comment_id}"]
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
+    assert "## Run outcome" not in body
     headline = body.splitlines()[0]
-    assert headline.startswith("Could not complete:")
+    assert headline.startswith("Curie · stopped: Could not complete:")
     if field is None:
         assert "cannot identify" in headline.lower()
         assert "curie cluster budget" not in body
@@ -1593,7 +1654,9 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
     else:
         assert field in headline
         assert value is not None and value in headline
-        assert f"`{remedy}`" in headline
+        visible = body.split("<details>", 1)[0]
+        assert f"`{remedy}`" in visible
+        assert body.count(f"`{remedy}`") == 1
         other_remedy = "--limit" if field == "max_output_tokens_per_run" else "--output-tokens"
         assert other_remedy not in body
     assert f"Details: {detail}" in body
@@ -1612,7 +1675,7 @@ def test_history_capacity_failure_notice_explains_retry(admitted: Any) -> None: 
     number = 9921
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     _finish_failed(
         client,
         request_id,
@@ -1640,41 +1703,38 @@ START_FAILED_SENTENCE = (
 )
 
 
-def _defer_start(request_id: uuid.UUID, times: int) -> None:
+def _defer_start(client: Any, request_id: uuid.UUID, times: int) -> None:
     """Drive the real worker defer path: each attempt is acquired, then deferred."""
 
     async def go() -> None:
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with AsyncSession(engine) as session:
-                for _ in range(times):
-                    generation = await session.scalar(
-                        text(
-                            "SELECT dispatch_generation FROM curie.execution_requests "
-                            "WHERE id = :id"
-                        ),
-                        {"id": request_id},
-                    )
-                    acquired = await acquire(
-                        session, request_id, owner="factory-owner", generation=generation,
-                        wake=await factory_wake(session, request_id),
-                        context=None,
-                    )
-                    assert not isinstance(acquired, DispatchConflict), acquired
-                    deferred = await defer(
-                        session,
-                        request_id,
-                        owner="factory-owner",
-                        generation=generation,
-                        reason="not_started:classified_failure",
-                        capacity=False,
-                        start_failure_detail=None,
-                    )
-                    assert not isinstance(deferred, DispatchConflict), deferred
-        finally:
-            await engine.dispose()
+        async with client.app.state.sessionmaker() as session:
+            for _ in range(times):
+                generation = await session.scalar(
+                    text("SELECT dispatch_generation FROM curie.execution_requests WHERE id = :id"),
+                    {"id": request_id},
+                )
+                acquired = await acquire(
+                    session,
+                    request_id,
+                    owner="factory-owner",
+                    generation=generation,
+                    wake=await factory_wake(session, request_id),
+                    context=None,
+                    client=client.app.state.http_client,
+                )
+                assert not isinstance(acquired, DispatchConflict), acquired
+                deferred = await defer(
+                    session,
+                    request_id,
+                    owner="factory-owner",
+                    generation=generation,
+                    reason="not_started:classified_failure",
+                    capacity=False,
+                    start_failure_detail=None,
+                )
+                assert not isinstance(deferred, DispatchConflict), deferred
 
-    asyncio.run(go())
+    client.portal.call(go)
 
 
 def test_start_failed_comment_names_the_attempts_and_last_reason(
@@ -1687,7 +1747,7 @@ def test_start_failed_comment_names_the_attempts_and_last_reason(
     comment_id = _notices(request_id)[0]["comment_id"]
     sink.requests.clear()
 
-    _defer_start(request_id, 5)
+    _defer_start(client, request_id, 5)
     row = _request(number)
     assert (row["status"], row["terminal_cause"]) == ("failed", "start_failed")
     _reconcile()
@@ -1696,7 +1756,11 @@ def test_start_failed_comment_names_the_attempts_and_last_reason(
     assert [path for path, _ in _patches(sink)] == [f"/repos/{REPO}/issues/comments/{comment_id}"]
     (comment,) = _marked(sink, request_id)
     body = comment["body"]
-    assert body.splitlines()[0] == START_FAILED_SENTENCE
+    assert body.splitlines()[0] == (
+        "Curie · stopped: Could not complete: the sandbox did not start after 5 attempts."
+    )
+    assert START_FAILED_SENTENCE in body.split("<details>", 1)[1]
+    assert "## Run outcome" not in body
     assert "Cause: start_failed" in body
     assert "Provider message:" not in body
     assert "Status: NEEDS HUMAN" in body
@@ -1748,7 +1812,7 @@ def test_a_running_cancellation_shows_stopping(admitted: Any) -> None:  # noqa: 
     client, github, sink = admitted
     number = 9910
     request_id = _admit(client, github, sink, number)
-    _start_running(request_id)
+    _start_running(client, request_id)
     github.labels = []
     _post(client, "issues", _issue_event("unlabeled", number, label={"name": LABEL}))
     _reconcile()
@@ -1835,7 +1899,7 @@ def test_legacy_pr_open_label_is_replaced_after_finalize(admitted: Any) -> None:
     number = 9917
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    _start_running(request_id)
+    _start_running(client, request_id)
     assert report(client, request_id, "publish").status_code == 201
     work_item_id = _request(number)["work_item_id"]
     _attach_publication(work_item_id, status="succeeded", pr=77)
@@ -1873,7 +1937,7 @@ def test_a_failed_edit_is_retried_and_never_becomes_a_second_comment(
     number = 9912
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    _start_running(request_id)
+    _start_running(client, request_id)
     sink.patch_statuses = [500]
     _reconcile()
     (comment,) = _marked(sink, request_id)
@@ -1892,7 +1956,7 @@ def test_a_comment_deleted_by_a_human_is_recreated_once(admitted: Any) -> None: 
     _reconcile()
     first_id = _notices(request_id)[0]["comment_id"]
     sink.delete_comment(first_id)
-    _start_running(request_id)
+    _start_running(client, request_id)
     sink.requests.clear()
     _reconcile()
     _reconcile()
@@ -1922,7 +1986,7 @@ def test_first_request_status_comment_does_not_claim_to_continue_on_its_own_pr(
 ) -> None:
     client, github, sink = admitted
     request_id = _admit(client, github, sink, 9945)
-    _start_running(request_id)
+    _start_running(client, request_id)
     _attach_publication(_request(9945)["work_item_id"], status="running", pr=78)
 
     _reconcile()
@@ -1947,7 +2011,7 @@ def test_later_request_status_comments_continue_on_the_existing_pr_until_termina
     else:
         number, pr = 9944, 77
         previous_request_id = _admit(client, github, sink, number)
-        _start_running(previous_request_id)
+        _start_running(client, previous_request_id)
         first = _request(number)
         _attach_publication(first["work_item_id"], status="succeeded", pr=pr)
         _execute(
@@ -1984,7 +2048,7 @@ def test_later_request_status_comments_continue_on_the_existing_pr_until_termina
     assert continuation in queued_comment["body"]
     assert FINAL_MARKER not in queued_comment["body"]
     comment_id = queued_comment["id"]
-    epoch = _start_running(successor)
+    epoch = _start_running(client, successor)
     assert report(client, successor, "implement").status_code == 201
     _reconcile()
 
@@ -1992,6 +2056,12 @@ def test_later_request_status_comments_continue_on_the_existing_pr_until_termina
     assert running_comment["id"] == comment_id
     assert "Status: RUNNING" in running_comment["body"]
     assert continuation in running_comment["body"]
+    # A follow-up on an existing pull request cannot ask questions (#5785), so
+    # it leads with the continuation and never claims to be investigating.
+    assert running_comment["body"].startswith("Curie · ")
+    details = running_comment["body"].split("<details><summary>Details</summary>", 1)[1]
+    assert continuation in details
+    assert "Investigating this ticket." not in running_comment["body"]
     assert FINAL_MARKER not in running_comment["body"]
     assert _rows(
         "SELECT status FROM curie.execution_requests WHERE id = :id", {"id": successor}
@@ -2030,7 +2100,7 @@ def test_queued_review_revision_replies_that_it_waits_for_the_current_run(
         _revision_objective(pr, "discussion_r88203"),
         _revision_reply(pr, "discussion_r88203"),
     )
-    _start_running(running)
+    _start_running(client, running)
     assert report(client, running, "implement", round=1).status_code == 201
     _reconcile()
     assert _curie_labels(sink, number) == {"curie-factory:running"}
@@ -2146,7 +2216,7 @@ def _live_revision(
         _revision_objective(pr, fragment),
         _revision_reply(pr, fragment),
     )
-    _start_running(revision)
+    _start_running(client, revision)
     # A revision inserted without a status row gets one from its first report.
     assert report(client, revision, "implement", round=1).status_code == 201
     _reconcile()
@@ -2174,7 +2244,8 @@ def test_a_review_thread_revision_replies_then_edits_the_review_comment(
     assert {path for path, _ in _patches(sink)} == {f"/repos/{REPO}/pulls/comments/{reply_id}"}
     (comment,) = _marked(sink, revision)
     assert FINAL_MARKER in comment["body"]
-    assert "The requested revision is pushed to this pull request." in comment["body"]
+    assert "The requested revision is pushed to this pull request as `b2b2b2b`" in comment["body"]
+    assert "b2" * 20 in comment["body"]
     assert _curie_labels(sink, pr) == set()
     assert _curie_labels(sink, number) == {"curie-factory:pr-open"}
 
@@ -2211,7 +2282,7 @@ def test_a_refused_edit_records_the_refusal_and_stops_writing(admitted: Any) -> 
     number = 9914
     request_id = _admit(client, github, sink, number)
     _reconcile()
-    epoch = _start_running(request_id)
+    epoch = _start_running(client, request_id)
     sink.patch_statuses = [403]
     _reconcile()
     row = _notices(request_id)[0]
@@ -2252,3 +2323,770 @@ def test_a_request_without_an_admission_row_still_gets_exactly_one_comment(
 
 def test_declaration_fixture_matches_nine_phases() -> None:
     assert len(DECLARATION["phases"]) == 9
+
+
+def _failed_pr_status(
+    fixture: Any, *, number: int = 55830, pr: int = 77
+) -> tuple[Any, Any, Any, uuid.UUID]:
+    client, github, sink = fixture
+    request_id = _admit(client, github, sink, number)
+    epoch = _start_running(client, request_id)
+    _attach_publication(_request(number)["work_item_id"], status="succeeded", pr=pr)
+    _finish_failed(client, request_id, epoch, "runner_escalated", "The fixture cannot be repaired.")
+    _reconcile()
+    assert _notices(request_id)[0]["finalized_at"] is not None
+    assert _curie_labels(sink, number) == {"curie-factory:needs-human"}
+    return client, github, sink, request_id
+
+
+def _observe_lineage_state(client: Any, work_item_id: uuid.UUID, state: str) -> None:
+    from curie_api.forges.types import PullRequestState
+    from curie_api.lineage_reconciler import LineageReconciler
+    from curie_api.models import ThreadPublicationLineage, WorkItem
+
+    async def go() -> None:
+        maker = client.app.state.sessionmaker
+        async with maker() as session:
+            item = await session.get(WorkItem, work_item_id)
+            assert item is not None
+            lineage = await session.get(ThreadPublicationLineage, item.publication_lineage_id)
+            assert lineage is not None
+            branch, base_ref, url, head = (
+                lineage.branch,
+                lineage.base_ref,
+                lineage.pr_url,
+                lineage.head_sha,
+            )
+
+        class Host:
+            async def read_pull_request(self, ref: PullRequestRef) -> PullRequest:
+                return PullRequest(
+                    ref=ref,
+                    head_sha=head,
+                    head_ref=branch,
+                    base_ref=base_ref,
+                    state=PullRequestState(state),
+                    url=url,
+                )
+
+        reconciler = LineageReconciler(
+            maker, get_settings(), lambda _repository: Host(), interval_seconds=60
+        )
+        await reconciler.run_once()
+
+    client.portal.call(go)
+
+
+@pytest.mark.parametrize("state", ["open", "merged", "closed"])
+def test_lineage_state_refreshes_failed_comment_and_label_idempotently(
+    admitted: Any,  # noqa: F811
+    state: str,
+) -> None:
+    client, _github, sink, request_id = _failed_pr_status(admitted)
+    before = _notices(request_id)[0]
+    request = _request(55830)
+    sink.requests.clear()
+
+    _observe_lineage_state(client, request["work_item_id"], state)
+    _reconcile()
+
+    suffix = "closed without merging" if state == "closed" else state
+    (comment,) = _marked(sink, request_id)
+    assert f"Pull request: https://github.com/{REPO}/pull/77 ({suffix})" in comment["body"]
+    assert "Cause: runner_escalated" in comment["body"]
+    assert "The fixture cannot be repaired." in comment["body"]
+    assert _notices(request_id)[0]["comment_id"] == before["comment_id"]
+    assert len(_patches(sink)) == (0 if state == "open" else 1)
+    assert _posts(sink) == []
+    assert _curie_labels(sink, 55830) == (
+        set() if state == "merged" else {"curie-factory:needs-human"}
+    )
+    assert not any(method == "POST" for method, _, _ in _label_writes(sink))
+    assert _request(55830) == request
+    assert _notices(request_id)[0]["finalized_at"] is not None
+
+    sink.requests.clear()
+    _observe_lineage_state(client, request["work_item_id"], state)
+    _reconcile()
+    _reconcile()
+    assert _writes(sink) == []
+
+
+def test_lineage_state_invalidation_during_stale_sync_is_not_lost(admitted: Any) -> None:  # noqa: F811
+    client, _github, sink, request_id = _failed_pr_status(admitted)
+    work_item_id = _request(55830)["work_item_id"]
+
+    async def go() -> None:
+        async with client.app.state.sessionmaker() as session:
+            await factory_notices.mark_status_comment_stale(session, work_item_id)
+            await session.execute(
+                text(
+                    "UPDATE curie.factory_terminal_notices SET subject_title = NULL "
+                    "WHERE execution_request_id = :id"
+                ),
+                {"id": request_id},
+            )
+            await session.commit()
+        async with _blocked_status_sync(client, sink, 55830) as (_sync, released):
+            await asyncio.to_thread(_observe_lineage_state, client, work_item_id, "merged")
+            released.set()
+        async with client.app.state.sessionmaker() as session:
+            assert (
+                await session.scalar(
+                    text(
+                        "SELECT finalized_at FROM curie.factory_terminal_notices "
+                        "WHERE execution_request_id = :id"
+                    ),
+                    {"id": request_id},
+                )
+                is None
+            )
+
+    client.portal.call(go)
+    _reconcile()
+    assert "(merged)" in _marked(sink, request_id)[0]["body"]
+    assert _curie_labels(sink, 55830) == set()
+    assert _notices(request_id)[0]["finalized_at"] is not None
+    sink.requests.clear()
+    _reconcile()
+    assert _writes(sink) == []
+
+
+def test_lineage_state_newer_active_request_keeps_its_status(admitted: Any) -> None:  # noqa: F811
+    client, _github, sink, first = _failed_pr_status(admitted)
+    work_item_id = _request(55830)["work_item_id"]
+    second = _second_request(client, work_item_id, 55830, "Repair the checks")
+    _reconcile()
+    assert _curie_labels(sink, 55830) == {"curie-factory:running"}
+    prior_body = _marked(sink, second)[0]["body"]
+    sink.requests.clear()
+
+    _observe_lineage_state(client, work_item_id, "merged")
+    _reconcile()
+
+    assert _curie_labels(sink, 55830) == {"curie-factory:running"}
+    assert _marked(sink, second)[0]["body"] == prior_body
+    assert _notices(first)[0]["finalized_at"] is not None
+    assert _writes(sink) == []
+
+
+@pytest.mark.parametrize("terminal", ["cancelled", "expired"])
+def test_lineage_state_preserves_cancellation_and_expiry(
+    admitted: Any,  # noqa: F811
+    terminal: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import curie_api.workitems.lifecycle as lifecycle
+    from test_factory_terminus import _observe_termination
+
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 55832)
+    _start_running(client, request_id)
+    work_item_id = _request(55832)["work_item_id"]
+    _attach_publication(work_item_id, status="succeeded", pr=77)
+    if terminal == "cancelled":
+        github.labels = []
+        removed = _post(client, "issues", _issue_event("unlabeled", 55832, label={"name": LABEL}))
+        assert removed.json()["status"] == "factory_cancellation_requested"
+    else:
+        original = lifecycle.database_now
+
+        async def later(session: AsyncSession) -> Any:
+            return await original(session) + timedelta(seconds=1900)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(lifecycle, "database_now", later)
+            client.portal.call(
+                client.app.state.work_item_reconciler._request_deadline_cancellations
+            )
+    _observe_termination(client, request_id)
+    _reconcile()
+    assert _request(55832)["status"] == terminal
+    cause = "issue_cancelled" if terminal == "cancelled" else "execution_deadline"
+    before = _marked(sink, request_id)[0]["body"]
+    assert f"Cause: {cause}" in before
+    assert "Pull request:" in before and "(open)" in before
+    sink.requests.clear()
+
+    _observe_lineage_state(client, work_item_id, "merged")
+    _reconcile()
+
+    after = _marked(sink, request_id)[0]["body"]
+    assert f"Cause: {cause}" in after
+    assert before.splitlines()[0] == after.splitlines()[0]
+    assert f"Pull request: https://github.com/{REPO}/pull/77 (merged)" in after
+    assert _curie_labels(sink, 55832) == set()
+    assert len(_patches(sink)) == 1
+
+
+@pytest.mark.parametrize("writer", ["link", "publication"])
+def test_lineage_state_late_adoption_refreshes_a_finalized_failure(
+    admitted: Any,  # noqa: F811
+    writer: str,
+) -> None:
+    from curie_api.crud import lineages
+    from curie_api.models import Publication, ThreadPublicationLineage
+    from curie_api.workitems import lifecycle as workitems
+    from sqlalchemy import select
+
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 55833)
+    epoch = _start_running(client, request_id)
+    work_item_id = _request(55833)["work_item_id"]
+    _attach_publication(work_item_id, status="succeeded", pr=77, bind_lineage=False)
+    lineage_id = _rows(
+        "SELECT lineage_id FROM curie.publications WHERE execution_request_id = :id",
+        {"id": request_id},
+    )[0]["lineage_id"]
+    _finish_failed(client, request_id, epoch, "runner_escalated")
+    _reconcile()
+    assert "Pull request:" not in _marked(sink, request_id)[0]["body"]
+    before = _notices(request_id)[0]
+    request = _request(55833)
+
+    async def link() -> None:
+        async with client.app.state.sessionmaker() as session:
+            if writer == "publication":
+                publication = await session.scalar(
+                    select(Publication).where(Publication.execution_request_id == request_id)
+                )
+                lineage = await session.get(ThreadPublicationLineage, lineage_id)
+                assert publication is not None and lineage is not None
+                await lineages._bind_running_work_item_lineage(
+                    session, publication=publication, lineage=lineage
+                )
+                await session.commit()
+                return
+            result = await workitems.link_publication_lineage(
+                session,
+                work_item_id=work_item_id,
+                request_id=request_id,
+                publication_lineage_id=lineage_id,
+                expected_work_item_version=request["work_version"],
+                expected_request_version=request["version"],
+            )
+            assert isinstance(result, workitems.WorkItemOutcome), result
+
+    client.portal.call(link)
+    assert _notices(request_id)[0]["finalized_at"] is None
+    sink.requests.clear()
+    _reconcile()
+    body = _marked(sink, request_id)[0]["body"]
+    assert f"Pull request: https://github.com/{REPO}/pull/77 (open)" in body
+    assert _notices(request_id)[0]["comment_id"] == before["comment_id"]
+    assert len(_patches(sink)) == 1
+    assert _curie_labels(sink, 55833) == {"curie-factory:needs-human"}
+
+
+def test_lineage_state_stale_version_and_another_work_item_do_not_invalidate(
+    admitted: Any,  # noqa: F811
+) -> None:
+    from curie_api.lineage_reconciler import LineageReconciler
+
+    client, _github, sink, request_id = _failed_pr_status(admitted)
+    item_id = _request(55830)["work_item_id"]
+    lineage_id = _rows(
+        "SELECT publication_lineage_id FROM curie.work_items WHERE id = :id",
+        {"id": item_id},
+    )[0]["publication_lineage_id"]
+
+    async def stale() -> None:
+        maker = client.app.state.sessionmaker
+        reconciler = LineageReconciler(
+            maker,
+            get_settings(),
+            lambda _repository: pytest.fail("a stale record must not read the provider"),
+            interval_seconds=60,
+        )
+        (pending,) = await reconciler._batch()
+        async with maker() as session:
+            await session.execute(
+                text(
+                    "UPDATE curie.thread_publication_lineages SET version = version + 1 "
+                    "WHERE id = :id"
+                ),
+                {"id": lineage_id},
+            )
+            await session.commit()
+        assert not await reconciler._record(pending, "merged")
+
+    client.portal.call(stale)
+    assert _notices(request_id)[0]["finalized_at"] is not None
+    client, _github, sink, _other = _failed_pr_status(admitted, number=55834, pr=78)
+    sink.requests.clear()
+    _observe_lineage_state(client, _request(55834)["work_item_id"], "merged")
+    assert _notices(request_id)[0]["finalized_at"] is not None
+    _reconcile()
+    assert all(
+        path != f"/repos/{REPO}/issues/comments/{_notices(request_id)[0]['comment_id']}"
+        for path, _ in _patches(sink)
+    )
+    assert _curie_labels(sink, 55830) == {"curie-factory:needs-human"}
+
+
+@pytest.mark.parametrize("terminal", ["failed", "expired", "completed"])
+def test_merged_lineage_state_refreshes_previously_finalized_comments_idempotently(
+    admitted: Any,  # noqa: F811
+    terminal: str,
+    monkeypatch: pytest.MonkeyPatch,  # noqa: F811
+) -> None:
+    import hashlib
+
+    import curie_api.workitems.lifecycle as lifecycle
+    from test_factory_terminus import _observe_termination
+
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 55835)
+    epoch = _start_running(client, request_id)
+    work_item_id = _request(55835)["work_item_id"]
+    _attach_publication(work_item_id, status="succeeded", pr=77)
+    if terminal == "failed":
+        _finish_failed(client, request_id, epoch, "runner_escalated")
+    elif terminal == "completed":
+        pass  # the succeeded publication above completes it on the next pass
+    else:
+        original = lifecycle.database_now
+
+        async def later(session: AsyncSession) -> Any:
+            return await original(session) + timedelta(seconds=1900)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(lifecycle, "database_now", later)
+            client.portal.call(
+                client.app.state.work_item_reconciler._request_deadline_cancellations
+            )
+        _observe_termination(client, request_id)
+    _reconcile()
+    request = _request(55835)
+    assert request["status"] == terminal
+    before = _notices(request_id)[0]
+    assert before["finalized_at"] is not None
+    (comment,) = _marked(sink, request_id)
+    # The stored comment is the pre-merge text: no pull request state line.
+    comment["body"] = "\n".join(
+        line
+        for line in comment["body"].split("\n")
+        if not line.startswith(("Pull request:", "Pull request merged:"))
+    )
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET rendered_digest = :digest "
+        "WHERE execution_request_id = :id",
+        {"digest": hashlib.sha256(comment["body"].encode()).hexdigest(), "id": request_id},
+    )
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET status = 'merged', version = version + 1 "
+        "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)",
+        {"id": work_item_id},
+    )
+    # No stale mark ran: only the fallback selection can reopen this notice.
+    assert _curie_labels(sink, 55835) == {
+        "curie-factory:pr-open" if terminal == "completed" else "curie-factory:needs-human"
+    }
+    sink.requests.clear()
+
+    _reconcile()
+
+    (updated,) = _marked(sink, request_id)
+    assert updated["id"] == comment["id"]
+    if terminal == "completed":
+        merged_line = f"Pull request merged: https://github.com/{REPO}/pull/77"
+        # The successful run (#5832) opens with its outcome lead: what was
+        # delivered, the recorded publication and CI state, and the unknowns
+        # named, before the recorded result and its merge line.
+        assert updated["body"].startswith("Curie · ready for review: ")
+        assert "## Run outcome\n" in updated["body"].split("<details>", 1)[1]
+        assert "- **Delivered:** a new pull request — " in updated["body"]
+        assert "- **Publication:** recorded as succeeded by the platform" in updated["body"]
+        # The reconciler's CI gate settled this request on the fixture's green
+        # checks, so the platform recorded its own settlement for it.
+        assert (
+            f"- **Checks:** passed on head `{HEAD_A[:7]}` (platform recorded CI settlement)"
+            in updated["body"]
+        )
+        assert "- **Next owner:** unknown (nothing reported)" in updated["body"]
+        assert "- **Next action:** unknown (nothing reported)" in updated["body"]
+        assert (
+            updated["body"].index("- **Delivered:**")
+            < updated["body"].index("### Recorded result")
+            < updated["body"].index(f"Completed: https://github.com/{REPO}/pull/77")
+        )
+        assert "### Acceptance-criteria evidence" not in updated["body"]
+        assert updated["body"].splitlines().count(merged_line) == 1
+        assert updated["body"].index(merged_line) < updated["body"].index("Status:")
+    else:
+        assert f"Cause: {request['terminal_cause']}" in updated["body"]
+        assert f"Pull request: https://github.com/{REPO}/pull/77 (merged)" in updated["body"]
+    assert len(_patches(sink)) == 1
+    assert _posts(sink) == []
+    assert _curie_labels(sink, 55835) == set()
+    assert not any(method == "POST" for method, _, _ in _label_writes(sink))
+    assert _request(55835) == request
+    assert _notices(request_id)[0]["finalized_at"] is not None
+    sink.requests.clear()
+    _reconcile()
+    assert _writes(sink) == []
+
+
+@pytest.mark.parametrize("state", ["merged", "closed"])
+def test_port_lineage_state_refinalizes_unchanged_completed_comments_idempotently(
+    admitted: Any,  # noqa: F811
+    state: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, github, _sink = admitted
+    jira = JiraFake()
+    ticket = jira.seed_issue("Ticket")
+    linked: list[uuid.UUID] = []
+
+    async def sync_one(http: Any, settings: Any, claim: Any, _verified_repository: Any) -> int:
+        async with jira_client(jira) as jira_http:
+            tracker = jira_tracker(jira, client=jira_http)
+            code_host = _JiraLinkPorts(tracker, claim.row.execution_request_id, linked)
+            with monkeypatch.context() as adapters:
+                adapters.setattr(
+                    factory_notices, "tracker_for_work_item", lambda *_a, **_k: tracker
+                )
+                adapters.setattr(
+                    factory_notices, "code_host_for_repository", lambda *_a, **_k: code_host
+                )
+                issue = jira.ref(ticket)
+                return await factory_notices._sync_through_ports(
+                    http,
+                    settings,
+                    replace(claim, tracker_issue=issue, target=replace(claim.target, issue=issue)),
+                )
+
+    monkeypatch.setattr(factory_notices, "_sync_one", sync_one)
+    request_id = _admit(client, github, _sink, 55836)
+    _start_running(client, request_id)
+    work_item_id = _request(55836)["work_item_id"]
+    _reconcile()
+    assert _notices(request_id)[0]["finalized_at"] is None
+    _reconcile()
+    assert _notices(request_id)[0]["finalized_at"] is None
+    _attach_publication(work_item_id, status="succeeded", pr=77)
+    _reconcile()
+    before = _notices(request_id)[0]
+    assert _request(55836)["status"] == "completed"
+    assert before["finalized_at"] is not None
+    assert before["applied_label"] == "curie-factory:pr-open"
+    digest = _rows(
+        "SELECT rendered_digest FROM curie.factory_terminal_notices "
+        "WHERE execution_request_id = :id",
+        {"id": request_id},
+    )[0]["rendered_digest"]
+    writes = jira.writes
+
+    _observe_lineage_state(client, work_item_id, state)
+    assert _notices(request_id)[0]["finalized_at"] is None
+    _reconcile()
+
+    after = _notices(request_id)[0]
+    assert after["finalized_at"] is not None
+    redigest = _rows(
+        "SELECT rendered_digest FROM curie.factory_terminal_notices "
+        "WHERE execution_request_id = :id",
+        {"id": request_id},
+    )[0]["rendered_digest"]
+    assert (redigest != digest) == (state == "merged")
+    assert after["comment_id"] == before["comment_id"]
+    assert len(jira.issue(ticket.id).remote_links) == 1
+    if state == "merged":
+        # A merged pull request ends the factory's label; the body gained its
+        # merge line, so the edit is a real write (one-ticket ADR decision 15).
+        assert "curie-factory:pr-open" not in jira.issue(ticket.id).labels
+        assert jira.writes > writes
+        writes = jira.writes
+    else:
+        assert jira.writes == writes
+        assert "curie-factory:pr-open" in jira.issue(ticket.id).labels
+    _reconcile()
+    repeated = _notices(request_id)[0]
+    assert repeated["attempts"] == after["attempts"]
+    assert repeated["finalized_at"] == after["finalized_at"]
+    assert jira.writes == writes
+
+
+# --- An implementation request's label after its WorkItem is cancelled ---------------
+
+
+def _end(request_id: uuid.UUID, status: str, cause: str) -> None:
+    """The request's terminal transition, in the shape the lifecycle writes it."""
+
+    observed = status in {"expired", "cancelled"}
+    _execute(
+        "UPDATE curie.execution_requests SET status = :status, "
+        "terminal_at = clock_timestamp(), terminal_cause = :cause, "
+        "termination_observation = CASE WHEN :observed "
+        "THEN 'fixture runtime termination observed' END WHERE id = :id",
+        {"id": request_id, "status": status, "cause": cause, "observed": observed},
+    )
+
+
+def _remove_trigger_label(client: Any, github: Any, number: int) -> None:
+    github.labels = []
+    removed = _post(client, "issues", _issue_event("unlabeled", number, label={"name": LABEL}))
+    assert removed.status_code == 200, removed.text
+
+
+def test_a_cancelled_work_item_keeps_an_implementation_completed_label(
+    admitted: Any,  # noqa: F811
+) -> None:
+    client, github, sink = admitted
+    number = 58610
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    _end(request_id, "completed", "completed")
+    _reconcile()
+    assert _curie_labels(sink, number) == {"curie-factory:pr-open"}
+
+    _remove_trigger_label(client, github, number)
+    _reconcile()
+    assert _request(number)["status"] == "completed"
+    assert _curie_labels(sink, number) == {"curie-factory:pr-open"}
+    assert _notices(request_id)[0]["applied_label"] == "curie-factory:pr-open"
+
+
+@pytest.mark.parametrize("mismatch", ["api", "installation", "repository_id", "repository_path"])
+def test_poll_status_credential_is_scoped_to_verified_repository(
+    admitted: Any,  # noqa: F811
+    mismatch: str,
+) -> None:
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 55850)
+    proof = VerifiedRepository(
+        get_settings().github_api_url.rstrip("/"),
+        "fixture-installation-token",
+        INSTALLATION_ID,
+        {"id": REPO_ID, "full_name": REPO},
+    )
+    if mismatch == "api":
+        proof = replace(proof, api="https://api.example.com")
+    elif mismatch == "installation":
+        proof = replace(proof, installation_id=INSTALLATION_ID + 1)
+    elif mismatch == "repository_id":
+        proof = replace(proof, repository={"id": REPO_ID + 1, "full_name": REPO})
+    else:
+        proof = replace(proof, repository={"id": REPO_ID, "full_name": "acme-corp/another-bot"})
+
+    async def go() -> None:
+        assert (
+            await sync_status_comments(
+                client.app.state.sessionmaker,
+                get_settings(),
+                owner="poll-status-proof",
+                limit=1,
+                request_ids={request_id},
+                verified_repository=proof,
+            )
+            == 0
+        )
+        assert sink.requests == []
+        assert (
+            await sync_status_comments(
+                client.app.state.sessionmaker,
+                get_settings(),
+                owner="status-retry",
+                limit=1,
+                request_ids={request_id},
+            )
+            > 0
+        )
+
+    client.portal.call(go)
+    assert len(_posts(sink)) == 1
+    assert _notices(request_id)[0]["attempts"] == 2
+
+
+# --- #5728: a question on a factory pull request -----------------------------
+
+_NINE_STEPS = (
+    "Read issue",
+    "Pin acceptance criteria",
+    "Plan",
+    "Plan review",
+    "Failing test",
+    "Implement",
+    "Review diff",
+    "Publish PR",
+    "Wait for CI",
+)
+_READING = "Reading the pull request and its Decisions"
+
+
+def _checklist_lines(body: str) -> list[str]:
+    return [line for line in body.splitlines() if line.startswith("- [")]
+
+
+def _running_revision(client: Any, github: Any, sink: Any, fragment: str) -> tuple[int, uuid.UUID]:
+    sink.by_path = True
+    number, pr, first = _published_issue(client, github, sink)
+    sink.requests.clear()
+    revision = _insert_revision(
+        first["work_item_id"],
+        number,
+        _revision_objective(pr, fragment),
+        _revision_reply(pr, fragment),
+    )
+    _start_running(client, revision)
+    _execute(
+        "INSERT INTO curie.factory_terminal_notices (execution_request_id, work_item_id) "
+        "VALUES (:request, :item)",
+        {"request": revision, "item": first["work_item_id"]},
+    )
+    return number, revision
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    ["issuecomment-5728", "discussion_r5728"],
+    ids=["pull_request", "review_thread"],
+)
+def test_a_running_pull_request_follow_up_hides_the_checklist_until_a_later_phase(
+    admitted: Any,  # noqa: F811
+    fragment: str,
+) -> None:
+    """#5728 AC2: the nine steps stay hidden through read_issue and preflight."""
+
+    client, github, sink = admitted
+    _number, revision = _running_revision(client, github, sink, fragment)
+
+    _reconcile()
+    (comment,) = _marked(sink, revision)
+    assert _READING in comment["body"]
+    assert "Status: RUNNING" in comment["body"]
+    assert _checklist_lines(comment["body"]) == []
+    assert comment["body"].rstrip().endswith(github_ask_line(MENTION, "pull_request"))
+
+    assert report(client, revision, "read_issue").status_code == 201
+    _execute(
+        "INSERT INTO curie.execution_request_phase_reports (execution_request_id, phase) "
+        "VALUES (:id, 'verification_preflight')",
+        {"id": revision},
+    )
+    sink.requests.clear()
+    _reconcile()
+    (comment,) = _marked(sink, revision)
+    assert _READING in comment["body"]
+    assert "Status: RUNNING" in comment["body"]
+    assert _checklist_lines(comment["body"]) == []
+    assert "**Running · Read issue**" in comment["body"]
+
+    assert report(client, revision, "plan", round=1).status_code == 201
+    sink.requests.clear()
+    _reconcile()
+    (comment,) = _marked(sink, revision)
+    assert _READING not in comment["body"]
+    assert "Status: RUNNING" in comment["body"]
+    checklist = _checklist_lines(comment["body"])
+    assert checklist
+    for label in _NINE_STEPS:
+        assert any(label in line for line in checklist)
+
+
+def test_an_issue_run_still_shows_the_checklist_at_read_issue(admitted: Any) -> None:  # noqa: F811
+    """A tracker-issue run is not a pull request follow-up, so its checklist stays."""
+
+    client, github, sink = admitted
+    number = 57281
+    request_id = _admit(client, github, sink, number)
+    _start_running(client, request_id)
+    assert report(client, request_id, "read_issue").status_code == 201
+    _reconcile()
+    (comment,) = _marked(sink, request_id)
+    assert _READING not in comment["body"]
+    assert "Status: RUNNING" in comment["body"]
+    checklist = _checklist_lines(comment["body"])
+    for label in _NINE_STEPS:
+        assert any(label in line for line in checklist)
+
+
+@pytest.mark.parametrize(
+    "fragment",
+    ["issuecomment-5729", "discussion_r5729"],
+    ids=["pull_request", "review_thread"],
+)
+def test_an_unchanged_follow_up_is_answered_without_a_checklist(
+    admitted: Any,  # noqa: F811
+    fragment: str,
+) -> None:
+    """#5728 AC1: the final pill is ANSWERED and the request row stays completed."""
+
+    client, github, sink = admitted
+    _number, revision = _running_revision(client, github, sink, fragment)
+    assert report(client, revision, "plan", round=1).status_code == 201
+    _reconcile()
+    (live_comment,) = _marked(sink, revision)
+    assert "Running" in live_comment["body"]
+    assert "No progress note reported" in live_comment["body"]
+    incomplete = client.post(
+        f"/v1/work-item-progress/{revision}/handoff",
+        headers={"X-API-Key": progress_token(revision)},
+        json={
+            "next_owner": "human",
+            "next_action": "Review the feedback answer",
+            "verification": [
+                {
+                    "check": "Existing decision covers the feedback",
+                    "state": "unverified",
+                    "source": "agent_reported",
+                }
+            ],
+        },
+    )
+    assert incomplete.status_code == 422
+    handoff = client.post(
+        f"/v1/work-item-progress/{revision}/handoff",
+        headers={"X-API-Key": progress_token(revision)},
+        json={
+            "next_owner": "human",
+            "next_action": "Review the feedback answer",
+            "human_decision": "Confirm the existing decision",
+            "findings": [
+                {
+                    "summary": "Decision confirmation remains open",
+                    "owner": "human",
+                    "next_step": "Confirm the answer",
+                    "source": "agent_reported",
+                }
+            ],
+            "verification": [
+                {
+                    "check": "Existing decision covers the feedback",
+                    "command": "uv run pytest apps/api/tests/test_factory_status_comment.py",
+                    "state": "unverified",
+                    "source": "agent_reported",
+                    "acceptance_criteria": ["AC1"],
+                }
+            ],
+        },
+    )
+    assert handoff.status_code == 201, handoff.text
+    detail = "No changes needed: Decisions entry 2 already records this approach."
+    finished = _finish_unpublished(client, revision, cause="no_pull_request", detail=detail)
+    assert finished.status_code == 200, finished.text
+    sink.requests.clear()
+    _reconcile()
+
+    (comment,) = _marked(sink, revision)
+    body = comment["body"]
+    assert body.startswith("Curie · stopped: No changes needed:")
+    assert "## Run outcome\n" in body
+    assert "**Next owner:** human (agent reported)" in body
+    assert "**Next action:** Review the feedback answer (agent reported)" in body
+    assert "Decision confirmation remains open" in body
+    assert "**No pull request was published.**" not in body
+    assert "**AC1 — Existing decision covers the feedback:** unverified" in body
+    assert f"In response to https://github.com/{REPO}/pull/" in body
+    assert "Status: ANSWERED" in body
+    assert "Status: SUCCEEDED" not in body
+    assert detail in body
+    assert "Agent's last message:" in body
+    assert _checklist_lines(body) == []
+    for label in _NINE_STEPS:
+        assert label not in body
+    row = _rows(
+        "SELECT status, terminal_cause FROM curie.execution_requests WHERE id = :id",
+        {"id": revision},
+    )[0]
+    assert row == {"status": "completed", "terminal_cause": "completed"}

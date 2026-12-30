@@ -162,6 +162,7 @@ def _payload(
         branch=f"curie/publication-{publication_id.hex}",
         title="Publish cluster proof",
         transport=transport,
+        adoptable_revision_ids=(),
     )
 
 
@@ -680,6 +681,7 @@ class _NoBranchCodeHost:
         *,
         revision_id: uuid.UUID,
         expected_parent: str,
+        expected_second_parent: str | None,
     ) -> PublicationRevisionCommit:
         raise AssertionError("a failed Job has no revision commit to verify")
 
@@ -1455,7 +1457,14 @@ async def test_job_from_another_runner_image_is_adopted_through_github(
                     assert provider_requests == [
                         ("GET", f"/repos/{REPO_FULL_NAME}"),
                         ("GET", provider_branch_path),
-                    ] * base_reads
+                        (
+                            "GET",
+                            f"/repos/{REPO_FULL_NAME}/git/matching-refs/heads/{payload.branch}",
+                        ),
+                    ] + [
+                        ("GET", f"/repos/{REPO_FULL_NAME}"),
+                        ("GET", provider_branch_path),
+                    ] * (base_reads - 1)
                     assert cluster.applications == [resources.names.job]
                     assert cluster.cleanups == []
                     assert replies.texts == []
@@ -1618,6 +1627,7 @@ def _contract_payload(transport: PublicationTransport) -> PublicationPayload:
         branch=f"curie/publication-{TRANSPORT_ID.hex}",
         title="Publish contract proof",
         transport=transport,
+        adoptable_revision_ids=(),
     )
 
 

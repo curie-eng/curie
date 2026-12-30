@@ -24,11 +24,15 @@ from aci_protocol import (
     TurnSource,
 )
 from channel_protocol.reply import (
+    REPLY_WIRE_VERSION,
     NavAffordance,
     ReplyAck,
+    ReplyUpdate,
 )
 from curie_telemetry.redact import redact_text
+from redis.exceptions import RedisError
 
+from .. import channel_turns
 from ..actions import ActionBackendError
 from ..approvals import (
     ApprovalBackendError,
@@ -44,21 +48,25 @@ from ..behaviorpacks import (
 )
 from ..capacity_wait import (
     CapacityWaitRequested,
+    current_order,
 )
 from ..delivery_lease import DeliveryLease
-from ..publication_validation import validate_snapshot_against_base
+from ..publication_validation import PublicationValidationRefused, validate_snapshot_against_base
 from ..reply_sink import (
     TargetRoute,
 )
 from ..runner_client import (
     FinalAnswerProtocolError,
     RunnerError,
+    RunnerFrameInvalid,
     RunnerSnapshotReadError,
     RunnerStreamTimeout,
+    RunnerWorkspaceSnapshot,
     TurnStream,
 )
-from ..sandbox.quota import quota_rejection_is_valid
+from ..sandbox.quota import capacity_rejection_is_valid
 from ..sandbox.types import (
+    AdmissionUnavailableError,
     CapacityExhaustedError,
     MissingAgentPoolError,
     SandboxError,
@@ -71,16 +79,23 @@ from ..turn_progress import (
     deactivate_turn_progress,
     start_progress_pump,
 )
+from ..ui_evidence import capture_ui_evidence
 from ..workitem_dispatch import (
     WorkItemConflict,
+    WorkItemRun,
     parse_work_item_event_id,
 )
 from ..workspace import (
+    ConflictAncestryRefused,
+    WorkspaceDependencyUnavailable,
     WorkspacePreparationError,
     WorkspaceSelectionRefused,
+    WorkspaceStageTimeout,
 )
 
 if TYPE_CHECKING:
+    from curie_internal.factory_scope import ChangedPath
+
     from .core import Kernel
 
 from . import (
@@ -94,10 +109,16 @@ from . import (
     failures,
     memory,
     publication,
+    publication_recovery,
     routing,
     workspace,
 )
 from .log import logger
+
+# The publication candidate capture's ceiling (#5428), inside the snapshot budget.
+_CANDIDATE_CAPTURE_BUDGET_S = 60.0
+# Time kept back for validation, UI evidence and admission after a capture.
+_CANDIDATE_VALIDATION_RESERVE_S = 30.0
 
 # Tests replace these so the 10 s termination window does not wait on the wall clock.
 _pod_termination_clock = time.monotonic
@@ -256,8 +277,14 @@ async def _attempt_turn(
     placeholder = None if handle is None else handle.placeholder
     defer_job_booting = placeholder is None and qevent.source.is_job
     defer_review_booting = placeholder is None and review_candidate
+    # @spec HTTP-INVOCATION-EXECUTION-3/18: adopted work posts only after actual start.
+    from .identity import CURRENT
+
+    identity_carry = CURRENT.get()
+    http_delivery = identity_carry is not None and identity_carry.context is not None
     if (
-        handle is not None
+        not http_delivery
+        and handle is not None
         and not self._config.slack_no_edit_streaming
         and not (defer_job_booting or defer_review_booting)
     ):
@@ -283,15 +310,25 @@ async def _attempt_turn(
     )
 
     lazy = self._config.attachment_enabled and self._config.attachment_mode == "lazy"
+    # A targetless hook turn has no channel binding (ADR-0205: a hook turn has
+    # no current files), so the API can authorize no attachment context for
+    # its thread. Without files it runs without attachment access instead of
+    # failing (#5968); one that carries files is still refused below.
+    lazy_access = lazy and not (routing._is_targetless(qevent) and not qevent.attachments)
     attachment_turn = (
         attachment_access.AttachmentAccessTurn(
             str(agent_id), str(workspace_deployment_id), thread_key, qevent.event_id
         )
-        if lazy and agent_id is not None and workspace_deployment_id is not None
+        if lazy_access and agent_id is not None and workspace_deployment_id is not None
         else None
     )
     aa_turn = constants._ATTACHMENT_ACCESS_TURN.set(attachment_turn)
     attachment_intent = not lazy and self._attachments is not None and bool(qevent.attachments)
+    attachment_handed_off = False
+
+    def record_attachment_handoff() -> None:
+        nonlocal attachment_handed_off
+        attachment_handed_off = True
 
     # Critical section: decide steer-vs-new-turn and, if new, open the turn so
     # it is active before we release the Valkey lock (rule 1: no two live
@@ -357,7 +394,7 @@ async def _attempt_turn(
                     )
                 verified_review = verified
                 review_receipt = verified.receipt
-            if lazy:
+            if lazy_access:
                 if (
                     self._attachment_access is None
                     or agent_id is None
@@ -407,6 +444,7 @@ async def _attempt_turn(
                     boot_env,
                     agent_id,
                     packs,
+                    record_handoff=record_attachment_handoff,
                     workspace_deployment_id=workspace_deployment_id,
                     agent_name=agent_name,
                     runner_resources=runner_resources,
@@ -448,51 +486,85 @@ async def _attempt_turn(
             constants._ATTACHMENT_ACCESS_TURN.reset(aa_turn)
             constants._MEMORY_MINT.reset(memory_mint)
             constants._CHANNEL_READ_MINT.reset(cr_mint)
-    except CapacityExhaustedError as exc:
-        rejection = exc.rejection
-        logger.warning(
-            "sandbox capacity exhausted for event %s: quota=%s requested=%s used=%s hard=%s",
-            qevent.event_id,
-            rejection.quota_name,
-            rejection.requested,
-            rejection.used,
-            rejection.hard,
-        )
+    except (CapacityExhaustedError, AdmissionUnavailableError) as exc:
+        rejection = exc.rejection if isinstance(exc, CapacityExhaustedError) else None
+        if rejection is None:
+            record_reclaimed_retry()
+            logger.warning("sandbox admission inventory unavailable for event %s", qevent.event_id)
+        else:
+            logger.warning(
+                "sandbox capacity exhausted for event %s: quota=%s requested=%s used=%s hard=%s",
+                qevent.event_id,
+                rejection.quota_name,
+                rejection.requested,
+                rejection.used,
+                rejection.hard,
+            )
         parsed_execute = parse_work_item_event_id(qevent.event_id)
+        # #5690: one idle-route pass before the first defer of an unstarted
+        # execute. Admission, invalid, budget, and retry refusals still defer.
+        unstarted_execute: WorkItemRun | None = None
         if parsed_execute is not None and parsed_execute.kind in {"execute"}:
-            run = self._work_item_runs.get(parsed_execute.request_id)
-            if run is not None and not run.started:
-                release_order()
-                try:
-                    await run.defer("capacity", capacity=True, start_failure_detail=None)
-                except WorkItemConflict as exc:
-                    logger.info(
-                        "work-item capacity defer refused for %s: %s",
-                        qevent.event_id,
-                        exc.code,
-                    )
-                raise failures._WorkItemDeferred() from None
+            candidate_run = self._work_item_runs.get(parsed_execute.request_id)
+            if candidate_run is not None and not candidate_run.started:
+                unstarted_execute = candidate_run
+
+        async def defer_unstarted_execute(reason: str, *, capacity: bool) -> None:
+            assert unstarted_execute is not None
+            release_order()
+            try:
+                await unstarted_execute.defer(
+                    reason,
+                    capacity=capacity,
+                    start_failure_detail=None,
+                )
+            except WorkItemConflict as conflict:
+                logger.info(
+                    "work-item admission defer refused for %s: %s",
+                    qevent.event_id,
+                    conflict.code,
+                )
+            raise failures._WorkItemDeferred() from None
 
         async def capacity_refusal() -> failures.TurnOutcome:
             # Started factory continuations wait in the driving loop:
-            # their running request cannot use SQL defer (#4275). An
-            # interactive approval keeps its bounded retry policy (#3693).
-            if (
-                parsed_execute is not None
-                and parsed_execute.is_ci_fix
-                and self._run_for_event(qevent.event_id) is not None
-            ) or self._is_approval_resume(qevent.event_id):
+            # their running request cannot use SQL defer (#4275).
+            if self._run_for_event(qevent.event_id) is not None and (
+                (parsed_execute is not None and parsed_execute.is_ci_fix)
+                or self._is_approval_resume(qevent.event_id)
+            ):
                 release_order()
                 return failures.TurnOutcome(terminal_ok=False, classification="sandbox-capacity")
             return await capacity_response()
 
-        if pressure_retried:
-            self._record_pressure_outcome("reclaimed-retry-refused")
+        async def defer_or_refuse(outcome: str) -> failures.TurnOutcome:
+            self._record_pressure_outcome(outcome)
+            if unstarted_execute is not None:
+                await defer_unstarted_execute("capacity", capacity=True)
             return await capacity_refusal()
 
-        if not quota_rejection_is_valid(rejection):
-            self._record_pressure_outcome("refused-invalid-quota")
-            return await capacity_refusal()
+        if rejection is None:
+            if unstarted_execute is not None:
+                await defer_unstarted_execute("admission_unavailable", capacity=False)
+            if (
+                self._is_approval_resume(qevent.event_id)
+                and self._run_for_event(qevent.event_id) is not None
+            ):
+                return await capacity_refusal()
+            release_order()
+            if (
+                qevent.source is TurnSource.SLACK
+                and handle is not None
+                and (parsed_execute is None or not parsed_execute.is_ci_fix)
+            ):
+                raise CapacityWaitRequested() from None
+            raise
+
+        if pressure_retried:
+            return await defer_or_refuse("reclaimed-retry-refused")
+
+        if not capacity_rejection_is_valid(rejection):
+            return await defer_or_refuse("refused-invalid-quota")
 
         pressure_started = clock.time.monotonic()
         current_remaining = (
@@ -500,8 +572,7 @@ async def _attempt_turn(
         )
         required = constants._PRESSURE_CEILING_S + self._substrate.claim_timeout_seconds
         if current_remaining is None or current_remaining < required:
-            self._record_pressure_outcome("refused-no-budget")
-            return await capacity_refusal()
+            return await defer_or_refuse("refused-no-budget")
 
         reclaimed = await self._reclaim_idle_route(
             thread_key,
@@ -509,13 +580,11 @@ async def _attempt_turn(
             remaining_s=current_remaining,
         )
         if not reclaimed.reclaimed:
-            self._record_pressure_outcome(reclaimed.outcome)
-            return await capacity_refusal()
+            return await defer_or_refuse(reclaimed.outcome)
 
         retry_remaining = current_remaining - (clock.time.monotonic() - pressure_started)
         if retry_remaining <= 0:
-            self._record_pressure_outcome("timeout")
-            return await capacity_refusal()
+            return await defer_or_refuse("timeout")
         logger.info(
             "idle route reclamation freed sandbox capacity; retrying event %s",
             qevent.event_id,
@@ -590,7 +659,8 @@ async def _attempt_turn(
         # retryable); the classification and log identify the fault, and the
         # terminal diagnostic carries a redacted, bounded reason naming the stage.
         record_reclaimed_retry()
-        release_order()
+        if not isinstance(exc, WorkspaceDependencyUnavailable) or self._can_park(qevent):
+            release_order()
         self._log_workspace_start_failure(
             qevent,
             event.text,
@@ -601,7 +671,13 @@ async def _attempt_turn(
         )
         return failures.TurnOutcome(
             terminal_ok=False,
-            classification="workspace-error",
+            classification=(
+                "conflict-ancestry-refused"
+                if isinstance(exc, ConflictAncestryRefused)
+                else "workspace-error"
+            ),
+            workspace_stage_timeout=isinstance(exc, WorkspaceStageTimeout),
+            workspace_dependency_unavailable=isinstance(exc, WorkspaceDependencyUnavailable),
             error_message=" ".join(redact_text(str(exc)).split())[
                 : constants._ESCALATION_DETAIL_MAX
             ],
@@ -721,10 +797,23 @@ async def _attempt_turn(
                 )
                 raise CapacityWaitRequested() from None
         logger.warning("turn start failed for %s: %r", qevent.event_id, exc)
-        return failures.TurnOutcome(terminal_ok=False, classification="runner-error")
+        return failures.TurnOutcome(
+            terminal_ok=False,
+            classification="runner-error",
+            runner_unreachable=not attachment_handed_off
+            and isinstance(exc, (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError)),
+        )
     assert routed is not None
     record_reclaimed_retry()
     try:
+        ordering = current_order()
+        if ordering is not None:
+            try:
+                await ordering[0].finish_order(ordering[2], ordering[1], ordering[3], started=True)
+            except RedisError:
+                logger.warning(
+                    "thread order release unavailable after runner start for %s", qevent.event_id
+                )
         release_order()
     except BaseException:  # noqa: BLE001 - broad catch kept at a failure boundary
         await close_routed_turn()
@@ -758,30 +847,42 @@ async def _attempt_turn(
             logger.warning("booting-state update failed for %s", qevent.event_id)
 
     if routed.canned_reply is not None:
-        # An enabled greeting/help pack matched a provably-fresh thread under
-        # the route lock (ADR-0018). Deliver the canned reply onto the
-        # placeholder and return terminal-ok so process_event marks the event
-        # done. No run was registered, no sandbox claimed, no turn started.
         await self._reply_for(qevent, route, routed.canned_reply)
+        hook_carry = constants._HOOK_RUN_CARRY.get()
+        if (
+            routed.canned_reply_from_pack
+            and hook_carry is not None
+            and hook_carry.ref is not None
+            and not routing._is_targetless(qevent)
+        ):
+            hook_carry.canned_reply_delivered = True
         return failures.TurnOutcome(terminal_ok=True)
 
     if routed.steered:
-        # Delivered into the thread's live turn; that turn streams the output
-        # onto its own placeholder. Retire this follow-up's placeholder so it
-        # does not sit stuck on "working" in the thread.
-        #
-        # Steering is best-effort by design (mirror Claude Code, arch 2b rule
-        # 3): the follow-up joins the live turn's context. If that owning turn
-        # later fails and retries, the retry replays only its own event, so a
-        # steer folded into a since-failed turn is not itself replayed. This is
-        # the accepted MVP semantic; durable per-steer replay is a deliberate
-        # follow-up, flagged to the orchestrator rather than silently assumed.
         memory_turns = constants._MEMORY_TURNS.get()
         if memory_turns is not None:
             # The live turn now holds this attempt's credential (#3776).
             memory_turns.steered = True
-        await self._reply_for(qevent, route, "Folded into the in-progress reply above.")
+        # The SDK write can complete after the model's terminal result.
+        # Replaying a successful write could deliver the same input twice.
+        await self._reply_for(qevent, route, "Your follow-up was sent to the session.")
         return failures.TurnOutcome(terminal_ok=True, steered=True)
+
+    if routed.turn is None and routed.handle is not None:
+        # #5429: a publication recovery route opened no runner turn. Its one
+        # retained candidate is validated and returned as the publish outcome,
+        # which already carries the snapshot the block below would read.
+        return await publication_recovery._attempt_recovery(
+            self,
+            qevent,
+            thread_key,
+            routed.handle,
+            (
+                None
+                if remaining_s is None
+                else remaining_s - (clock.time.monotonic() - attempt_started)
+            ),
+        )
 
     assert routed.handle is not None and routed.turn is not None
     hook_carry = constants._HOOK_RUN_CARRY.get()
@@ -839,18 +940,41 @@ async def _attempt_turn(
         outcome.workspace_inferred_repo = inferred
         if verified_review is not None:
             outcome.review_origin_key = verified_review.origin_key
-        if outcome.status is SessionStatus.AWAITING_APPROVAL and publication._is_publish_provenance(
-            outcome.approval_gate_kind,
-            outcome.approval_granted_tool,
+        owned_id = constants._OWNED_WORK_ITEM.get()
+        owned_run = self._work_item_runs.get(owned_id) if owned_id is not None else None
+        if (
+            outcome.status is SessionStatus.AWAITING_APPROVAL
+            and publication._is_publish_provenance(
+                outcome.approval_gate_kind,
+                outcome.approval_granted_tool,
+            )
         ):
             snapshot = None
+            # The worker names the base the snapshot is anchored at: the
+            # prepared commit retained for this thread, never the agent's HEAD.
+            snapshot_base: str | None = None
+            snapshot_base_error: str | None = None
+            try:
+                if self._workspace is None:
+                    raise WorkspacePreparationError(
+                        "publication-validation",
+                        "managed workspace coordinator is unavailable",
+                    )
+                prepared = await asyncio.to_thread(self._workspace.current, thread_key)
+                if prepared is None:
+                    raise WorkspacePreparationError(
+                        "publication-validation", "thread has no retained sanitized base"
+                    )
+                snapshot_base = prepared.base_sha
+            except WorkspacePreparationError as exc:
+                snapshot_base_error = f"publication snapshot failed: {exc}"
             snapshot_started = clock.time.monotonic()
             snapshot_budget_s = (
                 None if remaining_s is None else remaining_s - (snapshot_started - attempt_started)
             )
             snapshot_attempts = 0
             snapshot_failure_text = "remaining budget is 5 s or less"
-            while snapshot_attempts < 3:
+            while snapshot_base is not None and snapshot_attempts < 3:
                 snapshot_remaining_s = (
                     None
                     if snapshot_budget_s is None
@@ -866,6 +990,7 @@ async def _attempt_turn(
                     snapshot = await self._runner.snapshot(
                         routed.handle.base_url,
                         token=routed.handle.token or None,
+                        base_sha=snapshot_base,
                         remaining_s=snapshot_remaining_s,
                     )
                 except (RunnerError, aiohttp.ClientError, TimeoutError) as exc:
@@ -898,7 +1023,9 @@ async def _attempt_turn(
                     await asyncio.sleep(float(snapshot_attempts))
                 else:
                     break
-            if snapshot is None:
+            if snapshot_base_error is not None:
+                outcome.publication_snapshot_error = snapshot_base_error
+            elif snapshot is None:
                 # A trusted publication request never falls through into an
                 # ordinary approval when snapshotting fails. The pause path
                 # reports this error and creates neither durable row.
@@ -908,25 +1035,36 @@ async def _attempt_turn(
                 )
             else:
                 try:
-                    if self._workspace is None:
-                        raise WorkspacePreparationError(
-                            "publication-validation",
-                            "managed workspace coordinator is unavailable",
-                        )
-                    await asyncio.to_thread(
-                        validate_snapshot_against_base,
-                        self._workspace,
-                        thread_key=thread_key,
-                        snapshot=snapshot,
-                        max_patch_bytes=self._config.publication_patch_max_bytes,
-                        scratch_root=Path(self._config.workspace_scratch_root),
-                        git_timeout_seconds=(self._config.publication_git_command_timeout_seconds),
-                        protected_paths=self._config.publication_protected_paths,
-                        allow_dependency_additions=self._config.publication_allow_dependency_additions,
+                    changes = await self._retain_and_validate_publication_snapshot(
+                        qevent,
+                        thread_key,
+                        snapshot,
+                        owned_run,
+                        (
+                            None
+                            if snapshot_budget_s is None
+                            else snapshot_budget_s - (clock.time.monotonic() - snapshot_started)
+                        ),
                     )
+                    outcome.publication_changes = changes
                     outcome.publication_snapshot = snapshot
+                    outcome.ui_evidence = await capture_ui_evidence(
+                        self._runner,
+                        routed.handle.base_url,
+                        routed.handle.token or None,
+                        base_sha=snapshot.base_sha,
+                        remaining_s=(
+                            None
+                            if snapshot_budget_s is None
+                            else snapshot_budget_s - (clock.time.monotonic() - snapshot_started)
+                        ),
+                        execution_deadline=self._execution_deadline_for(qevent.event_id),
+                    )
                 except WorkspacePreparationError as exc:
                     outcome.publication_snapshot_error = f"publication snapshot failed: {exc}"
+                    outcome.publication_snapshot_refused = isinstance(
+                        exc, PublicationValidationRefused
+                    )
         return outcome
     finally:
         self._unregister_run(agent_id, thread_key)
@@ -938,6 +1076,100 @@ async def _attempt_turn(
         progress_plan = constants._TURN_PROGRESS.get()
         if progress_plan is not None and self._progress is not None:
             await deactivate_turn_progress(self._progress, progress_plan)
+
+
+async def _retain_and_validate_publication_snapshot(
+    self: Kernel,
+    qevent: QueuedTurn,
+    thread_key: str,
+    snapshot: RunnerWorkspaceSnapshot,
+    run: WorkItemRun | None,
+    remaining_s: float | None,
+) -> tuple[ChangedPath, ...]:
+    """Retain the snapshot as a private candidate, then validate it (#5428).
+
+    The capture runs first, and only for the owned, started WorkItem run of
+    this exact event with a runtime epoch, so finished work survives a failed
+    validation or admission. What is left is the delivery budget bounded by the
+    run's execution deadline. The capture's budget is min(60 s, half of what is
+    left beyond a 30 s reserve for validation, UI evidence and admission and the
+    capture's own failure-report allowance), and it is skipped when that is
+    under 5 s. The budget clock starts before the claim read, so the claim read
+    and the capture share it. It never raises except on cancellation and never
+    changes the outcome: validation then runs exactly as it would without it,
+    and its errors propagate unchanged.
+    """
+
+    capture = self._publication_candidates
+    if (
+        capture is not None
+        and self._workspace is not None
+        and run is not None
+        and run.event_id == qevent.event_id
+        and run.started
+        and not run.finished
+        and run.runtime_epoch is not None
+    ):
+        # Validation, UI evidence and admission keep the larger share of what is
+        # left before the delivery budget or the execution deadline, whichever
+        # comes first: the capture takes at most half of the time beyond a
+        # reserve for them and its own failure report, and is skipped rather
+        # than squeezed below a useful minimum.
+        started = clock.time.monotonic()
+        left_s = run.bound_remaining_s(remaining_s)
+        budget_s = (
+            _CANDIDATE_CAPTURE_BUDGET_S
+            if left_s is None
+            else min(
+                _CANDIDATE_CAPTURE_BUDGET_S,
+                (left_s - _CANDIDATE_VALIDATION_RESERVE_S - capture.outcome_allowance_seconds) / 2,
+            )
+        )
+        if budget_s < constants._MIN_ATTEMPT_BUDGET_S:
+            logger.warning(
+                "publication candidate capture skipped for %s: %s s left is too little",
+                qevent.event_id,
+                "unbounded" if left_s is None else f"{left_s:.1f}",
+            )
+        else:
+            stage = "claim read"
+            try:
+                prepared = await asyncio.wait_for(
+                    asyncio.to_thread(self._workspace.current, thread_key), budget_s
+                )
+                if prepared is not None:
+                    stage = "capture"
+                    await capture.capture(
+                        run,
+                        snapshot,
+                        prepared,
+                        dedupe_key=qevent.event_id,
+                        budget_seconds=budget_s - (clock.time.monotonic() - started),
+                    )
+            except Exception:  # noqa: BLE001 - a capture fault never changes the outcome
+                logger.warning(
+                    "publication candidate capture skipped for %s: %s failed",
+                    qevent.event_id,
+                    stage,
+                    exc_info=True,
+                )
+    if self._workspace is None:
+        raise WorkspacePreparationError(
+            "publication-validation",
+            "managed workspace coordinator is unavailable",
+        )
+    return await asyncio.to_thread(
+        validate_snapshot_against_base,
+        self._workspace,
+        thread_key=thread_key,
+        snapshot=snapshot,
+        max_patch_bytes=self._config.publication_patch_max_bytes,
+        scratch_root=Path(self._config.workspace_scratch_root),
+        git_timeout_seconds=(self._config.publication_git_command_timeout_seconds),
+        protected_paths=self._config.publication_protected_paths,
+        allow_dependency_additions=self._config.publication_allow_dependency_additions,
+        conflict_workspace=run.conflict_workspace if run is not None else None,
+    )
 
 
 async def _require_tool_access(
@@ -1025,6 +1257,7 @@ async def _consume(
     pump = await self._start_progress_pump(qevent, route)
     stream_started_at = datetime.now(UTC)
     stream_reading = True
+    termination: SandboxTermination | None = None
     try:
         # ``async with`` releases the aiohttp response on every exit path
         # (normal end, apply-frame error, or a mid-stream transport drop), so
@@ -1076,6 +1309,17 @@ async def _consume(
                 if exc.timeout_result == "accepted"
                 else "runner-timeout-unconfirmed"
             )
+            if getattr(turn, "requester_window_bound", False) is True:
+                # ADR 0270 decision 3: the requester window, not the configured
+                # bound, ended this turn. Visible and not retried; an
+                # unconfirmed stop keeps its own classification.
+                logger.info(
+                    "requester turn %s ended at the requester token window (stop %s)",
+                    qevent.event_id,
+                    exc.timeout_result,
+                )
+                if exc.timeout_result == "accepted":
+                    classification = constants.REQUESTER_WINDOW_CLASSIFICATION
         else:
             classification = "runner-error"
             if stream_reading and isinstance(exc, aiohttp.ClientError):
@@ -1100,6 +1344,9 @@ async def _consume(
                 if termination is not None:
                     classification = "sandbox-terminated"
                     acc.error_message = failures._sandbox_termination_detail(termination)
+                    logger.warning(
+                        "sandbox terminated for event %s: %s", qevent.event_id, acc.error_message
+                    )
                     termination_carry = constants._SANDBOX_TERMINATION_CARRY.get()
                     if termination_carry is not None:
                         termination_carry.termination = termination
@@ -1109,6 +1356,17 @@ async def _consume(
             classification=classification,
             error_message=acc.error_message,
             text=acc.rendered(),
+            # An observed end is a fact, never the classification string: an
+            # error frame's classification outranks the transport one above,
+            # and a stream that carried an error frame and then dropped did
+            # not end in a way the kernel saw.
+            runner_ended=not acc.saw_error_event
+            and (
+                (isinstance(exc, RunnerStreamTimeout) and exc.timeout_result == "accepted")
+                or termination is not None
+            ),
+            retry_condition=acc.retry_condition,
+            sandbox_exhaustion=termination.exhaustion if termination is not None else None,
         )
     except ActionBackendError as exc:
         # The ledger refused a write (ADR-0117). The change to the world has
@@ -1130,12 +1388,34 @@ async def _consume(
             classification="ledger-error",
             error_message=acc.error_message,
             text=acc.rendered(),
+            retry_condition=acc.retry_condition,
+        )
+    except RunnerFrameInvalid as exc:
+        # The runner wrote a frame this worker cannot decode. Only a started
+        # factory run on its own execute wake settles here: nothing proves what
+        # the turn did, so it ends failed and uncertain and the SQL lifecycle
+        # admits no successor. Every other turn keeps the loud path, where the
+        # entry stays pending.
+        if self._started_execute_run(constants._OWNED_WORK_ITEM.get(), qevent.event_id) is None:
+            raise
+        logger.warning("turn stream undecodable for %s: %s", qevent.event_id, exc)
+        return failures.TurnOutcome(
+            terminal_ok=False,
+            saw_side_effect=acc.saw_side_effect,
+            execution_uncertain=True,
+            classification=constants.UNCLASSIFIED_ERROR_CLASSIFICATION,
+            error_message=acc.error_message,
+            text=acc.rendered(),
         )
     finally:
         # The runner has answered every progress post it made before the
         # stream ended, so the drain sees all of this turn's commands.
         if pump is not None:
             await pump.stop()
+        if self.record_channel_turns:
+            await channel_turns.record_segment(
+                self._config, getattr(turn, "channel_usage", None)
+            )
 
     return await self._finish(acc, reply)
 
@@ -1154,6 +1434,22 @@ async def _start_progress_pump(
         route=route,
         target=lambda: self._target_for(qevent),
         render=self._config.progress_render,
+    )
+
+
+# The factory policy stop (ADR 0299). Its closing frame's structured result
+# reads ``{"outcome": "decision_pending", ...}`` when a person must decide.
+_SCOPE_TOOL_NAME = "mcp__curie__propose_repair_scope"
+
+
+def _stopped_for_decision(frame: SideEffectFlag) -> bool:
+    """Whether ``frame`` closes a policy stop that recorded a decision."""
+
+    return (
+        frame.tool == _SCOPE_TOOL_NAME
+        and frame.failed is False
+        and isinstance(frame.result, dict)
+        and frame.result.get("outcome") == "decision_pending"
     )
 
 
@@ -1177,21 +1473,39 @@ async def _apply_frame(
             acc.tools_called.add(frame.tool)
     elif isinstance(frame, SideEffectFlag):
         acc.saw_side_effect = True
-        # Persist immediately so a crash before done still blocks auto-retry.
-        # Unchanged by ADR-0117: this latches on the FIRST frame and the rule
-        # reads presence, so a stream carrying one frame per call rather than
-        # one per turn is the same signal to it.
+        if frame.tool == constants._QUESTION_TOOL_NAME and frame.failed is False:
+            # The closing frame of an ask whose result was not an error. The
+            # opening frame carries ``failed`` None and says nothing yet.
+            acc.questions_ask_succeeded = True
+        elif _stopped_for_decision(frame):
+            # ADR 0299: a policy stop that recorded a decision ends the turn.
+            # It is its own signal, not a question round, so no request view
+            # (an older API reads no decision as ``questions_posted`` false)
+            # can re-prompt it to publish.
+            acc.decision_pending = True
+        # Persist immediately on the first side-effect frame so a crash before
+        # done still blocks auto-retry. Unchanged by ADR-0117: this latches on
+        # the FIRST frame and the rule reads presence, so a stream carrying one
+        # frame per call rather than one per turn is the same signal to it.
         lease = constants._DELIVERY_LEASE.get()
-        if claim._is_fenced(lease):
+        if not acc.side_effect_persisted:
+            if claim._is_fenced(lease):
+                assert lease is not None
+                await self._mark_side_effect_with_retry(qevent.event_id, acc, lease)
+            else:
+                await self._markers.mark_side_effect(qevent.event_id)
+            acc.side_effect_persisted = True
+        elif claim._is_fenced(lease):
             assert lease is not None
-            await self._mark_side_effect_with_retry(qevent.event_id, acc, lease)
-        else:
-            await self._markers.mark_side_effect(qevent.event_id)
+            lease.raise_if_lost()
         await self._record_action(frame, acc, qevent, agent_id)
     elif isinstance(frame, ErrorEvent):
+        acc.saw_error_event = True
         if frame.classification:
             acc.classification = failures.map_error_classification(frame.classification)
         acc.error_message = frame.message or acc.error_message
+        if frame.retry_condition is not None:
+            acc.retry_condition = frame.retry_condition
     elif isinstance(frame, Final):
         acc.status = frame.status
         acc.final_text = frame.text
@@ -1306,7 +1620,11 @@ async def _finish(
             text=text,
             status=acc.status,
             tools_called=frozenset(acc.tools_called),
+            questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
+            runner_ended=True,
+            retry_condition=acc.retry_condition,
         )
     if acc.status is SessionStatus.AWAITING_APPROVAL:
         # Terminal for this turn, but the placeholder edit is deferred to
@@ -1324,7 +1642,11 @@ async def _finish(
             approval_granted_arguments=acc.approval_granted_arguments,
             approval_display=acc.approval_display,
             tools_called=frozenset(acc.tools_called),
+            questions_ask_succeeded=acc.questions_ask_succeeded,
+            decision_pending=acc.decision_pending,
             assistant_text=acc.rendered(),
+            runner_ended=True,
+            retry_condition=acc.retry_condition,
         )
     # classified-failure, or the stream ended with no final at all.
     return failures.TurnOutcome(
@@ -1335,6 +1657,10 @@ async def _finish(
         text=acc.rendered(),
         status=acc.status,
         tools_called=frozenset(acc.tools_called),
+        # Only an applied final frame is an observed end; a stream that
+        # closed without one is not.
+        runner_ended=acc.status is not None,
+        retry_condition=acc.retry_condition,
     )
 
 
@@ -1345,7 +1671,7 @@ async def _escalate(
     message: str,
     *,
     failure_class: str,
-) -> None:
+) -> ReplyUpdate | None:
     """Deliver ``message`` as a failed turn, with the class on the first line.
 
     The class marker is what a consumer that sees only the reply text uses
@@ -1355,7 +1681,17 @@ async def _escalate(
 
     text = failures.turn_failure_reply(failure_class, message)
     logger.warning("escalating event %s: %s", qevent.event_id, text)
-    await self._reply_for(qevent, route, text)
+    if not self._markers.supports_answer_outbox:
+        await self._reply_for(qevent, route, text)
+        return None
+    if routing._is_targetless(qevent) or self._is_factory_work_item_turn(qevent.event_id):
+        return None
+    return ReplyUpdate(
+        version=REPLY_WIRE_VERSION,
+        event="reply.update",
+        target=self._target_for(qevent),
+        text=text,
+    )
 
 
 def _backoff(self: Kernel, attempt: int) -> float:

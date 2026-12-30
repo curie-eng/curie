@@ -98,6 +98,7 @@ values_file() {
 
 CHECKER="$TMP/check.py"
 cat >"$CHECKER" <<'PY'
+import json
 import pathlib
 import re
 import sys
@@ -117,6 +118,16 @@ IMAGES_MSG = (
     "agentSandbox.runner.admission.extraImages lists"
 )
 HOSTFIELDS_MSG = "runner templates must not run privileged, add capabilities, or bind a host port"
+SECRET_ENV_MSG = "runner templates must use approved Secret names and keys in env"
+ENV_FROM_MSG = "runner templates must not import whole Secrets with envFrom"
+SECRET_VOLUME_MSG = "runner templates must select approved Secret keys in Secret volumes"
+PROJECTED_SECRET_MSG = "runner templates must select approved Secret keys in projected volumes"
+SELECTOR_LABELS_MSG = "runner templates must keep the chart runner sandbox selector labels"
+NETWORK_POLICY_MSG = "runner templates must use Unmanaged network policy management when Rail 1 is enabled"
+VOLUME_SOURCE_MSG = "runner templates must use chart-rendered volume and projection sources or the claim TLS volume"
+CLAIM_VOLUME_MSG = "worker runner templates and claims must not define standalone volume claim templates"
+CLAIM_LABEL_MSG = "worker claims may add only their own admission claim label to runner pods"
+SANDBOX_UPDATE_MSG = "worker Sandbox updates may change only operatingMode"
 
 # message -> substrings its expression must contain
 RULES = {
@@ -243,13 +254,18 @@ def assert_rules(root, runner_sa):
             die(f"with serviceAccount.create=false the pin must admit absent or default: {sa_expr!r}")
         if f"'{FULLNAME}-runner'" in sa_expr:
             die(f"with serviceAccount.create=false the pin still names the chart runner SA: {sa_expr!r}")
-    ops = sorted(
-        op
-        for r in ((policy.get("spec") or {}).get("matchConstraints") or {}).get("resourceRules") or []
-        for op in r.get("operations") or []
-    )
-    if ops != ["CREATE", "UPDATE"]:
-        die(f"{FULLNAME}-runner-resources operations are {ops}, want CREATE and UPDATE only")
+    rules = policy["spec"]["matchConstraints"]["resourceRules"]
+    got = {
+        (group, resource): set(rule["operations"])
+        for rule in rules for group in rule["apiGroups"] for resource in rule["resources"]
+    }
+    expected = {
+        (GROUP, resource): {"CREATE", "UPDATE"}
+        for resource in ("sandboxtemplates", "sandboxwarmpools", "sandboxclaims")
+    }
+    expected[("agents.x-k8s.io", "sandboxes")] = {"UPDATE"}
+    if got != expected:
+        die(f"{FULLNAME}-runner-resources matches {got}, expected {expected}")
     print(f"  ok: one validation per rule, guarded to sandboxtemplates; SA pin {runner_sa or 'absent/default'}")
 
 
@@ -265,6 +281,103 @@ def assert_images(root, extras):
             f"missing {sorted(want - allowed)}, extra {sorted(allowed - want)}"
         )
     print(f"  ok: allowlist equals the {len(rendered)} rendered template image(s) plus {len(extras)} extra(s)")
+
+
+def assert_secret_and_network_rules(root, rail_on):
+    docs = load(root)
+    policy = named(docs, "ValidatingAdmissionPolicy", f"{FULLNAME}-runner-resources")
+    binding = named(docs, "ValidatingAdmissionPolicyBinding", f"{FULLNAME}-runner-resources")
+    # A deployed agent is registered on the release Namespace, which admission
+    # reads as namespaceObject. A parameter object is not an option: an API
+    # server stops resolving ConfigMap parameters for every later policy once
+    # the first policy that used them is deleted, which refuses a reinstall.
+    if "paramKind" in policy["spec"] or "paramRef" in binding["spec"]:
+        die("runner admission must not depend on a parameter object")
+    prefix = f"'{FULLNAME}.runner-admission.curietech.ai/'"
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    if prefix not in variables["deployedAgentKey"] or "namespaceObject.metadata.annotations" not in variables["registeredAgent"]:
+        die("a deployed agent must be registered under this release's prefix on its Namespace")
+    # A worker that could write the Namespace could register its own agent.
+    worker = {"kind": "ServiceAccount", "name": f"{FULLNAME}-worker", "namespace": NAMESPACE}
+    for grant in docs:
+        if grant.get("kind") not in ("RoleBinding", "ClusterRoleBinding") or worker not in (grant.get("subjects") or []):
+            continue
+        role = named(docs, grant["roleRef"]["kind"], grant["roleRef"]["name"])
+        for grant_rule in role.get("rules") or []:
+            if ({"", "*"} & set(grant_rule.get("apiGroups", [])) and {"namespaces", "*"} & set(grant_rule.get("resources", []))
+                    and set(grant_rule.get("verbs", [])) - {"get", "list", "watch"}):
+                die(f"{role['kind']} {role['metadata']['name']} must not let the worker write Namespaces")
+    for message, fields in (
+        (SECRET_ENV_MSG, ("containers", "initContainers", "secretKeyRef")),
+        (ENV_FROM_MSG, ("containers", "initContainers", "envFrom", "secretRef")),
+        (SECRET_VOLUME_MSG, ("volumes", "secretName", "items")),
+        (PROJECTED_SECRET_MSG, ("volumes", "projected", "sources", "secret", "items")),
+        (SELECTOR_LABELS_MSG, ("object.spec.podTemplate.metadata.labels", "chartRunnerLabelSets", "templateClaim")),
+        (VOLUME_SOURCE_MSG, ("chartRunnerVolumeSources", "chartRunnerProjectionSources", "chartRunnerEphemeralVolumes")),
+    ):
+        expr = rule(policy, message)
+        if GUARD not in expr or any(field not in expr for field in fields):
+            die(f"validation {message!r} must guard SandboxTemplates and check {fields}: {expr!r}")
+
+    variables = {v["name"]: v["expression"] for v in policy["spec"]["variables"]}
+    allowed = json.loads(variables["chartRunnerSecretKeys"])
+    expected = {}
+    templates = runner_templates(docs)
+    for template in templates:
+        pod = pod_spec(template)
+        for container in pod.get("containers", []) + pod.get("initContainers", []):
+            for entry in container.get("env", []):
+                ref = (entry.get("valueFrom") or {}).get("secretKeyRef")
+                if ref:
+                    expected.setdefault(ref["name"], set()).add(ref["key"])
+    if {name: set(keys) for name, keys in allowed.items()} != expected:
+        die("runner Secret allowlist must equal the rendered templates' explicit Secret name/key pairs")
+
+    label_sets = [template["spec"]["podTemplate"]["metadata"]["labels"] for template in templates]
+    if {
+        json.dumps(labels, sort_keys=True) for labels in json.loads(variables["chartRunnerLabelSets"])
+    } != {json.dumps(labels, sort_keys=True) for labels in label_sets}:
+        die("admission must accept only complete rendered runner label sets before adding the claim label")
+
+    volumes = [v for template in templates for v in pod_spec(template).get("volumes", [])]
+    if set(json.loads(variables["chartRunnerVolumeSources"])) != {key for v in volumes for key in v if key != "name"}:
+        die("runner volume source types differ from rendered templates")
+    if set(json.loads(variables["chartRunnerProjectionSources"])) != {
+        key for v in volumes for source in v.get("projected", {}).get("sources", []) for key in source
+    }:
+        die("runner projection source types differ from rendered templates")
+    ephemeral = {
+        (v["name"], v["storage"], v["storageClassName"])
+        for v in json.loads(variables["chartRunnerEphemeralVolumes"])
+    }
+    expected_ephemeral = set()
+    for v in volumes:
+        if "ephemeral" in v:
+            spec = v["ephemeral"]["volumeClaimTemplate"]["spec"]
+            expected_ephemeral.add((v["name"], spec["resources"]["requests"]["storage"], spec.get("storageClassName", "")))
+    if ephemeral != expected_ephemeral:
+        die("generic ephemeral volumes differ from rendered templates")
+
+    for message, fields in (
+        (CLAIM_VOLUME_MSG, ("sandboxtemplates", "sandboxclaims", "volumeClaimTemplates")),
+        (CLAIM_LABEL_MSG, ("sandboxclaims", "additionalPodMetadata", "object.metadata.name")),
+        (SANDBOX_UPDATE_MSG, ("sandboxes", "operatingMode", "oldObject.spec", "oldObject.metadata")),
+    ):
+        expr = rule(policy, message)
+        if any(field not in expr for field in fields):
+            die(f"validation {message!r} must check {fields}: {expr!r}")
+
+    if rail_on:
+        expr = rule(policy, NETWORK_POLICY_MSG)
+        if GUARD not in expr or "object.spec.networkPolicyManagement == 'Unmanaged'" not in expr:
+            die(f"Rail 1 validation must require Unmanaged on SandboxTemplates: {expr!r}")
+        selector = named(docs, "NetworkPolicy", f"{FULLNAME}-runner-default-deny-egress")
+        match_labels = selector["spec"]["podSelector"]["matchLabels"]
+        if any(not match_labels.items() <= labels.items() for labels in label_sets):
+            die("each admitted runner label set must match the Rail 1 NetworkPolicy selector")
+    elif any(v.get("message") == NETWORK_POLICY_MSG for v in validations(policy)):
+        die("admission must leave network policy management to the controller when Rail 1 is disabled")
+    print(f"  ok: explicit Secret references and runner selector are constrained (Rail 1 enabled: {rail_on})")
 
 
 def assert_no_automount(root, expect_sa):
@@ -363,6 +476,8 @@ def main():
         assert_rules(root, args[0] if args else "")
     elif mode == "images":
         assert_images(root, args)
+    elif mode == "secret-and-network-rules":
+        assert_secret_and_network_rules(root, args == ["rail-on"])
     elif mode == "automount":
         assert_no_automount(root, args[0] == "sa")
     elif mode == "side-policies":
@@ -384,6 +499,10 @@ check() {
 
 ACME_VALUES="$(values_file acme <<EOF
 agentSandbox:
+  connectorSecrets:
+    acme:
+      EXAMPLE_CONNECTOR_KEY: placeholder
+      E2E_CLUSTER_KUBECONFIG: placeholder
   runnerImages:
     acme: "${ACME_DIGEST}"
   runner:
@@ -400,6 +519,19 @@ NOSA_OUT="$(render_dir nosa --set agentSandbox.runner.serviceAccount.create=fals
   || fail "agentSandbox.runner.serviceAccount.create=false must render"
 NOBF_OUT="$(render_dir nobf --set agentSandbox.runner.bundleFetch.enabled=false)" \
   || fail "agentSandbox.runner.bundleFetch.enabled=false must render"
+NO_RAIL_OUT="$(render_dir no-rail --set security.networkPolicy.enabled=false)" \
+  || fail "security.networkPolicy.enabled=false must render"
+CUSTOM_SECRET_OUT="$(render_dir custom-secret \
+  --set agentSandbox.runner.fakeModel=false \
+  --set security.gvisor.mode=off \
+  --set-string agentSandbox.runner.credentialsExistingSecret=example-credentials \
+  --set-string agentSandbox.runner.credentialsExistingSecretKey=example-key \
+  --set-string 'agentSandbox.runner.extraEnv[0].name=EXAMPLE_SECRET' \
+  --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.name=example-extra' \
+  --set-string 'agentSandbox.runner.extraEnv[0].valueFrom.secretKeyRef.key=example.extra')"
+EPHEMERAL_OUT="$(render_dir ephemeral \
+  --set-string agentSandbox.resourceProfiles.standard.scratchVolume.type=ephemeral \
+  --set-string 'placement.sandbox.podLabels.example\.com/placement=runner')"
 
 echo "=== Assertion 1: one validation per rule on the runner-resources policy ==="
 check "$DEFAULT_OUT" rules "${FULLNAME}-runner" || fail "assertion 1 (default render)"
@@ -463,6 +595,12 @@ grep -rqF -- "role/curie-runner" "$DISTINCT_OUT" \
   || fail "assertion 7: the distinct-ARN render does not carry the runner role annotation"
 echo "  ok: distinct role ARNs render"
 echo "  ok: no annotation renders (default render above)"
+
+echo "=== Assertion 8: Secret references, selector labels and Rail 1 management ==="
+for out in "$DEFAULT_OUT" "$ACME_OUT" "$NOBF_OUT" "$CUSTOM_SECRET_OUT" "$EPHEMERAL_OUT"; do
+  check "$out" secret-and-network-rules rail-on || fail "assertion 8 (Rail 1 enabled)"
+done
+check "$NO_RAIL_OUT" secret-and-network-rules || fail "assertion 8 (Rail 1 disabled)"
 
 echo
 echo "PASS: runner template admission renders one rule per host escape, token mount, SA swap and image swap; the allowlist is exactly the chart's own images plus extraImages; automount stays off; cleanup and Secret writes are label-scoped; the runner role cannot reuse a read/write identity"

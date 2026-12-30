@@ -27,6 +27,7 @@ mod gitlab;
 mod instance;
 mod jira_bitbucket;
 mod jira_cloud;
+mod linear;
 mod native;
 
 pub use github::{deploy_args, intake_args, registration_steps, RerunTarget};
@@ -36,7 +37,8 @@ pub use instance::{
     normalized_api_url, ObjectWrite, Observation, SecretUse, MANAGED_BY, MANAGED_BY_LABEL,
     RELEASE_LABEL,
 };
-pub use jira_cloud::{preflight as jira_preflight, JiraPlan};
+pub use jira_cloud::{preflight as jira_preflight, TrackerPlan};
+pub use linear::{preflight as linear_preflight, DEFAULT_API_URL as LINEAR_DEFAULT_API_URL};
 
 /// `list` of the recorded values with `entry` put in by identity (#4620):
 /// the same-named entry of the same identity is replaced, a new name is
@@ -61,6 +63,306 @@ pub fn recorded_forge_entry<'a>(
 }
 
 pub const DEFAULT_KIND_NAME: &str = "curie-factory";
+pub const DEFAULT_K3S_CONTEXT: &str = "default";
+pub const K3S_KUBECONFIG_PATH: &str = "/etc/rancher/k3s/k3s.yaml";
+pub const K3S_INSTALL_CMD: &str = "curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC=\"--disable traefik --disable servicelb --disable metrics-server --write-kubeconfig-mode 644\" sh -";
+
+/// Local cluster provider created when no kubeconfig context is targeted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ClusterProvider {
+    Kind,
+    K3s,
+    K3d,
+}
+
+impl ClusterProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClusterProvider::Kind => "kind",
+            ClusterProvider::K3s => "k3s",
+            ClusterProvider::K3d => "k3d",
+        }
+    }
+
+    pub fn context_name(self, cluster_name: &str) -> String {
+        match self {
+            ClusterProvider::Kind => kind_context_name(cluster_name),
+            ClusterProvider::K3s => DEFAULT_K3S_CONTEXT.to_string(),
+            ClusterProvider::K3d => k3d_context_name(cluster_name),
+        }
+    }
+
+    pub fn install_command_preview(
+        self,
+        cluster_name: &str,
+        k3s_already_installed: bool,
+    ) -> String {
+        match self {
+            ClusterProvider::K3s if k3s_already_installed => {
+                "use existing k3s cluster (context: default)".to_string()
+            }
+            ClusterProvider::K3s => K3S_INSTALL_CMD.to_string(),
+            ClusterProvider::K3d => format!("k3d {}", k3d_create_args(cluster_name).join(" ")),
+            ClusterProvider::Kind => format!("kind create cluster --name {cluster_name}"),
+        }
+    }
+}
+
+pub fn k3d_context_name(name: &str) -> String {
+    format!("k3d-{name}")
+}
+
+pub fn k3d_create_args(name: &str) -> Vec<String> {
+    vec![
+        "cluster".into(),
+        "create".into(),
+        name.into(),
+        "--k3s-arg".into(),
+        "--disable=traefik@server:0".into(),
+        "--k3s-arg".into(),
+        "--disable=servicelb@server:0".into(),
+        "--k3s-arg".into(),
+        "--disable=metrics-server@server:0".into(),
+    ]
+}
+
+/// Decode `/proc/mounts` octal escapes (such as `\040` for space and `\134`
+/// for backslash) into a human-readable string for error messages.
+fn unescape_proc_mount_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let digits = &bytes[i + 1..i + 4];
+            if digits.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                let val = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + (digits[2] - b'0');
+                out.push(val as char);
+                i += 4;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Kubelet's ContainerManager parses `/proc/mounts` expecting 6 whitespace-
+/// separated fields per line. WSL2 with Docker Desktop mounted under
+/// `C:\Program Files\Docker\...` emits an unescaped space (7 fields), causing
+/// native host k3s to crash on startup.
+pub fn malformed_proc_mount_entries(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| {
+            let count = line.split_whitespace().count();
+            (count != 6).then(|| {
+                let readable = unescape_proc_mount_line(line);
+                format!("Example ({count} fields): \"{readable}\"")
+            })
+        })
+        .collect()
+}
+
+pub fn has_malformed_proc_mounts(contents: &str) -> bool {
+    !malformed_proc_mount_entries(contents).is_empty()
+}
+
+/// Pure host facts probed once per run for k3s applicability.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostK3sProbe {
+    pub is_linux: bool,
+    pub has_k3s: bool,
+    pub systemd_running: bool,
+    pub is_root: bool,
+    pub has_sudo: bool,
+    pub malformed_proc_mounts: Vec<String>,
+}
+
+/// Whether the current host can install and run single-node k3s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct K3sAvailability {
+    pub applicable: bool,
+    pub already_installed: bool,
+    pub reason: String,
+    pub detail: Option<String>,
+}
+
+impl Default for K3sAvailability {
+    fn default() -> Self {
+        Self {
+            applicable: false,
+            already_installed: false,
+            reason: "k3s is not available on this host".into(),
+            detail: None,
+        }
+    }
+}
+
+/// Probed host capabilities passed into pure planning functions so planner
+/// output is deterministic and independent of the host running unit tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostClusterEnv {
+    pub k3s: K3sAvailability,
+    pub has_k3d: bool,
+}
+
+impl HostClusterEnv {
+    pub fn detect() -> Self {
+        Self {
+            k3s: detect_k3s_availability(),
+            has_k3d: crate::ops::on_path("k3d"),
+        }
+    }
+}
+
+/// Pure applicability probe so unit tests can cover Linux, macOS, WSL2, and
+/// unprivileged environments deterministically. Host compatibility checks run
+/// before `has_k3s` so a broken or stopped k3s binary on an incompatible host
+/// (such as WSL2 with malformed `/proc/mounts`) falls back cleanly.
+pub fn k3s_availability_from(probe: HostK3sProbe) -> K3sAvailability {
+    if !probe.is_linux {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "k3s is only supported natively on Linux".into(),
+            detail: None,
+        };
+    }
+    if !probe.malformed_proc_mounts.is_empty() {
+        let count = probe.malformed_proc_mounts.len();
+        let noun = if count == 1 { "entry" } else { "entries" };
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: format!(
+                "host /proc/mounts has {count} {noun} without the 6 fields kubelet expects, common on WSL2 with Docker Desktop"
+            ),
+            detail: Some(probe.malformed_proc_mounts[0].clone()),
+        };
+    }
+    if !probe.systemd_running {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "systemd is not running as PID 1 on this host".into(),
+            detail: None,
+        };
+    }
+    if probe.has_k3s {
+        return K3sAvailability {
+            applicable: true,
+            already_installed: true,
+            reason: "k3s is already installed on this host".into(),
+            detail: None,
+        };
+    }
+    if !probe.is_root && !probe.has_sudo {
+        return K3sAvailability {
+            applicable: false,
+            already_installed: false,
+            reason: "k3s installation requires root or sudo".into(),
+            detail: None,
+        };
+    }
+    K3sAvailability {
+        applicable: true,
+        already_installed: false,
+        reason: "Linux host with systemd and root/sudo detected".into(),
+        detail: None,
+    }
+}
+
+pub fn detect_k3s_availability() -> K3sAvailability {
+    let is_linux = cfg!(target_os = "linux");
+    let has_k3s = crate::ops::on_path("k3s");
+    let systemd_running = std::path::Path::new("/run/systemd/system").is_dir();
+    let is_root = std::process::Command::new("id")
+        .arg("-u")
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"0");
+    let has_sudo = crate::ops::on_path("sudo");
+    let malformed_proc_mounts = std::fs::read_to_string("/proc/mounts")
+        .map(|contents| malformed_proc_mount_entries(&contents))
+        .unwrap_or_default();
+    k3s_availability_from(HostK3sProbe {
+        is_linux,
+        has_k3s,
+        systemd_running,
+        is_root,
+        has_sudo,
+        malformed_proc_mounts,
+    })
+}
+
+/// Choose the local cluster provider when no context is targeted.
+pub fn resolve_cluster_provider(
+    explicit: Option<ClusterProvider>,
+    env: &HostClusterEnv,
+) -> (ClusterProvider, String) {
+    if let Some(provider) = explicit {
+        return (
+            provider,
+            format!("--cluster-provider {} was passed", provider.as_str()),
+        );
+    }
+    if env.k3s.applicable {
+        (ClusterProvider::K3s, env.k3s.reason.clone())
+    } else if env.has_k3d {
+        (
+            ClusterProvider::K3d,
+            format!("k3d is installed; {}", env.k3s.reason),
+        )
+    } else {
+        (ClusterProvider::Kind, env.k3s.reason.clone())
+    }
+}
+
+/// Append `/etc/rancher/k3s/k3s.yaml` to `KUBECONFIG` if not already present
+/// so subsequent `curie cluster` and `helm`/`kubectl` calls find k3s's
+/// `default` context without overwriting the user's `~/.kube/config`.
+pub(super) fn ensure_k3s_kubeconfig_in_env() {
+    let k3s_path = PathBuf::from(K3S_KUBECONFIG_PATH);
+    let existing = std::env::var_os("KUBECONFIG");
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut paths = crate::kube_context::kubeconfig_paths(existing, home.as_deref());
+    if !paths.iter().any(|p| p == &k3s_path) {
+        paths.push(k3s_path);
+        if let Ok(joined) = std::env::join_paths(paths) {
+            std::env::set_var("KUBECONFIG", joined);
+        }
+    }
+}
+
+fn is_local_cluster_create_action(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::External { program, args }
+            if (program == "kind" && args.first().is_some_and(|arg| arg == "create"))
+                || (program == "k3d" && args.first().is_some_and(|arg| arg == "cluster"))
+                || program == "sh"
+    )
+}
+
+fn external_step_label(program: &str, args: &[String]) -> &'static str {
+    if program == "kind" && args.first().is_some_and(|arg| arg == "create") {
+        "Creating kind cluster"
+    } else if program == "k3d" && args.first().is_some_and(|arg| arg == "cluster") {
+        "Creating k3d cluster"
+    } else if program == "sh" {
+        "Installing k3s cluster"
+    } else {
+        "Scaling CoreDNS"
+    }
+}
+
+pub(super) fn creates_local_cluster(actions: &[Action]) -> bool {
+    actions.iter().any(is_local_cluster_create_action)
+}
 pub const DEFAULT_MODEL: &str = "z-ai/glm-5.3-flash";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
 pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
@@ -87,6 +389,7 @@ pub struct QuickstartOpts {
     pub release: String,
     pub org: Option<String>,
     pub kind_name: String,
+    pub cluster_provider: Option<ClusterProvider>,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
     pub budget_usd: f64,
@@ -245,6 +548,80 @@ pub enum TrackerKind {
     Github,
     Gitlab,
     JiraCloud,
+    Linear,
+}
+
+/// A tracker reached through one configured binding rather than per
+/// repository: an agent is bound to it with one `<surface>=<binding>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BindingTracker {
+    Jira,
+    Linear,
+}
+
+impl BindingTracker {
+    /// The `--tracker` this flag set selects, when it is binding scoped.
+    pub fn of(tracker: TrackerKind) -> Option<Self> {
+        match tracker {
+            TrackerKind::JiraCloud => Some(Self::Jira),
+            TrackerKind::Linear => Some(Self::Linear),
+            TrackerKind::Github | TrackerKind::Gitlab => None,
+        }
+    }
+
+    /// The agent surface kind that names a binding of this tracker.
+    pub fn surface(self) -> &'static str {
+        match self {
+            Self::Jira => "jira",
+            Self::Linear => "linear",
+        }
+    }
+
+    /// The tracker's short name in messages.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira",
+            Self::Linear => "Linear",
+        }
+    }
+
+    /// The credential `--token-file` holds.
+    pub fn credential(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira API token",
+            Self::Linear => "Linear API key",
+        }
+    }
+
+    /// The product name in plan lines.
+    pub fn product(self) -> &'static str {
+        match self {
+            Self::Jira => "Jira Cloud",
+            Self::Linear => "Linear",
+        }
+    }
+}
+
+/// The tracker binding an agent is bound through instead of one GitHub
+/// surface per repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackerSurface {
+    pub kind: BindingTracker,
+    pub binding: String,
+}
+
+impl TrackerSurface {
+    pub fn new(kind: BindingTracker, binding: impl Into<String>) -> Self {
+        Self {
+            kind,
+            binding: binding.into(),
+        }
+    }
+
+    /// `<surface>=<binding>`, as `cluster surfaces --add` takes it.
+    pub fn spec(&self) -> String {
+        format!("{}={}", self.kind.surface(), self.binding)
+    }
 }
 
 /// The forge selection and the flags only a non-GitHub forge reads. GitHub
@@ -260,7 +637,7 @@ pub struct ForgeFlags {
     pub review_accounts: Vec<String>,
     /// The account a Jira token authenticates as (`--forge-username`).
     pub forge_username: Option<String>,
-    /// Jira accounts allowed to start work (`--start-account`).
+    /// Jira or Linear accounts allowed to start work (`--start-account`).
     pub start_accounts: Vec<String>,
     /// The Jira group allowed to start work (`--start-group`).
     pub start_group: Option<String>,
@@ -426,6 +803,8 @@ pub fn check_candidate_forge(forge: &ForgeFlags, candidate: Option<&str>) -> Res
 /// GitHub refuses the non-GitHub flags; any other kind is routed to its module.
 pub fn select_forge(forge: &ForgeFlags) -> Result<()> {
     match (forge.code_host, forge.tracker) {
+        (CodeHostKind::Github, TrackerKind::Linear) => linear::check(forge),
+        (code_host, TrackerKind::Linear) => Err(linear::pairing_refusal(code_host)),
         (CodeHostKind::Github, TrackerKind::Github) => {
             let shared = [
                 ("--forge-url", forge.forge_url.is_some()),
@@ -466,7 +845,10 @@ pub struct PlanInput {
     pub explicit_context: Option<String>,
     pub current_context: Option<String>,
     pub kind_name: String,
+    pub cluster_provider: Option<ClusterProvider>,
+    pub host_env: HostClusterEnv,
     pub existing_kind_clusters: Vec<String>,
+    pub existing_k3d_clusters: Vec<String>,
     pub namespace: String,
     pub release: String,
     pub model: String,
@@ -496,9 +878,10 @@ pub struct PlanInput {
     pub bindings: Vec<AgentBinding>,
     /// The operator bundle's locked runner image; `None` is the platform runner.
     pub runner_image: Option<String>,
-    /// The Jira tracker this agent is bound through (`--tracker jira-cloud`);
-    /// `None` binds each repository's GitHub surface.
-    pub jira: Option<JiraPlan>,
+    /// The Jira or Linear tracker this agent is bound through (`--tracker
+    /// jira-cloud` or `--tracker linear`); `None` binds each repository's
+    /// GitHub surface.
+    pub tracker: Option<TrackerPlan>,
 }
 
 /// What the plan knows about the release `cluster up` would install (#4626).
@@ -573,8 +956,9 @@ pub enum Action {
         rerun_flags: Vec<String>,
     },
     Intake(Box<FactoryIntakeOpts>),
-    /// Apply the Jira token Secret and write the Jira tracker and binding.
-    JiraTracker(Box<JiraPlan>),
+    /// Apply the tracker token Secret and write the Jira or Linear tracker
+    /// and binding.
+    Tracker(Box<TrackerPlan>),
     /// Enroll an added agent for forge egress (`bind_forge_egress`).
     ForgeEgress {
         agent: String,
@@ -605,9 +989,9 @@ pub enum Action {
         /// Repositories this agent already holds under the requested effective
         /// label. Their `surfaces --add` is skipped so a rerun is idempotent.
         bound: Vec<String>,
-        /// The Jira binding the agent is bound through instead of one GitHub
-        /// surface per repository.
-        jira_binding: Option<String>,
+        /// The Jira or Linear binding the agent is bound through instead of
+        /// one GitHub surface per repository.
+        tracker_binding: Option<TrackerSurface>,
         /// The operator's `--chart`, passed on to `cluster deploy`; `None`
         /// lets it resolve its default chart.
         chart: Option<String>,
@@ -620,6 +1004,8 @@ pub struct Planned {
     /// Why `context` was selected. `--dry-run` prints this before any step.
     pub context_reason: String,
     pub kind_cluster: Option<String>,
+    /// Set when no kube context was targeted and a local provider was selected.
+    pub local_provider: Option<ClusterProvider>,
     pub credential: CredentialDecision,
     pub actions: Vec<Action>,
     /// Whether the plan runs `cluster up`.
@@ -680,6 +1066,20 @@ pub enum QuickstartOutput {
         output_tokens: u64,
         credit_remaining_usd: Option<f64>,
     },
+}
+
+impl QuickstartOutput {
+    /// The closing `cluster access` line for a finished install, printed by the
+    /// caller after the result is emitted: it needs the release's namespace and
+    /// name, which the result does not carry.
+    pub fn console_access_hint(&self, namespace: &str, release: &str) -> Option<String> {
+        match self {
+            Self::Ready { context, .. } | Self::AgentAdded { context, .. } => {
+                Some(console_access_hint(context, namespace, release))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl crate::ui::CliOutput for QuickstartOutput {
@@ -801,7 +1201,7 @@ impl crate::ui::CliOutput for QuickstartOutput {
                 ..
             } => {
                 let mention_note = if *mention_inferred {
-                    "inferred from the App slug"
+                    "the factory default"
                 } else {
                     "set explicitly"
                 };
@@ -976,31 +1376,70 @@ pub fn kind_context_name(kind_name: &str) -> String {
 }
 
 /// Kind writes kubeconfig contexts as `kind-<cluster>`. The same prefix selects
-/// the gVisor-off path, so confirmation uses it too.
+/// the gVisor-off path.
 fn is_kind_context(name: &str) -> bool {
     name.starts_with("kind-")
 }
 
-fn unconfirmed_remote_context<'a>(
+/// k3d writes kubeconfig contexts as `k3d-<cluster>`.
+fn is_k3d_context(name: &str) -> bool {
+    name.starts_with("k3d-")
+}
+
+/// How to reach the Console and Langfuse of the release quickstart installs
+/// or confirms. It makes no claim about the release's service type: a release
+/// that already matched the target is not reinstalled and keeps what it
+/// recorded, and `cluster access` forwards both service types. The values are
+/// shell-quoted because a kubeconfig context is any name, not only `kind-*`.
+fn console_access_hint(context: &str, namespace: &str, release: &str) -> String {
+    use crate::ops::shell_quote;
+    let mut command = format!("curie cluster access --context {}", shell_quote(context));
+    for (flag, value) in [("--namespace", namespace), ("--release", release)] {
+        if value != "curie" {
+            command.push_str(&format!(" {flag} {}", shell_quote(value)));
+        }
+    }
+    format!(
+        "To open the Console and Langfuse on localhost, run `{command}`. It forwards them while it runs."
+    )
+}
+
+/// Confirm before installing onto any ambient `current-context` cluster
+/// (including `kind-*` contexts) unless `--context` was explicitly passed.
+pub(super) fn unconfirmed_existing_context<'a>(
     explicit: Option<&'a str>,
     current: Option<&'a str>,
 ) -> Option<&'a str> {
     match (explicit, current) {
-        (None, Some(name)) if !is_kind_context(name) => Some(name),
+        (None, Some(name)) => Some(name),
         _ => None,
     }
 }
 
+fn is_affirmative(line: &str) -> bool {
+    matches!(line.trim(), "y" | "Y" | "yes" | "Yes")
+}
+
+fn read_confirmation_line(prompt: &str) -> Result<String> {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|err| CliError::failure(format!("reading confirmation from stdin: {err}")))?;
+    Ok(line)
+}
+
 fn unconfirmed_context_error(name: &str) -> anyhow::Error {
     CliError::usage(format!(
-        "refusing to install into Kubernetes context {name} because it is not a kind context and stdin is not a terminal. Pass --context {name} to proceed"
+        "refusing to install into existing Kubernetes context {name} without confirmation because stdin is not a terminal. Pass --context {name} to proceed"
     ))
     .with_fix(format!("rerun with --context {name}"))
     .into()
 }
 
 fn context_confirmation_line(name: &str, line: &str) -> Result<()> {
-    if matches!(line.trim(), "y" | "Y" | "yes" | "Yes") {
+    if is_affirmative(line) {
         return Ok(());
     }
     Err(CliError::usage(format!(
@@ -1010,44 +1449,94 @@ fn context_confirmation_line(name: &str, line: &str) -> Result<()> {
     .into())
 }
 
-fn confirm_remote_context(name: &str, interactive: bool) -> Result<()> {
+pub(super) fn confirm_existing_context(name: &str, interactive: bool) -> Result<()> {
     if !interactive {
         return Err(unconfirmed_context_error(name));
     }
-    eprint!("Kubernetes context {name} is not a kind context. Install Curie into it? [y/N] ");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    std::io::stdin()
-        .read_line(&mut line)
-        .map_err(|err| CliError::failure(format!("reading confirmation from stdin: {err}")))?;
+    let line = read_confirmation_line(&format!(
+        "Existing Kubernetes context {name} is active. Install Curie into it? [y/N] "
+    ))?;
     context_confirmation_line(name, &line)
+}
+
+fn provider_confirmation_line(provider: ClusterProvider, line: &str) -> Result<()> {
+    if is_affirmative(line) {
+        return Ok(());
+    }
+    let name = provider.as_str();
+    Err(CliError::usage(format!(
+        "refusing to create a local {name} cluster without confirmation. Pass --cluster-provider {name} to proceed"
+    ))
+    .with_fix(format!("rerun with --cluster-provider {name}"))
+    .into())
+}
+
+fn confirm_cluster_provider(
+    provider: ClusterProvider,
+    reason: &str,
+    command: &str,
+    interactive: bool,
+) -> Result<()> {
+    let name = provider.as_str();
+    if !interactive {
+        return Err(CliError::usage(
+            "no Kubernetes context is set and this is not an interactive run; pass --cluster-provider to proceed"
+        )
+        .with_fix(format!("rerun with --cluster-provider {name}"))
+        .into());
+    }
+    eprintln!("No Kubernetes context is set. Selected local cluster provider: {name} ({reason}).");
+    eprintln!("Command: {command}");
+    let line = read_confirmation_line(&format!(
+        "Proceed with creating this {name} cluster? [y/N] "
+    ))?;
+    provider_confirmation_line(provider, &line)
 }
 
 fn context_reason(
     explicit: Option<&str>,
     current: Option<&str>,
     context: &str,
-    create_kind: bool,
-    kind_cluster: Option<&str>,
+    create_local: bool,
+    cluster_name: &str,
+    provider: Option<(ClusterProvider, &str)>,
 ) -> String {
     if explicit.is_some() {
         format!("Kubernetes context: {context} because --context was passed")
     } else if let Some(name) = current {
         if is_kind_context(name) {
-            format!("Kubernetes context: {context} because the current context is a kind context")
+            format!(
+                "Kubernetes context: {context} because the current context is a kind context; a terminal must confirm before install, and a non-terminal run stops until --context {context} is passed"
+            )
         } else {
             format!(
                 "Kubernetes context: {context} because it is the current context and it is not a kind context; a terminal must confirm before install, and a non-terminal run stops until --context {context} is passed"
             )
         }
-    } else if create_kind {
+    } else if let Some((ClusterProvider::K3s, reason)) = provider {
         format!(
-            "Kubernetes context: {context} because no current context is set, so a kind cluster is created"
+            "Kubernetes context: {context} because no current context is set, so k3s is selected ({reason})"
+        )
+    } else if let Some((ClusterProvider::K3d, reason)) = provider {
+        if create_local {
+            format!(
+                "Kubernetes context: {context} because no current context is set, so k3d is selected ({reason})"
+            )
+        } else {
+            format!(
+                "Kubernetes context: {context} because no current context is set and k3d cluster {cluster_name} already exists"
+            )
+        }
+    } else if create_local {
+        let extra = provider
+            .map(|(_, reason)| format!(" ({reason})"))
+            .unwrap_or_default();
+        format!(
+            "Kubernetes context: {context} because no current context is set, so kind cluster {cluster_name} is created{extra}"
         )
     } else {
-        let name = kind_cluster.unwrap_or(context);
         format!(
-            "Kubernetes context: {context} because no current context is set and kind cluster {name} already exists"
+            "Kubernetes context: {context} because no current context is set and kind cluster {cluster_name} already exists"
         )
     }
 }
@@ -1243,7 +1732,10 @@ pub(super) struct InstallTarget<'a> {
     pub explicit_context: Option<&'a str>,
     pub current_context: Option<&'a str>,
     pub kind_name: &'a str,
+    pub cluster_provider: Option<ClusterProvider>,
+    pub host_env: &'a HostClusterEnv,
     pub existing_kind_clusters: &'a [String],
+    pub existing_k3d_clusters: &'a [String],
     pub namespace: &'a str,
     pub release: &'a str,
     pub model: &'a str,
@@ -1260,6 +1752,8 @@ pub(super) struct InstallSteps {
     /// Why `context` was selected. `--dry-run` prints this before any step.
     pub context_reason: String,
     pub kind_cluster: Option<String>,
+    /// Set when no kube context was targeted and a local provider was selected.
+    pub local_provider: Option<ClusterProvider>,
     pub actions: Vec<Action>,
     /// Whether the plan runs `cluster up`.
     pub cluster_up: ClusterUpStep,
@@ -1267,15 +1761,32 @@ pub(super) struct InstallSteps {
 
 pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     let untargeted = target.explicit_context.is_none() && target.current_context.is_none();
+    let provider_choice = if !target.add_agent && untargeted {
+        Some(resolve_cluster_provider(
+            target.cluster_provider,
+            target.host_env,
+        ))
+    } else {
+        None
+    };
+    let local_provider = provider_choice.as_ref().map(|(provider, _)| *provider);
+    let use_k3s = local_provider == Some(ClusterProvider::K3s);
+    let use_k3d = local_provider == Some(ClusterProvider::K3d);
     let context = target
         .explicit_context
         .or(target.current_context)
         .map(str::to_string)
-        .unwrap_or_else(|| kind_context_name(target.kind_name));
-    // Kind is created only when nothing is targeted. A kind context, including
-    // the one this command created on a previous run, still gets gVisor off
-    // and the CoreDNS scale. A remote context does not.
-    let kind_target = !target.add_agent && (untargeted || is_kind_context(&context));
+        .unwrap_or_else(|| {
+            local_provider
+                .unwrap_or(ClusterProvider::Kind)
+                .context_name(target.kind_name)
+        });
+    // Kind is created only when nothing is targeted and kind is selected. A
+    // kind context, including the one this command created on a previous run,
+    // still gets gVisor off and the CoreDNS scale. A remote context does not.
+    let kind_target =
+        !target.add_agent && !use_k3s && !use_k3d && (untargeted || is_kind_context(&context));
+    let k3d_target = !target.add_agent && (use_k3d || is_k3d_context(&context));
     let kind_cluster = kind_target.then(|| {
         if is_kind_context(&context) {
             context.trim_start_matches("kind-").to_string()
@@ -1287,9 +1798,28 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
         && kind_cluster
             .as_ref()
             .is_some_and(|name| !target.existing_kind_clusters.iter().any(|c| c == name));
+    let create_k3d = use_k3d
+        && !target
+            .existing_k3d_clusters
+            .iter()
+            .any(|c| c == target.kind_name);
 
     let mut actions = Vec::new();
-    if let Some(name) = &kind_cluster {
+    if use_k3s {
+        if !target.host_env.k3s.already_installed {
+            actions.push(Action::External {
+                program: "sh".into(),
+                args: vec!["-ec".into(), K3S_INSTALL_CMD.into()],
+            });
+        }
+    } else if use_k3d {
+        if create_k3d {
+            actions.push(Action::External {
+                program: "k3d".into(),
+                args: k3d_create_args(target.kind_name),
+            });
+        }
+    } else if let Some(name) = &kind_cluster {
         if create_kind {
             actions.push(Action::External {
                 program: "kind".into(),
@@ -1329,7 +1859,12 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
         "--chart".into(),
         target.chart.to_string(),
     ];
-    if kind_target {
+    // Quickstart is also how organisations stand up shared factory clusters, so
+    // every install it runs keeps the console and Langfuse ClusterIP, reached
+    // on demand with `curie cluster access`, which holds loopback
+    // port-forwards only while it runs.
+    up.push("--no-expose".into());
+    if kind_target || use_k3s || k3d_target {
         up.push("--set".into());
         up.push(GVISOR_OFF_SET.into());
     }
@@ -1356,17 +1891,26 @@ pub(super) fn install_steps(target: &InstallTarget<'_>) -> InstallSteps {
     ) {
         actions.push(Action::Cluster { args: up });
     }
+    let cluster_name = if use_k3d {
+        target.kind_name
+    } else {
+        kind_cluster.as_deref().unwrap_or(&context)
+    };
     let context_reason = context_reason(
         target.explicit_context,
         target.current_context,
         &context,
-        create_kind,
-        kind_cluster.as_deref(),
+        if use_k3d { create_k3d } else { create_kind },
+        cluster_name,
+        provider_choice
+            .as_ref()
+            .map(|(provider, reason)| (*provider, reason.as_str())),
     );
     InstallSteps {
         context,
         context_reason,
         kind_cluster,
+        local_provider,
         actions,
         cluster_up,
     }
@@ -1412,7 +1956,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         .into());
     }
     if !input.interactive {
-        if let Some(name) = unconfirmed_remote_context(
+        if let Some(name) = unconfirmed_existing_context(
             input.explicit_context.as_deref(),
             input.current_context.as_deref(),
         ) {
@@ -1424,12 +1968,12 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         (false, Some(_)) => QuickstartPath::AddAgent,
         (false, None) => QuickstartPath::Register,
     };
-    // A recorded Jira tracker and binding serve every Jira agent on their
-    // site, so on either path one that differs from this run is refused
+    // A recorded Jira or Linear tracker and binding serve every agent bound
+    // to them, so on either path one that differs from this run is refused
     // before any mutation (#4620), and the entries are written only when the
     // release lacks one.
-    let write_jira = match &input.jira {
-        Some(jira) => jira_cloud::check_recorded(jira, &input.release)?,
+    let write_tracker = match &input.tracker {
+        Some(tracker) => jira_cloud::check_recorded(tracker, &input.release)?,
         None => false,
     };
     // #4362 decision 5, in order, before any mutation.
@@ -1437,9 +1981,9 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         refuse_install_flags(input.model_explicit, input.org.as_deref())?;
         check_recorded_allowlist(input, recorded)?;
     }
-    // A Jira agent holds no GitHub surface, so the GitHub binding rules do
-    // not apply to it.
-    if input.jira.is_none() {
+    // A Jira or Linear agent holds no GitHub surface, so the GitHub binding
+    // rules do not apply to it.
+    if input.tracker.is_none() {
         check_bindings(input)?;
     }
     if let (QuickstartPath::Install, Some(recorded)) = (path, &input.recorded) {
@@ -1451,13 +1995,17 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         context,
         context_reason,
         kind_cluster,
+        local_provider,
         mut actions,
         cluster_up,
     } = install_steps(&InstallTarget {
         explicit_context: input.explicit_context.as_deref(),
         current_context: input.current_context.as_deref(),
         kind_name: &input.kind_name,
+        cluster_provider: input.cluster_provider,
+        host_env: &input.host_env,
         existing_kind_clusters: &input.existing_kind_clusters,
+        existing_k3d_clusters: &input.existing_k3d_clusters,
         namespace: &input.namespace,
         release: &input.release,
         model: &input.model,
@@ -1480,26 +2028,27 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         runner_image: bundle.as_ref().and(input.runner_image.clone()),
         bundle,
         // Empty when no release serves yet, so a fresh install still binds.
-        bound: if input.jira.is_some() {
+        bound: if input.tracker.is_some() {
             Vec::new()
         } else {
             already_bound(input)
         },
-        jira_binding: input.jira.as_ref().map(|jira| jira.binding_name.clone()),
+        tracker_binding: input.tracker.as_ref().map(TrackerPlan::surface),
         chart: input.chart_explicit.then(|| input.chart.clone()),
     };
-    let jira = input
-        .jira
+    let tracker = input
+        .tracker
         .as_ref()
-        .filter(|_| write_jira)
-        .map(|jira| Action::JiraTracker(Box::new(jira.clone())));
+        .filter(|_| write_tracker)
+        .map(|tracker| Action::Tracker(Box::new(tracker.clone())));
     match path {
         QuickstartPath::Install => {
             actions.push(Action::Intake(Box::new(github::finish_intake_opts(
                 input, &context,
             ))));
-            // The intake writes the GitHub entries whole, so Jira's follow.
-            actions.extend(jira);
+            // The intake writes the GitHub entries whole, so the tracker's
+            // follow.
+            actions.extend(tracker);
             // The intake creates the install label; an agent label is ours.
             if let Some(label) = &input.label {
                 actions.push(Action::TriggerLabel {
@@ -1514,7 +2063,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         }
         QuickstartPath::AddAgent => {
             let install = input.recorded.as_ref().map(|r| r.install_label.clone());
-            actions.extend(jira);
+            actions.extend(tracker);
             actions.push(Action::ForgeEgress {
                 agent: input.agent.clone(),
             });
@@ -1546,6 +2095,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         context,
         context_reason,
         kind_cluster,
+        local_provider,
         credential: if add_agent {
             CredentialDecision::NotNeeded
         } else {
@@ -1660,8 +2210,8 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     intake_runner_clause(opts)
                 ));
             }
-            Action::JiraTracker(jira) => {
-                lines.push(jira_tracker_line(jira));
+            Action::Tracker(tracker) => {
+                lines.push(tracker_line(tracker));
             }
             Action::ForgeEgress { agent } => {
                 lines.push(forge_egress_line(agent));
@@ -1690,35 +2240,18 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                 bundle,
                 runner_image,
                 bound,
-                jira_binding,
+                tracker_binding,
                 chart,
             } => {
                 lines.push(bundle_line(bundle.as_deref(), runner_image.as_deref()));
                 lines.push(initial_agent_line(
                     agent,
-                    &github::initial_binding(repos, jira_binding.as_deref(), label.as_deref()),
+                    &github::initial_binding(repos, tracker_binding.as_ref(), label.as_deref()),
                 ));
                 let dir = match bundle {
                     None => bundle_dir(namespace, release, agent),
                     Some(dir) => dir.clone(),
                 };
-                for args in deploy_args(
-                    context,
-                    namespace,
-                    release,
-                    repos,
-                    agent,
-                    label.as_deref(),
-                    &dir,
-                    bound,
-                    jira_binding.as_deref(),
-                    chart.as_deref(),
-                ) {
-                    lines.push(format!("curie {}", args.join(" ")));
-                }
-                for repo in bound {
-                    lines.push(skip_bound_line(agent, repo));
-                }
                 lines.extend(
                     agent_settings(
                         agent,
@@ -1732,6 +2265,23 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     .into_iter()
                     .map(|(args, _)| format!("curie {}", args.join(" "))),
                 );
+                for args in deploy_args(
+                    context,
+                    namespace,
+                    release,
+                    repos,
+                    agent,
+                    label.as_deref(),
+                    &dir,
+                    bound,
+                    tracker_binding.as_ref(),
+                    chart.as_deref(),
+                ) {
+                    lines.push(format!("curie {}", args.join(" ")));
+                }
+                for repo in bound {
+                    lines.push(skip_bound_line(agent, repo));
+                }
             }
         }
     }
@@ -1838,7 +2388,7 @@ fn bundle_line(bundle: Option<&Path>, runner_image: Option<&str>) -> String {
 }
 
 /// The `cluster overrides`, `publication-policy` and `budget` argvs that
-/// follow a deploy, each with its progress step.
+/// precede a bundle upload, each with its progress step.
 fn agent_settings(
     agent: &str,
     context: &str,
@@ -1998,12 +2548,16 @@ async fn run_install_action(
 ) -> Result<()> {
     match action {
         Action::External { program, args } => {
-            let step = if program == "kind" {
-                "Creating kind cluster"
+            let step = external_step_label(program, args);
+            if program == "sh" && std::io::stdin().is_terminal() {
+                run_interactive_program(program, args, step).await?;
             } else {
-                "Scaling CoreDNS"
-            };
-            run_program(program, args, step).await
+                run_program(program, args, step).await?;
+            }
+            if program == "sh" {
+                ensure_k3s_kubeconfig_in_env();
+            }
+            Ok(())
         }
         Action::Cluster { args } => {
             // Prompted credentials become available only immediately before
@@ -2021,11 +2575,13 @@ async fn run_install_action(
     }
 }
 
-/// The plan line for the Jira tracker action.
-pub fn jira_tracker_line(jira: &JiraPlan) -> String {
+/// The plan line for the tracker action.
+pub fn tracker_line(plan: &TrackerPlan) -> String {
     format!(
-        "Write the Jira Cloud tracker and binding `{}` and Secret {}",
-        jira.binding_name, jira.secret_name
+        "Write the {} tracker and binding `{}` and Secret {}",
+        plan.kind.product(),
+        plan.binding_name,
+        plan.secret_name
     )
 }
 
@@ -2053,22 +2609,34 @@ pub fn plan_touches_forbidden_tool(lines: &[String]) -> Option<String> {
 fn check_prerequisites(
     explicit_context: Option<&str>,
     current_context: Option<&str>,
+    provider: Option<ClusterProvider>,
+    k3s_already_installed: bool,
     mut on_path: impl FnMut(&str) -> bool,
 ) -> Result<()> {
-    let tools = [
-        ("docker", "https://docs.docker.com/get-docker/"),
-        (
-            "kind",
-            "https://kind.sigs.k8s.io/docs/user/quick-start/#installation",
-        ),
-        ("kubectl", "https://kubernetes.io/docs/tasks/tools/"),
-        ("helm", "https://helm.sh/docs/intro/install/"),
-    ];
-    let required = if explicit_context.is_none() && current_context.is_none() {
-        &tools[..]
-    } else {
-        &tools[2..]
-    };
+    let mut required: Vec<(&str, &str)> = Vec::new();
+    if explicit_context.is_none() && current_context.is_none() {
+        match provider.unwrap_or(ClusterProvider::Kind) {
+            ClusterProvider::Kind => {
+                required.push(("docker", "https://docs.docker.com/get-docker/"));
+                required.push((
+                    "kind",
+                    "https://kind.sigs.k8s.io/docs/user/quick-start/#installation",
+                ));
+            }
+            ClusterProvider::K3d => {
+                required.push(("docker", "https://docs.docker.com/get-docker/"));
+                required.push(("k3d", "https://k3d.io/#installation"));
+            }
+            ClusterProvider::K3s => {
+                if !k3s_already_installed {
+                    required.push(("curl", "https://curl.se/download.html"));
+                    required.push(("sh", "https://docs.k3s.io/quick-start"));
+                }
+            }
+        }
+    }
+    required.push(("kubectl", "https://kubernetes.io/docs/tasks/tools/"));
+    required.push(("helm", "https://helm.sh/docs/intro/install/"));
     let missing: Vec<String> = required
         .iter()
         .filter(|(tool, _)| !on_path(tool))
@@ -2189,7 +2757,7 @@ async fn read_release(
                 opts,
                 &model,
                 preserve_recorded_model,
-                is_kind_context(context),
+                is_kind_context(context) || is_k3d_context(context),
             )
             .await?;
             Ok((
@@ -2268,7 +2836,8 @@ async fn release_matches_quickstart_target(
 
 /// Runs the quickstart for the selected forge: GitLab as both code host and
 /// tracker, a Bitbucket code host with the Jira Cloud tracker, or GitHub with
-/// a GitHub or Jira Cloud tracker composed into the GitHub flow. The selection is checked again here so a caller that skipped
+/// a GitHub, Jira Cloud or Linear tracker composed into the GitHub flow. The
+/// selection is checked again here so a caller that skipped
 /// [`select_forge`] still cannot run the flow for a kind this build does not
 /// install.
 pub async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
@@ -2308,10 +2877,157 @@ pub fn credit_check_key(
     explicit.or(if release_has_real_model { None } else { saved })
 }
 
+/// The model base URL name the worker reads. Quickstart has no flag for it.
+const MODEL_BASE_URL_ENV: &str = "CURIE_MODEL_BASE_URL";
+/// Exact host the server treats as OpenRouter. A subdomain is a different host.
+const OPENROUTER_HOST: &str = "openrouter.ai";
+/// Where a release can record the model base URL. The chart has no
+/// first-class field; operators set this name in extraEnv.
+const RELEASE_MODEL_BASE_POINTERS: [&str; 2] =
+    ["/worker/extraEnv", "/agentSandbox/runner/extraEnv"];
+
+/// Explicit model base URLs quickstart could read, plus whether one was
+/// named without a value it could read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelEndpoints {
+    pub urls: Vec<String>,
+    /// A recorded name had no readable value, such as a valueFrom entry.
+    /// That skips the probe for every key.
+    pub unreadable: bool,
+    /// Helm failed while reading the release. The recorded endpoint is then
+    /// unknown. An OpenRouter key may still be probed; every other key is not.
+    pub release_read_failed: bool,
+}
+
+/// The pre-deploy credit read, or a static reason it was not attempted.
+/// The reason names no URL and no credential.
+#[derive(Debug, PartialEq)]
+pub enum QuickstartCredit {
+    Balance(Option<f64>),
+    NotChecked(&'static str),
+}
+
+/// Reads OpenRouter credit for a quickstart deploy, or reports why it did not.
+///
+/// A request is made only when `key` is not an Anthropic credential and every
+/// explicit model base URL has host `openrouter.ai`, or when no base URL is
+/// set and `key` starts with `sk-or-`. An Anthropic credential, including an
+/// OAuth token, is never sent, whatever host is recorded. A name whose value
+/// cannot be read skips every key. A failed release read skips every key that
+/// is not `sk-or-`. `CURIE_OPENROUTER_API_URL` redirects an allowed request.
+/// It is not a model endpoint, and it never authorizes a probe on its own.
+/// Any other case returns [`QuickstartCredit::NotChecked`] and makes no request.
+pub async fn read_quickstart_openrouter_credit(
+    key: &str,
+    endpoints: &ModelEndpoints,
+) -> Result<QuickstartCredit> {
+    if let Some(reason) = credit_skip_reason(key, endpoints) {
+        return Ok(QuickstartCredit::NotChecked(reason));
+    }
+    Ok(QuickstartCredit::Balance(
+        crate::openrouter_credit::remaining_credit_usd(key).await?,
+    ))
+}
+
+fn credit_skip_reason(key: &str, endpoints: &ModelEndpoints) -> Option<&'static str> {
+    // The runner refuses to forward an Anthropic credential, including an
+    // OAuth token, to a third-party endpoint. An OpenRouter host does not
+    // authorize sending that credential.
+    if key.starts_with("sk-ant-") {
+        return Some("the credential is for Anthropic");
+    }
+    if endpoints.unreadable {
+        return Some("the model endpoint is set but its host could not be read");
+    }
+    // A failed release read hides the endpoint the install recorded. Only an
+    // OpenRouter key may still be probed, and only by the rules below.
+    if endpoints.release_read_failed && !key.starts_with("sk-or-") {
+        return Some("the model endpoint is set but its host could not be read");
+    }
+    if endpoints.urls.is_empty() {
+        if key.starts_with("sk-or-") {
+            return None;
+        }
+        return Some("the model endpoint is not known to be OpenRouter");
+    }
+    for url in &endpoints.urls {
+        match model_base_host(url) {
+            Some(host) if host == OPENROUTER_HOST => {}
+            Some(_) => return Some("the model endpoint is not OpenRouter"),
+            None => return Some("the model endpoint is set but its host could not be read"),
+        }
+    }
+    None
+}
+
+fn model_base_host(raw: &str) -> Option<String> {
+    let host = reqwest::Url::parse(raw.trim())
+        .ok()?
+        .host_str()?
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
+fn collect_release_model_bases(endpoints: &mut ModelEndpoints, values: &serde_json::Value) {
+    for pointer in RELEASE_MODEL_BASE_POINTERS {
+        let Some(entries) = values
+            .pointer(pointer)
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        for entry in entries {
+            if entry.get("name").and_then(serde_json::Value::as_str) != Some(MODEL_BASE_URL_ENV) {
+                continue;
+            }
+            match entry.get("value").and_then(serde_json::Value::as_str) {
+                Some(value) if !value.trim().is_empty() => {
+                    endpoints.urls.push(value.trim().to_string());
+                }
+                _ => endpoints.unreadable = true,
+            }
+        }
+    }
+}
+
+/// `CURIE_MODEL_BASE_URL` in this process, then the same name in the release
+/// the deploy targets. A missing release contributes nothing. A failed release
+/// read is recorded so the probe is skipped unless the key is `sk-or-`.
+pub async fn deployment_model_endpoints(namespace: &str, release: &str) -> ModelEndpoints {
+    let mut endpoints = ModelEndpoints::default();
+    if let Ok(value) = std::env::var(MODEL_BASE_URL_ENV) {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            endpoints.urls.push(trimmed.to_string());
+        }
+    }
+    let common = CommonOpts {
+        namespace: namespace.to_string(),
+        release: release.to_string(),
+        dry_run: false,
+    };
+    match crate::ops::fetch_release_values(&common).await {
+        Ok(Some(values)) => collect_release_model_bases(&mut endpoints, &values),
+        Ok(None) => {}
+        Err(_) => endpoints.release_read_failed = true,
+    }
+    endpoints
+}
+
 /// Warns before deploy when the model credential has less OpenRouter credit
 /// than one factory run needs, because a reviewer refused for credit ends the
 /// run (#3935). Never fails the command; returns the credit left when known.
-async fn check_credit(release_has_real_model: bool) -> Option<f64> {
+///
+/// The credential is sent only to OpenRouter, and only when the deployment
+/// endpoint is OpenRouter and the credential is not an Anthropic key. A failed
+/// release read skips the probe unless the key is an OpenRouter key. Every
+/// other case prints why credit was not checked and makes no request.
+async fn check_credit(opts: &QuickstartOpts, release_has_real_model: bool) -> Option<f64> {
     let ui = crate::ui::ui();
     let key = match credit_check_key(
         crate::ops::explicit_model_credential_env(),
@@ -2328,11 +3044,13 @@ async fn check_credit(release_has_real_model: bool) -> Option<f64> {
             return None;
         }
     };
-    if key.starts_with("sk-ant-") {
-        return None;
-    }
-    match crate::openrouter_credit::remaining_credit_usd(&key).await {
-        Ok(Some(left)) => {
+    let endpoints = deployment_model_endpoints(&opts.namespace, &opts.release).await;
+    match read_quickstart_openrouter_credit(&key, &endpoints).await {
+        Ok(QuickstartCredit::NotChecked(reason)) => {
+            ui.note(&format!("OpenRouter credit not checked: {reason}"));
+            None
+        }
+        Ok(QuickstartCredit::Balance(Some(left))) => {
             if left < RUN_CREDIT_USD {
                 ui.warn(&format!(
                     "OpenRouter credit left: {left:.2} USD, below the {} USD one factory run needs. The reviewers run {REVIEWER_MODEL}. Add credit at https://openrouter.ai/settings/credits before labelling an issue.",
@@ -2341,7 +3059,7 @@ async fn check_credit(release_has_real_model: bool) -> Option<f64> {
             }
             Some(left)
         }
-        Ok(None) => {
+        Ok(QuickstartCredit::Balance(None)) => {
             ui.note("OpenRouter credit not checked: the key has no limit and the account balance is not readable");
             None
         }
@@ -2423,6 +3141,105 @@ fn ensure_credential(decision: &CredentialDecision) -> Result<()> {
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct LocalClusterPrep {
+    pub existing_kind_clusters: Vec<String>,
+    pub existing_k3d_clusters: Vec<String>,
+}
+
+/// Resolve which local cluster provider to use when no kubeconfig context is
+/// targeted, prompt for confirmation on interactive runs (or refuse without
+/// `--cluster-provider` when non-interactive), and list existing local
+/// clusters for the selected provider.
+pub(super) async fn prepare_local_cluster_provider(
+    opts: &QuickstartOpts,
+    current: Option<&str>,
+    host_env: &HostClusterEnv,
+    add_agent: bool,
+    real_interactive: bool,
+) -> Result<LocalClusterPrep> {
+    if opts.context.is_some() || current.is_some() || add_agent {
+        return Ok(LocalClusterPrep::default());
+    }
+    let (provider, reason) = resolve_cluster_provider(opts.cluster_provider, host_env);
+    if !opts.dry_run && provider == ClusterProvider::K3s && !host_env.k3s.applicable {
+        let mut msg = format!(
+            "--cluster-provider k3s cannot be used on this host:\n  {}.",
+            host_env.k3s.reason
+        );
+        if let Some(detail) = &host_env.k3s.detail {
+            msg.push_str(&format!("\n  {detail}"));
+        }
+        return Err(CliError::usage(msg)
+            .with_fix(
+                "pass --cluster-provider k3d or --cluster-provider kind, or target an existing cluster with --context <name>",
+            )
+            .into());
+    }
+    if !opts.dry_run && (real_interactive || opts.cluster_provider.is_none()) {
+        let cmd = provider.install_command_preview(&opts.kind_name, host_env.k3s.already_installed);
+        confirm_cluster_provider(provider, &reason, &cmd, real_interactive)?;
+    }
+    match provider {
+        ClusterProvider::Kind => {
+            let existing_kind_clusters = match kind_clusters().await {
+                Ok(clusters) => clusters,
+                Err(err) if opts.dry_run => {
+                    crate::ui::ui().note(&format!("kind was not queried: {err:#}"));
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(LocalClusterPrep {
+                existing_kind_clusters,
+                existing_k3d_clusters: Vec::new(),
+            })
+        }
+        ClusterProvider::K3d => {
+            let existing_k3d_clusters = match k3d_clusters().await {
+                Ok(clusters) => clusters,
+                Err(err) if opts.dry_run => {
+                    crate::ui::ui().note(&format!("k3d was not queried: {err:#}"));
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
+            Ok(LocalClusterPrep {
+                existing_kind_clusters: Vec::new(),
+                existing_k3d_clusters,
+            })
+        }
+        ClusterProvider::K3s => {
+            if !opts.dry_run && host_env.k3s.already_installed {
+                ensure_k3s_kubeconfig_in_env();
+            }
+            Ok(LocalClusterPrep::default())
+        }
+    }
+}
+
+async fn k3d_clusters() -> Result<Vec<String>> {
+    require_on_path("k3d")?;
+    let output = tokio::process::Command::new("k3d")
+        .args(["cluster", "list", "--no-headers"])
+        .output()
+        .await
+        .map_err(|err| CliError::failure(format!("k3d cluster list failed: {err}")))?;
+    if !output.status.success() {
+        return Err(CliError::failure(format!(
+            "k3d cluster list failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+        .into());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 async fn kind_clusters() -> Result<Vec<String>> {
     require_on_path("kind")?;
     let output = tokio::process::Command::new("kind")
@@ -2484,6 +3301,42 @@ async fn run_program(program: &str, args: &[String], step: &str) -> Result<()> {
     Ok(())
 }
 
+/// Run an external command with inherited stdio on interactive terminals so
+/// interactive prompts (such as `sudo` inside the k3s installer) remain visible.
+async fn run_interactive_program(program: &str, args: &[String], step: &str) -> Result<()> {
+    require_on_path(program)?;
+    let ui = crate::ui::ui();
+    ui.note(step);
+    ui.plumbing(&format!("+ {program} {}", args.join(" ")));
+    let status = tokio::process::Command::new(program)
+        .args(args)
+        .status()
+        .await
+        .map_err(|error| {
+            step_error(
+                Path::new(program),
+                args,
+                step,
+                CliError::failure(format!("failed to start: {error}")).into(),
+                None,
+            )
+        })?;
+    if !status.success() {
+        let detail = status
+            .code()
+            .map(|code| format!("exited with status {code}"))
+            .unwrap_or_else(|| "terminated by signal".to_string());
+        return Err(step_error(
+            Path::new(program),
+            args,
+            step,
+            CliError::failure(detail).into(),
+            None,
+        ));
+    }
+    Ok(())
+}
+
 fn step_error(
     program: &Path,
     args: &[String],
@@ -2516,9 +3369,10 @@ fn step_error(
             .collect::<Vec<_>>()
             .join(" ")
     };
-    let fix = redact(&fix.map(str::to_string).unwrap_or_else(|| {
-        format!("rerun curie factory quickstart with --debug to inspect {step}; address the reported cause and rerun; completed steps are safe to repeat")
-    }));
+    let fix = redact(
+        &fix.map(str::to_string)
+            .unwrap_or_else(|| default_step_fix(step)),
+    );
     let cause = redact(&source.to_string().replace("Error:", ""));
     let message = format!("{step} failed: {cause}");
     let source = crate::exit::with_json_payload(
@@ -2526,6 +3380,13 @@ fn step_error(
         serde_json::json!({ "error": message, "fix": fix }),
     );
     crate::exit::operator_context(source, message, Some(fix))
+}
+
+fn default_step_fix(step: &str) -> String {
+    if step == "Creating kind cluster" {
+        return "kind failed before Curie installation; on Apple Silicon, test the node image and follow https://github.com/curie-eng/curie/blob/main/docs/guides/factory-quickstart-reference.md#kind-node-startup-recovery, then rerun the original quickstart command with the recovered cluster's --context".into();
+    }
+    format!("rerun curie factory quickstart with --debug to inspect {step}; address the reported cause and rerun; completed steps are safe to repeat")
 }
 
 async fn run_command(
@@ -2636,6 +3497,11 @@ async fn run_command(
 mod tests {
     use super::*;
 
+    const KIND_CONTEXT: &str = "kind-curie-factory";
+    const REMOTE_CONTEXT: &str = "remote-cluster";
+    const ODD_CONTEXT: &str = "prod west; id";
+    const TEST_CONTEXT: &str = "scratch-cluster";
+
     fn agent_holding(kind: &str, address: &str, label: Option<&str>) -> crate::api::Agent {
         serde_json::from_value(serde_json::json!({
             "id": "agent-1",
@@ -2686,7 +3552,10 @@ mod tests {
             explicit_context: None,
             current_context: None,
             kind_name: DEFAULT_KIND_NAME.into(),
+            cluster_provider: Some(ClusterProvider::Kind),
+            host_env: HostClusterEnv::default(),
             existing_kind_clusters: Vec::new(),
+            existing_k3d_clusters: Vec::new(),
             namespace: "curie".into(),
             release: "curie".into(),
             model: DEFAULT_MODEL.into(),
@@ -2707,7 +3576,7 @@ mod tests {
             recorded: None,
             bindings: Vec::new(),
             runner_image: None,
-            jira: None,
+            tracker: None,
         }
     }
 
@@ -2766,13 +3635,52 @@ mod tests {
 
     #[test]
     fn all_prerequisites_present_accepts_both_cluster_paths() {
-        for (explicit, current, expected) in [
-            (None, None, vec!["docker", "kind", "kubectl", "helm"]),
-            (Some("acme-cluster"), None, vec!["kubectl", "helm"]),
-            (None, Some("acme-cluster"), vec!["kubectl", "helm"]),
+        for (explicit, current, provider, k3s_installed, expected) in [
+            (
+                None,
+                None,
+                Some(ClusterProvider::Kind),
+                false,
+                vec!["docker", "kind", "kubectl", "helm"],
+            ),
+            (
+                None,
+                None,
+                Some(ClusterProvider::K3d),
+                false,
+                vec!["docker", "k3d", "kubectl", "helm"],
+            ),
+            (
+                None,
+                None,
+                Some(ClusterProvider::K3s),
+                false,
+                vec!["curl", "sh", "kubectl", "helm"],
+            ),
+            (
+                None,
+                None,
+                Some(ClusterProvider::K3s),
+                true,
+                vec!["kubectl", "helm"],
+            ),
+            (
+                Some("acme-cluster"),
+                None,
+                None,
+                false,
+                vec!["kubectl", "helm"],
+            ),
+            (
+                None,
+                Some("acme-cluster"),
+                None,
+                false,
+                vec!["kubectl", "helm"],
+            ),
         ] {
             let mut checked = Vec::new();
-            check_prerequisites(explicit, current, |tool| {
+            check_prerequisites(explicit, current, provider, k3s_installed, |tool| {
                 checked.push(tool.to_string());
                 true
             })
@@ -2788,7 +3696,14 @@ mod tests {
             (Some("acme-cluster"), None),
             (None, Some("acme-cluster")),
         ] {
-            let error = check_prerequisites(explicit, current, |tool| tool != "helm").unwrap_err();
+            let error = check_prerequisites(
+                explicit,
+                current,
+                Some(ClusterProvider::Kind),
+                false,
+                |tool| tool != "helm",
+            )
+            .unwrap_err();
             let message = error.to_string();
             assert!(message.contains("helm"), "{message}");
             assert!(
@@ -2803,7 +3718,10 @@ mod tests {
 
     #[test]
     fn missing_kind_path_prerequisites_are_reported_together() {
-        let error = check_prerequisites(None, None, |tool| tool == "helm").unwrap_err();
+        let error = check_prerequisites(None, None, Some(ClusterProvider::Kind), false, |tool| {
+            tool == "helm"
+        })
+        .unwrap_err();
         let message = error.to_string();
         for expected in [
             "docker",
@@ -2821,7 +3739,7 @@ mod tests {
     #[test]
     fn missing_existing_context_prerequisites_are_reported_together() {
         for (explicit, current) in [(Some("acme-cluster"), None), (None, Some("acme-cluster"))] {
-            let error = check_prerequisites(explicit, current, |_| false).unwrap_err();
+            let error = check_prerequisites(explicit, current, None, false, |_| false).unwrap_err();
             let message = error.to_string();
             for expected in [
                 "kubectl",
@@ -2844,9 +3762,27 @@ mod tests {
             (Some("kind-acme-cluster"), None),
             (None, Some("kind-acme-cluster")),
         ] {
-            check_prerequisites(explicit, current, |tool| matches!(tool, "kubectl" | "helm"))
-                .unwrap();
+            check_prerequisites(explicit, current, None, false, |tool| {
+                matches!(tool, "kubectl" | "helm")
+            })
+            .unwrap();
         }
+    }
+
+    #[test]
+    fn k3s_and_k3d_prerequisites_do_not_require_kind() {
+        check_prerequisites(None, None, Some(ClusterProvider::K3s), false, |tool| {
+            matches!(tool, "curl" | "sh" | "kubectl" | "helm")
+        })
+        .unwrap();
+        check_prerequisites(None, None, Some(ClusterProvider::K3s), true, |tool| {
+            matches!(tool, "kubectl" | "helm")
+        })
+        .unwrap();
+        check_prerequisites(None, None, Some(ClusterProvider::K3d), false, |tool| {
+            matches!(tool, "docker" | "k3d" | "kubectl" | "helm")
+        })
+        .unwrap();
     }
 
     #[test]
@@ -2862,7 +3798,10 @@ mod tests {
             text.contains("scale deployment/coredns --replicas=1"),
             "{text}"
         );
-        assert!(text.contains("--context kind-curie-factory"), "{text}");
+        assert!(
+            text.contains(&format!("--context {KIND_CONTEXT}")),
+            "{text}"
+        );
         assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
         assert!(text.contains("--model z-ai/glm-5.3-flash"), "{text}");
         assert!(
@@ -2871,6 +3810,88 @@ mod tests {
         );
         assert!(!text.contains("cluster deploy"), "{text}");
         assert!(plan_touches_forbidden_tool(&lines).is_none(), "{text}");
+    }
+
+    /// Quickstart keeps the console and Langfuse ClusterIP on every path: the
+    /// kind path it creates, an existing kind cluster, and a targeted
+    /// non-kind context. Only the kind paths also turn gVisor off.
+    #[test]
+    fn every_quickstart_path_installs_with_no_expose() {
+        let text = describe(&quickstart_plan(&base()).unwrap()).join("\n");
+        assert!(
+            text.contains("--chart charts/curie --no-expose --set security.gvisor.mode=off"),
+            "{text}"
+        );
+        let mut remote = base();
+        remote.explicit_context = Some("remote-cluster".into());
+        let text = describe(&quickstart_plan(&remote).unwrap()).join("\n");
+        assert!(text.contains("--chart charts/curie --no-expose"), "{text}");
+        assert!(!text.contains("security.gvisor.mode=off"), "{text}");
+        let mut existing_kind = base();
+        existing_kind.explicit_context = Some(KIND_CONTEXT.into());
+        let text = describe(&quickstart_plan(&existing_kind).unwrap()).join("\n");
+        assert!(
+            text.contains("--chart charts/curie --no-expose --set security.gvisor.mode=off"),
+            "{text}"
+        );
+    }
+
+    /// The GitLab and Jira installs end in `AgentAdded`, not `Ready`, and they
+    /// run the same `cluster up`, so they close with the access line too.
+    #[test]
+    fn an_agent_added_result_closes_with_the_access_hint() {
+        let added = QuickstartOutput::AgentAdded {
+            context: "remote-cluster".into(),
+            agent: DEFAULT_AGENT.into(),
+            repos: vec!["acme/widgets".into()],
+            trigger_label: None,
+            effective_label: "factory".into(),
+            bundle: "published".into(),
+            runner_image: None,
+            deadline_seconds: DEFAULT_DEADLINE_SECONDS,
+            budget_usd: DEFAULT_BUDGET_USD,
+            output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+            credit_remaining_usd: None,
+        };
+        let hint = added.console_access_hint("curie", "curie").unwrap();
+        assert!(
+            hint.contains(&format!(
+                "`curie cluster access --context {REMOTE_CONTEXT}`"
+            )),
+            "{hint}"
+        );
+    }
+
+    #[test]
+    fn the_access_hint_names_the_context_on_every_context() {
+        let hint = console_access_hint(KIND_CONTEXT, "curie", "curie");
+        assert!(
+            hint.contains(&format!("`curie cluster access --context {KIND_CONTEXT}`")),
+            "{hint}"
+        );
+        let hint = console_access_hint(REMOTE_CONTEXT, "curie", "curie");
+        assert!(
+            hint.contains(&format!(
+                "`curie cluster access --context {REMOTE_CONTEXT}`"
+            )),
+            "{hint}"
+        );
+        // A namespace or release that is not the default must be in the command,
+        // or the command it prints addresses a different release.
+        let hint = console_access_hint(KIND_CONTEXT, "factory", "acme");
+        assert!(
+            hint.contains(&format!(
+                "`curie cluster access --context {KIND_CONTEXT} --namespace factory --release acme`"
+            )),
+            "{hint}"
+        );
+        // A context is any kubeconfig name, so the copy-paste command quotes it.
+        let hint = console_access_hint(ODD_CONTEXT, "curie", "curie");
+        let quoted = format!("'{ODD_CONTEXT}'");
+        assert!(
+            hint.contains(&format!("`curie cluster access --context {quoted}`")),
+            "{hint}"
+        );
     }
 
     #[test]
@@ -2891,33 +3912,271 @@ mod tests {
     #[test]
     fn an_explicit_context_skips_kind_and_does_not_force_gvisor_off() {
         let mut input = base();
-        input.explicit_context = Some("remote-cluster".into());
+        let context = "remote-cluster";
+        input.explicit_context = Some(context.into());
         let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
         assert!(!text.contains("kind "), "{text}");
         assert!(!text.contains("security.gvisor.mode=off"), "{text}");
-        assert!(text.contains("--context remote-cluster"), "{text}");
+        assert!(text.contains(&format!("--context {context}")), "{text}");
         assert!(text.contains("registration link"), "{text}");
     }
 
     #[test]
     fn a_current_context_skips_kind_the_same_way() {
         let mut input = base();
-        input.current_context = Some("k8".into());
+        input.current_context = Some(TEST_CONTEXT.into());
         let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
         assert!(!text.contains("kind create"), "{text}");
-        assert!(text.contains("--context k8"), "{text}");
+        assert!(
+            text.contains(&format!("--context {TEST_CONTEXT}")),
+            "{text}"
+        );
         assert!(text.contains("must confirm"), "{text}");
         assert!(!text.contains("security.gvisor.mode=off"), "{text}");
     }
 
     #[test]
     fn a_declined_context_confirmation_names_the_context_flag() {
-        let err = context_confirmation_line("work-cluster", "n").unwrap_err();
+        let context = "work-cluster";
+        let err = context_confirmation_line(context, "n").unwrap_err();
         let shown = format!("{err:#}");
-        assert!(shown.contains("--context work-cluster"), "{shown}");
-        assert!(context_confirmation_line("work-cluster", "y").is_ok());
-        assert!(context_confirmation_line("work-cluster", "yes").is_ok());
-        assert!(context_confirmation_line("work-cluster", "").is_err());
+        assert!(shown.contains(&format!("--context {context}")), "{shown}");
+        assert!(context_confirmation_line(context, "y").is_ok());
+        assert!(context_confirmation_line(context, "yes").is_ok());
+        assert!(context_confirmation_line(context, "").is_err());
+    }
+
+    #[test]
+    fn an_existing_kind_context_requires_confirmation_without_explicit_flag() {
+        assert_eq!(
+            unconfirmed_existing_context(None, Some(KIND_CONTEXT)),
+            Some(KIND_CONTEXT)
+        );
+        assert_eq!(
+            unconfirmed_existing_context(Some(KIND_CONTEXT), Some(KIND_CONTEXT)),
+            None
+        );
+        let mut input = base();
+        input.current_context = Some(KIND_CONTEXT.into());
+        let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
+        assert!(text.contains("must confirm"), "{text}");
+    }
+
+    #[test]
+    fn k3s_availability_and_provider_resolution_cover_host_shapes() {
+        let valid_mounts = "/dev/sda1 / ext4 rw,relatime 0 0\nproc /proc proc rw,nosuid 0 0\n";
+        assert!(!has_malformed_proc_mounts(valid_mounts));
+        let wsl_mounts = "C:\\134Program\\040Files\\134Docker\\134Docker\\134resources /Docker/host 9p rw,aname=drvfs;path=C:\\Program Files\\Docker\\Docker\\resources 0 0\n";
+        assert!(has_malformed_proc_mounts(wsl_mounts));
+
+        let linux_ready = k3s_availability_from(HostK3sProbe {
+            is_linux: true,
+            systemd_running: true,
+            has_sudo: true,
+            ..Default::default()
+        });
+        assert!(linux_ready.applicable);
+        assert!(!linux_ready.already_installed);
+        let env_ready = HostClusterEnv {
+            k3s: linux_ready,
+            has_k3d: true,
+        };
+        assert_eq!(
+            resolve_cluster_provider(None, &env_ready).0,
+            ClusterProvider::K3s
+        );
+        assert_eq!(
+            resolve_cluster_provider(Some(ClusterProvider::Kind), &env_ready).0,
+            ClusterProvider::Kind
+        );
+        assert_eq!(
+            resolve_cluster_provider(Some(ClusterProvider::K3d), &env_ready).0,
+            ClusterProvider::K3d
+        );
+
+        let existing_k3s = k3s_availability_from(HostK3sProbe {
+            is_linux: true,
+            has_k3s: true,
+            systemd_running: true,
+            ..Default::default()
+        });
+        assert!(existing_k3s.applicable);
+        assert!(existing_k3s.already_installed);
+
+        // Even if a broken k3s binary is on PATH, malformed /proc/mounts falls back.
+        let wsl_malformed = k3s_availability_from(HostK3sProbe {
+            is_linux: true,
+            has_k3s: true,
+            systemd_running: true,
+            has_sudo: true,
+            malformed_proc_mounts: malformed_proc_mount_entries(wsl_mounts),
+            ..Default::default()
+        });
+        assert!(!wsl_malformed.applicable);
+        assert!(wsl_malformed.reason.contains("/proc/mounts"));
+        let detail = wsl_malformed.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.starts_with(
+                "Example (7 fields): \"C:\\Program Files\\Docker\\Docker\\resources /Docker/host"
+            ) && detail.ends_with('"')
+                && !detail.contains("\\134")
+                && !detail.contains("\\040"),
+            "{detail}"
+        );
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: wsl_malformed.clone(),
+                    has_k3d: true,
+                }
+            )
+            .0,
+            ClusterProvider::K3d
+        );
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: wsl_malformed,
+                    has_k3d: false,
+                }
+            )
+            .0,
+            ClusterProvider::Kind
+        );
+
+        let macos = k3s_availability_from(HostK3sProbe {
+            is_linux: false,
+            has_k3s: true,
+            has_sudo: true,
+            ..Default::default()
+        });
+        assert!(!macos.applicable);
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: macos.clone(),
+                    has_k3d: true,
+                }
+            )
+            .0,
+            ClusterProvider::K3d
+        );
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: macos,
+                    has_k3d: false,
+                }
+            )
+            .0,
+            ClusterProvider::Kind
+        );
+
+        let no_systemd = k3s_availability_from(HostK3sProbe {
+            is_linux: true,
+            has_k3s: true,
+            is_root: true,
+            has_sudo: true,
+            ..Default::default()
+        });
+        assert!(!no_systemd.applicable);
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: no_systemd,
+                    has_k3d: false,
+                }
+            )
+            .0,
+            ClusterProvider::Kind
+        );
+
+        let no_sudo = k3s_availability_from(HostK3sProbe {
+            is_linux: true,
+            systemd_running: true,
+            ..Default::default()
+        });
+        assert!(!no_sudo.applicable);
+        assert_eq!(
+            resolve_cluster_provider(
+                None,
+                &HostClusterEnv {
+                    k3s: no_sudo,
+                    has_k3d: false,
+                }
+            )
+            .0,
+            ClusterProvider::Kind
+        );
+    }
+
+    #[test]
+    fn k3d_provider_targets_k3d_context_without_kind_or_coredns_scale() {
+        let mut input = base();
+        input.cluster_provider = Some(ClusterProvider::K3d);
+        let planned = quickstart_plan(&input).unwrap();
+        assert_eq!(planned.context, k3d_context_name(DEFAULT_KIND_NAME));
+        assert!(planned.kind_cluster.is_none());
+        assert_eq!(planned.local_provider, Some(ClusterProvider::K3d));
+        let text = describe(&planned).join("\n");
+        assert!(!text.contains("kind create"), "{text}");
+        assert!(!text.contains("scale deployment/coredns"), "{text}");
+        assert!(text.contains("k3d cluster create curie-factory"), "{text}");
+        assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
+    }
+
+    #[test]
+    fn existing_k3d_cluster_is_reused_and_k3d_context_rerun_keeps_gvisor_off() {
+        let mut reused = base();
+        reused.cluster_provider = Some(ClusterProvider::K3d);
+        reused.existing_k3d_clusters = vec![DEFAULT_KIND_NAME.into()];
+        let planned = quickstart_plan(&reused).unwrap();
+        let text = describe(&planned).join("\n");
+        assert!(!text.contains("k3d cluster create"), "{text}");
+        assert!(
+            text.contains("k3d cluster curie-factory already exists"),
+            "{text}"
+        );
+        assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
+
+        let mut rerun = base();
+        rerun.explicit_context = Some(k3d_context_name(DEFAULT_KIND_NAME));
+        let rerun_text = describe(&quickstart_plan(&rerun).unwrap()).join("\n");
+        assert!(!rerun_text.contains("k3d cluster create"), "{rerun_text}");
+        assert!(
+            rerun_text.contains("--set security.gvisor.mode=off"),
+            "{rerun_text}"
+        );
+    }
+
+    #[test]
+    fn provider_confirmation_accepts_yes_and_refuses_other_input() {
+        let err = provider_confirmation_line(ClusterProvider::K3s, "n").unwrap_err();
+        let shown = format!("{err:#}");
+        assert!(shown.contains("--cluster-provider k3s"), "{shown}");
+        assert!(provider_confirmation_line(ClusterProvider::K3s, "y").is_ok());
+        assert!(provider_confirmation_line(ClusterProvider::Kind, "yes").is_ok());
+        assert!(provider_confirmation_line(ClusterProvider::Kind, "").is_err());
+    }
+
+    #[test]
+    fn k3s_provider_targets_default_context_without_kind_or_coredns_scale() {
+        let mut input = base();
+        input.cluster_provider = Some(ClusterProvider::K3s);
+        let planned = quickstart_plan(&input).unwrap();
+        assert_eq!(planned.context, DEFAULT_K3S_CONTEXT);
+        assert!(planned.kind_cluster.is_none());
+        assert_eq!(planned.local_provider, Some(ClusterProvider::K3s));
+        let text = describe(&planned).join("\n");
+        assert!(!text.contains("kind create"), "{text}");
+        assert!(!text.contains("scale deployment/coredns"), "{text}");
+        assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
+        assert!(text.contains("get.k3s.io"), "{text}");
     }
 
     #[test]
@@ -2965,9 +4224,9 @@ mod tests {
             org: None,
         });
         let text = steps.join("\n");
-        assert!(text.contains(
-            "curie factory quickstart --repo acme/widgets --context kind-curie-factory --namespace factory-ns --release factory --app-id <APP_ID> --private-key-file <PATH.pem>"
-        ));
+        assert!(text.contains(&format!(
+            "curie factory quickstart --repo acme/widgets --context {KIND_CONTEXT} --namespace factory-ns --release factory --app-id <APP_ID> --private-key-file <PATH.pem>"
+        )));
         assert!(!text.contains("--model"));
         assert!(!text.to_ascii_lowercase().contains("gh "));
         assert!(!text.contains("webhook secret"));
@@ -2978,13 +4237,17 @@ mod tests {
     #[test]
     fn the_printed_rerun_keeps_an_explicit_context() {
         let mut input = base();
-        input.explicit_context = Some("remote-cluster".into());
+        let context = "remote-cluster";
+        input.explicit_context = Some(context.into());
         input.namespace = "acme".into();
         input.release = "trial".into();
         let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
-        assert!(text.contains(
-            "--repo acme/widgets --context remote-cluster --namespace acme --release trial --app-id"
-        ), "{text}");
+        assert!(
+            text.contains(&format!(
+                "--repo acme/widgets --context {context} --namespace acme --release trial --app-id"
+            )),
+            "{text}"
+        );
         let rerun = text
             .lines()
             .find(|line| line.starts_with("Rerun:"))
@@ -3117,19 +4380,19 @@ mod tests {
         // The complete ordered single-repository plan, retaining the stable deadline fix.
         let expected: Vec<String> = vec![
             crate::factory_toolchain::PLAN_NOTE.to_string(),
-            "Kubernetes context: kind-curie-factory because --context was passed".to_string(),
+            format!("Kubernetes context: {KIND_CONTEXT} because --context was passed"),
             "model credential: use CURIE_CREDENTIALS (no prompt)".to_string(),
-            "kubectl --context kind-curie-factory -n kube-system scale deployment/coredns --replicas=1".to_string(),
-            "curie cluster up --context kind-curie-factory --namespace curie --release curie --model z-ai/glm-5.3-flash --chart charts/curie --set security.gvisor.mode=off".to_string(),
+            format!("kubectl --context {KIND_CONTEXT} -n kube-system scale deployment/coredns --replicas=1"),
+            format!("curie cluster up --context {KIND_CONTEXT} --namespace curie --release curie --model z-ai/glm-5.3-flash --chart charts/curie --no-expose --set security.gvisor.mode=off"),
             "configure factory intake factory.intake=poll for acme/widgets with --app-id 12345 --private-key-file /keys/app.pem and no webhook secret; the same helm upgrade binds the dark factory runner image".to_string(),
             "configure agentSandbox.runnerEnv.dark-factory.CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000 with helm upgrade --reuse-values unless the release already records that string; preserve sibling values".to_string(),
             "render the dark factory and deploy the published ghcr.io/curie-eng/curie-dark-factory-runner image".to_string(),
             "create agent dark-factory only if absent, with initial surface github=acme/widgets and the tracker default label; preserve an existing agent".to_string(),
-            format!("curie cluster deploy --context kind-curie-factory --namespace curie --release curie --plugin-dir {} --agent dark-factory --env prod --repo acme/widgets", dir.display()),
-            "curie cluster surfaces dark-factory --context kind-curie-factory --namespace curie --release curie --add github=acme/widgets".to_string(),
-            "curie cluster overrides dark-factory --context kind-curie-factory --namespace curie --release curie --execution-deadline 10800".to_string(),
-            "curie cluster publication-policy dark-factory --context kind-curie-factory --namespace curie --release curie --policy auto".to_string(),
-            "curie cluster budget dark-factory --context kind-curie-factory --namespace curie --release curie --limit 5 --output-tokens 250000".to_string(),
+            format!("curie cluster overrides dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --execution-deadline 10800"),
+            format!("curie cluster publication-policy dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --policy auto"),
+            format!("curie cluster budget dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --limit 5 --output-tokens 250000"),
+            format!("curie cluster deploy --context {KIND_CONTEXT} --namespace curie --release curie --plugin-dir {} --agent dark-factory --env prod --repo acme/widgets", dir.display()),
+            format!("curie cluster surfaces dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --add github=acme/widgets"),
         ];
         assert_eq!(lines, expected);
         let ready = QuickstartOutput::Ready {
@@ -3152,6 +4415,11 @@ mod tests {
             output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
             credit_remaining_usd: None,
         };
+        assert!(
+            ready.console_access_hint("curie", "curie").is_some_and(
+                |hint| hint.contains("curie cluster access --context kind-curie-factory")
+            )
+        );
         let json = crate::ui::CliOutput::to_json(&ready);
         assert_eq!(json["repo"], "acme/widgets");
         assert_eq!(
@@ -3172,7 +4440,7 @@ mod tests {
         );
         assert_eq!(
             steps[3],
-            "Rerun: curie factory quickstart --repo acme/widgets --context kind-curie-factory --app-id <APP_ID> --private-key-file <PATH.pem>"
+            format!("Rerun: curie factory quickstart --repo acme/widgets --context {KIND_CONTEXT} --app-id <APP_ID> --private-key-file <PATH.pem>")
         );
     }
 
@@ -3238,8 +4506,9 @@ mod tests {
     #[test]
     fn quickstart_multi_repo_deploy_binds_every_repository_and_deploys_the_first() {
         let repos = vec!["a/x".to_string(), "b/y".to_string()];
+        let context = "ctx";
         let argvs = deploy_args(
-            "ctx",
+            context,
             "ns",
             "rel",
             &repos,
@@ -3268,7 +4537,7 @@ mod tests {
             cluster_agent(
                 "surfaces",
                 DEFAULT_AGENT,
-                "ctx",
+                context,
                 "ns",
                 "rel",
                 &["--add".to_string(), format!("github={repo}")],
@@ -3283,7 +4552,7 @@ mod tests {
                 "surfaces",
                 "dark-factory",
                 "--context",
-                "ctx",
+                context,
                 "--namespace",
                 "ns",
                 "--release",
@@ -3295,7 +4564,7 @@ mod tests {
         // One repository keeps one deploy and one surfaces argv.
         assert_eq!(
             deploy_args(
-                "ctx",
+                context,
                 "ns",
                 "rel",
                 &repos[..1],
@@ -3333,9 +4602,9 @@ mod tests {
         assert!(install.contains("a/x and b/y"), "{install}");
         let rerun = steps.iter().find(|s| s.starts_with("Rerun:")).unwrap();
         assert!(
-            rerun.starts_with(
-                "Rerun: curie factory quickstart --repo a/x,b/y --context kind-curie-factory"
-            ),
+            rerun.starts_with(&format!(
+                "Rerun: curie factory quickstart --repo a/x,b/y --context {KIND_CONTEXT}"
+            )),
             "{rerun}"
         );
         // The first pass (no App id) prints the same through describe().
@@ -3476,7 +4745,7 @@ mod tests {
     /// A release that records factory intake, no App flags: the add agent path.
     fn add_input() -> PlanInput {
         let mut input = base();
-        input.explicit_context = Some("k8".into());
+        input.explicit_context = Some(TEST_CONTEXT.into());
         input.namespace = "factory-ns".into();
         input.release = "factory".into();
         input.credential_in_env = true;
@@ -3523,11 +4792,11 @@ mod tests {
         }
         let order: Vec<usize> = [
             "configure agentSandbox.runnerEnv.dark-factory-fast.CLAUDE_CODE_MAX_OUTPUT_TOKENS=16000",
-            "cluster deploy",
-            "cluster surfaces dark-factory-fast",
             "cluster overrides dark-factory-fast",
             "cluster publication-policy dark-factory-fast",
             "cluster budget dark-factory-fast",
+            "cluster deploy",
+            "cluster surfaces dark-factory-fast",
         ]
         .iter()
         .map(|needle| {

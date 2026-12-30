@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Recording external process boundary; never claims a real Kubernetes run."""
 
 import copy
@@ -125,10 +125,12 @@ def emit(value):
 
 if program == "helm":
     if args[0] == "history":
+        if (root / "helm-applied").exists():
+            emit([{"revision": 1, "status": "deployed"}])
         print("Error: release: not found", file=sys.stderr)
         sys.exit(1)
     if args[:2] == ["get", "values"]:
-        emit({"security": {"allowDevDefaults": True}})
+        emit({"security": {"allowDevDefaults": True}, "agentSandbox": {"deploy": False}})
     if args[:2] == ["get", "manifest"]:
         # JSON documents are YAML documents too; no optional YAML dependency.
         print("\n---\n".join(json.dumps(item) for item in expected))
@@ -220,6 +222,7 @@ if program == "helm":
         ]:
             print("Error: recorded install did not converge", file=sys.stderr)
             sys.exit(1)
+        (root / "helm-applied").touch()
         print("Release accepted")
         sys.exit(0)
     if args[:2] == ["show", "chart"]:
@@ -227,7 +230,16 @@ if program == "helm":
         sys.exit(0)
 
 if program == "kubectl":
+    # One injected read outcome, written by a test into the fixture root.
+    fault_file = root / "read-fault"
+    read_fault = fault_file.read_text() if fault_file.exists() else ""
     if args[:2] == ["get", "node"]:
+        if read_fault == "node-denied":
+            print("Forbidden", file=sys.stderr)
+            sys.exit(1)
+        if read_fault == "node-malformed":
+            print("not json")
+            sys.exit(0)
         if scenario == "evicted-old-image-gone-node":
             print(
                 'Error from server (NotFound): nodes "' + args[2] + '" not found',
@@ -243,6 +255,13 @@ if program == "kubectl":
             images = [{"names": names[:2]}, {"names": names[2:]}]
         if scenario == "alias-ambiguous":
             images.append({"names": [names[0], "example.com/imported-api@sha256:" + "e" * 64]})
+        if scenario == "alias-reimported-same-digest":
+            # Observed on kind/containerd 1.7: ctr import --digests names a
+            # digest import-<UTC date>@<digest>, so a reload after midnight
+            # adds a second digest name for the same image to the one entry.
+            images = [{"names": names + ["docker.io/library/import-2026-11-20@sha256:" + "d" * 64]}]
+        if scenario == "alias-same-entry-two-digests":
+            images = [{"names": names + ["example.com/imported-api@sha256:" + "e" * 64]}]
         if scenario == "alias-missing-entry":
             images = []
         if scenario == "alias-no-reported-alias":
@@ -325,7 +344,9 @@ if program == "kubectl":
             {
                 "kind": "Node",
                 "metadata": {
-                    "name": "acme-other-node" if scenario == "alias-wrong-node" else args[2]
+                    "name": "acme-other-node"
+                    if scenario == "alias-wrong-node" or read_fault == "node-mismatch"
+                    else args[2]
                 },
                 "status": {"images": images},
             }
@@ -499,7 +520,9 @@ if program == "kubectl":
         )
     elif scenario.startswith("alias-shorter"):
         pods[0]["spec"]["nodeName"] = "acme-node"
-        pods[1]["spec"]["nodeName"] = "acme-node"
+        pods[1]["spec"]["nodeName"] = (
+            "acme-node-b" if scenario == "alias-shorter-two-nodes" else "acme-node"
+        )
         pods[0]["status"]["containerStatuses"][0].update(
             image="docker.io/library/busybox:1.36", imageID=busybox_id
         )
@@ -714,6 +737,14 @@ if program == "kubectl":
             }
         ]
     if any(a.startswith("deployment") for a in args):
+        if read_fault == "workloads-denied":
+            print("Forbidden", file=sys.stderr)
+            sys.exit(1)
+        if read_fault == "workloads-malformed":
+            print("not json")
+            sys.exit(0)
+        if read_fault == "workloads-no-items":
+            emit({})
         if scenario == "missing-workload":
             workloads = [statefulset]
         target_namespace = args[args.index("-n") + 1]

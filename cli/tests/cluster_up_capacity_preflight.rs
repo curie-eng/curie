@@ -189,7 +189,7 @@ impl Fixture {
         fs::write(
             &fixture.kubeconfig,
             format!(
-                "apiVersion: v1\nkind: Config\ncurrent-context: acme-other-context\ncontexts:\n- name: acme-other-context\n  context:\n    cluster: acme-other-cluster\n- name: {CONTEXT}\n  context:\n    cluster: acme-capacity-cluster\nclusters: []\nusers: []\n"
+                "apiVersion: v1\nkind: Config\ncurrent-context: other-context\ncontexts:\n- name: other-context\n  context:\n    cluster: acme-other-cluster\n- name: {CONTEXT}\n  context:\n    cluster: acme-capacity-cluster\nclusters: []\nusers: []\n"
             ),
         )
         .expect("write two-context kubeconfig");
@@ -237,6 +237,11 @@ if [ "$1" = template ]; then
     exit 0
 fi
 if [ "$1" = get ] && [ "$2" = values ]; then
+    if [ -f "${{0%/*}}/converged-helm-applied" ]; then
+        case " $* " in
+            *" --all "*) printf '%s\n' '{{"agentSandbox":{{"deploy":false}}}}'; exit 0 ;;
+        esac
+    fi
     if [ -n "$CURIE_CAPACITY_EXISTING_VALUES" ]; then
         printf '%s\n' "$CURIE_CAPACITY_EXISTING_VALUES"
         exit 0
@@ -256,6 +261,7 @@ if [ "$1" = upgrade ] && [ "$2" = --install ]; then
     # Snapshot the CLI's actual stderr at invocation, before Helm can return.
     cat "$CURIE_CAPACITY_STDERR" > "$CURIE_CAPACITY_STDERR_AT_INSTALL"
     printf '%s\n' "$*" >> "$CURIE_CAPACITY_UPGRADES"
+    : > "${{0%/*}}/converged-helm-applied"
     exit 0
 fi
 {}
@@ -309,6 +315,12 @@ if [ "$1" = get ] && [ "$2" = namespace ]; then
 fi
 if [ "$1" = get ] && [ "$2" = statefulset ]; then
     printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[]}}'
+    exit 0
+fi
+# An existing release serves the chart's runner template and no deployed agent,
+# which is what `up` reads before Helm to prepare deployed runner templates.
+if [ "$3" = get ] && [ "$4" = sandboxtemplates.extensions.agents.x-k8s.io ]; then
+    printf '%s\n' '{{"apiVersion":"v1","kind":"List","items":[{{"metadata":{{"name":"acme-capacity-curie-runner","labels":{{"app.kubernetes.io/instance":"acme-capacity"}},"annotations":{{"meta.helm.sh/release-name":"acme-capacity"}}}},"spec":{{"podTemplate":{{"spec":{{"containers":[{{"name":"runner","image":"runner.example.com/runner:dev"}}]}}}}}}}}]}}'
     exit 0
 fi
 if [ "$1" = get ] && {{ [ "$2" = events ] || [ "$2" = event ]; }}; then
@@ -402,7 +414,7 @@ exit 64
             .env("NO_COLOR", "1")
             .env("TMPDIR", self.temp.path())
             .env("KUBECONFIG", &self.kubeconfig)
-            .env("HELM_KUBECONTEXT", "acme-other-context")
+            .env("HELM_KUBECONTEXT", "other-context")
             .env("CURIE_CONFIG_DIR", self.temp.path().join("config"))
             .env("CURIE_CAPACITY_CALLS", &self.calls)
             .env("CURIE_CAPACITY_UPGRADES", &self.upgrades)
@@ -834,8 +846,11 @@ fn node_read_timeout_is_bounded_skips_once_and_stops_the_owned_read() {
         elapsed >= Duration::from_secs(19),
         "the actual 20-second deadline must be exercised: {elapsed:?}"
     );
+    // Waiting for the read means returning after it ends on its own at 60
+    // seconds. A tighter bound measures the host: a CI runner stall of about
+    // 13 seconds pushed a correct 20-second deadline past 30.
     assert!(
-        elapsed < Duration::from_secs(30),
+        elapsed < Duration::from_secs(60),
         "the advisory must not wait for the 60-second read: {elapsed:?}"
     );
     assert!(
@@ -879,7 +894,7 @@ fn both_capacity_reads_use_the_pinned_context_and_active_pod_selector() {
     assert_eq!(reads.len(), 2, "both capacity reads must execute:\n{calls}");
     for read in &reads {
         assert!(read.contains(&format!("--context {CONTEXT}")), "{read}");
-        assert!(!read.contains("--context acme-other-context"), "{read}");
+        assert!(!read.contains("--context other-context"), "{read}");
         assert!(read.contains("-o json"), "{read}");
     }
     let pods = reads.iter().find(|line| line.contains("get pods")).unwrap();

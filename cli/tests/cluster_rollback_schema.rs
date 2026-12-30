@@ -183,14 +183,267 @@ fn stable_v0100_sorts_after_its_release_candidate_for_fail_forward() {
 /// catalog 0130, so the upgrade is forward-only.
 #[test]
 fn v091_source_upgrades_through_the_packaged_chart_graph() {
+    // @spec HTTP-PRINCIPAL-ADOPTION-V1-13: candidate graph keeps published windows unchanged.
+    // @spec AGENT-ROLE-PERSISTENCE-V1-9: role configuration 0133 precedes the head.
+    // @spec HTTP-APPROVAL-CONTINUITY-5: approval provenance 0137 precedes the head.
+    // @spec AUTOMATED-REMEDIATION-15: 0138 only widens a CHECK.
+    // @spec HTTP-INVOCATION-EXECUTION-21: Grid namespaces 0139 precedes factory base expansion 0143.
     let source = window_for("0.9.1").expect("0.9.1 is catalogued");
     let target: TargetMetadata =
         serde_json::from_str(include_str!("../../charts/curie/files/schema-compat.json"))
             .expect("packaged chart schema compatibility metadata parses");
 
     assert_eq!(source.schema_head, "0044");
-    assert_eq!(target.schema_min, "0131");
-    assert_eq!(target.schema_head, "0131");
+    assert_eq!(target.schema_min, "0217");
+    assert_eq!(target.schema_head, "0217");
+    let workspace_recovery = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0141")
+        .expect("workspace recovery expansion is packaged");
+    assert_eq!(workspace_recovery.parents, vec![String::from("0139")]);
+    assert_eq!(workspace_recovery.kind, "expand");
+    let factory_base = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0143")
+        .expect("factory base expansion is packaged");
+    assert_eq!(factory_base.parents, vec![String::from("0141")]);
+    assert_eq!(factory_base.kind, "expand");
+    let transition = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0144")
+        .expect("factory base transitions are packaged");
+    assert_eq!(transition.parents, vec![String::from("0143")]);
+    assert_eq!(transition.kind, "expand");
+    let backport = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0140")
+        .expect("the stable deadline backport is packaged");
+    assert_eq!(backport.parents, vec![String::from("0123")]);
+    assert_eq!(backport.kind, "expand");
+    let join = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0145")
+        .expect("the train join is packaged");
+    assert_eq!(
+        join.parents,
+        vec![String::from("0140"), String::from("0144")]
+    );
+    assert_eq!(join.kind, "expand");
+    let evidence = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0146")
+        .expect("the publication UI evidence tables are packaged");
+    assert_eq!(evidence.parents, vec![String::from("0145")]);
+    assert_eq!(evidence.kind, "expand");
+    let factory_slack = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0157")
+        .expect("the factory Slack thread tables are packaged");
+    assert_eq!(factory_slack.parents, vec![String::from("0156")]);
+    assert_eq!(factory_slack.kind, "expand");
+    let github_host = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0158")
+        .expect("the github host namespace expand is packaged");
+    assert_eq!(github_host.parents, vec![String::from("0157")]);
+    assert_eq!(github_host.kind, "expand");
+    let owner = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0159")
+        .expect("the personal execution owner revision is packaged");
+    assert_eq!(owner.parents, vec![String::from("0158")]);
+    assert_eq!(owner.kind, "expand");
+    let custody = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0160")
+        .expect("the personal custody revision is packaged");
+    assert_eq!(custody.parents, vec![String::from("0159")]);
+    assert_eq!(custody.kind, "expand");
+    let revision_0162 = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0162")
+        .expect("revision 0162 is packaged");
+    assert_eq!(revision_0162.parents, vec![String::from("0160")]);
+    assert_eq!(revision_0162.kind, "expand");
+    let ci_observation = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0163")
+        .expect("the work item CI observation revision is packaged");
+    assert_eq!(ci_observation.parents, vec![String::from("0162")]);
+    assert_eq!(ci_observation.kind, "expand");
+    let facts = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0164")
+        .expect("the factory facts revision is packaged");
+    assert_eq!(facts.parents, vec![String::from("0163")]);
+    assert_eq!(facts.kind, "expand");
+    let coding_instructions = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0165")
+        .expect("the owner coding instructions revision is packaged");
+    assert_eq!(coding_instructions.parents, vec![String::from("0164")]);
+    assert_eq!(coding_instructions.kind, "expand");
+    let origin = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0166")
+        .expect("the factory Slack thread origin revision is packaged");
+    assert_eq!(origin.parents, vec![String::from("0165")]);
+    assert_eq!(origin.kind, "expand");
+    let revision_0167 = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0167")
+        .expect("revision 0167 is packaged");
+    assert_eq!(revision_0167.parents, vec![String::from("0166")]);
+    assert_eq!(revision_0167.kind, "expand");
+    let intake_notices = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0168")
+        .expect("the intake notice revision is packaged");
+    assert_eq!(intake_notices.parents, vec![String::from("0167")]);
+    assert_eq!(intake_notices.kind, "expand");
+    let requester_selection = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0169")
+        .expect("the requester instruction revision is packaged");
+    assert_eq!(requester_selection.parents, vec![String::from("0168")]);
+    assert_eq!(requester_selection.kind, "expand");
+    let revision_0171 = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0171")
+        .expect("revision 0171 is packaged");
+    assert_eq!(revision_0171.parents, vec![String::from("0170")]);
+    assert_eq!(revision_0171.kind, "expand");
+    let retry_allowance = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0172")
+        .expect("the factory retry allowance revision is packaged");
+    assert_eq!(retry_allowance.parents, vec![String::from("0171")]);
+    assert_eq!(retry_allowance.kind, "expand");
+    let publication_candidates = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0173")
+        .expect("the publication candidate revision is packaged");
+    assert_eq!(publication_candidates.parents, vec![String::from("0172")]);
+    assert_eq!(publication_candidates.kind, "expand");
+    let resource_gate = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0174")
+        .expect("the factory resource gate revision is packaged");
+    assert_eq!(resource_gate.parents, vec![String::from("0173")]);
+    assert_eq!(resource_gate.kind, "expand");
+    let publication_recovery = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0175")
+        .expect("the publication recovery revision is packaged");
+    assert_eq!(publication_recovery.parents, vec![String::from("0174")]);
+    assert_eq!(publication_recovery.kind, "expand");
+    let operator_retries = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0176")
+        .expect("the operator retry revision is packaged");
+    assert_eq!(operator_retries.parents, vec![String::from("0175")]);
+    assert_eq!(operator_retries.kind, "expand");
+    let enrollment_inactive = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0177")
+        .expect("the enrollment inactive notice revision is packaged");
+    assert_eq!(enrollment_inactive.parents, vec![String::from("0176")]);
+    assert_eq!(enrollment_inactive.kind, "expand");
+    let progress_card = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0178")
+        .expect("the factory Slack progress card revision is packaged");
+    assert_eq!(progress_card.parents, vec![String::from("0177")]);
+    assert_eq!(progress_card.kind, "expand");
+    let github_link = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0179")
+        .expect("the self-service GitHub link revision is packaged");
+    assert_eq!(github_link.parents, vec![String::from("0178")]);
+    assert_eq!(github_link.kind, "expand");
+    let connect_plan_names = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0180")
+        .expect("the connect plan display names revision is packaged");
+    assert_eq!(connect_plan_names.parents, vec![String::from("0179")]);
+    assert_eq!(connect_plan_names.kind, "expand");
+    let guarded_dispatch = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0182")
+        .expect("the guarded dispatch due revision is packaged");
+    assert_eq!(guarded_dispatch.parents, vec![String::from("0180")]);
+    assert_eq!(guarded_dispatch.kind, "expand");
+    let grant_notice = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0183")
+        .expect("the grant notice revision is packaged");
+    assert_eq!(grant_notice.parents, vec![String::from("0182")]);
+    assert_eq!(grant_notice.kind, "expand");
+    let question_rounds = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0184")
+        .expect("the factory question rounds revision is packaged");
+    assert_eq!(question_rounds.parents, vec![String::from("0183")]);
+    assert_eq!(question_rounds.kind, "expand");
+    let memory_rules = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0185")
+        .expect("the memory rules revision is packaged");
+    assert_eq!(memory_rules.parents, vec![String::from("0184")]);
+    assert_eq!(memory_rules.kind, "expand");
+    let plain_feedback_cap = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0186")
+        .expect("the plain feedback cap revision is packaged");
+    assert_eq!(plain_feedback_cap.parents, vec![String::from("0185")]);
+    assert_eq!(plain_feedback_cap.kind, "expand");
+    let triage_removal = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0188")
+        .expect("the triage schema removal revision is packaged");
+    assert_eq!(triage_removal.parents, vec![String::from("0186")]);
+    assert_eq!(triage_removal.kind, "contract");
+    let run_handoff = target
+        .revisions
+        .iter()
+        .find(|node| node.revision == "0189")
+        .expect("the factory run handoff revision is packaged");
+    assert_eq!(run_handoff.parents, vec![String::from("0188")]);
+    assert_eq!(run_handoff.kind, "expand");
 
     let pending =
         pending_revisions(Some("0044"), &target).expect("0044 reaches the packaged chart head");
@@ -212,7 +465,14 @@ fn v091_source_upgrades_through_the_packaged_chart_graph() {
             "0081", "0082", "0083", "0084", "0085", "0086", "0087", "0088", "0089", "0090",
             "0091a", "0092a", "0093a", "0094", "0095", "0096", "0097", "0098", "0091", "0092",
             "0093", "0099", "0100", "0101", "0102", "0103", "0105", "0107", "0106", "0108", "0120",
-            "0121", "0122", "0123", "0130", "0131"
+            "0121", "0122", "0123", "0140", "0130", "0131", "0136", "0132", "0133", "0137", "0138",
+            "0139", "0141", "0143", "0144", "0145", "0146", "0147", "0148", "0149", "0151", "0152",
+            "0153", "0154", "0156", "0157", "0158", "0159", "0160", "0162", "0163", "0164", "0165",
+            "0166", "0167", "0168", "0169", "0170", "0171", "0172", "0173", "0174", "0175", "0176",
+            "0177", "0178", "0179", "0180", "0182", "0183", "0184", "0185", "0186", "0188", "0189",
+            "0196", "0191", "0194", "0195", "0193", "0197", "0198", "0199", "0200", "0201", "0202",
+            "0203", "0204", "0205", "0206", "0207", "0208", "0209", "0210", "0211", "0212", "0213",
+            "0214", "0215", "0216", "0217"
         ]
     );
     let contracts: Vec<&str> = pending
@@ -220,7 +480,7 @@ fn v091_source_upgrades_through_the_packaged_chart_graph() {
         .filter(|step| step.kind == "contract")
         .map(|step| step.revision.as_str())
         .collect();
-    assert_eq!(contracts, ["0060", "0063", "0070", "0103"]);
+    assert_eq!(contracts, ["0060", "0063", "0070", "0103", "0188"]);
     assert!(pending
         .iter()
         .all(|step| step.kind == "expand" || contracts.contains(&step.revision.as_str())));
@@ -243,12 +503,17 @@ fn v091_source_upgrades_through_the_packaged_chart_graph() {
     );
     assert_eq!(decision.action, "apply");
     assert_eq!(decision.source_head.as_deref(), Some("0044"));
-    assert_eq!(decision.target_min, "0131");
+    assert_eq!(decision.target_min, "0217");
 }
 
 // @spec PROTECTED-HOOK-SOURCE-10
 #[test]
 fn released_v0101_upgrades_through_the_new_feature_train_revision() {
+    // @spec HTTP-PRINCIPAL-ADOPTION-V1-13: candidate graph keeps published windows unchanged.
+    // @spec AGENT-ROLE-PERSISTENCE-V1-9: role configuration 0133 precedes the head.
+    // @spec HTTP-APPROVAL-CONTINUITY-5: approval provenance 0137 precedes the head.
+    // @spec AUTOMATED-REMEDIATION-15: 0138 only widens a CHECK.
+    // @spec HTTP-INVOCATION-EXECUTION-21: Grid namespaces 0139 precedes factory base expansion 0143.
     // @spec DEPLOY-NOTICE-RELEASE-1.
     let source = window_for("0.10.1").expect("released 0.10.1 is catalogued");
     let target: TargetMetadata =
@@ -256,7 +521,8 @@ fn released_v0101_upgrades_through_the_new_feature_train_revision() {
             .expect("packaged chart schema compatibility metadata parses");
 
     assert_eq!(source.schema_head, "0058");
-    assert_eq!(target.schema_head, "0131");
+    assert_eq!(target.schema_min, "0217");
+    assert_eq!(target.schema_head, "0217");
     let pending = pending_revisions(Some(&source.schema_head), &target)
         .expect("released 0.10.1 reaches the new head");
     assert_eq!(
@@ -275,12 +541,18 @@ fn released_v0101_upgrades_through_the_new_feature_train_revision() {
             "0070", "0071", "0072", "0073", "0075", "0076", "0079", "0080", "0081", "0082", "0083",
             "0084", "0085", "0086", "0087", "0088", "0089", "0090", "0091a", "0092a", "0093a",
             "0094", "0095", "0096", "0097", "0098", "0091", "0092", "0093", "0099", "0100", "0101",
-            "0102", "0103", "0105", "0107", "0106", "0108", "0120", "0121", "0122", "0123", "0130",
-            "0131"
+            "0102", "0103", "0105", "0107", "0106", "0108", "0120", "0121", "0122", "0123", "0140",
+            "0130", "0131", "0136", "0132", "0133", "0137", "0138", "0139", "0141", "0143", "0144",
+            "0145", "0146", "0147", "0148", "0149", "0151", "0152", "0153", "0154", "0156", "0157",
+            "0158", "0159", "0160", "0162", "0163", "0164", "0165", "0166", "0167", "0168", "0169",
+            "0170", "0171", "0172", "0173", "0174", "0175", "0176", "0177", "0178", "0179", "0180",
+            "0182", "0183", "0184", "0185", "0186", "0188", "0189", "0196", "0191", "0194", "0195",
+            "0193", "0197", "0198", "0199", "0200", "0201", "0202", "0203", "0204", "0205", "0206",
+            "0207", "0208", "0209", "0210", "0211", "0212", "0213", "0214", "0215", "0216", "0217"
         ]
     );
 
-    // Contracts 0060, 0063, 0070 and 0090 are pending, so 0.10.1 needs the forward flag.
+    // Contracts 0060, 0063, 0070, 0090 and 0188 are pending, so 0.10.1 needs the forward flag.
     let refused = plan_upgrade(
         Some(&source.schema_head),
         &target,
@@ -297,7 +569,7 @@ fn released_v0101_upgrades_through_the_new_feature_train_revision() {
         Some(&source.schema_head),
     );
     assert_eq!(decision.action, "apply");
-    assert_eq!(decision.target_min, "0131");
+    assert_eq!(decision.target_min, "0217");
 }
 
 /// @spec PROTECTED-HOOK-SOURCE-1
@@ -314,6 +586,11 @@ fn released_v0101_upgrades_through_the_new_feature_train_revision() {
 /// access policies 0121, directory identity 0122 and the attachment catalog 0130.
 #[test]
 fn released_v0102_upgrades_through_the_feature_train_revisions() {
+    // @spec HTTP-PRINCIPAL-ADOPTION-V1-13: candidate graph keeps published windows unchanged.
+    // @spec AGENT-ROLE-PERSISTENCE-V1-9: role configuration 0133 precedes the head.
+    // @spec HTTP-APPROVAL-CONTINUITY-5: approval provenance 0137 precedes the head.
+    // @spec AUTOMATED-REMEDIATION-15: 0138 only widens a CHECK.
+    // @spec HTTP-INVOCATION-EXECUTION-21: Grid namespaces 0139 precedes factory base expansion 0143.
     // @spec DEPLOY-NOTICE-RELEASE-1.
     let source = window_for("0.10.2").expect("released 0.10.2 is catalogued");
     let target: TargetMetadata =
@@ -321,7 +598,8 @@ fn released_v0102_upgrades_through_the_feature_train_revisions() {
             .expect("packaged chart schema compatibility metadata parses");
 
     assert_eq!(source.schema_head, "0062");
-    assert_eq!(target.schema_head, "0131");
+    assert_eq!(target.schema_min, "0217");
+    assert_eq!(target.schema_head, "0217");
     let pending = pending_revisions(Some(&source.schema_head), &target)
         .expect("released 0.10.2 reaches the new head");
     assert_eq!(
@@ -340,7 +618,14 @@ fn released_v0102_upgrades_through_the_feature_train_revisions() {
             "0075", "0076", "0079", "0080", "0081", "0082", "0083", "0084", "0085", "0086", "0087",
             "0088", "0089", "0090", "0091a", "0092a", "0093a", "0094", "0095", "0096", "0097",
             "0098", "0091", "0092", "0093", "0099", "0100", "0101", "0102", "0103", "0105", "0107",
-            "0106", "0108", "0120", "0121", "0122", "0123", "0130", "0131"
+            "0106", "0108", "0120", "0121", "0122", "0123", "0140", "0130", "0131", "0136", "0132",
+            "0133", "0137", "0138", "0139", "0141", "0143", "0144", "0145", "0146", "0147", "0148",
+            "0149", "0151", "0152", "0153", "0154", "0156", "0157", "0158", "0159", "0160", "0162",
+            "0163", "0164", "0165", "0166", "0167", "0168", "0169", "0170", "0171", "0172", "0173",
+            "0174", "0175", "0176", "0177", "0178", "0179", "0180", "0182", "0183", "0184", "0185",
+            "0186", "0188", "0189", "0196", "0191", "0194", "0195", "0193", "0197", "0198", "0199",
+            "0200", "0201", "0202", "0203", "0204", "0205", "0206", "0207", "0208", "0209", "0210",
+            "0211", "0212", "0213", "0214", "0215", "0216", "0217"
         ]
     );
     let contracts: Vec<&str> = pending
@@ -348,7 +633,7 @@ fn released_v0102_upgrades_through_the_feature_train_revisions() {
         .filter(|step| step.kind == "contract")
         .map(|step| step.revision.as_str())
         .collect();
-    assert_eq!(contracts, ["0063", "0070", "0103"]);
+    assert_eq!(contracts, ["0063", "0070", "0103", "0188"]);
 
     let refused = plan_upgrade(
         Some(&source.schema_head),
@@ -380,6 +665,11 @@ fn released_v0102_upgrades_through_the_feature_train_revisions() {
 /// attachment catalog 0130.
 #[test]
 fn released_v0103_upgrades_through_the_renumbered_feature_train() {
+    // @spec HTTP-PRINCIPAL-ADOPTION-V1-13: candidate graph keeps published windows unchanged.
+    // @spec AGENT-ROLE-PERSISTENCE-V1-9: role configuration 0133 precedes the head.
+    // @spec HTTP-APPROVAL-CONTINUITY-5: approval provenance 0137 precedes the head.
+    // @spec AUTOMATED-REMEDIATION-15: 0138 only widens a CHECK.
+    // @spec HTTP-INVOCATION-EXECUTION-21: Grid namespaces 0139 precedes factory base expansion 0143.
     // @spec DEPLOY-NOTICE-RELEASE-1.
     let source = window_for("0.10.3").expect("released 0.10.3 is catalogued");
     let target: TargetMetadata =
@@ -387,7 +677,8 @@ fn released_v0103_upgrades_through_the_renumbered_feature_train() {
             .expect("packaged chart schema compatibility metadata parses");
 
     assert_eq!(source.schema_head, "0063");
-    assert_eq!(target.schema_head, "0131");
+    assert_eq!(target.schema_min, "0217");
+    assert_eq!(target.schema_head, "0217");
     let pending = pending_revisions(Some(&source.schema_head), &target)
         .expect("released 0.10.3 reaches the new head");
     assert_eq!(
@@ -406,7 +697,14 @@ fn released_v0103_upgrades_through_the_renumbered_feature_train() {
             "0076", "0079", "0080", "0081", "0082", "0083", "0084", "0085", "0086", "0087", "0088",
             "0089", "0090", "0091a", "0092a", "0093a", "0094", "0095", "0096", "0097", "0098",
             "0091", "0092", "0093", "0099", "0100", "0101", "0102", "0103", "0105", "0107", "0106",
-            "0108", "0120", "0121", "0122", "0123", "0130", "0131"
+            "0108", "0120", "0121", "0122", "0123", "0140", "0130", "0131", "0136", "0132", "0133",
+            "0137", "0138", "0139", "0141", "0143", "0144", "0145", "0146", "0147", "0148", "0149",
+            "0151", "0152", "0153", "0154", "0156", "0157", "0158", "0159", "0160", "0162", "0163",
+            "0164", "0165", "0166", "0167", "0168", "0169", "0170", "0171", "0172", "0173", "0174",
+            "0175", "0176", "0177", "0178", "0179", "0180", "0182", "0183", "0184", "0185", "0186",
+            "0188", "0189", "0196", "0191", "0194", "0195", "0193", "0197", "0198", "0199", "0200",
+            "0201", "0202", "0203", "0204", "0205", "0206", "0207", "0208", "0209", "0210", "0211",
+            "0212", "0213", "0214", "0215", "0216", "0217"
         ]
     );
     let contracts: Vec<&str> = pending
@@ -414,7 +712,7 @@ fn released_v0103_upgrades_through_the_renumbered_feature_train() {
         .filter(|step| step.kind == "contract")
         .map(|step| step.revision.as_str())
         .collect();
-    assert_eq!(contracts, ["0070", "0103"]);
+    assert_eq!(contracts, ["0070", "0103", "0188"]);
 
     let refused = plan_upgrade(
         Some(&source.schema_head),
@@ -515,12 +813,14 @@ impl RollbackFixture {
                  echo \"$*\" >> '{helm_log}'\n\
                  case \"$1:$2\" in\n\
                  history:*) cat '{history}' ;;\n\
-                 get:manifest) {manifest_action} ;;\n\
+                 get:values) echo '{{\"agentSandbox\":{{\"deploy\":false}}}}' ;;\n\
+                 get:manifest) if [ -f '{dir}/manifest-'\"$7\"'.yaml' ]; then cat '{dir}/manifest-'\"$7\"'.yaml'; else {manifest_action}; fi ;;\n\
                  rollback:*) echo 'Rollback was a success.' ;;\n\
                  *) echo \"unexpected helm invocation: $*\" >&2; exit 1 ;;\n\
                  esac\n",
                 helm_log = helm_log.display(),
                 history = history_path.display(),
+                dir = dir.path().display(),
             ),
         );
         test_executable::install_in(
@@ -534,6 +834,17 @@ impl RollbackFixture {
             ),
         );
         Self { dir }
+    }
+
+    /// Serve `rendered` for `helm get manifest --revision <revision>` only; other
+    /// revisions keep the shared manifest.
+    fn with_revision_manifest(self, revision: u32, rendered: &str) -> Self {
+        fs::write(
+            self.dir.path().join(format!("manifest-{revision}.yaml")),
+            rendered,
+        )
+        .expect("write revision manifest");
+        self
     }
 
     fn run(&self, extra: &[&str]) -> Output {
@@ -690,7 +1001,7 @@ async fn v085_revision_0039_to_v084_is_refused_before_helm_mutates() {
          echo \"$*\" >> \"$FAKE_HELM_ROLLBACK_LOG\"\n\
          case \"$1\" in\n\
          history) cat \"$FAKE_HELM_HISTORY\" ;;\n\
-         get) echo 'schema gate read must be disabled' >&2; exit 1 ;;\n\
+         get) if [ \"$2\" = values ]; then echo '{\"agentSandbox\":{\"deploy\":false}}'; else echo 'schema gate read must be disabled' >&2; exit 1; fi ;;\n\
          rollback) echo 'Rollback was a success.' ;;\n\
          *) echo \"unexpected helm verb: $1\" >&2; exit 1 ;;\n\
          esac\n",
@@ -1473,5 +1784,247 @@ fn dry_run_refuses_a_malformed_live_schema_revision() {
     );
     assert!(payload.get("plan").is_none(), "{payload}");
     assert_eq!(fixture.kubectl_log(), "", "dry run must never run kubectl");
+    fixture.assert_no_mutation();
+}
+
+const NO_FORWARD_PREFIX: &str = "no catalogued application version in this release history";
+
+/// The upgrade matrix `rollback-uncatalogued` history: a catalogued version,
+/// an uncatalogued sha build the selector targets, then the catalogued version
+/// again as the deployed revision.
+fn build_between_history(app: &str, target_status: &str) -> String {
+    format!(
+        r#"[
+          {{"revision":1,"status":"superseded","chart":"curie-{app}","app_version":"{app}","description":"Upgrade complete"}},
+          {{"revision":2,"status":"{target_status}","chart":"curie-sha-4498fa0","app_version":"sha-4498fa0","description":"Upgrade complete"}},
+          {{"revision":3,"status":"deployed","chart":"curie-{app}","app_version":"{app}","description":"Upgrade complete"}}
+        ]"#
+    )
+}
+
+fn manifest_reads(fixture: &RollbackFixture) -> Vec<String> {
+    fixture
+        .helm_log()
+        .lines()
+        .filter(|line| line.starts_with("get manifest "))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Refused with exit 1 under `--json` and the human presenter, both carrying
+/// `expected_fix`, and nothing mutated.
+fn assert_refused_with_fix(fixture: &RollbackFixture, expected_fix: &str) {
+    let json = fixture.run(&[]);
+    assert_eq!(json.status.code(), Some(1), "{}", stderr_of(&json));
+    let payload = json_payload(&json);
+    assert!(
+        payload["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("refusing rollback to application sha-4498fa0"),
+        "{payload}"
+    );
+    assert_eq!(payload["fix"].as_str(), Some(expected_fix), "{payload}");
+    fixture.assert_no_mutation();
+
+    let human = fixture.run_human(&[]);
+    assert_eq!(human.status.code(), Some(1), "{}", stderr_of(&human));
+    let stderr = stderr_of(&human);
+    assert!(stderr.contains(expected_fix), "{stderr}");
+    fixture.assert_no_mutation();
+}
+
+/// The matrix scenario (rollback-uncatalogued): a chart packaged from this
+/// checkout installs the checkout chart version with the packaged schema-compat
+/// metadata, and the live database sits at that metadata's head. The deployed
+/// build must be named as the fail-forward target, whether the catalog already
+/// covers that head or only the build's own declared window does. Before the
+/// fix, a head past the catalogued window (0109 against 0.13.1's 0108) named no
+/// version at all.
+#[test]
+fn uncatalogued_target_names_the_checkout_build_at_its_own_head() {
+    let chart_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie");
+    let chart = fs::read_to_string(chart_dir.join("Chart.yaml")).expect("read Chart.yaml");
+    let version = chart
+        .lines()
+        .find_map(|line| line.strip_prefix("version:"))
+        .map(str::trim)
+        .expect("chart version");
+    let packaged: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(chart_dir.join("files/schema-compat.json"))
+            .expect("read packaged schema-compat.json"),
+    )
+    .expect("packaged schema-compat.json parses");
+    let schema_min = packaged["schema_min"].as_str().expect("schema_min");
+    let schema_head = packaged["schema_head"].as_str().expect("schema_head");
+    let manifest = compatibility_manifest(
+        "prod-release-schema-compat",
+        version,
+        schema_min,
+        schema_head,
+    );
+    let fixture = RollbackFixture::new(
+        &build_between_history(version, "superseded"),
+        schema_head,
+        Ok(&manifest),
+    );
+    let catalog_covers_head =
+        window_for(version).is_some_and(|window| live_in_window(schema_head, &window));
+    let expected = if catalog_covers_head {
+        format!(
+            "fail forward to application {version}, which can start against revision {schema_head}"
+        )
+    } else {
+        format!(
+            "fail forward to application {version} using the build Helm revision 3 installed, which can start against revision {schema_head}"
+        )
+    };
+    assert_refused_with_fix(&fixture, &expected);
+    if !catalog_covers_head {
+        assert_eq!(
+            manifest_reads(&fixture),
+            vec!["get manifest prod-release -n agent-ns --revision 3"; 2],
+            "the newest revision of a version is read first and ends the search for it"
+        );
+    }
+}
+
+/// The same shape on a line whose next release is catalogued: a 0.10.2 build
+/// declaring 0063 (0.10.3's head) is named, and an unlabeled newer revision of
+/// the same version falls through to the older revision's build.
+#[test]
+fn uncatalogued_target_names_an_older_line_build_within_its_release() {
+    let declared = compatibility_manifest("prod-release-schema-compat", "0.10.2", "0060", "0063");
+    let fixture = RollbackFixture::new(
+        &build_between_history("0.10.2", "superseded"),
+        "0063",
+        Ok(&declared),
+    );
+    assert_refused_with_fix(
+        &fixture,
+        "fail forward to application 0.10.2 using the build Helm revision 3 installed, which can start against revision 0063",
+    );
+
+    let fixture = RollbackFixture::new(
+        &build_between_history("0.10.2", "superseded"),
+        "0063",
+        Ok(&declared),
+    )
+    .with_revision_manifest(3, UNLABELED_MANIFEST);
+    assert_refused_with_fix(
+        &fixture,
+        "fail forward to application 0.10.2 using the build Helm revision 1 installed, which can start against revision 0063",
+    );
+}
+
+/// Declared windows outside ADR 0142 bounds, or that do not contain live, are
+/// never named; the refusal keeps the no-match text.
+#[test]
+fn history_builds_outside_their_bounds_are_not_named() {
+    let cases = [
+        // Head past 0.10.2's head 0062, the next release after 0.10.1.
+        ("past next release head", "0.10.1", "0045", "0063", "0060"),
+        // Declared window that ends before live.
+        ("excludes live", "0.10.1", "0045", "0060", "0062"),
+        // Head equal to 0.10.2's catalog head: a published artifact's own metadata.
+        ("published head", "0.10.2", "0045", "0062", "0058"),
+    ];
+    for (name, app, min, head, live) in cases {
+        let manifest = compatibility_manifest("prod-release-schema-compat", app, min, head);
+        let fixture = RollbackFixture::new(
+            &build_between_history(app, "superseded"),
+            live,
+            Ok(&manifest),
+        );
+        let output = fixture.run(&[]);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{name}: {}",
+            stderr_of(&output)
+        );
+        let payload = json_payload(&output);
+        assert_eq!(
+            payload["fix"].as_str(),
+            Some(
+                format!(
+                    "{NO_FORWARD_PREFIX} can start against revision {live}; stay on the current revision"
+                )
+                .as_str()
+            ),
+            "{name}: {payload}"
+        );
+        assert!(
+            manifest_reads(&fixture)
+                .iter()
+                .any(|line| line == "get manifest prod-release -n agent-ns --revision 3"),
+            "{name}: the refusal must come from the declared window, not a skipped read: {}",
+            fixture.helm_log()
+        );
+        fixture.assert_no_mutation();
+    }
+}
+
+/// A revision Helm never finished applying is no evidence its build ran, so
+/// its retained manifest is not read and it is never named.
+#[test]
+fn failed_history_build_is_not_named() {
+    let history = r#"[
+      {"revision":1,"status":"superseded","chart":"curie-sha-4498fa0","app_version":"sha-4498fa0","description":"Upgrade complete"},
+      {"revision":2,"status":"failed","chart":"curie-0.10.2","app_version":"0.10.2","description":"Upgrade failed"},
+      {"revision":3,"status":"deployed","chart":"curie-sha-5509fb1","app_version":"sha-5509fb1","description":"Upgrade complete"}
+    ]"#;
+    let manifest = compatibility_manifest("prod-release-schema-compat", "0.10.2", "0060", "0063");
+    let fixture = RollbackFixture::new(history, "0063", Ok(&manifest));
+    let output = fixture.run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    let payload = json_payload(&output);
+    assert_eq!(
+        payload["fix"].as_str(),
+        Some("no catalogued application version in this release history can start against revision 0063; stay on the current revision"),
+        "{payload}"
+    );
+    assert!(
+        manifest_reads(&fixture).is_empty(),
+        "a failed revision's manifest must not be read: {}",
+        fixture.helm_log()
+    );
+    fixture.assert_no_mutation();
+}
+
+/// Liveness: a catalogued version whose catalog window contains live keeps the
+/// unchanged catalog wording, and its retained manifest is never read.
+#[test]
+fn catalog_fail_forward_reads_no_history_manifest() {
+    let declared = compatibility_manifest("prod-release-schema-compat", "0.12.4", "0076", "0099");
+    let fixture = RollbackFixture::new(&uncatalogued_target_history(), "0093", Ok(&declared));
+    let output = fixture.run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(json_payload(&output)["fix"].as_str(), Some(FORWARD_0093));
+    assert!(
+        manifest_reads(&fixture).is_empty(),
+        "a catalog match must not read retained manifests: {}",
+        fixture.helm_log()
+    );
+    fixture.assert_no_mutation();
+
+    // Outside-window path: only the target's own admission read happens.
+    let fixture = RollbackFixture::new(
+        &two_revision_history("0.12.1", "0.12.2"),
+        "0081",
+        Ok(UNLABELED_MANIFEST),
+    );
+    let output = fixture.run(&[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_of(&output));
+    assert_eq!(
+        json_payload(&output)["fix"].as_str(),
+        Some("fail forward to application 0.12.2, which can start against revision 0081")
+    );
+    assert_eq!(
+        manifest_reads(&fixture),
+        vec!["get manifest prod-release -n agent-ns --revision 1"],
+        "{}",
+        fixture.helm_log()
+    );
     fixture.assert_no_mutation();
 }

@@ -5,6 +5,7 @@ Factory decisions are exercised by the review gate tests and graded eval cases.
 
 from __future__ import annotations
 
+import ast
 import json
 import re
 from pathlib import Path
@@ -82,6 +83,7 @@ def test_exactly_one_skill_without_allowed_tools() -> None:
 
 PHASES = [
     "read_issue",
+    "investigate",
     "pin_criteria",
     "plan",
     "plan_review",
@@ -103,18 +105,47 @@ def test_progress_declaration_defines_ordered_phases_labels_loops_and_stages() -
     for phase in declared["phases"]:
         assert 1 <= len(phase["label"]) <= 40, phase
     assert declared["loops"] == [
-        # One advisory plan review per run (#4929); the diff and CI loops keep 3.
         {"start": "plan", "review": "plan_review", "cap": 1},
-        {"start": "implement", "review": "review_diff", "cap": 3},
+        {"start": "implement", "review": "review_diff", "cap": 5},
         {"start": "implement", "review": "wait_ci", "cap": 3},
     ]
     assert declared["stages"] == [
-        {"id": "plan", "label": "Plan", "phases": ["read_issue", "pin_criteria", "plan"]},
-        {"id": "plan_review", "label": "Plan review", "phases": ["plan_review"]},
-        {"id": "implement", "label": "Implement", "phases": ["failing_test", "implement"]},
-        {"id": "review_diff", "label": "Review diff", "phases": ["review_diff", "publish"]},
-        {"id": "wait_ci", "label": "Wait for CI", "phases": ["wait_ci"]},
+        {"id": "read_issue", "label": "Reading the issue", "phases": ["read_issue"]},
+        {"id": "investigate", "label": "Investigating the ticket", "phases": ["investigate"]},
+        {"id": "plan", "label": "Planning the change", "phases": ["pin_criteria", "plan"]},
+        {"id": "plan_review", "label": "Reviewing the plan", "phases": ["plan_review"]},
+        {"id": "implement", "label": "Writing the change", "phases": ["failing_test", "implement"]},
+        {"id": "review_diff", "label": "Reviewing the diff", "phases": ["review_diff"]},
+        {"id": "publish", "label": "Opening the pull request", "phases": ["publish"]},
+        {"id": "wait_ci", "label": "Waiting for CI", "phases": ["wait_ci"]},
     ]
+
+
+def test_the_skill_walks_the_declared_phases_with_investigate_after_read_issue() -> None:
+    """The skill names ten phases in the declared order, each reported on entry."""
+    declared = [phase["id"] for phase in _phase_declaration()["phases"]]
+    assert declared == PHASES
+    assert len(declared) == 10
+    assert declared[: declared.index("pin_criteria")] == ["read_issue", "investigate"]
+    _, body = _skill_parts()
+    flat = _flat(body)
+    phases_section = flat.split("## Phases", 1)[1].split("Call `mcp__curie__report_progress`", 1)[0]
+    assert "walks ten phases" in phases_section
+    assert re.findall(r"`([a-z_]+)`", phases_section)[: len(PHASES)] == PHASES
+    headings = re.findall(r"^## \d+\. .*\(phase `([a-z_]+)`", body, re.MULTILINE)
+    assert headings == PHASES
+    for phase in PHASES:
+        if phase == "wait_ci":
+            continue
+        assert f"Call report_progress with phase `{phase}`" in flat or (
+            f"Call `mcp__curie__report_progress` with phase `{phase}`" in flat
+        ), phase
+    (stage,) = [s for s in _phase_declaration()["stages"] if s["id"] == "investigate"]
+    assert stage == {
+        "id": "investigate",
+        "label": "Investigating the ticket",
+        "phases": ["investigate"],
+    }
 
 
 def test_evals_are_falsifiable() -> None:
@@ -147,7 +178,15 @@ FORBIDDEN = [
 
 
 def _shipped_files() -> list[Path]:
-    files = [p for p in BUNDLE.rglob("*") if p.is_file()]
+    # Contributor imports create local bytecode with absolute build paths. These
+    # generated caches are excluded from both bundle packing and embedded assets.
+    files = [
+        p
+        for p in BUNDLE.rglob("*")
+        if p.is_file()
+        and not {"__pycache__", ".ruff_cache"}.intersection(p.relative_to(BUNDLE).parts)
+        and p.suffix not in {".pyc", ".pyo"}
+    ]
     return [*files, DRIVER]
 
 
@@ -245,3 +284,52 @@ def test_delegation_binds_to_the_resolved_declaration_and_plan_review_judges_the
     assert "the reviewer judges the proposed test as the plan describes it" in contract
     assert "never demands the written test" in contract
     assert "At diff review the reviewer reads the written test." in contract
+
+
+HOOK = BUNDLE / "hooks" / "review_gate.py"
+README = BUNDLE / "README.md"
+SKILL = BUNDLE / "skills" / "implement-issue" / "SKILL.md"
+DIFF_REVIEWER = BUNDLE / "agents" / "diff-reviewer.md"
+
+
+def _between(text: str, start: str, end: str) -> str:
+    """The text after the first ``start`` and before the next ``end``."""
+    assert start in text and end in text, (start, end)
+    return text.split(start, 1)[1].split(end, 1)[0]
+
+
+def test_timeout_prose_never_promises_a_command_ends() -> None:
+    """A Bash timeout bounds the foreground wait; a command can outlive it (#5214).
+
+    A command still running at its timeout keeps running in the background until the
+    execution deadline, so no text may promise that a command ends by wrap up, and a
+    command whose exit status was not observed counts as unfinished.
+    """
+    hook = HOOK.read_text()
+    hook_doc = ast.get_docstring(ast.parse(hook)) or ""
+    readme = README.read_text()
+    skill = SKILL.read_text()
+    # The whole hook source, so its comments are held to the same rule as its docstring.
+    for name, text in (("hook", hook), ("README", readme), ("SKILL.md", skill)):
+        flat = _flat(text).lower()
+        assert re.search(r"\bends? by\b", flat) is None, name
+        assert "cut so it ends" not in flat, name
+    budgets = {
+        "README": _between(
+            _flat(readme), "enforces the time budget", "A run continues across prompts"
+        ),
+        "SKILL.md": _between(skill, "## Time budget", "\n## "),
+    }
+    for name, text in budgets.items():
+        flat = _flat(text).lower()
+        assert "background" in flat, name
+        assert "exit status" in flat, name
+    assert "background" in hook_doc.lower()
+
+
+def test_base_claims_name_their_local_ref() -> None:
+    """A claim about the base names the local ref it came from and that ref's age (#5214)."""
+    for path in (SKILL, DIFF_REVIEWER):
+        flat = _flat(path.read_text()).lower()
+        assert "local ref" in flat, path.name
+        assert "last fetch" in flat, path.name

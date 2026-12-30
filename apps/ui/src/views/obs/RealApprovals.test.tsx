@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { StoreProvider } from "../../state/store";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ConsoleSessionGate } from "../../state/session";
 import { RealApprovals } from "./RealApprovals";
 import {
@@ -13,6 +13,8 @@ import {
   type ApprovalAudit,
   type ApprovalOut,
 } from "../../api/client";
+
+const queryClient = new QueryClient();
 
 // Mock only the approvals data-layer calls; keep everything else (ApiError, the
 // store, primitives) real.
@@ -33,6 +35,8 @@ function consoleSession(subject = "U0AUTHENTICATED") {
   return {
     subject,
     expires_at: "2026-07-24T12:00:00+00:00",
+    kind: "operator" as const,
+    principal: null,
   };
 }
 
@@ -70,11 +74,11 @@ function approval(overrides: Partial<ApprovalOut> = {}): ApprovalOut {
 // Mounted the way main.tsx mounts the console: behind the global session gate.
 function renderView() {
   return render(
-    <StoreProvider>
+    <QueryClientProvider client={queryClient}>
       <ConsoleSessionGate>
         <RealApprovals />
       </ConsoleSessionGate>
-    </StoreProvider>,
+    </QueryClientProvider>,
   );
 }
 
@@ -190,6 +194,41 @@ describe("RealApprovals (#867)", () => {
     );
     // Refetch fired after resolve (initial load + reload).
     await waitFor(() => expect(listApprovals).toHaveBeenCalledTimes(2));
+  });
+
+  it("sends no source revision until the unchecked source box is checked", async () => {
+    const flagged = approval({ source_revision: "doc-rev-7" });
+    vi.mocked(listApprovals).mockResolvedValue([flagged]);
+    vi.mocked(resolveApproval).mockRejectedValue(new ApiError(403, "source_ack_required"));
+    renderView();
+
+    await userEvent.click(await screen.findByText("Refund $4,200 to ACME Corp"));
+    const detail = await screen.findByTestId("approval-detail");
+    expect(within(detail).getByTestId("source-revision")).toHaveTextContent("doc-rev-7");
+    const box = within(detail).getByLabelText("Verified against the source document");
+    expect(box).not.toBeChecked();
+    await userEvent.click(screen.getByTestId("approve-btn"));
+    await waitFor(() => expect(resolveApproval).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(resolveApproval).mock.calls[0][1]).not.toHaveProperty("source_revision");
+    expect(await screen.findByTestId("resolve-error")).toHaveTextContent("Not authorized: source_ack_required");
+
+    vi.mocked(resolveApproval).mockResolvedValue(approval({ status: "approved", source_revision: "doc-rev-7" }));
+    await userEvent.click(box);
+    await userEvent.click(screen.getByTestId("approve-btn"));
+    await waitFor(() =>
+      expect(resolveApproval).toHaveBeenLastCalledWith("ap-1", {
+        decision: "approved",
+        source_revision: "doc-rev-7",
+      }),
+    );
+  });
+
+  it("shows no source control for an unflagged approval", async () => {
+    vi.mocked(listApprovals).mockResolvedValue([approval()]);
+    renderView();
+    await userEvent.click(await screen.findByText("Refund $4,200 to ACME Corp"));
+    const detail = await screen.findByTestId("approval-detail");
+    expect(within(detail).queryByTestId("source-ack")).not.toBeInTheDocument();
   });
 
   it("shows the principal from the global console session and never probes the session itself", async () => {

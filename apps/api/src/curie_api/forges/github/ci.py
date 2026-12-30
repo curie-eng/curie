@@ -3,18 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
 import re
 import threading
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Protocol
 from urllib.parse import quote, urlsplit
 
 import anyio
 import httpx
 from curie_telemetry.redact import redact_text
 
+from curie_api.forges.github.transport import classify_github_403
 from curie_api.github_app import GitHubAppError, GitHubInstallationRefused
 from curie_api.repo_full_name import repo_url_path
 from curie_api.schemas.workitems import WorkItemCiOut
@@ -76,6 +78,30 @@ _STATUS_REASONS = {
     429: "github_rate_limited",
 }
 
+logger = logging.getLogger(__name__)
+
+# A 403 does not say which App permission is missing, so the reason names the
+# read GitHub refused instead (#5222). The factory gate only needs to tell them
+# apart; none of them is ever treated as an empty check or required-check set.
+FORBIDDEN_LIST_CHECK_RUNS = "github_forbidden_list_check_runs"
+FORBIDDEN_GET_COMBINED_STATUS = "github_forbidden_get_combined_status"
+FORBIDDEN_GET_BRANCH_RULES = "github_forbidden_get_branch_rules"
+FORBIDDEN_GET_BRANCH = "github_forbidden_get_branch"
+_FORBIDDEN_REASONS = {
+    "list_check_runs": FORBIDDEN_LIST_CHECK_RUNS,
+    "get_combined_status": FORBIDDEN_GET_COMBINED_STATUS,
+    "get_branch_rules": FORBIDDEN_GET_BRANCH_RULES,
+    "get_branch": FORBIDDEN_GET_BRANCH,
+}
+
+
+class CiRead(Protocol):
+    """One REST read of the CI observation, named by its operation."""
+
+    async def __call__(
+        self, path: str, params: dict[str, Any], *, operation: str | None = None
+    ) -> tuple[Any, str | None]: ...
+
 
 def _verdict(payload: Any) -> str:
     """A CI state, or an ``unavailable`` reason code."""
@@ -86,7 +112,7 @@ def _verdict(payload: Any) -> str:
     runs = payload.get("check_runs")
     if not isinstance(total, int) or isinstance(total, bool) or not isinstance(runs, list):
         return "malformed_response"
-    if total > CHECK_RUNS_PAGE or total > len(runs):
+    if total > len(runs):
         return "too_many_check_runs"
     if not runs:
         return "none"
@@ -256,7 +282,7 @@ def _has_failure(check_runs: list[dict[str, Any]], statuses: list[dict[str, Any]
 
 
 async def _read_base_checks(
-    get: Callable[[str, dict[str, Any]], Awaitable[tuple[Any, str | None]]],
+    get: CiRead,
     base_ref: str,
     log_deadline: float,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]] | None:
@@ -273,7 +299,9 @@ async def _read_base_checks(
     try:
         async with asyncio.timeout(budget):
             # https://docs.github.com/en/rest/branches/branches#get-a-branch
-            branch, reason = await get(f"/branches/{quote(base_ref, safe='/')}", {})
+            branch, reason = await get(
+                f"/branches/{quote(base_ref, safe='/')}", {}, operation="get_branch"
+            )
             commit = branch.get("commit") if reason is None and isinstance(branch, dict) else None
             sha = commit.get("sha") if isinstance(commit, dict) else None
             if not isinstance(sha, str) or not _COMMIT_SHA_RE.fullmatch(sha):
@@ -281,11 +309,14 @@ async def _read_base_checks(
             runs_payload, reason = await get(
                 f"/commits/{sha}/check-runs",
                 {"per_page": CHECK_RUNS_PAGE, "filter": "latest"},
+                operation="list_check_runs",
             )
             if reason is not None or _check_runs_reason(runs_payload) is not None:
                 return None
             status_payload, reason = await get(
-                f"/commits/{sha}/status", {"per_page": CHECK_RUNS_PAGE}
+                f"/commits/{sha}/status",
+                {"per_page": CHECK_RUNS_PAGE},
+                operation="get_combined_status",
             )
             statuses = _statuses_list(status_payload) if reason is None else None
             if statuses is None:
@@ -409,7 +440,9 @@ async def read_ci_detail(
         except ValueError:
             return _detail_unavailable("github_error", head_sha)
 
-        async def get(path: str, params: dict[str, Any]) -> tuple[Any, str | None]:
+        async def get_page(
+            path: str, params: dict[str, Any], *, operation: str | None = None
+        ) -> tuple[Any, str | None]:
             try:
                 response = await client.get(
                     f"{base}{path}",
@@ -423,8 +456,44 @@ async def read_ci_detail(
                 return None, "timeout"
             except httpx.HTTPError:
                 return None, "github_error"
+            if response.status_code == 403:
+                classification = classify_github_403(response)
+                if classification.reason == "github_forbidden":
+                    reason = (
+                        _FORBIDDEN_REASONS.get(operation, "github_forbidden")
+                        if operation is not None
+                        else "github_forbidden"
+                    )
+                else:
+                    reason = classification.reason
+                if operation is not None:
+                    # Fixed fields only: no response body, header, URL, token
+                    # or repository path reaches a log or the issue status.
+                    logger.warning(
+                        "GitHub CI read refused operation=%s status=%s outcome=%s "
+                        "has_request_id=%s has_retry_after=%s ratelimit_exhausted=%s "
+                        "has_json_message=%s content_type=%s",
+                        operation,
+                        response.status_code,
+                        reason,
+                        classification.has_request_id,
+                        classification.has_retry_after,
+                        classification.ratelimit_exhausted,
+                        classification.has_json_message,
+                        classification.content_type,
+                    )
+                return None, reason
             if response.status_code in _STATUS_REASONS:
-                return None, _STATUS_REASONS[response.status_code]
+                reason = _STATUS_REASONS[response.status_code]
+                if operation is not None:
+                    # Fixed fields only: no response body, header, URL, token
+                    # or repository path reaches a log or the issue status.
+                    logger.warning(
+                        "GitHub CI read refused operation=%s status=%s",
+                        operation,
+                        response.status_code,
+                    )
+                return None, reason
             if response.status_code != 200:
                 return None, "github_error"
             try:
@@ -432,16 +501,68 @@ async def read_ci_detail(
             except ValueError:
                 return None, "malformed_response"
 
+        async def get(
+            path: str, params: dict[str, Any], *, operation: str | None = None
+        ) -> tuple[Any, str | None]:
+            field = (
+                "check_runs"
+                if path.endswith("/check-runs")
+                else "statuses"
+                if path.endswith("/status")
+                else None
+            )
+            if field is None:
+                return await get_page(path, params, operation=operation)
+            rows: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            total: int | None = None
+            for page in range(1, 101):
+                payload, reason = await get_page(
+                    path, {**params, "page": page}, operation=operation
+                )
+                if reason is not None:
+                    return None, reason
+                if not isinstance(payload, dict):
+                    return None, "malformed_response"
+                count, batch = payload.get("total_count"), payload.get(field)
+                if (
+                    type(count) is not int
+                    or count < 0
+                    or not isinstance(batch, list)
+                    or not all(isinstance(row, dict) for row in batch)
+                ):
+                    return None, "malformed_response"
+                if total is not None and count != total:
+                    return None, "listing_incomplete"
+                total = count
+                for row in batch:
+                    identity = json.dumps(
+                        ("id", row["id"]) if type(row.get("id")) is int else row,
+                        sort_keys=True,
+                    )
+                    if page > 1 and identity in seen:
+                        return None, "too_many_check_runs"
+                    seen.add(identity)
+                rows.extend(batch)
+                if len(rows) == total:
+                    return {**payload, field: rows}, None
+                if not batch or len(rows) > total or len(batch) < CHECK_RUNS_PAGE:
+                    return None, "too_many_check_runs"
+            return None, "too_many_check_runs"
+
         runs_payload, reason = await get(
             f"/commits/{head_sha}/check-runs",
-            {"per_page": CHECK_RUNS_PAGE, "filter": "latest"},
+            {"per_page": CHECK_RUNS_PAGE, "filter": "all"},
+            operation="list_check_runs",
         )
         if reason is None:
             reason = _check_runs_reason(runs_payload)
         if reason is not None:
             return _detail_unavailable(reason, head_sha)
         status_payload, reason = await get(
-            f"/commits/{head_sha}/status", {"per_page": CHECK_RUNS_PAGE}
+            f"/commits/{head_sha}/status",
+            {"per_page": CHECK_RUNS_PAGE},
+            operation="get_combined_status",
         )
         if reason is not None:
             return _detail_unavailable(reason, head_sha)
@@ -595,9 +716,15 @@ async def github_send(
         return ActionsRerun("unconfirmed", "github_error")
 
 
-def status_rerun(status_code: int, *, ok: int) -> ActionsRerun | None:
+def status_rerun(response: httpx.Response, *, ok: int) -> ActionsRerun | None:
+    status_code = response.status_code
     if status_code == ok:
         return None
+    if status_code == 403:
+        classification = classify_github_403(response)
+        if classification.reason in {"github_rate_limited", "github_error"}:
+            return ActionsRerun("retry", classification.reason)
+        return ActionsRerun("refused", "github_forbidden")
     if status_code == 429 or status_code >= 500:
         reason = "github_rate_limited" if status_code == 429 else "github_error"
         return ActionsRerun("retry", reason)
@@ -621,7 +748,7 @@ async def lookup_run_id(
     sent = await github_send(client, "GET", f"{base}/actions/jobs/{job_id}", headers, timeout)
     if isinstance(sent, ActionsRerun):
         return sent
-    refused = status_rerun(sent.status_code, ok=200)
+    refused = status_rerun(sent, ok=200)
     if refused is not None:
         return refused
     try:
@@ -658,7 +785,7 @@ async def post_failed_run(
     )
     if isinstance(sent, ActionsRerun):
         return sent
-    refused = status_rerun(sent.status_code, ok=201)
+    refused = status_rerun(sent, ok=201)
     if refused is not None:
         return refused
     return ActionsRerun("requested", run_id=run_id)

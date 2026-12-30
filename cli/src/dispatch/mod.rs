@@ -22,6 +22,7 @@ use crate::args::*;
 
 mod cluster_action;
 mod cluster_target;
+mod coding_instructions;
 mod dev_action;
 mod local_action;
 mod skill_action;
@@ -96,6 +97,7 @@ pub(crate) async fn prepare_connectors(
             app_name,
         )
         .await?;
+    curie::connectors::verify_proxy_identities_ready(&target, &rendered.proxy_identities).await?;
     curie::connectors::prepare(
         &rendered.manifests,
         &rendered.mcp_entries,
@@ -105,6 +107,7 @@ pub(crate) async fn prepare_connectors(
         connector_version.agent_name,
         &BTreeMap::new(),
     )?
+    .with_proxy_identities(&rendered.proxy_identities)
     .bind_target(target)
 }
 
@@ -507,6 +510,10 @@ pub(crate) fn skill_runner_image(
 pub(crate) async fn run(command: Option<Command>) -> Result<()> {
     match command {
         None => curie::interactive::run().await,
+        Some(Command::MigrateProtectedProcess {
+            runtime_dir,
+            gateway_config,
+        }) => emit(curie::process_migrate::run(&runtime_dir, &gateway_config)?),
         Some(Command::Try { keep }) => {
             let image =
                 artifacts::resolve_image(None, artifacts::Channel::current(), artifacts::version());
@@ -676,6 +683,25 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
         Some(Command::Skill { action }) => skill_action::run(action).await,
         Some(Command::Local { action }) => local_action::run(action).await,
         Some(Command::Factory { action }) => match action {
+            FactoryAction::Explain { reference, api_url } => {
+                emit(commands::explain(reference, api_url).await?)
+            }
+            FactoryAction::Skills {
+                action:
+                    AgentSkillsAction::Install {
+                        agent,
+                        global,
+                        dir,
+                        dry_run,
+                    },
+            } => emit_boxed(curie::examples::install_curie_skills(
+                curie::agent_skills::InstallOptions {
+                    agent,
+                    global,
+                    dir,
+                    dry_run,
+                },
+            )?),
             FactoryAction::Quickstart {
                 repos,
                 app_id,
@@ -685,6 +711,7 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                 release,
                 org,
                 kind_name,
+                cluster_provider,
                 model,
                 execution_deadline,
                 budget,
@@ -738,33 +765,39 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                     std::path::Path::new("charts/curie").is_dir(),
                 )?;
                 let chart = materialize_artifact(resolved, dry_run, "chart").await?;
-                emit(
-                    curie::factory_quickstart::quickstart(
-                        curie::factory_quickstart::QuickstartOpts {
-                            repos,
-                            app_id,
-                            private_key_file,
-                            context,
-                            namespace,
-                            release,
-                            org,
-                            kind_name,
-                            model,
-                            execution_deadline_seconds: execution_deadline,
-                            budget_usd: budget,
-                            output_tokens,
-                            agent,
-                            label,
-                            plugin_dir,
-                            chart,
-                            chart_explicit,
-                            candidate,
-                            dry_run,
-                            forge,
-                        },
-                    )
-                    .await?,
+                let (hint_namespace, hint_release) = (namespace.clone(), release.clone());
+                let output = curie::factory_quickstart::quickstart(
+                    curie::factory_quickstart::QuickstartOpts {
+                        repos,
+                        app_id,
+                        private_key_file,
+                        context,
+                        namespace,
+                        release,
+                        org,
+                        kind_name,
+                        cluster_provider,
+                        model,
+                        execution_deadline_seconds: execution_deadline,
+                        budget_usd: budget,
+                        output_tokens,
+                        agent,
+                        label,
+                        plugin_dir,
+                        chart,
+                        chart_explicit,
+                        candidate,
+                        dry_run,
+                        forge,
+                    },
                 )
+                .await?;
+                let hint = output.console_access_hint(&hint_namespace, &hint_release);
+                emit(output)?;
+                if let Some(hint) = hint {
+                    ui::ui().payload(&hint);
+                }
+                Ok(())
             }
         },
         Some(Command::Cluster { action, context }) => cluster_action::run(action, context).await,

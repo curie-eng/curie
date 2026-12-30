@@ -1,19 +1,46 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
-import { Card, Dot, EmptyState, Notice, CliHint, cliCommand } from "../../primitives";
+import { Card, Dot, EmptyState, Notice, Tabs, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
+import { useWired } from "../../state/wired";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
+import type { FactoryTab } from "../../state/types";
 import { FactoryDetail } from "./FactoryDetail";
-import { ExtLink, LANES, REFETCH_MS, STAGE_COLOR, STATE_LANE, StatePill, issueRef, type LaneId, type State } from "./factoryParts";
+import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
+import { WiredFactoryAgent } from "./WiredFactoryAgent";
+import { WiredFactoryOnItsOwn, WaitingLink } from "./WiredFactoryOnItsOwn";
+import { WiredWorkItems } from "./WiredWorkItems";
+import {
+  ExtLink,
+  LANES,
+  OriginChip,
+  REFETCH_MS,
+  STAGE_COLOR,
+  STATE_LANE,
+  StatePill,
+  issueRef,
+  type LaneId,
+  type State,
+} from "./factoryParts";
 
-// Factory view (#4102): every issue the factory agent took on, in four lanes
-// (Decision 5), with a read-only detail panel (Decisions 2 and 8). Replaces the
-// flat Work items list (#2577). State and cause strings come straight from the
-// API and are rendered verbatim; only the lane placement is decided here.
+// Factory: the one console page for factory work (#6201). A tab row over one
+// agent selector. State and cause strings come straight from the API and are
+// rendered verbatim; the console only groups them.
+
+// Adding a tab is one line here, plus its case in `FactoryTabs`.
+const TABS: [FactoryTab, string][] = [
+  ["overview", "Overview"],
+  ["on-its-own", "On its own"],
+  ["autonomy", "Autonomy"],
+  ["work-items", "Work items"],
+  ["agent", "Agent"],
+];
 
 const SHIPPED_CAP = 10;
 const WEEK_MS = 7 * 24 * 3_600_000;
+
+const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
 
 // Needs-you states in the order the KPI breakdown lists them.
 const NEEDS_YOU_STATES: State[] = ["failed", "expired", "awaiting_approval", "completed_unpublished"];
@@ -26,32 +53,78 @@ function byLane(items: WorkItemOutcome[]) {
     if (lane) lanes[lane].push(item);
     else cancelled += 1;
   }
-  lanes.shipped.sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+  lanes.shipped.sort(byNewest);
   return { lanes, cancelled };
 }
 
 export function WiredFactory() {
-  const { state } = useStore();
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const { state, dispatch } = useStore();
+  const { agents } = useWired();
+  const [picked, setPicked] = useState<string | null>(null);
 
-  const listQuery = useQuery({
+  // The unfiltered list only picks the default agent; the page itself reads its
+  // agent's items, so another agent's newer items never crowd them out.
+  const defaultQuery = useQuery({
     queryKey: ["factory", "workItems"],
     queryFn: () => listWorkItems(),
     refetchInterval: REFETCH_MS,
   });
 
-  const items = listQuery.data?.items ?? [];
+  const sorted = useMemo(() => [...agents].sort((a, b) => a.name.localeCompare(b.name)), [agents]);
+  // The agent of the newest work item, else the first by name. Fixed once the
+  // list first settles, so a later refresh never moves the page under an open editor.
+  const [defaulted, setDefaulted] = useState<string | null>(null);
+  const settled = defaultQuery.isSuccess && sorted.length > 0;
+  if (defaulted === null && settled) {
+    const newest = [...(defaultQuery.data?.items ?? [])]
+      .sort(byNewest)
+      .find((i) => sorted.some((a) => a.id === i.agent_id));
+    setDefaulted(newest?.agent_id ?? sorted[0].id);
+  }
+  const known = (id: string | null) => (id && sorted.some((a) => a.id === id) ? id : null);
+  // While the list is unavailable (failed) or the fixed default was removed, the
+  // first agent by name keeps the page usable; a later successful list still locks.
+  const agentId = known(picked) ?? known(defaulted) ?? (defaultQuery.isPending ? null : (sorted[0]?.id ?? null));
+
+  const listQuery = useQuery({
+    queryKey: ["factory", "workItems", agentId],
+    enabled: agentId !== null,
+    queryFn: () => listWorkItems({ agentId: agentId ?? undefined }),
+    refetchInterval: REFETCH_MS,
+  });
+  const items = useMemo(() => listQuery.data?.items ?? [], [listQuery.data]);
 
   return (
     <div>
-      <div style={{ display: "flex", alignItems: "flex-start", gap: 16, marginBottom: 18 }}>
-        <div>
-          <h1 style={{ fontSize: 20, fontWeight: 600, color: C.text, margin: "0 0 4px" }}>Factory</h1>
+      <div style={{ display: "flex", alignItems: "flex-start", gap: 16, flexWrap: "wrap", marginBottom: 18 }}>
+        <div style={{ minWidth: 0 }}>
+          <h1 style={{ fontSize: 20, fontWeight: 600, color: C.text, margin: "0 0 4px" }}>Coworker</h1>
           <div style={{ fontSize: 13, color: C.muted }}>
-            Every issue the factory took on, where it stands, and which ones need you.
+            Admin view. Engineers work with the coworker in GitHub and Slack and never need this page.
           </div>
         </div>
-        <div style={{ marginLeft: "auto" }}>
+        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 10 }}>
+          {sorted.length > 1 ? (
+            <select
+              aria-label="Agent"
+              value={agentId ?? ""}
+              onChange={(e) => setPicked(e.target.value)}
+              style={{
+                background: C.input,
+                border: "1px solid " + C.border,
+                borderRadius: 7,
+                color: C.text,
+                fontSize: 13,
+                padding: "6px 8px",
+              }}
+            >
+              {sorted.map((a) => (
+                <option key={a.id} value={a.id}>
+                  {a.name}
+                </option>
+              ))}
+            </select>
+          ) : null}
           <CliHint
             command={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")}
             label={cliCommand(state.env === "prod" ? "cluster.work-items" : "local.work-items")}
@@ -59,25 +132,88 @@ export function WiredFactory() {
         </div>
       </div>
 
-      {listQuery.data?.truncated ? (
+      {sorted.length === 0 ? (
+        <Notice>No agents yet.</Notice>
+      ) : agentId === null ? (
+        <Notice>Loading work items…</Notice>
+      ) : (
+        <>
+          <Tabs tabs={TABS} active={state.factoryTab} onSelect={(tab) => dispatch({ type: "setFactoryTab", tab })} />
+          <FactoryTabs
+            tab={state.factoryTab}
+            agentId={agentId}
+            items={items}
+            query={listQuery}
+            onMemory={() => dispatch({ type: "go", nav: "memory" })}
+          />
+        </>
+      )}
+    </div>
+  );
+}
+
+function FactoryTabs({
+  tab,
+  agentId,
+  items,
+  query,
+  onMemory,
+}: {
+  tab: FactoryTab;
+  agentId: string;
+  items: WorkItemOutcome[];
+  query: { isPending: boolean; error: unknown; dataUpdatedAt: number; data?: { truncated?: boolean; limit?: number } };
+  onMemory: () => void;
+}) {
+  switch (tab) {
+    case "autonomy":
+      return (
+        <div>
+          <WiredFactoryAutonomy key={agentId} agentId={agentId} />
+          <div style={{ marginTop: 16 }}>
+            <button
+              type="button"
+              onClick={onMemory}
+              style={{ background: "none", border: "none", padding: 0, color: C.link, fontSize: 13, cursor: "pointer" }}
+            >
+              Learned rules
+            </button>
+          </div>
+        </div>
+      );
+    case "on-its-own":
+      return <WiredFactoryOnItsOwn key={agentId} agentId={agentId} />;
+    case "work-items":
+      return <WiredWorkItems key={agentId} agentId={agentId} />;
+    case "agent":
+      return <WiredFactoryAgent key={agentId} agentId={agentId} />;
+    default:
+      return <Overview key={agentId} items={items} query={query} />;
+  }
+}
+
+function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameters<typeof FactoryTabs>[0]["query"] }) {
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+
+  return (
+    <>
+      {query.data?.truncated ? (
         <div
           data-testid="factory-truncated"
           style={{ marginBottom: 12, padding: "8px 12px", textAlign: "center", color: C.muted, fontSize: 13 }}
         >
-          {`Showing the first ${listQuery.data.limit} work items; more exist than fit this view.`}
+          {`Showing the first ${query.data.limit} work items; more exist than fit this view.`}
         </div>
       ) : null}
-
-      {listQuery.isPending ? <Notice>Loading work items…</Notice> : null}
-      {listQuery.error ? <Notice>{`Could not load work items: ${String(listQuery.error)}`}</Notice> : null}
-      {!listQuery.isPending && !listQuery.error && items.length === 0 ? (
-        <EmptyState title="No factory work items yet" sub="Once the factory agent picks up a GitHub issue, it shows up here." />
+      {query.isPending ? <Notice>Loading work items…</Notice> : null}
+      {query.error ? <Notice>{`Could not load work items: ${String(query.error)}`}</Notice> : null}
+      {!query.isPending && !query.error && items.length === 0 ? (
+        <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
-
       {items.length > 0 ? (
-        <Board items={items} fetchedAt={listQuery.dataUpdatedAt} selectedId={selectedId} onSelect={setSelectedId} />
+        <Board items={items} fetchedAt={query.dataUpdatedAt} selectedId={selectedId} onSelect={setSelectedId} />
       ) : null}
-    </div>
+    </>
   );
 }
 
@@ -105,15 +241,17 @@ function Board({
 
   return (
     <>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12, marginBottom: 16 }}>
+      <div
+        style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 130px), 1fr))", gap: 12, marginBottom: 16 }}
+      >
         <Kpi testId="factory-kpi-in-flight" label="In flight" value={running + queued} detail={`${running} running, ${queued} queued`} />
         <Kpi testId="factory-kpi-needs-you" label="Needs you" value={needsYou.length} detail={breakdown || "nothing waiting on you"} alert />
         <Kpi testId="factory-kpi-shipped" label="Shipped, 7d" value={shipped7d} detail="PRs published" />
       </div>
 
-      <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) 420px", gap: 16, alignItems: "start" }}>
-        <div>
-          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 10 }}>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "flex-start" }}>
+        <div style={{ flex: "1 1 520px", minWidth: 0 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 120px), 1fr))", gap: 10 }}>
             {LANES.map((lane) => {
               const all = lanes[lane.id];
               const shown = lane.id === "shipped" ? all.slice(0, SHIPPED_CAP) : all;
@@ -175,13 +313,15 @@ function Board({
           ) : null}
         </div>
 
-        {selectedId ? (
-          <FactoryDetail id={selectedId} />
-        ) : (
-          <Card style={{ padding: 18 }}>
-            <Notice>Select a card to see its stages, outcome, and cost.</Notice>
-          </Card>
-        )}
+        <div style={{ flex: "0 1 420px", minWidth: 0, maxWidth: "100%" }}>
+          {selectedId ? (
+            <FactoryDetail id={selectedId} />
+          ) : (
+            <Card style={{ padding: 18 }}>
+              <Notice>Select a card to see its stages, outcome, and cost.</Notice>
+            </Card>
+          )}
+        </div>
       </div>
     </>
   );
@@ -258,6 +398,7 @@ function LaneCard({
         cursor: "pointer",
         color: C.text,
         fontSize: 13,
+        overflowWrap: "anywhere",
       }}
     >
       <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 11 }}>
@@ -281,6 +422,8 @@ function LaneCard({
       ) : null}
       <Meta>
         <StatePill state={item.state} />
+        <OriginChip item={item} />
+        {lane === "needs-you" && item.state === "awaiting_approval" ? <WaitingLink item={item} /> : null}
         {lane === "shipped" && item.pr ? (
           <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink>
         ) : null}

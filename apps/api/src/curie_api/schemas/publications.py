@@ -7,6 +7,7 @@ from typing import Literal
 
 from aci_protocol.slack_identities import IDENTITY_NAME_MAX_LENGTH, IDENTITY_NAME_PATTERN
 from aci_protocol.turn import SLACK_KIND, route_identity
+from curie_internal.factory_scope import ChangeStatus
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..forges.paths import valid_code_host_path
@@ -17,6 +18,13 @@ from .channels import (
     validate_channel_binding,
     validate_channel_endpoint,
 )
+
+
+class ValidatedPublicationChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str
+    status: ChangeStatus
 
 
 class PublicationCreate(BaseModel):
@@ -39,6 +47,10 @@ class PublicationCreate(BaseModel):
     dedupe_key: str = Field(min_length=1)
     review_origin_key: str | None = Field(default=None, min_length=1, max_length=180)
     route: str | None = None
+    # The route's fixed Slack card channel (ADR 0177 decisions 1 and 2,
+    # #5542), shaped like ``ApprovalRequest.card_channel``. Omitted, the card
+    # is shown on the reply route.
+    card_channel: str | None = None
     base_sha: str
     work_item_request_id: uuid.UUID | None = None
     work_item_runtime_epoch: int | None = Field(default=None, ge=1)
@@ -48,6 +60,9 @@ class PublicationCreate(BaseModel):
     observed_lineage_version: int | None = Field(default=None, ge=1)
     patch_b64: str
     changed_paths: list[str] = Field(max_length=4096)
+    validated_changes: list[ValidatedPublicationChange] | None = Field(
+        default=None, max_length=4096
+    )
     expires_in_seconds: int | None = Field(default=None, ge=1)
     title: str | None = Field(default=None, max_length=256)
     body: str | None = Field(default=None, max_length=65_536)
@@ -98,6 +113,14 @@ class PublicationCreate(BaseModel):
             raise ValueError("publication reply adapter must be a lowercase slug")
         if self.reply_endpoint is not None:
             validate_channel_endpoint(self.reply_endpoint)
+        return self
+
+    @model_validator(mode="after")
+    def _card_channel_needs_route(self) -> "PublicationCreate":
+        # Only a route's fixed resolution target moves the card off the reply
+        # route, so a routeless card target names no policy that put it there.
+        if self.card_channel is not None and not self.route:
+            raise ValueError("publication card_channel requires an approval route")
         return self
 
     @field_validator("changed_paths")
@@ -271,6 +294,7 @@ class PublicationOut(BaseModel):
     lineage_id: uuid.UUID | None
     revision_number: int | None
     expected_prior_head: str | None
+    publication_mode: Literal["base_conflict_merge"] | None = None
     lineage_base_sha: str | None
     lineage_head_sha: str | None
     lineage_state: Literal["open", "merged", "closed"] | None
@@ -336,11 +360,13 @@ class PublicationRevisionVerify(BaseModel):
     commit_sha: str = Field(pattern=_COMMIT_SHA_PATTERN)
     revision_id: uuid.UUID
     expected_parent: str = Field(pattern=_COMMIT_SHA_PATTERN)
+    expected_second_parent: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
 
 
 class PublicationRevisionOut(BaseModel):
     commit_sha: str = Field(pattern=_COMMIT_SHA_PATTERN)
     parent_sha: str = Field(pattern=_COMMIT_SHA_PATTERN)
+    second_parent_sha: str | None = Field(default=None, pattern=_COMMIT_SHA_PATTERN)
 
 
 class PublicationPullRecover(BaseModel):

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from aci_protocol import (
@@ -10,6 +12,7 @@ from aci_protocol import (
     TurnSource,
 )
 from aci_protocol.turn import DEFAULT_IDENTITY
+from curie_channel_gateway.slack.tokens import token_identity
 from curie_telemetry.redact import redact_text
 
 from ..approvals import (
@@ -28,7 +31,6 @@ from ..sandbox.types import (
     RouteChangedError,
     SandboxHandle,
 )
-from ..slack_tokens import token_identity
 from ..workspace import (
     WORKSPACES_DISABLED_REFUSAL,
     WorkspaceSelectionRefused,
@@ -39,7 +41,7 @@ if TYPE_CHECKING:
     from .core import Kernel
 
 from ..ledger_client import LedgerNotDeployed
-from . import clock, constants, failures, log, routing, workspace
+from . import claim, clock, constants, failures, log, routing, workspace
 from .log import logger
 
 
@@ -52,6 +54,7 @@ async def _route_attachment_and_start(
     agent_id: uuid.UUID | None,
     packs: BehaviorPacks | None = None,
     *,
+    record_handoff: Callable[[], None],
     workspace_deployment_id: uuid.UUID | None = None,
     agent_name: str | None = None,
     runner_resources: dict[str, Any] | None = None,
@@ -76,6 +79,17 @@ async def _route_attachment_and_start(
         return max(
             0.0,
             min(constants._ATTACHMENT_HANDOFF_PROBE_TIMEOUT_S, probe_remaining_s - elapsed),
+        )
+
+    async def handoff_readiness(handle: SandboxHandle, budget: float) -> str:
+        watched = await self._markers.watched_turn(handle.claim_name)
+        predecessor_event_id = None
+        if watched is not None:
+            event_id = json.loads(watched)["event_id"]
+            if not await self._markers.is_terminal(event_id):
+                predecessor_event_id = event_id
+        return await self._cold_handoff_readiness(
+            handle, remaining_s=budget, predecessor_event_id=predecessor_event_id
         )
 
     async def settle_shielded(task: asyncio.Task[Any]) -> None:
@@ -145,10 +159,7 @@ async def _route_attachment_and_start(
             probe_budget = current_probe_budget()
             if probe_budget <= 0:
                 raise TimeoutError("attachment handoff probe budget is exhausted")
-            readiness = await self._cold_handoff_readiness(
-                expected_handle,
-                remaining_s=probe_budget,
-            )
+            readiness = await handoff_readiness(expected_handle, probe_budget)
             if readiness != "ready":
                 logger.info(
                     "retained attachment handoff refused for agent=%s "
@@ -208,10 +219,7 @@ async def _route_attachment_and_start(
                     probe_budget = current_probe_budget()
                     if probe_budget <= 0:
                         raise TimeoutError("attachment handoff probe budget is exhausted")
-                    readiness = await self._cold_handoff_readiness(
-                        current_handle,
-                        remaining_s=probe_budget,
-                    )
+                    readiness = await handoff_readiness(current_handle, probe_budget)
                     if readiness != "ready":
                         logger.info(
                             "retained attachment handoff refused for agent=%s "
@@ -235,6 +243,10 @@ async def _route_attachment_and_start(
                         BaseException | None,
                     ]:
                         try:
+                            # @spec HTTP-INVOCATION-EXECUTION-18: fetch/readiness precede authority.
+                            from .identity import check
+
+                            await check(self, "claim_or_resume")
                             return (
                                 await asyncio.to_thread(
                                     self._substrate.handoff,
@@ -281,6 +293,7 @@ async def _route_attachment_and_start(
                         raise handoff_error
                     if handle is None:
                         raise RuntimeError("attachment handoff returned no handle")
+                    record_handoff()
                     prepared_installed = True
                     self._log_claim_latency(thread_key, claim_started)
                     if agent_id is not None:
@@ -293,6 +306,12 @@ async def _route_attachment_and_start(
                             handle=handle,
                             run=self._run_for_event(qevent.event_id),
                             remaining_s=remaining_s,
+                        )
+                        await self._append_thread_attachments(
+                            qevent.event_id, thread_key, agent_id, prepared
+                        )
+                        await claim._watch_turn_before_start(
+                            self, thread_key, handle, qevent.event_id, remaining_s
                         )
                         turn = await self._start_turn_under_hook_control(handle, event, remaining_s)
                     except BaseException:  # noqa: BLE001 - broad catch kept at a failure boundary
@@ -323,6 +342,7 @@ async def _route_attachment_and_start(
                             review_turn=review_turn,
                             workspace_inference=workspace_inference,
                             attachment_fresh_only=True,
+                            prepared_attachments=prepared,
                             approval_resume=self._is_approval_resume(qevent.event_id),
                         )
                     except RouteChangedError:
@@ -360,13 +380,6 @@ async def _route_attachment_and_start(
                     else:
                         prepared_installed = routed.handle is not None
             assert routed is not None
-            if routed.handle is not None and routed.turn is not None:
-                # The files are definitely on the runner that serves this
-                # turn, and the route lock is released: record them (ADR 0205
-                # decision 1). Never before the install, so a refused or
-                # failed claim records nothing; a failure here is logged and
-                # the turn the person is waiting on goes on.
-                await self._append_thread_attachments(qevent, thread_key, agent_id, prepared)
         except BaseException:  # noqa: BLE001 - broad catch kept at a failure boundary
             if routed is not None and routed.turn is not None:
                 self._unregister_run(agent_id, thread_key)
@@ -626,12 +639,12 @@ async def _prepare_boot_thread_set(
 
 async def _append_thread_attachments(
     self: Kernel,
-    qevent: QueuedTurn,
+    event_id: str,
     thread_key: str,
     agent_id: uuid.UUID | None,
-    prepared: Any,
+    prepared: PreparedAttachments | PreparedThreadSet,
 ) -> None:
-    """Record an installed turn's files in the thread's ledger, once.
+    """Record the installed claim's files before opening the turn.
 
     Idempotent at the API per (event, file id), so a redelivered turn records
     nothing twice. Bounded, and never raised: the turn the person is waiting on
@@ -648,16 +661,16 @@ async def _append_thread_attachments(
             await ledger.append(
                 agent_id=str(agent_id),
                 thread_key=thread_key,
-                event_id=qevent.event_id,
+                event_id=event_id,
                 refs=refs,
             )
-    except Exception as exc:  # noqa: BLE001 - the turn is already running
+    except Exception as exc:  # noqa: BLE001 - ordinary attachment delivery can proceed
         _record_ledger_append("failure")
         logger.warning(
             "thread attachment ledger append failed for thread %s event %s; these "
             "files will be missing from later boots: %s",
             thread_key,
-            qevent.event_id,
+            event_id,
             redact_text(failures._exception_reason(exc))[: constants._ESCALATION_DETAIL_MAX],
         )
     else:

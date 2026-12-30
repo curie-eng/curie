@@ -3,8 +3,9 @@
 The suite under ``apps/api/tests/forges/contract`` calls only port methods and
 this harness. Each adapter pair supplies one harness: today the in-memory pair
 in two declarations, the GitHub tracker and code host over the fake in
-``forge_fakes/github.py``, and the Jira Cloud tracker over the fake in
-``forge_fakes/jira.py`` paired with that GitHub code host. Each joins the registry in
+``forge_fakes/github.py``, and the Jira Cloud and Linear trackers over the
+fakes in ``forge_fakes/jira.py`` and ``forge_fakes/linear.py``, each paired
+with that GitHub code host. Each joins the registry in
 ``apps/api/tests/forges/contract/conftest.py`` without editing any vector.
 """
 
@@ -12,7 +13,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import Any, Protocol
 
 import httpx
@@ -29,6 +31,7 @@ from curie_api.forges.github import code_host as github_code_host
 from curie_api.forges.github.code_host import GitHubCodeHost
 from curie_api.forges.github.comments import GitHubMarkedComments, static_token
 from curie_api.forges.github.tracker import GitHubTracker
+from curie_api.forges.linear.comments import LinearMarkedComments
 from curie_api.forges.memory import (
     InMemoryCodeHost,
     InMemoryMarkedComments,
@@ -41,17 +44,26 @@ from curie_api.forges.ports import CodeHost, Tracker
 from curie_api.forges.types import (
     Actor,
     CheckState,
+    EvidenceFile,
     FeedbackKind,
     PullRequest,
     PullRequestRef,
     PullRequestState,
     ReplyTarget,
     RepositoryRef,
+    StoredEvidence,
     TrackerIssueRef,
 )
 
 from forge_fakes import jira as jira_fake
-from forge_fakes.github import CONTRACT_APP_ID, REPO, REPO_ID, GitHubRepositoryFake
+from forge_fakes import linear as linear_fake
+from forge_fakes.github import (
+    CONTRACT_APP_ID,
+    CONTRACT_BOT,
+    REPO,
+    REPO_ID,
+    GitHubRepositoryFake,
+)
 
 
 class AdapterHarness(Protocol):
@@ -114,6 +126,11 @@ class AdapterHarness(Protocol):
     def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
         """Comments posted on ``target``; on a thread, the replies in it."""
 
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        """``actor`` posts a plain comment ``body`` (no mention, no marker) on
+        ``issue`` from outside the port; returns the tracker's comment id as
+        the intake hands it to the answer core (on GitLab the bare note id)."""
+
     def fail_next_page(self, *, after: int = 0) -> None:
         """The listing page read after ``after`` more successful reads fails once.
 
@@ -121,6 +138,18 @@ class AdapterHarness(Protocol):
 
     def write_count(self) -> int:
         """Forge writes made through port calls so far."""
+
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        """Push a commit to ``branch`` whose tree id is ``tree``; returns its sha,
+        or None on a host whose commit read reports no tree."""
+
+    def evidence_ref(self, key: str) -> str | None:
+        """The commit the UI evidence ref named by ``key`` points to, read from
+        outside the port, or None when no such ref exists."""
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        """The bytes an image URL `CodeHost.store_evidence` returned serves, or
+        None when it serves nothing."""
 
 
 async def open_pull(harness: AdapterHarness, branch: str) -> PullRequest:
@@ -159,14 +188,23 @@ class InMemoryHarness:
         self._faults = PageFaults()
         tracker_caps: dict[Operation, Support] = all_supported(TRACKER_OPERATIONS)
         code_caps: dict[Operation, Support] = all_supported(CODE_HOST_OPERATIONS)
+        # Code host account ids map to logins only on GitHub (#5414, ADR 0198).
+        # The member arrives with production; until then the in-memory host has
+        # nothing to refuse and the existing contract stays on today's operations.
+        account_login = getattr(Operation, "ACCOUNT_LOGIN", None)
+        if account_login is not None:
+            code_caps[account_login] = Support.UNSUPPORTED
         if minimal:
             tracker_caps[Operation.LINK_PULL_REQUEST] = Support.NOOP
             tracker_caps[Operation.DEPENDENCIES] = Support.NOOP
             tracker_caps[Operation.GROUP_MEMBERSHIP] = Support.UNSUPPORTED
             code_caps[Operation.RERUN_FAILED] = Support.NOOP
+            code_caps[Operation.CURRENT_INSTALLATION_CREDENTIAL] = Support.UNSUPPORTED
             code_caps[Operation.CI_DIAGNOSTICS] = Support.UNSUPPORTED
             code_caps[Operation.USER_CAN_WRITE] = Support.UNSUPPORTED
             code_caps[Operation.REQUIRED_CHECKS] = Support.UNSUPPORTED
+            code_caps[Operation.STORE_EVIDENCE] = Support.UNSUPPORTED
+            code_caps[Operation.DELETE_EVIDENCE] = Support.UNSUPPORTED
         self._tracker = InMemoryTracker(
             kind=types.MEMORY_TRACKER_ONLY if minimal else types.MEMORY,
             label=LABEL,
@@ -174,7 +212,7 @@ class InMemoryHarness:
             ledger=self._ledger,
             faults=self._faults,
         )
-        self._code_host = InMemoryCodeHost(
+        self._code_host = _ObservedEvidenceCodeHost(
             capabilities=code_caps, ledger=self._ledger, faults=self._faults
         )
         self.tracker: Tracker = self._tracker
@@ -238,6 +276,9 @@ class InMemoryHarness:
         side = self._comments_side(target)
         side.seed_comment(target, author, side.embed(marker, body))
 
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        return self._tracker.comment(issue, actor, body)
+
     def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
         return self._comments_side(target).comments(target)
 
@@ -246,6 +287,45 @@ class InMemoryHarness:
 
     def write_count(self) -> int:
         return self._ledger.writes
+
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        return self._code_host.push(self.repository, branch, tree=tree)
+
+    def evidence_ref(self, key: str) -> str | None:
+        return self._code_host.evidence_commits.get(key)
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        return self._code_host.raw(url)
+
+
+class _ObservedEvidenceCodeHost(InMemoryCodeHost):
+    """The in-memory code host, unchanged, noting which commit each evidence
+    key's ref names after every successful store or delete. The in-memory host
+    keeps no ref the harness can read from outside, so this is its stand-in."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.evidence_commits: dict[str, str] = {}
+
+    async def store_evidence(
+        self,
+        repository: RepositoryRef,
+        *,
+        key: str,
+        files: Sequence[EvidenceFile],
+        message: str,
+        stamp: datetime,
+    ) -> StoredEvidence:
+        stored = await super().store_evidence(
+            repository, key=key, files=files, message=message, stamp=stamp
+        )
+        self.evidence_commits[key] = stored.commit_sha
+        return stored
+
+    async def delete_evidence(self, repository: RepositoryRef, *, key: str) -> bool:
+        deleted = await super().delete_evidence(repository, key=key)
+        self.evidence_commits.pop(key, None)
+        return deleted
 
 
 def _github_user(actor: Actor) -> dict[str, Any]:
@@ -301,6 +381,7 @@ class GitHubHarness:
             label=LABEL,
             mention="curie",
             app_id=str(CONTRACT_APP_ID),
+            own_login=static_token(str(CONTRACT_BOT["login"])),
             page_size=2,
         )
         settings = Settings(github_api_url="https://api.github.com")
@@ -345,6 +426,19 @@ class GitHubHarness:
 
     def set_write_access(self, actor: Actor, allowed: bool) -> None:
         self.fake.permissions[actor.login] = (int(actor.id), "write" if allowed else "read")
+
+    def seed_account(self, account_id: str, login: str, *, payload_id: int | None = None) -> None:
+        """What `GET /user/{account_id}` answers; ``payload_id`` names another
+        account, the mismatch an id check must refuse (#5414).
+
+        Shape: https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
+        """
+
+        self.fake.accounts[account_id] = {
+            "id": int(account_id) if payload_id is None else payload_id,
+            "login": login,
+            "type": "User",
+        }
 
     def feedback_allowlist(self) -> frozenset[str]:
         return frozenset()
@@ -393,6 +487,10 @@ class GitHubHarness:
                 number, user, text, app=False, in_reply_to=int(target.thread_id)
             )
 
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        added = self.fake.add_comment(int(issue.issue_id), _github_user(actor), body, app=False)
+        return str(added["id"])
+
     def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
         if target.thread_id is not None:
             thread = int(target.thread_id)
@@ -410,6 +508,16 @@ class GitHubHarness:
 
     def write_count(self) -> int:
         return self.fake.writes
+
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        return self.fake.push_head(branch, tree=tree)
+
+    def evidence_ref(self, key: str) -> str | None:
+        return self.fake.evidence_ref(key)
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        response = self.fake.handle(httpx.Request("GET", url))
+        return response.content if response.status_code == 200 else None
 
 
 class JiraGitHubHarness:
@@ -440,6 +548,9 @@ class JiraGitHubHarness:
         self.tracker: Tracker = jira_fake.jira_tracker(self.jira, label=LABEL)
         self.code_host: CodeHost = self._github.code_host
         self.repository = self._github.repository
+
+    def seed_account(self, account_id: str, login: str, *, payload_id: int | None = None) -> None:
+        self._github.seed_account(account_id, login, payload_id=payload_id)
 
     def check_key(self, name: str) -> str:
         return self._github.check_key(name)
@@ -498,6 +609,10 @@ class JiraGitHubHarness:
             properties={"curie.factory": {"marker": marker, "body_sha256": digest}},
         )
 
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        # One ADF paragraph of text, no mention node, by the mapped Jira person.
+        return self.jira.add_comment(issue, self.jira.user_for(actor), body)
+
     def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
         if target.issue is None:
             return self._github.comment_bodies(target)
@@ -513,8 +628,144 @@ class JiraGitHubHarness:
     def write_count(self) -> int:
         return self.jira.writes + self._github.write_count()
 
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        return self._github.push_head_with_tree(branch, tree)
 
-def _conforms(harness: InMemoryHarness | GitHubHarness | JiraGitHubHarness) -> AdapterHarness:
+    def evidence_ref(self, key: str) -> str | None:
+        return self._github.evidence_ref(key)
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        return self._github.evidence_raw(url)
+
+
+class LinearGitHubHarness:
+    """The Linear tracker over `linear_fake.LinearFake`, paired with the GitHub
+    code host of `GitHubHarness` (#6111 AC 1 and 5).
+
+    The tracker is built the production way, `build_registry` then
+    ``binding_tracker(...).for_binding``, and reaches the Linear fake over HTTP
+    through ASGI. The fake caps every connection page at two. Start authority is
+    the binding's allowlist of Linear user ids, so write access on this pairing
+    is a place on that allowlist plus write permission on the GitHub fake; the
+    tracker is rebuilt from the changed binding, as a config reload would. A
+    harness actor's Linear user id is its own id, so one actor is the same
+    person on both sides. Issue targets live on Linear; every pull request
+    target is the GitHub harness's.
+    """
+
+    name = "linear-github"
+    base_branch = "main"
+    writer = WRITER
+    outsider = OUTSIDER
+    label = LABEL
+    feedback_kinds = ALL_FEEDBACK_KINDS
+    # The allowlist is never empty; this id names nobody the vectors act as.
+    _PLACEHOLDER = "00000000-0000-4000-8000-0000000000ff"
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._github = GitHubHarness(monkeypatch)
+        self.linear = linear_fake.LinearFake(page_cap=2)
+        for actor in (WRITER, OUTSIDER):
+            self.linear.user_for(actor)
+        self._client = linear_fake.fake_client(self.linear)
+        self._allowed: set[str] = set()
+        self.tracker: Tracker = self._build()
+        self.code_host: CodeHost = self._github.code_host
+        self.repository = self._github.repository
+
+    def _build(self) -> Tracker:
+        accounts = (self._PLACEHOLDER, *sorted(self._allowed))
+        tracker: Tracker = linear_fake.linear_tracker(
+            self.linear, client=self._client, label=LABEL, accounts=accounts
+        )
+        return tracker
+
+    def seed_account(self, account_id: str, login: str, *, payload_id: int | None = None) -> None:
+        self._github.seed_account(account_id, login, payload_id=payload_id)
+
+    def check_key(self, name: str) -> str:
+        return self._github.check_key(name)
+
+    def seed_issue(self, title: str, body: str) -> TrackerIssueRef:
+        return self.linear.ref(self.linear.seed_issue(title, body))
+
+    def issue_link_suffix(self, issue: TrackerIssueRef) -> str:
+        return f"/{linear_fake.URL_KEY}/issue/{issue.display_key}"
+
+    def apply_label(self, issue: TrackerIssueRef, actor: Actor) -> None:
+        self.linear.add_label(issue, LABEL, self.linear.user_for(actor))
+
+    def remove_label(self, issue: TrackerIssueRef, actor: Actor) -> None:
+        self.linear.remove_label(issue, LABEL, self.linear.user_for(actor))
+
+    def set_write_access(self, actor: Actor, allowed: bool) -> None:
+        self.linear.user_for(actor)
+        (self._allowed.add if allowed else self._allowed.discard)(actor.id)
+        self.tracker = self._build()
+        self._github.set_write_access(actor, allowed)
+
+    def feedback_allowlist(self) -> frozenset[str]:
+        return self._github.feedback_allowlist()
+
+    def push_head(self, branch: str) -> str:
+        return self._github.push_head(branch)
+
+    def report_checks(self, sha: str, checks: Mapping[str, CheckState]) -> None:
+        self._github.report_checks(sha, checks)
+
+    def add_review_feedback(
+        self, pull_request: PullRequestRef, author: Actor, body: str, kind: FeedbackKind
+    ) -> None:
+        self._github.add_review_feedback(pull_request, author, body, kind)
+
+    def review_thread(self, pull_request: PullRequestRef) -> str:
+        return self._github.review_thread(pull_request)
+
+    def close_pull_request(self, pull_request: PullRequestRef, *, merged: bool) -> None:
+        self._github.close_pull_request(pull_request, merged=merged)
+
+    def add_foreign_comment(
+        self, target: ReplyTarget, author: Actor, marker: str, body: str
+    ) -> None:
+        if target.issue is None:
+            self._github.add_foreign_comment(target, author, marker, body)
+            return
+        self.linear.add_comment(
+            target.issue, self.linear.user_for(author), LinearMarkedComments.embed(marker, body)
+        )
+
+    def add_comment(self, issue: TrackerIssueRef, actor: Actor, body: str) -> str:
+        return self.linear.add_comment(issue, self.linear.user_for(actor), body)
+
+    def comment_bodies(self, target: ReplyTarget) -> list[tuple[Actor, str]]:
+        if target.issue is None:
+            return self._github.comment_bodies(target)
+        return [
+            (comment.user.actor, comment.body)
+            for comment in self.linear.issue(target.issue).comments
+            if comment.user is not None
+        ]
+
+    def fail_next_page(self, *, after: int = 0) -> None:
+        self.linear.fail_next_page(after=after)
+        self._github.fail_next_page(after=after)
+
+    def write_count(self) -> int:
+        return self.linear.writes + self._github.write_count()
+
+    def push_head_with_tree(self, branch: str, tree: str) -> str | None:
+        return self._github.push_head_with_tree(branch, tree)
+
+    def evidence_ref(self, key: str) -> str | None:
+        return self._github.evidence_ref(key)
+
+    def evidence_raw(self, url: str) -> bytes | None:
+        return self._github.evidence_raw(url)
+
+
+def _conforms(
+    harness: InMemoryHarness | GitHubHarness | JiraGitHubHarness | LinearGitHubHarness,
+) -> AdapterHarness:
     """Type-checked proof that each harness satisfies the protocol."""
 
     return harness

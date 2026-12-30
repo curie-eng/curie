@@ -27,20 +27,21 @@ import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
-import mcp.types as mcp_types
 import pytest
 from aci_protocol import Event
 from aiohttp import web
 from aiohttp.test_utils import TestServer
-from curie_runner import RunnerConfig
-from curie_runner import __main__ as boot
-from curie_runner.__main__ import build_runner
 from curie_runner.approval import APPROVAL_SERVER_NAME
-from curie_runner.mcp_tool_capability import McpToolCapabilityProbe
 from runner_boot_session import initialized_session
+
+if TYPE_CHECKING:
+    import mcp.types as mcp_types
+
+pytestmark = pytest.mark.xdist_independent
+
 
 MEMORY_TOKEN = "mem-tok"
 AGENT_NS = "/agents/A/state/memory"
@@ -403,7 +404,23 @@ def _env(
     return env
 
 
-_PROBE = McpToolCapabilityProbe(complete=True, has_potential_write_tool=False, tool_count=0)
+_PROBE_CACHE: dict[str, Any] = {}
+
+
+def _probe():
+    if "probe" not in _PROBE_CACHE:
+        from curie_runner.mcp_tool_capability import McpToolCapabilityProbe
+
+        _PROBE_CACHE["probe"] = McpToolCapabilityProbe(
+            complete=True, has_potential_write_tool=False, tool_count=0
+        )
+    return _PROBE_CACHE["probe"]
+
+
+def _RunnerConfig():
+    from curie_runner.config import RunnerConfig
+
+    return RunnerConfig
 
 
 class _ScriptedSession:
@@ -420,6 +437,7 @@ class _ScriptedSession:
         return None
 
     async def query(self, _text: str) -> None:
+        import mcp.types as mcp_types
         server = self.options.mcp_servers[APPROVAL_SERVER_NAME]["instance"]
         listing = server.get_request_handler("tools/list")
         assert listing is not None
@@ -447,12 +465,15 @@ class _ScriptedSession:
 
 
 async def _fetch_and_build(
-    config: RunnerConfig,
+    config: Any,
     monkeypatch: pytest.MonkeyPatch,
     *,
     session_class: type = _ScriptedSession,
 ) -> Any:
     """Mirror ``_serve``: the boot fetches feed ``build_runner`` field by name."""
+
+    from curie_runner import __main__ as boot
+    from curie_runner.__main__ import build_runner
 
     monkeypatch.setattr(boot, "ClaudeAgentSession", session_class)
     fetches = await boot._load_boot_fetches(config, True, None)
@@ -460,11 +481,12 @@ async def _fetch_and_build(
     kwargs = {
         f.name: getattr(fetches, f.name) for f in dataclasses.fields(fetches) if f.name in accepted
     }
-    kwargs["mcp_capability"] = _PROBE
+    kwargs["mcp_capability"] = _probe()
     return build_runner(config, fake_model=False, **kwargs)
 
 
 def _published(options: Any) -> set[str]:
+    import mcp.types as mcp_types
     async def listed(instance: Any) -> list[str]:
         entry = instance.get_request_handler("tools/list")
         result = await entry.handler(None, mcp_types.PaginatedRequestParams())
@@ -501,7 +523,7 @@ def _boot_options(
             if not token:
                 env.pop("CURIE_MEMORY_TOKEN", None)
                 monkeypatch.delenv("CURIE_MEMORY_TOKEN", raising=False)
-            config = RunnerConfig.from_env(env)
+            config = _RunnerConfig().from_env(env)
             runner = await _fetch_and_build(config, monkeypatch)
             session = await initialized_session(runner)
             captured["options"] = session.options
@@ -526,7 +548,7 @@ def _run_tools(
 
     async def go() -> None:
         async with TestServer(api.app()) as server:
-            config = RunnerConfig.from_env(_env(monkeypatch, tmp_path, server, extra=extra))
+            config = _RunnerConfig().from_env(_env(monkeypatch, tmp_path, server, extra=extra))
             runner = await _fetch_and_build(config, monkeypatch)
             await runner.start()
             try:
@@ -748,6 +770,7 @@ def test_default_guidance_forbids_claiming_a_save_that_did_not_happen() -> None:
 
 
 def _published_descriptions(options: Any) -> dict[str, str]:
+    import mcp.types as mcp_types
     """The live name and description of every tool the booted ``curie`` server lists."""
 
     async def listed(instance: Any) -> list[tuple[str, str]]:
@@ -837,6 +860,46 @@ def test_save_paragraph_limits_the_remember_call_to_what_the_guidance_allows() -
     assert tied, paragraph
 
 
+# #5801: a standing way of working goes to propose_rule, when it is mounted, so a
+# person accepts it before it applies; a plain fact still goes to memory.
+PROPOSE_RULE_PARAGRAPH = (
+    "When someone states how you should always work from now on and the propose_rule "
+    "tool is available, propose it as a standing rule with propose_rule instead of "
+    "saving it to memory with remember; a person must accept it before it applies. "
+    "A plain fact still goes to memory."
+)
+
+
+def test_default_guidance_sends_a_standing_rule_to_propose_rule() -> None:
+    from curie_runner.memory_facts import DEFAULT_GUIDANCE
+
+    paragraphs = DEFAULT_GUIDANCE.split("\n\n")
+    assert paragraphs.count(PROPOSE_RULE_PARAGRAPH) == 1, DEFAULT_GUIDANCE
+    at = paragraphs.index(PROPOSE_RULE_PARAGRAPH)
+    # After the paragraph that says when to remember, before the tool summary.
+    assert paragraphs[at - 1].startswith("Nothing is kept for later unless"), paragraphs
+    assert paragraphs[at + 1].startswith("Use remember for a new fact"), paragraphs
+
+
+def test_the_propose_rule_paragraph_keeps_the_save_paragraph_unique() -> None:
+    # The new paragraph says "standing rule", never "standing instruction", so the
+    # save paragraph stays the one paragraph that sends instructions to remember.
+    assert "standing instruction" not in PROPOSE_RULE_PARAGRAPH
+    assert "channel memory" in _save_paragraph().lower()
+
+
+def test_boot_guidance_carries_the_propose_rule_paragraph_when_tools_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _options, prompt = _boot_options(monkeypatch, tmp_path, FakeStateApi(), channel=True)
+    assert prompt is not None and PROPOSE_RULE_PARAGRAPH in prompt
+    # Control: with writes off the guidance, and the paragraph, are not shown.
+    _options, off = _boot_options(
+        monkeypatch, tmp_path / "off", FakeStateApi(), channel=True, writes=False
+    )
+    assert off is not None and PROPOSE_RULE_PARAGRAPH not in off
+
+
 # --------------------------------------------------------------------------- #
 # 3. The toolPolicy exemption set
 # --------------------------------------------------------------------------- #
@@ -862,6 +925,10 @@ def test_the_exemption_set_matches_what_a_memory_boot_publishes(
         APPROVAL_TOOL_NAME,
         ISSUE_TOOL_NAME,
         PROGRESS_TOOL_NAME,
+        PROPOSE_RULE_TOOL_NAME,
+        QUESTION_TOOL_NAME,
+        RUN_HANDOFF_TOOL_NAME,
+        SCOPE_TOOL_NAME,
         TURN_PROGRESS_TOOL_NAME,
         platform_tool_names,
     )
@@ -870,13 +937,19 @@ def test_the_exemption_set_matches_what_a_memory_boot_publishes(
     published = _published(options)
     expected = platform_tool_names(state_server_mounted=False, memory_tools_mounted=True)
     # The probe boots with no potential write tool, progress URL or issue reader,
-    # so approval, progress and issue tools are absent; the three memory tools are.
+    # so approval, progress, issue and question tools are
+    # absent, as are propose_rule and propose_repair_scope; the three memory
+    # tools are.
     assert MEMORY_TOOLS <= published
     assert published == expected - {
         PROGRESS_TOOL_NAME,
+        RUN_HANDOFF_TOOL_NAME,
         TURN_PROGRESS_TOOL_NAME,
         APPROVAL_TOOL_NAME,
         ISSUE_TOOL_NAME,
+        QUESTION_TOOL_NAME,
+        PROPOSE_RULE_TOOL_NAME,
+        SCOPE_TOOL_NAME,
     }
 
 
@@ -1047,7 +1120,7 @@ def test_a_fact_remembered_after_a_steer_is_authored_by_the_steering_sender(
     async def go() -> None:
         _SteerSession.steered = anyio.Event()
         async with TestServer(api.app()) as server:
-            config = RunnerConfig.from_env(_env(monkeypatch, tmp_path, server))
+            config = _RunnerConfig().from_env(_env(monkeypatch, tmp_path, server))
             runner = await _fetch_and_build(config, monkeypatch, session_class=_SteerSession)
             await runner.start()
             first = Event(type="message", text="hello", user="UA", ts="1")
@@ -1072,7 +1145,7 @@ def test_a_fact_remembered_after_a_steer_is_authored_by_the_steering_sender(
                             if resp.status == 200:
                                 break
                             assert resp.status == 409, await resp.text()
-                            await anyio.sleep(0.01)
+                            await anyio.sleep(0.002)
 
     anyio.run(go)
     assert len(_SteerSession.results) == 1
@@ -1334,9 +1407,12 @@ def _gated_boot(
             if not token:
                 env.pop("CURIE_MEMORY_TOKEN", None)
                 monkeypatch.delenv("CURIE_MEMORY_TOKEN", raising=False)
-            config = RunnerConfig.from_env(env)
+            config = _RunnerConfig().from_env(env)
+            from curie_runner import __main__ as boot
+            from curie_runner.__main__ import build_runner
+
             monkeypatch.setattr(boot, "ClaudeAgentSession", _ScriptedSession)
-            runner = build_runner(config, fake_model=fake_model, mcp_capability=_PROBE)
+            runner = build_runner(config, fake_model=fake_model, mcp_capability=_probe())
             captured["gate"] = runner._approval_gate
             if not fake_model:
                 captured["options"] = (await initialized_session(runner)).options
@@ -2221,6 +2297,7 @@ class _KeptSession(_ScriptedSession):
 
 
 async def _call_tool(session: _ScriptedSession, live_name: str, arguments: dict[str, Any]) -> Any:
+    import mcp.types as mcp_types
     server = session.options.mcp_servers[APPROVAL_SERVER_NAME]["instance"]
     entry = server.get_request_handler("tools/call")
     assert entry is not None
@@ -2241,7 +2318,7 @@ def test_tool_call_after_the_turn_uses_the_env_token_and_is_refused(
 
     async def go() -> None:
         async with TestServer(api.app()) as server:
-            config = RunnerConfig.from_env(_env(monkeypatch, tmp_path, server))
+            config = _RunnerConfig().from_env(_env(monkeypatch, tmp_path, server))
             runner = await _fetch_and_build(config, monkeypatch, session_class=_KeptSession)
             await runner.start()
             try:
@@ -2279,7 +2356,7 @@ def test_next_turn_without_a_token_writes_with_the_env_token_and_is_refused(
 
     async def go() -> None:
         async with TestServer(api.app()) as server:
-            config = RunnerConfig.from_env(_env(monkeypatch, tmp_path, server))
+            config = _RunnerConfig().from_env(_env(monkeypatch, tmp_path, server))
             runner = await _fetch_and_build(config, monkeypatch, session_class=_KeptSession)
             await runner.start()
             try:

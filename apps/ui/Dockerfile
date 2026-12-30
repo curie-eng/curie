@@ -11,7 +11,7 @@
 # apps/ui/Dockerfile.dockerignore (BuildKit honors <dockerfile>.dockerignore over
 # the context-root one) trims the root context to the UI plus that vector. The
 # API types (src/api/generated.ts) are committed; nothing is generated here.
-FROM node:22.23.4-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS build
+FROM node:22.23.5-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS build
 WORKDIR /app
 # Pin pnpm explicitly: package.json has no packageManager field, so corepack
 # would otherwise pull whatever pnpm is latest. pnpm 10+ turns a dependency with
@@ -24,15 +24,21 @@ RUN corepack enable && corepack prepare pnpm@9.15.9 --activate
 COPY apps/ui/package.json apps/ui/pnpm-lock.yaml ./apps/ui/
 WORKDIR /app/apps/ui
 RUN pnpm install --frozen-lockfile
-# The shared wording vector, then the UI sources. Both land at their
-# repo-relative paths so `../../tests/...` resolves from apps/ui.
+# The shared wording and enrollment token vectors, then the UI sources. All
+# land at their repo-relative paths so `../../tests/...` resolves from apps/ui.
 WORKDIR /app
 COPY tests/vectors/user-action-wording.json ./tests/vectors/user-action-wording.json
+COPY tests/vectors/personal-enrollment-token.json ./tests/vectors/personal-enrollment-token.json
 COPY apps/ui ./apps/ui
 WORKDIR /app/apps/ui
 RUN pnpm build
 
-FROM nginxinc/nginx-unprivileged:1.27.5-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
+FROM nginxinc/nginx-unprivileged:1.31.7-alpine3.24@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e
+# The pinned base still ships a brotli-libs build with a fixed Critical in the Alpine
+# repo; take the patched package until a base tag carries it, then drop this step.
+USER root
+RUN apk upgrade --no-cache brotli-libs
+USER 101
 # Only CURIE_API_TARGET is substituted; nginx's own $vars are left intact.
 ENV CURIE_API_TARGET=http://curie-api:8000 \
     NGINX_ENVSUBST_FILTER=CURIE_API_TARGET
@@ -69,9 +75,39 @@ server {
         access_log off;
         error_log /dev/null;
         add_header Cache-Control "private, no-store" always;
-        add_header Referrer-Policy "no-referrer" always;
+        # no-referrer makes the confirm POST send Origin null. strict-origin
+        # keeps that Origin and still omits the token path from Referer.
+        add_header Referrer-Policy "strict-origin" always;
+        proxy_hide_header Referrer-Policy;
         gzip off;
         proxy_pass ${CURIE_API_TARGET}/identity/connect/;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    # The POST is an exact match. The callback keeps the trailing slash so a
+    # sibling path such as /api/identity/me/github-link-extra stays on the
+    # normal /api/ location and is logged.
+    location = /api/identity/me/github-link {
+        access_log off;
+        error_log /dev/null;
+        add_header Cache-Control "private, no-store" always;
+        add_header Referrer-Policy "no-referrer" always;
+        gzip off;
+        proxy_pass ${CURIE_API_TARGET}/identity/me/github-link;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+    location ^~ /api/identity/me/github-link/ {
+        access_log off;
+        error_log /dev/null;
+        add_header Cache-Control "private, no-store" always;
+        add_header Referrer-Policy "no-referrer" always;
+        gzip off;
+        proxy_pass ${CURIE_API_TARGET}/identity/me/github-link/;
         proxy_set_header Host $http_host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;

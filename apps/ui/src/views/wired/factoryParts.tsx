@@ -87,3 +87,11 @@ export function ExtLink({ href, children, style }: { href: string; children: Rea
     </a>
   );
 }
+
+// Where an item came from (#6202): text carries the meaning, color is secondary.
+// `unknown` shows nothing.
+export function OriginChip({ item }: { item: Pick<WorkItemOutcome, "origin" | "requester"> }) {
+  if (item.origin === "ci_signal") return <Chip>CI</Chip>;
+  if (item.origin === "selected") return <Chip>{item.requester ? `labelled · ${item.requester}` : "labelled"}</Chip>;
+  return null;
+}

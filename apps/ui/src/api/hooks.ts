@@ -1,9 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import {
-  getTrace,
   listTraces,
   getMetricsSummary,
-  getMetricSeries,
   getAgents,
   getCost,
   getEvalMatrix,
@@ -13,11 +11,7 @@ import {
   getVersionFiles,
   ApiError,
   type RawTrace,
-  type TraceTree,
   type MetricsSummary,
-  type MetricSeries,
-  type MetricKey,
-  type Granularity,
   type MetricFilter,
   type AgentOut,
   type CostReport,
@@ -30,24 +24,42 @@ import {
 interface Async<T> {
   data: T | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
 }
+
+const EMPTY_VERSIONS: VersionOut[] = [];
+const EMPTY_DEPLOYMENTS: DeploymentOut[] = [];
 
 // Shared mapping from a react-query result to the legacy Async<T> shape.
 // `gate` is the hook's enable predicate: loading must read false whenever the
 // hook is gated off, matching the pre-react-query hooks (which seeded
 // `loading: enabled` / `loading: !!id` and never flipped it on while disabled).
-// react-query keeps status "pending" for a disabled query, so we AND it with
-// the gate rather than surfacing isPending directly. Errors keep the exact
-// `String(e)` stringification the old catch handlers used, and data defaults to
-// null (never undefined).
+// Distinguish initial load (`loading`, when no cached data is present yet) from
+// background refreshes (`refreshing`, when cached data is already shown) so
+// stale refetches do not tear down mounted views with a "Loading…" flash.
+// Errors keep the exact `String(e)` stringification the old catch handlers
+// used, and data defaults to null (never undefined).
+function queryLoadingState(
+  gate: boolean,
+  query: { data: unknown; isPending: boolean; isFetching: boolean },
+): { loading: boolean; refreshing: boolean } {
+  const hasData = query.data !== undefined;
+  return {
+    loading: gate && (query.isPending || (query.isFetching && !hasData)),
+    refreshing: gate && hasData && query.isFetching,
+  };
+}
+
 function asyncFrom<T>(
   gate: boolean,
   query: { data: T | undefined; error: unknown; isPending: boolean; isFetching: boolean },
 ): Async<T> {
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     data: query.data ?? null,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
   };
 }
@@ -69,21 +81,6 @@ export function useMetricsSummary(enabled: boolean, filter: MetricFilter): Async
     queryKey: ["metricsSummary", filter],
     enabled,
     queryFn: () => getMetricsSummary(filter),
-  });
-  return asyncFrom(enabled, query);
-}
-
-// Fetch one metric as a time series for the chart.
-export function useMetricSeries(
-  enabled: boolean,
-  metric: MetricKey,
-  granularity: Granularity,
-  filter: MetricFilter,
-): Async<MetricSeries> {
-  const query = useQuery({
-    queryKey: ["metricSeries", metric, granularity, filter],
-    enabled,
-    queryFn: () => getMetricSeries(metric, granularity, filter),
   });
   return asyncFrom(enabled, query);
 }
@@ -123,46 +120,13 @@ export function useEvalMatrix(suite: string, versions = 5): Async<EvalMatrix> {
 }
 
 // Fetch the per-agent cost report (total + daily points).
-export function useCost(agentId: string | null): Async<CostReport> {
+export function useCost(agentId: string | null, range: { start?: string; end?: string } = {}): Async<CostReport> & { refetch: () => void } {
   const query = useQuery({
-    queryKey: ["cost", agentId],
+    queryKey: ["cost", agentId, range.start ?? null, range.end ?? null],
     enabled: !!agentId,
-    queryFn: () => getCost(agentId!),
+    queryFn: () => getCost(agentId!, range),
   });
-  return asyncFrom(!!agentId, query);
-}
-
-interface TraceAsync extends Async<TraceTree> {
-  // True when the trace exists in the list but has no observations recorded yet
-  // (API 404 "trace has no observations yet"). A legitimate empty state, not an
-  // error — the caller renders an honest empty view rather than error styling.
-  notFound: boolean;
-}
-
-// Fetch a single reconstructed trace tree by id.
-export function useTrace(traceId: string | null): TraceAsync {
-  const gate = !!traceId;
-  // A 404 is resolved (not thrown) into a sentinel so it surfaces as
-  // notFound=true with error===null, exactly as the old catch handler did.
-  const query = useQuery({
-    queryKey: ["trace", traceId],
-    enabled: gate,
-    queryFn: async (): Promise<{ data: TraceTree | null; notFound: boolean }> => {
-      try {
-        const data = await getTrace(traceId!);
-        return { data, notFound: false };
-      } catch (e) {
-        if (e instanceof ApiError && e.status === 404) return { data: null, notFound: true };
-        throw e;
-      }
-    },
-  });
-  return {
-    data: query.data?.data ?? null,
-    loading: gate && (query.isPending || query.isFetching),
-    error: query.error ? String(query.error) : null,
-    notFound: query.data?.notFound ?? false,
-  };
+  return { ...asyncFrom(!!agentId, query), refetch: query.refetch };
 }
 
 // ---- FX2: agent detail — versions + active version + bundle files ----
@@ -174,6 +138,7 @@ export interface AgentVersionsData {
   // active deployment's version, else the most recently created version.
   activeVersionId: string | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   reload: () => void;
 }
@@ -200,8 +165,8 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
   const gate = !!agentId;
   // Keep the two-call Promise.all semantics in a single query so both lists
   // resolve together; reload() maps to refetch(), which re-runs the pair while
-  // the previously fetched lists stay visible (loading flips true via isFetching
-  // during the refetch, as it did when the old reloadKey re-ran the effect).
+  // the previously fetched lists stay visible (`refreshing` flips true without
+  // tearing down the table via `loading`).
   const query = useQuery({
     queryKey: ["agentVersions", agentId],
     enabled: gate,
@@ -210,14 +175,16 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
       return { versions, deployments };
     },
   });
-  const versions = query.data?.versions ?? [];
-  const deployments = query.data?.deployments ?? [];
+  const versions = query.data?.versions ?? EMPTY_VERSIONS;
+  const deployments = query.data?.deployments ?? EMPTY_DEPLOYMENTS;
   const activeVersionId = pickActiveVersion(versions, deployments);
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     versions,
     deployments,
     activeVersionId,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
     reload: () => {
       void query.refetch();
@@ -228,6 +195,7 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
 export interface VersionFilesData {
   files: BundleFile[] | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   // True on a 404: the version has no bundle stored yet (honest empty state).
   noBundle: boolean;
@@ -251,9 +219,11 @@ export function useVersionFiles(agentId: string | null, versionId: string | null
       }
     },
   });
+  const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     files: query.data?.files ?? null,
-    loading: gate && (query.isPending || query.isFetching),
+    loading,
+    refreshing,
     error: query.error ? String(query.error) : null,
     noBundle: query.data?.noBundle ?? false,
   };

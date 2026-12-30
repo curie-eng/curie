@@ -175,6 +175,65 @@ def test_replay_selects_interleaved_lanes_and_assistant_ordinals(tmp_path: Path)
         script.close()
 
 
+def _unavailable_git_status(recorded_key: str) -> str:
+    """The same user text with the gitStatus snapshot claude-agent-sdk 0.2.188 sends.
+
+    The bundled CLI still prepends the automatic context reminder, but the
+    snapshot is no longer the ``(clean)`` status recorded under 0.2.177.
+    """
+
+    text = recorded_key.replace("Status:\n(clean)", "Status:\n(unavailable)", 1)
+    text = text.replace(
+        "Current branch: HEAD",
+        "Current branch: curie/publication-" + "ab" * 16,
+        1,
+    )
+    text = text.replace(
+        "Recent commits:\n\n\n",
+        "Recent commits:\n" + "c" * 40 + " init\n\n",
+        1,
+    )
+    assert text != recorded_key
+    return text
+
+
+def test_replay_matches_a_recorded_lane_when_only_the_git_status_snapshot_changes() -> None:
+    """A request matches when its first user text differs only by CLI git status.
+
+    The committed transcripts store the reminder with ``Status: (clean)``.
+    A current CLI request carries ``Status: (unavailable)``, another branch,
+    and a recent commit. That snapshot is not the user's message. A different
+    sentence in the user text is still unexpected.
+    """
+
+    exchanges = json.loads((ROOT / "transcripts" / "unitconv-issue.json").read_text())["exchanges"]
+    exchange = next(
+        item
+        for item in exchanges
+        if "# gitStatus" in item["lane_key"] and "You are the plan reviewer" in item["lane_key"]
+    )
+    live = _unavailable_git_status(exchange["lane_key"])
+    script = ms.ModelScript(ROOT / "transcripts" / "unitconv-issue.json")
+    script.start()
+    try:
+        status, body, _ = _post(script.base_url, _request("A different system prompt.", live))
+        assert status == 200, body[:500]
+        assert json.loads(body) == exchange["message"]
+        changed = live.replace("You are the plan reviewer", "You are the plan spectator", 1)
+        assert changed != live
+        status, rejected, _ = _post(
+            script.base_url, _request("A different system prompt.", changed)
+        )
+        assert status == 422
+        assert json.loads(rejected)["error"]["type"] == "unexpected_request"
+    finally:
+        if script._thread.is_alive():
+            script._server.shutdown()
+            script._thread.join(timeout=5)
+        script._server.server_close()
+        script._closed = True
+
+
 @pytest.mark.parametrize(
     ("user", "ordinal"), [("a different first user message", 0), ("plan the change", 1)]
 )
@@ -552,7 +611,7 @@ def test_factory_transcript_replays_the_actual_scheduled_sender_frame() -> None:
     )
     lane = ms.scrub(prompt)
     exchanges = [item for item in ms.load_transcript(path) if item["lane_key"] == lane]
-    assert [item["ordinal"] for item in exchanges] == list(range(18))
+    assert [item["ordinal"] for item in exchanges] == list(range(19))
     script = ms.ModelScript(path)
     script.start()
     try:
@@ -586,3 +645,143 @@ def test_factory_transcript_rejects_a_different_sender_lane(prompt: str) -> None
     finally:
         with pytest.raises(ms.UnexpectedRequest):
             script.close()
+
+
+def _provider(message: dict[str, Any]) -> ThreadingHTTPServer:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:  # noqa: N802
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            payload = json.dumps(message).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def test_capture_dir_writes_one_numbered_file_per_request(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.json"
+    ms.dump_transcript(path, [_exchange("work https://h.example/o/r/issues/42", "Plan")])
+    capture = tmp_path / "capture"
+    script = ms.ModelScript(path, capture_dir=capture)
+    script.start()
+    try:
+        payload = _request("Factory system text.", "work https://h.example/o/r/issues/42")
+        payload["tools"] = [{"name": "Bash"}, {"name": "Edit"}]
+        assert _post(script.base_url, payload)[0] == 200
+        assert _post(script.base_url, payload)[0] == 422
+    finally:
+        script._server.shutdown()
+        script._server.server_close()
+    files = sorted(capture.glob("*.json"))
+    assert [f.name for f in files] == ["000001.json", "000002.json"]
+    first = json.loads(files[0].read_text())
+    assert first == {
+        "sequence": 1,
+        "lane_key": ms.scrub("work https://h.example/o/r/issues/42"),
+        "ordinal": 0,
+        "issue": 42,
+        "system": "Factory system text.",
+        "tools": ["Bash", "Edit"],
+    }
+
+
+def test_capture_dir_uses_the_supplied_issue_reader(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.json"
+    ms.dump_transcript(path, [])
+    capture = tmp_path / "capture"
+    script = ms.ModelScript(path, capture_dir=capture, issue_of=lambda _request: 7)
+    script.start()
+    try:
+        _post(script.base_url, _request("s", "no issue here"))
+    finally:
+        script._server.shutdown()
+        script._server.server_close()
+    assert json.loads((capture / "000001.json").read_text())["issue"] == 7
+
+
+def test_no_capture_dir_writes_nothing(tmp_path: Path) -> None:
+    path = tmp_path / "transcript.json"
+    ms.dump_transcript(path, [])
+    script = ms.ModelScript(path)
+    script.start()
+    try:
+        _post(script.base_url, _request("s", "x"))
+    finally:
+        script._server.shutdown()
+        script._server.server_close()
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_record_tags_align_with_appended_exchanges_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURIE_FACTORY_RECORD_KEY", "example-provider-key")
+    provider = _provider(_message("Edit", "recorded"))
+    recorder = ms.ModelScript(
+        tmp_path / "recorded.json",
+        record=True,
+        upstream=f"http://127.0.0.1:{provider.server_address[1]}",
+        tag=lambda request: request["messages"][0]["content"].split()[-1],
+    )
+    recorder.start()
+    try:
+        for name in ("x", "y", "x"):
+            assert _post(recorder.base_url, _request("s", f"work {name}"))[0] == 200
+    finally:
+        recorder.close()
+        provider.shutdown()
+        provider.server_close()
+    assert recorder.recorded_tags == ["x", "y", "x"]
+    assert len(recorder._exchanges) == len(recorder.recorded_tags)
+
+
+def test_record_without_tag_keeps_tags_empty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURIE_FACTORY_RECORD_KEY", "example-provider-key")
+    provider = _provider(_message("Edit", "recorded"))
+    recorder = ms.ModelScript(
+        tmp_path / "recorded.json",
+        record=True,
+        upstream=f"http://127.0.0.1:{provider.server_address[1]}",
+    )
+    recorder.start()
+    try:
+        assert _post(recorder.base_url, _request("s", "work"))[0] == 200
+    finally:
+        recorder.close()
+        provider.shutdown()
+        provider.server_close()
+    assert recorder.recorded_tags == []
+
+
+@pytest.mark.parametrize("command", ["serve", "record"])
+def test_capture_dir_flag_reaches_the_script(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str
+) -> None:
+    monkeypatch.setenv("CURIE_FACTORY_RECORD_KEY", "example-provider-key")
+    seen: dict[str, Any] = {}
+
+    class Stop(Exception):
+        pass
+
+    def fake(*_args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(ms, "ModelScript", fake)
+    flag = "--transcript" if command == "serve" else "--output"
+    with pytest.raises(Stop):
+        ms.main([command, flag, str(tmp_path / "t.json"), "--capture-dir", str(tmp_path / "c")])
+    assert seen["capture_dir"] == tmp_path / "c"
+    with pytest.raises(Stop):
+        ms.main([command, flag, str(tmp_path / "t.json")])
+    assert seen["capture_dir"] is None

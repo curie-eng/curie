@@ -24,6 +24,7 @@ from .errors import Unavailable
 GITHUB = "github"
 GITLAB = "gitlab"
 JIRA_CLOUD = "jira_cloud"
+LINEAR = "linear"
 BITBUCKET_CLOUD = "bitbucket_cloud"
 BITBUCKET_DC = "bitbucket_dc"
 # The in-memory adapters in `curie_api.forges.memory`. `MEMORY` is a native
@@ -81,6 +82,7 @@ class RepositoryRef:
     # Filled by `resolve_repository`; None when the reference was built from
     # stored facts without a read. Never part of identity.
     default_branch: str | None = field(default=None, compare=False)
+    is_public: bool = field(default=False, compare=False)
 
     def __post_init__(self) -> None:
         _require_text(
@@ -101,6 +103,23 @@ class Actor:
 
     def __post_init__(self) -> None:
         _require_text("Actor", id=self.id, login=self.login)
+
+
+@dataclass(frozen=True)
+class TrackerComment:
+    """Comment content and provenance read by a tracker, before facts authorization."""
+
+    id: int
+    issue: TrackerIssueRef
+    body: str
+    actor: Actor | None
+    via_app: bool
+    updated_at: datetime | None
+    # When the tracker says the comment was written, and, when it names no
+    # eligible person, the tracker's reason (``actor_bot``, ``actor_own_app``
+    # or ``actor_unverifiable``); trackers that cannot say leave them None.
+    created_at: datetime | None = None
+    actor_refusal: str | None = None
 
 
 class PullRequestState(enum.StrEnum):
@@ -138,6 +157,11 @@ class PullRequest:
     # when the payload carried no usable time. A metadata-only revision records
     # it so CI freshness is judged after the edit.
     updated_at: datetime | None = None
+    # Label names currently on the pull request, when the code host reports
+    # them; empty when it does not or none are set (#6416 label reconcile).
+    labels: tuple[str, ...] = ()
+    # GitHub binds a lineage to the node ID as well as the repository and number.
+    node_id: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -217,6 +241,9 @@ class Commit:
     sha: str
     parents: tuple[str, ...]
     message: str
+    # The commit's tree id. Only the GitHub `read_commit` fills it; every
+    # other adapter, and a GitHub payload without one, leaves it None.
+    tree: str | None = None
 
 
 ReplyKind = Literal["issue", "pull_request", "review_thread"]
@@ -554,14 +581,18 @@ class Disposition(enum.StrEnum):
     ADMIT = "admit"
     CANCEL = "cancel"
     MENTION = "mention"
+    ANSWER = "answer"
 
 
 @dataclass(frozen=True)
 class MarkedNotice:
-    """One marking on a tracker issue: a label applied or removed, or a mention.
+    """One marking on a tracker issue: a label applied or removed, a mention,
+    or an answer (a person's comment on an issue with a factory question,
+    mention or not; never an admission or a cancellation).
 
     ``event_id`` is the tracker's immutable id for the event (a GitHub timeline
-    event id, a webhook delivery id, or a comment id for a mention). ``cursor``
+    event id, a webhook delivery id, or a comment id for a mention or an
+    answer; GitLab namespaces a note as ``note:<id>``). ``cursor``
     is the opaque poll position just after this notice. ``occurred_at`` is when
     the tracker says the event happened, or None when it reported no usable
     time; admission treats None as unknown and decides fail-closed (#4629).
@@ -577,16 +608,34 @@ class MarkedNotice:
 
 
 @dataclass(frozen=True)
+class SourceContent:
+    """An issue's own title and description, as the tracker stores them now
+    (ADR 0277 decision 4, #5586).
+
+    Never comments, labels or rendered markdown: a new comment, including the
+    factory's own status and result comments, leaves it unchanged. A tracker
+    whose description is structured (Jira's document format) carries its
+    canonical JSON text in ``body``.
+    """
+
+    title: str
+    body: str
+
+
+@dataclass(frozen=True)
 class TicketLabels:
     """An issue's current label names and component names (#4358 decision 4).
 
     Admission reads ``labels`` for the ``base:`` and ``repo:`` labels and label
     conflicts, and ``components`` for a binding's component map (ADR 0197
     identity 3). A tracker without components reports none.
+    ``verified_open_issue`` is true only when the same read confirms this is
+    the requested open issue. None means the tracker does not report that fact.
     """
 
     labels: frozenset[str]
     components: frozenset[str] = frozenset()
+    verified_open_issue: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -623,12 +672,37 @@ class FeedbackPage:
 
 
 @dataclass(frozen=True)
+class EvidenceFile:
+    """One file `CodeHost.store_evidence` hosts: a relative path, its bytes and
+    their lowercase hex sha256. The bytes never appear in a repr."""
+
+    path: str
+    content: bytes = field(repr=False)
+    sha256: str
+
+
+@dataclass(frozen=True)
+class StoredEvidence:
+    """Where `CodeHost.store_evidence` put the files: the ref it created or
+    moved, the commit it names, and each file path's image URL at that commit."""
+
+    ref: str
+    commit_sha: str
+    urls: Mapping[str, str]
+
+
+@dataclass(frozen=True)
 class MarkedComment:
-    """A status comment the adapter's own identity wrote, carrying a marker."""
+    """A status comment the adapter's own identity wrote, carrying a marker.
+
+    ``created_at`` is the comment's creation time on the tracker's own clock,
+    when the tracker reported it; never part of equality.
+    """
 
     id: str
     target: ReplyTarget
     body: str
+    created_at: datetime | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)

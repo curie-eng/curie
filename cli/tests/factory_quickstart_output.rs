@@ -94,7 +94,7 @@ fn candidate_runner_registry() -> OciRegistryStub {
 
 // The driver answers explicit external commands and rejects unknown ones.
 // State lives inside the owned temporary fixture, never in a real cluster.
-const TOOL_DRIVER: &str = r#"#!/usr/bin/python3
+const TOOL_DRIVER: &str = r#"#!/usr/bin/env python3
 import base64, json, os, re, sys, time
 from pathlib import Path
 root = Path(os.environ['QUICKSTART_FIXTURE'])
@@ -184,13 +184,16 @@ if tool == 'helm':
             (root / 'app.pem').unlink(missing_ok=True)
         if not values_file.exists():
             print('Error: release: not found', file=sys.stderr); sys.exit(1)
-        print(values_file.read_text()); sys.exit(0)
+        computed = json.loads(values_file.read_text())
+        if '--all' in args:
+            computed.setdefault('agentSandbox', {})['deploy'] = False
+        emit(computed)
     if args[:2] == ['get','hooks']: sys.exit(0)
     if args[:2] == ['get','metadata']: emit({'appVersion':os.environ['QUICKSTART_VERSION'],'version':os.environ['QUICKSTART_VERSION'],'chart':'curie-'+os.environ['QUICKSTART_VERSION']})
     if args[:2] == ['get','manifest']: emit(deployment)
     if args[0] == 'history':
         if history_file.exists(): emit(json.loads(history_file.read_text()))
-        emit([{'revision':1,'status':os.environ.get('QUICKSTART_REVISION_STATUS','deployed')}])
+        emit([{'revision':1,'status':'deployed' if (root / 'installed').exists() and (root / 'installed').read_text() == str(os.getppid()) else os.environ.get('QUICKSTART_REVISION_STATUS','deployed')}])
     if args[0] == 'status': emit({'version':1,'info':{'status':'deployed'},'hooks':[]})
     if args[:2] == ['show','chart']: print('name: curie\nversion: '+os.environ['QUICKSTART_VERSION']+'\nappVersion: '+os.environ['QUICKSTART_VERSION']); sys.exit(0)
     if args[0] == 'template':
@@ -231,6 +234,7 @@ if tool == 'helm':
             time.sleep(10)
             print('Error: pods "fixture" is forbidden: RuntimeClass "gvisor" not found', file=sys.stderr); sys.exit(1)
         record_upgrade(args)
+        (root / 'installed').write_text(str(os.getppid()))
         print('Release accepted'); sys.exit(0)
     if args[0] == 'uninstall': sys.exit(0)
 if tool == 'kubectl':
@@ -445,6 +449,10 @@ impl Fixture {
     }
 
     fn with_bot_lookup(account_left: f64, bot_status: u16, bot_body: &'static str) -> Self {
+        Self::open(account_left, bot_status, bot_body)
+    }
+
+    fn open(account_left: f64, bot_status: u16, bot_body: &'static str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("bin")).unwrap();
         for tool in ["helm", "kubectl", "kind", "docker"] {
@@ -452,7 +460,7 @@ impl Fixture {
             fs::write(&path, TOOL_DRIVER).unwrap();
             fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
         }
-        fs::write(dir.path().join("kubeconfig"), "apiVersion: v1\nkind: Config\ncurrent-context: \"\"\ncontexts:\n  - name: kind-curie-factory\n    context:\n      cluster: fixture\n  - name: acme-cluster\n    context:\n      cluster: fixture\n").unwrap();
+        fs::write(dir.path().join("kubeconfig"), "apiVersion: v1\nkind: Config\ncurrent-context: \"\"\ncontexts:\n  - name: kind-curie-factory\n    context:\n      cluster: fixture\n  - name: scratch-cluster\n    context:\n      cluster: fixture\n").unwrap();
         let output = Command::new("openssl")
             .args(["genrsa", "2048"])
             .output()
@@ -558,38 +566,50 @@ impl Fixture {
 
     fn command(&self, second: bool, extra: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_curie"));
-        cmd.args(["factory", "quickstart", "--repo", "acme/widgets", "--chart"])
-            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
-            .args(extra)
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", self.dir.path().join("bin").display()),
-            )
-            .env("QUICKSTART_FIXTURE", self.dir.path())
-            .env("QUICKSTART_VERSION", env!("CARGO_PKG_VERSION"))
-            .env("KUBECONFIG", self.dir.path().join("kubeconfig"))
-            .env("HOME", self.dir.path())
-            .env_remove("XDG_CACHE_HOME")
-            .env("TMPDIR", self.dir.path())
-            .env("CURIE_CREDENTIALS", "sk-or-fixture")
-            .env("CURIE_GITHUB_API_URL", &self.github.base_url)
-            .env("CURIE_OPENROUTER_API_URL", &self.openrouter.base_url)
-            .env("CURIE_API_URL", &self.platform.base_url)
-            .env("CURIE_API_KEY", "fixture-key")
-            .env_remove(curie::factory_intake::WEBHOOK_SECRET_ENV)
-            .env("CURIE_TEST_ARTIFACT_CHANNEL", "release")
-            .env(
-                "CURIE_TEST_SRE_BOT_REGISTRY_ENDPOINT",
-                &self.registry.base_url,
-            )
-            .env_remove("CI")
-            .env_remove("NO_COLOR")
-            .env_remove("CLICOLOR_FORCE")
-            .env("TERM", "xterm")
-            .env("LANG", "C.UTF-8");
+        cmd.args([
+            "factory",
+            "quickstart",
+            "--repo",
+            "acme/widgets",
+            "--cluster-provider",
+            "kind",
+            "--chart",
+        ])
+        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
+        .args(extra)
+        .env(
+            "PATH",
+            crate::support::executable::isolated_fixture_path(&self.dir.path().join("bin")),
+        )
+        .env("QUICKSTART_FIXTURE", self.dir.path())
+        .env("QUICKSTART_VERSION", env!("CARGO_PKG_VERSION"))
+        .env("KUBECONFIG", self.dir.path().join("kubeconfig"))
+        .env("HOME", self.dir.path())
+        .env_remove("XDG_CACHE_HOME")
+        .env("TMPDIR", self.dir.path())
+        .env("CURIE_CREDENTIALS", "sk-or-fixture")
+        .env_remove("CURIE_MODEL_BASE_URL")
+        .env("CURIE_GITHUB_API_URL", &self.github.base_url)
+        .env("CURIE_OPENROUTER_API_URL", &self.openrouter.base_url)
+        .env("CURIE_API_URL", &self.platform.base_url)
+        .env("CURIE_API_KEY", "fixture-key")
+        .env_remove(curie::factory_intake::WEBHOOK_SECRET_ENV)
+        .env("CURIE_TEST_ARTIFACT_CHANNEL", "release")
+        .env(
+            "CURIE_TEST_SRE_BOT_REGISTRY_ENDPOINT",
+            &self.registry.base_url,
+        )
+        .env_remove("CI")
+        .env_remove("NO_COLOR")
+        .env_remove("CLICOLOR_FORCE")
+        .env("TERM", "xterm")
+        .env("LANG", "C.UTF-8");
         if second {
             cmd.args(["--app-id", "1234567", "--private-key-file"])
                 .arg(self.dir.path().join("app.pem"));
+            if !extra.contains(&"--context") && !extra.contains(&"--dry-run") {
+                cmd.args(["--context", "kind-curie-factory"]);
+            }
         }
         cmd
     }
@@ -643,11 +663,20 @@ impl Fixture {
         );
         let start = Instant::now();
         let mut bytes = Vec::new();
+        let mut confirmed = false;
         loop {
             let mut buf = [0u8; 4096];
             match primary.read(&mut buf) {
                 Ok(0) => break,
-                Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                Ok(n) => {
+                    bytes.extend_from_slice(&buf[..n]);
+                    if !confirmed && String::from_utf8_lossy(&bytes).contains("[y/N]") {
+                        use std::io::Write;
+                        primary.write_all(b"y\n").unwrap();
+                        let _ = primary.flush();
+                        confirmed = true;
+                    }
+                }
                 Err(err)
                     if err.kind() == std::io::ErrorKind::WouldBlock
                         || err.raw_os_error() == Some(libc::EIO) =>
@@ -790,7 +819,7 @@ fn candidate_missing_images_refuse_before_helm_kubectl_and_github_including_dry_
     for dry_run in [false, true] {
         let mut fixture = Fixture::new();
         fixture.registry = candidate_registry(&["mail-adapter", "runner"]);
-        let mut extra = vec!["--candidate", CANDIDATE, "--context", "acme-cluster"];
+        let mut extra = vec!["--candidate", CANDIDATE, "--context", "scratch-cluster"];
         if dry_run {
             extra.push("--dry-run");
         }
@@ -828,7 +857,7 @@ fn candidate_missing_tag_on_release_build_precedes_an_uncached_default_chart() {
     fs::remove_dir_all(&chart_cache).unwrap();
     let original = fixture.command(
         true,
-        &["--candidate", CANDIDATE, "--context", "acme-cluster"],
+        &["--candidate", CANDIDATE, "--context", "scratch-cluster"],
     );
     let mut command = Command::new(original.get_program());
     let mut args = original.get_args();
@@ -890,7 +919,7 @@ fn candidate_source_build_installs_and_records_the_resolved_runner_lock() {
                 "--candidate",
                 CANDIDATE,
                 "--context",
-                "acme-cluster",
+                "scratch-cluster",
                 "--json",
             ],
         )
@@ -998,7 +1027,7 @@ fn candidate_rerun_skips_matching_tags_with_explicit_empty_or_resolved_runner_di
                 "--candidate",
                 CANDIDATE,
                 "--context",
-                "acme-cluster",
+                "scratch-cluster",
                 "--color",
                 "never",
             ],
@@ -1062,7 +1091,7 @@ fn candidate_rerun_installs_when_a_tag_or_effective_digest_differs() {
                 "--candidate",
                 CANDIDATE,
                 "--context",
-                "acme-cluster",
+                "scratch-cluster",
                 "--color",
                 "never",
             ],
@@ -1123,7 +1152,7 @@ fn candidate_release_build_clears_six_prefilled_digests_and_resolves_the_runner_
                 "--candidate",
                 CANDIDATE,
                 "--context",
-                "acme-cluster",
+                "scratch-cluster",
                 "--json",
             ],
         )
@@ -1173,9 +1202,17 @@ fn assert_short_pass(code: i32, shown: &str, second: bool, surface: &str) {
         "{shown}"
     );
     // The ready pass grew by exactly one line, the reviewer model and run
-    // credit line (#3935).
+    // credit line (#3935). An interactive first pass adds 3 confirmation lines
+    // before creating a local cluster (#6323).
+    let max_lines = if second {
+        19
+    } else if surface == "terminal" {
+        17
+    } else {
+        14
+    };
     assert!(
-        shown.lines().count() <= if second { 19 } else { 14 },
+        shown.lines().count() <= max_lines,
         "line budget exceeded: {shown}"
     );
     for noise in [
@@ -1430,7 +1467,7 @@ fn quickstart_foreign_labels_refusal_names_only_foreign_keys_and_their_removal()
             false,
             &[
                 "--context",
-                "acme-cluster",
+                "scratch-cluster",
                 "--namespace",
                 "acme-dev",
                 "--color",
@@ -1452,7 +1489,7 @@ fn quickstart_foreign_labels_refusal_names_only_foreign_keys_and_their_removal()
     assert!(!output.status.success(), "{shown}");
     assert!(shown.contains("foreign labels (foo)"), "{shown}");
     assert!(
-        shown.contains("kubectl --context acme-cluster label namespace acme-dev foo-"),
+        shown.contains("kubectl --context scratch-cluster label namespace acme-dev foo-"),
         "{shown}"
     );
     assert!(shown.contains("--namespace"), "{shown}");
@@ -1481,7 +1518,7 @@ fn quickstart_ownership_and_contents_refusals_suggest_another_namespace() {
     ] {
         let fixture = Fixture::new();
         let output = fixture
-            .command(false, &["--context", "acme-cluster", "--color", "never"])
+            .command(false, &["--context", "scratch-cluster", "--color", "never"])
             .env("QUICKSTART_NAMESPACE_LABELS", labels.to_string())
             .env(
                 "QUICKSTART_NON_DEFAULT_OBJECTS",
@@ -1511,7 +1548,7 @@ fn quickstart_ownership_and_contents_refusals_suggest_another_namespace() {
 fn quickstart_adopts_an_empty_namespace_with_only_its_metadata_name_label() {
     let fixture = Fixture::new();
     let output = fixture
-        .command(false, &["--context", "acme-cluster", "--color", "never"])
+        .command(false, &["--context", "scratch-cluster", "--color", "never"])
         .env(
             "QUICKSTART_NAMESPACE_LABELS",
             json!({"kubernetes.io/metadata.name":"curie"}).to_string(),
@@ -2203,7 +2240,10 @@ fn a_failed_revision_still_runs_cluster_up() {
     assert_eq!(code, 0, "{shown}");
     let before = helm_upgrade_calls(&fixture).len();
     let output = fixture
-        .command(false, &["--color", "never"])
+        .command(
+            false,
+            &["--color", "never", "--context", "kind-curie-factory"],
+        )
         .env("QUICKSTART_REVISION_STATUS", "failed")
         .output()
         .unwrap();
@@ -2322,6 +2362,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     let before = add_agent_writes(&fixture);
     let output = fixture
         .command(false, &add)
+        .args(["--context", "kind-curie-factory"])
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()
@@ -2348,6 +2389,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     let before = add_agent_writes(&fixture);
     let output = fixture
         .command(false, &add)
+        .args(["--context", "kind-curie-factory"])
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()
@@ -2408,7 +2450,7 @@ fn debug_reveals_chained_detail_and_default_failure_reports_one_pathless_error()
     assert!(!shown.contains(env!("CARGO_BIN_EXE_curie")), "{shown}");
     assert!(!shown.contains("cached-chart"), "{shown}");
     let output = fixture
-        .command(false, &["--json"])
+        .command(false, &["--json", "--context", "kind-curie-factory"])
         .env("QUICKSTART_FAIL", "up")
         .output()
         .unwrap();
@@ -2430,7 +2472,16 @@ fn debug_reveals_chained_detail_and_default_failure_reports_one_pathless_error()
     );
     assert!(!body.to_string().contains("cached-chart"), "{body}");
     let output = fixture
-        .command(false, &["--debug", "--color", "never"])
+        .command(
+            false,
+            &[
+                "--debug",
+                "--color",
+                "never",
+                "--context",
+                "kind-curie-factory",
+            ],
+        )
         .env("QUICKSTART_FAIL", "up")
         .output()
         .unwrap();
@@ -2518,7 +2569,7 @@ fn poll_quickstart_ignores_an_exported_webhook_secret() {
 fn gvisor_admission_inference_remains_visible_in_default_output() {
     let fixture = Fixture::new();
     let output = fixture
-        .command(false, &["--context", "acme-cluster", "--color", "never"])
+        .command(false, &["--context", "scratch-cluster", "--color", "never"])
         .env("QUICKSTART_GVISOR_RETRY", "1")
         .output()
         .unwrap();
@@ -2628,6 +2679,162 @@ fn ample_openrouter_credit_prints_no_credit_line() {
     );
 }
 
+fn shown_output(output: &std::process::Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// An explicit OpenRouter model endpoint still probes. The probe goes to
+/// `CURIE_OPENROUTER_API_URL` (the local stub), which is not itself the
+/// model endpoint.
+#[test]
+fn an_explicit_openrouter_base_url_still_checks_credit() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command(true, &["--color", "never"])
+        .env("CURIE_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let shown = shown_output(&output);
+    assert!(output.status.success(), "{shown}");
+    assert!(!shown.contains("OpenRouter credit not checked"), "{shown}");
+    assert!(
+        !fixture.openrouter.recorded().is_empty(),
+        "an OpenRouter model endpoint must still reach the credit probe"
+    );
+}
+
+fn assert_credit_not_sent(fixture: &Fixture, shown: &str, secret: &str) {
+    assert!(shown.contains("OpenRouter credit not checked"), "{shown}");
+    assert!(
+        !shown.contains(secret),
+        "the skip reason must not repeat the endpoint or credential: {shown}"
+    );
+    assert!(
+        fixture.openrouter.recorded().is_empty(),
+        "credit was requested from the OpenRouter stub: {:?}",
+        fixture.openrouter.recorded()
+    );
+}
+
+/// A model base URL on any other host must not be offered to the OpenRouter
+/// credit API, including a host that only looks related.
+#[test]
+fn an_explicit_non_openrouter_base_url_makes_no_credit_request() {
+    for url in [
+        "https://models.example.test/v1",
+        "https://api.openrouter.ai/api/v1",
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command(true, &["--color", "never"])
+            .env("CURIE_MODEL_BASE_URL", url)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let shown = shown_output(&output);
+        assert!(output.status.success(), "{url}: {shown}");
+        assert!(
+            shown.contains("OpenRouter credit not checked: the model endpoint is not OpenRouter"),
+            "{url}: {shown}"
+        );
+        assert_credit_not_sent(&fixture, &shown, url);
+    }
+}
+
+fn record_release_model_base(fixture: &Fixture, path: &[&str], value: Option<&str>) {
+    let mut values: Value =
+        serde_json::from_str(&fs::read_to_string(fixture.dir.path().join("values")).unwrap())
+            .unwrap();
+    let mut cursor = &mut values;
+    for key in &path[..path.len() - 1] {
+        if !cursor.get(*key).map(Value::is_object).unwrap_or(false) {
+            cursor[*key] = json!({});
+        }
+        cursor = cursor.get_mut(*key).unwrap();
+    }
+    let entry = match value {
+        Some(url) => json!({"name": "CURIE_MODEL_BASE_URL", "value": url}),
+        None => json!({
+            "name": "CURIE_MODEL_BASE_URL",
+            "valueFrom": {"secretKeyRef": {"name": "model", "key": "url"}}
+        }),
+    };
+    cursor[path[path.len() - 1]] = json!([entry]);
+    fixture.record_values(values);
+}
+
+#[test]
+fn a_release_model_base_url_on_another_host_makes_no_credit_request() {
+    let url = "https://models.example.test/v1";
+    for path in [
+        ["worker", "extraEnv"].as_slice(),
+        ["agentSandbox", "runner", "extraEnv"].as_slice(),
+    ] {
+        let fixture = Fixture::new();
+        record_release_model_base(&fixture, path, Some(url));
+        let output = fixture
+            .command(true, &["--color", "never"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let shown = shown_output(&output);
+        assert!(output.status.success(), "{path:?}: {shown}");
+        assert!(
+            shown.contains("OpenRouter credit not checked: the model endpoint is not OpenRouter"),
+            "{path:?}: {shown}"
+        );
+        assert_credit_not_sent(&fixture, &shown, url);
+    }
+}
+
+#[test]
+fn an_unreadable_release_model_base_url_makes_no_credit_request() {
+    let fixture = Fixture::new();
+    record_release_model_base(&fixture, &["worker", "extraEnv"], None);
+    let output = fixture
+        .command(true, &["--color", "never"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let shown = shown_output(&output);
+    assert!(output.status.success(), "{shown}");
+    assert!(
+        shown.contains(
+            "OpenRouter credit not checked: the model endpoint is set but its host could not be read"
+        ),
+        "{shown}"
+    );
+    assert!(fixture.openrouter.recorded().is_empty(), "{shown}");
+}
+
+/// An Anthropic OAuth token stays off the credit probe even when the model
+/// base URL names OpenRouter. The runner refuses to forward that credential
+/// to a third-party endpoint.
+#[test]
+fn an_anthropic_oauth_credential_with_an_openrouter_base_url_makes_no_credit_request() {
+    let key = "sk-ant-oat01-PLACEHOLDER";
+    let fixture = Fixture::new();
+    let output = fixture
+        .command(true, &["--color", "never"])
+        .env("CURIE_CREDENTIALS", key)
+        .env("CURIE_MODEL_BASE_URL", "https://openrouter.ai/api/v1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let shown = shown_output(&output);
+    assert!(output.status.success(), "{shown}");
+    assert!(
+        shown.contains("OpenRouter credit not checked: the credential is for Anthropic"),
+        "{shown}"
+    );
+    assert_credit_not_sent(&fixture, &shown, key);
+}
+
 #[test]
 fn factory_quickstart_direct_anthropic_credentials_select_native_sonnet_and_skip_credit() {
     // The runner's sdk_auth.py accepts both synthetic Anthropic shapes.
@@ -2721,7 +2928,7 @@ fn factory_quickstart_invalid_model_credential_never_installs_or_checks_credit()
     for key in ["invalid-credential", "sk-or-", "sk-ant-"] {
         let fixture = Fixture::new();
         let output = fixture
-            .command(false, &["--context", "acme-cluster", "--json"])
+            .command(false, &["--context", "scratch-cluster", "--json"])
             .env("CURIE_CREDENTIALS", key)
             .stdin(Stdio::null())
             .output()
@@ -2860,7 +3067,7 @@ fn factory_quickstart_rerun_preserves_the_recorded_native_model_without_a_local_
     fixture.record_values(values);
 
     let output = fixture
-        .command(true, &["--context", "acme-cluster", "--json"])
+        .command(true, &["--context", "scratch-cluster", "--json"])
         .env_remove("CURIE_CREDENTIALS")
         .env_remove("CURIE_MODEL_CREDENTIALS")
         .env("CURIE_CONFIG_DIR", fixture.dir.path().join("cfg"))

@@ -25,7 +25,7 @@ from _support import (
     settled_card,
     update,
 )
-from curie_mail_adapter.adapter import (
+from curie_channel_gateway.mail.adapter import (
     APPROVAL_CARD_REF_PREFIX,
     APPROVAL_INSTRUCTIONS,
     APPROVAL_REF_PATTERN,
@@ -80,6 +80,66 @@ def _ask(mail: MailState, adapter: MailAdapter, url: str) -> str:
     assert APPROVAL_INSTRUCTIONS in request_email
     (reference,) = APPROVAL_REF_PATTERN.findall(request_email)
     return reference
+
+
+def test_standalone_reminder_after_completed_turn_reuses_card_reference(
+    mail: MailState,
+    approvals_adapter: MailAdapter,
+    url: str,
+) -> None:
+    seed_historical_reply(mail, approvals_adapter.state, cc=[APPROVER])
+    status, ack = post_event(
+        url, approval_card("appr-1", requested_by=REQUESTER, approvers=[APPROVER])
+    )
+    assert (status, ack) == (200, {"ref": CARD_REF})
+    assert post_event(url, completed("ev-1", outcome="awaiting-approval"))[0] == 200
+    (reference,) = APPROVAL_REF_PATTERN.findall(mail.replies_to("msg-1")[0])
+    assert mail.deliveries[-1][1] == frozenset({REQUESTER, APPROVER})
+    assert approvals_adapter.state.live_reply_refs("thr-1") == []
+    event = reply_post("Still awaiting your decision: Send the quote")
+    event["target"]["reply_ref"] = CARD_REF
+    assert post_event(url, event)[0] == 200
+    replies = mail.replies_to("msg-1")
+    assert len(replies) == 2
+    assert replies[-1] == "Still awaiting your decision: Send the quote"
+    assert mail.deliveries[-1][1] == frozenset({REQUESTER, APPROVER})
+    assert APPROVAL_REF_PATTERN.findall(replies[-1]) == []
+    assert approvals_adapter.state.approval_ref_for("appr-1")["reference"] == reference
+    assert len(approvals_adapter.state.approval_refs_in("thr-1")) == 1
+    assert approvals_adapter.state.live_reply_refs("thr-1") == []
+
+
+def test_reminder_cannot_cross_conversation_or_send_after_settlement(
+    mail: MailState,
+    approvals_adapter: MailAdapter,
+    url: str,
+) -> None:
+    reference = _ask(mail, approvals_adapter, url)
+    event = reply_post("Still awaiting your decision", conversation_id="another-thread")
+    event["target"]["reply_ref"] = CARD_REF
+    assert post_event(url, event)[0] == 422
+    assert len(mail.replies_to("msg-1")) == 1
+    approvals_adapter.state.set_approval_ref_state(reference, "answered")
+    event["target"]["conversation_id"] = "thr-1"
+    assert post_event(url, event)[0] == 200
+    assert len(mail.replies_to("msg-1")) == 1
+
+
+def test_reminder_with_missing_card_reference_is_acknowledged_without_sending(
+    mail: MailState,
+    approvals_adapter: MailAdapter,
+    url: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO", logger="curie_channel_gateway.mail.adapter")
+    event = reply_post("Still awaiting your decision")
+    event["target"]["reply_ref"] = CARD_REF
+    assert post_event(url, event)[0] == 200
+    assert post_event(url, event)[0] == 200
+    assert mail.deliveries == []
+    assert approvals_adapter.state.approval_refs_in("thr-1") == []
+    assert approvals_adapter.state.live_reply_refs("thr-1") == []
+    assert "approval reminder skipped: missing card reference" in caplog.text
 
 
 def _reply(
@@ -278,6 +338,29 @@ def test_a_ref_less_post_is_acked_with_the_reply_owner_it_landed_on(
         mail, approvals_adapter.state, "msg-1", "thr-1", text="Please send the quote"
     )
     assert post_event(url, reply_post("A note from the platform."))[1] == {"ref": "msg-1"}
+
+
+def test_a_withdrawal_sends_its_follow_up_and_reopens_the_asking_reply(
+    mail: MailState, ingress: IngressState, approvals_adapter: MailAdapter, url: str
+) -> None:
+    """#6310: a withdrawn card is settled like any other outcome. The follow-up
+    names no resolver, a late answer is not resolved, and the resumed turn's
+    reply reaches the asking message."""
+
+    reference = _ask(mail, approvals_adapter, url)
+
+    assert post_event(url, settled_card(CARD_REF, decision="withdrawn"))[0] == 200
+    assert mail.replies_to("msg-1")[-1] == (
+        "This request was withdrawn by its requester before anyone answered it."
+    )
+
+    _reply(mail, approvals_adapter, "msg-2", "APPROVE", reference=reference)
+    assert ingress.resolves == []
+
+    status, ack = post_event(url, update("Stopped.", reply_ref=None))
+    assert (status, ack) == (200, {"ref": "msg-1"})
+    assert post_event(url, completed("ev-2", reply_ref=ack["ref"]))[0] == 200
+    assert mail.replies_to("msg-1")[-1].startswith("Stopped.")
 
 
 def test_concurrent_settlements_send_one_follow_up(

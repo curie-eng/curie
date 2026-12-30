@@ -28,6 +28,7 @@ api:
   githubRepoAllowlist: ["acme-corp/*"]
 factory:
   enabled: true
+  maintenanceRepairEnabled: true
   intake: poll
   cardBaseUrl: https://curie.example.com
   ciWaitSeconds: 1500
@@ -71,6 +72,9 @@ factory:
               paths: [apps/api, packages]
               pendingKeyPrefix: "python-ci / shard"
             metadataRerunKeys: [pr-body, "status:docs"]
+            delegatedProof:
+              deepLabel: ci-deep
+              jobs: ["api tests", "worker tests"]
 YAML
 
 render() {
@@ -142,6 +146,9 @@ volumes = [v for v in spec.get("volumes", []) or [] if "projected" in v and any(
     "secret" in s for s in v["projected"].get("sources", []))]
 mounts = [m for m in container.get("volumeMounts", []) or [] if m["mountPath"] == MOUNT]
 
+if value("FACTORY_MAINTENANCE_REPAIR_ENABLED") != ("false" if mode == "default" else "true"):
+    fail("factory.maintenanceRepairEnabled did not reach the API")
+
 if mode == "default":
     if value("FACTORY_CI_WAIT_S") != "3600":
         fail("the chart default CI wait must render as 3600, got %s" % value("FACTORY_CI_WAIT_S"))
@@ -192,6 +199,7 @@ if (repo["bases"], repo["default_base"]) != (["main", "next"], "next"):
 if repo["ci"] != {
     "required": {"key": "python-ci", "paths": ["apps/api", "packages"], "pending_key_prefix": "python-ci / shard"},
     "metadata_rerun_keys": ["pr-body", "status:docs"],
+    "delegated_proof": {"deep_label": "ci-deep", "jobs": ["api tests", "worker tests"]},
 }:
     fail("ci policy %s" % (repo["ci"],))
 
@@ -387,6 +395,51 @@ echo "  ok: negative control (empty guard file) no longer refuses $probe"
 # 1918 addresses and any concrete TCP port (self-managed GitLab, Bitbucket DC).
 BUILTIN="$SCRIPT_DIR/fixtures/factory-github-builtin-egress.yaml"
 [ -f "$BUILTIN" ] || { echo "FAIL: $BUILTIN is missing" >&2; exit 1; }
+META="$SCRIPT_DIR/fixtures/github-meta.json"
+[ -f "$META" ] || { echo "FAIL: $META is missing" >&2; exit 1; }
+python3 "$SCRIPT_DIR/github-egress-check.py" "$BUILTIN" "$META"
+
+# Negative control: remove the same range from the built-in helper and the
+# pinned expected fixture (leaving the meta snapshot intact) and require the
+# snapshot guard to fail naming that missing range.
+NEG="$WORK/chart-github-meta-negative"
+cp -R "$CHART" "$NEG"
+removed_cidr=$(python3 - "$NEG" <<'PY'
+import pathlib, re, sys, yaml
+
+neg = pathlib.Path(sys.argv[1])
+builtin_path = neg / "ci/fixtures/factory-github-builtin-egress.yaml"
+helper_path = neg / "templates/_helpers.tpl"
+builtin = yaml.safe_load(builtin_path.read_text(encoding="utf-8"))
+helper = helper_path.read_text(encoding="utf-8")
+match = re.search(r'\{\{- range splitList " " "([^"]+)" \}\}', helper)
+if match is None:
+    raise SystemExit("built-in GitHub egress helper not found")
+words = match.group(1).split()
+cidr = next((candidate for candidate in builtin["cidrs"] if candidate in words), None)
+if cidr is None:
+    raise SystemExit("built-in GitHub egress fixture and helper disagree")
+builtin["cidrs"] = [candidate for candidate in builtin["cidrs"] if candidate != cidr]
+builtin_path.write_text(yaml.safe_dump(builtin, sort_keys=False), encoding="utf-8")
+words = [candidate for candidate in words if candidate != cidr]
+helper_path.write_text(helper[:match.start(1)] + " ".join(words) + helper[match.end(1):],
+                       encoding="utf-8")
+print(cidr)
+PY
+)
+if python3 "$SCRIPT_DIR/github-egress-check.py" \
+    "$NEG/ci/fixtures/factory-github-builtin-egress.yaml" \
+    "$NEG/ci/fixtures/github-meta.json" >/dev/null 2>"$WORK/github-meta-negative.err"; then
+  echo "FAIL: the GitHub meta snapshot guard passed after removing $removed_cidr from the built-in set" >&2
+  exit 1
+fi
+if ! grep -qF "missing" "$WORK/github-meta-negative.err" \
+    || ! grep -qF "$removed_cidr" "$WORK/github-meta-negative.err"; then
+  echo "FAIL: the GitHub meta snapshot guard did not name missing $removed_cidr" >&2
+  cat "$WORK/github-meta-negative.err" >&2
+  exit 1
+fi
+echo "  ok: negative control (one built-in range removed from helper and fixture) fails the snapshot guard"
 SANDBOX=(--set agentSandbox.deploy=true --set agentSandbox.controller.deploy=false)
 
 # The same factory block, with operator egress on both entries: a private
@@ -437,21 +490,75 @@ def labels(doc):
     return (doc.get("metadata") or {}).get("labels") or {}
 
 
+def is_dns_rule(ports):
+    return len(ports) == 2 and {
+        (port.get("protocol"), port.get("port")) for port in ports
+    } == {("UDP", 53), ("TCP", 53)}
+
+
+def strict_builtin_publication(policy):
+    """The built-in GitHub default allows only DNS and TCP 443 to builtin CIDRs."""
+    name = policy["metadata"]["name"]
+    egress = policy["spec"].get("egress") or []
+    if len(egress) != 2:
+        fail(f"{name} built-in publication egress must have exactly DNS and GitHub TCP 443 rules")
+    dns_rules, https_rules = [], []
+    for rule in egress:
+        ports = rule.get("ports") or []
+        if is_dns_rule(ports):
+            dns_rules.append(rule)
+        else:
+            https_rules.append((rule, ports))
+    if len(dns_rules) != 1 or len(https_rules) != 1:
+        fail(f"{name} built-in publication egress must have exactly one DNS rule and one GitHub HTTPS rule")
+    dns_to = dns_rules[0].get("to") or []
+    if len(dns_to) != 1 or set(dns_to[0]) != {"namespaceSelector"}:
+        fail(f"{name} DNS rule must target only a namespaceSelector, got {dns_to}")
+    https_rule, ports = https_rules[0]
+    if (
+        len(ports) != 1
+        or set(ports[0]) != {"protocol", "port"}
+        or ports[0].get("protocol") != "TCP"
+        or ports[0].get("port") != 443
+    ):
+        fail(f"{name} GitHub rule must allow only TCP 443, got {ports}")
+    https_to = https_rule.get("to") or []
+    if not https_to:
+        fail(f"{name} GitHub rule has an empty to:")
+    cidrs = set()
+    for peer in https_to:
+        if set(peer) != {"ipBlock"}:
+            fail(f"{name} GitHub rule peer must be an ipBlock: {peer}")
+        block = peer["ipBlock"]
+        if set(block) != {"cidr"}:
+            fail(f"{name} built-in GitHub CIDR must not carry extra fields: {block}")
+        cidrs.add(block["cidr"])
+    expected = {cidr for cidr, _ in BUILTIN}
+    if cidrs != expected:
+        fail(
+            f"{name} built-in GitHub egress: missing {sorted(expected - cidrs)}, "
+            f"unexpected {sorted(cidrs - expected)}"
+        )
+
+
 def ip_rules(policy):
     """(cidr, port) pairs and per-cidr excepts of every non-DNS egress rule."""
     pairs, excepts = set(), {}
     for index, rule in enumerate(policy["spec"].get("egress") or []):
         ports = rule.get("ports") or []
-        if {p.get("port") for p in ports} == {53}:
-            continue
-        peers = rule.get("to") or fail(f"{policy['metadata']['name']} rule {index} has an empty to:")
         if not ports:
             fail(f"{policy['metadata']['name']} rule {index} names no port (every port allowed)")
+        for port in ports:
+            if "endPort" in port:
+                fail(f"{policy['metadata']['name']} renders an endPort range")
+            if "port" not in port:
+                fail(f"{policy['metadata']['name']} rule {index} names a portless entry")
+        if is_dns_rule(ports):
+            continue
+        peers = rule.get("to") or fail(f"{policy['metadata']['name']} rule {index} has an empty to:")
         for peer in peers:
             block = peer.get("ipBlock") or fail(f"{policy['metadata']['name']} rule {index} has a non-ipBlock peer {peer}")
             for port in ports:
-                if "endPort" in port:
-                    fail(f"{policy['metadata']['name']} renders an endPort range")
                 pairs.add((block["cidr"], port["port"]))
             excepts[block["cidr"]] = block.get("except") or []
     return pairs, excepts
@@ -472,6 +579,8 @@ if "publication" in spec:
     want = expand(pub["pairs"])
     if got != want:
         fail(f"publication egress: missing {sorted(want - got)}, unexpected {sorted(got - want)}")
+    if pub["pairs"] == "builtin":
+        strict_builtin_publication(publications[0])
     # The publication Job carves exactly what the sandbox policy carves
     # (curie.egress.ipBlockExcept): an entry's own except plus private ranges.
     for cidr, needed in (pub.get("excepts") or {}).items():
@@ -534,7 +643,7 @@ egress() {
   render "$@" | python3 "$EGRESS_CHECK" "$label" "$spec" "$BUILTIN"
 }
 
-# Publication without the factory still targets the install's GitHub (remote-dev).
+# Publication without the factory still targets the install's GitHub.
 egress "no factory block" '{"publication": "builtin"}'
 egress "factory key absent (--reuse-values)" '{"publication": "builtin"}' --set-json 'factory=null'
 # A github code host with no egress gets the built-in set; the tracker too.
@@ -601,5 +710,89 @@ for source in "$CHART/values.yaml" "$CHART/values.schema.json" "$CHART"/template
   fi
 done
 echo "  ok: worker.publication.githubHttpsCidrs is gone from values, schema and templates"
+
+# Model credit minimum. Default, an override, the zero boundary, and a negative refusal.
+credit_min() {
+  python3 -c '
+import sys, yaml
+docs = list(yaml.safe_load_all(sys.stdin))
+workers = [
+    doc for doc in docs
+    if isinstance(doc, dict)
+    and doc.get("kind") == "Deployment"
+    and doc.get("metadata", {}).get("labels", {}).get("app.kubernetes.io/component") == "worker"
+]
+if len(workers) != 1:
+    sys.stderr.write("FAIL: expected one worker Deployment\n")
+    sys.exit(1)
+containers = workers[0]["spec"]["template"]["spec"]["containers"]
+worker = [item for item in containers if item.get("name") == "worker"]
+if len(worker) != 1:
+    sys.stderr.write("FAIL: expected one worker container\n")
+    sys.exit(1)
+hits = [item for item in worker[0].get("env", []) if item.get("name") == "CURIE_FACTORY_MIN_MODEL_CREDIT_USD"]
+if len(hits) != 1 or set(hits[0]) != {"name", "value"}:
+    sys.stderr.write("FAIL: model credit env is %r\n" % (hits,))
+    sys.exit(1)
+sys.stdout.write(hits[0]["value"])
+'
+}
+
+default_credit=$(render | credit_min)
+if [ "$default_credit" != "10" ]; then
+  echo "FAIL: default min model credit rendered $default_credit" >&2
+  exit 1
+fi
+echo "  ok: CURIE_FACTORY_MIN_MODEL_CREDIT_USD defaults to 10"
+override_credit=$(render --set factory.admission.minModelCreditUsd=25 | credit_min)
+if [ "$override_credit" != "25" ]; then
+  echo "FAIL: override min model credit rendered $override_credit" >&2
+  exit 1
+fi
+echo "  ok: CURIE_FACTORY_MIN_MODEL_CREDIT_USD renders an override"
+zero_credit=$(render --set factory.admission.minModelCreditUsd=0 | credit_min)
+if [ "$zero_credit" != "0" ]; then
+  echo "FAIL: zero min model credit rendered $zero_credit" >&2
+  exit 1
+fi
+echo "  ok: a zero model credit minimum still renders"
+refused "a negative model credit minimum" "minModelCreditUsd" \
+  render --set-json 'factory.admission.minModelCreditUsd=-1'
+
+# delegatedProof (#6416) must parse through the API loader, not only render
+# as snake_case above. This needs the uv workspace, so helm-ci runs this
+# script after `uv sync`; a missing uv is a failure, never a skip.
+# `uv run` must start from the repo root: apps/api is a workspace member.
+command -v uv >/dev/null 2>&1 || { echo "FAIL: uv is required to parse CURIE_FORGES through load_forges_json" >&2; exit 1; }
+ROOT="$(cd "$CHART/../.." && pwd)"
+(cd "$ROOT" && uv run --python 3.13 python - "$CHART" "$WORK/factory.yaml" <<'PY'
+import json, pathlib, subprocess, sys, tempfile
+import yaml
+chart, factory_yaml = sys.argv[1], sys.argv[2]
+rendered = subprocess.run(
+    ["helm", "template", "rel", chart, "-f", f"{chart}/values-dev.yaml", "-f", factory_yaml],
+    text=True, capture_output=True, check=True,
+).stdout
+docs = [d for d in yaml.safe_load_all(rendered) if d]
+api = next(d for d in docs if d.get("kind") == "Deployment" and d["metadata"]["name"].endswith("-curie-api"))
+container = next(c for c in api["spec"]["template"]["spec"]["containers"] if c["name"] == "api")
+raw = next(e["value"] for e in container["env"] if e["name"] == "CURIE_FORGES")
+document = json.loads(raw)
+with tempfile.TemporaryDirectory() as tmp:
+    key_file = pathlib.Path(tmp) / "private_key"
+    key_file.write_text("acme-placeholder-key\n")
+    for section in ("code_hosts", "trackers"):
+        for entry in document[section]:
+            for field in list(entry["credential"]):
+                if field.endswith("_file"):
+                    entry["credential"][field] = str(key_file)
+    from curie_api.forges.loader import load_forges_json
+    config = load_forges_json(json.dumps(document))
+    proof = config.bindings[0].repos[0].ci.delegated_proof
+    assert proof is not None, "delegated_proof did not survive load_forges_json"
+    assert (proof.deep_label, list(proof.jobs)) == ("ci-deep", ["api tests", "worker tests"]), proof
+print("  ok: delegatedProof in CURIE_FORGES parses through load_forges_json")
+PY
+)
 
 echo "factory-forges-assertions: all assertions passed"

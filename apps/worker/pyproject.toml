@@ -6,7 +6,7 @@ requires-python = ">=3.13"
 dependencies = [
     "curie-internal",
     "redis>=5.2",
-    "cronsim==2.7",
+    "cronsim==2.9",
     "pydantic-settings>=2.15.0",
     "pyyaml>=6.0",
     # PEP 508 requirement parsing and PEP 503 identities at publication validation.
@@ -16,13 +16,17 @@ dependencies = [
     # @spec PROTECTED-HOOK-LANE-1: shared internal source/transport authority.
     "curie-protected-hooks",
     "curie-upgrade-pause",
+    # The static-pool shell wire contract (protocol constants only).
+    "curie-shell-supervisor",
     "curie-telemetry",
+    "curie-telemetry-schema",
     "curie-channel-protocol",
+    "curie-channel-gateway",
     "plugin-format",
+    # ADR 0297: the caller proxy hashes approved tool arguments with the receiver's parser.
+    "curie-connector-auth",
     "curie-e2e-connector",
-    "curie-dispatcher",
     "aiohttp>=3.11",
-    "slack-sdk>=3.43",
     "httpx>=0.28",
     # Sealed connector credentials (ADR-0094). libsodium sealed boxes, the same
     # named primitive the CLI seals with -- not a compatible-looking

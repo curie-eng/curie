@@ -56,11 +56,14 @@ pub struct LocalCommsOpts {
     /// Explicit provider model id to preserve from `local up`.
     pub model: Option<String>,
     /// Whether the stack was brought up with `local up --minimal` (the `core`
-    /// profile, no otel-collector). Same parity obligation as `model_mode`: the
-    /// worker-restarting commands below apply the same
-    /// `otel_endpoint_env_override` as `up_command` so `local comms` never
-    /// re-points a collector-less stack at a collector that is not running.
+    /// profile, no UI or observability).
     pub minimal: bool,
+    /// Whether the stack was brought up with `local up --observability` (the
+    /// `full` profile, with otel-collector and Langfuse). Same parity
+    /// obligation as `model_mode`: the worker-restarting commands below apply
+    /// the same `otel_endpoint_env_override` as `up_command` so `local comms`
+    /// never re-points a collector-less stack at a collector that is not running.
+    pub observability: bool,
     /// The image env the running stack is already on (#1925), resolved by
     /// `local::resolve_stack_image_env`. Same parity obligation as `model_mode`
     /// and `minimal`: `up -d --wait curie-worker curie-dispatcher` recreates
@@ -140,7 +143,7 @@ pub fn local_connect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     if let Some(model) = &o.model {
         env.push(("CURIE_MODEL".into(), model.clone()));
     }
-    env.extend(otel_endpoint_env_override(o.minimal));
+    env.extend(otel_endpoint_env_override(!o.observability));
     env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     env.extend(o.stack_image_env.iter().cloned());
     let mut model_credentials = vec![
@@ -154,7 +157,14 @@ pub fn local_connect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
             comms_compose_args(
                 o,
                 &["core", "slack"],
-                &["up", "-d", "--wait", "curie-worker", "curie-dispatcher"],
+                &[
+                    "up",
+                    "-d",
+                    "--wait",
+                    "curie-worker",
+                    "curie-channel-gateway",
+                    "curie-dispatcher",
+                ],
             ),
         )
         .with_env(env),
@@ -173,7 +183,7 @@ pub fn local_disconnect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     if let Some(model) = &o.model {
         worker_env.push(("CURIE_MODEL".into(), model.clone()));
     }
-    worker_env.extend(otel_endpoint_env_override(o.minimal));
+    worker_env.extend(otel_endpoint_env_override(!o.observability));
     worker_env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     worker_env.extend(o.stack_image_env.iter().cloned());
     vec![
@@ -184,7 +194,17 @@ pub fn local_disconnect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
         crate::local::with_stack_secret_env(
             OpsCommand::new(
                 "docker",
-                comms_compose_args(o, &["core"], &["up", "-d", "--wait", "curie-worker"]),
+                comms_compose_args(
+                    o,
+                    &["core"],
+                    &[
+                        "up",
+                        "-d",
+                        "--wait",
+                        "curie-worker",
+                        "curie-channel-gateway",
+                    ],
+                ),
             )
             .with_env(worker_env),
             o.model_credentials.clone(),
@@ -239,13 +259,9 @@ struct SlackTokenConsumer {
     removed_on_disconnect: bool,
 }
 
-const SLACK_TOKEN_CONSUMERS: [SlackTokenConsumer; 3] = [
+const SLACK_TOKEN_CONSUMERS: [SlackTokenConsumer; 2] = [
     SlackTokenConsumer {
-        workload: "worker",
-        removed_on_disconnect: false,
-    },
-    SlackTokenConsumer {
-        workload: "api",
+        workload: "channel-gateway",
         removed_on_disconnect: false,
     },
     SlackTokenConsumer {
@@ -256,7 +272,7 @@ const SLACK_TOKEN_CONSUMERS: [SlackTokenConsumer; 3] = [
 
 /// The kubectl rollout commands that follow the helm upgrade so the running pods
 /// pick up the token change. Connect rolls every Slack token consumer.
-/// Disconnect rolls the worker and API; Helm removes the dispatcher when its
+/// Disconnect rolls the gateway; Helm removes the dispatcher when its
 /// `curie.dispatcher.enabled` gate goes false, so there is none to wait on.
 ///
 /// Takes a RESOLVED `ReleaseFullname` (#1533): the chart names these Deployments
@@ -484,34 +500,55 @@ pub async fn local_comms(opts: LocalCommsOpts) -> Result<CommsOutput> {
 }
 
 #[cfg(test)]
-#[test]
-fn slack_token_consumers_match_chart() {
-    let templates =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie/templates");
+#[tokio::test]
+async fn slack_token_consumers_match_chart() {
+    let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie");
+    let command = OpsCommand::new(
+        "helm",
+        [
+            "template",
+            "acme",
+            chart.to_str().expect("UTF-8 chart path"),
+            "--set",
+            "security.allowDevDefaults=true",
+            "--set",
+            "dispatcher.slack.appToken=xapp-example",
+            "--set",
+            "dispatcher.slack.botToken=xoxb-example",
+            "--set",
+            "channelGateway.deploy=true",
+            "--set",
+            "channelGateway.allowInsecure=true",
+        ]
+        .into_iter()
+        .map(plain)
+        .collect(),
+    );
+    let (ok, rendered, stderr) = crate::ops::run_capture(&command)
+        .await
+        .expect("helm is required to verify the rendered Slack token consumers");
+    assert!(ok, "helm template failed: {stderr}");
     let mut chart_consumers = std::collections::BTreeSet::new();
-    for entry in std::fs::read_dir(templates).expect("chart templates directory") {
-        let path = entry.expect("chart template entry").path();
-        if path.extension() != Some(std::ffi::OsStr::new("yaml")) {
+    for document in rendered.split("\n---") {
+        if !document.lines().any(|line| line == "kind: Deployment") {
             continue;
         }
-        let template = std::fs::read_to_string(&path).expect("chart template source");
-        for expression in template.split("{{").skip(1) {
-            let expression = expression.split("}}").next().expect("template expression");
-            let tokens: Vec<_> = expression.split_whitespace().collect();
-            for (index, token) in tokens.iter().enumerate() {
-                if *token != "include" || tokens.get(index + 1) != Some(&"\"curie.env.slack\"") {
-                    continue;
-                }
-                let workload = tokens[index + 2..]
-                    .windows(2)
-                    .find(|pair| pair[0] == "\"workload\"")
-                    .expect("Slack helper call supplies its workload")[1]
-                    .strip_prefix('"')
-                    .and_then(|value| value.split_once('"').map(|(workload, _)| workload))
-                    .expect("Slack workload is a quoted literal");
-                chart_consumers.insert(workload.to_string());
-            }
+        let holds_token = document.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("- name: ")
+                .is_some_and(|name| {
+                    name == "SLACK_BOT_TOKEN" || name.starts_with("CURIE_SLACK_BOT_TOKEN__")
+                })
+        });
+        if !holds_token {
+            continue;
         }
+        let workload = document
+            .lines()
+            .find_map(|line| line.strip_prefix("  name: "))
+            .and_then(|name| name.strip_prefix("acme-curie-"))
+            .expect("token consumer has the chart's deployment name");
+        chart_consumers.insert(workload.to_string());
     }
     let matches_chart = |consumers: &[SlackTokenConsumer]| {
         consumers
@@ -525,14 +562,14 @@ fn slack_token_consumers_match_chart() {
         "rollout consumers must match chart Slack env consumers: {chart_consumers:?}"
     );
 
-    let without_api: Vec<_> = SLACK_TOKEN_CONSUMERS
+    let without_gateway: Vec<_> = SLACK_TOKEN_CONSUMERS
         .iter()
         .copied()
-        .filter(|consumer| consumer.workload != "api")
+        .filter(|consumer| consumer.workload != "channel-gateway")
         .collect();
     assert!(
-        !matches_chart(&without_api),
-        "removing the API must fail the same chart equality check"
+        !matches_chart(&without_gateway),
+        "removing the gateway must fail the same chart equality check"
     );
 }
 
@@ -624,12 +661,9 @@ mod tests {
         assert_eq!(
             rendered,
             vec![
-                "kubectl -n acme-system rollout restart deployment/platform-curie-worker",
-                "kubectl -n acme-system rollout restart deployment/platform-curie-api",
+                "kubectl -n acme-system rollout restart deployment/platform-curie-channel-gateway",
                 "kubectl -n acme-system rollout restart deployment/platform-curie-dispatcher",
-                "kubectl -n acme-system rollout status deployment/platform-curie-worker \
-                 --timeout=120s",
-                "kubectl -n acme-system rollout status deployment/platform-curie-api \
+                "kubectl -n acme-system rollout status deployment/platform-curie-channel-gateway \
                  --timeout=120s",
                 "kubectl -n acme-system rollout status deployment/platform-curie-dispatcher \
                  --timeout=120s",
@@ -647,11 +681,8 @@ mod tests {
         assert_eq!(
             rendered,
             vec![
-                "kubectl -n acme-system rollout restart deployment/platform-curie-worker",
-                "kubectl -n acme-system rollout restart deployment/platform-curie-api",
-                "kubectl -n acme-system rollout status deployment/platform-curie-worker \
-                 --timeout=120s",
-                "kubectl -n acme-system rollout status deployment/platform-curie-api \
+                "kubectl -n acme-system rollout restart deployment/platform-curie-channel-gateway",
+                "kubectl -n acme-system rollout status deployment/platform-curie-channel-gateway \
                  --timeout=120s",
             ]
         );
@@ -698,8 +729,8 @@ mod tests {
             assert!(
                 plan.lines
                     .iter()
-                    .any(|line| line.contains("deployment/platform-curie-api")),
-                "dry run must roll the API token consumer: {:?}",
+                    .any(|line| line.contains("deployment/platform-curie-channel-gateway")),
+                "dry run must roll the gateway token consumer: {:?}",
                 plan.lines
             );
         }
@@ -804,12 +835,10 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "kubectl -n curie rollout restart deployment/curie-worker".to_string(),
-                "kubectl -n curie rollout restart deployment/curie-api".to_string(),
+                "kubectl -n curie rollout restart deployment/curie-channel-gateway".to_string(),
                 "kubectl -n curie rollout restart deployment/curie-dispatcher".to_string(),
-                "kubectl -n curie rollout status deployment/curie-worker --timeout=120s"
+                "kubectl -n curie rollout status deployment/curie-channel-gateway --timeout=120s"
                     .to_string(),
-                "kubectl -n curie rollout status deployment/curie-api --timeout=120s".to_string(),
                 "kubectl -n curie rollout status deployment/curie-dispatcher --timeout=120s"
                     .to_string(),
             ]
@@ -823,11 +852,9 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "kubectl -n curie rollout restart deployment/curie-worker".to_string(),
-                "kubectl -n curie rollout restart deployment/curie-api".to_string(),
-                "kubectl -n curie rollout status deployment/curie-worker --timeout=120s"
+                "kubectl -n curie rollout restart deployment/curie-channel-gateway".to_string(),
+                "kubectl -n curie rollout status deployment/curie-channel-gateway --timeout=120s"
                     .to_string(),
-                "kubectl -n curie rollout status deployment/curie-api --timeout=120s".to_string(),
             ]
         );
         assert!(
@@ -910,10 +937,15 @@ mod tests {
     }
 
     fn local_comms_opts(disconnect: bool, mode: ModelMode) -> LocalCommsOpts {
-        local_comms_opts_with(disconnect, mode, false)
+        local_comms_opts_with(disconnect, mode, false, false)
     }
 
-    fn local_comms_opts_with(disconnect: bool, mode: ModelMode, minimal: bool) -> LocalCommsOpts {
+    fn local_comms_opts_with(
+        disconnect: bool,
+        mode: ModelMode,
+        minimal: bool,
+        observability: bool,
+    ) -> LocalCommsOpts {
         LocalCommsOpts {
             project: crate::local::COMPOSE_PROJECT.into(),
             files: vec!["compose.dev.yaml".into()],
@@ -934,6 +966,7 @@ mod tests {
             model_credentials: vec![],
             model: None,
             minimal,
+            observability,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         }
@@ -953,6 +986,7 @@ mod tests {
             model_credentials: vec![],
             model: None,
             minimal: false,
+            observability: true,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
         });
@@ -963,7 +997,7 @@ mod tests {
             "COMPOSE_PROJECT_NAME=curie SLACK_API_BASE_URL= 'SLACK_APP_TOKEN=xapp-1-s***' \
              'SLACK_BOT_TOKEN=xoxb-1-s***' \
              docker compose --profile core --profile slack -p curie -f compose.dev.yaml up -d --wait \
-             curie-worker curie-dispatcher"
+             curie-worker curie-channel-gateway curie-dispatcher"
         );
         assert!(!line.contains("secretsecret"), "secret leaked: {line}");
     }
@@ -1014,9 +1048,11 @@ mod tests {
         let second = cmds[1].display();
         assert_eq!(
             second,
-            "COMPOSE_PROJECT_NAME=curie SLACK_API_BASE_URL=http://localhost:8155/api/ \
+            "COMPOSE_PROJECT_NAME=curie CURIE_WORKER_OTEL_EXPORTER_OTLP_ENDPOINT= \
+             LANGFUSE_HOST= OTEL_EXPORTER_OTLP_ENDPOINT= \
+             SLACK_API_BASE_URL=http://localhost:8155/api/ \
              SLACK_BOT_TOKEN=xoxb-dev \
-             docker compose --profile core -p curie -f compose.dev.yaml up -d --wait curie-worker"
+             docker compose --profile core -p curie -f compose.dev.yaml up -d --wait curie-worker curie-channel-gateway"
         );
         assert!(
             !second.contains("curie-dispatcher"),
@@ -1184,14 +1220,17 @@ mod tests {
     /// stack that never started one, and every span pays a synchronous DNS retry.
     #[test]
     fn up_and_local_connect_agree_on_otel_endpoint_override_for_every_minimal() {
-        for minimal in [false, true] {
+        for (minimal, observability) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut up_opts = crate::local::LocalOpts::for_file("compose.dev.yaml");
             up_opts.minimal = minimal;
+            up_opts.observability = observability;
             let up_env = crate::local::up_command(&up_opts).env;
             let connect_env = local_connect_commands(&local_comms_opts_with(
                 false,
                 ModelMode::DefaultFake,
                 minimal,
+                observability,
             ))[0]
                 .env
                 .clone();
@@ -1203,7 +1242,7 @@ mod tests {
                 .find(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT");
             assert_eq!(
                 up_override, connect_override,
-                "minimal={minimal}: up_command and local_connect_commands disagree on \
+                "minimal={minimal} observability={observability}: up_command and local_connect_commands disagree on \
                  OTEL_EXPORTER_OTLP_ENDPOINT; up={up_env:?} connect={connect_env:?}"
             );
         }
@@ -1211,17 +1250,20 @@ mod tests {
 
     /// Same anti-drift guard (issue #545) for the DISCONNECT leg: its
     /// worker-restarting command must agree with `local up` on
-    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, for both `minimal` values.
+    /// `OTEL_EXPORTER_OTLP_ENDPOINT`, for every profile combination.
     #[test]
     fn up_and_local_disconnect_agree_on_otel_endpoint_override_for_every_minimal() {
-        for minimal in [false, true] {
+        for (minimal, observability) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut up_opts = crate::local::LocalOpts::for_file("compose.dev.yaml");
             up_opts.minimal = minimal;
+            up_opts.observability = observability;
             let up_env = crate::local::up_command(&up_opts).env;
             let disconnect_env = local_disconnect_commands(&local_comms_opts_with(
                 true,
                 ModelMode::DefaultFake,
                 minimal,
+                observability,
             ))[1]
                 .env
                 .clone();
@@ -1233,7 +1275,7 @@ mod tests {
                 .find(|(k, _)| k == "OTEL_EXPORTER_OTLP_ENDPOINT");
             assert_eq!(
                 up_override, disconnect_override,
-                "minimal={minimal}: up_command and local_disconnect_commands disagree on \
+                "minimal={minimal} observability={observability}: up_command and local_disconnect_commands disagree on \
                  OTEL_EXPORTER_OTLP_ENDPOINT; up={up_env:?} disconnect={disconnect_env:?}"
             );
         }

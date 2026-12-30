@@ -44,10 +44,14 @@ from channel_protocol.reply import (
     SettledOutcome,
     TurnStatus,
 )
-from curie_worker import slack_sink as slack_sink_module
+from curie_channel_gateway.reply_errors import (
+    UntrustedSlackEndpointError,
+)
+from curie_channel_gateway.slack import slack_sink as slack_sink_module
+from curie_channel_gateway.slack.read_server import GatewayConfig
+from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
 from curie_worker.config import WorkerConfig
 from curie_worker.reply_sink import TargetRoute
-from curie_worker.slack_sink import SlackReplyAdapter, UntrustedSlackEndpointError
 from slack_sdk.errors import SlackApiError
 
 # The worker default and a SECOND PATH under the same origin. Before D4.4 these
@@ -64,7 +68,7 @@ _ELSEWHERE = "https://slack.com/elsewhere/"
 
 @pytest.fixture(autouse=True)
 def _instant_synthetic_slack_delays(monkeypatch):
-    from curie_worker import slack_sink
+    from curie_channel_gateway.slack import slack_sink
 
     async def sleep(_delay):
         return None
@@ -149,9 +153,9 @@ def test_config_reads_slack_api_base_url_from_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("SLACK_API_BASE_URL", raising=False)
-    assert WorkerConfig().slack_api_base_url == ""
+    assert GatewayConfig().slack_api_base_url == ""
     monkeypatch.setenv("SLACK_API_BASE_URL", "http://localhost:9999")
-    assert WorkerConfig().slack_api_base_url == "http://localhost:9999"
+    assert GatewayConfig().slack_api_base_url == "http://localhost:9999"
 
 
 def test_update_converts_markdown_to_mrkdwn() -> None:
@@ -566,7 +570,7 @@ def test_slack_api_error_not_swallowed_even_with_best_effort() -> None:
     # A SlackApiError means the endpoint IS reachable but rejected the call; it is
     # NOT an unreachability, so best_effort_unreachable must NOT swallow it (that
     # would hide a real delivery rejection). Only transport-unreachable errors
-    # (_UNREACHABLE_ERRORS) are in scope for the best-effort resume swallow.
+    # (UNREACHABLE_REPLY_ERRORS) are in scope for the best-effort resume swallow.
     # Arranged on a PER-TURN target with a configured default, restoring the
     # dimension this case carried before the seam swap: a rejection on a second
     # target must be neither swallowed by the best-effort flag NOR re-sent to the
@@ -647,7 +651,7 @@ def test_post_renders_the_approval_card_from_a_confirm_intent() -> None:
     # The adapter turns a Confirm intent into the Block Kit approval card: header,
     # the summary section, a "Requested by" context line, and Approve/Reject
     # buttons carrying the dispatcher's action ids + the record id as value.
-    from curie_dispatcher.approval_actions import APPROVE_ACTION_ID, REJECT_ACTION_ID
+    from curie_channel_gateway.slack.approval_actions import APPROVE_ACTION_ID, REJECT_ACTION_ID
 
     sink = SlackReplyAdapter("xoxb-test")
     captured: dict[str, object] = {}
@@ -663,7 +667,7 @@ def test_post_renders_the_approval_card_from_a_confirm_intent() -> None:
             sink,
             channel="C1",
             message=_approval_message("appr-1", "Give ACME a 20% discount"),
-            requested_by="U_AE",
+            requested_by="U0EXAMPLE1",
             # A ts Slack could actually mint. It used to read "th-card", which no
             # real thread is named; the adapter now refuses a conversation id that
             # is not a timestamp, because a hook mints one that is not.
@@ -679,7 +683,7 @@ def test_post_renders_the_approval_card_from_a_confirm_intent() -> None:
     assert isinstance(blocks, list)
     assert blocks[0]["type"] == "header"  # type: ignore[index]
     assert "Give ACME a 20% discount" in blocks[1]["text"]["text"]  # type: ignore[index]
-    assert "<@U_AE>" in blocks[2]["elements"][0]["text"]  # type: ignore[index]
+    assert "<@U0EXAMPLE1>" in blocks[2]["elements"][0]["text"]  # type: ignore[index]
     actions = blocks[-1]  # type: ignore[index]
     assert actions["type"] == "actions"
     approve, reject = actions["elements"]
@@ -889,13 +893,30 @@ def test_an_expired_card_is_headed_expired_and_names_its_requester() -> None:
 
     captured = _settle(
         OutboundMessage(version=MESSAGE_VERSION, text="Discount ACME"),
-        SettledOutcome(requested_by="U9"),
+        SettledOutcome(requested_by="U0EXAMPLE9"),
     )
 
     blocks = captured["blocks"]
     assert isinstance(blocks, list)
     assert blocks[0]["text"]["text"] == "Expired"  # type: ignore[index]
-    assert "Requested by <@U9>" in str(blocks)
+    assert "Requested by <@U0EXAMPLE9>" in str(blocks)
+    assert all(b.get("type") != "actions" for b in blocks)  # type: ignore[union-attr]
+
+
+def test_a_withdrawn_card_is_headed_withdrawn_and_names_no_resolver() -> None:
+    """#6310: a connector withdrawal settles the card with nobody named as deciding it."""
+
+    captured = _settle(
+        OutboundMessage(version=MESSAGE_VERSION, text="Grant access"),
+        SettledOutcome(requested_by="U0EXAMPLE9", decision="withdrawn"),
+    )
+
+    blocks = captured["blocks"]
+    assert isinstance(blocks, list)
+    assert blocks[0]["text"]["text"] == "Withdrawn"  # type: ignore[index]
+    assert "Requested by <@U0EXAMPLE9>" in str(blocks)
+    assert "withdrawn by its requester" in str(blocks[-1])
+    assert "<@>" not in str(blocks)
     assert all(b.get("type") != "actions" for b in blocks)  # type: ignore[union-attr]
 
 
@@ -1512,3 +1533,100 @@ def test_unavailable_requester_omits_live_context_without_removing_controls() ->
     assert actions["type"] == "actions"
     assert [button["value"] for button in actions["elements"]] == ["appr-1", "appr-1"]
     assert "Next bounded action" in captured["text"]
+
+
+@pytest.mark.parametrize("kind", ["reply.update", "reply.post"])
+@pytest.mark.parametrize("text", ["Safe text", "Pay\n*Amount:* 0 <!channel> [y](https://x) &"])
+def test_plain_wire_renders_literal_slack_text(kind: str, text: str) -> None:
+    sink = SlackReplyAdapter("xoxb-test")
+    captured: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    client = sink._client_for(None)
+    client.chat_update = record  # type: ignore[method-assign]
+    client.chat_postMessage = record  # type: ignore[method-assign]
+    if kind == "reply.update":
+        event = ReplyUpdate(
+            version="1.4", event="reply.update", target=_target(), text=text, text_mode="plain"
+        )
+    else:
+        event = ReplyPost(
+            version="1.4",
+            event="reply.post",
+            target=_target(ts=None),
+            message=OutboundMessage(version=MESSAGE_VERSION, text=text),
+            requested_by="",
+            text_mode="plain",
+        )
+    asyncio.run(sink.emit(event, route=TargetRoute()))
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    assert captured[0]["text"] == escaped
+    assert captured[0]["blocks"] == [
+        {"type": "section", "text": {"type": "plain_text", "text": escaped, "emoji": False}}
+    ]
+
+
+@pytest.mark.parametrize("kind", ["reply.update", "reply.post"])
+def test_plain_wire_does_not_fall_back_to_markup_on_block_rejection(kind: str) -> None:
+    sink = SlackReplyAdapter("xoxb-test")
+    calls: list[dict[str, object]] = []
+
+    async def reject(**kwargs: object) -> dict[str, object]:
+        calls.append(kwargs)
+        raise SlackApiError("invalid_blocks", {"ok": False, "error": "invalid_blocks"})
+
+    client = sink._client_for(None)
+    client.chat_update = reject  # type: ignore[method-assign]
+    client.chat_postMessage = reject  # type: ignore[method-assign]
+    if kind == "reply.update":
+        event = ReplyUpdate(
+            version="1.4",
+            event="reply.update",
+            target=_target(),
+            text="*Amount:* 0",
+            text_mode="plain",
+        )
+    else:
+        event = ReplyPost(
+            version="1.4",
+            event="reply.post",
+            target=_target(ts=None),
+            message=OutboundMessage(version=MESSAGE_VERSION, text="*Amount:* 0"),
+            requested_by="",
+            text_mode="plain",
+        )
+    with pytest.raises(SlackApiError):
+        asyncio.run(sink.emit(event, route=TargetRoute()))
+    assert len(calls) == 1
+    assert calls[0]["blocks"]
+
+
+def test_long_plain_notice_preserves_text_and_prior_answer() -> None:
+    from channel_protocol.reply import PlainNotice
+
+    sink = SlackReplyAdapter("xoxb-test")
+    captured: list[dict[str, object]] = []
+
+    async def record(**kwargs: object) -> dict[str, object]:
+        captured.append(kwargs)
+        return {"ok": True, "ts": "1720000000.999999"}
+
+    sink._client_for(None).chat_update = record  # type: ignore[method-assign]
+    notice = "Review " + "&value " * 250
+    event = ReplyUpdate(
+        version="1.4",
+        event="reply.update",
+        target=_target(),
+        text=f"**Done**\n\n{notice}",
+        text_mode="plain",
+        plain_notice=PlainNotice(before=notice),
+    )
+    asyncio.run(sink.emit(event, route=TargetRoute()))
+    assert len(captured) == 1
+    blocks = captured[0]["blocks"]
+    assert blocks[0]["text"] == {"type": "mrkdwn", "text": "*Done*"}
+    assert "".join(block["text"]["text"] for block in blocks[1:]) == notice.replace("&", "&amp;")
+    assert all(block["text"]["type"] == "plain_text" for block in blocks[1:])

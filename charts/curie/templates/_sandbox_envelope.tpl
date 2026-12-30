@@ -1,13 +1,4 @@
-{{/*
-Sandbox resource profiles (#4889, ADR-0059 "every ceiling is an
-operator-overridable chart value").
-
-curie.sandboxProfileName: (dict "root" $ "agent" <name, "" for the generic
-template>) -> the profile name for that template:
-  1. agentSandbox.agentResourceProfiles.<agent> when set;
-  2. `factory` when factory.enabled and factory.sandboxEgress.<agent> is true;
-  3. `standard` otherwise (always for the generic template).
-*/}}
+{{/* Sandbox resource profiles (#4889, ADR-0059). curie.sandboxProfileName (dict "root" $ "agent" <name or "">): agentSandbox.agentResourceProfiles.<agent>, else `factory` when factory.enabled and factory.sandboxEgress.<agent>, else `standard`. */}}
 {{- define "curie.sandboxProfileName" -}}
 {{- $root := .root -}}
 {{- $agent := .agent -}}
@@ -24,13 +15,7 @@ standard
 {{- end -}}
 {{- end -}}
 
-{{/*
-curie.sandboxEnvelope.bytes: a quantity -> its byte count as a decimal string,
-or "" when the form is not one this render-time check compares. Only bare
-integers and the binary suffixes Ki, Mi, Gi and Ti are compared; decimal SI
-(1G), fractions, exponents, `m`, Pi and Ei are left to the API server, which
-still refuses request > limit at pod create.
-*/}}
+{{/* curie.sandboxEnvelope.bytes: quantity to byte count string, or "" for forms not compared here. Only bare integers and Ki, Mi, Gi, Ti are compared; the rest is left to the API server. */}}
 {{- define "curie.sandboxEnvelope.bytes" -}}
 {{- $q := toString . -}}
 {{- if regexMatch "^(0|[1-9][0-9]*)(Ki|Mi|Gi|Ti)?$" $q -}}
@@ -49,29 +34,7 @@ is zero or it starts with "-", else "".
 {{- if or (hasPrefix "-" $q) (regexMatch "^\\+?(0+\\.?0*|\\.0+)([eE][+-]?[0-9]+|[A-Za-z]*)$" $q) -}}true{{- end -}}
 {{- end -}}
 
-{{/*
-curie.sandboxEnvelope: (dict "root" $ "agent" <name or "">) -> JSON
-  {"profile", "resources": {"requests", "limits"}, "workspaceSizeLimit",
-   "writable": [one sizeLimit per runner.hardening.writablePaths entry]}
-
-The profile catalog (agentSandbox.resourceProfiles) is consulted only for a
-field no explicit value supplies, so a values set without the catalog (a
-release made by a chart <= 0.14.0, reused with --reuse-values) renders from its
-explicit generic keys. Precedence:
-  resources, per pair (cpu, memory, ephemeral-storage): when either
-    agentSandbox.runner.resources.requests.<r> or .limits.<r> is set, the pair
-    comes from those generic keys for EVERY template, the unset side from the
-    `standard` profile; otherwise both sides come from the selected profile.
-  workspace: agentSandbox.workspaceSizeLimits.<agent> > runner.workspace.sizeLimit
-    > profile workspaceSizeLimit (only while runner.workspace.enabled).
-  writable path: runner.hardening.writablePathSizeLimit (every path) > profile
-    homeSizeLimit for runner.hardening.home, tmpSizeLimit for /tmp,
-    writablePathSizeLimit for any other path (only while hardening.enabled).
-Every needed field must resolve (ADR-0059: finite bounds), and memory and
-ephemeral-storage requests must not exceed their limits (see
-curie.sandboxEnvelope.bytes for the forms compared); each failure names the
-template, the profile and the keys to set.
-*/}}
+{{/* curie.sandboxEnvelope: (dict "root" $ "agent" <name or "">) -> JSON {profile, resources, workspaceSizeLimit, workspaceSizeKey, writable, writableKeys, writableEphemeral (true only for runner.hardening.home), scratchVolume {type, storageClassName}}. A missing scratchVolume or type means emptyDir; allowed types are emptyDir and ephemeral. The profile catalog is consulted only for a field no explicit value supplies, so a catalog-less values set (--reuse-values from chart <= 0.14.0) renders from generic keys. Resources, per pair: if either agentSandbox.runner.resources.requests.<r> or .limits.<r> is set, the pair comes from the generic keys for EVERY template (unset side from `standard`), else from the profile. Workspace: agentSandbox.workspaceSizeLimits.<agent>, runner.workspace.sizeLimit, then profile. Writable path: runner.hardening.writablePathSizeLimit, then profile. Every field must resolve (ADR-0059); requests must not exceed limits. */}}
 {{- define "curie.sandboxEnvelope" -}}
 {{- $root := .root -}}
 {{- $agent := .agent -}}
@@ -87,6 +50,25 @@ template, the profile and the keys to set.
 {{- end -}}
 {{- $profile := get $catalog $name | default dict -}}
 {{- $pkey := printf "agentSandbox.resourceProfiles.%s" $name -}}
+{{- /* Missing scratchVolume (a release reused from a chart that has no such
+       key) stays emptyDir. A present type is used as written, including an
+       empty string, which the refusal below rejects. An empty class is omitted
+       at render. */ -}}
+{{- $scratchType := "emptyDir" -}}
+{{- $scratchClass := "" -}}
+{{- $scratchRaw := get $profile "scratchVolume" -}}
+{{- if and (not (kindIs "invalid" $scratchRaw)) (kindIs "map" $scratchRaw) -}}
+{{- if hasKey $scratchRaw "type" -}}
+{{- $scratchType = toString (get $scratchRaw "type") -}}
+{{- end -}}
+{{- $scratchClassRaw := get $scratchRaw "storageClassName" -}}
+{{- if not (kindIs "invalid" $scratchClassRaw) -}}
+{{- $scratchClass = toString $scratchClassRaw -}}
+{{- end -}}
+{{- end -}}
+{{- if and (ne $scratchType "emptyDir") (ne $scratchType "ephemeral") -}}
+{{- fail (printf "%s.scratchVolume.type %q is not emptyDir or ephemeral" $pkey $scratchType) -}}
+{{- end -}}
 {{- $std := get $catalog "standard" | default dict -}}
 {{- $gen := $runner.resources | default dict -}}
 {{- $genSides := dict "requests" (get $gen "requests" | default dict) "limits" (get $gen "limits" | default dict) -}}
@@ -136,6 +118,7 @@ template, the profile and the keys to set.
 {{- end -}}
 {{- end -}}
 {{- $ws := "" -}}
+{{- $workspaceSizeKey := "" -}}
 {{- $wf := $runner.workspace | default dict -}}
 {{- if $wf.enabled -}}
 {{- $k := "" -}}
@@ -161,8 +144,11 @@ template, the profile and the keys to set.
 {{- if include "curie.sandboxEnvelope.nonpositive" $ws -}}
 {{- fail (printf "sandbox workspace sizeLimit %v for the %s (profile %s) from %s is not a positive quantity; the kubelet does not enforce a zero or negative emptyDir sizeLimit (ADR-0059 requires a finite sizeLimit)" $ws $who $name $k) -}}
 {{- end -}}
+{{- $workspaceSizeKey = $k -}}
 {{- end -}}
 {{- $writable := list -}}
+{{- $writableKeys := list -}}
+{{- $writableEphemeral := list -}}
 {{- $h := $runner.hardening | default dict -}}
 {{- if $h.enabled -}}
 {{- $gw := get $h "writablePathSizeLimit" -}}
@@ -184,9 +170,15 @@ template, the profile and the keys to set.
 {{- fail (printf "sandbox writable path %s sizeLimit %v for the %s (profile %s) from %s is not a positive quantity; the kubelet does not enforce a zero or negative emptyDir sizeLimit (ADR-0059 requires a finite sizeLimit)" $p $v $who $name $vk) -}}
 {{- end -}}
 {{- $writable = append $writable $v -}}
+{{- $writableKeys = append $writableKeys $vk -}}
+{{- if eq (toString $p) (toString (get $h "home" | default "")) -}}
+{{- $writableEphemeral = append $writableEphemeral true -}}
+{{- else -}}
+{{- $writableEphemeral = append $writableEphemeral false -}}
 {{- end -}}
 {{- end -}}
-{{- toJson (dict "profile" $name "resources" $out "workspaceSizeLimit" $ws "writable" $writable) -}}
+{{- end -}}
+{{- toJson (dict "profile" $name "resources" $out "workspaceSizeLimit" $ws "workspaceSizeKey" $workspaceSizeKey "writable" $writable "writableKeys" $writableKeys "writableEphemeral" $writableEphemeral "scratchVolume" (dict "type" $scratchType "storageClassName" $scratchClass)) -}}
 {{- end -}}
 
 {{/*
@@ -213,12 +205,7 @@ before any template renders from it.
 {{- end -}}
 {{- end -}}
 
-{{/*
-curie.sandboxEnvelope.summary: (dict "root" $ "env" <curie.sandboxEnvelope
-fromJson>) -> one NOTES line body naming every effective limit separately:
-"memory <req>/<limit>, cpu <req>/<limit>, ephemeral-storage <req>/<limit>,
-workspace <size>, home <size>, tmp <size>" ("none" where no volume renders).
-*/}}
+{{/* curie.sandboxEnvelope.summary: (dict "root" $ "env" <envelope fromJson>) -> one NOTES line body naming every effective limit ("none" where no volume renders). */}}
 {{- define "curie.sandboxEnvelope.summary" -}}
 {{- $env := .env -}}
 {{- $h := .root.Values.agentSandbox.runner.hardening | default dict -}}
@@ -235,36 +222,22 @@ workspace <size>, home <size>, tmp <size>" ("none" where no volume renders).
 {{- printf "memory %v/%v, cpu %v/%v, ephemeral-storage %v/%v, workspace %s, home %s, tmp %s" (get $req "memory") (get $lim "memory") (get $req "cpu") (get $lim "cpu") (get $req "ephemeral-storage") (get $lim "ephemeral-storage") (toString ($env.workspaceSizeLimit | default "none")) $home $tmp -}}
 {{- end -}}
 
-{{/*
-curie.sandboxEnvelope.differing: root -> JSON list of {"agent", "env"} for
-every per-agent pool whose effective envelope differs from the generic
-template's in any field (#4889 A6). Used by NOTES.
-*/}}
+{{/* curie.sandboxEnvelope.differing: root -> JSON list of {agent, env} for per-agent pools whose envelope differs from the generic template's (#4889 A6). Used by NOTES. */}}
 {{- define "curie.sandboxEnvelope.differing" -}}
 {{- $root := . -}}
 {{- $generic := include "curie.sandboxEnvelope" (dict "root" $root "agent" "") | fromJson -}}
-{{- $gkey := toJson (list $generic.resources $generic.workspaceSizeLimit $generic.writable) -}}
+{{- $gkey := toJson (list $generic.resources $generic.workspaceSizeLimit $generic.writable $generic.scratchVolume $generic.workspaceSizeKey $generic.writableKeys $generic.writableEphemeral) -}}
 {{- $out := list -}}
 {{- range $agent := include "curie.agentSandboxPoolAgents" $root | fromJsonArray -}}
 {{- $env := include "curie.sandboxEnvelope" (dict "root" $root "agent" $agent) | fromJson -}}
-{{- if ne $gkey (toJson (list $env.resources $env.workspaceSizeLimit $env.writable)) -}}
+{{- if ne $gkey (toJson (list $env.resources $env.workspaceSizeLimit $env.writable $env.scratchVolume $env.workspaceSizeKey $env.writableKeys $env.writableEphemeral)) -}}
 {{- $out = append $out (dict "agent" $agent "env" $env) -}}
 {{- end -}}
 {{- end -}}
 {{- toJson $out -}}
 {{- end -}}
 
-{{/*
-curie.api.resources: root -> YAML of api.resources with limits.memory resolved
-(#4939). Shared by the API Deployment and the schema-migrate Job.
-  1. an explicit non-empty api.resources.limits.memory wins for every install;
-  2. else agentSandbox.resourceProfiles.<profile>.apiMemoryLimit, where the
-     profile is `factory` when factory.enabled is true, else `standard`.
-Every other key an operator set is kept. A release made by an older chart and
-reused with --reuse-values carries an explicit limit from its own values.yaml,
-so it resolves at step 1 even without a profile catalog. A limit that resolves
-to nothing fails the render (ADR-0059: finite bounds).
-*/}}
+{{/* curie.api.resources: root -> api.resources with limits.memory resolved (#4939), shared by the API Deployment and schema-migrate Job: explicit api.resources.limits.memory wins, else the profile's apiMemoryLimit (`factory` when factory.enabled, else `standard`); resolving to nothing fails the render (ADR-0059). */}}
 {{- define "curie.api.resources" -}}
 {{- $root := . -}}
 {{- $res := deepCopy ($root.Values.api.resources | default dict) -}}

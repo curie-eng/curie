@@ -9,11 +9,15 @@ tests/vectors/connector-caller-refusal.json, which the runner reads too.
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import json
 import logging
+import socket
 import subprocess
 import sys
+import time
+import uuid
 from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -25,6 +29,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curie_connector_proxy import __main__ as proxy_main
 from curie_connector_proxy import caller, server
+from curie_test_support.static_shell import wait_until
 
 _ROOT = Path(__file__).resolve().parents[3]
 _TOKENS = json.loads(
@@ -36,7 +41,7 @@ _REFUSAL = json.loads(
 _VECTOR = next(v for v in _TOKENS["vectors"] if v["name"] == "a_plain_agent_name")
 _TOKEN = str(_VECTOR["minted"])
 _BEFORE_EXPIRY = int(_VECTOR["exp"]) - 10
-_GRANT_SEED = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="
+_GRANT_SEED = base64.b64encode(bytes(range(32))).decode()
 _GATED_TOOLS = ("github/merge_pull_request",)
 _CONNECTOR = "github"
 _MERGE_CALL = (
@@ -91,6 +96,7 @@ def _config(
     gated_tools: tuple[str, ...] = (),
     connector: str = "",
     grant_store: Any | None = None,
+    routes: tuple[server.RouteConfig, ...] = (),
 ) -> server.ProxyConfig:
     # Only the grant tests pass these. An empty gate must keep today's constructor
     # call, or every existing refusal would fail before its own reason.
@@ -101,6 +107,8 @@ def _config(
         extra["connector"] = connector
     if grant_store is not None:
         extra["grant_store"] = grant_store
+    if routes:
+        extra["routes"] = routes
     return server.ProxyConfig(
         listen_port=8480,
         upstream_port=upstream_port,
@@ -159,6 +167,7 @@ async def _serving(
     gated_tools: tuple[str, ...] = (),
     connector: str = "",
     grant_store: Any | None = None,
+    routes: tuple[server.RouteConfig, ...] = (),
 ) -> AsyncIterator[tuple[_Upstream, TestServer]]:
     upstream = _Upstream()
     upstream_server = TestServer(upstream.app, handler_cancellation=True)
@@ -174,6 +183,7 @@ async def _serving(
                 gated_tools=gated_tools,
                 connector=connector,
                 grant_store=grant_store,
+                routes=routes,
             ),
             clock=lambda: clock,
         ),
@@ -200,6 +210,7 @@ def test_the_refusal_vector_carries_only_known_keys() -> None:
         "content_type",
         "unpaired",
         "vectors",
+        "principal_refusals",
     }
     unpaired = _REFUSAL["unpaired"]
     assert set(unpaired) == {"why", "token", "refusal"}
@@ -211,6 +222,14 @@ def test_the_refusal_vector_carries_only_known_keys() -> None:
         assert set(vector) == {"refusal", "body"}
     assert _REFUSAL["header"] == caller.HEADER
     assert _REFUSAL["status"] == server.REFUSAL_STATUS
+    principal_refusals = _REFUSAL["principal_refusals"]
+    for entry in principal_refusals:
+        assert set(entry) == {"name", "why", "token", "refusal"}, entry.get("name")
+        # Each names a refusal whose body the corpus already freezes.
+        assert entry["refusal"] in caller.REFUSALS, entry["name"]
+    refused_as = {entry["refusal"] for entry in principal_refusals}
+    assert {caller.INVALID, caller.NOT_ADMITTED} <= refused_as
+    assert len({entry["name"] for entry in principal_refusals}) == len(principal_refusals)
 
 
 # @spec ADR-0168 d7
@@ -315,6 +334,136 @@ def test_a_run_token_sets_identity_headers_and_drops_forged_ones() -> None:
             assert seen["headers"][caller.WORK_ITEM_HEADER] == run_vector["work_item"]
             assert caller.HEADER not in seen["headers"]
             assert "forged-run" not in seen["headers"].values()
+
+    _run(go)
+
+
+def _body_for(refusal: str) -> dict[str, Any]:
+    return next(v["body"] for v in _REFUSAL["vectors"] if v["refusal"] == refusal)
+
+
+# @spec CONNECTOR-REQUESTER-2
+@pytest.mark.parametrize("entry", _REFUSAL["principal_refusals"], ids=lambda e: e["name"])
+def test_a_principal_refusal_answers_the_frozen_body_and_never_reaches_the_server(
+    entry: dict[str, Any],
+) -> None:
+    # A requester never changes a refusal or its body: the same 403 and the
+    # same JSON-RPC error as an agent-only token refused for the same reason.
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    proxy.make_url("/mcp"),
+                    json={"x": 1},
+                    headers={caller.HEADER: str(entry["token"])},
+                ) as answer:
+                    assert answer.status == _REFUSAL["status"]
+                    assert answer.content_type == _REFUSAL["content_type"]
+                    assert "WWW-Authenticate" not in answer.headers
+                    assert await answer.json() == _body_for(entry["refusal"])
+            assert upstream.seen == []
+
+    _run(go)
+
+
+_FORGED = _TOKENS["forged_principal_headers"]
+_FORGED_CCT = [case for case in _FORGED["cases"] if case["token_kind"] == "cct"]
+
+
+def _no_principal_header(headers: Any) -> bool:
+    """No copy of the principal header, in any letter case."""
+
+    wanted = str(_FORGED["header"]).lower()
+    return all(name.lower() != wanted for name in headers)
+
+
+_HEADER_CASES: list[dict[str, Any]] = _TOKENS["principal_headers"]["cases"]
+_HEADER_BY_NAME = {str(c["name"]): c for c in _HEADER_CASES}
+_HUMAN_HEADER = str(_HEADER_BY_NAME["the_human_requester_header"]["header"])
+_HUMAN_VECTOR = next(v for v in _TOKENS["vectors"] if v["name"] == "a_human_requester")
+_HUMAN_TOKEN = str(_HUMAN_VECTOR["minted"])
+
+
+def _header_for(principal: dict[str, Any]) -> str:
+    """The corpus header for a principal: the one value the proxy may set for it."""
+
+    return str(next(c["header"] for c in _HEADER_CASES if c["principal"] == principal))
+
+
+def _principal_copies(headers: Any) -> list[str]:
+    """Every principal header value the connector received, in any letter case."""
+
+    wanted = caller.PRINCIPAL_HEADER.lower()
+    return [value for name, value in headers.items() if name.lower() == wanted]
+
+
+# @spec CONNECTOR-REQUESTER-4
+def test_the_forged_principal_cases_cover_the_caller_path() -> None:
+    assert _FORGED["header"] == caller.PRINCIPAL_HEADER
+    assert _FORGED_CCT
+    assert any(len(case["inbound"]) > 1 for case in _FORGED_CCT)
+    for case in _FORGED_CCT:
+        assert set(case) == {"name", "why", "token_kind", "inbound"}
+
+
+# @spec CONNECTOR-REQUESTER-4
+@pytest.mark.parametrize("case", _FORGED_CCT, ids=lambda c: c["name"])
+def test_a_forged_principal_header_is_stripped_and_the_caller_still_admitted(
+    case: dict[str, Any],
+) -> None:
+    inbound = [(str(name), str(value)) for name, value in case["inbound"]]
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    proxy.make_url("/mcp"),
+                    data=b"{}",
+                    headers=[(caller.HEADER, _TOKEN), *inbound],
+                ) as answer:
+                    # Liveness: a forged header is dropped, not a refusal.
+                    assert answer.status == 201
+            [seen] = upstream.seen
+            assert _no_principal_header(seen["headers"])
+            assert seen["headers"].getall(caller.PRINCIPAL_HEADER, []) == []
+            for _name, value in inbound:
+                assert value not in seen["headers"].values()
+            assert seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            assert caller.HEADER not in seen["headers"]
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-2
+@pytest.mark.parametrize("name", ["a_human_requester", "the_same_requester_on_a_work_item_run"])
+def test_a_principal_bearing_token_is_admitted_with_its_agent_headers(name: str) -> None:
+    vector = next(v for v in _TOKENS["vectors"] if v["name"] == name)
+    assert vector["public"] == _VECTOR["public"]
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            async with aiohttp.ClientSession() as client:
+                async with client.post(
+                    proxy.make_url("/mcp"),
+                    data=b"{}",
+                    headers={caller.HEADER: str(vector["minted"])},
+                ) as answer:
+                    assert answer.status == 201
+            [seen] = upstream.seen
+            assert seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            if "run" in vector:
+                assert seen["headers"][caller.RUN_HEADER] == vector["run"]
+                assert seen["headers"][caller.WORK_ITEM_HEADER] == vector["work_item"]
+            assert caller.HEADER not in seen["headers"]
+            # The bearer never reaches the connector, and neither does its
+            # signed payload.
+            forwarded = "\n".join(seen["headers"].values())
+            assert str(vector["minted"]).split(".")[1] not in forwarded
+            # ADR 0270 decision 4: the proxy sets exactly one principal header
+            # from the verified claim, and a connector reads the signed human back.
+            expected = _header_for(vector["principal"])
+            assert _principal_copies(seen["headers"]) == [expected]
+            assert caller.read_principal_header(expected) == caller.Principal(**vector["principal"])
 
     _run(go)
 
@@ -727,10 +876,6 @@ def _gated(**kwargs: Any) -> Any:
     return _serving(gated_tools=_GATED_TOOLS, connector=_CONNECTOR, **kwargs)
 
 
-# A gated tools/call needs one matching grant. Other methods and ungated tools
-# stay on the forward path, and the posted bytes are what the server receives.
-
-
 def test_a_gated_tools_call_without_a_grant_is_refused_and_never_reaches_the_server() -> None:
     async def go() -> None:
         async with _gated() as (upstream, proxy):
@@ -744,7 +889,7 @@ def test_a_gated_tools_call_without_a_grant_is_refused_and_never_reaches_the_ser
 
 
 def test_a_matching_grant_is_forwarded_once_and_a_replay_is_refused() -> None:
-    grant = _mint_grant("merge_pull_request", {"n": 1}, jti="jti-1")
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4()))
     headers = _caller_headers(grant)
 
     async def go() -> None:
@@ -764,7 +909,7 @@ def test_a_matching_grant_is_forwarded_once_and_a_replay_is_refused() -> None:
 
 
 def test_a_second_proxy_sharing_the_grant_store_rejects_the_same_jti() -> None:
-    grant = _mint_grant("merge_pull_request", {"n": 1}, jti="jti-1")
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4()))
     headers = _caller_headers(grant)
     store = MemoryGrantStore()
 
@@ -785,13 +930,13 @@ def test_a_second_proxy_sharing_the_grant_store_rejects_the_same_jti() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool", "arguments", "jti"),
-    [("other_tool", {"n": 1}, "jti-tool"), ("merge_pull_request", {"n": 2}, "jti-args")],
+    ("tool", "arguments"),
+    [("other_tool", {"n": 1}), ("merge_pull_request", {"n": 2})],
 )
 def test_a_grant_for_another_tool_or_other_arguments_never_reaches_the_server(
-    tool: str, arguments: dict[str, int], jti: str
+    tool: str, arguments: dict[str, int]
 ) -> None:
-    grant = _mint_grant(tool, arguments, jti=jti)
+    grant = _mint_grant(tool, arguments, jti=str(uuid.uuid4()))
 
     async def go() -> None:
         async with _gated(grant_store=MemoryGrantStore()) as (upstream, proxy):
@@ -832,7 +977,7 @@ def test_tools_list_is_forwarded_without_a_grant() -> None:
 
 
 def test_a_post_that_is_not_a_tools_call_is_forwarded_without_a_grant() -> None:
-    body = b'{"x":1}'
+    body = b'{"jsonrpc":"2.0","method":"notifications/initialized"}'
 
     async def go() -> None:
         async with _gated(grant_store=MemoryGrantStore()) as (upstream, proxy):
@@ -841,6 +986,360 @@ def test_a_post_that_is_not_a_tools_call_is_forwarded_without_a_grant() -> None:
             assert [seen["body"] for seen in upstream.seen] == [body]
 
     _run(go)
+
+
+@pytest.mark.parametrize(
+    ("method", "body", "headers", "reason"),
+    [
+        ("POST", b"", {}, "invalid_json"),
+        ("POST", b"{", {}, "invalid_json"),
+        ("POST", b"\xff", {}, "invalid_json"),
+        ("POST", b'{"jsonrpc":"2.0","id":NaN,"method":"tools/list"}', {}, "invalid_json"),
+        ("POST", b"null", {}, "unclassifiable_message"),
+        ("POST", b"[]", {}, "unclassifiable_message"),
+        ("POST", b'[{"jsonrpc":"2.0","method":"tools/list"},42]', {}, "unclassifiable_message"),
+        ("POST", b'{"jsonrpc":"2.0","method":"tools/call"}', {}, "unclassifiable_message"),
+        (
+            "POST",
+            b'{"jsonrpc":"2.0","id":1,"id":1,"method":"tools/list"}',
+            {},
+            "duplicate_json_key",
+        ),
+        (
+            "POST",
+            b'{"jsonrpc":"2.0","method":"tools/list","params":{"nested":[{"a":1,"a":1}]}}',
+            {},
+            "duplicate_json_key",
+        ),
+        (
+            "POST",
+            gzip.compress(b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'),
+            {"Content-Encoding": "gzip"},
+            "content_encoding",
+        ),
+        ("POST", b"{}", {"Content-Encoding": "br"}, "content_encoding"),
+        ("PUT", None, {}, "unsupported_method"),
+        ("GET", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', {}, "session_body"),
+        ("DELETE", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}', {}, "session_body"),
+    ],
+    ids=[
+        "empty-post",
+        "truncated-json",
+        "invalid-utf8",
+        "non-json-number",
+        "scalar",
+        "empty-batch",
+        "unclassifiable-batch-member",
+        "unnamed-tool",
+        "duplicate-key",
+        "nested-duplicate-key",
+        "gzip",
+        "other-encoding",
+        "unsupported-method",
+        "get-with-body",
+        "delete-with-body",
+    ],
+)
+def test_mcp_inspection_refuses_unclassifiable_requests(
+    method: str,
+    body: bytes | None,
+    headers: dict[str, str],
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def go() -> None:
+        async with _gated() as (upstream, proxy), aiohttp.ClientSession() as client:
+            async with client.request(
+                method,
+                proxy.make_url("/mcp"),
+                data=body,
+                headers={"Content-Type": "application/json", **_caller_headers(), **headers},
+            ) as answer:
+                assert answer.status == _REFUSAL["status"]
+                assert await answer.json() == _grant_required_body()
+            assert upstream.seen == []
+
+    with caplog.at_level(logging.INFO, logger="curie_connector_proxy"):
+        _run(go)
+    assert f"grant={reason}" in caplog.text
+
+
+_MCP_LIST_REQUEST = b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+_MCP_CASE_COLLISION = b'{"jsonrpc":"2.0","id":1,"ID":1,"method":"tools/list"}'
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body", "content_type", "reason"),
+    [
+        pytest.param("POST", "/", b"{", "application/json", "invalid_json", id="root"),
+        pytest.param("POST", "/mcp/sub", b"{", "application/json", "invalid_json", id="subpath"),
+        pytest.param("POST", "/messages", b"{", "application/json", "invalid_json", id="messages"),
+        pytest.param("POST", "/sse", b"{", "application/json", "invalid_json", id="sse"),
+        pytest.param("POST", "/mcp;x=1", b"{", "application/json", "invalid_json", id="path-param"),
+        pytest.param(
+            "POST",
+            "/register",
+            b'{"client_name":"acme-client"}',
+            "application/json",
+            "unclassifiable_message",
+            id="oauth-registration",
+        ),
+        pytest.param(
+            "POST",
+            "/token",
+            b"grant_type=authorization_code",
+            "application/x-www-form-urlencoded",
+            "content_type",
+            id="oauth-token",
+        ),
+        pytest.param("PUT", "/messages", b"", None, "unsupported_method", id="put-legacy-path"),
+        pytest.param("PATCH", "/", b"", None, "unsupported_method", id="patch-root"),
+        pytest.param("GET", "/sse", b"{}", None, "session_body", id="get-with-body"),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b"\xef\xbb\xbf" + _MCP_LIST_REQUEST,
+            "application/json",
+            "invalid_json",
+            id="utf8-bom",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "text/plain",
+            "content_type",
+            id="text",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/octet-stream",
+            "content_type",
+            id="octet-stream",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            None,
+            "content_type",
+            id="missing-content-type",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/json; charset=utf-7",
+            "charset",
+            id="utf7",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            'Application/JSON; Charset="UTF-16"',
+            "charset",
+            id="quoted-utf16",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_LIST_REQUEST,
+            "application/json; charset=utf-8; charset=utf-16",
+            "content_type",
+            id="repeated-charset",
+        ),
+        pytest.param(
+            "GET",
+            "/sse",
+            b"",
+            "application/json; charset=latin-1",
+            "charset",
+            id="session-charset",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            rb'{"jsonrpc":"2.0","id":1,"\u0069d":1,"method":"tools/list"}',
+            "application/json",
+            "duplicate_json_key",
+            id="escaped-key",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            _MCP_CASE_COLLISION,
+            "application/json",
+            "duplicate_json_key",
+            id="envelope-case-collision",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/list","Id":1}',
+            "application/json",
+            "protocol_key_spelling",
+            id="envelope-key-case",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","Name":"list_things"}}',
+            "application/json",
+            "duplicate_json_key",
+            id="params-case-collision",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","Arguments":{}}}',
+            "application/json",
+            "protocol_key_spelling",
+            id="params-key-case",
+        ),
+        pytest.param(
+            "POST",
+            "/mcp",
+            b'{"jsonrpc":"2.0","method":"tools/call","params":{"name":"list_things",'
+            rb'"arguments":{"nested":[{"key":1,"\u212Aey":1}]}}}',
+            "application/json",
+            "duplicate_json_key",
+            id="nested-unicode-case-collision",
+        ),
+    ],
+)
+def test_mcp_inspection_refuses_ambiguous_transport_and_keys(
+    method: str,
+    path: str,
+    body: bytes,
+    content_type: str | None,
+    reason: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def go() -> None:
+        headers = _caller_headers()
+        if content_type is not None:
+            headers["Content-Type"] = content_type
+        async with (
+            _gated() as (upstream, proxy),
+            aiohttp.ClientSession(headers=headers, skip_auto_headers={"Content-Type"}) as client,
+            client.request(method, proxy.make_url(path), data=body) as answer,
+        ):
+            assert answer.status == _REFUSAL["status"]
+            assert await answer.json() == _grant_required_body()
+            assert upstream.seen == []
+
+    with caplog.at_level(logging.INFO, logger="curie_connector_proxy"):
+        _run(go)
+    assert f"grant={reason}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/.well-known/oauth-protected-resource", None),
+        ("DELETE", "/mcp;x=1", None),
+        ("POST", "/mcp", b'{ "jsonrpc": "2.0", "id": "request-1", "result": {} }'),
+        ("POST", "/messages", b'[ { "jsonrpc": "2.0", "id": 1, "method": "tools/list" } ]'),
+        (
+            "POST",
+            "/mcp/sub",
+            b'{"jsonrpc":"2.0","method":"tools/call",'
+            b'"params":{"name":"list_things","arguments":{"nested":{"Name":"acme"}}}}',
+        ),
+    ],
+)
+def test_mcp_inspection_preserves_protocol_and_discovery_requests(
+    method: str, path: str, body: bytes | None
+) -> None:
+    async def go() -> None:
+        async with _gated() as (upstream, proxy), aiohttp.ClientSession() as client:
+            headers = {
+                "Content-Type": 'Application/JSON; ChArSeT="UTF-8"',
+                "Mcp-Session-Id": "session-1",
+                **_caller_headers(),
+            }
+            async with client.request(
+                method, proxy.make_url(path), data=body, headers=headers
+            ) as answer:
+                assert answer.status == 201
+            [seen] = upstream.seen
+            assert seen["method"] == method
+            assert seen["path_qs"] == path
+            assert seen["headers"]["Mcp-Session-Id"] == "session-1"
+            assert seen["body"] == (body or b"")
+
+    _run(go)
+
+
+def test_mcp_inspection_refuses_encoded_requests_in_the_proxy_process(
+    free_tcp_port: int, capfd: pytest.CaptureFixture[str]
+) -> None:
+    async def go() -> None:
+        upstream = _Upstream()
+        async with TestServer(upstream.app) as listener:
+            env = _env(
+                **{
+                    server.LISTEN_PORT_ENV: str(free_tcp_port),
+                    server.UPSTREAM_PORT_ENV: str(listener.port),
+                    server.GATED_TOOLS_ENV: json.dumps(_GATED_TOOLS),
+                    server.CONNECTOR_ENV: _CONNECTOR,
+                }
+            )
+            argv = [sys.executable, "-m", "curie_connector_proxy"]
+            with subprocess.Popen(argv, env=env) as proxy:
+
+                def listening() -> bool:
+                    assert proxy.poll() is None, "the proxy process exited before listening"
+                    try:
+                        with socket.create_connection(("127.0.0.1", free_tcp_port), timeout=0.1):
+                            return True
+                    except ConnectionRefusedError:
+                        return False
+
+                try:
+                    await asyncio.to_thread(wait_until, listening, 10, "the caller proxy to listen")
+                    headers = {
+                        caller.HEADER: _mint_caller(None, exp=int(time.time()) + 60),
+                        "Content-Type": "application/json",
+                    }
+                    body = _MCP_LIST_REQUEST
+                    url = f"http://127.0.0.1:{free_tcp_port}/mcp;x=1"
+                    async with aiohttp.ClientSession(
+                        timeout=aiohttp.ClientTimeout(total=5)
+                    ) as client:
+                        refused = [
+                            (gzip.compress(body), {"Content-Encoding": "gzip"}),
+                            (body, {"Content-Type": "application/json; charset=utf-7"}),
+                            (_MCP_CASE_COLLISION, {}),
+                        ]
+                        for payload, extra_headers in refused:
+                            async with client.post(
+                                url, data=payload, headers={**headers, **extra_headers}
+                            ) as answer:
+                                assert answer.status == _REFUSAL["status"]
+                                assert await answer.json() == _grant_required_body()
+                        assert upstream.seen == []
+                        async with client.post(url, data=body, headers=headers) as answer:
+                            assert answer.status == 201
+                        assert [seen["body"] for seen in upstream.seen] == [body]
+                finally:
+                    if proxy.poll() is None:
+                        proxy.terminate()
+                    try:
+                        proxy.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proxy.kill()
+                        proxy.wait()
+
+    _run(go)
+    logged = capfd.readouterr().err
+    for reason in ("content_encoding", "charset", "duplicate_json_key"):
+        assert f"grant={reason}" in logged
 
 
 def test_a_batched_gated_tools_call_without_a_grant_never_reaches_the_server() -> None:
@@ -862,24 +1361,33 @@ def test_a_batched_gated_tools_call_without_a_grant_never_reaches_the_server() -
     _run(go)
 
 
-def test_a_batched_gated_tools_call_forwards_once_when_the_grant_matches() -> None:
+def test_a_batched_gated_tools_call_is_refused_before_its_matching_grant_is_spent() -> None:
+    # ADR 0271 decision 7: an attested request carries exactly one tools/call,
+    # so a batch holding a gated call is refused, grant or not, before a spend.
     # The gated call is the second array element.
     body = (
         b'[{"jsonrpc":"2.0","id":1,"method":"tools/list"},'
         b'{"jsonrpc":"2.0","id":1,"method":"tools/call",'
         b'"params":{"name":"merge_pull_request","arguments":{"n":1}}}]'
     )
-    grant = _mint_grant("merge_pull_request", {"n": 1}, jti="jti-batch")
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4()))
     headers = _caller_headers(grant)
 
     async def go() -> None:
         async with _gated(grant_store=MemoryGrantStore()) as (upstream, proxy):
-            status, _content_type, _payload = await _post(proxy, body, headers)
+            status, content_type, payload = await _post(proxy, body, headers)
+            assert status == _REFUSAL["status"]
+            assert content_type == _REFUSAL["content_type"]
+            assert payload == _grant_required_body()
+            assert upstream.seen == []
+            # Liveness: the batch spent nothing, so the same grant on the one
+            # call it names, alone, forwards once and is then spent.
+            status, _content_type, _payload = await _post(proxy, _MERGE_CALL, headers)
             assert status == 201
-            assert [seen["body"] for seen in upstream.seen] == [body]
+            assert [seen["body"] for seen in upstream.seen] == [_MERGE_CALL]
             assert caller.HEADER not in upstream.seen[0]["headers"]
             assert server.GRANT_HEADER not in upstream.seen[0]["headers"]
-            status, content_type, payload = await _post(proxy, body, headers)
+            status, content_type, payload = await _post(proxy, _MERGE_CALL, headers)
             assert status == _REFUSAL["status"]
             assert content_type == _REFUSAL["content_type"]
             assert payload == _grant_required_body()
@@ -895,7 +1403,7 @@ def test_two_gated_calls_in_one_batch_are_refused_without_spending_the_grant() -
         b'{"jsonrpc":"2.0","id":2,"method":"tools/call",'
         b'"params":{"name":"merge_pull_request","arguments":{"n":1}}}]'
     )
-    grant = _mint_grant("merge_pull_request", {"n": 1}, jti="jti-two")
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4()))
     headers = _caller_headers(grant)
 
     async def go() -> None:
@@ -922,7 +1430,7 @@ def _other_agent_grant() -> str:
         tool="merge_pull_request",
         args=_canonical({"n": 1}),
         exp=int(_VECTOR["exp"]),
-        jti="jti-agent",
+        jti=str(uuid.uuid4()),
     )
 
 
@@ -933,19 +1441,19 @@ def _other_agent_grant() -> str:
         pytest.param(lambda: "ccg.not.signed", MemoryGrantStore, server.GRANT_INVALID, id="bad"),
         pytest.param(_other_agent_grant, MemoryGrantStore, server.GRANT_AGENT_MISMATCH, id="agent"),
         pytest.param(
-            lambda: _mint_grant("other_tool", {"n": 1}, jti="jti-t"),
+            lambda: _mint_grant("other_tool", {"n": 1}, jti=str(uuid.uuid4())),
             MemoryGrantStore,
             server.GRANT_TOOL_MISMATCH,
             id="tool",
         ),
         pytest.param(
-            lambda: _mint_grant("merge_pull_request", {"n": 2}, jti="jti-a"),
+            lambda: _mint_grant("merge_pull_request", {"n": 2}, jti=str(uuid.uuid4())),
             MemoryGrantStore,
             server.GRANT_ARGUMENTS_MISMATCH,
             id="arguments",
         ),
         pytest.param(
-            lambda: _mint_grant("merge_pull_request", {"n": 1}, jti="jti-s"),
+            lambda: _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4())),
             lambda: None,
             server.GRANT_NO_STORE,
             id="no-store",
@@ -979,7 +1487,7 @@ def test_a_grant_refusal_logs_which_check_refused_and_never_the_grant(
 
 
 def test_a_replayed_grant_logs_not_spent(caplog: pytest.LogCaptureFixture) -> None:
-    headers = _caller_headers(_mint_grant("merge_pull_request", {"n": 1}, jti="jti-r"))
+    headers = _caller_headers(_mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4())))
 
     async def go() -> None:
         async with _gated(grant_store=MemoryGrantStore()) as (_upstream, proxy):
@@ -989,5 +1497,488 @@ def test_a_replayed_grant_logs_not_spent(caplog: pytest.LogCaptureFixture) -> No
     with caplog.at_level(logging.INFO, logger="curie_connector_proxy"):
         _run(go)
     lines = [r.getMessage() for r in caplog.records if "outcome=" in r.getMessage()]
-    assert lines[0].endswith("outcome=admitted method=POST path='/mcp'")
+    # ADR 0271 decision 7: the spent admit also says it was attested, as a
+    # suffix in any order, so the line no longer ends at ``principal=``.
+    assert "outcome=admitted method=POST path='/mcp' principal=absent" in lines[0]
+    assert "attested=present" in lines[0].split()
     assert lines[1].endswith(f"grant={server.GRANT_NOT_SPENT}")
+
+
+def test_static_resolver_headers_enforce_one_shot_grants_with_real_valkey(
+    tmp_path: Path,
+    sync_redis: Any,
+) -> None:
+    import uuid
+    from urllib.parse import quote
+
+    from curie_internal.connector_endpoints import ConnectorEndpointBinding
+    from curie_runner.connectors import derive_mcp_servers, materialize_connector_caller_headers
+
+    connection = sync_redis.connection_pool.connection_kwargs
+    password = quote(connection.get("password") or "", safe="")
+    auth = f":{password}@" if password else ""
+    store_url = f"redis://{auth}{connection['host']}:{connection['port']}/0"
+    jti = str(uuid.uuid4())
+    (tmp_path / "connectors.yaml").write_text(
+        "connectors:\n  github:\n    image: example/connector:1\n"
+    )
+
+    async def go() -> None:
+        async with _gated(grant_store=server._ValkeyGrantStore(store_url)) as (upstream, proxy):
+            binding = ConnectorEndpointBinding.model_validate(
+                {
+                    "version": 1,
+                    "agent": "acme-dev",
+                    "connectors": {"github": {"base_url": str(proxy.make_url("/")).rstrip("/")}},
+                }
+            )
+            env = {"CURIE_CONNECTOR_CALLER_TOKEN": _TOKEN}
+            entries = derive_mcp_servers(
+                tmp_path,
+                release=None,
+                agent="acme-dev",
+                namespace=None,
+                endpoints=binding,
+                caller_header=True,
+                env=env,
+            )
+            materialize_connector_caller_headers(entries, env)
+            entry = entries["github"]
+            headers = {**entry["headers"], "Content-Type": "application/json"}
+            async with aiohttp.ClientSession() as client:
+
+                async def call() -> int:
+                    async with client.post(
+                        entry["url"], data=_MERGE_CALL, headers=headers
+                    ) as response:
+                        return response.status
+
+                assert await call() == 403
+                assert not upstream.seen
+                headers[server.GRANT_HEADER] = _mint_grant("merge_pull_request", {"n": 1}, jti=jti)
+                assert await call() == 201
+                assert await call() == 403
+                assert len(upstream.seen) == 1
+                assert sync_redis.exists(f"connector-grant:{jti}") == 1
+
+    try:
+        _run(go)
+    finally:
+        sync_redis.delete(f"connector-grant:{jti}")
+
+
+# --------------------------------------------------------------------------- #
+# ADR 0270 decision 4: only the proxy supplies X-Curie-Principal. After every
+# admission and grant check it sets exactly one, from the verified principal,
+# in the encoding tests/vectors/connector-caller-token.json freezes
+# (`principal_headers`). Every inbound copy is forged and dropped.
+# --------------------------------------------------------------------------- #
+
+_REVIEW_ROUTE = server.RouteConfig(
+    path="/v1/review", methods=frozenset({"POST"}), max_body_bytes=1024 * 1024
+)
+
+
+def _mint_caller(principal: dict[str, Any] | None, *, exp: int = int(_VECTOR["exp"])) -> str:
+    """A cct under the corpus seed, as the worker mints one, carrying ``principal``."""
+
+    from curie_worker import caller_token
+
+    extra: dict[str, Any] = {}
+    if principal is not None:
+        extra["principal"] = caller_token.CallerPrincipal(**principal)
+    return caller_token.mint(
+        base64.b64encode(bytes(range(*_VECTOR["seed_range"]))).decode(),
+        agent="acme-dev",
+        exp=exp,
+        **extra,
+    )
+
+
+def _forged_principals(expected: str | None) -> list[tuple[str, str]]:
+    """Inbound copies in mixed case and repeated: the corpus forgeries, another
+    human's genuine-looking header, and a copy of the value the proxy will set."""
+
+    pairs = [(str(name), str(value)) for case in _FORGED_CCT for name, value in case["inbound"]]
+    other = next(str(c["header"]) for c in _HEADER_CASES if c["header"] != expected)
+    pairs += [("X-Curie-Principal", other), ("x-CURIE-principal", other)]
+    if expected is not None:
+        pairs.append(("X-CURIE-PRINCIPAL", expected))
+    return pairs
+
+
+async def _post_pairs(
+    proxy: TestServer, path: str, body: bytes, pairs: list[tuple[str, str]]
+) -> tuple[int, bytes]:
+    async with aiohttp.ClientSession() as client:
+        async with client.post(proxy.make_url(path), data=body, headers=pairs) as answer:
+            return answer.status, await answer.read()
+
+
+# @spec CONNECTOR-REQUESTER-4
+@pytest.mark.parametrize("case", _HEADER_CASES, ids=lambda c: str(c["name"]))
+def test_an_admitted_requester_reaches_the_connector_as_exactly_one_principal_header(
+    case: dict[str, Any],
+) -> None:
+    token = _mint_caller(case["principal"])
+    expected = str(case["header"])
+    forged = _forged_principals(expected)
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            status, _ = await _post_pairs(proxy, "/mcp", b"{}", [(caller.HEADER, token), *forged])
+            assert status == 201
+            [seen] = upstream.seen
+            assert _principal_copies(seen["headers"]) == [expected]
+            assert caller.read_principal_header(expected) == caller.Principal(**case["principal"])
+            assert seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            assert caller.HEADER not in seen["headers"]
+            forwarded = "\n".join(seen["headers"].values())
+            assert token.split(".")[1] not in forwarded
+            assert token.split(".")[2] not in forwarded
+            for _name, value in forged:
+                if value != expected:
+                    assert value not in seen["headers"].values()
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-4
+@pytest.mark.parametrize("name", ["a_plain_agent_name", "a_work_item_run"])
+def test_a_principal_less_cct_sets_no_principal_even_beside_a_genuine_looking_one(
+    name: str,
+) -> None:
+    vector = next(v for v in _TOKENS["vectors"] if v["name"] == name)
+    forged = _forged_principals(None)
+    # A real requester's header is among the forgeries, not only fake text.
+    assert _HUMAN_HEADER in [value for _name, value in forged]
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            status, _ = await _post_pairs(
+                proxy, "/mcp", b"{}", [(caller.HEADER, str(vector["minted"])), *forged]
+            )
+            # Liveness: the agent-only caller is still admitted.
+            assert status == 201
+            [seen] = upstream.seen
+            assert _principal_copies(seen["headers"]) == []
+            assert seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            if "run" in vector:
+                assert seen["headers"][caller.RUN_HEADER] == vector["run"]
+                assert seen["headers"][caller.WORK_ITEM_HEADER] == vector["work_item"]
+
+    _run(go)
+
+
+_TAMPERED_SUBJECT = next(e for e in _TOKENS["tampered_principals"] if e["field"] == "subject")
+_DUPLICATE_SUBJECT = next(
+    e
+    for e in _TOKENS["malformed_principals"]
+    if e["name"] == "a_duplicate_subject_inside_the_principal"
+)
+
+
+# @spec CONNECTOR-REQUESTER-4
+@pytest.mark.parametrize(
+    ("refusal", "token", "admits", "clock"),
+    [
+        pytest.param(
+            caller.EXPIRED, _HUMAN_TOKEN, frozenset({"acme-dev"}), int(_VECTOR["exp"]), id="expired"
+        ),
+        pytest.param(
+            caller.NOT_ADMITTED,
+            _HUMAN_TOKEN,
+            frozenset({"someone-else"}),
+            _BEFORE_EXPIRY,
+            id="not_admitted",
+        ),
+        pytest.param(
+            caller.INVALID,
+            str(_TAMPERED_SUBJECT["minted"]),
+            frozenset({"acme-dev"}),
+            _BEFORE_EXPIRY,
+            id="tampered_subject",
+        ),
+        pytest.param(
+            caller.INVALID,
+            str(_DUPLICATE_SUBJECT["minted"]),
+            frozenset({"acme-dev"}),
+            _BEFORE_EXPIRY,
+            id="duplicate_subject",
+        ),
+        pytest.param(caller.MISSING, None, frozenset({"acme-dev"}), _BEFORE_EXPIRY, id="missing"),
+    ],
+)
+def test_a_refused_cct_reaches_no_connector_so_no_principal_header_is_set(
+    refusal: str, token: str | None, admits: frozenset[str], clock: float
+) -> None:
+    forged = _forged_principals(_HUMAN_HEADER)
+    presented = [] if token is None else [(caller.HEADER, token)]
+
+    async def go() -> None:
+        async with _serving(admits=admits, clock=clock) as (upstream, proxy):
+            status, body = await _post_pairs(proxy, "/mcp", b"{}", [*presented, *forged])
+            assert status == _REFUSAL["status"]
+            assert json.loads(body) == _body_for(refusal)
+            assert upstream.seen == []
+        # Liveness: beside the human's admitted token, the same forgeries give
+        # way to the one header the proxy sets.
+        async with _serving() as (upstream, proxy):
+            status, _ = await _post_pairs(
+                proxy, "/mcp", b"{}", [(caller.HEADER, _HUMAN_TOKEN), *forged]
+            )
+            assert status == 201
+            [seen] = upstream.seen
+            assert _principal_copies(seen["headers"]) == [_HUMAN_HEADER]
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-4
+def test_a_route_token_never_sets_a_principal_and_a_cct_beside_the_route_does() -> None:
+    from curie_worker import caller_token
+
+    route_token = caller_token.mint_route(
+        base64.b64encode(bytes(range(*_VECTOR["seed_range"]))).decode(),
+        agent="acme-dev",
+        connector=_CONNECTOR,
+        exp=int(_VECTOR["exp"]),
+    )
+    forged = _forged_principals(_HUMAN_HEADER)
+
+    async def go() -> None:
+        async with _serving(connector=_CONNECTOR, routes=(_REVIEW_ROUTE,)) as (upstream, proxy):
+            # A requester's cct is no route credential: refused before the connector.
+            status, _ = await _post_pairs(
+                proxy, _REVIEW_ROUTE.path, b"{}", [(caller.HEADER, _HUMAN_TOKEN), *forged]
+            )
+            assert status == server.REFUSAL_STATUS
+            assert upstream.seen == []
+            status, _ = await _post_pairs(
+                proxy, _REVIEW_ROUTE.path, b"{}", [(caller.HEADER, route_token), *forged]
+            )
+            assert status == 201
+            status, _ = await _post_pairs(
+                proxy, "/mcp", b"{}", [(caller.HEADER, _HUMAN_TOKEN), *forged]
+            )
+            assert status == 201
+            route_seen, mcp_seen = upstream.seen
+            assert route_seen["path_qs"] == _REVIEW_ROUTE.path
+            assert _principal_copies(route_seen["headers"]) == []
+            assert route_seen["headers"][caller.AGENT_HEADER] == "acme-dev"
+            assert caller.HEADER not in route_seen["headers"]
+            assert mcp_seen["path_qs"] == "/mcp"
+            assert _principal_copies(mcp_seen["headers"]) == [_HUMAN_HEADER]
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-4
+@pytest.mark.parametrize("grant", ["missing", "other_arguments", "another_agent"])
+def test_a_requesters_gated_call_without_its_grant_never_reaches_the_connector(
+    grant: str,
+) -> None:
+    pairs = [
+        (caller.HEADER, _HUMAN_TOKEN),
+        ("Content-Type", "application/json"),
+        *_forged_principals(_HUMAN_HEADER),
+    ]
+    if grant == "other_arguments":
+        pairs.append(
+            (
+                server.GRANT_HEADER,
+                _mint_grant("merge_pull_request", {"n": 2}, jti=str(uuid.uuid4())),
+            )
+        )
+    elif grant == "another_agent":
+        pairs.append((server.GRANT_HEADER, _other_agent_grant()))
+
+    async def go() -> None:
+        async with _gated(grant_store=MemoryGrantStore()) as (upstream, proxy):
+            status, body = await _post_pairs(proxy, "/mcp", _MERGE_CALL, pairs)
+            assert status == _REFUSAL["status"]
+            assert json.loads(body) == _grant_required_body()
+            assert upstream.seen == []
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-4
+def test_a_requesters_gated_call_with_its_grant_forwards_one_principal_and_no_bearer() -> None:
+    grant = _mint_grant("merge_pull_request", {"n": 1}, jti=str(uuid.uuid4()))
+    pairs = [
+        (caller.HEADER, _HUMAN_TOKEN),
+        (server.GRANT_HEADER, grant),
+        ("Content-Type", "application/json"),
+        *_forged_principals(_HUMAN_HEADER),
+    ]
+
+    async def go() -> None:
+        async with _gated(grant_store=MemoryGrantStore()) as (upstream, proxy):
+            status, _ = await _post_pairs(proxy, "/mcp", _MERGE_CALL, pairs)
+            assert status == 201
+            [seen] = upstream.seen
+            assert seen["body"] == _MERGE_CALL
+            assert _principal_copies(seen["headers"]) == [_HUMAN_HEADER]
+            assert caller.HEADER not in seen["headers"]
+            assert server.GRANT_HEADER not in seen["headers"]
+            forwarded = "\n".join(seen["headers"].values())
+            assert grant.split(".")[2] not in forwarded
+            assert _HUMAN_TOKEN.split(".")[2] not in forwarded
+
+    _run(go)
+
+
+# @spec CONNECTOR-REQUESTER-4
+def test_the_decision_log_says_present_and_never_carries_the_header_or_the_requester(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    case = _HEADER_BY_NAME["a_non_ascii_issuer_and_subject_header"]
+    token = _mint_caller(case["principal"])
+    expected = str(case["header"])
+
+    async def go() -> None:
+        async with _serving() as (upstream, proxy):
+            status, _ = await _post_pairs(proxy, "/mcp", b"{}", [(caller.HEADER, token)])
+            assert status == 201
+            [seen] = upstream.seen
+            # Not vacuous: the connector did receive what the log must not carry.
+            assert _principal_copies(seen["headers"]) == [expected]
+
+    with caplog.at_level(logging.DEBUG):
+        _run(go)
+    messages = [record.getMessage() for record in caplog.records]
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "curie_connector_proxy" and record.getMessage().startswith("caller=")
+    ]
+    assert line.endswith("outcome=admitted method=POST path='/mcp' principal=present")
+    for text in (*messages, caplog.text):
+        assert expected not in text
+        assert expected[-24:] not in text
+        for value in case["principal"].values():
+            assert value not in text
+
+
+# #5550: the rendered address is credential-free and the password arrives in
+# its own variable from a Secret. The proxy assembles the URL in memory.
+def _grant_store_env(sync_redis: Any, password: str | None = None) -> dict[str, str]:
+    connection = sync_redis.connection_pool.connection_kwargs
+    username = connection.get("username") or ""
+    user = f"{username}@" if username else ""
+    address = f"redis://{user}{connection['host']}:{connection['port']}/0"
+    secret = (connection.get("password") or "") if password is None else password
+    return _env(**{server.GRANT_STORE_ENV: address, server.GRANT_STORE_PASSWORD_ENV: secret})
+
+
+def test_the_proxy_spends_a_grant_once_with_the_secret_delivered_password(
+    sync_redis: Any,
+) -> None:
+    config = server.ProxyConfig.from_env(_grant_store_env(sync_redis))
+    assert config.grant_store is not None
+    jti = str(uuid.uuid4())
+    key = f"connector-grant:{jti}"
+    try:
+        assert config.grant_store.spend(jti, 300) is True
+        assert config.grant_store.spend(jti, 300) is False
+        assert sync_redis.exists(key) == 1
+    finally:
+        sync_redis.delete(key)
+
+
+def test_a_wrong_grant_store_password_spends_nothing(sync_redis: Any) -> None:
+    wrong = f"wrong-{uuid.uuid4().hex}"
+    config = server.ProxyConfig.from_env(_grant_store_env(sync_redis, password=wrong))
+    assert config.grant_store is not None
+    jti = str(uuid.uuid4())
+    key = f"connector-grant:{jti}"
+    try:
+        assert config.grant_store.spend(jti, 300) is False
+        assert sync_redis.exists(key) == 0
+    finally:
+        sync_redis.delete(key)
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "redis://valkey:6379/0",
+        "redis://grant-user@valkey:6380/2",
+        "rediss://[fd00::1]:6379/0",
+        "redis://valkey",
+    ],
+)
+def test_a_grant_store_password_with_reserved_characters_survives_assembly(
+    address: str,
+) -> None:
+    from urllib.parse import unquote, urlsplit
+
+    password = "p@ss/w#rd%2F+x:y?z "
+    config = server.ProxyConfig.from_env(
+        _env(**{server.GRANT_STORE_ENV: address, server.GRANT_STORE_PASSWORD_ENV: password})
+    )
+    assert isinstance(config.grant_store, server._ValkeyGrantStore)
+    built = urlsplit(config.grant_store._url)
+    rendered = urlsplit(address)
+    assert (built.scheme, built.hostname, built.port, built.path) == (
+        rendered.scheme,
+        rendered.hostname,
+        rendered.port,
+        rendered.path,
+    )
+    assert built.username == (rendered.username or "")
+    assert built.password is not None
+    assert unquote(built.password) == password
+    assert (built.query, built.fragment) == ("", "")
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "redis://:hunter2-5550@valkey:6379/0",
+        "redis://grant-user:hunter2-5550@valkey:6379/0",
+        "redis://:@valkey:6379/0",
+    ],
+)
+def test_a_grant_store_address_carrying_a_password_is_refused(address: str) -> None:
+    with pytest.raises(ValueError, match=server.GRANT_STORE_ENV) as caught:
+        server.ProxyConfig.from_env(
+            _env(**{server.GRANT_STORE_ENV: address, server.GRANT_STORE_PASSWORD_ENV: "x"})
+        )
+    assert "hunter2-5550" not in str(caught.value)
+    assert address not in str(caught.value)
+
+
+def test_the_entrypoint_refuses_a_grant_store_address_carrying_a_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name, value in _env(
+        **{server.GRANT_STORE_ENV: "redis://:hunter2-5550@valkey:6379/0"}
+    ).items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.delenv(server.GRANT_STORE_PASSWORD_ENV, raising=False)
+    assert proxy_main.main() == 2
+    err = capsys.readouterr().err
+    assert server.GRANT_STORE_ENV in err
+    assert "hunter2-5550" not in err
+
+
+def test_a_credential_free_address_without_a_password_configures_a_store_with_no_auth() -> None:
+    from urllib.parse import urlsplit
+
+    address = "redis://valkey:6379/0"
+    config = server.ProxyConfig.from_env(_env(**{server.GRANT_STORE_ENV: address}))
+    assert isinstance(config.grant_store, server._ValkeyGrantStore)
+    assert config.grant_store._url == address
+    assert urlsplit(config.grant_store._url).password is None
+    empty = server.ProxyConfig.from_env(
+        _env(**{server.GRANT_STORE_ENV: address, server.GRANT_STORE_PASSWORD_ENV: ""})
+    )
+    assert isinstance(empty.grant_store, server._ValkeyGrantStore)
+    assert empty.grant_store._url == address
+
+
+def test_no_grant_store_address_configures_no_store_even_with_a_password() -> None:
+    config = server.ProxyConfig.from_env(_env(**{server.GRANT_STORE_PASSWORD_ENV: "secret"}))
+    assert config.grant_store is None

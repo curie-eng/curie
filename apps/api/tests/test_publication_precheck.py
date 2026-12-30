@@ -78,11 +78,23 @@ def _signed_claim_change(token: str, **changes: Any) -> str:
     return f"{signed}.{signature}"
 
 
+@pytest.fixture(scope="module")
+def _github_app_private_key_pem() -> str:
+    """Generate one throwaway 2048-bit RSA key for the module instead of per case."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode()
+
+
 @pytest.fixture
 def precheck_case(
     clean_db: None,
     publication_stack: tuple[TestClient, str],
     auth_headers: dict[str, str],
+    _github_app_private_key_pem: str,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> Iterator[dict[str, Any]]:
@@ -200,16 +212,8 @@ def precheck_case(
         },
     )
 
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     monkeypatch.setenv("GITHUB_APP_ID", "51")
-    monkeypatch.setenv(
-        "GITHUB_APP_PRIVATE_KEY",
-        key.private_bytes(
-            serialization.Encoding.PEM,
-            serialization.PrivateFormat.PKCS8,
-            serialization.NoEncryption(),
-        ).decode(),
-    )
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", _github_app_private_key_pem)
     get_settings.cache_clear()
     truth: dict[str, Any] = {
         "number": PR_NUMBER,
@@ -1338,3 +1342,38 @@ def test_worker_mint_requires_its_own_credential_and_matching_deployment(
         assert 400 <= response.status_code < 500, response.text
         assert "capability" not in response.text
     assert _pull_reads(case) == []
+
+
+def test_an_implementation_request_mints_the_precheck_and_publishes(
+    precheck_case: dict[str, Any],
+) -> None:
+    """Both publication boundaries accept an implementation request: the
+    precheck mint answers 200 and the publication is created."""
+
+    case = precheck_case
+    _execute(
+        "UPDATE curie.publications SET outcome_history_ready_at = now() WHERE id = :id",
+        {"id": uuid.UUID(case["publication_id"])},
+    )
+    minted = case["client"].post(MINT_URL, json=_mint_body(case), headers=WORKER_HEADERS)
+    payload = _publication_payload(
+        case["deployment"]["id"],
+        patch=b"",
+        base_sha=FIRST_REVISION_SHA,
+        conversation_id=case["lineage"]["conversation_id"],
+    )
+    payload.update(
+        changed_paths=[],
+        reply_conversation_id=case["reply_conversation_id"],
+        title=OBSERVED_TITLE,
+        body="Corrected body for the pull request check.\n",
+        work_item_request_id=str(case["request_id"]),
+        work_item_runtime_epoch=7,
+        observed_title=OBSERVED_TITLE,
+        observed_body_sha256=_digest(OBSERVED_BODY),
+        observed_lineage_id=case["lineage_id"],
+        observed_lineage_version=case["lineage"]["version"],
+    )
+    created = case["client"].post("/v1/internal/publications", json=payload, headers=WORKER_HEADERS)
+    assert minted.status_code == 200, minted.text
+    assert created.status_code == 201, created.text

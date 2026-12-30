@@ -60,6 +60,7 @@ INSTALLED = {
     "gitlab+gitlab@saas",
 }
 NOT_INSTALLED = sorted(EXPECTED_PAIRINGS - INSTALLED)
+CONTEXT = "scratch-cluster"
 NAMESPACE = "test-factory-acceptance"
 # The steps every forge-loop entry tears down, whatever its driver adds.
 GENERIC_TEARDOWN = {
@@ -222,6 +223,29 @@ def test_main_dry_run_lists_github_github(capsys: pytest.CaptureFixture[str]) ->
         assert step.name in out
 
 
+@pytest.mark.parametrize(
+    "key", ["jira_cloud+github", "jira_cloud+bitbucket_cloud", "jira_cloud+bitbucket_dc"]
+)
+def test_dry_run_of_every_jira_entry_lists_the_jira_tracker_assertions(
+    key: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert fe.main(["acceptance", "--pairing", key, "--dry-run"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    lines = [line.strip() for line in out]
+    for line in (
+        "scenario.tracker.status_comments == 1",
+        "scenario.tracker.remote_links == 1",
+        "scenario.tracker.pr_body_has_key == true",
+        "scenario.tracker.bot_label_admitted == false",
+        "the ticket carries exactly one status comment from the factory account",
+        "a second ticket labelled by the factory account admits no WorkItem",
+    ):
+        assert line in lines, line
+    assert any("body names the ticket key and its browse URL" in line for line in lines)
+    assert any("carries exactly one remote link" in line for line in lines)
+    assert "denied_label_admitted" not in "\n".join(out)
+
+
 def _forbid_launch(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(*_a: Any, **_k: Any) -> Any:
         raise AssertionError("a not-installed pairing must launch nothing")
@@ -342,7 +366,7 @@ def _args(tmp_path: Path, pairing: str = "github+github") -> Any:
             "--pairing",
             pairing,
             "--context",
-            "k8",
+            CONTEXT,
             "--candidate",
             "refs/pull/1/head",
             "--candidate-images",
@@ -376,7 +400,7 @@ def test_real_run_passes_shared_flags_and_judges_each_step(tmp_path: Path) -> No
         assert _contains(argv, list(step.command)), argv
         assert timeout == step.deadline_seconds
         for flag, value in (
-            ("--context", "k8"),
+            ("--context", CONTEXT),
             ("--candidate", "refs/pull/1/head"),
             ("--candidate-images", "build"),
             ("--kind-cluster", "dev"),
@@ -392,7 +416,7 @@ def test_real_run_passes_shared_flags_and_judges_each_step(tmp_path: Path) -> No
 
     assert kubectl.calls, "the namespace teardown check never ran"
     for argv in kubectl.calls:
-        assert argv[argv.index("--context") + 1] == "k8"
+        assert argv[argv.index("--context") + 1] == CONTEXT
         assert NAMESPACE in argv
 
     summary = json.loads((tmp_path / "summary.json").read_text())
@@ -488,8 +512,8 @@ def test_a_real_run_fails_on_an_unclassified_credential_expiry(tmp_path: Path) -
 @pytest.mark.parametrize(
     "stderr",
     [
-        'error: context "k8" does not exist',
-        "Unable to connect to the server: dial tcp: lookup k8: no such host",
+        f'error: context "{CONTEXT}" does not exist',
+        f"Unable to connect to the server: dial tcp: lookup {CONTEXT}: no such host",
         # An unrelated NotFound must not read as the namespace being gone.
         "Error from server (NotFound): the server could not find the requested resource",
     ],
@@ -520,7 +544,7 @@ def test_real_run_fails_a_step_that_overruns_its_deadline(tmp_path: Path) -> Non
 def test_real_run_of_a_not_installed_pairing_runs_no_step(
     key: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    args = fe.parse_args(["acceptance", "--pairing", key, "--context", "k8"])
+    args = fe.parse_args(["acceptance", "--pairing", key, "--context", CONTEXT])
     runner = _Runner(_passing_evidence())
     kubectl = _Kubectl()
     assert acceptance.run(args, runner=runner, kubectl=kubectl) == fe.EXIT_SCENARIO
@@ -544,7 +568,7 @@ def _github_loop_evidence() -> dict[str, Any]:
         "candidate_commit": "c" * 40,
         "image_tag": "sha-" + "c" * 40,
         "candidate_image_mode": "published",
-        "kube_context": "k8",
+        "kube_context": CONTEXT,
         "namespace": NAMESPACE,
         "release": "curie",
         "run_id": "0123456789ab",
@@ -623,11 +647,10 @@ def _github_loop_evidence() -> dict[str, Any]:
                         "host": "https://github.com",
                         "scope_id": "acme/fixture",
                         "issue_id": "41",
-                        # Split across the slash so this repo's gitleaks
-                        # `cross-repo-issue-ref` rule does not read the
-                        # fixture display key as a real downstream citation;
-                        # the evidence comparison still sees the joined value.
-                        "display_key": "acme" "/fixture#41",
+                        # Fixture label, same shape as other factory probes.
+                        # scope_id and issue_id already name the fake project
+                        # and issue.
+                        "display_key": "ACME-41",
                         "url": "https://github.com/acme/fixture/issues/41",
                     }
                 }
@@ -824,10 +847,11 @@ def test_every_entry_asserts_its_pairing_and_a_jira_tracker_its_tracker_evidence
     tracker, code_host = _forges(key)
     assert persisted["scenario.pairing"] == key
     if tracker == "jira_cloud" and code_host.startswith("bitbucket"):
-        # The Bitbucket driver delegates the ticket and its teardown to the
-        # Jira driver and asserts the loop only.
+        # The Bitbucket driver delegates the ticket, its teardown and the
+        # tracker evidence to the Jira driver, so it asserts the same results.
         assert persisted["forge"] == persisted["scenario.forge"] == code_host
-        assert not [f for f in persisted if f.startswith("scenario.tracker.")]
+        for field, expected in TRACKER_ASSERTIONS.items():
+            assert persisted[field] == expected, field
         assert CLOSE_JIRA in _teardown_names(key)
     elif tracker == "jira_cloud":
         assert persisted["forge"] == persisted["scenario.forge"] == "jira_cloud"

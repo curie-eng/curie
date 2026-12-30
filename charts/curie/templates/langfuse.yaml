@@ -103,6 +103,7 @@ spec:
              "resources" .Values.langfuse.web.resources) | nindent 8 }}
       {{- end }}
       {{- end }}
+      enableServiceLinks: false
       containers:
         - name: langfuse-web
           image: {{ include "curie.image" (dict "repository" .Values.langfuse.image.web "tag" .Values.langfuse.image.tag "digest" .Values.langfuse.image.webDigest) | quote }}
@@ -117,6 +118,12 @@ spec:
             - name: NODE_OPTIONS
               value: {{ .Values.langfuse.web.nodeOptions | quote }}
             {{- end }}
+            # Langfuse's server binds to HOSTNAME, and Kubernetes sets that to
+            # the pod name, so without this it listens on the pod IP only and a
+            # `kubectl port-forward` (which dials loopback inside the pod) is
+            # refused.
+            - name: HOSTNAME
+              value: "0.0.0.0"
             - name: NEXTAUTH_URL
               value: {{ .Values.langfuse.nextauthUrl | quote }}
             - name: NEXTAUTH_SECRET
@@ -227,6 +234,7 @@ spec:
              "resources" .Values.langfuse.worker.resources) | nindent 8 }}
       {{- end }}
       {{- end }}
+      enableServiceLinks: false
       containers:
         - name: langfuse-worker
           image: {{ include "curie.image" (dict "repository" .Values.langfuse.image.worker "tag" .Values.langfuse.image.tag "digest" .Values.langfuse.image.workerDigest) | quote }}
@@ -259,7 +267,7 @@ spec:
           # Deployments declare `timeoutSeconds` explicitly rather than taking
           # the kubelet's invisible 1s default, and on each container the
           # liveness failure cutoff must outlive the readiness one, pinned by
-          # ci/probe-window-assertions.sh.
+          # ci/policy/engine.py (P3).
           readinessProbe:
             httpGet:
               path: /api/ready

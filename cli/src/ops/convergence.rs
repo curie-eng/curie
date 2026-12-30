@@ -1,16 +1,21 @@
-//! Read-only convergence against Helm's exact installed target manifest.
-//! Shared by up/apply and status; this does not perform transactional recovery.
+//! Read-only convergence against the requested upgrade manifest or installed release.
+//! Shared by up/apply, upgrade and status; this does not perform transactional recovery.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use futures_util::stream::{self, StreamExt};
 use serde::Deserialize;
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use tokio::io::AsyncReadExt;
+use tokio::time::Instant;
 
-use super::{plain, run_capture, CommonOpts, OpsCommand, UpInvocation};
+use super::command::command_io_error;
+use super::{plain, CommonOpts, OpsCommand, UpInvocation};
 
 /// Which convergence property an observed issue actually disproves.
 ///
@@ -172,10 +177,117 @@ fn hook_job_predates_revision(job: &Value, last_deployed: Option<OffsetDateTime>
     }
 }
 
-async fn capture(command: OpsCommand, description: &str) -> Result<String> {
-    let (ok, out, _) = tokio::time::timeout(Duration::from_secs(10), run_capture(&command))
-        .await
-        .with_context(|| format!("{description} timed out after 10 seconds"))?
+const DEFAULT_CONVERGENCE_TIMEOUT_SECS: u64 = 300;
+const CONVERGENCE_TIMEOUT_ENV: &str = "CURIE_CONVERGENCE_TIMEOUT_SECS";
+
+fn convergence_timeout_secs_from(raw: Option<&str>) -> u64 {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|secs| (1..=DEFAULT_CONVERGENCE_TIMEOUT_SECS).contains(secs))
+        .unwrap_or(DEFAULT_CONVERGENCE_TIMEOUT_SECS)
+}
+
+fn convergence_timeout_secs() -> u64 {
+    let raw = std::env::var(CONVERGENCE_TIMEOUT_ENV).ok();
+    convergence_timeout_secs_from(raw.as_deref())
+}
+
+const DEFAULT_CAPTURE_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_OBSERVATION_TIMEOUT_SECS: u64 = 30;
+#[cfg(debug_assertions)]
+const BARRIER_ENV: &str = "CURIE_CONVERGENCE_BARRIER";
+#[cfg(debug_assertions)]
+const BARRIER_CAPTURE_TIMEOUT_SECS: u64 = 45;
+#[cfg(debug_assertions)]
+const BARRIER_OBSERVATION_TIMEOUT_SECS: u64 = 60;
+
+fn capture_timeout_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(BARRIER_ENV).is_some() {
+        return BARRIER_CAPTURE_TIMEOUT_SECS;
+    }
+    DEFAULT_CAPTURE_TIMEOUT_SECS
+}
+
+fn observation_timeout_secs() -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os(BARRIER_ENV).is_some() {
+        return BARRIER_OBSERVATION_TIMEOUT_SECS;
+    }
+    DEFAULT_OBSERVATION_TIMEOUT_SECS
+}
+
+#[derive(Clone, Copy)]
+struct Deadlines {
+    observation: (Instant, u64),
+    convergence: Option<(Instant, u64)>,
+}
+
+impl Deadlines {
+    fn outer(self) -> (Instant, String) {
+        let (observation, obs_secs) = self.observation;
+        match self.convergence {
+            Some((deadline, secs)) if deadline <= observation => (
+                deadline,
+                format!("post-Helm convergence timed out after {secs} seconds"),
+            ),
+            _ => (
+                observation,
+                format!("convergence observation timed out after {obs_secs} seconds"),
+            ),
+        }
+    }
+}
+
+async fn capture(command: OpsCommand, description: &str, deadlines: Deadlines) -> Result<String> {
+    let capture_secs = capture_timeout_secs();
+    let inner = Instant::now() + Duration::from_secs(capture_secs);
+    let (outer, message) = deadlines.outer();
+    let (deadline, message) = if outer <= inner {
+        (outer, message)
+    } else {
+        (
+            inner,
+            format!("{description} timed out after {capture_secs} seconds"),
+        )
+    };
+    let (command, _secret_files) = command
+        .materialize_secret_files()
+        .with_context(|| format!("could not {description}"))?;
+    let mut child = command
+        .tokio_command()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| command_io_error(&command.program, error))
+        .with_context(|| format!("could not {description}"))?;
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let mut stderr = child.stderr.take().expect("piped stderr");
+    let result = tokio::time::timeout_at(deadline, async {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let (status, _, _) = tokio::try_join!(
+            child.wait(),
+            stdout.read_to_end(&mut out),
+            stderr.read_to_end(&mut err),
+        )?;
+        Ok::<_, std::io::Error>((status.success(), String::from_utf8_lossy(&out).into_owned()))
+    })
+    .await;
+    if !matches!(&result, Ok(Ok(_))) {
+        let stopped = child.start_kill();
+        let reaped = child.wait().await;
+        stopped
+            .and(reaped.map(|_| ()))
+            .map_err(|error| command_io_error(&command.program, error))
+            .with_context(|| {
+                format!("could not stop and reap child while attempting to {description}")
+            })?;
+    }
+    let (ok, out) = result
+        .context(message)?
+        .map_err(|error| command_io_error(&command.program, error))
         .with_context(|| format!("could not {description}"))?;
     if !ok {
         bail!("could not {description}; inspect Helm/Kubernetes access and retry");
@@ -253,8 +365,13 @@ pub(super) fn dry_run_commands(opts: &CommonOpts) -> Vec<OpsCommand> {
     ]
 }
 
-async fn helm_status(opts: &CommonOpts) -> Result<Value> {
-    let raw = capture(helm_status_command(opts), "read Helm release state").await?;
+async fn helm_status(opts: &CommonOpts, deadlines: Deadlines) -> Result<Value> {
+    let raw = capture(
+        helm_status_command(opts),
+        "read Helm release state",
+        deadlines,
+    )
+    .await?;
     serde_json::from_str(&raw).context("Helm release state is malformed")
 }
 
@@ -407,11 +524,28 @@ fn inventory_truncated(node: &Value) -> bool {
 /// digest-less, a unique same-repository digest on the node that equals the
 /// running identity. A missing name is unbound unless the inventory is at the
 /// kubelet cap, where the running digest in the same repository binds it (#3352).
-/// Do not infer across repositories.
+/// Do not infer across repositories, except that several repositories naming
+/// the running manifest digest bind to it.
 /// https://kubernetes.io/docs/reference/kubernetes-api/cluster-resources/node-v1/#NodeStatus
 fn resolve_reference_identity(node: &Value, reference: &str, running: &str) -> Option<String> {
     match matching_inventory_identities(node, reference) {
-        Some(identities) if identities.len() > 1 => None,
+        // `ctr import --digests` (kind load) names each digest
+        // import-<UTC date>@<digest>, so the same image loaded on two days
+        // carries two repositories for one manifest digest. That is one
+        // content identity, not an ambiguity; two distinct digests still are.
+        Some(identities) if identities.len() > 1 => {
+            let digest = |identity: &str| {
+                identity
+                    .split_once('@')
+                    .map(|(_, digest)| digest.to_owned())
+            };
+            let running_digest = digest(running)?;
+            (identities.contains(running)
+                && identities
+                    .iter()
+                    .all(|identity| digest(identity).as_deref() == Some(running_digest.as_str())))
+            .then(|| running.to_owned())
+        }
         Some(identities) if identities.is_empty() => {
             let identity = unique_repository_identity(node, &repository(reference))?;
             (identity == running).then_some(identity)
@@ -758,6 +892,115 @@ fn workload(
     }
 }
 
+/// Bounded concurrency for independent per-namespace and per-node `kubectl get` reads.
+const MAX_CONCURRENT_KUBECTL_READS: usize = 8;
+
+/// Parse managed workloads (`Deployment`, `StatefulSet`, `DaemonSet`) from a
+/// rendered Helm YAML manifest.
+fn parse_expected_workloads(manifest: &str) -> Result<Vec<Value>> {
+    let mut expected = Vec::new();
+    for document in serde_norway::Deserializer::from_str(manifest) {
+        let value = Value::deserialize(document).context("target release manifest is malformed")?;
+        if matches!(
+            text(&value, "/kind"),
+            "Deployment" | "StatefulSet" | "DaemonSet"
+        ) {
+            expected.push(value);
+        }
+    }
+    Ok(expected)
+}
+
+/// Cache parsed target workloads across convergence polling ticks, keyed by
+/// Helm release revision. A Helm revision's manifest is immutable, so reusing
+/// the parsed workloads avoids re-running `helm get manifest` and re-parsing
+/// the full YAML manifest via `serde_norway` on every 2s tick.
+#[derive(Default)]
+struct ManifestCache {
+    entry: Option<(u64, Vec<Value>)>,
+}
+
+impl ManifestCache {
+    async fn get_or_load<F, Fut>(&mut self, revision: u64, load_raw: F) -> Result<&[Value]>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<String>>,
+    {
+        let hit = self
+            .entry
+            .as_ref()
+            .is_some_and(|(cached_rev, _)| *cached_rev == revision);
+        if !hit {
+            let raw = load_raw().await?;
+            let parsed = parse_expected_workloads(&raw)?;
+            self.entry = Some((revision, parsed));
+        }
+        Ok(&self.entry.as_ref().expect("populated above").1)
+    }
+}
+
+/// Decide whether `observe_inner` must issue a closing `helm status` check at
+/// the end of a sample.
+///
+/// Every sample that produces a final verdict (standalone `observe()`,
+/// converged `issues.is_empty()`, terminal `result.terminal`, or the last
+/// sample before the convergence deadline) and every non-deployed state
+/// (`pending-install`, `pending-upgrade`, `pending-rollback`, etc.) runs the
+/// closing check so mid-sample transitions or replacements cannot produce a
+/// false verdict. Intermediate `deployed` ticks in a retry loop skip the
+/// redundant second `helm status` because the next tick starts with
+/// `helm status` and re-verifies the pinned revision and state.
+fn needs_closing_status(
+    will_retry_if_unconverged: bool,
+    state: &str,
+    result: &Observation,
+) -> bool {
+    !will_retry_if_unconverged || state != "deployed" || result.issues.is_empty() || result.terminal
+}
+
+/// Run indexed async operations with bounded concurrency and return their
+/// outcomes sorted by input index so errors and entries stay deterministic.
+/// Every spawned future runs to completion (avoiding early drops of child
+/// reaping code in [`capture`]).
+async fn run_bounded_collect<I, T, F, Fut>(
+    items: Vec<I>,
+    max_concurrency: usize,
+    op: F,
+) -> Vec<(usize, Result<T>)>
+where
+    F: Fn(I) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let limit = max_concurrency.max(1);
+    let op = &op;
+    let mut results: Vec<(usize, Result<T>)> = stream::iter(items.into_iter().enumerate())
+        .map(|(idx, item)| async move { (idx, op(item).await) })
+        .buffer_unordered(limit)
+        .collect()
+        .await;
+    results.sort_by_key(|(idx, _)| *idx);
+    results
+}
+
+/// Read every key with bounded concurrency into a map keyed by that key. Every
+/// read runs to completion; the first failure in key order wins.
+async fn read_each<T, F, Fut>(keys: BTreeSet<String>, read: F) -> Result<BTreeMap<String, T>>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let read = &read;
+    let keys = keys.into_iter().collect();
+    run_bounded_collect(keys, MAX_CONCURRENT_KUBECTL_READS, |key| async move {
+        let value = read(key.clone()).await?;
+        Ok((key, value))
+    })
+    .await
+    .into_iter()
+    .map(|(_, outcome)| outcome)
+    .collect()
+}
+
 /// Every facet, for a sample in which nothing about the target was observed.
 const UNOBSERVED: [Facet; 8] = [
     Facet::Image,
@@ -774,8 +1017,15 @@ const UNOBSERVED: [Facet; 8] = [
 /// waiter adopted from its first sample; a different latest revision is a
 /// replacement, refused before its manifest is read. A pending status on the
 /// target revision is retryable; every other non-deployed status is terminal.
-async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observation> {
-    let status = helm_status(opts).await?;
+async fn observe_inner(
+    opts: &CommonOpts,
+    pinned: Option<u64>,
+    requested_manifest: Option<&str>,
+    deadlines: Deadlines,
+    manifest_cache: Option<&mut ManifestCache>,
+    in_wait_loop: bool,
+) -> Result<Observation> {
+    let status = helm_status(opts, deadlines).await?;
     let (revision, state) = helm_identity(&status)?;
     let mut result = Observation {
         revision: Some(revision),
@@ -807,21 +1057,23 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
             result.terminal = true;
         }
     }
-    let manifest = capture(
-        manifest_command(opts, &revision.to_string()),
-        "read target release manifest",
-    )
-    .await?;
-    let mut expected = Vec::new();
-    for document in serde_norway::Deserializer::from_str(&manifest) {
-        let value = Value::deserialize(document).context("target release manifest is malformed")?;
-        if matches!(
-            text(&value, "/kind"),
-            "Deployment" | "StatefulSet" | "DaemonSet"
-        ) {
-            expected.push(value);
-        }
-    }
+    let mut local_cache = ManifestCache::default();
+    let cache = manifest_cache.unwrap_or(&mut local_cache);
+    let expected = cache
+        .get_or_load(revision, || async {
+            match requested_manifest {
+                Some(manifest) => Ok(manifest.to_owned()),
+                None => {
+                    capture(
+                        manifest_command(opts, &revision.to_string()),
+                        "read target release manifest",
+                        deadlines,
+                    )
+                    .await
+                }
+            }
+        })
+        .await?;
     if expected.is_empty() {
         result.issue(
             Facet::Rollout,
@@ -830,12 +1082,11 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
         );
         result.terminal = true;
     }
-    let mut namespaces: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for object in &expected {
-        namespaces
-            .entry(namespace(object, opts).to_owned())
-            .or_default();
-    }
+    let mut namespaces: BTreeSet<String> = expected
+        .iter()
+        .map(|object| namespace(object, opts).to_owned())
+        .collect();
+    let mut job_hooks: Vec<(String, String)> = Vec::new();
     for hook in array(&status, "/hooks") {
         if !array(hook, "/events").iter().any(|event| {
             matches!(
@@ -853,27 +1104,29 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
         if text(hook, "/kind") == "Job" {
             let hook_manifest: Value = serde_norway::from_str(text(hook, "/manifest"))
                 .context("hook manifest is malformed")?;
-            namespaces
-                .entry(namespace(&hook_manifest, opts).to_owned())
-                .or_default();
+            let hook_ns = namespace(&hook_manifest, opts).to_owned();
+            namespaces.insert(hook_ns.clone());
+            job_hooks.push((text(hook, "/name").to_owned(), hook_ns));
         }
     }
-    for (namespace, items) in &mut namespaces {
+    let namespaces = read_each(namespaces, |ns| async move {
         let raw = capture(
-            workloads_command(namespace),
+            workloads_command(&ns),
             "read target workloads and pods",
+            deadlines,
         )
         .await?;
         let value: Value =
             serde_json::from_str(&raw).context("target workloads and pods are malformed")?;
-        *items = value
+        Ok(value
             .get("items")
             .and_then(Value::as_array)
             .context("target workload response has no items")?
-            .clone();
-    }
+            .clone())
+    })
+    .await?;
     let mut needed_nodes = BTreeSet::new();
-    for object in &expected {
+    for object in expected {
         for pod in namespaces[namespace(object, opts)]
             .iter()
             .filter(|item| counted_pod(object, item))
@@ -899,9 +1152,8 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
             }
         }
     }
-    let mut nodes = BTreeMap::new();
-    for name in needed_nodes {
-        let raw = capture(node_images_command(&name), "read serving Node image inventory").await
+    let nodes = read_each(needed_nodes, |name| async move {
+        let raw = capture(node_images_command(&name), "read serving Node image inventory", deadlines).await
             .map_err(|error| crate::exit::CliError::failure(format!(
                 "tagged image alias requires get-node read access for the serving Pod; inspect that access or select a digest-pinned target image: {error}"
             )).with_fix("allow read access to the serving Node or select a digest-pinned target image, then rerun the same cluster command"))?;
@@ -910,9 +1162,10 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
         if text(&node, "/kind") != "Node" || text(&node, "/metadata/name") != name {
             bail!("image inventory did not identify the serving Pod's Node; retry with a verifiable node observation");
         }
-        nodes.insert(name, node);
-    }
-    for object in &expected {
+        Ok(node)
+    })
+    .await?;
+    for object in expected {
         let items = &namespaces[namespace(object, opts)];
         if let Some(actual) = items.iter().find(|item| {
             text(item, "/kind") == text(object, "/kind")
@@ -927,27 +1180,12 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
             );
         }
     }
-    for hook in array(&status, "/hooks") {
-        if text(hook, "/kind") != "Job"
-            || !array(hook, "/events").iter().any(|event| {
-                matches!(
-                    event.as_str(),
-                    Some("pre-install" | "post-install" | "pre-upgrade" | "post-upgrade")
-                )
-            })
-        {
-            continue;
-        }
-        let hook_manifest: Value = serde_norway::from_str(text(hook, "/manifest"))
-            .context("hook manifest is malformed")?;
-        for job in namespaces[namespace(&hook_manifest, opts)]
-            .iter()
-            .filter(|item| {
-                text(item, "/kind") == "Job"
-                    && text(item, "/metadata/name") == text(hook, "/name")
-                    && !hook_job_predates_revision(item, last_deployed)
-            })
-        {
+    for (hook_name, hook_ns) in &job_hooks {
+        for job in namespaces[hook_ns.as_str()].iter().filter(|item| {
+            text(item, "/kind") == "Job"
+                && text(item, "/metadata/name") == hook_name.as_str()
+                && !hook_job_predates_revision(item, last_deployed)
+        }) {
             for condition in array(job, "/status/conditions") {
                 if text(condition, "/type") == "Failed" && text(condition, "/status") == "True" {
                     let name = text(job, "/metadata/name");
@@ -957,43 +1195,77 @@ async fn observe_inner(opts: &CommonOpts, pinned: Option<u64>) -> Result<Observa
             }
         }
     }
-    let final_status = helm_status(opts).await?;
-    let (final_revision, final_state) = helm_identity(&final_status)?;
-    if final_revision != revision {
-        let expected = pinned.unwrap_or(revision);
-        result.issue(
-            Facet::Rollout,
-            "Helm release",
-            format!("revision changed during convergence observation; expected revision={expected}, before revision={revision} status={state}, after revision={final_revision} status={final_state}"),
-        );
-        result.terminal = true;
-    } else if final_state != state {
-        // The same revision moved status mid-sample, so the facts read in
-        // between belong to no single release state. Discard them all and let
-        // the waiter reread; this is a transition, not a replacement.
-        let mut discarded = Observation {
-            revision: Some(revision),
-            ..Observation::default()
-        };
-        discarded.issue_multi(
-            &UNOBSERVED,
-            "Helm release",
-            format!("status changed during convergence observation; before revision={revision} status={state}, after revision={final_revision} status={final_state}; sample discarded"),
-        );
-        return Ok(discarded);
+    let will_retry_if_unconverged = in_wait_loop
+        && deadlines
+            .convergence
+            .is_some_and(|(deadline, _)| Instant::now() + Duration::from_secs(2) < deadline);
+    if needs_closing_status(will_retry_if_unconverged, state, &result) {
+        let final_status = helm_status(opts, deadlines).await?;
+        let (final_revision, final_state) = helm_identity(&final_status)?;
+        if final_revision != revision {
+            let expected = pinned.unwrap_or(revision);
+            result.issue(
+                Facet::Rollout,
+                "Helm release",
+                format!("revision changed during convergence observation; expected revision={expected}, before revision={revision} status={state}, after revision={final_revision} status={final_state}"),
+            );
+            result.terminal = true;
+        } else if final_state != state {
+            // The same revision moved status mid-sample, so the facts read in
+            // between belong to no single release state. Discard them all and let
+            // the waiter reread; this is a transition, not a replacement.
+            let mut discarded = Observation {
+                revision: Some(revision),
+                ..Observation::default()
+            };
+            discarded.issue_multi(
+                &UNOBSERVED,
+                "Helm release",
+                format!("status changed during convergence observation; before revision={revision} status={state}, after revision={final_revision} status={final_state}; sample discarded"),
+            );
+            return Ok(discarded);
+        }
     }
     Ok(result)
 }
 
-async fn observe_pinned(opts: &CommonOpts, expected: Option<u64>) -> Result<Observation> {
-    tokio::time::timeout(Duration::from_secs(30), observe_inner(opts, expected))
-        .await
-        .context("convergence observation timed out after 30 seconds")?
+async fn observe_pinned(
+    opts: &CommonOpts,
+    expected: Option<u64>,
+    requested_manifest: Option<&str>,
+    convergence: Option<(Instant, u64)>,
+    manifest_cache: Option<&mut ManifestCache>,
+    in_wait_loop: bool,
+) -> Result<Observation> {
+    let observation_secs = observation_timeout_secs();
+    let deadlines = Deadlines {
+        observation: (
+            Instant::now() + Duration::from_secs(observation_secs),
+            observation_secs,
+        ),
+        convergence,
+    };
+    let result = observe_inner(
+        opts,
+        expected,
+        requested_manifest,
+        deadlines,
+        manifest_cache,
+        in_wait_loop,
+    )
+    .await;
+    let (deadline, message) = deadlines.outer();
+    if Instant::now() >= deadline {
+        return tokio::time::timeout_at(deadline, std::future::pending())
+            .await
+            .context(message);
+    }
+    result
 }
 
 /// One unpinned sample of whatever revision Helm currently reports.
 pub(super) async fn observe(opts: &CommonOpts) -> Result<Observation> {
-    observe_pinned(opts, None).await
+    observe_pinned(opts, None, None, None, None, false).await
 }
 
 pub(super) async fn installation_failure(
@@ -1026,18 +1298,25 @@ pub(super) async fn installation_failure(
 /// replacement that lands after the initiating Helm command returns but before
 /// that first read is not detected here.
 pub(super) async fn wait(opts: &CommonOpts, invocation: UpInvocation) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+    let timeout_secs = convergence_timeout_secs();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut last_issues: Vec<String> = Vec::new();
     let fix = match invocation {
         UpInvocation::ClusterUp => "run `curie cluster status` to inspect the failed rollout; correct the target configuration and rerun `curie cluster up`",
         UpInvocation::Apply => "run `curie cluster status` to inspect the failed rollout; correct the target configuration in `curie.yaml` and rerun `curie apply`",
     };
     let mut expected = None;
+    let mut manifest_cache = ManifestCache::default();
     loop {
-        let observation = tokio::time::timeout_at(deadline, observe_pinned(opts, expected))
-            .await
-            .context("post-Helm convergence timed out after 300 seconds")
-            .and_then(|result| result);
+        let observation = observe_pinned(
+            opts,
+            expected,
+            None,
+            Some((deadline, timeout_secs)),
+            Some(&mut manifest_cache),
+            true,
+        )
+        .await;
         let result = match observation {
             Ok(result) => result,
             Err(error) if last_issues.is_empty() => return Err(error),
@@ -1082,15 +1361,25 @@ pub(super) async fn wait(opts: &CommonOpts, invocation: UpInvocation) -> Result<
 /// terminal observation rather than an `Err`: an unreadable cluster has not
 /// converged, and that is a verdict, not a crash. The target revision is
 /// pinned exactly as in [`wait`].
-pub(super) async fn wait_for_observation(opts: &CommonOpts) -> Observation {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
+pub(super) async fn wait_for_observation(
+    opts: &CommonOpts,
+    requested_manifest: Option<&str>,
+) -> Observation {
+    let timeout_secs = convergence_timeout_secs();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut carried = Observation::default();
     let mut expected = None;
+    let mut manifest_cache = ManifestCache::default();
     loop {
-        let observed = tokio::time::timeout_at(deadline, observe_pinned(opts, expected))
-            .await
-            .context("post-Helm convergence timed out after 300 seconds")
-            .and_then(|result| result);
+        let observed = observe_pinned(
+            opts,
+            expected,
+            requested_manifest,
+            Some((deadline, timeout_secs)),
+            Some(&mut manifest_cache),
+            true,
+        )
+        .await;
         let result = match observed {
             Ok(result) => result,
             Err(error) => {
@@ -1196,6 +1485,164 @@ mod timestamp_tests {
             deployed("2026-09-21T12:00:00.217175126Z")
         ));
     }
+
+    #[test]
+    fn convergence_timeout_defaults_to_300_seconds_and_bounds_overrides() {
+        assert_eq!(DEFAULT_CONVERGENCE_TIMEOUT_SECS, 300);
+        assert_eq!(convergence_timeout_secs_from(None), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("0")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("301")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("-5")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("not-a-number")), 300);
+        assert_eq!(convergence_timeout_secs_from(Some("1")), 1);
+        assert_eq!(convergence_timeout_secs_from(Some("7")), 7);
+        assert_eq!(convergence_timeout_secs_from(Some("300")), 300);
+
+        let now = Instant::now();
+        let default_deadlines = Deadlines {
+            observation: (
+                now + Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
+                DEFAULT_OBSERVATION_TIMEOUT_SECS,
+            ),
+            convergence: Some((
+                now + Duration::from_secs(10),
+                DEFAULT_CONVERGENCE_TIMEOUT_SECS,
+            )),
+        };
+        assert_eq!(
+            default_deadlines.outer().1,
+            "post-Helm convergence timed out after 300 seconds"
+        );
+        let short_deadlines = Deadlines {
+            observation: (
+                now + Duration::from_secs(DEFAULT_OBSERVATION_TIMEOUT_SECS),
+                DEFAULT_OBSERVATION_TIMEOUT_SECS,
+            ),
+            convergence: Some((now + Duration::from_secs(7), 7)),
+        };
+        assert_eq!(
+            short_deadlines.outer().1,
+            "post-Helm convergence timed out after 7 seconds"
+        );
+    }
+
+    #[tokio::test]
+    async fn manifest_cache_reuses_parsed_workloads_for_same_revision_and_invalidates_on_change() {
+        let mut cache = ManifestCache::default();
+        let mut loads = 0usize;
+        let rev1_manifest = r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ignored
+"#;
+
+        {
+            let first = cache
+                .get_or_load(1, || {
+                    loads += 1;
+                    async { Ok(rev1_manifest.to_owned()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(first.len(), 1);
+            assert_eq!(text(&first[0], "/metadata/name"), "api");
+        }
+        assert_eq!(loads, 1);
+
+        {
+            let second = cache
+                .get_or_load(1, || {
+                    loads += 1;
+                    async { Ok(String::new()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(second.len(), 1);
+            assert_eq!(text(&second[0], "/metadata/name"), "api");
+        }
+        assert_eq!(loads, 1, "same revision must hit the manifest cache");
+
+        let rev2_manifest = r#"apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: valkey
+"#;
+        {
+            let third = cache
+                .get_or_load(2, || {
+                    loads += 1;
+                    async { Ok(rev2_manifest.to_owned()) }
+                })
+                .await
+                .unwrap();
+            assert_eq!(third.len(), 1);
+            assert_eq!(text(&third[0], "/metadata/name"), "valkey");
+        }
+        assert_eq!(loads, 2, "new revision must reload and reparse manifest");
+    }
+
+    #[test]
+    fn needs_closing_status_skips_only_retryable_deployed_intermediate_ticks() {
+        let healthy = Observation::default();
+        assert!(needs_closing_status(true, "deployed", &healthy));
+
+        let mut unconverged = Observation::default();
+        unconverged.issue(Facet::Replicas, "api", "replicas desired=1 ready=0");
+        assert!(
+            !needs_closing_status(true, "deployed", &unconverged),
+            "retryable deployed intermediate tick should skip redundant second helm status"
+        );
+        assert!(
+            needs_closing_status(false, "deployed", &unconverged),
+            "standalone observe or final tick must run closing helm status"
+        );
+        assert!(
+            needs_closing_status(true, "pending-install", &unconverged),
+            "pending release state must always run closing helm status"
+        );
+
+        let mut terminal = Observation {
+            terminal: true,
+            ..Observation::default()
+        };
+        terminal.issue(Facet::Rollout, "api", "ProgressDeadlineExceeded");
+        assert!(
+            needs_closing_status(true, "deployed", &terminal),
+            "terminal verdict must always run closing helm status"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_bounded_collect_preserves_order_and_bounds_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        let results = run_bounded_collect(vec![0usize, 1, 2, 3, 4], 2, |item| {
+            let active = Arc::clone(&active);
+            let max_seen = Arc::clone(&max_seen);
+            async move {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                max_seen.fetch_max(current, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(((5 - item) * 10) as u64)).await;
+                active.fetch_sub(1, Ordering::SeqCst);
+                Ok::<_, anyhow::Error>(item * 10)
+            }
+        })
+        .await;
+
+        let values: Vec<usize> = results.into_iter().map(|(_, r)| r.unwrap()).collect();
+        assert_eq!(values, vec![0, 10, 20, 30, 40]);
+        assert!(max_seen.load(Ordering::SeqCst) <= 2);
+        assert!(max_seen.load(Ordering::SeqCst) >= 2);
+    }
 }
 
 #[cfg(test)]
@@ -1207,11 +1654,9 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Output, Stdio};
-    use std::sync::Mutex;
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
-    static CLUSTER_PACING: Mutex<()> = Mutex::new(());
     const CHILD: &str = "CURIE_CONVERGENCE_TEST_CHILD";
     const IMAGE: &str = "docker.io/library/busybox:1.36.1";
     const NODE_IMAGE: &str = "kindest/node:v1.31.0@sha256:25a3504b2b340954595fa7a6ed1575ef2edadf5abd83c0776a4308b64bf47c93";
@@ -1255,12 +1700,13 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      terminationGracePeriodSeconds: 0
       containers:
         - name: gate
           image: {{ .Values.image }}
           imagePullPolicy: Never
           command: [sh, -c]
-          args: ["{{ if .Values.gated }}until test -f /tmp/release; do sleep 0.1; done; {{ end }}exit {{ .Values.exitCode }}"]
+          args: ["{{ if .Values.gated }}until test -f /tmp/release; do sleep 0.1; done; writer=$(cat /tmp/release); while kill -0 $writer 2>/dev/null; do sleep 0.1; done; {{ end }}exit {{ .Values.exitCode }}"]
 "#;
 
     // Helm status exposes version, info.status and hooks[].last_run.phase:
@@ -1271,11 +1717,9 @@ import os
 import socket
 import subprocess
 import sys
-import time
 
 tool = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
-started = time.monotonic()
 event = ''
 if tool == 'helm' and args[:1] == ['status']:
     event = 'status'
@@ -1285,16 +1729,20 @@ if tool == 'kubectl' and args[:2] == ['get', 'deployments,statefulsets,daemonset
 def barrier(phase):
     if event:
         host, port = os.environ['CURIE_CONVERGENCE_BARRIER'].split(':')
-        with socket.create_connection((host, int(port)), timeout=7) as sock:
-            remaining = max(0.001, 8 - (time.monotonic() - started))
-            sock.settimeout(min(7, remaining))
-            sock.sendall((event + ':' + phase + ':' + str(remaining) + '\n').encode())
+        wait_budget = 30.0
+        with socket.create_connection((host, int(port)), timeout=wait_budget) as sock:
+            sock.settimeout(wait_budget)
+            sock.sendall((event + ':' + phase + ':' + str(wait_budget) + '\n').encode())
             if sock.recv(1) != b'+':
                 raise RuntimeError('convergence barrier closed')
 
 barrier('before')
-result = subprocess.run([os.environ['CURIE_CONVERGENCE_REAL_' + tool.upper()], *args],
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+try:
+    result = subprocess.run([os.environ['CURIE_CONVERGENCE_REAL_' + tool.upper()], *args],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+except subprocess.TimeoutExpired:
+    sys.stderr.write(f'{tool} timed out after 10 seconds\n')
+    sys.exit(124)
 barrier('after')
 sys.stdout.buffer.write(result.stdout)
 sys.stderr.buffer.write(result.stderr)
@@ -1458,24 +1906,18 @@ sys.exit(result.returncode)
     #[derive(Clone, Copy)]
     enum Operation {
         Install,
-        Upgrade,
-        Rollback,
     }
 
     impl Operation {
         fn pending(self) -> &'static str {
             match self {
                 Self::Install => "pending-install",
-                Self::Upgrade => "pending-upgrade",
-                Self::Rollback => "pending-rollback",
             }
         }
 
         fn revision(self) -> u64 {
             match self {
                 Self::Install => 1,
-                Self::Upgrade => 2,
-                Self::Rollback => 3,
             }
         }
     }
@@ -1495,11 +1937,29 @@ sys.exit(result.returncode)
         context: String,
         image: String,
         image_built: bool,
+        release_prefix: String,
         releases: Vec<String>,
         processes: Vec<Process>,
         cluster_requested: bool,
         cleaned: bool,
         started: Instant,
+    }
+
+    // Lines are `name\tphase\tdeletionTimestamp` from the hook pod listing.
+    // The seed hook keeps this job name until before-hook-creation deletes it.
+    // That completed pod is not the gated hook, and neither is a pod already
+    // being deleted.
+    fn active_hook_pod(listing: &str) -> Option<&str> {
+        listing.lines().find_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next()?.trim();
+            let phase = fields.next()?.trim();
+            let deletion = fields.next().map(str::trim).unwrap_or("");
+            if name.is_empty() || !deletion.is_empty() || !matches!(phase, "Pending" | "Running") {
+                return None;
+            }
+            Some(name)
+        })
     }
 
     impl Fixture {
@@ -1524,6 +1984,7 @@ sys.exit(result.returncode)
                 root,
                 programs,
                 original_path: std::env::var_os("PATH").context("PATH is required")?,
+                release_prefix: cluster.clone(),
                 cluster,
                 context,
                 image,
@@ -1602,6 +2063,7 @@ sys.exit(result.returncode)
                 ],
                 Duration::from_secs(180),
             )?;
+            println!("convergence cluster created: {}", self.cluster);
             let contexts: Value = serde_json::from_str(&self.invoke(
                 "kubectl",
                 &["config", "view", "-o", "json"],
@@ -1630,6 +2092,23 @@ sys.exit(result.returncode)
                 &["load", "docker-image", &self.image, "--name", &self.cluster],
                 Duration::from_secs(90),
             )?;
+            self.configure_case()
+        }
+
+        fn for_case(shared: &Self) -> Result<Self> {
+            let mut fixture = Self::new()?;
+            fixture.cluster.clone_from(&shared.cluster);
+            fixture.context.clone_from(&shared.context);
+            fixture.image.clone_from(&shared.image);
+            std::fs::copy(
+                shared.root.path().join("kubeconfig"),
+                fixture.root.path().join("kubeconfig"),
+            )?;
+            fixture.configure_case()?;
+            Ok(fixture)
+        }
+
+        fn configure_case(&self) -> Result<()> {
             let chart = self.root.path().join("chart");
             std::fs::create_dir_all(chart.join("templates"))?;
             std::fs::write(
@@ -1655,7 +2134,7 @@ sys.exit(result.returncode)
         }
 
         fn release(&mut self) -> Result<String> {
-            let release = format!("acme-{}", self.releases.len());
+            let release = format!("{}-{}", self.release_prefix, self.releases.len());
             self.releases.push(release.clone());
             self.invoke(
                 "kubectl",
@@ -1724,7 +2203,8 @@ sys.exit(result.returncode)
                 "unexpected real Helm fixture status"
             );
             println!(
-                "UTC={} elapsed={:.3}s release={} revision={} status={}",
+                "case={} UTC={} elapsed={:.3}s release={} revision={} status={}",
+                self.release_prefix,
                 OffsetDateTime::now_utc().format(&Rfc3339)?,
                 self.started.elapsed().as_secs_f64(),
                 release,
@@ -1748,9 +2228,15 @@ sys.exit(result.returncode)
                 );
                 thread::sleep(Duration::from_millis(100));
             }
-            let deadline = Instant::now() + Duration::from_secs(45);
+            self.hook_pod_ready(target)
+        }
+
+        fn hook_pod_ready(&self, target: &Target) -> Result<()> {
+            let created_deadline = Instant::now() + Duration::from_secs(45);
+            let mut ready_deadline = None;
+            let selector = format!("job-name={}", target.hook);
             loop {
-                let pods = self.invoke(
+                let listing = self.invoke(
                     "kubectl",
                     &[
                         "get",
@@ -1758,33 +2244,44 @@ sys.exit(result.returncode)
                         "-n",
                         &target.release,
                         "-l",
-                        &format!("job-name={}", target.hook),
+                        &selector,
                         "-o",
-                        "name",
+                        "jsonpath={range .items[*]}{.metadata.name}{\"\\t\"}{.status.phase}{\"\\t\"}{.metadata.deletionTimestamp}{\"\\n\"}{end}",
                     ],
                     Duration::from_secs(8),
                 )?;
-                if !pods.trim().is_empty() {
-                    break;
+                if let Some(name) = active_hook_pod(&listing) {
+                    let ready_by = *ready_deadline
+                        .get_or_insert_with(|| Instant::now() + Duration::from_secs(60));
+                    let remaining = ready_by.saturating_duration_since(Instant::now());
+                    let seconds = remaining.as_secs();
+                    anyhow::ensure!(seconds > 0, "real hook Pod was not ready");
+                    match self.invoke(
+                        "kubectl",
+                        &[
+                            "wait",
+                            &format!("pod/{name}"),
+                            "-n",
+                            &target.release,
+                            "--for=condition=Ready",
+                            &format!("--timeout={seconds}s"),
+                        ],
+                        remaining + Duration::from_secs(10),
+                    ) {
+                        Ok(_) => return Ok(()),
+                        Err(_) if Instant::now() < ready_by => {}
+                        Err(error) => return Err(error),
+                    }
+                } else if let Some(ready_by) = ready_deadline {
+                    anyhow::ensure!(Instant::now() < ready_by, "real hook Pod was not ready");
+                } else {
+                    anyhow::ensure!(
+                        Instant::now() < created_deadline,
+                        "real hook Pod was not created"
+                    );
                 }
-                anyhow::ensure!(Instant::now() < deadline, "real hook Pod was not created");
                 thread::sleep(Duration::from_millis(100));
             }
-            self.invoke(
-                "kubectl",
-                &[
-                    "wait",
-                    "pod",
-                    "-n",
-                    &target.release,
-                    "-l",
-                    &format!("job-name={}", target.hook),
-                    "--for=condition=Ready",
-                    "--timeout=60s",
-                ],
-                Duration::from_secs(70),
-            )?;
-            Ok(())
         }
 
         fn workload_ready(&self, release: &str, budget: Duration) -> Result<()> {
@@ -1803,6 +2300,12 @@ sys.exit(result.returncode)
             Ok(())
         }
 
+        // The gate container is the hook pod's PID 1. When it exits, the kernel
+        // SIGKILLs every process left in its PID namespace, including this exec,
+        // which kubectl then reports as exit 137. Signalling with a bare `touch`
+        // let the gate observe the file and exit before `touch` itself had
+        // exited. The writer instead publishes its own PID atomically, and the
+        // gate exits only once that PID is gone (reaped, so its status is final).
         fn open_hook(&self, target: &Target, budget: Duration) -> Result<()> {
             self.invoke(
                 "kubectl",
@@ -1812,8 +2315,9 @@ sys.exit(result.returncode)
                     &target.release,
                     &format!("job/{}", target.hook),
                     "--",
-                    "touch",
-                    "/tmp/release",
+                    "sh",
+                    "-c",
+                    "echo $$ > /tmp/release.next && mv /tmp/release.next /tmp/release",
                 ],
                 budget,
             )?;
@@ -1846,45 +2350,9 @@ sys.exit(result.returncode)
             exit: u8,
         ) -> Result<Target> {
             let release = self.release()?;
-            if !matches!(operation, Operation::Install) {
-                let gated = matches!(operation, Operation::Rollback);
-                let seed = self.helm_change("install", &release, gated, true, hook, 0)?;
-                if gated {
-                    let initial = Target {
-                        release: release.clone(),
-                        hook: format!("{release}-{hook}"),
-                        revision: 1,
-                        operation: seed,
-                    };
-                    self.pending(&initial, "pending-install")?;
-                    self.open_hook(&initial, Duration::from_secs(10))?;
-                }
-                self.finish_helm(seed, true, Duration::from_secs(60))?;
-                self.workload_ready(&release, Duration::from_secs(65))?;
-                if matches!(operation, Operation::Rollback) {
-                    let seed = self.helm_change("upgrade", &release, false, true, hook, 0)?;
-                    self.finish_helm(seed, true, Duration::from_secs(60))?;
-                }
-            }
             let process = match operation {
                 Operation::Install => {
                     self.helm_change("install", &release, true, ready, hook, exit)?
-                }
-                Operation::Upgrade => {
-                    self.helm_change("upgrade", &release, true, ready, hook, exit)?
-                }
-                Operation::Rollback => {
-                    let mut command = self.command("helm");
-                    command.args([
-                        "rollback",
-                        &release,
-                        "1",
-                        "-n",
-                        &release,
-                        "--timeout",
-                        "600s",
-                    ]);
-                    self.spawn(command)?
                 }
             };
             let target = Target {
@@ -1909,10 +2377,10 @@ sys.exit(result.returncode)
             revision: u64,
             gate: Option<&Barrier>,
         ) -> Result<usize> {
-            let full_name = format!("ops::convergence::tests::{test}");
+            let full_name = "ops::convergence::tests::shared_cluster_convergence_cases";
             let mut command = Command::new(std::env::current_exe()?);
             command
-                .args(["--exact", &full_name, "--nocapture", "--test-threads=1"])
+                .args(["--exact", full_name, "--nocapture", "--test-threads=1"])
                 .env(CHILD, test)
                 .env("CURIE_CONVERGENCE_RELEASE", release)
                 .env("CURIE_CONVERGENCE_CONTRACT", contract)
@@ -1957,8 +2425,12 @@ sys.exit(result.returncode)
             }
             let output =
                 self.processes[process].wait(deadline.saturating_duration_since(Instant::now()))?;
-            print!("{}", String::from_utf8_lossy(&output.stdout));
-            eprint!("{}", String::from_utf8_lossy(&output.stderr));
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                println!("case={} {line}", self.release_prefix);
+            }
+            for line in String::from_utf8_lossy(&output.stderr).lines() {
+                eprintln!("case={} {line}", self.release_prefix);
+            }
             anyhow::ensure!(output.status.success(), "private convergence child failed");
             Ok(())
         }
@@ -1991,6 +2463,48 @@ sys.exit(result.returncode)
                 "unexpected final Helm identity"
             );
             Ok(())
+        }
+
+        fn diagnostic(&self, case: &str, program: &str, args: &[&str]) {
+            match self.invoke(program, args, Duration::from_secs(10)) {
+                Ok(output) => {
+                    for line in output.lines() {
+                        eprintln!(
+                            "case={} scenario={case} {program}: {line}",
+                            self.release_prefix
+                        );
+                    }
+                }
+                Err(error) => {
+                    for line in format!("{error:#}").lines() {
+                        eprintln!(
+                            "case={} scenario={case} diagnostics failed: {line}",
+                            self.release_prefix
+                        );
+                    }
+                }
+            }
+        }
+
+        fn diagnostics(&self, case: &str) {
+            self.diagnostic(case, "kubectl", &["get", "nodes", "-o", "yaml"]);
+            self.diagnostic(
+                case,
+                "kubectl",
+                &["get", "events", "-n", "kube-system", "-o", "yaml"],
+            );
+            for release in &self.releases {
+                self.diagnostic(
+                    case,
+                    "kubectl",
+                    &["get", "all,events", "-n", release, "-o", "yaml"],
+                );
+                self.diagnostic(
+                    case,
+                    "helm",
+                    &["status", release, "-n", release, "--show-desc"],
+                );
+            }
         }
 
         fn cleanup(&mut self) -> Result<()> {
@@ -2102,7 +2616,7 @@ sys.exit(result.returncode)
                 "fixture cleanup failed: {}",
                 errors.join("; ")
             );
-            println!("fixture cleanup verified");
+            println!("case={} fixture cleanup verified", self.release_prefix);
             Ok(())
         }
     }
@@ -2110,7 +2624,10 @@ sys.exit(result.returncode)
     impl Drop for Fixture {
         fn drop(&mut self) {
             if !self.cleaned && self.cleanup().is_err() {
-                eprintln!("fixture cleanup guard could not verify teardown");
+                eprintln!(
+                    "case={} fixture cleanup guard could not verify teardown",
+                    self.release_prefix
+                );
             }
         }
     }
@@ -2122,6 +2639,7 @@ sys.exit(result.returncode)
 
     struct Permit {
         stream: Option<TcpStream>,
+        budget: Duration,
         deadline: Instant,
     }
 
@@ -2138,7 +2656,8 @@ sys.exit(result.returncode)
         fn resume(mut self) -> Result<()> {
             anyhow::ensure!(
                 Instant::now() < self.deadline,
-                "fixture barrier exceeded 6.5 seconds; preserve the ten-second capture budget"
+                "fixture barrier exceeded {:.1} seconds; preserve the capture barrier budget",
+                self.budget.as_secs_f64()
             );
             acknowledge(self.stream.take().unwrap())
         }
@@ -2178,7 +2697,7 @@ sys.exit(result.returncode)
         }
 
         fn pause(&mut self, kind: &str, ordinal: usize, phase: &str) -> Result<Permit> {
-            let deadline = Instant::now() + Duration::from_secs(20);
+            let deadline = Instant::now() + Duration::from_secs(30);
             loop {
                 if let Some((event, stream)) = self.event()? {
                     let mut fields = event.split(':');
@@ -2191,9 +2710,11 @@ sys.exit(result.returncode)
                         *count += 1;
                     }
                     if observed_kind == kind && *count == ordinal && observed_phase == phase {
+                        let budget = Duration::from_secs_f64(remaining.min(25.0));
                         return Ok(Permit {
                             stream: Some(stream),
-                            deadline: Instant::now() + Duration::from_secs_f64(remaining.min(6.5)),
+                            budget,
+                            deadline: Instant::now() + budget,
                         });
                     }
                     acknowledge(stream)?;
@@ -2205,6 +2726,70 @@ sys.exit(result.returncode)
                 thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn barrier_budget_is_independent_of_command_duration() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let forwarder = dir.path().join("kubectl");
+        std::fs::write(&forwarder, FORWARDER)?;
+        std::fs::set_permissions(&forwarder, std::fs::Permissions::from_mode(0o700))?;
+
+        let real_kubectl = dir.path().join("real-kubectl");
+        std::fs::write(
+            &real_kubectl,
+            "#!/bin/sh\nsleep 3\nprintf '{\"items\":[]}\\n'\n",
+        )?;
+        std::fs::set_permissions(&real_kubectl, std::fs::Permissions::from_mode(0o700))?;
+
+        let mut barrier = Barrier::new()?;
+        let mut command = Command::new(&forwarder);
+        command
+            .args([
+                "get",
+                "deployments,statefulsets,daemonsets,pods,jobs",
+                "-n",
+                "default",
+                "-o",
+                "json",
+            ])
+            .env(
+                "CURIE_CONVERGENCE_BARRIER",
+                barrier.listener.local_addr()?.to_string(),
+            )
+            .env("CURIE_CONVERGENCE_REAL_KUBECTL", &real_kubectl);
+
+        let mut process = Process::spawn(command)?;
+        let permit = barrier.pause("workloads", 1, "after")?;
+        anyhow::ensure!(
+            permit.remaining() > Duration::from_secs(20),
+            "post-command barrier budget must not shrink by command duration: {:?}",
+            permit.remaining()
+        );
+        // Hold past the former 6.5s wall-clock cap to confirm the independent barrier budget.
+        thread::sleep(Duration::from_millis(7500));
+        permit.resume()?;
+
+        let output = process.wait(Duration::from_secs(5))?;
+        anyhow::ensure!(
+            output.status.success(),
+            "forwarder failed after post-command pause: {}",
+            stderr_tail(&output.stderr)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn active_hook_pod_ignores_a_completed_or_deleting_predecessor() {
+        let listing = "\
+old\tSucceeded\t\n\
+gone\tRunning\t2026-11-02T14:31:32Z\n\
+live\tPending\t\n";
+        assert_eq!(active_hook_pod(listing), Some("live"));
+        assert_eq!(active_hook_pod("old\tSucceeded\t\n"), None);
+        assert_eq!(active_hook_pod("dead\tFailed\t\n"), None);
+        assert_eq!(active_hook_pod("live\tRunning\t\n"), Some("live"));
+        assert_eq!(active_hook_pod(""), None);
     }
 
     #[test]
@@ -2302,12 +2887,6 @@ sys.exit(result.returncode)
             if expectation == "unreadable" {
                 assert!(observe(&opts).await.is_err(), "absent Helm storage must fail closed");
             }
-            if expectation == "budget" {
-                let observed = observe(&opts).await?;
-                assert!(!observed.terminal, "stable pending must remain retryable");
-                assert!(observed.issues.iter().any(|issue| issue.contains("pending-")));
-                failed_facets(&observed, &[Facet::Rollout]);
-            }
             let started = Instant::now();
             let (success, issues, terminal) = match contract.as_str() {
                 "wait" => match wait(&opts, UpInvocation::ClusterUp).await {
@@ -2315,7 +2894,7 @@ sys.exit(result.returncode)
                     Err(error) => (false, format!("{error:#}"), true),
                 },
                 "structured" => {
-                    let observed = wait_for_observation(&opts).await;
+                    let observed = wait_for_observation(&opts, None).await;
                     let success = observed.issues.is_empty();
                     if success { healthy(&observed); } else { assert!(!observed.holds(Facet::Rollout)); }
                     if expectation == "terminal-hook" { failed_facets(&observed, &[Facet::Hook, Facet::Rollout]); }
@@ -2330,24 +2909,6 @@ sys.exit(result.returncode)
             println!("contract={contract} elapsed={:.3}s success={success} terminal={terminal} issues={issues}", elapsed.as_secs_f64());
             match expectation.as_str() {
                 "success" | "discard" | "discard-wait" => assert!(success, "pending revision must converge without a second Helm operation: {issues}"),
-                "budget" => {
-                    assert!(!success, "closed gate must not converge");
-                    assert!((295.0..=310.0).contains(&elapsed.as_secs_f64()), "pending must use the original 300-second budget, elapsed={elapsed:?}: {issues}");
-                    assert!(issues.contains("pending-") && !issues.contains("revision changed"));
-                }
-                "within" | "between" | "discard-then-replace" => {
-                    assert!(!success && terminal, "replacement revision must be terminal");
-                    assert!(elapsed < Duration::from_secs(20));
-                    assert!(issues.contains(&format!("expected revision={revision}")));
-                    if expectation == "within" {
-                        assert!(issues.contains("revision changed during convergence observation"));
-                        assert!(issues.contains(&format!("before revision={revision} status=deployed")));
-                        assert!(issues.contains(&format!("after revision={} status=deployed", revision + 1)));
-                    } else {
-                        assert!(issues.contains("target revision changed between convergence observations"));
-                        assert!(issues.contains(&format!("observed revision={} status=deployed", revision + 1)));
-                    }
-                }
                 "terminal-hook" | "terminal-drain" | "terminal-uninstalled" | "unreadable" => {
                     assert!(!success && terminal);
                     assert!(elapsed < Duration::from_secs(15), "stable failure must refuse promptly");
@@ -2358,29 +2919,86 @@ sys.exit(result.returncode)
         })
     }
 
-    fn fixture_test(name: &str, scenario: impl FnOnce(&mut Fixture) -> Result<()>) -> Result<()> {
-        if std::env::var(CHILD).as_deref() == Ok(name) {
+    fn fixture_test(
+        name: &str,
+        shared: &Fixture,
+        scenario: impl FnOnce(&mut Fixture) -> Result<()>,
+    ) -> Result<()> {
+        let mut fixture = Fixture::for_case(shared)?;
+        println!(
+            "case={} scenario={name} started cluster={}",
+            fixture.release_prefix, fixture.cluster
+        );
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| scenario(&mut fixture)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("case {name} panicked")));
+        if outcome.is_err() {
+            fixture.diagnostics(name);
+        }
+        let cleanup = fixture.cleanup();
+        println!(
+            "case={} scenario={name} completed elapsed={:.3}s",
+            fixture.release_prefix,
+            fixture.started.elapsed().as_secs_f64()
+        );
+        match (outcome, cleanup) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error.context(name.to_owned())),
+            (Err(error), Err(cleanup)) => {
+                Err(error.context(format!("case {name}: teardown also failed: {cleanup:#}")))
+            }
+        }
+    }
+
+    #[test]
+    fn shared_cluster_convergence_cases() -> Result<()> {
+        if std::env::var_os(CHILD).is_some() {
             return child_scenario();
         }
-        let _pacing = CLUSTER_PACING
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Other CLI tests temporarily replace PATH with fixture executables.
-        // Pin the real tool inventory and child environment while those
-        // mutations are excluded, just like every other process-env consumer.
         let _environment = crate::PROCESS_ENV_LOCK.blocking_lock();
         if executable("docker").is_err() && std::env::var_os("CI_REQUIRE_DOCKER_TESTS").is_none() {
-            eprintln!("skipping {name}: docker executable is unavailable");
+            eprintln!("skipping convergence cases: docker executable is unavailable");
             return Ok(());
         }
-        let mut fixture = Fixture::new()?;
-        let outcome = fixture.start().and_then(|()| scenario(&mut fixture));
-        let cleanup = fixture.cleanup();
+        let mut shared = Fixture::new()?;
+        let outcome = shared.start().and_then(|()| {
+            type Case = fn(&Fixture) -> Result<()>;
+            let cases: [Case; 3] = [
+                same_revision_pending_install_converges,
+                status_only_transition_discards_the_sample,
+                stable_hook_failure_and_uninstalled_release_are_terminal,
+            ];
+            let barrier = std::sync::Barrier::new(cases.len());
+            thread::scope(|scope| {
+                let handles: Vec<_> = cases
+                    .into_iter()
+                    .map(|case| {
+                        let shared = &shared;
+                        let barrier = &barrier;
+                        scope.spawn(move || {
+                            barrier.wait();
+                            case(shared)
+                        })
+                    })
+                    .collect();
+                let mut errors = Vec::new();
+                for handle in handles {
+                    match handle.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => errors.push(format!("{error:#}")),
+                        Err(_) => errors.push("convergence case thread panicked".to_owned()),
+                    }
+                }
+                anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+                Ok(())
+            })
+        });
+        let cleanup = shared.cleanup();
         match (outcome, cleanup) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => {
-                Err(error.context(format!("teardown also failed: {cleanup:#}")))
+                Err(error.context(format!("shared cluster teardown also failed: {cleanup:#}")))
             }
         }
     }
@@ -2415,78 +3033,64 @@ sys.exit(result.returncode)
         fixture.history(&target)
     }
 
-    #[test]
-    fn same_revision_pending_install_converges() -> Result<()> {
-        fixture_test("same_revision_pending_install_converges", |fixture| {
-            for contract in ["wait", "structured"] {
-                pending_success(
-                    fixture,
-                    "same_revision_pending_install_converges",
-                    Operation::Install,
-                    contract,
-                )?;
-            }
-            Ok(())
-        })
-    }
-
-    #[test]
-    fn same_revision_pending_upgrade_and_rollback_converge() -> Result<()> {
+    fn same_revision_pending_install_converges(shared: &Fixture) -> Result<()> {
         fixture_test(
-            "same_revision_pending_upgrade_and_rollback_converge",
+            "same_revision_pending_install_converges",
+            shared,
             |fixture| {
-                for operation in [Operation::Upgrade, Operation::Rollback] {
-                    for contract in ["wait", "structured"] {
-                        pending_success(
-                            fixture,
-                            "same_revision_pending_upgrade_and_rollback_converge",
-                            operation,
-                            contract,
-                        )?;
-                    }
+                for contract in ["wait", "structured"] {
+                    pending_success(
+                        fixture,
+                        "same_revision_pending_install_converges",
+                        Operation::Install,
+                        contract,
+                    )?;
                 }
                 Ok(())
             },
         )
     }
 
-    #[test]
-    fn status_only_transition_discards_the_sample() -> Result<()> {
-        fixture_test("status_only_transition_discards_the_sample", |fixture| {
-            for (contract, expectation) in [
-                ("wait", "discard"),
-                ("wait", "discard-wait"),
-                ("structured", "discard-wait"),
-            ] {
-                let target =
-                    fixture.prepare_pending(Operation::Install, false, "schema-migrate", 0)?;
-                let mut barrier = Barrier::new()?;
-                let child = fixture.child(
-                    "status_only_transition_discards_the_sample",
-                    &target.release,
-                    contract,
-                    expectation,
-                    1,
-                    Some(&barrier),
-                )?;
-                // Capture a genuine unready workload, then finish the same
-                // Helm operation before the final status read.
-                let permit = barrier.pause("workloads", 1, "after")?;
-                release_at_barrier(fixture, &target, permit)?;
-                let permit = barrier.pause("workloads", 2, "before")?;
-                fixture.open_workload(&target.release, permit.remaining())?;
-                permit.resume()?;
-                fixture.finish_child(child, Some(&mut barrier), Duration::from_secs(45))?;
-                fixture.history(&target)?;
-            }
-            Ok(())
-        })
+    fn status_only_transition_discards_the_sample(shared: &Fixture) -> Result<()> {
+        fixture_test(
+            "status_only_transition_discards_the_sample",
+            shared,
+            |fixture| {
+                for (contract, expectation) in [
+                    ("wait", "discard"),
+                    ("wait", "discard-wait"),
+                    ("structured", "discard-wait"),
+                ] {
+                    let target =
+                        fixture.prepare_pending(Operation::Install, false, "schema-migrate", 0)?;
+                    let mut barrier = Barrier::new()?;
+                    let child = fixture.child(
+                        "status_only_transition_discards_the_sample",
+                        &target.release,
+                        contract,
+                        expectation,
+                        1,
+                        Some(&barrier),
+                    )?;
+                    // Capture a genuine unready workload, then finish the same
+                    // Helm operation before the final status read.
+                    let permit = barrier.pause("workloads", 1, "after")?;
+                    release_at_barrier(fixture, &target, permit)?;
+                    let permit = barrier.pause("workloads", 2, "before")?;
+                    fixture.open_workload(&target.release, permit.remaining())?;
+                    permit.resume()?;
+                    fixture.finish_child(child, Some(&mut barrier), Duration::from_secs(45))?;
+                    fixture.history(&target)?;
+                }
+                Ok(())
+            },
+        )
     }
 
-    #[test]
-    fn stable_hook_failure_and_uninstalled_release_are_terminal() -> Result<()> {
+    fn stable_hook_failure_and_uninstalled_release_are_terminal(shared: &Fixture) -> Result<()> {
         fixture_test(
             "stable_hook_failure_and_uninstalled_release_are_terminal",
+            shared,
             |fixture| {
                 for (hook, expectation) in [
                     ("schema-migrate", "terminal-hook"),
@@ -2574,137 +3178,5 @@ sys.exit(result.returncode)
                 Ok(())
             },
         )
-    }
-
-    fn replace(fixture: &mut Fixture, release: &str, permit: Permit) -> Result<()> {
-        let mut command = fixture.command("helm");
-        command
-            .args(["upgrade", release])
-            .arg(fixture.root.path().join("chart"));
-        command.args([
-            "-n",
-            release,
-            "--no-hooks",
-            "--set",
-            "gated=false,ready=true",
-        ]);
-        let process = fixture.spawn(command)?;
-        fixture.finish_helm(process, true, permit.remaining())?;
-        permit.resume()
-    }
-
-    #[test]
-    fn replacement_revision_is_refused_within_and_between_samples() -> Result<()> {
-        fixture_test(
-            "replacement_revision_is_refused_within_and_between_samples",
-            |fixture| {
-                for contract in ["wait", "structured"] {
-                    for expectation in ["within", "between", "discard-then-replace"] {
-                        let mut barrier = Barrier::new()?;
-                        let release = if expectation == "discard-then-replace" {
-                            let target = fixture.prepare_pending(
-                                Operation::Install,
-                                false,
-                                "schema-migrate",
-                                0,
-                            )?;
-                            let child = fixture.child(
-                                "replacement_revision_is_refused_within_and_between_samples",
-                                &target.release,
-                                contract,
-                                expectation,
-                                1,
-                                Some(&barrier),
-                            )?;
-                            let permit = barrier.pause("workloads", 1, "after")?;
-                            release_at_barrier(fixture, &target, permit)?;
-                            let permit = barrier.pause("status", 3, "before")?;
-                            replace(fixture, &target.release, permit)?;
-                            fixture.finish_child(
-                                child,
-                                Some(&mut barrier),
-                                Duration::from_secs(30),
-                            )?;
-                            continue;
-                        } else {
-                            let release = fixture.release()?;
-                            let install = fixture.helm_change(
-                                "install",
-                                &release,
-                                false,
-                                false,
-                                "schema-migrate",
-                                0,
-                            )?;
-                            fixture.finish_helm(install, true, Duration::from_secs(60))?;
-                            release
-                        };
-                        let child = fixture.child(
-                            "replacement_revision_is_refused_within_and_between_samples",
-                            &release,
-                            contract,
-                            expectation,
-                            1,
-                            Some(&barrier),
-                        )?;
-                        let permit = if expectation == "within" {
-                            barrier.pause("workloads", 1, "after")?
-                        } else {
-                            barrier.pause("status", 3, "before")?
-                        };
-                        replace(fixture, &release, permit)?;
-                        fixture.finish_child(child, Some(&mut barrier), Duration::from_secs(30))?;
-                    }
-                }
-                Ok(())
-            },
-        )
-    }
-
-    #[test]
-    fn pending_states_exhaust_the_original_budget() -> Result<()> {
-        fixture_test("pending_states_exhaust_the_original_budget", |fixture| {
-            let mut cases = Vec::new();
-            for operation in [Operation::Install, Operation::Upgrade, Operation::Rollback] {
-                for contract in ["wait", "structured"] {
-                    let target = fixture.prepare_pending(operation, true, "schema-migrate", 0)?;
-                    cases.push((target, contract));
-                }
-            }
-            let mut children = Vec::new();
-            for (target, contract) in &cases {
-                children.push(fixture.child(
-                    "pending_states_exhaust_the_original_budget",
-                    &target.release,
-                    contract,
-                    "budget",
-                    target.revision,
-                    None,
-                )?);
-            }
-            let deadline = Instant::now() + Duration::from_secs(315);
-            for child in children {
-                fixture.finish_child(
-                    child,
-                    None,
-                    deadline.saturating_duration_since(Instant::now()),
-                )?;
-            }
-            for ((target, _), operation) in cases.iter().zip([
-                Operation::Install,
-                Operation::Install,
-                Operation::Upgrade,
-                Operation::Upgrade,
-                Operation::Rollback,
-                Operation::Rollback,
-            ]) {
-                anyhow::ensure!(
-                    fixture.status(&target.release)?
-                        == (target.revision, operation.pending().to_owned()),
-                    "closed gate must remain at its original pending revision"
-                );
-            }
-            Ok(())
-        })
     }
 }

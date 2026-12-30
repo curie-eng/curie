@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from pathlib import Path
 from urllib.parse import quote
 
 import httpx
@@ -39,6 +40,21 @@ LINEAGE_PATH = f"/v1/internal/publications/{PUBLICATION_ID}/lineage"
 WORKER_TOKEN = "publication-worker-test-token"
 
 pytestmark = pytest.mark.anyio
+
+_BASE_BRANCH_VECTORS = json.loads(
+    (Path(__file__).resolve().parents[3] / "tests/vectors/factory-base-branches.json").read_text(
+        encoding="utf-8"
+    )
+)["cases"]
+_VALID_BASE_BRANCH_CASES = [
+    pytest.param(case["branch"], id=case["id"])
+    for case in _BASE_BRANCH_VECTORS
+    if case["valid"]
+] + [
+    pytest.param("release/example", id="release_example"),
+    pytest.param("refs/heads/main", id="literal_main_ref"),
+    pytest.param(PRIOR_HEAD, id="literal_prior_head_hex"),
+]
 
 
 @pytest.fixture
@@ -150,7 +166,7 @@ async def test_an_unreachable_api_is_a_reconcile_error() -> None:
 
 
 @pytest.mark.parametrize("head", [REVISION_HEAD, None])
-@pytest.mark.parametrize("base_branch", ["main", "next", "release/example"])
+@pytest.mark.parametrize("base_branch", _VALID_BASE_BRANCH_CASES)
 async def test_branch_head_is_read_for_the_publication(head: str | None, base_branch: str) -> None:
     requests: list[httpx.Request] = []
 
@@ -187,8 +203,6 @@ async def test_an_invalid_branch_head_is_refused() -> None:
         {"head_sha": None, "base_branch": ""},
         {"head_sha": None, "base_branch": 123},
         {"head_sha": None, "base_branch": "x" * 1025},
-        {"head_sha": None, "base_branch": "refs/heads/main"},
-        {"head_sha": None, "base_branch": PRIOR_HEAD},
         {"head_sha": None, "base_branch": "main\nnext"},
         {"head_sha": None, "base_branch": "../main"},
         {"head_sha": REVISION_HEAD.upper(), "base_branch": "main"},
@@ -241,7 +255,11 @@ async def test_revision_commit_is_verified_by_the_api_with_the_revision_marker(
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         verified = await _code_host(handler, client).verify_revision_commit(
-            PUBLICATION_ID, REVISION_HEAD, revision_id=REVISION_ID, expected_parent=PRIOR_HEAD
+            PUBLICATION_ID,
+            REVISION_HEAD,
+            revision_id=REVISION_ID,
+            expected_parent=PRIOR_HEAD,
+            expected_second_parent=None,
         )
 
     assert verified == PublicationRevisionCommit(commit_sha=REVISION_HEAD, parent_sha=parent_sha)
@@ -251,6 +269,63 @@ async def test_revision_commit_is_verified_by_the_api_with_the_revision_marker(
             "revision_id": str(REVISION_ID),
             "expected_parent": PRIOR_HEAD,
         }
+    ]
+
+
+@pytest.mark.parametrize("returned_second_parent", [None, PRIOR_HEAD, "c" * 40])
+async def test_conflict_commit_proof_binds_the_stored_second_parent(
+    returned_second_parent: str | None,
+) -> None:
+    target = "c" * 40
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content)["expected_second_parent"] == target
+        return httpx.Response(
+            200,
+            json={
+                "commit_sha": REVISION_HEAD,
+                "parent_sha": PRIOR_HEAD,
+                "second_parent_sha": returned_second_parent,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        proof = _code_host(handler, client).verify_revision_commit(
+            PUBLICATION_ID,
+            REVISION_HEAD,
+            revision_id=REVISION_ID,
+            expected_parent=PRIOR_HEAD,
+            expected_second_parent=target,
+        )
+        if returned_second_parent == target:
+            assert await proof == PublicationRevisionCommit(REVISION_HEAD, PRIOR_HEAD, target)
+        else:
+            with pytest.raises(PublicationReconcileError, match="different merge parents"):
+                await proof
+
+
+async def test_an_adopted_revision_is_named_to_the_api_for_its_own_marker() -> None:
+    """A recovery proves the predecessor's marker, never its own, on that commit (#5429)."""
+
+    adopted = uuid.UUID("99999999-9999-4999-8999-999999999999")
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={"commit_sha": REVISION_HEAD, "parent_sha": PRIOR_HEAD})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        verified = await _code_host(handler, client).verify_revision_commit(
+            PUBLICATION_ID,
+            REVISION_HEAD,
+            revision_id=adopted,
+            expected_parent=PRIOR_HEAD,
+            expected_second_parent=None,
+        )
+
+    assert verified == PublicationRevisionCommit(commit_sha=REVISION_HEAD, parent_sha=PRIOR_HEAD)
+    assert bodies == [
+        {"commit_sha": REVISION_HEAD, "revision_id": str(adopted), "expected_parent": PRIOR_HEAD}
     ]
 
 
@@ -269,7 +344,11 @@ async def test_a_refused_revision_commit_carries_the_api_reason() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(PublicationReconcileError, match="wrong expected parent"):
             await _code_host(handler, client).verify_revision_commit(
-                PUBLICATION_ID, REVISION_HEAD, revision_id=REVISION_ID, expected_parent=PRIOR_HEAD
+                PUBLICATION_ID,
+                REVISION_HEAD,
+                revision_id=REVISION_ID,
+                expected_parent=PRIOR_HEAD,
+                expected_second_parent=None,
             )
 
 
@@ -280,7 +359,11 @@ async def test_a_different_verified_commit_is_refused() -> None:
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         with pytest.raises(PublicationReconcileError, match="different commit"):
             await _code_host(handler, client).verify_revision_commit(
-                PUBLICATION_ID, REVISION_HEAD, revision_id=REVISION_ID, expected_parent=PRIOR_HEAD
+                PUBLICATION_ID,
+                REVISION_HEAD,
+                revision_id=REVISION_ID,
+                expected_parent=PRIOR_HEAD,
+                expected_second_parent=None,
             )
 
 
@@ -314,10 +397,18 @@ async def test_revision_verification_requires_a_full_commit_and_actual_parent(bo
         code_host = _code_host(handler, client)
         with pytest.raises(PublicationReconcileError):
             await code_host.verify_revision_commit(
-                PUBLICATION_ID, REVISION_HEAD, revision_id=REVISION_ID, expected_parent=PRIOR_HEAD
+                PUBLICATION_ID,
+                REVISION_HEAD,
+                revision_id=REVISION_ID,
+                expected_parent=PRIOR_HEAD,
+                expected_second_parent=None,
             )
         assert await code_host.verify_revision_commit(
-            PUBLICATION_ID, REVISION_HEAD, revision_id=REVISION_ID, expected_parent=PRIOR_HEAD
+            PUBLICATION_ID,
+            REVISION_HEAD,
+            revision_id=REVISION_ID,
+            expected_parent=PRIOR_HEAD,
+            expected_second_parent=None,
         ) == PublicationRevisionCommit(commit_sha=REVISION_HEAD, parent_sha="c" * 40)
 
 

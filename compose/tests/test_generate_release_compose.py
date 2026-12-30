@@ -30,12 +30,6 @@ OTEL_PATH = REPO_ROOT / "otel" / "collector-config.yaml"
 # Artifacts that must carry the SAME data-tier image pins as compose (#2319).
 CHART_VALUES_PATH = REPO_ROOT / "charts" / "curie" / "values.yaml"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yaml"
-READINESS_DOCKERFILE_PATH = (
-    REPO_ROOT / "charts" / "curie" / "ci" / "postgres-readiness-delay.Dockerfile"
-)
-READINESS_RUNTIME_SCRIPT_PATH = (
-    REPO_ROOT / "charts" / "curie" / "ci" / "runtime" / "langfuse-postgres-readiness-runtime.sh"
-)
 
 DEV_TEXT = DEV_PATH.read_text()
 OTEL_TEXT = OTEL_PATH.read_text()
@@ -185,10 +179,10 @@ def test_curie_images_pinned_non_curie_untouched():
 def test_data_tier_pins_agree_across_artifacts():
     """The data-tier image pins are the same bytes everywhere they are named (#2319).
 
-    Postgres and Valkey are one pin repeated across four artifacts: a chart that
-    pins one build while compose, the rust job's Valkey service, or the readiness
-    fixture's base image pin another is a stack nobody has actually tested
-    together. ClickHouse is the ONE documented exception (#2210): compose stays on
+    Postgres is one pin in the chart and in compose. Valkey is that same kind of
+    pin in the chart, in compose, and in the rust job's service container. A
+    stack that names two builds has not been tested together. ClickHouse is the
+    ONE documented exception (#2210): compose stays on
     the SSE4.2-safe 24.8 line so an AVX-less developer host can boot, while the
     chart needs the AVX-only 25.12 line for the Langfuse migration set. That split
     is asserted as a split -- compose must sit on a tag the chart itself lists as
@@ -197,32 +191,12 @@ def test_data_tier_pins_agree_across_artifacts():
     values = yaml.safe_load(CHART_VALUES_PATH.read_text())
     workflow = yaml.safe_load(CI_WORKFLOW_PATH.read_text())
 
-    # Postgres: chart == compose (dev and release) == readiness fixture base.
+    # Postgres: chart == compose (dev and release).
     chart_postgres = values["postgres"]["image"]
     for label, doc in compose_docs():
         assert doc["services"]["postgres"]["image"] == chart_postgres, (
             f"{label} postgres image must match the chart's postgres.image {chart_postgres!r}"
         )
-
-    dockerfile_args = re.findall(
-        r"^ARG\s+POSTGRES_BASE_IMAGE=(\S+)\s*$",
-        READINESS_DOCKERFILE_PATH.read_text(),
-        re.MULTILINE,
-    )
-    assert dockerfile_args == [chart_postgres], (
-        f"{READINESS_DOCKERFILE_PATH.name} POSTGRES_BASE_IMAGE default "
-        f"{dockerfile_args!r} must be the chart's postgres.image {chart_postgres!r}"
-    )
-
-    runtime_script_pins = re.findall(
-        r'^CHART_DEFAULT_POSTGRES_IMAGE="([^"]+)"\s*$',
-        READINESS_RUNTIME_SCRIPT_PATH.read_text(),
-        re.MULTILINE,
-    )
-    assert runtime_script_pins == [chart_postgres], (
-        f"{READINESS_RUNTIME_SCRIPT_PATH.name} CHART_DEFAULT_POSTGRES_IMAGE "
-        f"{runtime_script_pins!r} must be the chart's postgres.image {chart_postgres!r}"
-    )
 
     # Valkey: chart == compose (dev and release) == the rust job's service container.
     chart_valkey = values["valkey"]["image"]
@@ -279,14 +253,22 @@ def test_rustfs_and_aws_bucket_bootstrap_preserve_the_s3_consumer_contract():
 
         bootstrap = services.get("rustfs-init")
         assert bootstrap is not None, f"{label} must bootstrap the Langfuse bucket through RustFS"
-        assert bootstrap.get("image") == "amazon/aws-cli:2.32.6"
+        assert bootstrap.get("image") == rustfs.get("image")
         assert (
             bootstrap.get("depends_on", {}).get("rustfs", {}).get("condition") == "service_healthy"
         )
         bootstrap_command = str(bootstrap.get("entrypoint", ""))
-        assert "aws " in bootstrap_command and "s3" in bootstrap_command
+        assert "curl " in bootstrap_command and "--aws-sigv4" in bootstrap_command
         assert "http://rustfs:9000" in bootstrap_command
         assert "mc " not in bootstrap_command
+        assert "/data" in (bootstrap.get("tmpfs") or ()), (
+            f"{label} rustfs-init must cover rustfs image's VOLUME /data with tmpfs"
+        )
+        for svc_name, svc in services.items():
+            image = str(svc.get("image", ""))
+            assert "amazon/aws-cli" not in image, (
+                f"{label} service {svc_name} still pulls heavy amazon/aws-cli image: {image}"
+            )
 
         for consumer in ("langfuse-web", "langfuse-worker"):
             consumer_env = env_map(services[consumer])
@@ -301,9 +283,11 @@ def test_invariants_preserved_from_dev():
     out = generate(DEV_TEXT, OTEL_TEXT, version="9.9.9")
 
     assert "x-core-profiles: &core_profiles [core, full]" in out
-    assert "x-full-profiles: &full_profiles [full]" in out
-    assert out.count("profiles: *core_profiles") == 8
-    assert out.count("profiles: *full_profiles") == 6
+    assert "x-ui-profiles: &ui_profiles [ui, full]" in out
+    assert "x-observability-profiles: &observability_profiles [observability, full]" in out
+    assert out.count("profiles: *core_profiles") == 7
+    assert out.count("profiles: *ui_profiles") == 1
+    assert out.count("profiles: *observability_profiles") == 8
 
     # No service is added or dropped by the transforms.
     assert service_names(out) == service_names(DEV_TEXT)
@@ -934,6 +918,14 @@ def test_release_generator_keeps_collector_config_and_storage_in_lockstep():
     assert volume_name in (release.get("volumes") or {}), (
         f"generated compose.release.yaml: storage volume {volume_name!r} is not declared"
     )
+    perms = release["services"]["otel-collector-perms"]
+    assert "otel_collector_perms_data:/data" in (perms.get("volumes") or []), (
+        "generated compose.release.yaml: otel-collector-perms /data must be "
+        "the named volume otel_collector_perms_data"
+    )
+    assert "otel_collector_perms_data" in (release.get("volumes") or {}), (
+        "generated compose.release.yaml: volume otel_collector_perms_data is not declared"
+    )
 
 
 def test_collector_0_119_self_metric_names_remain_pinned():
@@ -1001,7 +993,13 @@ def assert_init_containers_adopted(compose_text, label):
     services = doc["services"]
 
     combos = []
-    for base in ({"core"}, {"full"}):
+    for base in (
+        {"core"},
+        {"core", "ui"},
+        {"core", "observability"},
+        {"core", "ui", "observability"},
+        {"full"},
+    ):
         for with_model in (False, True):
             for with_slack in (False, True):
                 combo = set(base)
@@ -1067,6 +1065,7 @@ def test_release_compose_init_containers_adopted():
 
 # One-shot jobs that run to completion and must not be restarted.
 ONESHOT_SERVICES = {
+    "curie-gateway-replay-perms",
     "rustfs-init",
     "rustfs-perms",
     "ollama-pull",
@@ -1112,16 +1111,28 @@ def test_generated_compose_validates_with_docker(tmp_path):
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("raw", [None, '[{"channel_id":"C123","bot_id":"B2"}]'])
-def test_threaded_bot_allowlist_reaches_dev_and_generated_release_compose(raw, tmp_path):
+@pytest.mark.parametrize(
+    ("name", "entries"),
+    [
+        ("CURIE_SLACK_THREADED_BOT_ALLOWLIST", [{"channel_id": "C123", "bot_id": "B2"}]),
+        ("CURIE_SLACK_APP_MENTION_ALLOWLIST", [{
+            "provider_installation_id": "22222222-2222-4222-8222-222222222222",
+            "app_id": "A0EXAMPLEAPP",
+        }]),
+    ],
+)
+@pytest.mark.parametrize("configured", [False, True])
+def test_slack_allowlists_reach_dev_and_generated_release_compose(
+    name, entries, configured, tmp_path,
+):
     """Exercise Compose interpolation on both delivery paths, including opt-out."""
     generate = load_generate()
     env = os.environ.copy()
-    env.pop("CURIE_SLACK_THREADED_BOT_ALLOWLIST", None)
-    if raw is not None:
-        env["CURIE_SLACK_THREADED_BOT_ALLOWLIST"] = raw
-    for name, content in [("dev", DEV_TEXT), ("release", generate(DEV_TEXT, OTEL_TEXT, "9.9.9"))]:
-        path = tmp_path / f"{name}.yaml"
+    env.pop(name, None)
+    if configured:
+        env[name] = json.dumps(entries)
+    for mode, content in [("dev", DEV_TEXT), ("release", generate(DEV_TEXT, OTEL_TEXT, "9.9.9"))]:
+        path = tmp_path / f"{mode}.yaml"
         path.write_text(content)
         result = subprocess.run(
             [
@@ -1148,7 +1159,7 @@ def test_threaded_bot_allowlist_reaches_dev_and_generated_release_compose(raw, t
             timeout=30,
         )
         dispatcher = json.loads(result.stdout)["services"]["curie-dispatcher"]
-        assert dispatcher["environment"]["CURIE_SLACK_THREADED_BOT_ALLOWLIST"] == (raw or "[]")
+        assert json.loads(dispatcher["environment"][name]) == (entries if configured else [])
 
 
 # --- #3557: loopback-only published ports and per-install local credentials ---
@@ -1252,4 +1263,46 @@ def test_every_database_url_uses_the_local_install_password():
     assert not wrong, f"DATABASE_URLs not using {LOCAL_PG_PASSWORD_REF}: {wrong}"
     assert "postgres:postgres@" not in DEV_TEXT, (
         "a literal postgres:postgres@ credential remains in compose.dev.yaml"
+    )
+
+
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_ui_profile_is_decoupled_from_observability(label_index):
+    label, doc = compose_docs()[label_index]
+    services = doc["services"]
+
+    def active_for(selected: set[str]) -> set[str]:
+        return {
+            name
+            for name, spec in services.items()
+            if not spec.get("profiles") or (set(spec["profiles"]) & selected)
+        }
+
+    core_plus_ui = active_for({"core", "ui"})
+    assert "curie-ui" in core_plus_ui, f"{label}: curie-ui missing from core+ui"
+    for obs in (
+        "clickhouse",
+        "langfuse-web",
+        "langfuse-worker",
+        "otel-collector",
+        "otel-collector-perms",
+    ):
+        assert obs not in core_plus_ui, f"{label}: {obs} leaked into core+ui"
+        assert obs in active_for({"observability"}), f"{label}: {obs} missing from observability"
+        assert obs in active_for({"full"}), f"{label}: {obs} missing from full"
+
+    assert active_for({"core", "ui", "observability"}) == active_for({"full"})
+
+
+def test_api_langfuse_host_uses_unset_only_default():
+    doc = yaml.safe_load(DEV_TEXT)
+    assert service_env(doc, "curie-api")["LANGFUSE_HOST"] == "${LANGFUSE_HOST-http://langfuse-web:3000}"
+
+
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_ui_restarts_when_api_recreates(label_index):
+    label, doc = compose_docs()[label_index]
+    dep = doc["services"]["curie-ui"]["depends_on"]["curie-api"]
+    assert dep.get("restart") is True, (
+        f"{label}: curie-ui must restart when curie-api is recreated so nginx re-resolves its IP"
     )

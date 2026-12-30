@@ -4,7 +4,7 @@ Affinity tests run against the REAL Valkey from the compose stack (repo test
 discipline: never mock Valkey). The Kubernetes control plane is an external
 service, so substrate-logic tests use ``FakeSandboxClient`` (an in-memory model
 of the agent-sandbox claim/pool behavior observed in PT-1/PT-D); the real
-client is exercised by the env-gated k8scratch e2e in ``test_e2e_k8scratch.py``.
+client is exercised by the env-gated cluster e2e tests.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -46,7 +46,13 @@ from curie_worker.sandbox import (
 )
 from curie_worker.sandbox.claim_tokens import CLAIM_LABEL
 from curie_worker.sandbox.docker import DockerError, DockerSandboxClient
-from curie_worker.sandbox.types import ClaimTimeoutError, SandboxError, SandboxTermination
+from curie_worker.sandbox.types import (
+    ClaimTimeoutError,
+    DeliveredLimits,
+    RecordedPod,
+    SandboxError,
+    SandboxTermination,
+)
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.retry import Retry as AsyncRetry
 from redis.backoff import NoBackoff
@@ -166,17 +172,21 @@ class _RecordingDocker(DockerSandboxClient):
                 and ("dangling=false" not in filters or name in referenced)
             )
         if args[:2] == ["volume", "inspect"]:
-            name = args[-1]
-            if name not in self.volumes:
-                if check:
-                    raise DockerError(f"no such volume: {name}")
-                return ""
             template = _flag_values(args, "--format")[0]
-            return (
-                template.replace("{{json .Labels}}", json.dumps(self.volumes[name]))
-                .replace("{{.CreatedAt}}", self.volume_created_at.get(name, ""))
-                .replace("{{.Name}}", name)
-            )
+            fmt_idx = args.index("--format")
+            names = args[fmt_idx + 2 :]
+            lines: list[str] = []
+            for name in names:
+                if name not in self.volumes:
+                    if check:
+                        raise DockerError(f"no such volume: {name}")
+                    return ""
+                lines.append(
+                    template.replace("{{json .Labels}}", json.dumps(self.volumes[name]))
+                    .replace("{{.CreatedAt}}", self.volume_created_at.get(name, ""))
+                    .replace("{{.Name}}", name)
+                )
+            return "\n".join(lines)
         if args[:2] == ["volume", "rm"]:
             for name in args[2:]:
                 # https://docs.docker.com/engine/storage/volumes/: a volume
@@ -252,18 +262,25 @@ class _RecordingDocker(DockerSandboxClient):
                 )
             )
         if args[0] == "inspect" and "inspect" not in self.outputs:
-            name = self._container_name(args[-1])
-            if name not in self.containers:
-                return ""
             template = _flag_values(args, "--format")[0]
-            return (
-                template.replace("{{.State.Status}}", self.container_status[name])
-                .replace("{{json .Config.Labels}}", json.dumps(self.containers[name]))
-                .replace("{{.Created}}", self.container_created_at[name])
-                .replace("{{.Id}}", self.container_ids[name])
-                .replace("{{.State.StartedAt}}", self.container_started_at[name])
-                .replace("{{json .NetworkSettings.Networks}}", "{}")
-            )
+            fmt_idx = args.index("--format")
+            names = args[fmt_idx + 2 :]
+            lines = []
+            for raw_name in names:
+                name = self._container_name(raw_name)
+                if name not in self.containers:
+                    if check:
+                        raise DockerError(f"no such container: {raw_name}")
+                    return ""
+                lines.append(
+                    template.replace("{{.State.Status}}", self.container_status[name])
+                    .replace("{{json .Config.Labels}}", json.dumps(self.containers[name]))
+                    .replace("{{.Created}}", self.container_created_at[name])
+                    .replace("{{.Id}}", self.container_ids[name])
+                    .replace("{{.State.StartedAt}}", self.container_started_at[name])
+                    .replace("{{json .NetworkSettings.Networks}}", "{}")
+                )
+            return "\n".join(lines)
         if args[0] == "rm":
             for identifier in args[1:]:
                 name = self._container_name(identifier)
@@ -354,21 +371,32 @@ def _seed_source(client: _RecordingDocker, target: str) -> Path:
 
 
 @pytest.fixture
-def redis_client() -> Iterator[redis.Redis]:
+def redis_client(request: pytest.FixtureRequest) -> redis.Redis:
+    client: redis.Redis | None = None
+
+    def cleanup() -> None:
+        if client is not None:
+            client.close()
+
+    request.addfinalizer(cleanup)
     client = connect_or_skip(decode_responses=False)
-    yield client
-    client.close()
+    return client
 
 
 @pytest.fixture
-def key_prefix(redis_client: redis.Redis) -> Iterator[str]:
+def key_prefix(redis_client: redis.Redis, request: pytest.FixtureRequest) -> str:
     """Per-test-unique key prefix on the shared Valkey, cleaned up after."""
 
     prefix = f"test:curie:sandbox:{uuid.uuid4().hex}"
-    yield prefix
-    keys = list(redis_client.scan_iter(match=f"{prefix}:*"))
-    if keys:
-        redis_client.delete(*keys)
+
+    def cleanup() -> None:
+        keys = list(redis_client.scan_iter(match=f"{prefix}:*"))
+        if keys:
+            redis_client.delete(*keys)
+        assert not list(redis_client.scan_iter(match=f"{prefix}:*"))
+
+    request.addfinalizer(cleanup)
+    return prefix
 
 
 @pytest.fixture
@@ -394,14 +422,15 @@ def affinity(
     redis_client: redis.Redis,
     pressure_redis_factory: Callable[[], AsyncRedis],
     key_prefix: str,
-) -> Iterator[AffinityStore]:
+    request: pytest.FixtureRequest,
+) -> AffinityStore:
     pressure_client = pressure_redis_factory()
-    yield AffinityStore(
+    request.addfinalizer(lambda: asyncio.run(pressure_client.aclose()))
+    return AffinityStore(
         redis_client,
         pressure_client=pressure_client,
         key_prefix=key_prefix,
     )
-    asyncio.run(pressure_client.aclose())
 
 
 @pytest.fixture
@@ -439,6 +468,8 @@ class FakeClaim:
     tool_daemon: ToolDaemonMount | None = None
     # The absolute time.monotonic() deadline create_claim was bounded by.
     deadline: float | None = None
+    runner_resources: dict[str, object] | None = None
+    agent_name: str | None = None
 
 
 class Op(NamedTuple):
@@ -590,6 +621,15 @@ class FakeSandboxClient:
     pod_reads: list[str] = field(default_factory=list)
     termination: SandboxTermination | None = None
     termination_reads: list[str] = field(default_factory=list)
+    # ADR 0269 (#5427): what pod_limits and claim_limits answer. Unobserved
+    # by default, which never releases a resource gate.
+    delivered: DeliveredLimits | None = None
+    template_limits: DeliveredLimits = field(
+        default_factory=lambda: DeliveredLimits(
+            memory_bytes=None, ephemeral_storage_bytes=None, scratch_bytes={}, max_turns=None
+        )
+    )
+    pod_limit_reads: list[str] = field(default_factory=list)
     created: list[str] = field(default_factory=list)
     deleted: list[str] = field(default_factory=list)
     # Every claim-scoped template sweep the substrate asked for, as
@@ -917,6 +957,8 @@ class FakeSandboxClient:
             executor_secret_names=executor_secret_names,
             tool_daemon=tool_daemon,
             deadline=deadline,
+            runner_resources=copy.deepcopy(runner_resources),
+            agent_name=agent_name,
         )
         self.sandboxes[sandbox_name] = FakeSandbox(
             name=sandbox_name,
@@ -925,6 +967,95 @@ class FakeSandboxClient:
         self.created.append(name)
         if self.create_claim_persist_error is not None:
             raise self.create_claim_persist_error
+
+    def claim_resources(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+        executor_secret_names: frozenset[str] | None,
+    ) -> dict[str, str]:
+        if runner_resources is None:
+            return {
+                "pods": "1",
+                "requests.cpu": "250m",
+                "requests.memory": "256Mi",
+                "limits.cpu": "1",
+                "limits.memory": "1Gi",
+            }
+        result = {"pods": "1"}
+        for side in ("requests", "limits"):
+            values = runner_resources[side]
+            assert isinstance(values, dict)
+            for resource in ("cpu", "memory"):
+                result[f"{side}.{resource}"] = str(values[resource])
+        return result
+
+    def capacity_inventory(
+        self,
+        *,
+        priority_class: str,
+        known_claim_resources: Mapping[str, Mapping[str, str]],
+        request_timeout_seconds: float,
+    ) -> Any:
+        from curie_worker.sandbox.types import CapacityInventory, CapacityPod
+
+        del known_claim_resources
+        # Matches SubstrateConfig.capacity_inventory_timeout_seconds default (5.0 s).
+        assert 0 < request_timeout_seconds <= 5.0
+        observed_at = time.time()
+        owners = {claim.sandbox_name: claim.name for claim in self.claims.values()}
+        resources = {
+            claim.name: self.claim_resources(
+                pool=claim.pool,
+                runner_resources=claim.runner_resources,
+                agent_name=claim.agent_name,
+                executor_secret_names=claim.executor_secret_names,
+            )
+            for claim in self.claims.values()
+        }
+        default = self.claim_resources(
+            pool="", runner_resources=None, agent_name=None, executor_secret_names=None
+        )
+        return CapacityInventory(
+            claims=frozenset(self.claims),
+            sandboxes={name: owners.get(name) for name in self.sandboxes},
+            pods={
+                name: CapacityPod(
+                    claim_name=owners.get(name),
+                    resources=resources.get(owners.get(name, ""), default),
+                )
+                for name, sandbox in self.sandboxes.items()
+                if sandbox.operating_mode != "Suspended"
+            },
+            claim_resources=resources,
+            suspended_claims=frozenset(
+                owners[name]
+                for name, sandbox in self.sandboxes.items()
+                if sandbox.operating_mode == "Suspended" and name in owners
+            ),
+            observed_at=observed_at,
+        )
+
+    def read_quota(self, quota_name: str, *, request_timeout_seconds: float) -> Any:
+        from curie_worker.sandbox.types import QuotaStatus
+
+        assert 0 < request_timeout_seconds <= 1.0
+        hard = {
+            "pods": "2",
+            "requests.cpu": "500m",
+            "requests.memory": "512Mi",
+            "limits.cpu": "2",
+            "limits.memory": "2Gi",
+        }
+        return QuotaStatus(
+            name=quota_name,
+            namespace=self.namespace,
+            spec_hard=hard,
+            status_hard=hard,
+            status_used=dict.fromkeys(hard, "0"),
+        )
 
     def get_claim(self, name: str, *, request_timeout_seconds: float) -> ClaimView | None:
         assert request_timeout_seconds > 0
@@ -951,7 +1082,11 @@ class FakeSandboxClient:
             self.sandboxes.pop(claim.sandbox_name, None)
         self.deleted.append(name)
 
-    def list_claims(self, *, label_selector: str) -> list[ClaimView]:
+    def list_claims(
+        self, *, label_selector: str, request_timeout_seconds: float | None = None
+    ) -> list[ClaimView]:
+        # The owner inventory (#5378) bounds its read; any other caller omits it.
+        assert request_timeout_seconds is None or request_timeout_seconds > 0
         key, _, value = label_selector.partition("=")
         views = []
         for claim in self.claims.values():
@@ -1000,12 +1135,32 @@ class FakeSandboxClient:
         return self.unschedulable_message
 
     def pod_termination(
-        self, name: str, *, request_timeout_seconds: float, since: datetime
+        self,
+        name: str,
+        *,
+        request_timeout_seconds: float,
+        since: datetime,
+        recorded: RecordedPod | None = None,
     ) -> SandboxTermination | None:
         assert request_timeout_seconds > 0
         assert since.tzinfo is not None
+        del recorded
         self.termination_reads.append(name)
         return self.termination
+
+    def pod_limits(self, name: str, *, request_timeout_seconds: float) -> DeliveredLimits | None:
+        assert request_timeout_seconds > 0
+        self.pod_limit_reads.append(name)
+        return self.delivered
+
+    def claim_limits(
+        self,
+        *,
+        pool: str,
+        runner_resources: dict[str, object] | None,
+        agent_name: str | None,
+    ) -> DeliveredLimits:
+        return self.template_limits
 
     def set_sandbox_mode(self, name: str, mode: str) -> None:
         self.sandboxes[name].operating_mode = mode

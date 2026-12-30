@@ -1,3 +1,4 @@
+import { openAgentDirectory } from "./support/consoleNavigation";
 import { test, expect, type Page } from "@playwright/test";
 import { stubConsoleSession } from "./support/consoleSession";
 
@@ -36,7 +37,7 @@ async function stubAgents(page: Page, deleteStatus: 204 | 409) {
 
 async function openAgents(page: Page) {
   await page.goto("/?api=1");
-  await page.getByRole("navigation").getByText("Agents", { exact: true }).click();
+  await openAgentDirectory(page);
   await expect(page.getByTestId("agent-card-name").filter({ hasText: "deal-desk" })).toBeVisible();
 }
 

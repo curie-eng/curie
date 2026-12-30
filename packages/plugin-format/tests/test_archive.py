@@ -829,3 +829,135 @@ def test_eocd_zip64_locator_override_beyond_tail_window_is_rejected(
     # refuse before it constructs the (still poisoned) ZipFile.
     with pytest.raises(UnsupportedArchive, match="ZIP64|member-count"):
         check_archive_bounds(data, max_members=10)
+
+
+# --- Single-pass tar(.gz) extraction invariants ------------------------------
+
+
+def test_safe_extract_tar_gz_decompresses_in_a_single_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A .tar.gz archive is read and decompressed in a single forward pass."""
+    files = {f"acme-bot/src/file_{i}.py": f"value = {i}\n" * 200 for i in range(15)}
+    data = _tar_files(files)
+
+    bytes_read = 0
+    seeks_to_zero = 0
+    orig_open = tarfile.open
+
+    class _CountingBytesIO(io.BytesIO):
+        def read(self, size: int | None = -1) -> bytes:
+            nonlocal bytes_read
+            chunk = super().read(size)
+            bytes_read += len(chunk)
+            return chunk
+
+        def seek(self, offset: int, whence: int = 0) -> int:
+            nonlocal seeks_to_zero
+            if offset == 0 and whence == 0 and self.tell() > 0:
+                seeks_to_zero += 1
+            return super().seek(offset, whence)
+
+    def _spy_open(*args: object, **kwargs: object) -> tarfile.TarFile:
+        fileobj = kwargs.get("fileobj")
+        if isinstance(fileobj, io.BytesIO):
+            kwargs["fileobj"] = _CountingBytesIO(fileobj.getvalue())
+        return orig_open(*args, **kwargs)  # type: ignore[call-overload,no-any-return]
+
+    monkeypatch.setattr(tarfile, "open", _spy_open)
+    safe_extract(data, tmp_path)
+
+    assert seeks_to_zero == 0
+    assert bytes_read == len(data)
+    assert (tmp_path / "acme-bot" / "src" / "file_0.py").is_file()
+    assert (tmp_path / "acme-bot" / "src" / "file_14.py").is_file()
+
+
+def test_safe_extract_tar_gz_leaves_dest_clean_on_mid_stream_rejection(
+    tmp_path: Path,
+) -> None:
+    """When a later member fails validation, staging is cleaned and dest stays empty."""
+    good_info, good_payload = _reg("good.txt", b"hello world")
+
+    bad_symlink = tarfile.TarInfo("evil_link")
+    bad_symlink.type = tarfile.SYMTYPE
+    bad_symlink.linkname = "/etc/passwd"
+
+    bad_traverse, traverse_payload = _reg("../escape", b"pwn")
+    big_info, big_payload = _reg("big.bin", b"\x00" * 200_000)
+
+    full_valid = _tar_files({f"f{i}.txt": "payload\n" * 500 for i in range(10)})
+    truncated = full_valid[: len(full_valid) // 2]
+
+    cases: list[tuple[bytes, dict[str, int | float]]] = [
+        (_tar([good_info, bad_symlink], {"good.txt": good_payload}), {}),
+        (
+            _tar(
+                [good_info, bad_traverse],
+                {"good.txt": good_payload, "../escape": traverse_payload},
+            ),
+            {},
+        ),
+        (
+            _tar([good_info, big_info], {"good.txt": good_payload, "big.bin": big_payload}),
+            {},
+        ),
+        (
+            _tar([good_info, big_info], {"good.txt": good_payload, "big.bin": big_payload}),
+            {"max_uncompressed_bytes": 1_000},
+        ),
+        (_many_member_tar_gz(25), {"max_members": 5}),
+        (truncated, {}),
+    ]
+
+    for idx, (archive_bytes, kwargs) in enumerate(cases):
+        dest = tmp_path / f"case_{idx}"
+        dest.mkdir()
+        with pytest.raises(UnsupportedArchive):
+            safe_extract(archive_bytes, dest, **kwargs)  # type: ignore[arg-type]
+        assert list(dest.iterdir()) == [], f"case {idx} left files or staging dir in dest"
+
+
+def test_safe_extract_tar_handles_dot_dir_plain_tar_nonexistent_and_nonempty_dest(
+    tmp_path: Path,
+) -> None:
+    """Single-pass staging handles read-only `.`, plain tar, fresh dest, and non-empty dest."""
+    # Archive with a read-only `.` directory entry and nested file.
+    dot_dir = tarfile.TarInfo(".")
+    dot_dir.type = tarfile.DIRTYPE
+    dot_dir.mode = 0o555
+    file_info, file_payload = _reg("./skills/demo/SKILL.md", b"---\nname: demo\n---\n")
+    dot_archive = _tar([dot_dir, file_info], {"./skills/demo/SKILL.md": file_payload})
+
+    existing_dest = tmp_path / "existing"
+    existing_dest.mkdir()
+    (existing_dest / "keep.txt").write_text("untouched", encoding="utf-8")
+    (existing_dest / "skills").mkdir()
+    (existing_dest / "skills" / "other.txt").write_text("keep-me", encoding="utf-8")
+
+    safe_extract(dot_archive, existing_dest)
+    assert (existing_dest / "keep.txt").read_text(encoding="utf-8") == "untouched"
+    assert (existing_dest / "skills" / "other.txt").read_text(encoding="utf-8") == "keep-me"
+    assert (existing_dest / "skills" / "demo" / "SKILL.md").is_file()
+    assert not any(p.name.startswith(".curie-extract-") for p in existing_dest.iterdir())
+
+    # Non-existent dest is created on success and not created on failure.
+    fresh_dest = tmp_path / "fresh" / "nested"
+    safe_extract(_tar_files(_valid_files()), fresh_dest)
+    assert (fresh_dest / ".claude-plugin" / "plugin.json").is_file()
+
+    failed_dest = tmp_path / "never_created"
+    bad_info, bad_payload = _reg("../escape", b"pwn")
+    with pytest.raises(UnsupportedArchive):
+        safe_extract(_tar([bad_info], {"../escape": bad_payload}), failed_dest)
+    assert not failed_dest.exists()
+
+    # Plain uncompressed tar still extracts cleanly.
+    plain_buf = io.BytesIO()
+    with tarfile.open(fileobj=plain_buf, mode="w:") as tf:
+        info, payload = _reg(".claude-plugin/plugin.json", MANIFEST.encode("utf-8"))
+        tf.addfile(info, io.BytesIO(payload))
+    plain_dest = tmp_path / "plain"
+    plain_dest.mkdir()
+    safe_extract(plain_buf.getvalue(), plain_dest)
+    assert (plain_dest / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8") == MANIFEST

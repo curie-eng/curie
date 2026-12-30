@@ -40,6 +40,7 @@ from typing import Any, Protocol, cast
 from urllib.parse import urlsplit
 
 from aci_protocol import BootEnv
+from curie_internal.workspace_objects import WorkspaceObjectPort, WorkspaceObjectSigner
 
 logger = logging.getLogger(__name__)
 
@@ -172,6 +173,17 @@ class WorkspacePreparationError(RuntimeError):
     def __init__(self, stage: str, detail: str) -> None:
         self.stage = stage
         super().__init__(f"workspace {stage} failed: {detail}")
+
+
+class WorkspaceDependencyUnavailable(WorkspacePreparationError):
+    """A workspace API dependency cannot currently give a decision."""
+
+
+class ConflictAncestryRefused(WorkspacePreparationError):
+    """The two immutable commits cannot support a conflict repair in bounded history."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__("conflict-ancestry", detail)
 
 
 class GitCommandError(WorkspacePreparationError):
@@ -547,7 +559,7 @@ class WorkspaceCredentialClient:
                 allow_redirects=False,
             )
         except Exception as exc:
-            raise WorkspacePreparationError(
+            raise WorkspaceDependencyUnavailable(
                 "repository-selection", "worker could not reach the internal workspace API"
             ) from exc
         if response.status == 403:
@@ -577,9 +589,12 @@ class WorkspaceCredentialClient:
                 ) from exc
             raise WorkspaceSelectionRefused(public_detail)
         if response.status != 200:
-            raise WorkspacePreparationError(
-                "repository-selection", f"API returned HTTP {response.status}"
+            error = (
+                WorkspaceDependencyUnavailable
+                if response.status in {500, 502, 503, 504}
+                else WorkspacePreparationError
             )
+            raise error("repository-selection", f"API returned HTTP {response.status}")
         try:
             selected = json.loads(response.body)["repo_full_name"]
         except (KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
@@ -611,13 +626,16 @@ class WorkspaceCredentialClient:
                 allow_redirects=False,
             )
         except Exception as exc:
-            raise WorkspacePreparationError(
+            raise WorkspaceDependencyUnavailable(
                 "credential-redemption", "worker could not reach the internal credential API"
             ) from exc
         if response.status != 200:
-            raise WorkspacePreparationError(
-                "credential-redemption", f"API returned HTTP {response.status}"
+            error = (
+                WorkspaceDependencyUnavailable
+                if response.status in {500, 502, 503, 504}
+                else WorkspacePreparationError
             )
+            raise error("credential-redemption", f"API returned HTTP {response.status}")
         cache_control = next(
             (
                 str(value).lower()
@@ -662,12 +680,145 @@ def _opt_str(payload: dict[str, Any], key: str) -> str | None:
 
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}")
+_CONFLICT_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+CONFLICT_HEAD_REF = "refs/curie/conflict-head"
+_CONFLICT_HISTORY_LIMIT = 256
+
+
+@dataclass(frozen=True)
+class ConflictWorkspace:
+    head_sha: str
+    base_sha: str
+    paths: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if (
+            not _CONFLICT_SHA.fullmatch(self.head_sha)
+            or not _CONFLICT_SHA.fullmatch(self.base_sha)
+            or len(self.head_sha) != len(self.base_sha)
+            or self.head_sha == self.base_sha
+        ):
+            raise ValueError("conflict workspace requires distinct full commit IDs")
+        if not self.paths or len(set(self.paths)) != len(self.paths):
+            raise ValueError("conflict workspace requires distinct admitted paths")
 
 
 def _is_full_sha(value: str | None) -> bool:
     """Whether ``value`` is a full lowercase 40-hex commit id."""
 
     return value is not None and _FULL_SHA.fullmatch(value) is not None
+
+
+# A repository names the chart whose appVersion becomes its release tag in
+# .curie/checkout.json, so this generic preparation path carries no
+# repository-specific layout.
+_CHECKOUT_CONFIG_PARTS = (".curie", "checkout.json")
+_CHECKOUT_CONFIG_LIMIT_BYTES = 4096
+_CHECKOUT_POINTER_MAX_PARTS = 32
+# The supported release version shapes. A version outside this shape names
+# no fetchable release tag.
+_CHART_RELEASE_VERSION = re.compile(
+    r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-rc\.(0|[1-9][0-9]*))?"
+)
+_CHART_READ_LIMIT_BYTES = 64 * 1024
+
+
+def _read_checkout_regular_file(
+    checkout: Path, parts: Sequence[str], limit_bytes: int
+) -> bytes | None:
+    """Read one checkout-relative regular file without following symlinks.
+
+    Every directory component is opened by file descriptor with
+    ``O_DIRECTORY | O_NOFOLLOW`` relative to its parent and the leaf with
+    ``O_NOFOLLOW``, so a symlinked parent or leaf, an oversized file, or a
+    missing path yields None instead of content from outside the checkout.
+    """
+
+    try:
+        current = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        for part in parts[:-1]:
+            try:
+                parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current)
+            except OSError:
+                return None
+            os.close(current)
+            current = parent
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=current)
+        except OSError:
+            return None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit_bytes:
+                return None
+            with os.fdopen(fd, "rb") as stream:
+                fd = -1
+                data = stream.read(limit_bytes + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        return data if len(data) <= limit_bytes else None
+    finally:
+        os.close(current)
+
+
+def _checkout_chart_parts(checkout: Path) -> tuple[str, ...] | None:
+    """The validated chart path from ``.curie/checkout.json``, if well formed."""
+
+    raw = _read_checkout_regular_file(
+        checkout, _CHECKOUT_CONFIG_PARTS, _CHECKOUT_CONFIG_LIMIT_BYTES
+    )
+    if raw is None:
+        return None
+    try:
+        payload: object = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or set(payload) != {"release_tag_from_chart"}:
+        return None
+    value = payload["release_tag_from_chart"]
+    if not isinstance(value, str) or not value or value.startswith("/") or "\\" in value:
+        return None
+    parts = value.split("/")
+    if len(parts) > _CHECKOUT_POINTER_MAX_PARTS or any(
+        _PATH_SEGMENT.fullmatch(part) is None or part in {".", ".."} for part in parts
+    ):
+        return None
+    return tuple(parts)
+
+
+def _chart_release_tag(checkout: Path) -> str | None:
+    """The ``v<appVersion>`` tag named by the checkout's chart, if well formed.
+
+    Only the chart the checkout pointer names is read, and only its first
+    ``appVersion`` line. A symlinked, oversized, missing, or malformed
+    pointer or chart yields no tag rather than a refspec built from
+    untrusted text.
+    """
+
+    parts = _checkout_chart_parts(checkout)
+    if parts is None:
+        return None
+    raw = _read_checkout_regular_file(checkout, parts, _CHART_READ_LIMIT_BYTES)
+    if raw is None:
+        return None
+    text = raw.decode("utf-8", errors="replace")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("appVersion:"):
+            continue
+        version = stripped[len("appVersion:") :].strip()
+        if len(version) >= 2 and version[0] == version[-1] and version[0] in "\"'":
+            version = version[1:-1].strip()
+        else:
+            version = version.strip('"').strip()
+        if version[:1] in {"v", "V"}:
+            version = version[1:].strip()
+        return f"v{version}" if _CHART_RELEASE_VERSION.fullmatch(version) else None
+    return None
 
 
 @dataclass(frozen=True)
@@ -821,31 +972,8 @@ class SubprocessCommands:
         return CommandResult(stdout=completed.stdout)
 
 
-class WorkspaceObjectPort(Protocol):
-    def put_stream(self, key: str, chunks: Iterable[bytes]) -> None: ...
-
-    def get_stream(self, key: str) -> Iterator[bytes]: ...
-
-    def presign_get(self, key: str, *, expires_seconds: int) -> str: ...
-
-    def delete(self, key: str) -> None: ...
-
-    def list_keys(self, prefix: str) -> Iterator[str]: ...
-
-
-class WorkspaceObjectStore:
+class WorkspaceObjectStore(WorkspaceObjectSigner):
     """Private S3/RustFS storage with streaming exact-object operations."""
-
-    def __init__(self, *, client: Any, bucket: str, prefix: str = "private/workspaces") -> None:
-        self._client = client
-        self._bucket = bucket
-        self._prefix = prefix.strip("/")
-
-    def _key(self, key: str) -> str:
-        clean = key.lstrip("/")
-        if clean.startswith("../") or "/../" in clean:
-            raise ValueError("workspace object key escapes its private prefix")
-        return f"{self._prefix}/{clean}"
 
     def put_stream(self, key: str, chunks: Iterable[bytes]) -> None:
         # boto3 upload_fileobj streams and multipart-uploads as needed. Adapt the
@@ -865,15 +993,6 @@ class WorkspaceObjectStore:
             close = getattr(body, "close", None)
             if close is not None:
                 close()
-
-    def presign_get(self, key: str, *, expires_seconds: int) -> str:
-        return str(
-            self._client.generate_presigned_url(
-                "get_object",
-                Params={"Bucket": self._bucket, "Key": self._key(key)},
-                ExpiresIn=expires_seconds,
-            )
-        )
 
     def delete(self, key: str) -> None:
         self._client.delete_object(Bucket=self._bucket, Key=self._key(key))
@@ -1263,6 +1382,7 @@ class WorkspacePreparer:
         branch: str | None = None,
         expected_head: str | None = None,
         detached_head: str | None = None,
+        conflict: ConflictWorkspace | None = None,
     ) -> PreparedWorkspace:
         started = self.clock()
         real_started = time.monotonic()
@@ -1306,80 +1426,15 @@ class WorkspacePreparer:
                     clone_env["GIT_CONFIG_KEY_2"] = "http.sslCAInfo"
                     clone_env["GIT_CONFIG_VALUE_2"] = credential.ca_bundle_ref
                 try:
-                    clone_argv = [
-                        "git",
-                        "clone",
-                        "--depth=1",
-                        "--single-branch",
-                        "--no-tags",
-                    ]
-                    if branch is not None:
-                        clone_argv.extend(["--branch", branch])
-                    elif detached_head is None and credential.base_branch:
-                        clone_argv.extend(["--branch", credential.base_branch])
-                    clone_argv.extend([credential.clone_url, str(checkout)])
-                    self.commands.run(
-                        clone_argv,
-                        env=clone_env,
-                        timeout_seconds=min(
-                            self.limits.clone_timeout_seconds,
-                            self._real_remaining(real_started),
-                        ),
-                    )
-                    pin = detached_head
-                    if pin is None and branch is None and _is_full_sha(credential.base_commit):
-                        pin = credential.base_commit
-                    if pin is None and _is_full_sha(credential.revision):
-                        pin = credential.revision
-                    if pin is not None:
-                        self.commands.run(
-                            [
-                                "git",
-                                "fetch",
-                                "--depth=1",
-                                "--no-tags",
-                                "origin",
-                                pin,
-                            ],
-                            cwd=checkout,
-                            env=clone_env,
-                            timeout_seconds=min(
-                                self.limits.clone_timeout_seconds,
-                                self._real_remaining(real_started),
-                            ),
+                    if conflict is None:
+                        self._checkout_repository(
+                            checkout, credential, branch, detached_head, clone_env, real_started
                         )
-                        self.commands.run(
-                            ["git", "checkout", "--detach", pin],
-                            cwd=checkout,
-                            timeout_seconds=min(
-                                self.limits.clone_timeout_seconds,
-                                self._real_remaining(real_started),
-                            ),
+                    else:
+                        self._checkout_conflict(
+                            checkout, credential, conflict, clone_env, real_started
                         )
-                    # A review revision clones the pull request branch at depth 1,
-                    # which omits the parent. Fetch the recorded base commit into
-                    # the object store without checking it out or unshallowing.
-                    base_pin = (
-                        credential.base_commit if _is_full_sha(credential.base_commit) else None
-                    )
-                    if base_pin is not None and base_pin != pin:
-                        self.commands.run(
-                            [
-                                "git",
-                                "fetch",
-                                "--depth=1",
-                                "--no-tags",
-                                "origin",
-                                base_pin,
-                            ],
-                            cwd=checkout,
-                            env=clone_env,
-                            timeout_seconds=min(
-                                self.limits.clone_timeout_seconds,
-                                self._real_remaining(real_started),
-                            ),
-                        )
-                except WorkspaceStageTimeout:
+                except (ConflictAncestryRefused, WorkspaceStageTimeout):
                     raise
                 except TimeoutError as exc:
                     raise WorkspaceStageTimeout("clone", self.limits.clone_timeout_seconds) from exc
@@ -1537,6 +1592,198 @@ class WorkspacePreparer:
             branch=branch,
             expected_head=expected_head,
         )
+
+    def _checkout_repository(
+        self,
+        checkout: Path,
+        credential: WorkspaceCredential,
+        branch: str | None,
+        detached_head: str | None,
+        clone_env: dict[str, str],
+        real_started: float,
+    ) -> None:
+        clone_argv = [
+            "git",
+            "clone",
+            "--depth=1",
+            "--single-branch",
+            "--no-tags",
+        ]
+        if branch is not None:
+            clone_argv.extend(["--branch", branch])
+        elif detached_head is None and credential.base_branch:
+            clone_argv.extend(["--branch", credential.base_branch])
+        clone_argv.extend([credential.clone_url, str(checkout)])
+        self.commands.run(
+            clone_argv,
+            env=clone_env,
+            timeout_seconds=min(
+                self.limits.clone_timeout_seconds,
+                self._real_remaining(real_started),
+            ),
+        )
+        pin = detached_head
+        if pin is None and branch is None and _is_full_sha(credential.base_commit):
+            pin = credential.base_commit
+        if pin is None and _is_full_sha(credential.revision):
+            pin = credential.revision
+        if pin is not None:
+            self.commands.run(
+                [
+                    "git",
+                    "fetch",
+                    "--depth=1",
+                    "--no-tags",
+                    "origin",
+                    pin,
+                ],
+                cwd=checkout,
+                env=clone_env,
+                timeout_seconds=min(
+                    self.limits.clone_timeout_seconds,
+                    self._real_remaining(real_started),
+                ),
+            )
+            self.commands.run(
+                ["git", "checkout", "--detach", pin],
+                cwd=checkout,
+                timeout_seconds=min(
+                    self.limits.clone_timeout_seconds,
+                    self._real_remaining(real_started),
+                ),
+            )
+        # A review revision clones the pull request branch at depth 1,
+        # which omits the parent. Fetch the recorded base commit into
+        # the object store without checking it out or unshallowing.
+        base_pin = credential.base_commit if _is_full_sha(credential.base_commit) else None
+        if base_pin is not None and base_pin != pin:
+            self.commands.run(
+                [
+                    "git",
+                    "fetch",
+                    "--depth=1",
+                    "--no-tags",
+                    "origin",
+                    base_pin,
+                ],
+                cwd=checkout,
+                env=clone_env,
+                timeout_seconds=min(
+                    self.limits.clone_timeout_seconds,
+                    self._real_remaining(real_started),
+                ),
+            )
+        self._fetch_chart_release_tag(checkout, clone_env, real_started)
+
+    def _fetch_chart_release_tag(
+        self, checkout: Path, clone_env: dict[str, str], real_started: float
+    ) -> None:
+        """Fetch the pointer-named chart's release tag at depth 1.
+
+        The clone and pin fetches stay tagless, so a repository with any
+        number of tags costs one shallow tag tree here at most. The refspec
+        writes only ``refs/tags/v<appVersion>``; HEAD stays pinned by the
+        clone or pin checkout above. A tag that is not pushed yet (the
+        interval between registering a release and tagging it) or a host
+        that cannot serve it leaves preparation intact, and the consumer of
+        the tag reports the missing tag itself. Repositories without a
+        checkout pointer fetch nothing.
+        """
+
+        tag = _chart_release_tag(checkout)
+        if tag is None:
+            return
+        ref = f"refs/tags/{tag}"
+        timeout_seconds = min(
+            self.limits.clone_timeout_seconds,
+            self._real_remaining(real_started),
+        )
+        try:
+            self.commands.run(
+                ["git", "fetch", "--depth=1", "--no-tags", "origin", f"+{ref}:{ref}"],
+                cwd=checkout,
+                env=clone_env,
+                timeout_seconds=timeout_seconds,
+            )
+        except GitCommandError as exc:
+            logger.warning(
+                "release tag %s fetch exited %s; continuing without it",
+                tag,
+                exc.exit_status,
+            )
+        except TimeoutError:
+            logger.warning("release tag %s fetch timed out; continuing without it", tag)
+
+    def _checkout_conflict(
+        self,
+        checkout: Path,
+        credential: WorkspaceCredential,
+        pins: ConflictWorkspace,
+        clone_env: dict[str, str],
+        started: float,
+    ) -> None:
+        def git(*args: str, fetch: bool = False) -> str:
+            return self.commands.run(
+                ["git", *args],
+                cwd=checkout,
+                env=clone_env if fetch else None,
+                timeout_seconds=min(
+                    self.limits.clone_timeout_seconds, self._real_remaining(started)
+                ),
+            ).stdout.strip()
+
+        checkout.mkdir(mode=0o700)
+        object_format = "sha1" if len(pins.head_sha) == 40 else "sha256"
+        git("init", "--quiet", "--template=", f"--object-format={object_format}")
+        git("config", "remote.origin.url", credential.clone_url)
+        if not credential.base_branch:
+            raise ConflictAncestryRefused("the admitted base branch is unavailable")
+        base_ref = f"refs/heads/{credential.base_branch}"
+        git("check-ref-format", base_ref)
+        git(
+            "fetch",
+            "--no-tags",
+            "--no-recurse-submodules",
+            f"--depth={_CONFLICT_HISTORY_LIMIT}",
+            "origin",
+            base_ref,
+            f"{pins.head_sha}:{CONFLICT_HEAD_REF}",
+            fetch=True,
+        )
+        if git("rev-parse", f"{CONFLICT_HEAD_REF}^{{commit}}") != pins.head_sha:
+            raise ConflictAncestryRefused("the admitted head is not a commit")
+        try:
+            git("merge-base", "--is-ancestor", pins.base_sha, "FETCH_HEAD")
+        except GitCommandError as exc:
+            raise ConflictAncestryRefused(
+                "the admitted base is outside the fetched branch history"
+            ) from exc
+        try:
+            merge_base = git("merge-base", "--all", pins.head_sha, pins.base_sha)
+        except GitCommandError as exc:
+            if exc.exit_status != 1:
+                raise
+            raise ConflictAncestryRefused("no common ancestor within the history limit") from None
+        if not _CONFLICT_SHA.fullmatch(merge_base) or merge_base in (pins.head_sha, pins.base_sha):
+            raise ConflictAncestryRefused("the admitted commits lack one distinct merge base")
+        boundary = checkout / ".git" / "shallow"
+        if boundary.exists():
+            # A cut inside either side can hide another common ancestor.
+            sides = git(
+                "rev-list",
+                f"--max-count={_CONFLICT_HISTORY_LIMIT + 1}",
+                pins.head_sha,
+                pins.base_sha,
+                f"^{merge_base}",
+            ).splitlines()
+            if len(sides) > _CONFLICT_HISTORY_LIMIT or set(sides).intersection(
+                boundary.read_text(encoding="ascii").splitlines()
+            ):
+                raise ConflictAncestryRefused(
+                    "the history limit prevents proving complete ancestry"
+                )
+        git("checkout", "--detach", pins.base_sha)
+        self._fetch_chart_release_tag(checkout, clone_env, started)
 
     def prepare_lineage_base(
         self,
@@ -1787,18 +2034,27 @@ class WorkspaceClaimCoordinator:
         repo_full_name: str | None = None,
         replace_handle: Any | None = None,
         revalidate_before_handoff: Callable[[], None] | None = None,
+        revalidate_before_claim: Callable[[], None] | None = None,
         validate_candidate: Callable[[Any], None] | None = None,
         lineage_branch: str | None = None,
         lineage_head: str | None = None,
         lineage_base_sha: str | None = None,
+        conflict_workspace: ConflictWorkspace | None = None,
         publication_visible_outcome_revision: int = 0,
         fresh_only: bool = False,
         caller_run: str | None = None,
+        personal: Any | None = None,
     ) -> WorkspaceClaimResult:
         """Prepare once, then cold-claim or resume a suspended route.
 
         ``fresh_only`` forwards to the substrate claim so an attachment turn
         never adopts a live runner that did not boot with its env (#2739).
+
+        ``personal`` is a personal owner's create (#5378,
+        ``sandbox.types.PersonalCreate``), forwarded to the substrate claim,
+        resume or handoff. The substrate runs its final authority check and
+        grant read inside the create, after all preparation here and after
+        ``revalidate_before_claim``; the grant env reaches only that create.
 
         ``revalidate_before_handoff`` is the late-replacement linearization
         guard. It runs after the archive is verified and durably staged,
@@ -1818,7 +2074,17 @@ class WorkspaceClaimCoordinator:
             raise WorkspacePreparationError(
                 "lineage-checkout", "lineage head and base are mutually exclusive"
             )
-        if lineage_branch is not None and lineage_head is not None:
+        if conflict_workspace is not None:
+            if lineage_head != conflict_workspace.head_sha:
+                raise WorkspacePreparationError("lineage-checkout", "the admitted PR head changed")
+            prepared = self.preparer.prepare(
+                deployment_id=deployment_id,
+                thread_key=thread_key,
+                generation=generation,
+                expected_head=conflict_workspace.base_sha,
+                conflict=conflict_workspace,
+            )
+        elif lineage_branch is not None and lineage_head is not None:
             prepared = self.preparer.prepare_lineage(
                 deployment_id=deployment_id,
                 thread_key=thread_key,
@@ -1852,6 +2118,9 @@ class WorkspaceClaimCoordinator:
             previous_ownership = self._stage_ownership(thread_key, prepared)
             ownership_staged = True
             claim_env = {**(env or {}), **prepared.claim_env()}
+            # Forwarded only for a personal create, so a substrate double that
+            # predates the keyword keeps serving service claims unchanged.
+            personal_kwargs: dict[str, Any] = {} if personal is None else {"personal": personal}
             if replace_handle is not None:
                 if repo_full_name is None:
                     raise WorkspacePreparationError(
@@ -1864,6 +2133,9 @@ class WorkspaceClaimCoordinator:
                     if validate_candidate is not None
                     else {}
                 )
+                # @spec HTTP-INVOCATION-EXECUTION-18: sample after all preparation/fences.
+                if revalidate_before_claim is not None:
+                    revalidate_before_claim()
                 handle = self.substrate.handoff(
                     thread_key,
                     expected=replace_handle,
@@ -1875,9 +2147,12 @@ class WorkspaceClaimCoordinator:
                     runner_resources=runner_resources,
                     caller_run=caller_run,
                     **candidate_guard,
+                    **personal_kwargs,
                 )
             else:
                 try:
+                    if revalidate_before_claim is not None:
+                        revalidate_before_claim()
                     handle = self.substrate.claim(
                         thread_key,
                         env=claim_env,
@@ -1888,12 +2163,15 @@ class WorkspaceClaimCoordinator:
                         publication_visible_outcome_revision=(publication_visible_outcome_revision),
                         fresh_only=fresh_only,
                         caller_run=caller_run,
+                        **personal_kwargs,
                     )
                 except Exception as exc:
                     # The substrate signal is injected to keep this worker-local
                     # port independent of the concrete Docker/Kubernetes package.
                     if not isinstance(exc, self._suspended_errors):
                         raise
+                    if revalidate_before_claim is not None:
+                        revalidate_before_claim()
                     handle = self.substrate.resume(
                         thread_key,
                         env=claim_env,
@@ -1903,6 +2181,7 @@ class WorkspaceClaimCoordinator:
                         workspace_materialized_head=prepared.materialized_head,
                         publication_visible_outcome_revision=(publication_visible_outcome_revision),
                         caller_run=caller_run,
+                        **personal_kwargs,
                     )
             sandbox_exposed = True
             self._commit_ownership(thread_key, prepared)

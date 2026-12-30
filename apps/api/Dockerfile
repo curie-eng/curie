@@ -15,7 +15,7 @@
 #
 # Third-party dependencies install in their own layer ahead of the sources; see
 # the dependency-layer comment in the builder.
-FROM python:3.13.15-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285 AS builder
+FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS builder
 RUN pip install --no-cache-dir uv==0.10.7
 WORKDIR /app
 ENV UV_COMPILE_BYTECODE=1 \
@@ -30,11 +30,14 @@ COPY pyproject.toml uv.lock ./
 COPY packages/aci-protocol/pyproject.toml packages/aci-protocol/
 COPY packages/curie-internal/pyproject.toml packages/curie-internal/
 COPY packages/channel-protocol/pyproject.toml packages/channel-protocol/
+COPY packages/channel-gateway/pyproject.toml packages/channel-gateway/
+COPY packages/connector-auth/pyproject.toml packages/connector-auth/
 # @spec PROTECTED-HOOK-LANE-1: resolve the complete internal workspace.
 COPY packages/protected-hooks/pyproject.toml packages/protected-hooks/
 COPY packages/plugin-format/pyproject.toml packages/plugin-format/
 COPY packages/telemetry-schema/pyproject.toml packages/telemetry-schema/
 COPY packages/upgrade-pause/pyproject.toml packages/upgrade-pause/
+COPY packages/shell-supervisor/pyproject.toml packages/shell-supervisor/
 COPY packages/test-support/pyproject.toml packages/test-support/
 COPY packages/telemetry/pyproject.toml packages/telemetry/
 COPY apps/api/pyproject.toml apps/api/
@@ -52,15 +55,17 @@ RUN uv sync --frozen --no-dev --no-editable --no-install-workspace --package cur
 COPY . .
 RUN uv sync --frozen --no-dev --no-editable --package curie-api
 
-FROM python:3.13.15-slim@sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285
+FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
 # git is a RUNTIME dependency: the git-flow engine (gitflow.py) shells out to
 # `git clone --mirror` / `git archive` to build a bundle from a pushed sha. The
 # slim base does not ship it, so without this a push webhook fails
-# `git.archive_failed` and no deploy is ever built.
+# `git.archive_failed` and no deploy is ever built. Keep the package list and
+# layer order identical to apps/worker/Dockerfile so both images share this layer.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git \
+    && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-RUN groupadd -g 1000 app && useradd -u 1000 -g app -m -d /home/app app
+RUN mkdir -p /var/lib/curie/bundles && chown app:app /var/lib/curie/bundles
 WORKDIR /app
 COPY --from=builder --chown=app:app /app/.venv /app/.venv
 # Migration tree so the schema-migrate Job can apply Alembic (#2300)

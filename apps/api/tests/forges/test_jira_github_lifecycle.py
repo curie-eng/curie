@@ -27,7 +27,7 @@ Then the real passes run, through `WorkItemReconciler.run_once` (whose
 
 Two test-level shortcuts, both outside the factory core: the publication's
 approval is recorded directly (the approval and publication Job path is not
-offline, as in `test_offline_lifecycle`), and the publication Job's lineage
+offline), and the publication Job's lineage
 advance is made through the same CRUD service its route calls. The GitHub
 App's installation token mint is answered by `fake_installation_tokens`.
 
@@ -84,14 +84,14 @@ from forge_fakes.github import (
     SENDER,
     SENDER_ID,
     GitHubRepositoryFake,
-    _post,
+    WebhookDelivery,
     _sender,
     fake_installation_tokens,
     forges_document,
     forges_env_json,
+    post_delivery,
 )
 from forge_fakes.github_comments import _rows
-from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import Response
@@ -107,7 +107,6 @@ STARTER_ID = "5b10a0000000000000000a11"
 OUTSIDER_ID = "5b10a0000000000000000a22"
 WORKER = {"X-Curie-Worker-Token": "jira-lifecycle-worker"}
 REVIEW_BODY = f"@{MENTION} please rename the helper before merge"
-FEEDBACK_ID = 88131
 STATE_LABELS = {
     "curie-factory:queued",
     "curie-factory:running",
@@ -191,28 +190,24 @@ class _GitHub(GitHubRepositoryFake):
             )
         return super().handle(request)
 
-    def add_feedback(self, number: int, body: str) -> dict[str, Any]:
-        """A writer's review comment on pull request ``number``, as GitHub shows it."""
+    def add_feedback(self, number: int, body: str) -> WebhookDelivery:
+        """A writer submits a review with one inline comment ``body`` on pull
+        request ``number``; returns the inline comment's signed delivery.
 
-        head = self.branches[self.pulls[number]["head"]]
-        comment = {
-            "id": FEEDBACK_ID,
-            "body": body,
-            "user": _sender(),
-            "created_at": "2026-09-20T10:00:00Z",
-            "updated_at": "2026-09-20T10:00:00Z",
-            "performed_via_github_app": None,
-            "author_association": "MEMBER",
-            "html_url": f"{self.html_base}/{REPO}/pull/{number}#discussion_r{FEEDBACK_ID}",
-            "commit_id": head,
-            "path": "src/widget.txt",
-            "line": 12,
-            "pull_request_review_id": FEEDBACK_ID + 500000,
-            "pull_request_url": f"{self.html_base}/repos/{REPO}/pulls/{number}",
-            "_number": number,
-        }
-        self.review_comments.append(comment)
-        return comment
+        GitHub creates an inline comment inside a review, which the factory
+        reads whole once it is submitted (#5794).
+        https://docs.github.com/en/rest/pulls/reviews#create-a-review-for-a-pull-request
+        """
+
+        posted = self.create_review(
+            number,
+            _sender(),
+            event="COMMENT",
+            comments=[{"path": "src/widget.txt", "line": 12, "body": body}],
+        )
+        self.drain_deliveries()
+        (inline,) = [d for d in posted.deliveries if d.event == "pull_request_review_comment"]
+        return inline
 
 
 def _asgi(handler: Any) -> Starlette:
@@ -315,6 +310,7 @@ def install(
     served_jira = _serve(jira.app)
     served_github = _serve(_asgi(github.handle))
     github.html_base = served_github.url
+    github.api_url = served_github.url
     jira_host = served_jira.url.removeprefix("http://")
     # The fake answers tenant_info only on its site host, which is this address.
     monkeypatch.setattr(jira_fake, "SITE_HOST", "127.0.0.1")
@@ -335,6 +331,7 @@ def install(
         "GITHUB_REPO_ALLOWLIST": '["acme-corp/*"]',
         "GITHUB_TOKEN": "",
         "GITHUB_REVIEW_INGRESS_ENABLED": "false",
+        "FACTORY_BASE_LABEL_SETTLE_S": "0",
         "FACTORY_ENABLED": "true",
         # Review feedback arrives as a signed webhook (the GitHub half).
         "FACTORY_INTAKE": "webhook",
@@ -445,7 +442,7 @@ def _drop_stream() -> None:
         valkey.close()
 
 
-def _start(request_id: uuid.UUID) -> int:
+def _start(client: TestClient, request_id: uuid.UUID) -> int:
     """A worker acquires the published generation and starts the runtime."""
 
     generation = _rows(
@@ -454,33 +451,36 @@ def _start(request_id: uuid.UUID) -> int:
     )[0]["dispatch_generation"]
 
     async def go() -> int:
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            async with AsyncSession(engine) as session:
-                acquired = await acquire(
-                    session,
-                    request_id,
-                    owner="jira-owner",
-                    generation=generation,
-                    wake=await factory_wake(session, request_id),
-                    context=None,
-                )
-                assert not isinstance(acquired, DispatchConflict), acquired
-                started = await start(
-                    session,
-                    request_id,
-                    owner="jira-owner",
-                    generation=generation,
-                    claim_name="claim-jira",
-                    sandbox_name="sbx-jira",
-                    context=acquired.context,
-                )
-                assert not isinstance(started, DispatchConflict), started
-                return int(started.runtime_epoch)
-        finally:
-            await engine.dispose()
+        async with client.app.state.sessionmaker() as session:
+            acquired = await acquire(
+                session,
+                request_id,
+                owner="jira-owner",
+                generation=generation,
+                wake=await factory_wake(session, request_id),
+                context=None,
+                client=client.app.state.http_client,
+            )
+            assert not isinstance(acquired, DispatchConflict), acquired
+            started = await start(
+                session,
+                request_id,
+                owner="jira-owner",
+                generation=generation,
+                claim_name="claim-jira",
+                sandbox_name="sbx-jira",
+                context=acquired.context,
+                delivered_limits={
+                    "memory_bytes": None,
+                    "ephemeral_storage_bytes": None,
+                    "scratch_bytes": {},
+                    "max_turns": None,
+                },
+            )
+            assert not isinstance(started, DispatchConflict), started
+            return int(started.runtime_epoch)
 
-    return asyncio.run(go())
+    return int(client.portal.call(go))
 
 
 # --- Jira observations ----------------------------------------------------------------
@@ -583,7 +583,11 @@ def _record_pull_request(
     from curie_api.crud import lineages as crud_lineages
     from curie_api.crud import publication_queries
     from curie_api.factory_rediscovery import publishing_code_host
-    from curie_api.publication_verification import publication_base_ref, verify_publication_commit
+    from curie_api.publication_verification import (
+        publication_base_ref,
+        publication_revision_ids,
+        verify_publication_commit,
+    )
     from curie_api.repository_access import lineage_repository
     from test_factory_ci_wait import _execute
 
@@ -601,7 +605,7 @@ def _record_pull_request(
     async def advance() -> None:
         async with install.client.app.state.sessionmaker() as session:
             stored = await publication_queries.get_publication(
-                session, uuid.UUID(publication["id"])
+                session, uuid.UUID(publication["id"]), tenant_id=None
             )
             assert stored is not None and stored.lineage is not None
             settings = get_settings()
@@ -611,7 +615,12 @@ def _record_pull_request(
             )
             base_branch = await publication_base_ref(session, code_host, stored, repository)
             proof = await verify_publication_commit(
-                code_host, repository, stored, commit_sha=pull["head_sha"], base_branch=base_branch
+                code_host,
+                repository,
+                stored,
+                commit_sha=pull["head_sha"],
+                base_branch=base_branch,
+                revision_ids=publication_revision_ids(stored),
             )
             await crud_lineages.advance_publication_lineage(
                 session,
@@ -641,22 +650,27 @@ def _record_pull_request(
     install.client.portal.call(advance)
 
 
+def _finish_no_change(client: TestClient, request_id: uuid.UUID, epoch: int) -> httpx.Response:
+    """The worker ends a revision that found nothing to change."""
+
+    return client.post(
+        f"/v1/internal/work-items/requests/{request_id}/finish",
+        headers=WORKER,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "no_pull_request",
+            "retry_safety": "uncertain",
+            "detail": "No changes needed: the open pull request already covers this request.",
+        },
+    )
+
+
 # --- the review ---------------------------------------------------------------------------
 
 
 def _review(install: Install, pr: int) -> httpx.Response:
-    github = install.github
-    comment = github.add_feedback(pr, REVIEW_BODY)
-    pull = github._pull_payload(pr)
-    payload = {
-        "action": "created",
-        "installation": {"id": INSTALLATION_ID},
-        "repository": {"id": REPO_ID, "full_name": REPO},
-        "sender": _sender(),
-        "pull_request": pull,
-        "comment": {k: v for k, v in comment.items() if not k.startswith("_")},
-    }
-    return _post(install.client, "pull_request_review_comment", payload)
+    return post_delivery(install.client, install.github.add_feedback(pr, REVIEW_BODY))
 
 
 # --- the test -------------------------------------------------------------------------------
@@ -703,7 +717,7 @@ def test_jira_github_lifecycle(install: Install, initial_label: bool) -> None:
         REPO,
     )
     assert item["code_host_installation_id"] == INSTALLATION_ID
-    assert item["base_branch"] == "main"
+    assert item["base_branch"] is None
     assert item["agent_id"] == install.agent_id
     [first] = _requests(item["id"])
     assert first["objective"].splitlines()[0] == install.browse(key)
@@ -756,7 +770,9 @@ def test_jira_github_lifecycle(install: Install, initial_label: bool) -> None:
     assert _state_labels(install, denied) == set()
 
     # 2. The run starts: the same comment is edited in place.
-    epoch = _start(first["id"])
+    epoch = _start(install.client, first["id"])
+    [item] = _work_items(issue.id)
+    assert item["base_branch"] == "main"
     _reconcile()
     assert _requests(item["id"])[0]["status"] == "running"
     [same] = _status_comments(install, issue)
@@ -812,21 +828,43 @@ def test_jira_github_lifecycle(install: Install, initial_label: bool) -> None:
     assert _state_labels(install, issue) == {"curie-factory:pr-open"}
     assert len(jira.issue(issue.id).remote_links) == 1
 
+    #    An authorized mention admits a revision answering on the issue; its
+    #    run finds nothing to change and completes on the open pull request.
+    mention_id = jira.add_comment(
+        issue.id,
+        install.starter,
+        jira_fake.adf_mention(
+            jira_fake.BOT_ACCOUNT_ID, jira_fake.BOT_NAME, after=" is the quoted case covered?"
+        ),
+    )
+    _reconcile()
+    rows = _requests(item["id"])
+    assert len(rows) == 2
+    asked = rows[1]
+    assert (
+        asked["objective"].splitlines()[0] == f"{install.browse(key)}?focusedCommentId={mention_id}"
+    )
+    finished = _finish_no_change(install.client, asked["id"], _start(install.client, asked["id"]))
+    assert finished.status_code == 200, finished.text
+    settled = _requests(item["id"])[1]
+    assert (settled["status"], settled["terminal_cause"]) == ("completed", "completed")
+
     # 6. A GitHub writer's review comment admits a revision on the same
     #    WorkItem, whose reply route is still the jira surface.
     reviewed = _review(install, pr)
     assert reviewed.status_code == 200, reviewed.text
     assert reviewed.json()["status"] == "factory_admitted", reviewed.text
     rows = _requests(item["id"])
-    assert len(rows) == 2
-    revision = rows[1]
+    assert len(rows) == 3
+    revision = rows[2]
     assert (revision["reply_kind"], revision["reply_address"]) == ("jira", BINDING)
-    assert revision["reply_target_kind"] == "review_thread"
+    # A submitted review is answered in the pull request conversation (#5794).
+    assert revision["reply_target_kind"] == "pull_request"
     assert revision["status"] == "waiting"
     # The sweep replays the admitted label event: no second WorkItem, no new run.
     _reconcile()
     assert len(_work_items(issue.id)) == 1
-    assert len(_requests(item["id"])) == 2
+    assert len(_requests(item["id"])) == 3
 
     # 7. Removing the label cancels the WorkItem.
     jira.remove_label(issue.id, LABEL, install.starter)

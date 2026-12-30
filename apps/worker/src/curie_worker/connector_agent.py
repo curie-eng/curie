@@ -59,7 +59,14 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 from .connector_apply import ApplyReport, ConnectorClient, execute
-from .connector_reconcile import OWNER_LABEL, ReconcilePlan, identity, plan
+from .connector_proxy_identity import (
+    ProxyIdentitySpec,
+    extract_live_peer_credential_sha256,
+    extract_live_public_key,
+    generate_peer_credential,
+    generate_proxy_identity,
+)
+from .connector_reconcile import OWNER_LABEL, ReconcilePlan, identity, owner_of, plan
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +80,9 @@ class RenderedConnectors:
     # must supply. Non-empty means the CLI owns that Secret's lifecycle.
     owned_secret_name: str = ""
     owned_secret_keys: list[str] = field(default_factory=list)
+    # Public metadata for proof-required connectors whose proxy keypair is
+    # generated locally by the reconciler and whose public key is registered back.
+    proxy_identities: list[ProxyIdentitySpec] = field(default_factory=list)
 
     @property
     def needs_operator_credentials(self) -> bool:
@@ -176,6 +186,70 @@ def reconcile_agent(
                 "connector reconcile agent=%s protecting its operator-supplied secret", agent
             )
 
+    # Proxy identity Secrets are generated locally here (never returned by the
+    # API) and protected from generic plan() rewrites/pruning while declared;
+    # once a connector is removed or proof_required is turned off, its Secret
+    # drops out of `protected` and is pruned by plan().
+    provisioned_secrets: list[tuple[str, str]] = []
+    owned_live_by_id = {identity(obj): obj for obj in live if owner_of(obj) == agent}
+    for spec in rendered.proxy_identities:
+        secret_id = ("Secret", spec.secret_name)
+        protected.add(secret_id)
+        if unprovisioned:
+            continue
+        register = getattr(source, "register_proxy_public_key", None)
+        if register is None:
+            raise RuntimeError(
+                "manifest source does not support registering connector proxy public keys"
+            )
+        live_secret = owned_live_by_id.get(secret_id)
+        live_pub = (
+            extract_live_public_key(live_secret, spec) if live_secret is not None else None
+        )
+        if live_pub is not None:
+            if spec.registered_public_key is None:
+                register(
+                    agent_id=agent_id,
+                    connector=spec.connector,
+                    key_generation=spec.key_generation,
+                    proxy_public_key=live_pub,
+                )
+            elif spec.registered_public_key != live_pub:
+                raise RuntimeError(
+                    f"connector {spec.connector!r} proxy identity Secret does not match "
+                    f"registered proxy_public_key for generation {spec.key_generation}; "
+                    "rotate_proxy_key to replace it"
+                )
+        else:
+            if spec.registered_public_key is not None:
+                raise RuntimeError(
+                    f"connector {spec.connector!r} already has a registered proxy_public_key "
+                    f"for generation {spec.key_generation} while its Kubernetes Secret is "
+                    "missing or stale; rotate_proxy_key to provision a fresh keypair"
+                )
+            secret_obj, pub_b64 = generate_proxy_identity(spec)
+            client.apply(namespace, own(secret_obj, agent))
+            register(
+                agent_id=agent_id,
+                connector=spec.connector,
+                key_generation=spec.key_generation,
+                proxy_public_key=pub_b64,
+            )
+            provisioned_secrets.append(secret_id)
+        if spec.peer_credential_secret_name is not None:
+            provisioned_secrets.extend(
+                _provision_peer_credential(
+                    source,
+                    client,
+                    spec,
+                    agent=agent,
+                    agent_id=agent_id,
+                    namespace=namespace,
+                    live=owned_live_by_id,
+                    protected=protected,
+                )
+            )
+
     # Hidden from the plan rather than filtered out of its result: the plan's job
     # is "own it and no longer declare it -> delete it", and that judgement is
     # correct. What is wrong is calling this object ours to begin with.
@@ -230,13 +304,59 @@ def reconcile_agent(
         # describe a pass that did not happen.
         carried = ReconcilePlan(delete=computed.delete)
     elif computed.is_noop:
-        return AgentOutcome(agent=agent, plan=computed, report=ApplyReport())
+        return AgentOutcome(
+            agent=agent,
+            plan=computed,
+            report=ApplyReport(applied=provisioned_secrets),
+        )
     else:
         carried = computed
 
-    return _execute_and_report(
+    outcome = _execute_and_report(
         client, carried, agent=agent, namespace=namespace, skipped=skipped
     )
+    if provisioned_secrets and outcome.report is not None:
+        outcome.report.applied = [*provisioned_secrets, *outcome.report.applied]
+    return outcome
+
+
+def _provision_peer_credential(
+    source: ManifestSource,
+    client: ConnectorClient,
+    spec: ProxyIdentitySpec,
+    *,
+    agent: str,
+    agent_id: str,
+    namespace: str,
+    live: dict[tuple[str, str], dict[str, Any]],
+    protected: set[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Keep one connector's peer-exchange credential Secret and its registered digest equal.
+
+    ADR 0297 hosted peer calls: the credential is generated here, where its
+    Secret is written, and only its SHA-256 is registered with the API. A live
+    Secret whose digest is not the registered one is registered (the API
+    replaces the old digest); a missing or unusable Secret gets a fresh
+    credential. The Secret is written before its digest is registered, so a
+    crash between the two leaves a Secret the next pass registers.
+    """
+
+    assert spec.peer_credential_secret_name is not None
+    secret_id = ("Secret", spec.peer_credential_secret_name)
+    protected.add(secret_id)
+    register = getattr(source, "register_peer_credential", None)
+    if register is None:
+        raise RuntimeError("manifest source does not support registering peer credentials")
+    live_secret = live.get(secret_id)
+    digest = extract_live_peer_credential_sha256(live_secret) if live_secret else None
+    provisioned: list[tuple[str, str]] = []
+    if digest is None:
+        secret_obj, digest = generate_peer_credential(spec)
+        client.apply(namespace, own(secret_obj, agent))
+        provisioned.append(secret_id)
+    if digest != spec.registered_peer_credential_sha256:
+        register(agent_id=agent_id, connector=spec.connector, credential_sha256=digest)
+    return provisioned
 
 
 def prune_agent(

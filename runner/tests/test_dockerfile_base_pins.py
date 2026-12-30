@@ -71,7 +71,7 @@ def test_pin_parser_accepts_version_plus_digest() -> None:
     assert (
         _pin_error(
             "python:3.13.15-slim@sha256:"
-            "9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
+            "168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
         )
         is None
     )
@@ -86,7 +86,7 @@ def test_pin_parser_rejects_version_without_digest() -> None:
 
 
 def test_pin_parser_rejects_digest_on_floating_minor() -> None:
-    digest = "sha256:9d2e5553305c7c7b0097999bb17187c69b921ccd6bc9d40e4bb5ebe652c00285"
+    digest = "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
     assert _pin_error(f"python:3.13-slim@{digest}") == "tag is not a full x.y.z version"
 
 
@@ -108,6 +108,19 @@ def test_floating_from_in_a_first_party_dockerfile_is_rejected() -> None:
     mutated = "FROM python:3.13-slim AS node\n" + dockerfile
     errors = [_pin_error(image) for image in _from_images(mutated)]
     assert "missing sha256 digest" in errors
+
+
+def test_first_party_python_dockerfiles_share_one_base_image() -> None:
+    """All first-party Python Dockerfiles share one pinned Python base so layers deduplicate."""
+    python_bases: dict[str, set[str]] = {}
+    for relative in FIRST_PARTY_DOCKERFILES:
+        images = _from_images((_REPO_ROOT / relative).read_text(encoding="utf-8"))
+        for image in images:
+            if image.startswith("python:"):
+                python_bases.setdefault(image, set()).add(relative)
+    assert len(python_bases) == 1, (
+        f"first-party Python Dockerfiles must share one base image, found: {python_bases}"
+    )
 
 
 def _dependabot_ecosystem_blocks(text: str) -> dict[str, list[str]]:

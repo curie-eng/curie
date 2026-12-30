@@ -30,6 +30,64 @@ use serde::Serialize;
 
 use crate::api::{ApprovalRouteBindingWrite, HookPartitionInput, SourceBindingInput};
 
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthoritySelectionMutation {
+    pub expected_lifecycle_generation: u64,
+    pub expected_version: u64,
+    pub request_id: uuid::Uuid,
+    pub selection: HttpSelectionV1,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpSelectionV1 {
+    pub credential_ref: CredentialReferenceV1,
+    pub issuer: String,
+    pub lookup_url: String,
+    pub max_clock_skew_ms: u64,
+    pub max_identity_age_ms: u64,
+    pub max_membership_age_ms: u64,
+    pub mode: String,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CredentialReferenceV1 {
+    pub generation: u64,
+    pub id: String,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupV1 {
+    pub id: String,
+    pub issuer: String,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorityMutation {
+    pub expected_lifecycle_generation: u64,
+    pub expected_version: u64,
+    pub request_id: uuid::Uuid,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorMutation {
+    pub expected_version: u64,
+    pub request_id: uuid::Uuid,
+}
+
+#[derive(Clone, serde::Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupFilterMutation {
+    pub expected_version: u64,
+    pub groups: Vec<GroupV1>,
+    pub request_id: uuid::Uuid,
+}
+
 /// `PUT /directory/config/{tenant_id}` (`DirectoryConfigIn`).
 #[derive(Clone, serde::Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -101,8 +159,8 @@ pub struct ChannelBindingWrite {
 
 /// `PATCH /agents/{id}` (`AgentUpdate`). Every field is optional: an omitted
 /// key leaves the stored value unchanged. `model`, `thinking`,
-/// `execution_deadline_seconds`, `runner_resources` and
-/// `publication_branch_prefix` are three-state because the router reads
+/// `execution_deadline_seconds`, `runner_resources`,
+/// `publication_branch_prefix` and `factory_slack_channel` are three-state because the router reads
 /// `model_fields_set` for them, so an explicit `null` clears the value.
 ///
 /// Deliberately not `Debug`: `secrets` carries connector secret values.
@@ -112,10 +170,28 @@ pub struct AgentUpdate {
     pub approval_required_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_routes: Option<BTreeMap<String, ApprovalRouteBindingWrite>>,
+    /// ADR 0271: the agent's `connector_requester_identity_version` the route
+    /// write was composed against. Sent only beside `approval_routes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_routes_expected_version: Option<u64>,
+    /// ADR 0270 decision 1. Sent only with the expected version below and
+    /// nothing else: the API refuses a flag write sharing its PATCH.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_requester_identity: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connector_requester_identity_expected_version: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_deadline_seconds: Option<Option<u32>>,
+    /// Where a factory run's progress posts. Three-state like `model`: omitted
+    /// leaves it, explicit `null` clears it, a value sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_slack_channel: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub factory_public_slack_channel: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_partitions: Option<BTreeMap<String, HookPartitionInput>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_rule_proposals: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_writes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +298,9 @@ pub struct ApprovalResolve {
     pub decision: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// ADR 0297: the acknowledged source revision of a flagged approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
 }
 
 /// `POST /approvals/{id}/recover` (`ApprovalRecover`).
@@ -327,4 +406,28 @@ pub enum TargetLiteral {
     Number(f64),
     Bool(bool),
     Text(String),
+}
+
+/// Request body of `POST /work-items/{id}/retry` (`WorkItemRetryIn`, #5431).
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkItemRetryRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+    pub expected_version: u64,
+    pub reason: String,
+    pub request_id: uuid::Uuid,
+}
+
+/// Request body of `POST /agents/{id}/memory/rules/{rule_id}/accept`, `/reject`
+/// and `/remove` (`MemoryRuleDecision`, #5797): the version the person read.
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryRuleDecision {
+    pub expected_version: i64,
+}
+
+/// Request body of `POST /coworker-teams/backfill` (`CoworkerTeamBackfillIn`, ADR 0307).
+#[derive(Debug, Clone, Serialize)]
+pub struct CoworkerTeamBackfillIn {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<u32>,
 }

@@ -807,39 +807,22 @@ fn connector_readiness_timeout(
     )
 }
 
-async fn inspect_connector_runtime_state(
-    display_name: &str,
-    inspect_ref: &str,
-    deadline: Instant,
-) -> Result<Option<ConnectorRuntimeState>> {
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining == Duration::ZERO {
-        return Ok(None);
+fn build_connector_inspect_command(inspect_refs: &[&str]) -> crate::ops::OpsCommand {
+    let mut args = Vec::with_capacity(3 + inspect_refs.len());
+    args.push("inspect".into());
+    args.push("--format".into());
+    args.push(CONNECTOR_INSPECT_FORMAT.into());
+    for inspect_ref in inspect_refs {
+        args.push((*inspect_ref).to_string());
     }
-    let command = crate::connector_build::plain_command(
-        "docker",
-        vec![
-            "inspect".into(),
-            "--format".into(),
-            CONNECTOR_INSPECT_FORMAT.into(),
-            inspect_ref.to_string(),
-        ],
-    );
-    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
-        Ok(captured) => captured,
-        Err(_) => return Ok(None),
-    };
-    let (ok, stdout, _stderr) = captured.map_err(|_| {
-        connector_readiness_failure(display_name, "Docker could not inspect its readiness state")
-    })?;
-    if !ok {
-        return Err(connector_readiness_failure(
-            display_name,
-            "Docker could not inspect its readiness state",
-        ));
-    }
+    crate::connector_build::plain_command("docker", args)
+}
 
-    let mut fields = stdout.trim().split('\t');
+fn parse_connector_runtime_state_line(
+    display_name: &str,
+    line: &str,
+) -> Result<ConnectorRuntimeState> {
+    let mut fields = line.trim().split('\t');
     let status = fields.next().map(str::to_string);
     let running = fields.next().and_then(|field| field.parse::<bool>().ok());
     let restarting = fields.next().and_then(|field| field.parse::<bool>().ok());
@@ -860,7 +843,7 @@ async fn inspect_connector_runtime_state(
         ));
     }
 
-    Ok(Some(ConnectorRuntimeState {
+    Ok(ConnectorRuntimeState {
         status: status.expect("validated above"),
         running: running.expect("validated above"),
         restarting: restarting.expect("validated above"),
@@ -870,7 +853,114 @@ async fn inspect_connector_runtime_state(
             "none" => None,
             value => Some(value.to_string()),
         },
-    }))
+    })
+}
+
+fn parse_batched_connector_runtime_states(
+    containers: &[(String, String)],
+    stdout: &str,
+) -> Result<Vec<ConnectorRuntimeState>> {
+    let trimmed = stdout.trim_end_matches(['\r', '\n']);
+    let lines: Vec<&str> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        trimmed.lines().collect()
+    };
+    if lines.len() != containers.len() {
+        let names: Vec<String> = containers
+            .iter()
+            .map(|(display_name, _)| display_name.clone())
+            .collect();
+        return Err(connector_readiness_failures(
+            &names,
+            "Docker returned an unreadable readiness state",
+        ));
+    }
+    containers
+        .iter()
+        .zip(lines)
+        .map(|((display_name, _), line)| parse_connector_runtime_state_line(display_name, line))
+        .collect()
+}
+
+async fn inspect_connector_runtime_state(
+    display_name: &str,
+    inspect_ref: &str,
+    deadline: Instant,
+) -> Result<Option<ConnectorRuntimeState>> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining == Duration::ZERO {
+        return Ok(None);
+    }
+    let command = build_connector_inspect_command(&[inspect_ref]);
+    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
+        Ok(captured) => captured,
+        Err(_) => return Ok(None),
+    };
+    let (ok, stdout, _stderr) = captured.map_err(|_| {
+        connector_readiness_failure(display_name, "Docker could not inspect its readiness state")
+    })?;
+    if !ok {
+        return Err(connector_readiness_failure(
+            display_name,
+            "Docker could not inspect its readiness state",
+        ));
+    }
+    Ok(Some(parse_connector_runtime_state_line(
+        display_name,
+        &stdout,
+    )?))
+}
+
+async fn inspect_connectors_runtime_states(
+    containers: &[(String, String)],
+    deadline: Instant,
+) -> Result<Option<Vec<ConnectorRuntimeState>>> {
+    if containers.len() == 1 {
+        let (display_name, inspect_ref) = &containers[0];
+        return Ok(
+            inspect_connector_runtime_state(display_name, inspect_ref, deadline)
+                .await?
+                .map(|state| vec![state]),
+        );
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining == Duration::ZERO {
+        return Ok(None);
+    }
+    let refs: Vec<&str> = containers
+        .iter()
+        .map(|(_, inspect_ref)| inspect_ref.as_str())
+        .collect();
+    let command = build_connector_inspect_command(&refs);
+    let captured = match tokio::time::timeout(remaining, crate::ops::run_capture(&command)).await {
+        Ok(captured) => captured,
+        Err(_) => return Ok(None),
+    };
+    let (ok, stdout, _stderr) = captured.map_err(|_| {
+        let names: Vec<String> = containers
+            .iter()
+            .map(|(display_name, _)| display_name.clone())
+            .collect();
+        connector_readiness_failures(&names, "Docker could not inspect its readiness state")
+    })?;
+    if ok {
+        if let Ok(states) = parse_batched_connector_runtime_states(containers, &stdout) {
+            return Ok(Some(states));
+        }
+    }
+    // When a batched inspect fails or returns an unexpected line count, probe
+    // individually to attribute the failure to the exact connector.
+    let mut states = Vec::with_capacity(containers.len());
+    for (display_name, inspect_ref) in containers {
+        let Some(state) =
+            inspect_connector_runtime_state(display_name, inspect_ref, deadline).await?
+        else {
+            return Ok(None);
+        };
+        states.push(state);
+    }
+    Ok(Some(states))
 }
 
 /// Wait for every named connector started by one command to prove process
@@ -884,6 +974,14 @@ pub(crate) async fn wait_for_connectors_ready(
 ) -> Result<()> {
     if containers.is_empty() {
         return Ok(());
+    }
+    for (display_name, inspect_ref) in containers {
+        if inspect_ref.is_empty() {
+            return Err(connector_readiness_failure(
+                display_name,
+                "its container was not created",
+            ));
+        }
     }
     let mut states: Vec<ConnectorWaitState> = (0..containers.len())
         .map(|_| ConnectorWaitState::default())
@@ -902,21 +1000,16 @@ pub(crate) async fn wait_for_connectors_ready(
             return Err(connector_readiness_timeout(containers, &last_pending));
         }
 
+        let Some(runtime_states) = inspect_connectors_runtime_states(containers, deadline).await?
+        else {
+            return Err(connector_readiness_timeout(containers, &last_pending));
+        };
+
         let mut all_ready = true;
         let mut observed_pending = Vec::new();
-        for ((display_name, inspect_ref), wait_state) in containers.iter().zip(states.iter_mut()) {
-            if inspect_ref.is_empty() {
-                return Err(connector_readiness_failure(
-                    display_name,
-                    "its container was not created",
-                ));
-            }
-
-            let Some(state) =
-                inspect_connector_runtime_state(display_name, inspect_ref, deadline).await?
-            else {
-                return Err(connector_readiness_timeout(containers, &last_pending));
-            };
+        for (((display_name, _), wait_state), state) in
+            containers.iter().zip(states.iter_mut()).zip(runtime_states)
+        {
             if let Some(previous) = wait_state.restart_count {
                 if previous != state.restart_count {
                     return Err(connector_readiness_failure(
@@ -1671,8 +1764,17 @@ async fn remove_claim_input_volume(
     {
         return Ok(());
     }
-    docker(&["volume".into(), "rm".into(), volume.into()]).await?;
-    Ok(())
+    // Inspect and rm are separate daemon calls. The worker's
+    // reap_claim_templates sweep volume-rms the same claim input once this
+    // process has removed the runner and the volume is older than the claim
+    // timeout plus grace. "no such volume" is that race already won by the
+    // other remover, which is the state this call wants.
+    let (status, _stdout, stderr) =
+        docker_capture(&["volume".into(), "rm".into(), volume.into()]).await?;
+    if status.success() || stderr.to_ascii_lowercase().contains("no such volume") {
+        return Ok(());
+    }
+    bail!("docker volume failed ({status}): {stderr}");
 }
 
 async fn remove_container_claim_inputs(inputs: ClaimContainerInputs) -> Result<()> {
@@ -1783,18 +1885,6 @@ fn reap_report(
         still_present,
         error,
     }
-}
-
-/// Remove all containers matching a Docker label filter, reporting what was and
-/// was not removed.
-///
-/// Unlike the old best-effort version, neither the list step nor the removal
-/// step is collapsed to a silent zero: a list failure, a nonzero `rm`, or a
-/// confirming re-list failure is surfaced on [`ReapReport::error`] so a caller
-/// (e.g. `local down`) cannot report a clean teardown while runner containers
-/// keep holding ports and credentials (#613).
-pub async fn reap_labeled(label: &str) -> ReapReport {
-    reap_filtered(&[("label", label)]).await
 }
 
 pub async fn reap_filtered(filters: &[(&str, &str)]) -> ReapReport {
@@ -3307,6 +3397,135 @@ driver failed programming external connectivity: port is already allocated."
         assert!(joined.contains("-e ANTHROPIC_BASE_URL=http://x-ollama:11434"));
         assert!(!joined.contains("CURIE_FAKE_MODEL"));
     }
+
+    const CLAIM_INPUT_VOLUME: &str = "curie-input-acme";
+
+    fn owned_claim_input_labels() -> serde_json::Value {
+        serde_json::json!({
+            "curietech.ai/managed-by": "curie-sandbox-substrate",
+            "curietech.ai/claim": "claim-acme",
+            "curietech.ai/claim-attempt": "11111111-1111-4111-8111-111111111111",
+            "curietech.ai/component": "claim-bundle",
+        })
+    }
+
+    struct VolumeDockerGuard {
+        path: Option<std::ffi::OsString>,
+        log: Option<std::ffi::OsString>,
+        labels: Option<std::ffi::OsString>,
+        rm_stderr: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for VolumeDockerGuard {
+        fn drop(&mut self) {
+            for (name, previous) in [
+                ("PATH", &self.path),
+                ("CURIE_TEST_DOCKER_LOG", &self.log),
+                ("CURIE_TEST_VOLUME_LABELS", &self.labels),
+                ("CURIE_TEST_VOLUME_RM_STDERR", &self.rm_stderr),
+            ] {
+                match previous {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    /// Fake `docker` that answers claim-input inspect from the environment and
+    /// fails `volume rm` with the configured stderr. Records every argv line.
+    fn install_volume_rm_docker(
+        tools: &std::path::Path,
+        log: &std::path::Path,
+    ) -> VolumeDockerGuard {
+        let docker = tools.join("docker");
+        std::fs::write(
+            &docker,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$*\" >> \"$CURIE_TEST_DOCKER_LOG\"\n\
+             if [ \"$1\" = volume ] && [ \"$2\" = inspect ]; then\n\
+               printf '%s\\n' \"$CURIE_TEST_VOLUME_LABELS\"\n\
+               exit 0\n\
+             fi\n\
+             if [ \"$1\" = volume ] && [ \"$2\" = rm ]; then\n\
+               printf '%s\\n' \"$CURIE_TEST_VOLUME_RM_STDERR\" >&2\n\
+               exit 1\n\
+             fi\n\
+             printf 'unexpected docker command: %s\\n' \"$*\" >&2\n\
+             exit 91\n",
+        )
+        .expect("write fake docker");
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&docker)
+            .expect("read fake docker metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&docker, permissions).expect("make fake docker runnable");
+        let guard = VolumeDockerGuard {
+            path: std::env::var_os("PATH"),
+            log: std::env::var_os("CURIE_TEST_DOCKER_LOG"),
+            labels: std::env::var_os("CURIE_TEST_VOLUME_LABELS"),
+            rm_stderr: std::env::var_os("CURIE_TEST_VOLUME_RM_STDERR"),
+        };
+        let mut path = vec![tools.to_path_buf()];
+        path.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        std::env::set_var("PATH", std::env::join_paths(path).expect("join test PATH"));
+        std::env::set_var("CURIE_TEST_DOCKER_LOG", log);
+        std::env::set_var(
+            "CURIE_TEST_VOLUME_LABELS",
+            owned_claim_input_labels().to_string(),
+        );
+        guard
+    }
+
+    async fn assert_claim_input_rm(stderr: &str) -> Result<()> {
+        let tools = tempfile::tempdir().expect("fake docker directory");
+        let log = tempfile::NamedTempFile::new().expect("docker argv log");
+        let _guard = install_volume_rm_docker(tools.path(), log.path());
+        std::env::set_var("CURIE_TEST_VOLUME_RM_STDERR", stderr);
+        let labels = owned_claim_input_labels();
+        let owner = ClaimInputOwner::from_labels(&labels).expect("fixture labels are owned");
+        let removal = remove_claim_input_volume(CLAIM_INPUT_VOLUME, &owner, None).await;
+        let recorded = std::fs::read_to_string(log.path()).expect("read docker argv log");
+        assert!(
+            recorded.contains(&format!(
+                "volume inspect --format {{{{json .Labels}}}} {CLAIM_INPUT_VOLUME}"
+            )),
+            "inspect must see the volume before rm: {recorded}"
+        );
+        assert!(
+            recorded.contains(&format!("volume rm {CLAIM_INPUT_VOLUME}")),
+            "rm must be attempted after a successful inspect: {recorded}"
+        );
+        removal
+    }
+
+    #[tokio::test]
+    async fn claim_input_volume_rm_treats_no_such_volume_as_already_removed() {
+        let _lock = crate::PROCESS_ENV_LOCK.lock().await;
+        assert_claim_input_rm(&format!(
+            "Error response from daemon: get {CLAIM_INPUT_VOLUME}: no such volume"
+        ))
+        .await
+        .expect("a volume another cleanup already removed is the desired end state");
+    }
+
+    #[tokio::test]
+    async fn claim_input_volume_rm_reports_a_volume_that_is_in_use() {
+        let _lock = crate::PROCESS_ENV_LOCK.lock().await;
+        let err = assert_claim_input_rm(&format!(
+            "Error response from daemon: remove {CLAIM_INPUT_VOLUME}: volume is in use"
+        ))
+        .await
+        .expect_err("a volume that is still mounted must stay an error");
+        let text = err.to_string();
+        assert!(
+            text.contains("volume is in use"),
+            "busy volume rm must surface: {text}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3542,11 +3761,33 @@ impl ConnectorStartSpec {
                 })
                 .collect(),
             secret_names,
-            mounts: secret_volumes
-                .mounts(connector, spec)?
-                .iter()
-                .map(crate::connector_build::ConnectorSecretMount::docker_mount)
-                .collect(),
+            mounts: {
+                let mut mounts: Vec<String> = secret_volumes
+                    .mounts(connector, spec)?
+                    .iter()
+                    .map(crate::connector_build::ConnectorSecretMount::docker_mount)
+                    .collect();
+                // Where the rendered pod has its scratch emptyDir (#5415): the
+                // only writable path beside a read-only root, bounded, and
+                // writable by the non-root connector user.
+                if let Some(scratch) = &spec.scratch {
+                    let Some(bytes) =
+                        crate::connector_build::scratch_size_bytes(&scratch.size_limit)
+                    else {
+                        bail!(
+                            "connectors.bad_scratch_size: connector {connector} declares \
+                             scratch.size_limit {:?}; it must be a whole number of bytes with \
+                             an optional Ki, Mi or Gi suffix, from 1Mi to 64Gi",
+                            scratch.size_limit
+                        );
+                    };
+                    mounts.push(format!(
+                        "type=tmpfs,destination={},tmpfs-size={bytes},tmpfs-mode=1777",
+                        scratch.path
+                    ));
+                }
+                mounts
+            },
             labels: {
                 let mut labels = vec![
                     CLI_MANAGED_LABEL.to_string(),
@@ -3720,4 +3961,78 @@ pub async fn run_connector_teardown(steps: &[ConnectorTeardownStep]) -> Vec<Stri
         }
     }
     problems
+}
+
+#[cfg(test)]
+mod connector_inspect_batch_tests {
+    use super::*;
+
+    #[test]
+    fn connector_inspect_command_batches_all_container_refs() {
+        let cmd = build_connector_inspect_command(&["cid-1", "cid-2", "cid-3"]);
+        assert_eq!(cmd.program, "docker");
+        assert_eq!(
+            cmd.argv(),
+            vec![
+                "inspect",
+                "--format",
+                CONNECTOR_INSPECT_FORMAT,
+                "cid-1",
+                "cid-2",
+                "cid-3",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_batched_connector_runtime_states_parses_multiple_containers_in_order() {
+        let containers = vec![
+            ("alpha".to_string(), "cid-1".to_string()),
+            ("beta".to_string(), "cid-2".to_string()),
+            ("gamma".to_string(), "cid-3".to_string()),
+        ];
+        let stdout = "\
+running\ttrue\tfalse\t0\t0\thealthy\n\
+running\ttrue\tfalse\t0\t1\tstarting\n\
+exited\tfalse\tfalse\t137\t2\tnone\n";
+
+        let states = parse_batched_connector_runtime_states(&containers, stdout)
+            .expect("valid batched inspect output");
+        assert_eq!(states.len(), 3);
+        assert_eq!(states[0].status, "running");
+        assert!(states[0].running);
+        assert_eq!(states[0].health.as_deref(), Some("healthy"));
+
+        assert_eq!(states[1].restart_count, 1);
+        assert_eq!(states[1].health.as_deref(), Some("starting"));
+
+        assert_eq!(states[2].status, "exited");
+        assert!(!states[2].running);
+        assert_eq!(states[2].exit_code, 137);
+        assert_eq!(states[2].health, None);
+    }
+
+    #[test]
+    fn parse_batched_connector_runtime_states_rejects_mismatched_line_count_or_malformed_line() {
+        let containers = vec![
+            ("alpha".to_string(), "cid-1".to_string()),
+            ("beta".to_string(), "cid-2".to_string()),
+        ];
+        let err = parse_batched_connector_runtime_states(
+            &containers,
+            "running\ttrue\tfalse\t0\t0\thealthy\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("unreadable readiness state"),
+            "{err}"
+        );
+
+        let err = parse_batched_connector_runtime_states(
+            &containers,
+            "running\ttrue\tfalse\t0\t0\thealthy\nbogus-line\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("beta"), "{err}");
+    }
 }

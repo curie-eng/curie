@@ -7,15 +7,19 @@ import math
 import time
 
 from channel_protocol.reply import ReplyAck, ReplyEvent, TurnCompleted
+from curie_channel_gateway.reply_errors import (
+    DeletedReplyTargetError,
+)
+from curie_channel_gateway.reply_transport import (
+    BestEffortUnreachableAck,
+    HttpReplyAdapter,
+)
 
 from .protected_markers import ProtectedMarkers, ProtectedSettlementError
 from .reply_sink import (
-    DeletedReplyTargetError,
-    HttpReplyAdapter,
     ReplySink,
     ReplySinkRouter,
     TargetRoute,
-    _BestEffortUnreachableAck,
 )
 
 
@@ -33,6 +37,12 @@ class ProtectedReplySink:
         }:
             raise ProtectedSettlementError("protected completion unavailable")
         self._markers, self._sink = markers, sink
+
+    def edits_in_place(self, kind: str, route: TargetRoute) -> bool:
+        """Forward edit-in-place capability so Slack stays unchanged in the protected lane."""
+
+        check = getattr(self._sink, "edits_in_place", None)
+        return bool(check(kind, route)) if check is not None else False
 
     async def emit(
         self,
@@ -62,7 +72,7 @@ class ProtectedReplySink:
         except DeletedReplyTargetError:
             self._markers._deleted[(event.event_id, generation)] = owed
             raise
-        if not isinstance(ack, ReplyAck) or isinstance(ack, _BestEffortUnreachableAck):
+        if not isinstance(ack, ReplyAck) or isinstance(ack, BestEffortUnreachableAck):
             raise ProtectedSettlementError("protected completion unconfirmed")
         self._markers._confirmed[(event.event_id, generation)] = owed
         return ack

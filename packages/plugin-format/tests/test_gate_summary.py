@@ -78,12 +78,19 @@ def test_newlines_in_scalar_collapse() -> None:
     assert "\n" not in rendered
 
 
-def test_slack_markup_in_scalar_is_escaped() -> None:
+def test_slack_markup_in_scalar_stays_raw_for_the_slack_renderer() -> None:
     rendered = render_gate_summary("do {title}", {"title": "<@U_TARGET> <!channel>"})
-    assert rendered is not None
-    assert "<@U_TARGET>" not in rendered
-    assert "<!channel>" not in rendered
-    assert "&lt;" in rendered
+    assert rendered == "do <@U_TARGET> <!channel>"
+
+
+def test_ampersand_and_typed_entity_in_scalar_stay_as_written() -> None:
+    rendered = render_gate_summary("do {title}", {"title": "R&D &amp; <tag>"})
+    assert rendered == "do R&D &amp; <tag>"
+
+
+def test_scalar_length_cap_measures_the_raw_value() -> None:
+    rendered = render_gate_summary("go {title}", {"title": "&" * 100})
+    assert rendered == "go " + "&" * 80
 
 
 def test_markdown_link_in_scalar_cannot_form_a_slack_link() -> None:

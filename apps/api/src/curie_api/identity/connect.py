@@ -11,21 +11,28 @@ import hashlib
 import hmac
 import re
 import secrets
+import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
+from urllib.parse import urlsplit
 
+import httpx
+from curie_channel_gateway.read_models import AccountProfile
+from curie_channel_gateway.read_transport import GatewayError
+from pydantic import TypeAdapter
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .. import identity_audit
+from .. import identity_audit, principal_authority
+from ..config import Settings, get_settings
 from ..crud.console import principal_is_active
+from ..identities import gateway_client
 from ..models import (
     IdentityConnectToken,
     IdentityLink,
     IdentityNamespace,
     Principal,
     Team,
-    Tenant,
     TenantIdentityProvider,
 )
 from ..oidc import OidcClaims
@@ -46,23 +53,38 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def personal_console_origin(settings: Settings) -> str | None:
+    origin = urlsplit(settings.oidc_redirect_uri)
+    if (
+        settings.factory_model_auth_mode == "personal"
+        and settings.oidc_enabled
+        and origin.scheme == "https"
+        and origin.netloc
+    ):
+        return f"https://{origin.netloc}"
+    return None
+
+
+def plan_url(settings: Settings) -> str | None:
+    origin = personal_console_origin(settings)
+    return f"{origin}/settings/claude-plan" if origin else None
+
+
 async def configured_provider(
     session: AsyncSession, tenant_id: uuid.UUID
 ) -> TenantIdentityProvider | None:
-    tenant_status = await session.scalar(
-        select(Tenant.status)
-        .where(Tenant.id == tenant_id)
-        .with_for_update(read=True, key_share=True)
-    )
-    if tenant_status != "active":
+    # @spec HTTP-PRINCIPAL-ADOPTION-V1-10. Retained metadata is not authority.
+    try:
+        _, config = await principal_authority.lock_scope(session, tenant_id)
+        if config is None:
+            return None
+        if config.http_selection is not None:
+            selected = principal_authority.stored_configuration(config)
+            if selected.selection.mode == "disabled":
+                return None
+    except principal_authority.PrincipalAuthorityRefusal:
         return None
-    config = await session.scalar(
-        select(TenantIdentityProvider)
-        .where(TenantIdentityProvider.tenant_id == tenant_id)
-        .with_for_update(read=True)
-        .execution_options(populate_existing=True)
-    )
-    if config is None:
+    if config.governed_domains is None or config.managed_by is None:
         return None
     # A configured issuer alone must not turn an empty projection into an
     # identity authority. A successful full snapshot is required once.
@@ -80,6 +102,33 @@ async def configured_provider(
     return config if synced is not None else None
 
 
+async def connect_issuer(
+    session: AsyncSession,
+    tenant_id: uuid.UUID,
+    *,
+    allow_personal_issuer: bool = True,
+) -> str | None:
+    try:
+        await principal_authority.lock_scope(session, tenant_id)
+    except principal_authority.PrincipalAuthorityRefusal:
+        return None
+    config = await configured_provider(session, tenant_id)
+    if config is not None:
+        return config.issuer
+    settings = get_settings()
+    if personal_console_origin(settings) is None:
+        return None
+    # A retained directory configuration must not acquire a different issuer
+    # when a snapshot becomes unavailable or its authority is disabled.
+    if await session.get(TenantIdentityProvider, tenant_id) is not None:
+        return None
+    # Validation of a token already issued keeps the console issuer. New
+    # issuance opts in through issue_for_sender; ordinary admission does not.
+    if not allow_personal_issuer:
+        return None
+    return settings.oidc_issuer
+
+
 async def issue_for_sender(
     session: AsyncSession,
     *,
@@ -87,6 +136,7 @@ async def issue_for_sender(
     provider: str,
     channel_identity: str,
     slack: SlackEvidence | None,
+    allow_personal_issuer: bool = False,
 ) -> str | None:
     resolution = await resolve_principal(
         session,
@@ -101,7 +151,9 @@ async def issue_for_sender(
     native_id = slack.user_id
     if native_id is None:
         return None
-    config = await configured_provider(session, tenant_id)
+    issuer = await connect_issuer(
+        session, tenant_id, allow_personal_issuer=allow_personal_issuer
+    )
     namespace = await session.scalar(
         select(IdentityNamespace)
         .where(
@@ -111,7 +163,7 @@ async def issue_for_sender(
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    if namespace is None or namespace.status != "active" or config is None:
+    if namespace is None or namespace.status != "active" or issuer is None:
         return None
     existing = await session.scalar(
         select(IdentityLink.id).where(
@@ -147,7 +199,7 @@ async def issue_for_sender(
             tenant_id=tenant_id,
             identity_namespace_id=namespace.id,
             provider_native_id=native_id,
-            idp_issuer=config.issuer,
+            idp_issuer=issuer,
             expires_at=now + TOKEN_TTL,
             created_at=now,
         )
@@ -156,30 +208,87 @@ async def issue_for_sender(
     return raw
 
 
+async def capture_slack_profile(
+    session: AsyncSession,
+    *,
+    token: str,
+    identity: str,
+    user_id: str,
+    workspace: str,
+    settings: Settings,
+    client: httpx.AsyncClient,
+) -> None:
+    gateway = gateway_client(settings, client)
+    if gateway is None:
+        return
+    try:
+        profile = await gateway.call(
+            identity,
+            "account_profile",
+            {"user_id": user_id, "workspace": workspace},
+            TypeAdapter(AccountProfile),
+        )
+    except (GatewayError, httpx.HTTPError, TimeoutError):
+        return
+    row = await session.get(IdentityConnectToken, hash_token(token))
+    assert row is not None
+    for column, value in (
+        ("slack_display_name", profile.display_name),
+        ("slack_handle", profile.handle),
+        ("slack_workspace_name", profile.workspace_name),
+    ):
+        if isinstance(value, str) and value.strip():
+            label = "".join(c for c in value if unicodedata.category(c) not in {"Cc", "Cf"})[:256]
+            if label.strip():
+                setattr(row, column, label)
+    await session.flush()
+
+
 async def live_token(
     session: AsyncSession, token: str, *, lock: bool = False
 ) -> IdentityConnectToken:
     if not TOKEN_PATTERN.fullmatch(token):
         raise ConnectRefused("invalid_connect")
+    # @spec HTTP-PRINCIPAL-ADOPTION-V1-4. Discover only the tenant before locking.
+    tenant_id = await session.scalar(select(IdentityConnectToken.tenant_id).where(
+        IdentityConnectToken.token_hash == hash_token(token)
+    ))
+    if tenant_id is None:
+        raise ConnectRefused("invalid_connect")
+    issuer = await connect_issuer(session, tenant_id)
     query = select(IdentityConnectToken).where(IdentityConnectToken.token_hash == hash_token(token))
     if lock:
         query = query.with_for_update()
     row = await session.scalar(query.execution_options(populate_existing=True))
     if row is None or row.consumed_at is not None or row.expires_at <= datetime.now(UTC):
         raise ConnectRefused("invalid_connect")
-    config = await configured_provider(session, row.tenant_id)
     namespace = await session.get(
         IdentityNamespace, row.identity_namespace_id, populate_existing=True
     )
     if (
-        config is None
-        or config.issuer != row.idp_issuer
+        issuer is None
+        or issuer != row.idp_issuer
         or namespace is None
         or namespace.tenant_id != row.tenant_id
         or namespace.status != "active"
     ):
         raise ConnectRefused("invalid_connect")
     return row
+
+
+async def _connection_principal(
+    session: AsyncSession, *, tenant_id: uuid.UUID, principal_id: uuid.UUID,
+) -> Principal:
+    """@spec HTTP-PRINCIPAL-ADOPTION-V1-10."""
+    try:
+        person = await principal_authority.guarded_principal(
+            session, tenant_id=tenant_id, principal_id=principal_id,
+        )
+    except principal_authority.PrincipalAuthorityRefusal:
+        raise ConnectRefused("invalid_connect") from None
+    if person is None:
+        raise ConnectRefused("invalid_connect")
+    return person
 
 
 async def preserve_verified_claims(
@@ -190,6 +299,9 @@ async def preserve_verified_claims(
     claims: OidcClaims,
 ) -> None:
     row = await live_token(session, token, lock=True)
+    principal = await _connection_principal(
+        session, tenant_id=row.tenant_id, principal_id=principal.id,
+    )
     if (
         principal.tenant_id != row.tenant_id
         or principal.idp_issuer != row.idp_issuer
@@ -202,7 +314,7 @@ async def preserve_verified_claims(
     # Principal.email is a display attribute and cannot substitute for proof.
     config = await configured_provider(session, row.tenant_id)
     parsed = (
-        governed_email(claims.email, list(config.governed_domains))
+        governed_email(claims.email, list(config.governed_domains or []))
         if claims.raw.get("email_verified") is True and claims.email and config
         else None
     )
@@ -284,7 +396,7 @@ async def link_verified_email(
     config = await configured_provider(session, tenant_id)
     if config is None or issuer != config.issuer:
         return
-    parsed = governed_email(email, list(config.governed_domains))
+    parsed = governed_email(email, list(config.governed_domains or []))
     if parsed is None:
         return
     address, domain = parsed
@@ -304,6 +416,10 @@ async def link_verified_email(
     )
     if namespace is None or namespace.status != "active":
         return
+    # @spec HTTP-PRINCIPAL-ADOPTION-V1-10.
+    principal = await _connection_principal(
+        session, tenant_id=tenant_id, principal_id=principal.id,
+    )
     existing = await session.scalar(
         select(IdentityLink).where(
             IdentityLink.identity_namespace_id == namespace.id,
@@ -334,7 +450,8 @@ async def confirm(session: AsyncSession, *, token: str, principal: Principal) ->
     if row.verified_principal_id == principal.id and row.verified_at and row.verified_email:
         config = await configured_provider(session, row.tenant_id)
         parsed = (
-            governed_email(row.verified_email, list(config.governed_domains)) if config else None
+            governed_email(row.verified_email, list(config.governed_domains or []))
+            if config else None
         )
         if parsed is not None:
             email_namespace = await find_or_create_namespace(
@@ -360,11 +477,8 @@ async def confirm(session: AsyncSession, *, token: str, principal: Principal) ->
     namespace = next((ns for ns in namespaces if ns.id == row.identity_namespace_id), None)
     # Re-read the principal while holding a lock: concurrent deactivation and
     # connection serialize rather than admitting a stale in-memory principal.
-    person = await session.scalar(
-        select(Principal)
-        .where(Principal.id == principal.id)
-        .with_for_update()
-        .execution_options(populate_existing=True)
+    person = await _connection_principal(
+        session, tenant_id=row.tenant_id, principal_id=principal.id,
     )
     if (
         person is None
