@@ -4,10 +4,11 @@ Screenshots let the person who reviews the pull request see the change without
 running it. The platform reads `.curie/ui-evidence/` when you publish and posts
 one comment on the pull request. The files are never part of the change.
 
-They are optional. When any step here fails, go on with the ticket. When less
-than `S/4` of the time budget remains, or a round has taken 5 minutes, take no
-more. Take at most 3 pages or states, and do all of this with Bash, not with an
-edit tool. Run every command from the root of the checkout.
+Take them whenever the plan names them. When one is missing, the pull request
+text says which one and why. When any step here fails, go on with the ticket.
+When less than `S/4` of the time budget remains, or a round has taken 5 minutes,
+take no more. Take at most 3 pages or states, and do all of this with Bash, not
+with an edit tool. Run every command from the root of the checkout.
 
 ## Before: after the plan review, before you write a test or edit source
 

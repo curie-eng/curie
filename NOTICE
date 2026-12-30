@@ -20,6 +20,12 @@ The factory ticket text guidance in
 examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md
 adapts Matt Pocock's to-tickets skill (https://github.com/mattpocock/skills), MIT licensed.
 
+The factory pull request text guidance in
+examples/dark-factory/skills/implement-issue/references/pull-request-text.md
+adapts Sentry's pr-writer skill (https://github.com/getsentry/skills),
+copyright 2025 Functional Software, Inc. dba Sentry, licensed under the Apache
+License, Version 2.0.
+
 Factory voice feedback uses pywhispercpp and whisper.cpp (MIT), PyAV
 (BSD-3-Clause), the FFmpeg libraries distributed in PyAV's Linux wheels
 (LGPL version 3 or later), and NumPy. The Python distributions include

@@ -1,12 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1 (tests/test_dashboard.py, `test_newest_widget_is_shown`): the test would also pass without the change. It asserts only `"cog" in client.get("/dashboard").text`. The base code already passes `widgets` to the template, so a page that lists all widgets would contain "cog" whether or not the newest widget is shown. The test never checks that "gear" is absent from the newest-widget element or that the template renders `newest`. The patch does not touch `dashboard.html`, so nothing in the candidate shows that the template uses `newest` at all. Change the test to assert the newest widget's name in the element that displays it, and make sure the template renders `newest`.
-- widgets/dashboard.py:9: `sorted(widgets, key=...)[-1]` raises IndexError when `account.widgets()` is empty. A new account with no widgets opens the dashboard as ordinary use, so the page would crash. Handle the empty case, for example by passing `newest=None` when there are no widgets and rendering nothing for it.
+- AC1, tests/test_dashboard.py `test_newest_widget_is_shown`: the test asserts only that `"cog"` appears in the dashboard text. Base code passes every widget to the template, so if the page lists widget names, `"cog"` already appears without this change and the test passes on base. It does not show that the newest widget is shown. Change the test to assert something only the new code produces, such as the newest name in the place the template renders `newest`, and confirm it fails on base.
+- AC1, widgets/dashboard.py, the added `newest = sorted(widgets, key=lambda w: w.created)[-1]`: an account with no widgets gives an empty list and raises IndexError. The base code renders that dashboard. Input: the dashboard of a new account with no widgets, an ordinary use of the feature. Guard the empty case, for example by passing `newest=None` and handling it in the template, and add a test for it.
+- AC1, candidate.patch: the patch passes `newest=newest.name` to `dashboard.html`, but contains no template hunk. Nothing in the candidate shows that the name is rendered. If the existing template already renders `newest`, cite that line. If not, the criterion is unmet and the template change must be in the patch.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
 - AC1: refused invalid_test
-
-NOTES:
-- Known limit: none
-- `max(widgets, key=lambda w: w.created, default=None)` would state the intent more directly than sorting the whole list and taking the last item.
