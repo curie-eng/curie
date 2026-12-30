@@ -563,6 +563,7 @@ class IssueCommentsAPI(GitHubAPI):
        legacy ``permission`` field folds ``maintain`` into ``write`` and
        ``triage`` into ``read``; ``role_name`` keeps the role:
        https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user
+       The same accounts answer a read by immutable id.
     5. ``store_then_fail``: the next comment create is stored, then answered
        with that status, as when GitHub's response is lost after the write.
     6. ``after_listing``: a step `handle_async` runs once, after the next
@@ -647,6 +648,15 @@ class IssueCommentsAPI(GitHubAPI):
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        by_id = f"/repositories/{self.repository_id}/issues/"
+        if path.startswith(by_id):
+            # The ticket read addresses the repository by its numeric id, which
+            # GitHub serves like the named path.
+            path = f"/repos/{REPO}/issues/{path.removeprefix(by_id)}"
+            answered = self.handle(httpx.Request("GET", request.url.copy_with(path=path)))
+            if path.endswith("/comments"):
+                return answered
+            return httpx.Response(200, json={"title": "Fixture issue", **answered.json()})
         root = re.escape(f"/repos/{REPO}")
         if path == f"/repos/{REPO}/issues/comments" and request.method == "GET":
             since = _since(request.url.params.get("since"))
@@ -682,6 +692,13 @@ class IssueCommentsAPI(GitHubAPI):
                     return httpx.Response(status, json={"message": "Server Error"})
                 return httpx.Response(201, json=created)
             return httpx.Response(200, json=_page_of(request, self.on_issue(number)))
+        account = re.fullmatch(r"/user/(\d+)", path)
+        if account is not None:
+            # https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
+            for login, (user_id, _role) in self.collaborators.items():
+                if user_id == int(account.group(1)):
+                    return httpx.Response(200, json={"id": user_id, "login": login, "type": "User"})
+            return httpx.Response(404, json={"message": "Not Found"})
         permission = re.fullmatch(rf"{root}/collaborators/([^/]+)/permission", path)
         if permission is not None and unquote(permission.group(1)) in self.collaborators:
             login = unquote(permission.group(1))

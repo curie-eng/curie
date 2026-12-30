@@ -2774,7 +2774,9 @@ class FactoryAnswerReceipt(Base):
     """One durable receipt per answer comment (#5786; created by #5785's migration).
 
     A redelivered comment returns its first outcome, including one folded into
-    an existing attempt, which created no request.
+    an existing attempt, which created no request. An answer given in the run's
+    Slack thread has two: its comment's, and one keyed ``slack:<message id>``
+    (`factory_question_slack`), so the message itself is never taken twice.
     """
 
     __tablename__ = "factory_answer_receipts"

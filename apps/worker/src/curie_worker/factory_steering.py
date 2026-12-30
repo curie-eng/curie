@@ -170,6 +170,9 @@ _HEADLINES: Final = {
         "This decision could not be checked right now. It is still waiting; reply again later."
     ),
     "decision_not_found": "No such decision is waiting in this run's thread. Nothing changed.",
+    # A reply to the run's questions (ADR 0304); ``render_answer_reply`` says more.
+    "answer_received": "Answer received. The run is starting again.",
+    "answer_refused": "This answer couldn't be used here.",
 }
 _FALLBACK_HEADLINE: Final = "This message was refused as a revision."
 # Every refusal can follow an earlier attempt of the same delivery whose
@@ -261,14 +264,17 @@ class SteeringReply:
     # and leaves the placeholder alone, because the progress lane renders the
     # run's card into it (or posts the card first when there is none).
     progress_card: bool = False
-    # A decision reply's answer (ADR 0299): its text names only the decision
-    # reference, so a public thread shows it as it is.
+    # The answer to a decision reply (ADR 0299) or to a reply to the run's
+    # questions (ADR 0304). The API answered it instead of steering, and its text
+    # carries nothing a public thread may not show, so it is shown as it is.
     decision: bool = False
 
     @property
     def admitted(self) -> bool:
         """Whether the decision queued (or had already queued) the request."""
-        return self.outcome in {ADMITTED, "queued", "applied"} or self.delivered
+        return (
+            self.outcome in {ADMITTED, "queued", "applied", ANSWER_RECEIVED} or self.delivered
+        )
 
 
 @dataclass(frozen=True)
@@ -388,6 +394,95 @@ def render_decision_reply(
     else:
         headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
     return "\n".join([headline, _detail(outcome, reason)])
+
+
+# A reply to the run's questions (ADR 0304 decision 3). The API answers it before,
+# and instead of, steering.
+ANSWER_RECEIVED: Final = "answer_received"
+ANSWER_REFUSED: Final = "answer_refused"
+ANSWER_OUTCOMES: Final = frozenset({ANSWER_RECEIVED, ANSWER_REFUSED})
+_ANSWER_ON_TICKET: Final = "Please answer on the ticket"
+_ANSWER_LINK_FIRST: Final = (
+    "Please answer on the ticket, or ask your Curie administrator to link your GitHub account"
+)
+# Why a reply was not used as an answer, and what to do. Nothing started in any
+# of them, and the questions still wait, except where the text says otherwise.
+_ANSWER_REFUSALS: Final = {
+    "sender_unverified": (
+        "Your Slack account isn't linked in Curie, so this answer wasn't used.",
+        _ANSWER_LINK_FIRST,
+    ),
+    "code_host_identity_missing": (
+        "Your Slack account isn't linked to a GitHub account, so this answer wasn't used.",
+        _ANSWER_LINK_FIRST,
+    ),
+    "code_host_identity_ambiguous": (
+        "Your Slack account is linked to more than one GitHub account, so this answer wasn't "
+        "used.",
+        _ANSWER_ON_TICKET,
+    ),
+    "answer_not_authorized": (
+        "This answer wasn't used, because your GitHub account doesn't have write access to the "
+        "repository.",
+        "Please ask someone with write access to answer here or on the ticket",
+    ),
+    "ticket_only": (
+        "Questions on this ticket can't be answered in Slack.",
+        _ANSWER_ON_TICKET,
+    ),
+    "empty": (
+        "This message has no answer in it.",
+        "Please mention this app again with your answer in the same message, or answer on the "
+        "ticket",
+    ),
+    "too_long": (
+        "This answer is too long to copy to the ticket, so it wasn't used.",
+        _ANSWER_ON_TICKET,
+    ),
+    "not_copied": (
+        "The answer couldn't be copied to the ticket, so the run hasn't started again.",
+        _ANSWER_ON_TICKET,
+    ),
+    "not_started": (
+        "The answer is on the ticket, but the run couldn't start again.",
+        "Please add a comment on the ticket to start it",
+    ),
+    "authority_changed": (
+        "The answer is on the ticket, but your access or the ticket changed while it was being "
+        "recorded, so the run hasn't started again.",
+        "Please see the ticket, or ask someone with write access to answer there",
+    ),
+    "not_waiting": (
+        "This run is no longer waiting for an answer, so nothing new was started.",
+        "Please see the ticket for its current state",
+    ),
+    "ticket_closed": (
+        "This ticket is closed, so an answer starts nothing.",
+        "Please reopen it first if the work should continue",
+    ),
+    "trigger_label_absent": (
+        "The factory label was removed from this ticket, so an answer starts nothing.",
+        "Please add the label again if the work should continue",
+    ),
+}
+_ANSWER_REFUSAL_DEFAULT: Final = (_HEADLINES[ANSWER_REFUSED], _ANSWER_ON_TICKET)
+
+
+def render_answer_reply(
+    outcome: str, *, reason: str | None, replayed: bool, ticket_url: str | None
+) -> str:
+    """The notice for one reply to the run's questions, with nothing the person wrote.
+
+    ``ticket_url`` is None in a public thread, whose notices carry no link
+    (ADR 0291); its root message names the ticket.
+    """
+
+    if outcome == ANSWER_RECEIVED:
+        if replayed:
+            return "This answer was already received. Nothing new was started."
+        return _HEADLINES[ANSWER_RECEIVED]
+    state, ask = _ANSWER_REFUSALS.get(reason or "", _ANSWER_REFUSAL_DEFAULT)
+    return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
 
 
 def render_kickoff_reply(outcome: str, *, reason: str | None = None) -> str:
@@ -608,7 +703,7 @@ class FactorySteeringClient:
             status = "received"
             body = "Received."
         elif answer.decision:
-            # A decision answer's text names only its reference: public-safe.
+            # A decision's or an answer's own text, which is public-safe.
             status = answer.outcome
             body = answer.text
         else:
@@ -721,6 +816,22 @@ class FactorySteeringClient:
                 outcome=outcome,
                 text=render_decision_reply(
                     outcome, reference=reference, current=current, reason=reason
+                ),
+                decision=True,
+            )
+        if outcome in ANSWER_OUTCOMES:
+            # A reply to the run's questions: answered instead of steering.
+            logger.info(
+                "factory answer reply %s outcome=%s reason=%s", qevent.event_id, outcome, reason
+            )
+            try:
+                ticket_url = None if public else _optional_text(body, "ticket_url")
+            except SteeringUnavailable as exc:
+                raise SteeringUnavailable(str(exc), pending_text=UNCONFIRMED_TEXT) from exc
+            return SteeringReply(
+                outcome=outcome,
+                text=render_answer_reply(
+                    outcome, reason=reason, replayed=replayed, ticket_url=ticket_url
                 ),
                 decision=True,
             )

@@ -137,6 +137,8 @@ class CardRequest:
     # The work item was cancelled after a questions run. The card then stops
     # instead of saying the run is waiting on an answer.
     work_item_cancelled: bool = False
+    # Whether this thread takes the answers too, and not only the ticket.
+    answer_here: bool = False
 
 
 def _view(request: CardRequest) -> PhaseView | None:
@@ -297,7 +299,10 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
             label = f"View issue {subject.issue_label}"
             links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
     elif state == "waiting on answers":
-        body.extend(["", ":question: *Waiting on answers.* Reply on the ticket to continue."])
+        where = "Reply on the ticket to continue."
+        if request.answer_here:
+            where = f"{where} {_ANSWER_HERE}"
+        body.extend(["", f":question: *Waiting on answers.* {where}"])
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"
@@ -325,6 +330,14 @@ def starting_text(subject: CardSubject) -> str:
 
     title = escaped(subject.issue_title, limit=_TITLE_MAX) if subject.issue_title else ""
     return f"Factory run starting: {escaped(subject.issue_label)} {title}".strip()
+
+
+# How to answer in the thread. It says that the reply leaves Slack, since the
+# ticket can have other readers than the channel.
+_ANSWER_HERE: Final = (
+    "You can also answer here: mention this app in a reply with your answer. "
+    "It will be copied to the ticket."
+)
 
 
 def _ask(line: str, url: str) -> str:
@@ -383,12 +396,17 @@ def public_stop_text(
     return _stop_notice(str(cause or ""), where=where, issue_url=issue_url, pull_url=pull_url)
 
 
-def question_text(user: str | None, issue_url: str = "") -> str:
-    """The one notify reply for a request that asked questions on its ticket."""
+def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = False) -> str:
+    """The one notify reply for a request that asked questions on its ticket.
+
+    ``answer_here`` adds how to answer in the thread, only where that works.
+    """
 
     who = mention(user)
     ask = _ask("Please answer it there, and the work will continue", issue_url)
     notice = f"There's a question for you on this ticket.\n{ask}"
+    if answer_here:
+        notice = f"{notice}\n{_ANSWER_HERE}"
     return f"{who} {notice}" if who else notice
 
 
@@ -467,6 +485,7 @@ def render_public_card(
     *,
     terminal_cause: str | None,
     work_item_cancelled: bool,
+    answer_here: bool = False,
 ) -> CardRender:
     state = (
         _completed_state(terminal_cause, work_item_cancelled)
@@ -478,6 +497,8 @@ def render_public_card(
     lines = [f"In progress: {doing}." if working else _PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
+    if state == "waiting on answers" and answer_here:
+        lines.append(_ANSWER_HERE)
     if publication:
         lines.append(publication)
     message = OutboundMessage(version=MESSAGE_VERSION, text="\n".join(lines))
