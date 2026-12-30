@@ -28,14 +28,16 @@ from curie_channel_gateway.reply_errors import (
 from .approval_cards import ApprovalCardRef, ApprovalCardStore
 from .approvals import decided_field
 from .publication_k8s import (
-    HeaderForm,
     PublicationJobSettings,
+    build_publication_resources,
+)
+from .publication_spec import (
+    HeaderForm,
     PublicationPayload,
     PublicationResourceError,
     PublicationResourceNames,
     PublicationScriptMismatch,
     PublicationTransport,
-    build_publication_resources,
     clean_origin,
     deterministic_publication_branch,
     marker_adopted_revision,

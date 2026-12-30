@@ -10,13 +10,6 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .publication_k8s import (
-    HEADER_FORMS,
-    HeaderForm,
-    clean_origin,
-    valid_base_branch,
-    valid_repository_path,
-)
 from .publication_loop import (
     PublicationBranchHead,
     PublicationCredential,
@@ -28,6 +21,13 @@ from .publication_loop import (
     PublicationRemoteTerminalError,
     PublicationRevisionCommit,
     PublicationTranscriptPermanentError,
+)
+from .publication_spec import (
+    HEADER_FORMS,
+    HeaderForm,
+    clean_origin,
+    valid_base_branch,
+    valid_repository_path,
 )
 
 
