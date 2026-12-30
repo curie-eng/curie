@@ -1,10 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- Draft pull request body, verification part: the draft says `python -m pytest tests/db/test_summary.py` passed 2 tests "against a local Postgres in the sandbox" and that "a failing run on the base was observed too." Neither happened. The startup line is `database: unavailable (no Postgres)`, and the table marks both rows pending in CI. Replace the draft with the section 3 delegated text: name the required check "Database tests" (covers AC1 and AC2), state that in-sandbox verification was unavailable and CI is pending, state that red-on-base was not observed in the sandbox, and give the red-on-base procedure with base commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f, the changed non-test file `widgets/orders.py` restored with `git checkout 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f -- widgets/orders.py`, Postgres started, and the recorded command run.
-
+- Draft PR body, verification part, first bullet for `tests/db/test_summary.py`: "2 passed against a local Postgres in the sandbox" is false. Those tests did not run. The sandbox has no Postgres (startup line in `.curie/verification.json`: "database: unavailable (no Postgres)"). Replace it with: not run in the sandbox; delegated to the required check "Database tests" (check "database", paths `widgets/**` and `tests/db/**`, from `.curie/verification.json`); in-sandbox verification unavailable; CI pending.
+- Draft PR body, same section: "A failing run on the base was observed too" is false. No red-on-base run happened in the sandbox. Replace it with: red-on-base not observed in the sandbox. Give the red-on-base procedure with base commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f, changed files `widgets/orders.py`, and the test file kept, as section 3 of the verification contract requires.
 OPEN QUESTIONS:
 - none
-
 VERIFICATION:
 - AC1: delegated Database tests
 - AC2: delegated Database tests

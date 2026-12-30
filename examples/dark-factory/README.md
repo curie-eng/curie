@@ -52,12 +52,18 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    catches a missing or persistently changed patch at verdict time but does
    not defeat a transient replace and restore, or forged gate state.
 9. `publish`: publish one pull request, or end with `Could not complete:` and
-   the reason. The body carries the diff reviewer's grade under
-   `## Merge risk`: `low`, `medium` or `high`, with the reason. It is advice
-   for the person who merges and gates nothing. When the change is visible on a
-   web page the repository can serve in the sandbox, the run also leaves
-   screenshots from before and after it, and the platform posts them in one
-   comment on the pull request (GitHub only). See
+   the reason. The body follows
+   [`references/pull-request-text.md`](skills/implement-issue/references/pull-request-text.md):
+   a short summary in everyday words, what changed, how it was built with
+   pictures that fit the kind of change, what was tested and what to know before
+   the merge. The full record sits in a closed `Technical details` section below.
+   The diff reviewer compares the draft text and pictures with the code first.
+   The reviewer also grades the risk as `low`, `medium` or `high`, with the
+   reason. The grade is in the visible text, and the exact line is under
+   `## Merge risk`. It is advice for the person who merges and gates nothing.
+   When the change is visible on a web page the repository can serve in the
+   sandbox, the run also leaves screenshots from before and after it, and the
+   platform posts them in one comment on the pull request (GitHub only). See
    [`references/ui-evidence.md`](skills/implement-issue/references/ui-evidence.md).
    A missing screenshot never holds up the pull request.
 10. `wait_ci`: the pull request's checks run and the platform waits on them
@@ -192,7 +198,11 @@ procedure without its cleanup step, the reviewer writes `Fix before publishing:`
 and the approval message tells the agent to correct it first. The contract still
 requires that text; the hook does not check the correction. A false or unproven
 claim that could mislead the person who merges, such as a check reported as
-passed that did not run, still blocks.
+passed that did not run, still blocks. The plain text at the top of the body, from
+`## In short` to `## Before you merge`, is the exception in every round: the
+reviewer writes a `TEXT:` note and the agent corrects it before it publishes. The
+hook refuses a second review of an unchanged checkout, so sending back only that
+text would stop the run.
 
 ### A draft after the last review
 
