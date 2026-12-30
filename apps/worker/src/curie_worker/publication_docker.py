@@ -24,6 +24,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import posixpath
 import re
 import subprocess
 import tarfile
@@ -34,6 +35,7 @@ from urllib.parse import urlsplit
 
 from .publication_loop import PublicationJobObservation
 from .publication_spec import (
+    _CA_BUNDLE_ENV,
     _CONFLICT_PREPARE_SCRIPT,
     _CONFLICT_PUBLISH_SCRIPT,
     _HEADER_FORM_ENV,
@@ -62,15 +64,25 @@ LABEL_JOB = "curie.publication.job"
 LABEL_ORIGIN = "curie.publication.origin"
 LABEL_HEADER_FORM = "curie.publication.header_form"
 LABEL_SCRIPT_SHA256 = "curie.publication.script_sha256"
+LABEL_CA_BUNDLE_REF = "curie.publication.ca_bundle_ref"
+LABEL_CA_BUNDLE_SHA256 = "curie.publication.ca_bundle_sha256"
 
 RUNNER_UID = 1000
 RUNNER_GID = 1000
+
+_CA_BUNDLE_FILE = "code-host-ca.pem"
+_CA_BUNDLE_CONTAINER_PATH = f"/publication/{_CA_BUNDLE_FILE}"
+_CA_BUNDLE_MAX_BYTES = 950_000
 
 _OPTIONAL_ENV_KEYS = (
     "EXPECTED_MERGE_SHA",
     "PUBLICATION_MODE",
     "LINEAGE_BASE_SHA",
     "ADOPTABLE_REVISION_IDS",
+    _CA_BUNDLE_ENV,
+    "GIT_SSL_CAINFO",
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
 )
 
 _VOLUME_SEED_SCRIPT = (
@@ -157,6 +169,7 @@ class DockerPublicationSettings:
     git_user_name: str
     git_user_email: str
     git_timeout_seconds: int = 60
+    ca_bundle_path: str = ""
     network: str | None = None
     memory_limit: str = "1g"
     pids_limit: int = 256
@@ -175,6 +188,8 @@ class DockerPublicationResources:
     credential: str
     env: dict[str, str]
     transport: PublicationTransport
+    ca_bundle_pem: bytes | None = None
+    ca_bundle_sha256: str | None = None
     network: str | None = None
     memory_limit: str = "1g"
     pids_limit: int = 256
@@ -186,10 +201,6 @@ def _check_transport(payload: PublicationPayload) -> None:
         raise PublicationResourceError("publication code host origin is not clean HTTPS")
     if transport.header_form not in HEADER_FORMS:
         raise PublicationResourceError("publication credential header form is unknown")
-    if transport.ca_bundle_ref is not None:
-        raise PublicationResourceError(
-            "custom code host CA bundles are not supported by local DockerPublicationCluster"
-        )
     if not valid_repository_path(payload.repo_full_name):
         raise PublicationResourceError("publication repository path is invalid")
     parsed_clone = urlsplit(payload.clean_clone_url)
@@ -201,6 +212,46 @@ def _check_transport(payload: PublicationPayload) -> None:
         raise PublicationResourceError(
             "publication clone URL does not match the requested repository"
         )
+    ref = transport.ca_bundle_ref
+    if ref is not None:
+        directory, filename = posixpath.split(posixpath.normpath(ref))
+        if (
+            not ref.startswith("/")
+            or posixpath.normpath(ref) != ref
+            or not filename
+            or directory in {"", "/"}
+            or directory.startswith(("/publication", "/credentials", "/work", "/tmp"))
+        ):
+            raise PublicationResourceError(
+                "publication CA bundle reference is not a mountable path"
+            )
+
+
+def _read_ca_bundle(settings: DockerPublicationSettings) -> bytes:
+    """Read the worker's configured code-host CA PEM for seeding into the pub volume."""
+
+    if not settings.ca_bundle_path:
+        raise PublicationResourceError(
+            "the credential names a code host CA bundle but the worker has no "
+            "codeHostTrust bundle configured for DockerPublicationCluster"
+        )
+    try:
+        with open(settings.ca_bundle_path, encoding="utf-8") as handle:
+            pem = handle.read(_CA_BUNDLE_MAX_BYTES + 1)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PublicationResourceError(
+            f"the worker's code host CA bundle at {settings.ca_bundle_path} is unreadable"
+        ) from exc
+    if len(pem.encode("utf-8")) > _CA_BUNDLE_MAX_BYTES:
+        raise PublicationResourceError(
+            f"the worker's code host CA bundle at {settings.ca_bundle_path} exceeds size limit"
+        )
+    if "-----BEGIN CERTIFICATE-----" not in pem:
+        raise PublicationResourceError(
+            f"the worker's code host CA bundle at {settings.ca_bundle_path} holds no "
+            "PEM certificate"
+        )
+    return pem.encode("utf-8")
 
 
 def build_docker_publication_resources(
@@ -271,6 +322,19 @@ def build_docker_publication_resources(
             str(rev_id) for rev_id in payload.adoptable_revision_ids
         )
 
+    ca_bundle_pem: bytes | None = None
+    ca_bundle_sha256: str | None = None
+    if payload.transport.ca_bundle_ref is not None:
+        ca_bundle_pem = _read_ca_bundle(settings)
+        ca_bundle_sha256 = hashlib.sha256(ca_bundle_pem).hexdigest()
+        for trust_key in (
+            _CA_BUNDLE_ENV,
+            "GIT_SSL_CAINFO",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+        ):
+            env[trust_key] = _CA_BUNDLE_CONTAINER_PATH
+
     return DockerPublicationResources(
         names=names,
         container_name=names.job,
@@ -283,6 +347,8 @@ def build_docker_publication_resources(
         credential=credential,
         env=env,
         transport=payload.transport,
+        ca_bundle_pem=ca_bundle_pem,
+        ca_bundle_sha256=ca_bundle_sha256,
         network=settings.network,
         memory_limit=settings.memory_limit,
         pids_limit=settings.pids_limit,
@@ -304,6 +370,7 @@ def _container_transport(inspect_obj: Mapping[str, Any]) -> PublicationTransport
     labels = (inspect_obj.get("Config") or {}).get("Labels") or {}
     origin = labels.get(LABEL_ORIGIN)
     header_form = labels.get(LABEL_HEADER_FORM)
+    ca_bundle_ref = labels.get(LABEL_CA_BUNDLE_REF)
     if (
         isinstance(origin, str)
         and clean_origin(origin)
@@ -311,7 +378,14 @@ def _container_transport(inspect_obj: Mapping[str, Any]) -> PublicationTransport
         and header_form in HEADER_FORMS
     ):
         typed_form: HeaderForm = header_form  # type: ignore[assignment]
-        return PublicationTransport(origin=origin, header_form=typed_form)
+        parsed_ca_ref = (
+            ca_bundle_ref if isinstance(ca_bundle_ref, str) and ca_bundle_ref else None
+        )
+        return PublicationTransport(
+            origin=origin,
+            header_form=typed_form,
+            ca_bundle_ref=parsed_ca_ref,
+        )
     return None
 
 
@@ -453,6 +527,10 @@ class DockerPublicationCluster:
             raise PublicationResourceError("publication container origin label mismatch")
         if labels.get(LABEL_HEADER_FORM) != resources.transport.header_form:
             raise PublicationResourceError("publication container header form label mismatch")
+        if labels.get(LABEL_CA_BUNDLE_REF) != resources.transport.ca_bundle_ref:
+            raise PublicationResourceError("publication container CA bundle ref label mismatch")
+        if labels.get(LABEL_CA_BUNDLE_SHA256) != resources.ca_bundle_sha256:
+            raise PublicationResourceError("publication container CA bundle digest mismatch")
 
         observed_env = _container_env(inspected)
         for key, expected_val in resources.env.items():
@@ -481,14 +559,17 @@ class DockerPublicationCluster:
 
         created_container = False
         try:
+            pub_entries: list[tuple[str, bytes, int]] = [
+                ("publish.sh", resources.script.encode("utf-8"), 0o700),
+                ("changes.patch", resources.patch, 0o600),
+            ]
+            if resources.ca_bundle_pem is not None:
+                pub_entries.append((_CA_BUNDLE_FILE, resources.ca_bundle_pem, 0o600))
             self._seed_volume(
                 resources.pub_volume,
                 resources.container_name,
                 resources.image,
-                [
-                    ("publish.sh", resources.script.encode("utf-8"), 0o700),
-                    ("changes.patch", resources.patch, 0o600),
-                ],
+                pub_entries,
             )
             self._seed_volume(
                 resources.cred_volume,
@@ -527,8 +608,14 @@ class DockerPublicationCluster:
                 "--tmpfs",
                 f"/work:rw,noexec,nosuid,size=2g,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700",
                 "--tmpfs",
-                f"/tmp:rw,nosuid,size=16m,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700",
+                f"/tmp:rw,exec,nosuid,size=16m,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700",
             ]
+            if resources.transport.ca_bundle_ref is not None:
+                args.extend(
+                    ["--label", f"{LABEL_CA_BUNDLE_REF}={resources.transport.ca_bundle_ref}"]
+                )
+            if resources.ca_bundle_sha256 is not None:
+                args.extend(["--label", f"{LABEL_CA_BUNDLE_SHA256}={resources.ca_bundle_sha256}"])
             if resources.network:
                 args.extend(["--network", resources.network])
             for key, value in resources.env.items():
@@ -658,6 +745,16 @@ class DockerPublicationCluster:
 
     def cleanup_credentials(self, names: PublicationResourceNames) -> None:
         cred_volume = _cred_volume_name(names.job)
+        # Skip wiping if the volume is already gone so `docker run --mount`
+        # does not auto-create an empty phantom volume only to delete it.
+        inspected = self._run_docker(["volume", "inspect", cred_volume])
+        if inspected.returncode != 0:
+            if _is_not_found(inspected):
+                return
+            raise PublicationResourceError(
+                f"docker volume inspect failed for {cred_volume}: "
+                f"{_redact(_decode(inspected.stderr).strip())}"
+            )
         # First unlink the secret file inside the volume so credentials are
         # immediately gone even while an exited container still references the
         # volume (Docker refuses `volume rm` while any container mounts it).

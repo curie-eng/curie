@@ -12,9 +12,10 @@ Tests in this module:
    and idempotent adoption on repeat ``apply``.
 
 2. ``test_build_resources_rejects_bad_inputs_and_custom_ca_bundle`` —
-   Verifies fail-closed validation for non-HTTPS origins, unsupported custom
-   ``ca_bundle_ref``, empty/oversized patches, malformed credentials, invalid
-   branches, and clone URLs carrying embedded userinfo.
+   Verifies fail-closed validation for non-HTTPS origins, missing or invalid
+   custom ``ca_bundle_ref`` / ``ca_bundle_path``, empty/oversized patches,
+   malformed credentials, invalid branches, and clone URLs carrying embedded
+   userinfo.
 
 3. ``test_apply_cleans_up_on_start_failure_and_adopts_on_create_conflict`` —
    Verifies that a failed ``docker start`` cleans up the container and both
@@ -53,6 +54,13 @@ Tests in this module:
    missing container ``Id``, wrong resource types in ``apply`` /
    ``validate_existing``, missing container in ``validate_existing``,
    ``build_resources`` without settings, and ``_MAX_JOB_ERROR`` log truncation.
+
+10. ``test_custom_ca_bundle_seeds_pem_sets_trust_env_and_roundtrips_transport`` —
+    Verifies that configuring ``ca_bundle_path`` alongside ``ca_bundle_ref``
+    seeds ``code-host-ca.pem`` into the publication volume with UID/GID
+    1000:1000 and mode 0600, exports all four TLS trust env vars, pins the
+    CA labels on the container, and round-trips ``ca_bundle_ref`` in
+    ``observe()``.
 """
 
 from __future__ import annotations
@@ -63,10 +71,13 @@ import subprocess
 import tarfile
 import uuid
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Any
 
 import pytest
 from curie_worker.publication_docker import (
+    LABEL_CA_BUNDLE_REF,
+    LABEL_CA_BUNDLE_SHA256,
     LABEL_HEADER_FORM,
     LABEL_JOB,
     LABEL_ORIGIN,
@@ -149,6 +160,14 @@ class FakeDocker:
         sub = cmd[0]
         if sub == "volume":
             action = cmd[1]
+            if action == "inspect":
+                vol = cmd[-1]
+                if vol not in self.volumes:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, b"", f"Error: No such volume: {vol}\n".encode()
+                    )
+                payload = json.dumps([{"Name": vol}]).encode()
+                return subprocess.CompletedProcess(cmd, 0, payload, b"")
             if action == "create":
                 vol = cmd[-1]
                 self.volumes.setdefault(vol, {})
@@ -286,7 +305,8 @@ def test_apply_seeds_uid1000_volumes_hardens_container_and_hides_secrets() -> No
     assert f"type=volume,src={resources.cred_volume},dst=/credentials,readonly" in create_call
     work_tmpfs = f"/work:rw,noexec,nosuid,size=2g,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700"
     assert work_tmpfs in create_call
-    assert f"/tmp:rw,nosuid,size=16m,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700" in create_call
+    tmp_tmpfs = f"/tmp:rw,exec,nosuid,size=16m,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700"
+    assert tmp_tmpfs in create_call
 
     # Idempotent adoption on second apply.
     cluster.apply(resources)
@@ -302,11 +322,21 @@ def test_build_resources_rejects_bad_inputs_and_custom_ca_bundle() -> None:
             settings,
             credential=FAKE_CRED,
         )
-    with pytest.raises(PublicationResourceError, match="CA bundles are not supported"):
+    with pytest.raises(PublicationResourceError, match="no codeHostTrust bundle configured"):
         build_docker_publication_resources(
             _payload(
                 transport=PublicationTransport(
                     ORIGIN, "authorization_basic", ca_bundle_ref="/etc/ssl/custom.pem"
+                )
+            ),
+            settings,
+            credential=FAKE_CRED,
+        )
+    with pytest.raises(PublicationResourceError, match="not a mountable path"):
+        build_docker_publication_resources(
+            _payload(
+                transport=PublicationTransport(
+                    ORIGIN, "authorization_basic", ca_bundle_ref="/publication/escape.pem"
                 )
             ),
             settings,
@@ -474,8 +504,10 @@ def test_rejected_job_quiescent_and_volume_cleanup() -> None:
     assert resources.cred_volume not in docker.volumes
     assert resources.pub_volume not in docker.volumes
 
-    # Cleanup is idempotent when already gone.
+    # Cleanup is idempotent when already gone and spawns no wipe container.
+    runs_before = sum(1 for c in docker.calls if c[0] == "run")
     cluster.cleanup_credentials(names)
+    assert sum(1 for c in docker.calls if c[0] == "run") == runs_before
     cluster.cleanup_terminal(names)
 
 
@@ -617,3 +649,52 @@ def test_daemon_and_caller_error_paths_fail_closed() -> None:
     assert obs.error is not None
     assert len(obs.error) <= _MAX_JOB_ERROR
     assert " ... " in obs.error
+
+
+def test_custom_ca_bundle_seeds_pem_sets_trust_env_and_roundtrips_transport(
+    tmp_path: Path,
+) -> None:
+    """Seed custom CA PEM into pub volume, set trust env/labels, and round-trip transport."""
+    ca_file = tmp_path / "ca.pem"
+    pem_text = "-----BEGIN CERTIFICATE-----\nMIIBFAKE\n-----END CERTIFICATE-----\n"
+    ca_file.write_text(pem_text, encoding="utf-8")
+
+    ca_ref = "/etc/curie/code-host-trust/ca.crt"
+    docker = FakeDocker()
+    settings = _settings(ca_bundle_path=str(ca_file))
+    cluster = DockerPublicationCluster(settings, docker=docker)
+    payload = _payload(
+        transport=PublicationTransport(
+            origin=ORIGIN,
+            header_form="authorization_basic",
+            ca_bundle_ref=ca_ref,
+        )
+    )
+    resources = cluster.build_resources(payload, credential=FAKE_CRED)
+
+    cluster.apply(resources)
+
+    ca_data, ca_mode, ca_uid, ca_gid = docker.volumes[resources.pub_volume]["code-host-ca.pem"]
+    assert ca_data.decode() == pem_text
+    assert (ca_mode, ca_uid, ca_gid) == (0o600, RUNNER_UID, RUNNER_GID)
+
+    for key in ("CURIE_REPO_CA_BUNDLE", "GIT_SSL_CAINFO", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        assert resources.env[key] == "/publication/code-host-ca.pem"
+
+    labels = docker.containers[resources.container_name]["Config"]["Labels"]
+    assert labels[LABEL_CA_BUNDLE_REF] == ca_ref
+    assert labels[LABEL_CA_BUNDLE_SHA256] == resources.ca_bundle_sha256
+
+    cluster.validate_existing(resources)
+
+    obs = cluster.observe(resources.container_name)
+    assert obs.transport == PublicationTransport(
+        origin=ORIGIN,
+        header_form="authorization_basic",
+        ca_bundle_ref=ca_ref,
+    )
+
+    # Tampered CA digest fails adoption.
+    labels[LABEL_CA_BUNDLE_SHA256] = "0" * 64
+    with pytest.raises(PublicationResourceError, match="CA bundle digest mismatch"):
+        cluster.validate_existing(resources)
