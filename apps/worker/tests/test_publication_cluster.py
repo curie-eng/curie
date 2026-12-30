@@ -693,6 +693,11 @@ class _NoBranchCodeHost:
     async def update_pull_request_metadata(self, publication_id: uuid.UUID) -> PublicationPullState:
         raise AssertionError("a patch publication never takes the metadata-only path")
 
+    async def refresh_pull_request_text(
+        self, publication_id: uuid.UUID, *, expected_head_sha: str
+    ) -> PublicationPullState:
+        raise AssertionError("a failed Job never reaches the text refresh path")
+
 
 @requires_cluster
 async def test_real_git_failure_is_terminalized_once_without_spending_retry() -> None:

@@ -168,6 +168,75 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class TextRefresh:
+    """The pull request after a text refresh and the digests now remembered."""
+
+    pull: PullRequest
+    published_title_sha256: str | None
+    published_body_sha256: str | None
+
+
+async def refresh_text(
+    code_host: CodeHost,
+    pull_request: PullRequestRef,
+    contract: PullRequestContract,
+    *,
+    expected_head_sha: str,
+    published_title_sha256: str | None,
+    published_body_sha256: str | None,
+) -> TextRefresh:
+    """Replace the stored pull request's title and body with ``contract``'s.
+
+    Reads the pull request first and does nothing unless it is open, on the
+    contract's branch and base, and at ``expected_head_sha``. Title and body
+    are handled separately: a part that already matches is left alone, a part
+    whose digest equals the remembered published digest is replaced, and
+    anything else (including an unremembered part) is left as a person may
+    have edited it. One update carries only the parts to replace, and none is
+    sent when there is nothing to replace. A replaced part advances its
+    remembered digest only when the update's answer confirms the new text.
+    """
+
+    current = await code_host.read_pull_request(pull_request)
+    unchanged = TextRefresh(current, published_title_sha256, published_body_sha256)
+    if (
+        current.state is not PullRequestState.OPEN
+        or current.head_ref != contract.branch
+        or current.base_ref != contract.base
+        or current.head_sha != expected_head_sha
+    ):
+        return unchanged
+    title: str | None = None
+    body: str | None = None
+    if (
+        current.title != contract.title
+        and published_title_sha256 is not None
+        and _sha256(current.title) == published_title_sha256
+    ):
+        title = contract.title
+    if (
+        current.body != contract.body
+        and published_body_sha256 is not None
+        and _sha256(current.body) == published_body_sha256
+    ):
+        body = contract.body
+    if title is None and body is None:
+        return unchanged
+    updated = await code_host.update_pull_request(pull_request, title=title, body=body)
+    title_sha = (
+        _sha256(contract.title)
+        if title is not None and updated.title == contract.title
+        else published_title_sha256
+    )
+    body_sha = (
+        _sha256(contract.body)
+        if body is not None and updated.body == contract.body
+        else published_body_sha256
+    )
+    return TextRefresh(updated, title_sha, body_sha)
+
+
 async def update_metadata(
     code_host: CodeHost,
     pull_request: PullRequestRef,

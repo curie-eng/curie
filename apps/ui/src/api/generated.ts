@@ -4966,6 +4966,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/internal/publications/{publication_id}/pull-request/text": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Publication Pull Request Text
+         * @description Replace the stored pull request's text with the publication's new text.
+         *
+         *     The worker calls this after pushing a later commit, before it records the
+         *     publication as published. Only an active publication with a patch, on an
+         *     open lineage that already has a stored pull request, is accepted.
+         */
+        post: operations["refresh_publication_pull_request_text_v1_internal_publications__publication_id__pull_request_text_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/internal/publications/{publication_id}/revision-commit": {
         parameters: {
             query?: never;
@@ -13390,6 +13414,14 @@ export interface components {
              * Format: uuid
              */
             revision_id: string;
+        };
+        /**
+         * PublicationTextRefresh
+         * @description Ask the API to refresh a stored pull request's text to the publication's.
+         */
+        PublicationTextRefresh: {
+            /** Expected Head Sha */
+            expected_head_sha: string;
         };
         /**
          * QuestionsOut
@@ -27653,6 +27685,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicationPullRequestOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_publication_pull_request_text_v1_internal_publications__publication_id__pull_request_text_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                publication_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublicationTextRefresh"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

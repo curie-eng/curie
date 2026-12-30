@@ -551,6 +551,7 @@ _HTTP_OPERATIONS = [
     "/v1/internal/publications/{publication_id}/credential",
     "/v1/internal/publications/{publication_id}/pull-request",
     "/v1/internal/publications/{publication_id}/pull-request/metadata",
+    "/v1/internal/publications/{publication_id}/pull-request/text",
     "/v1/internal/publications/{publication_id}/branch-head",
     "/v1/internal/publications/{publication_id}/revision-commit",
     "/v1/internal/publications/{publication_id}/ui-evidence",
