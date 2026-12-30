@@ -56,12 +56,13 @@ more facts matter.
 
 - The dispatcher asks admission, then enqueues on its own. Its cache fence
   still uses a fresh answer when the generation changed during the request
-  (`apps/dispatcher/src/curie_dispatcher/admission.py`), so a policy change can
-  commit between decision and enqueue.
+  (`packages/channel-gateway/src/curie_channel_gateway/slack/admission.py`), so a
+  policy change can commit between decision and enqueue.
 - Admission already writes refusal audits and account connect tokens
   (`apps/api/src/curie_api/routers/channels.py`).
 - Slack evidence, including `is_ext_shared_channel`, is built only for events
-  that name a `user` (`apps/dispatcher/src/curie_dispatcher/identity.py`). A
+  that name a `user`
+  (`packages/channel-gateway/src/curie_channel_gateway/slack/identity.py`). A
   bot event may or may not name a bot user beside its `bot_id`, so the evidence
   alone cannot tell a human from a bot, and the `bot_id` reaches admission only
   mixed into the caller ids.
@@ -328,9 +329,9 @@ These are realizing paths for after acceptance, not work this Draft starts.
    followed bindings in `apps/api/src/curie_api/deploy_notice.py`; declared
    create replacing a followed row in
    `apps/api/src/curie_api/crud/channels.py`.
-2. `apps/dispatcher`: skipping followed bindings in
-   `apps/dispatcher/src/curie_dispatcher/preflight.py`; the bot-authored marker
-   in `apps/dispatcher/src/curie_dispatcher/identity.py`; no Slack app manifest
+2. `packages/channel-gateway`: skipping followed bindings in
+   `packages/channel-gateway/src/curie_channel_gateway/slack/preflight.py`; the bot-authored marker
+   in `packages/channel-gateway/src/curie_channel_gateway/slack/identity.py`; no Slack app manifest
    change. Its separate admission call goes away with ADR 0246's migration, not
    this decision.
 3. `apps/worker`: no follow-specific change. ADR 0246 decision 4's current
