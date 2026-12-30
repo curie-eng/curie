@@ -9,8 +9,12 @@ Security boundaries:
   remains the sole substrate for production and multi-tenant deployments.
 - Reuses the exact push scripts, redaction helpers, marker contract, and
   validators from ``publication_spec.py``.
-- Mounts the patch and short-lived credential as read-only mode-``0600`` files;
-  neither value appears in container env, argv, labels, or logs.
+- Seeds per-publication Docker volumes (``<job>-pub`` and ``<job>-cred``) via
+  an in-memory tar stream piped over stdin to a ``--network none`` helper so
+  Docker-out-of-Docker works without host bind mounts and files are owned by
+  UID/GID ``1000:1000`` (matching ``curie-runner``) with mode ``0600``/``0700``.
+  Neither the patch nor the credential appears in container env, argv, labels,
+  or logs.
 - Uses deterministic container names and labels so a restarting worker adopts,
   validates, observes, and cleans up in-flight containers like Kubernetes Jobs.
 """
@@ -18,14 +22,13 @@ Security boundaries:
 from __future__ import annotations
 
 import hashlib
+import io
 import json
-import os
 import re
-import shutil
 import subprocess
+import tarfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -60,46 +63,92 @@ LABEL_ORIGIN = "curie.publication.origin"
 LABEL_HEADER_FORM = "curie.publication.header_form"
 LABEL_SCRIPT_SHA256 = "curie.publication.script_sha256"
 
-DockerCommand = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+RUNNER_UID = 1000
+RUNNER_GID = 1000
 
-_CHECKED_ENV_KEYS = (
-    "CLEAN_CLONE_URL",
-    _ORIGIN_ENV,
-    _HEADER_FORM_ENV,
-    "BASE_BRANCH",
-    "BASE_SHA",
-    "BRANCH",
-    "REVISION_ID",
-    "EXPECTED_PRIOR_HEAD",
-    "EXPECTED_REMOTE_HEAD",
+_OPTIONAL_ENV_KEYS = (
+    "EXPECTED_MERGE_SHA",
+    "PUBLICATION_MODE",
+    "LINEAGE_BASE_SHA",
+    "ADOPTABLE_REVISION_IDS",
 )
 
+_VOLUME_SEED_SCRIPT = (
+    "import os, sys, tarfile; "
+    "tarfile.open(fileobj=sys.stdin.buffer, mode='r|*').extractall("
+    "'/seed', filter='fully_trusted', numeric_owner=True); "
+    "os.chmod('/seed', 0o700); "
+    f"os.chown('/seed', {RUNNER_UID}, {RUNNER_GID})"
+)
 
-def _default_docker(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
+_VOLUME_WIPE_CRED_SCRIPT = (
+    "import os; "
+    "path = '/seed/credential'; "
+    "os.path.exists(path) and os.unlink(path)"
+)
+
+DockerCommand = Callable[[Sequence[str], bytes | None], subprocess.CompletedProcess[bytes]]
+
+
+def _default_docker(
+    args: Sequence[str], stdin_bytes: bytes | None = None
+) -> subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["docker", *args],
-        text=True,
+        input=stdin_bytes,
         capture_output=True,
         check=False,
     )
 
 
-def _is_not_found(proc: subprocess.CompletedProcess[str]) -> bool:
-    stderr = (proc.stderr or "").lower()
-    return "no such container" in stderr or "no such object" in stderr
+def _decode(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
 
 
-def _write_private(path: Path, data: bytes, mode: int) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+def _is_not_found(proc: subprocess.CompletedProcess[bytes]) -> bool:
+    stderr = _decode(proc.stderr).lower()
+    return (
+        "no such container" in stderr
+        or "no such object" in stderr
+        or "no such volume" in stderr
+    )
+
+
+def _is_volume_in_use(proc: subprocess.CompletedProcess[bytes]) -> bool:
+    stderr = _decode(proc.stderr).lower()
+    return "volume is in use" in stderr
+
+
+def _is_name_conflict(proc: subprocess.CompletedProcess[bytes]) -> bool:
+    stderr = _decode(proc.stderr).lower()
+    return "already in use" in stderr or "conflict" in stderr
+
+
+def _pub_volume_name(job_name: str) -> str:
+    return f"{job_name}-pub"
+
+
+def _cred_volume_name(job_name: str) -> str:
+    return f"{job_name}-cred"
+
+
+def _build_tar(entries: Sequence[tuple[str, bytes, int]]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as archive:
+        for name, content, mode in entries:
+            info = tarfile.TarInfo(name=name)
+            info.size = len(content)
+            info.mode = mode
+            info.uid = RUNNER_UID
+            info.gid = RUNNER_GID
+            info.uname = "runner"
+            info.gname = "runner"
+            archive.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
 
 
 @dataclass(frozen=True)
@@ -107,17 +156,19 @@ class DockerPublicationSettings:
     runner_image: str
     git_user_name: str
     git_user_email: str
-    staging_root: Path
     git_timeout_seconds: int = 60
     network: str | None = None
+    memory_limit: str = "1g"
+    pids_limit: int = 256
 
 
 @dataclass(frozen=True)
 class DockerPublicationResources:
     names: PublicationResourceNames
     container_name: str
+    pub_volume: str
+    cred_volume: str
     image: str
-    staging_dir: Path
     script: str
     script_sha256: str
     patch: bytes
@@ -125,6 +176,8 @@ class DockerPublicationResources:
     env: dict[str, str]
     transport: PublicationTransport
     network: str | None = None
+    memory_limit: str = "1g"
+    pids_limit: int = 256
 
 
 def _check_transport(payload: PublicationPayload) -> None:
@@ -133,6 +186,10 @@ def _check_transport(payload: PublicationPayload) -> None:
         raise PublicationResourceError("publication code host origin is not clean HTTPS")
     if transport.header_form not in HEADER_FORMS:
         raise PublicationResourceError("publication credential header form is unknown")
+    if transport.ca_bundle_ref is not None:
+        raise PublicationResourceError(
+            "custom code host CA bundles are not supported by local DockerPublicationCluster"
+        )
     if not valid_repository_path(payload.repo_full_name):
         raise PublicationResourceError("publication repository path is invalid")
     parsed_clone = urlsplit(payload.clean_clone_url)
@@ -214,12 +271,12 @@ def build_docker_publication_resources(
             str(rev_id) for rev_id in payload.adoptable_revision_ids
         )
 
-    staging_dir = settings.staging_root / names.job
     return DockerPublicationResources(
         names=names,
         container_name=names.job,
+        pub_volume=_pub_volume_name(names.job),
+        cred_volume=_cred_volume_name(names.job),
         image=settings.runner_image,
-        staging_dir=staging_dir,
         script=script,
         script_sha256=hashlib.sha256(script.encode("utf-8")).hexdigest(),
         patch=payload.patch,
@@ -227,6 +284,8 @@ def build_docker_publication_resources(
         env=env,
         transport=payload.transport,
         network=settings.network,
+        memory_limit=settings.memory_limit,
+        pids_limit=settings.pids_limit,
     )
 
 
@@ -261,23 +320,47 @@ class DockerPublicationCluster:
 
     def __init__(
         self,
-        staging_root: Path,
+        settings: DockerPublicationSettings | None = None,
         *,
         docker: DockerCommand | None = None,
     ) -> None:
-        self._staging_root = staging_root
+        self._settings = settings
         self._docker = docker or _default_docker
 
+    def build_resources(
+        self,
+        payload: PublicationPayload,
+        *,
+        credential: str,
+        prepare_merge: bool = False,
+    ) -> DockerPublicationResources:
+        if self._settings is None:
+            raise PublicationResourceError(
+                "DockerPublicationCluster requires DockerPublicationSettings to build resources"
+            )
+        return build_docker_publication_resources(
+            payload,
+            self._settings,
+            credential=credential,
+            prepare_merge=prepare_merge,
+        )
+
+    def _run_docker(
+        self, args: Sequence[str], *, stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        return self._docker(args, stdin_bytes)
+
     def _inspect(self, container_name: str) -> dict[str, Any] | None:
-        proc = self._docker(["inspect", container_name])
+        proc = self._run_docker(["inspect", container_name])
         if proc.returncode != 0:
             if _is_not_found(proc):
                 return None
             raise PublicationResourceError(
-                f"docker inspect failed for {container_name}: {_redact(proc.stderr.strip())}"
+                f"docker inspect failed for {container_name}: "
+                f"{_redact(_decode(proc.stderr).strip())}"
             )
         try:
-            items = json.loads(proc.stdout)
+            items = json.loads(_decode(proc.stdout))
         except json.JSONDecodeError as exc:
             raise PublicationResourceError(
                 f"docker inspect returned invalid JSON for {container_name}"
@@ -287,6 +370,64 @@ class DockerPublicationCluster:
                 f"docker inspect returned unexpected shape for {container_name}"
             )
         return items[0]
+
+    def _seed_volume(
+        self,
+        volume_name: str,
+        job_name: str,
+        image: str,
+        entries: Sequence[tuple[str, bytes, int]],
+    ) -> None:
+        created = self._run_docker(
+            ["volume", "create", "--label", f"{LABEL_JOB}={job_name}", volume_name]
+        )
+        if created.returncode != 0:
+            raise PublicationResourceError(
+                f"docker volume create failed for {volume_name}: "
+                f"{_redact(_decode(created.stderr).strip())}"
+            )
+        tar_bytes = _build_tar(entries)
+        seeded = self._run_docker(
+            [
+                "run",
+                "--rm",
+                "-i",
+                "--network",
+                "none",
+                "--user",
+                "0:0",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--cap-add",
+                "CHOWN",
+                "--cap-add",
+                "FOWNER",
+                "--security-opt",
+                "no-new-privileges",
+                "--mount",
+                f"type=volume,src={volume_name},dst=/seed,volume-nocopy",
+                "--entrypoint",
+                "python",
+                image,
+                "-c",
+                _VOLUME_SEED_SCRIPT,
+            ],
+            stdin_bytes=tar_bytes,
+        )
+        if seeded.returncode != 0:
+            raise PublicationResourceError(
+                f"docker volume seed failed for {volume_name}: "
+                f"{_redact(_decode(seeded.stderr).strip())}"
+            )
+
+    def _remove_volume(self, volume_name: str) -> None:
+        proc = self._run_docker(["volume", "rm", "-f", volume_name])
+        if proc.returncode != 0 and not _is_not_found(proc):
+            raise PublicationResourceError(
+                f"docker volume rm failed for {volume_name}: "
+                f"{_redact(_decode(proc.stderr).strip())}"
+            )
 
     def _validate_inspected(
         self,
@@ -314,10 +455,14 @@ class DockerPublicationCluster:
             raise PublicationResourceError("publication container header form label mismatch")
 
         observed_env = _container_env(inspected)
-        for key in _CHECKED_ENV_KEYS:
-            expected_val = resources.env.get(key, "")
-            if observed_env.get(key, "") != expected_val:
+        for key, expected_val in resources.env.items():
+            if observed_env.get(key) != expected_val:
                 raise PublicationResourceError(f"publication container env mismatch for {key}")
+        for key in _OPTIONAL_ENV_KEYS:
+            if key not in resources.env and key in observed_env:
+                raise PublicationResourceError(
+                    f"publication container has unexpected env key {key}"
+                )
 
         observed_script = labels.get(LABEL_SCRIPT_SHA256)
         if observed_script != resources.script_sha256:
@@ -334,54 +479,87 @@ class DockerPublicationCluster:
             self._validate_inspected(existing, resources)
             return
 
-        resources.staging_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(resources.staging_dir, 0o700)
-        pub_dir = resources.staging_dir / "publication"
-        pub_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(pub_dir, 0o700)
-        script_path = pub_dir / "publish.sh"
-        patch_path = pub_dir / "changes.patch"
-        cred_path = resources.staging_dir / "credential"
-
-        _write_private(script_path, resources.script.encode("utf-8"), 0o700)
-        _write_private(patch_path, resources.patch, 0o600)
-        _write_private(cred_path, resources.credential.encode("utf-8"), 0o600)
-
-        args: list[str] = [
-            "create",
-            "--name",
-            resources.container_name,
-            "--label",
-            f"{LABEL_JOB}={resources.container_name}",
-            "--label",
-            f"{LABEL_ORIGIN}={resources.transport.origin}",
-            "--label",
-            f"{LABEL_HEADER_FORM}={resources.transport.header_form}",
-            "--label",
-            f"{LABEL_SCRIPT_SHA256}={resources.script_sha256}",
-            "--mount",
-            f"type=bind,src={pub_dir},dst=/publication,readonly",
-            "--mount",
-            f"type=bind,src={cred_path},dst=/credentials/credential,readonly",
-        ]
-        if resources.network:
-            args.extend(["--network", resources.network])
-        for key, value in resources.env.items():
-            args.extend(["-e", f"{key}={value}"])
-        args.extend([resources.image, "/bin/bash", "/publication/publish.sh"])
-
-        created = self._docker(args)
-        if created.returncode != 0:
-            raise PublicationResourceError(
-                f"docker create failed for {resources.container_name}: "
-                f"{_redact(created.stderr.strip())}"
+        created_container = False
+        try:
+            self._seed_volume(
+                resources.pub_volume,
+                resources.container_name,
+                resources.image,
+                [
+                    ("publish.sh", resources.script.encode("utf-8"), 0o700),
+                    ("changes.patch", resources.patch, 0o600),
+                ],
             )
-        started = self._docker(["start", resources.container_name])
-        if started.returncode != 0:
-            raise PublicationResourceError(
-                f"docker start failed for {resources.container_name}: "
-                f"{_redact(started.stderr.strip())}"
+            self._seed_volume(
+                resources.cred_volume,
+                resources.container_name,
+                resources.image,
+                [("credential", resources.credential.encode("utf-8"), 0o600)],
             )
+
+            args: list[str] = [
+                "create",
+                "--name",
+                resources.container_name,
+                "--user",
+                f"{RUNNER_UID}:{RUNNER_GID}",
+                "--read-only",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--memory",
+                resources.memory_limit,
+                "--pids-limit",
+                str(resources.pids_limit),
+                "--label",
+                f"{LABEL_JOB}={resources.container_name}",
+                "--label",
+                f"{LABEL_ORIGIN}={resources.transport.origin}",
+                "--label",
+                f"{LABEL_HEADER_FORM}={resources.transport.header_form}",
+                "--label",
+                f"{LABEL_SCRIPT_SHA256}={resources.script_sha256}",
+                "--mount",
+                f"type=volume,src={resources.pub_volume},dst=/publication,readonly",
+                "--mount",
+                f"type=volume,src={resources.cred_volume},dst=/credentials,readonly",
+                "--tmpfs",
+                f"/work:rw,noexec,nosuid,size=2g,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700",
+                "--tmpfs",
+                f"/tmp:rw,nosuid,size=16m,uid={RUNNER_UID},gid={RUNNER_GID},mode=0700",
+            ]
+            if resources.network:
+                args.extend(["--network", resources.network])
+            for key, value in resources.env.items():
+                args.extend(["-e", f"{key}={value}"])
+            args.extend([resources.image, "/bin/bash", "/publication/publish.sh"])
+
+            created = self._run_docker(args)
+            if created.returncode != 0:
+                if _is_name_conflict(created):
+                    raced = self._inspect(resources.container_name)
+                    if raced is not None:
+                        self._validate_inspected(raced, resources)
+                        return
+                raise PublicationResourceError(
+                    f"docker create failed for {resources.container_name}: "
+                    f"{_redact(_decode(created.stderr).strip())}"
+                )
+            created_container = True
+
+            started = self._run_docker(["start", resources.container_name])
+            if started.returncode != 0:
+                raise PublicationResourceError(
+                    f"docker start failed for {resources.container_name}: "
+                    f"{_redact(_decode(started.stderr).strip())}"
+                )
+        except BaseException:
+            if created_container:
+                self._run_docker(["rm", "-f", resources.container_name])
+            self._run_docker(["volume", "rm", "-f", resources.cred_volume])
+            self._run_docker(["volume", "rm", "-f", resources.pub_volume])
+            raise
 
     def validate_existing(self, resources: Any) -> None:
         if not isinstance(resources, DockerPublicationResources):
@@ -423,9 +601,11 @@ class DockerPublicationCluster:
             phase = "running"
 
         logs = ""
-        logs_proc = self._docker(["logs", "--tail", "200", job_name])
+        logs_proc = self._run_docker(["logs", "--tail", "200", job_name])
         if logs_proc.returncode == 0:
-            combined = "\n".join(part for part in (logs_proc.stdout, logs_proc.stderr) if part)
+            combined = "\n".join(
+                part for part in (_decode(logs_proc.stdout), _decode(logs_proc.stderr)) if part
+            )
             logs = _redact(combined[-65_536:])
 
         error: str | None = None
@@ -477,14 +657,50 @@ class DockerPublicationCluster:
             return False
 
     def cleanup_credentials(self, names: PublicationResourceNames) -> None:
-        cred_path = self._staging_root / names.job / "credential"
-        cred_path.unlink(missing_ok=True)
+        cred_volume = _cred_volume_name(names.job)
+        # First unlink the secret file inside the volume so credentials are
+        # immediately gone even while an exited container still references the
+        # volume (Docker refuses `volume rm` while any container mounts it).
+        if self._settings is not None:
+            wipe = self._run_docker(
+                [
+                    "run",
+                    "--rm",
+                    "--network",
+                    "none",
+                    "--user",
+                    f"{RUNNER_UID}:{RUNNER_GID}",
+                    "--read-only",
+                    "--cap-drop",
+                    "ALL",
+                    "--security-opt",
+                    "no-new-privileges",
+                    "--mount",
+                    f"type=volume,src={cred_volume},dst=/seed,volume-nocopy",
+                    "--entrypoint",
+                    "python",
+                    self._settings.runner_image,
+                    "-c",
+                    _VOLUME_WIPE_CRED_SCRIPT,
+                ]
+            )
+            if wipe.returncode != 0 and not _is_not_found(wipe):
+                raise PublicationResourceError(
+                    f"docker credential wipe failed for {cred_volume}: "
+                    f"{_redact(_decode(wipe.stderr).strip())}"
+                )
+        proc = self._run_docker(["volume", "rm", "-f", cred_volume])
+        if proc.returncode != 0 and not _is_not_found(proc) and not _is_volume_in_use(proc):
+            raise PublicationResourceError(
+                f"docker volume rm failed for {cred_volume}: "
+                f"{_redact(_decode(proc.stderr).strip())}"
+            )
 
     def cleanup_terminal(self, names: PublicationResourceNames) -> None:
-        proc = self._docker(["rm", "-f", names.job])
+        proc = self._run_docker(["rm", "-f", names.job])
         if proc.returncode != 0 and not _is_not_found(proc):
             raise PublicationResourceError(
-                f"docker rm failed for {names.job}: {_redact(proc.stderr.strip())}"
+                f"docker rm failed for {names.job}: {_redact(_decode(proc.stderr).strip())}"
             )
-        staging_dir = self._staging_root / names.job
-        shutil.rmtree(staging_dir, ignore_errors=True)
+        self._remove_volume(_cred_volume_name(names.job))
+        self._remove_volume(_pub_volume_name(names.job))
