@@ -270,6 +270,9 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_PUBLICATION_OWNER_NAME",
         "CURIE_PUBLICATION_GIT_USER_NAME",
         "CURIE_PUBLICATION_GIT_USER_EMAIL",
+        # Optional Docker network override for DockerPublicationCluster (#6323),
+        # read by WorkerConfig at worker startup. Never a sandbox boot key.
+        "CURIE_PUBLICATION_DOCKER_NETWORK",
         # The worker's mounted code host CA bundle (chart codeHostTrust, ADR
         # 0197), copied into each publication Job's own ConfigMap. Worker
         # config, not a boot key.

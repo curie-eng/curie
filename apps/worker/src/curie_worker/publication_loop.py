@@ -409,6 +409,16 @@ def _checked_pr_url(url: str, number: int) -> str:
     return url
 
 
+class PublicationResourceBuilder(Protocol):
+    def __call__(
+        self,
+        payload: PublicationPayload,
+        *,
+        credential: str,
+        prepare_merge: bool = False,
+    ) -> Any: ...
+
+
 class PublicationReconciler:
     """Converge one durable decision onto one deterministic Job and result."""
 
@@ -422,6 +432,7 @@ class PublicationReconciler:
         replies: ReplySink,
         lineage: PublicationLineageAuthority,
         job_settings: PublicationJobSettings,
+        resource_builder: PublicationResourceBuilder | None = None,
         card_store: ApprovalCardStore | None = None,
         transcript: PublicationTranscript | None = None,
     ) -> None:
@@ -432,6 +443,7 @@ class PublicationReconciler:
         self._code_host = code_host
         self._replies = replies
         self._job_settings = job_settings
+        self._resource_builder = resource_builder
         self._card_store = card_store
         self._transcript = transcript
         self._retained_card_refs: dict[str, ApprovalCardRef] = {}
@@ -448,6 +460,26 @@ class PublicationReconciler:
                 "publication transcript recording is not configured; "
                 "terminal results will be reported without durable turn history"
             )
+
+    def _build_resources(
+        self,
+        payload: PublicationPayload,
+        *,
+        credential: str,
+        prepare_merge: bool = False,
+    ) -> Any:
+        if self._resource_builder is not None:
+            return self._resource_builder(
+                payload,
+                credential=credential,
+                prepare_merge=prepare_merge,
+            )
+        return build_publication_resources(
+            payload,
+            credential=credential,
+            settings=self._job_settings,
+            prepare_merge=prepare_merge,
+        )
 
     async def deliver_pending_card(self) -> bool:
         """Deliver one persisted publication approval card independently."""
@@ -1363,10 +1395,9 @@ class PublicationReconciler:
                 raise PublicationResourceError(
                     "existing publication Job names no code host transport"
                 )
-            resources = build_publication_resources(
+            resources = self._build_resources(
                 self._payload(work, observation.transport, base_branch=base_branch),
                 credential="validation-placeholder",
-                settings=self._job_settings,
                 prepare_merge=prepare,
             )
             try:
@@ -1411,10 +1442,9 @@ class PublicationReconciler:
                 "the pull request head differs from the publication branch"
             )
         credential = await self._redeem(work)
-        resources = build_publication_resources(
+        resources = self._build_resources(
             self._payload(work, credential.transport, base_branch=base_branch),
             credential=credential.authorization_header,
-            settings=self._job_settings,
             prepare_merge=prepare,
         )
         await _cluster_call(self._cluster.apply, resources)
@@ -1851,12 +1881,11 @@ class PublicationReconciler:
                     raise PublicationResourceError(
                         "existing publication Job names no code host transport"
                     )
-                probe_resources = build_publication_resources(
+                probe_resources = self._build_resources(
                     self._payload(
                         work, observation.transport, base_branch=branch_context.base_branch
                     ),
                     credential="validation-placeholder",
-                    settings=self._job_settings,
                 )
                 await _cluster_call(self._cluster.validate_existing, probe_resources)
             except PublicationResourceError:
@@ -2002,10 +2031,9 @@ class PublicationReconciler:
             return
 
         try:
-            resources = build_publication_resources(
+            resources = self._build_resources(
                 self._payload(work, credential.transport, base_branch=branch_context.base_branch),
                 credential=credential.authorization_header,
-                settings=self._job_settings,
             )
         except Exception as exc:  # noqa: BLE001 - broad catch kept at a failure boundary
             await self._bounded_setup_failure(work, exc)
