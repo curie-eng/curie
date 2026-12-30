@@ -46,6 +46,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import factory_run_support as tr
+import test_factory_question_slack as slack_answers
+import test_factory_slack_restart as slack_restart
 import test_github_answer_intake as intake
 from curie_api import factory_questions
 from curie_api.factory_comment_text import marker_for
@@ -1028,6 +1030,43 @@ def test_a_plain_answer_after_an_older_finish_is_the_one_continuation(
     assert _request(answer)["status"] == "running"
 
 
+def test_a_restart_from_slack_beside_an_older_finish_leaves_the_question(
+    world: intake.World,
+) -> None:
+    """An older replica settled the asker ``failed`` and left the row
+    ``outstanding``. Before the roll ends, someone asks in the run's Slack thread
+    to restart it. A new replica reads the row and refuses, so no fresh run
+    replaces the question. After the roll the asker ends with the question, the
+    same words are still refused, and a plain answer is its one continuation."""
+
+    number = 1233
+    job = intake._running(world, number)
+    assert _ask(job).status_code == 200
+    thread = slack_answers._map(world, job, number)
+    writer = thread.person(intake.WRITER)
+    with _older_replica():
+        tr._finish(job, "failed", "no_pull_request")
+    assert _request(job.request_id) == {"status": "failed", "terminal_cause": "no_pull_request"}
+    assert _round_row(job.work_item_id)["state"] == "outstanding"  # type: ignore[index]
+
+    def restart() -> None:
+        (reply,) = thread.deliver(thread.data(slack_restart._message(thread, writer)))
+        slack_restart._refused(reply, "waiting_for_answer")
+        assert _after_asker(job) == []
+
+    restart()
+    _after_the_roll()
+    assert _request(job.request_id) == QUESTION_ENDING
+    assert _round_row(job.work_item_id)["state"] == "outstanding"  # type: ignore[index]
+    restart()
+
+    comment = world.github.add_comment(number, intake.ANSWER, user=intake.WRITER)
+    result = intake._deliver(world, "webhook", comment, number)
+    assert result is not None and result["status"] == "factory_admitted", result
+    _after_the_roll()
+    assert _after_asker(job) == [(intake._answer_id(job, comment), "waiting")]
+
+
 def test_the_request_view_beside_an_older_replica_reports_only_a_posted_round(
     admitted: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1202,6 +1241,16 @@ _EXPECTED_USES = {
         "TRACKER_WRITE_SECONDS",
         "admit_answer",
         "takes_answer",
+    },
+    # A restart asked for in the run's Slack thread. It reads the row state only and
+    # writes nothing: a round that still waits for an answer refuses the restart,
+    # also when an older replica settled the asker. Proved in
+    # test_a_restart_from_slack_beside_an_older_finish_leaves_the_question.
+    "curie_api/factory_slack_restart.py": {
+        "FactoryQuestionRound",
+        "OUTSTANDING",
+        "QUESTIONS_ASKED",
+        "WORK_ITEM_CANCELLED",
     },
     "curie_api/routers/work_item_issue.py": {
         "ALREADY_ASKED",
