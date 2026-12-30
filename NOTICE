@@ -16,6 +16,10 @@ https://github.com/projectcalico/calico (Apache License, Version 2.0) at
 .github/scripts/calico.yaml so CI kind setup does not fetch that file at
 runtime. The file is unchanged from the upstream release artifact.
 
+The factory ticket text guidance in
+examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md
+adapts Matt Pocock's to-tickets skill (https://github.com/mattpocock/skills), MIT licensed.
+
 Factory voice feedback uses pywhispercpp and whisper.cpp (MIT), PyAV
 (BSD-3-Clause), the FFmpeg libraries distributed in PyAV's Linux wheels
 (LGPL version 3 or later), and NumPy. The Python distributions include
