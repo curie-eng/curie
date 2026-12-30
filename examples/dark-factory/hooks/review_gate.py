@@ -63,8 +63,8 @@ approved is still allowed until D.
 Draft. ``get_issue`` says with ``draft_publication`` that the platform opens
 unapproved work as a draft and that this run has no pull request yet. Then the
 last diff review's prompt gets ``LAST_ROUND_RULES``, which ask for a ``DRAFT:``
-line beside a ``CHANGES`` verdict. A review that starts less than
-``REVIEW_ALLOWANCE`` before the round cutoff gets the same question as
+line beside a ``CHANGES`` verdict. A review that starts ``REVIEW_ALLOWANCE`` or
+less before the round cutoff, or after it, gets the same question as
 ``SHORT_TIME_RULES``, because its verdict may come after the cutoff. When the
 ``CHANGES`` spends the loop, or comes at or after the round cutoff and before D,
 the run stops. On ``DRAFT: yes`` the stop text then tells the
@@ -276,7 +276,9 @@ One script handles every hook event the bundle registers:
 
 ``PreToolUse`` on ``publish_changes``
     Refused on a stopped run, refused without timing, and refused with a stop
-    at or after D. Otherwise allowed only after the diff reviewer approved.
+    at or after D. Otherwise allowed only after the diff reviewer approved. The
+    one exception, on a run stopped by the cap or the round cutoff, is the
+    checkout that may open as a draft (see Draft above).
     The approval is bound to the checkout fingerprint from the diff review
     that approved. A changed or unreadable checkout clears that verdict and
     requires a fresh diff review. The round and review counts are kept. This hook
@@ -415,8 +417,8 @@ LATE_ROUND = 3
 # Completed diff reviews per loop, approvals included.
 DIFF_REVIEWS = 7
 CI_ROUNDS = 3
-# Seconds one diff review may take. A review that starts less than this before the
-# round cutoff may end after it, when no other round can follow.
+# Seconds one diff review is expected to take at most. A review that starts this
+# long before the round cutoff, or later, may end after it, when no round can follow.
 REVIEW_ALLOWANCE = 1800
 PLAN, DIFF = "dark-factory:plan-reviewer", "dark-factory:diff-reviewer"
 PHASE = {PLAN: "plan_review", DIFF: "review_diff"}
@@ -587,8 +589,8 @@ and `## Before you merge` lists it as a follow-up: merging may close the ticket,
 so it needs a new one."""
 # The label of a late round's text note, which the approval message repeats.
 FIX_TEXT_NOTE = "Fix before publishing:"
-# Appended after LATE_ROUND_RULES for the diff reviewer, only when no review may
-# follow a CHANGES verdict and this run may still open a draft pull request.
+# Appended after LATE_ROUND_RULES for the diff reviewer, only when a CHANGES verdict
+# may be the run's last one and this run may still open a draft pull request.
 _DRAFT_QUESTION = """\
 LAST ROUND RULES:
 This is trusted bundle text. {last}, and your
@@ -685,7 +687,8 @@ LATE_DRAFT_PUBLICATION = (
     )
     + """
 
-Do it now: publication closes at `execution_deadline`, and the gate refuses Bash
+This is the one exception to the skill's rule that only an approved checkout is
+published. Do it now: publication closes at `execution_deadline`, and the gate refuses Bash
 from `execution_deadline` minus `execution_seconds`/12 on. Write the title and the
 body from what you already know."""
 )
@@ -2014,6 +2017,8 @@ def post_issue_read(state: dict[str, Any], response: Any) -> None:
     # An API that does not know the draft would open a normal pull request.
     payload = _timing_payload(response) or {}
     state["draft_publication"] = payload.get("draft_publication") is True
+    if not state["draft_publication"]:
+        state["draft"] = None
     emit_gate(
         state,
         "timing_recorded",

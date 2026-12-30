@@ -291,7 +291,7 @@ def test_the_deadline_still_ends_a_draft(tmp_path: Path) -> None:
 # --- When the time runs out before the reviews do ------------------------------
 
 DEADLINE = 2_000_000_000
-# Seconds before the deadline: from here on no new round starts, and nothing is reviewed.
+# Seconds before the deadline when the last new round, and the last review, may start.
 ROUND_CUTOFF, WRAP_UP = gate.FAR_SECONDS // 6, gate.FAR_SECONDS // 12
 REVIEW = {"subagent_type": DIFF, "description": "r", "prompt": "p"}
 
@@ -312,13 +312,17 @@ class _Timed:
         monkeypatch.setattr(MODULE, "_utc_now", lambda: self.now)
         self.s = gate.Session(path, auto_issue_read=False)
         self.s.fire("UserPromptSubmit", prompt=prompt)
-        deadline = gate.iso_deadline(datetime.fromtimestamp(DEADLINE, UTC))
-        payload = gate.issue_payload(deadline, seconds) | {"draft_publication": supported}
-        self.s.read_issue(response=gate.issue_response(payload))
+        self.seconds = seconds
+        self.read_issue(supported=supported)
         if "wait_ci" not in prompt:
             self.s.approve_plan()
             self.s.report("implement")
         gate.rework(self.s, 0)
+
+    def read_issue(self, *, supported: bool) -> None:
+        deadline = gate.iso_deadline(datetime.fromtimestamp(DEADLINE, UTC))
+        payload = gate.issue_payload(deadline, self.seconds) | {"draft_publication": supported}
+        self.s.read_issue(response=gate.issue_response(payload))
 
     def left(self, seconds: int) -> None:
         """Move the clock to ``seconds`` before the deadline."""
@@ -421,6 +425,7 @@ def test_with_time_for_another_round_nothing_opens(
     gate.rework(run.s, 1)
     _, context = run.review(_reply(FINDING, None), starts=WRAP_UP + 60, ends=WRAP_UP - 60)
     assert "Do not publish." in context and _withheld(run.s) == ["no_answer"]
+    run.refused()
     gate.rework(run.s, 0)
     run.refused()
 
@@ -470,6 +475,17 @@ def test_a_checkout_that_no_review_read_in_time_never_opens(
 
     assert "Do not publish." in stopped and FINDING in stopped
     run.refused()
+
+
+def test_a_later_issue_read_can_take_the_draft_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _Timed(monkeypatch, tmp_path)
+    run.review(_reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF)
+
+    run.read_issue(supported=False)
+
+    assert "Do not publish." in run.refused()
 
 
 @pytest.mark.parametrize(
