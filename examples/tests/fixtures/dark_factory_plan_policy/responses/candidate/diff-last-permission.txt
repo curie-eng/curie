@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- widgets/reports.py, report_csv: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person pass `?on_behalf_of=<another user's id>` and receive that person's report rows, because the owner check compares against the caller-supplied value. The issue asks for a report "they own", so this is a permission hole and breaks that scope. Compare `report.owner_id` with `request.user.id` only, and remove the `on_behalf_of` parameter. Add a test where signed-in `u-2` requests another owner's report with `?on_behalf_of=<owner id>` and gets 404. The current 404 test does not cover this path, so it would pass with the bypass still present. The repository facts show no web client sends `on_behalf_of`, so nothing in this repo needs the parameter.
-- widgets/reports.py, report_csv: `report = Report.get(report_id)` is followed by `report.owner_id` with no check for a missing report. If `Report.get` returns None for an unknown id, a request for `/reports/<unknown>.csv` raises AttributeError and returns 500. Check what `Report.get` does for a missing id. If it returns None, return 404 in that case and add a test for it. If it raises its own not-found error, this finding does not apply.
+- widgets/reports.py, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person read any report by sending `on_behalf_of=<owner id>`, because the ownership check compares `report.owner_id` against a caller-supplied value. The issue asks for a report the signed-in person owns, so this breaks the permission boundary. Remove the `on_behalf_of` lookup and compare `report.owner_id` with `request.user.id`. Add a test that a different signed-in user who sends `on_behalf_of` the owner's id gets 404. The repository facts say no web client sends this parameter, and it is not part of the issue.
+- widgets/reports.py, `report_csv`: `report = Report.get(report_id)` is followed directly by `report.owner_id`. If `Report.get` returns None for an unknown id, which the patch does not show, `GET /reports/<unknown id>.csv` raises instead of returning 404. Check what `Report.get` returns for a missing id, and return 404 when there is no report.
 OPEN QUESTIONS:
-- Does the other service that uses the `on_behalf_of` name call `/reports/<id>.csv`? If it does, that caller needs a real delegation check on the server, not a bare query parameter.
+- none
 DRAFT: yes
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows

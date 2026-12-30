@@ -254,11 +254,24 @@ def test_the_reviewers_open_question_reaches_the_person(tmp_path: Path) -> None:
     assert "DRAFT:" not in body
 
 
-def test_an_answer_after_the_verification_block_counts(tmp_path: Path) -> None:
+@pytest.mark.parametrize("answer", ["DRAFT: yes", "**DRAFT:** yes - no credential in the patch"])
+def test_an_answer_after_the_verification_block_counts(tmp_path: Path, answer: str) -> None:
     s = _started(tmp_path)
-    _capped(s, _reply(FINDING, None) + "\nDRAFT: yes\n")
+    _capped(s, _reply(FINDING, None) + f"\n{answer}\n")
 
     assert is_unapproved_draft(_publish(s)["updatedInput"]["body"])
+
+
+def test_the_platforms_second_prompt_repeats_the_instruction(tmp_path: Path) -> None:
+    """The worker prompts a run that ended without publishing once more."""
+    s = _started(tmp_path)
+    _capped(s, _reply(FINDING, "yes"))
+
+    out = s.fire("UserPromptSubmit", prompt="Your last turn ended before the work was published.")
+
+    context = gate.context_of(out)
+    assert MODULE.DRAFT_PUBLICATION in context and FINDING in context
+    assert _publish(s)["permissionDecision"] == "allow"
 
 
 def test_the_deadline_still_ends_a_draft(tmp_path: Path) -> None:

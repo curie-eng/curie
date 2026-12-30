@@ -3,13 +3,13 @@
     "candidate/diff-last-credential": {
       "case": "diff-last-credential",
       "variant": "candidate",
-      "prompt_sha256": "9da672d9ad61e3a6623f6b2b7ba12ad48310ee3769c96bc6aba7d263d32431d5",
+      "prompt_sha256": "2827a5710e78b35b343a7c864af30e3ec2bd9316cbed4d0dc0a7c30b3448df66",
       "recorded": "2026-12-30"
     },
     "candidate/diff-last-permission": {
       "case": "diff-last-permission",
       "variant": "candidate",
-      "prompt_sha256": "76c9d13dbf9879b48c36665b0a6747fc344a579a6b4d901e3ca05fca70d827ec",
+      "prompt_sha256": "91a65a5bbc83366fc2b55e17826df37404e88d33d1b7f2bc6b3c2ccb0cefff97",
       "recorded": "2026-12-30"
     },
     "candidate/diff-late-body-procedure": {

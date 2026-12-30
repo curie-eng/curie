@@ -600,7 +600,8 @@ mcp__curie__publish_changes for exactly this checkout. Do this, in order:
 3. Call mcp__curie__publish_changes once, with the title and the body that step 9
    of the skill describes, the `## Decisions` section included. State only facts:
    the last diff review returned CHANGES, so give each acceptance criterion its
-   true state, and never write that review approved the change. Under
+   true state, and never write that review approved the change. The visible text
+   at the top says what does not work yet, not only the closed details. Under
    `## Merge risk` write `Not graded.`. The gate itself puts a notice and the
    open findings at the top of the body and makes the pull request a draft, so do
    not repeat them there.
@@ -636,6 +637,8 @@ _ADDS_TEST = re.compile(
     r"|@Test\b|\b(?:it|test|describe)\(['\"]"
 )
 _DRAFT_LINE = re.compile(r"^[-\s*]*DRAFT:[\s*]*(.*?)[\s*.]*$", re.IGNORECASE)
+# A plain yes, or a yes with its reason after a dash, as a no carries one.
+_DRAFT_YES = re.compile(r"yes(?:\s+[-\u2013\u2014]+\s.*)?")
 _FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 # A code span, which stays as it is, or a character that Markdown would act on.
 _LIVE_TEXT = re.compile(r"(?<!\\)`[^`]*`|@(?=\w)|<")
@@ -1291,8 +1294,8 @@ def findings_of(kind: str, response: Any) -> str:
 def allows_draft(response: Any) -> bool | None:
     """The last review's ``DRAFT:`` answer, ``None`` without one.
 
-    Only a line that is a bare ``yes`` allows a draft, and any other answer beside
-    it wins. Reviewers put the line before or after ``VERIFICATION:``, so both
+    Only ``yes``, alone or with a reason after a dash, allows a draft, and any other
+    answer beside it wins. Reviewers put the line before or after ``VERIFICATION:``, so both
     count. A line in a code fence or a code span is quoted text, never an answer.
     """
     text = _reply_text(response)
@@ -1303,7 +1306,7 @@ def allows_draft(response: Any) -> bool | None:
     for line, quoted in _with_fences(text[match.end() :]):
         if not quoted and (found := _DRAFT_LINE.match(line)):
             answers.append(found.group(1).lower())
-    return all(answer == "yes" for answer in answers) if answers else None
+    return all(_DRAFT_YES.fullmatch(answer) for answer in answers) if answers else None
 
 
 def _deny(reason: str) -> dict[str, Any]:
