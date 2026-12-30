@@ -54,14 +54,16 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
 9. `publish`: publish one pull request, or end with `Could not complete:` and
    the reason. The body follows
    [`references/pull-request-text.md`](skills/implement-issue/references/pull-request-text.md):
-   five short parts in everyday words at the top, including the risk and what
-   was not tested under `**Before you merge.**`, and the technical details in a
-   closed section below. That closed section includes the diff reviewer's grade
-   under `## Merge risk`: `low`, `medium` or `high`, with the reason. It is
-   advice for the person who merges and gates nothing. When the change is
-   visible on a web page the repository can serve in the sandbox, the run also
-   leaves screenshots from before and after it, and the platform posts them in
-   one comment on the pull request (GitHub only). See
+   a short summary in everyday words, what changed, how it was built with
+   pictures that fit the kind of change, what was tested and what to know before
+   the merge. The full record sits in a closed `Technical details` section below.
+   The diff reviewer compares the draft text and pictures with the code first.
+   The reviewer also grades the risk as `low`, `medium` or `high`, with the
+   reason. The grade is in the visible text, and the exact line is under
+   `## Merge risk`. It is advice for the person who merges and gates nothing.
+   When the change is visible on a web page the repository can serve in the
+   sandbox, the run also leaves screenshots from before and after it, and the
+   platform posts them in one comment on the pull request (GitHub only). See
    [`references/ui-evidence.md`](skills/implement-issue/references/ui-evidence.md).
    A missing screenshot never holds up the pull request.
 10. `wait_ci`: the pull request's checks run and the platform waits on them
