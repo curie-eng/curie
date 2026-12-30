@@ -808,9 +808,9 @@ print(json.dumps(graph))
         // Channel turn records require 0212.
         // Co-worker teams and work types (ADR 0307) require 0213 and 0214.
         // Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-        // Publication pull request text digests require 0216a, the floor.
-        assert_eq!(candidate.schema_min, "0216a");
-        assert_eq!(candidate.schema_head, "0216a");
+        // Publication pull request text digests require 0219, the floor.
+        assert_eq!(candidate.schema_min, "0219");
+        assert_eq!(candidate.schema_head, "0219");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -908,7 +908,7 @@ print(json.dumps(graph))
         assert!(!live_in_window("0213", &current));
         assert!(!live_in_window("0214", &current));
         assert!(!live_in_window("0215", &current));
-        assert!(live_in_window("0216a", &current));
+        assert!(live_in_window("0219", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

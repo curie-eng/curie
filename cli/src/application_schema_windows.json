@@ -1,7 +1,7 @@
 {
   "candidate": {
-    "schema_head": "0216a",
-    "schema_min": "0216a"
+    "schema_head": "0219",
+    "schema_min": "0219"
   },
   "revisions": [
     "0001",
@@ -191,7 +191,7 @@
     "0213",
     "0214",
     "0215",
-    "0216a"
+    "0219"
   ],
   "windows": {
     "0.10.0": {
