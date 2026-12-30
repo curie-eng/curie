@@ -1534,7 +1534,7 @@ def test_a_comment_on_an_unapproved_draft_admits_a_revision_with_its_findings(
     api.open_pull(pr)
     api.pulls[pr]["draft"] = True
     _own_pull_request(first["work_item_id"], pr)
-    body = f"{UNAPPROVED_DRAFT_LINE}\n\n> - AC2: the lookup fails on an empty team\n\n---\n\nChange."
+    body = f"{UNAPPROVED_DRAFT_LINE}\n\n> - AC2: an empty team fails\n\n---\n\nChange."
     _review_publication(first["work_item_id"], 1, "succeeded", body)
     _mark_running(client, first["id"])
     _execute(

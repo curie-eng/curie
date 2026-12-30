@@ -14,7 +14,6 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
-from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.requester_coding_instructions import EvidenceState
 from curie_telemetry.redact import redact_text
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
@@ -2122,7 +2121,7 @@ async def terminalize_execution(
         "merge_conflict",
         "nightly_dispatch_refused",
         "pr_closed",
-        REVIEW_NOT_APPROVED,
+        "review_not_approved",
     }
     is_maintenance = (
         await session.scalar(
