@@ -1957,6 +1957,7 @@ def _build_factory_slack_progress(
             schema=config.db_schema,
             lease_owner=config.consumer_name,
             console_origin=config.console_origin,
+            answers_in_thread=bool(config.internal_worker_token),
         ),
         public_store=PostgresFactorySlackStore(
             engine,
@@ -1966,6 +1967,7 @@ def _build_factory_slack_progress(
             publication=publication,
             issue_reference=issue_reference,
             stop_links=stop_links,
+            answers_in_thread=bool(config.internal_worker_token),
         ),
         replies=ObservedReplySink(sink),
         interval_seconds=config.factory_slack_interval_s,

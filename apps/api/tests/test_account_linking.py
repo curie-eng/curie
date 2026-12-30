@@ -32,6 +32,7 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
 from apps.api.tests.test_factory_slack_runtime import (
+    REPO,
     TEAM,
     Account,
     Attempt,
@@ -336,6 +337,66 @@ def test_a_refused_person_links_both_accounts_and_is_then_accepted(
     )
 
 
+def test_an_unlinked_person_links_and_then_answers_the_factorys_questions(
+    stack: SteeringStack, github: GitHubSignIn
+) -> None:
+    from test_factory_question_slack import waiting_round
+
+    number, work_item_id, root_ts = waiting_round(stack)
+    user, account, text = _slack_user(), _account(stack), "Replace the rows on a re-run."
+    since = len(stack.slack.calls)
+    refused = stack.steer_queued(user, text, thread_ts=root_ts)
+    assert refused.reply is not None and refused.new_requests == []
+    assert (refused.reply["outcome"], refused.reply["reason"]) == (
+        "answer_refused",
+        "sender_unverified",
+    )
+    assert refused.edits[-1].text == (
+        "Your Slack account isn't linked to a GitHub account, so this answer wasn't used. "
+        "Nothing was copied to the ticket.\n"
+        "Please see the private message in this thread for the next step, or answer on the "
+        f"ticket:\nhttps://github.com/{REPO}/issues/{number}"
+    )
+    assert number not in stack.github.issue_comments
+    (private,) = [c for c in stack.slack.calls[since:] if c.method == "chat.postEphemeral"]
+    link = _button(private)
+    assert private.params["user"] == user and link is not None
+
+    browser = Browser(stack.client)
+    assert browser.confirm(link, browser.sign_in(link, github, account)).status_code == 200
+    # Linking alone answers nothing.
+    assert number not in stack.github.issue_comments
+
+    answered = stack.steer(user, text, thread_ts=root_ts)
+    assert answered.edits[-1].text == "Answer received. The run is starting again."
+    (copy,) = stack.github.issue_comments[number]
+    assert f"**{account.login}** answered" in copy["body"] and f"> {text}" in copy["body"]
+    (created,) = answered.new_requests
+    assert (created["work_item_id"], created["status"]) == (work_item_id, "waiting"), created
+    assert created["requester"] == f"github:{account.account_id}:{account.login}"
+
+
+@pytest.mark.parametrize("why", ["off", "personal"])
+def test_an_answer_keeps_the_ticket_notice_where_no_link_is_offered(
+    stack: SteeringStack, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    from test_factory_question_slack import waiting_round
+
+    number, _, root_ts = waiting_round(stack)
+    if why == "off":
+        monkeypatch.setattr(get_settings(), "factory_account_linking_enabled", False)
+    else:
+        monkeypatch.setattr(get_settings(), "factory_model_auth_mode", "personal")
+    since = len(stack.slack.calls)
+    refused = stack.steer_queued(_slack_user(), "Yes.", thread_ts=root_ts)
+    assert refused.edits[-1].text == (
+        "Your Slack account isn't linked in Curie, so this answer wasn't used.\n"
+        "Please answer on the ticket, or ask your Curie administrator to link your GitHub "
+        f"account:\nhttps://github.com/{REPO}/issues/{number}"
+    )
+    assert not [c for c in stack.slack.calls[since:] if c.method == "chat.postEphemeral"]
+
+
 def test_linking_gives_no_permission_the_github_account_does_not_have(
     stack: SteeringStack, github: GitHubSignIn
 ) -> None:
@@ -395,8 +456,8 @@ def test_turning_linking_off_stops_new_and_open_links(
     assert open_browser.get(open_link).status_code == 400
     refused, private = _ask(stack, late, run)
     _api_refused(refused, "sender_unverified")
-    assert private is not None and _button(private) is None
-    assert "turned off" in private.text
+    assert private is None
+    assert "Your Slack account is not verified for this workspace." in refused.edits[-1].text
     # A person linked before stays recognized.
     accepted, _ = _ask(stack, linked, run)
     assert accepted.reply is not None and accepted.reply["outcome"] == "admitted"

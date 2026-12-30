@@ -52,14 +52,15 @@ async def offer_account_link(
 ) -> FactoryAccountLinkOut | None:
     """What this verified sender can do to be recognized in this run's thread.
 
-    None when linking would not help: personal mode, a tenant whose directory
-    links accounts, a repository outside the configured GitHub host, a sender
-    the workspace evidence does not identify, or a person already linked. Commits
+    None when linking would not help: linking turned off, personal mode, a tenant
+    whose directory links accounts, a repository outside the configured GitHub
+    host, a sender the workspace evidence does not identify, or a person already
+    linked. Commits
     ``session`` when it issues a link. ``evidence`` must come from a verified
     receipt: the link is issued to the Slack account it names.
     """
 
-    if settings.factory_model_auth_mode != "service":
+    if not account_linking.enabled(settings):
         return None
     mapping = await mapped_slack_root(session, channel_identity, channel, root_ts)
     item = None if mapping is None else await session.get(WorkItem, mapping[0])
@@ -86,8 +87,6 @@ async def offer_account_link(
         )
     if resolution.reason != "no_link" and not relink:
         return None
-    if not account_linking.enabled(settings):
-        return FactoryAccountLinkOut(state="off")
     missing = account_linking.missing_settings(settings)
     if missing:
         logger.warning("account linking is not set up: missing %s", ", ".join(missing))

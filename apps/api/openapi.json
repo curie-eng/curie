@@ -13030,7 +13030,9 @@
               "decision_stale",
               "decision_not_eligible",
               "decision_unavailable",
-              "decision_not_found"
+              "decision_not_found",
+              "answer_received",
+              "answer_refused"
             ],
             "title": "Outcome",
             "type": "string"
@@ -13083,6 +13085,17 @@
               }
             ],
             "title": "Request Status"
+          },
+          "ticket_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Url"
           }
         },
         "required": [

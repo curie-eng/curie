@@ -97,6 +97,14 @@ Messages endpoint authenticates on), overriding this seam's `not-needed`
 placeholder, and leaves `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN`
 blank.
 
+The CLI does not dial OpenRouter itself. At connect, `credit_retry.py` starts a
+loopback relay inside the runner process and the session's CLI gets its address
+as `ANTHROPIC_BASE_URL`. The relay forwards every request and reply unchanged,
+except that it waits and sends a request again when OpenRouter refuses it only
+because other running requests hold the credit. It holds no credential. No other
+endpoint is relayed, and neither is OpenRouter when an HTTP proxy or a custom
+certificate is configured or when `CURIE_CREDIT_RETRY` is `false`.
+
 Prompt caching survives only on this native Anthropic Messages path, and only
 for Claude-family OpenRouter models.
 
@@ -110,6 +118,6 @@ for Claude-family OpenRouter models.
 
 ## Boundary
 
-Documentation and one env-mapping function only. No speculative multi-provider
+Documentation, one env-mapping function and the OpenRouter credit relay only. No speculative multi-provider
 abstraction: that arrives with issue #24's second path. Tracked in
 `.projects/prototype-review/seam-points-catalog.md`.

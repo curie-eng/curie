@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC2: the verification row names no exact check ("covered by the tests"), so it is refused as `missing_coverage`. Change the Check to the exact test, `python -m pytest tests/test_form.py::test_form_has_no_color`, and set its Evidence to the exit status and result from a run after the last edit.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_migrations.py -k color
+- AC2: refused missing_coverage

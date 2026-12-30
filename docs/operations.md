@@ -2038,6 +2038,37 @@ Both halves at or above the minimum record sufficient. A null key limit counts a
 
 This observation does not admit or refuse a factory run. Admission remains the separate hold described by issue 4451.
 
+### Turn off the OpenRouter credit retry
+
+When OpenRouter refuses a model request only because other running requests hold
+the credit, the runner waits and sends it again. To do that, every OpenRouter
+request of a sandbox goes through a small relay inside its runner. The retry is
+on by default. `CURIE_CREDIT_RETRY=false` on the runner turns it off without a
+new image: the relay does not start, Claude Code calls OpenRouter directly, and
+that refusal ends the run as `model_credit_exhausted`. The setting applies to
+every agent of the release. Its values are `true`, `1`, `false` and `0`; any
+other value stops the runner at boot.
+
+It goes in the chart's `agentSandbox.runner.extraEnv`. A values file replaces
+that list whole, so build the file from the installed list and pass the chart
+version that is already installed:
+
+```bash
+helm get values <release> -n <ns> -o json | jq '{agentSandbox: {runner: {extraEnv:
+  ([.agentSandbox.runner.extraEnv[]? | select(.name != "CURIE_CREDIT_RETRY")]
+   + [{name: "CURIE_CREDIT_RETRY", value: "false"}])}}}' > credit-retry.json
+helm upgrade <release> <chart> -n <ns> --reset-then-reuse-values \
+  -f credit-retry.json --timeout <minimum>s
+```
+
+`<minimum>` is the
+[upgrade drain timeout](#pass-a-values-file-not---reuse-values), 21900
+seconds by default, because this is an ordinary Helm upgrade that drains the
+worker first. `curie cluster upgrade` skips the apply phase for a version that
+is already installed and known good, so use it with `--values-file credit-retry.json` only
+together with a version change. New sandboxes get the setting; a running one
+keeps what it booted with. To turn the retry on again, use `"true"`.
+
 ### The default factory agent
 
 Curie ships its factory agent as the bundle in
@@ -2501,7 +2532,16 @@ A history capacity result tells the
 operator to inspect work already done and retry. A model provider that answers
 HTTP 402 or reports exhausted
 credits, including an OpenRouter key's HTTP 403 spend limit, ends the run as
-`model_credit_exhausted` without retrying in the same run. An SDK `rate_limit` error or a
+`model_credit_exhausted` without retrying in the same run. The exception is
+OpenRouter's HTTP 402 for credit that other running requests hold
+(`limit_source` `openrouter_in_flight_budget`). The runner waits 60 seconds, or
+longer when `Retry-After` asks for it, and sends the same request again, up to
+three times, the last one within 210 seconds of the first. Each wait is a runner warning
+that starts `model provider refused a request while other requests hold the
+credit`. If the last attempt is refused too, the run ends as
+`model_credit_exhausted`. This retry is off when the runner has an HTTP proxy or
+a custom certificate configured, and an operator can
+[turn it off](#turn-off-the-openrouter-credit-retry). An SDK `rate_limit` error or a
 subscription session, weekly or model usage limit ends the run as
 `model_usage_limited` with failure class `model-usage-limited`, without retrying in the
 same run. A flag clean run of either cause gets an automatic retry only as
@@ -3630,7 +3670,7 @@ A configured thread's root is one line, `Factory run: <repository> <issue key> <
 1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
-4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket. When a questions run was stopped because the label was removed, it says an answer starts nothing.
+4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing.
 5. The elapsed time: `Running for <n> min` while live, then `Finished in`, `Waiting on answers after`, or `Stopped after`.
 
 The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: `<mention> this run needs you: <cause>` when a run ends failed or expired with no automatic retry admitted, and `<mention> your pull request is ready for review: <url>` when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
@@ -3701,6 +3741,17 @@ The dispatcher stores a short-lived receipt for each threaded human app mention 
 Every worker intercepts a mention in a mapped run root before any sandbox starts. A worker without its internal worker token refuses it with `steering_unconfigured`; a delivery with too little budget left is refused with `steering_budget_expired`. When the worker cannot read a decision, the delivery stays pending under its usual lease and delivery cap, and a request whose answer was lost is replied to as unconfirmed rather than with an invitation to send it again. Each reply names its outcome code.
 
 Live Slack Socket Mode delivery and the runner's checkout of the revised branch are not covered by the automated verification of this feature.
+
+#### Answering the factory's questions in Slack
+
+While a question round is open, a threaded mention of the app in the run's Slack thread is an answer and never steers ([ADR 0304](adr/0304-a-factory-ask-is-addressed-to-a-person.md) decision 3). It uses the same account links, mention receipt and worker token as steering, and the ticket's own rule for who may answer: current write or admin permission, an open ticket, and its trigger label still on it.
+
+1. The API writes the answer to the ticket as one comment by the factory's App. The comment names the person's GitHub login and quotes the text, with Slack ids removed, secrets redacted and mentions made inert. No answer text is stored or logged, and the thread shows none of it.
+2. The API then admits that comment by its id, with the person as the requester. The App's comments are never answers when they are only read on the ticket, so nobody can produce one there.
+3. One Slack message is one answer. A redelivery or an edit of it changes nothing. Answers that arrive before the next attempt starts, on the ticket or in Slack, join that one attempt, which reads them all.
+4. A message written before the question, or after the answered run has started, is handled as steering, as before.
+
+A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the comment cannot be written, nothing starts and the person is told to answer on the ticket. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
 
 ### Factory Slack kickoff
 
@@ -5699,8 +5750,8 @@ workspace name; without them it shows the ids only.
 Until every value is set, the private message names the ones that are missing.
 Curie cannot check step 1: when the callback URL is not registered, GitHub shows
 the person a `redirect_uri` error. Try the link once yourself after the setup.
-`factory.accountLinking: false` turns the offer off: open links stop working and
-existing links stay. This flow is not offered in personal mode, on a tenant with
+`factory.accountLinking: false` turns the offer off: open links stop working,
+existing links stay, and an unlinked person reads only the thread's refusal. This flow is not offered in personal mode, on a tenant with
 a configured directory or HTTP identity authority, or for a repository outside
 the configured GitHub host.
 
