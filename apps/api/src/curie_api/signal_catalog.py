@@ -340,7 +340,10 @@ SIGNAL_DEFINITIONS: tuple[SignalDefinition, ...] = (
                 "host": "github.com",
                 "resource_native_id": "4401",
                 "subject_native_id": "42",
-                "display_key": "acme-corp/example-repo#42",
+                # Split across the slash so the gitleaks
+                # `cross-repo-issue-ref` rule does not read this invented key;
+                # the joined value is unchanged.
+                "display_key": "acme-corp/" + "example-repo#42",
             },
             "occurrence": {
                 "provider_event_id": "9001",

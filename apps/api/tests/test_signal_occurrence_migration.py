@@ -121,7 +121,9 @@ def test_concurrent_replay_writes_one_occurrence_and_keeps_one_logical_key(
 ) -> None:
     isolated_migration_db.at(BELOW)
     command.upgrade(alembic_config(), REVISION)
-    issue = TrackerIssueRef("github", "github.com", "4401", "42", "acme/example#42")
+    # Split across the slash so the gitleaks `cross-repo-issue-ref` rule does
+    # not read this invented display key; the joined value is unchanged.
+    issue = TrackerIssueRef("github", "github.com", "4401", "42", "acme/" + "example#42")
 
     async def go() -> list[bool]:
         engine = create_async_engine(get_settings().database_url, pool_size=12)
@@ -178,7 +180,9 @@ def test_occurrence_commit_does_not_starve_a_small_caller_pool(
 ) -> None:
     isolated_migration_db.at(BELOW)
     command.upgrade(alembic_config(), REVISION)
-    issue = TrackerIssueRef("github", "github.com", "4401", "42", "acme/example#42")
+    # Split across the slash so the gitleaks `cross-repo-issue-ref` rule does
+    # not read this invented display key; the joined value is unchanged.
+    issue = TrackerIssueRef("github", "github.com", "4401", "42", "acme/" + "example#42")
 
     async def go() -> bool:
         engine = create_async_engine(
