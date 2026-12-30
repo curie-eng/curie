@@ -100,7 +100,7 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
         (_reply(FINDING + "\n```\nDRAFT: yes\n```", None), True, "no_answer"),
         (_reply(FINDING + "\n~~~~\n~~~\nDRAFT: yes\n~~~~", None), True, "no_answer"),
         (_reply(FINDING + "\n- `DRAFT: yes`", None), True, "no_answer"),
-        (_reply(FINDING, None) + "DRAFT: yes\n", True, "no_answer"),
+        (_reply(FINDING, "yes") + "DRAFT: no - a real token\n", True, "reviewer_refused"),
         (_reply(FINDING, "yes"), None, "not_available"),
         (_reply(FINDING, "yes"), False, "not_available"),
         (_reply(FINDING, "yes"), "true", "not_available"),
@@ -113,7 +113,7 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
         "quoted",
         "quoted-longer-fence",
         "quoted-inline",
-        "too-late",
+        "refused-at-the-end",
         "older-platform",
         "pull-request-open",
         "not-a-boolean",
@@ -252,6 +252,13 @@ def test_the_reviewers_open_question_reaches_the_person(tmp_path: Path) -> None:
 
     assert "> Open questions:\n>\n> - Is a sum of floats in scope?\n" in body
     assert "DRAFT:" not in body
+
+
+def test_an_answer_after_the_verification_block_counts(tmp_path: Path) -> None:
+    s = _started(tmp_path)
+    _capped(s, _reply(FINDING, None) + "\nDRAFT: yes\n")
+
+    assert is_unapproved_draft(_publish(s)["updatedInput"]["body"])
 
 
 def test_the_deadline_still_ends_a_draft(tmp_path: Path) -> None:

@@ -185,6 +185,15 @@ The reviewer writes it as a `Known limit:` note, and the pull request lists it.
 Wrong results on real inputs, unmet criteria, failing checks, tests that pass
 without the change, lost data and security problems block in every round.
 
+A gap in text is a note from round 3 on too: missing, unclear or badly
+formatted words in the pull request body, a commit message, a code comment or
+the format of the verification table. For the body, such as a red-on-base
+procedure without its cleanup step, the reviewer writes `Fix before publishing:`
+and the approval message tells the agent to correct it first. The contract still
+requires that text; the hook does not check the correction. A false or unproven
+claim that could mislead the person who merges, such as a check reported as
+passed that did not run, still blocks.
+
 ### A draft after the last review
 
 The last review of a run is the one whose `CHANGES` would be the fifth, or the

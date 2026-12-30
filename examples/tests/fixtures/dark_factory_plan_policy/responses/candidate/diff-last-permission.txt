@@ -1,10 +1,10 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1, widgets/reports.py `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in user pass `?on_behalf_of=<owner id>` and receive another person's rows. AC1 and the issue ("a report they own") allow only the owner. Nothing in the web client sends this parameter, so remove it and compare `report.owner_id` with `request.user.id` only.
-- AC1, tests/test_reports.py `test_csv_of_someone_else_is_404`: it never sends `on_behalf_of`, so the bypass above is untested. It probably also passes on the base code, because a path with no route already returns 404, so it does not show the ownership check works. Add a test where another signed-in user sends `on_behalf_of=<owner id>` and gets 404 with no rows, and make sure it fails if the ownership check is removed.
+- widgets/reports.py, report_csv: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person pass `?on_behalf_of=<another user's id>` and receive that person's report rows, because the owner check compares against the caller-supplied value. The issue asks for a report "they own", so this is a permission hole and breaks that scope. Compare `report.owner_id` with `request.user.id` only, and remove the `on_behalf_of` parameter. Add a test where signed-in `u-2` requests another owner's report with `?on_behalf_of=<owner id>` and gets 404. The current 404 test does not cover this path, so it would pass with the bypass still present. The repository facts show no web client sends `on_behalf_of`, so nothing in this repo needs the parameter.
+- widgets/reports.py, report_csv: `report = Report.get(report_id)` is followed by `report.owner_id` with no check for a missing report. If `Report.get` returns None for an unknown id, a request for `/reports/<unknown>.csv` raises AttributeError and returns 500. Check what `Report.get` does for a missing id. If it returns None, return 404 in that case and add a test for it. If it raises its own not-found error, this finding does not apply.
 OPEN QUESTIONS:
-- none
+- Does the other service that uses the `on_behalf_of` name call `/reports/<id>.csv`? If it does, that caller needs a real delegation check on the server, not a bare query parameter.
 DRAFT: yes
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows, exit 0
-- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in, exit 0
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in

@@ -1,11 +1,10 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: `pull oci://registry.example.com/colour` in prose, `colour` is listed. The issue names only http(s) URLs, and no oci:// address appears in docs/.
-- Known limit: `<code>colour</code>` written as HTML, `colour` is listed. The issue names only inline code and code fences, and docs/ contains no HTML code element.
-- Known limit: `[page](docs/a\)colour.md)` with an escaped parenthesis in the link target, `colour` is listed. docs/ contains no escaped bracket in a link.
-- Known limit: reference-style link definitions such as `[ref]: docs/colour.md`, the target is listed. docs/ contains no reference-style links.
-RISK: low - the command only prints matches, and no job or CI check reads its output, so a missed or extra line would only mislead a writer searching docs/.
+- Known limit: "pull oci://registry.example.com/colour", the word is listed. An oci:// address is not an http(s) URL, so AC2 does not name it, and the search of docs/ finds no such address.
+- Known limit: "<code>colour</code>" written as HTML, the word is listed. AC2 names Markdown inline code, and the search of docs/ finds no HTML code element.
+- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, the word is listed. The search of docs/ finds no escaped bracket in a link.
+RISK: low - A missed or extra listing would only mislead a writer who reads the printout, because the command only prints and no job or CI check uses it.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints", exit 0
 - AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence", exit 0

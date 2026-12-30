@@ -271,9 +271,12 @@ carry into the failing test and the implementation. The diff review loop
 stops at the fifth request for changes; an approval, or a review call that
 returns no verdict, does not count as one. Blocking findings request changes;
 nonblocking notes can accompany approval. From the third round on, a rare edge
-case becomes a note, and the pull request lists it as a known limit. Real
-defects, such as a wrong result on a real input, an unmet criterion, lost data
-or a security problem, block in every round. When the last review of the run
+case becomes a note, and the pull request lists it as a known limit. A gap in
+text, such as an incomplete pull request body, becomes a note too, and the
+implementer is told to correct the body before publication; a false or unproven
+claim that could mislead the person who merges still blocks. Real defects, such as a
+wrong result on a real input, an unmet criterion, lost data or a security
+problem, block in every round. When the last review of the run
 still asks for changes, the work is not lost: it opens as a **draft** pull
 request that says on top that review did not approve it, with the open
 findings. The run then ends as needing a person. Please fix the findings there,

@@ -202,8 +202,8 @@ One script handles every hook event the bundle registers:
     contract, followed by the bundle's ``verification/checks.json`` when the
     bundle declares one, fenced as declared data. From round ``LATE_ROUND``
     (3) on, the diff reviewer also gets ``LATE_ROUND_RULES``: a rare edge case
-    is then a note, so it can't use up the last rounds, while real defects
-    still block. The diff reviewer's prompt then gets a ``CANDIDATE:`` block
+    or a gap in text is then a note, so it can't use up the last rounds, while
+    real defects still block. The diff reviewer's prompt then gets a ``CANDIDATE:`` block
     last, naming the run's base commit, C's tree id and C's rendered patch,
     written with mode 0600 to ``candidate-<tree>.patch`` in the state
     directory, and asking for a review of that whole patch, not of git diff
@@ -497,11 +497,23 @@ Write each rare edge case under NOTES: as "- Known limit: <the input>, <what
 happens>". The implementer copies it into the pull request. When only notes
 remain, the verdict is APPROVE.
 
+A gap in text is a note too: missing, unclear or badly formatted words in the
+pull request body, a commit message or a code comment, or a badly formatted
+verification table. The body is written after your approval, so what section 3
+of the contract wants in it, such as the red-on-base procedure, is due before
+publication, not now. Write "- Fix before publishing: <where>, <the exact text
+it needs>"; for a commit message or a code comment, a plain note. A criterion
+without a row, a row without its exact check or its result, a missing test and
+a refused row are not text gaps.
+
 These still block, as in every round:
 - a wrong result, a crash or a hang on an input you can point to;
 - a criterion that is not met, or a case the issue itself names, even one it
   calls rare;
 - a failing check, or a test that would also pass without the change;
+- a claim in any text that is false or unproven and could mislead the person who
+  merges, even when only the words need to change, such as a check reported as
+  passed that did not run;
 - lost, corrupted or duplicated data, including after a run that stops halfway;
 - a security, permission, privacy or secrets problem, however unusual the
   request;
@@ -509,6 +521,8 @@ These still block, as in every round:
 
 Each blocking finding names where its input comes from: the sentence of the
 issue, the file, or the step of ordinary use."""
+# The label of a late round's text note, which the approval message repeats.
+FIX_TEXT_NOTE = "Fix before publishing:"
 # Appended after LATE_ROUND_RULES for the diff reviewer, only when a CHANGES
 # verdict would spend the loop and this run may still open a draft pull request.
 LAST_ROUND_RULES = """\
@@ -1277,8 +1291,9 @@ def findings_of(kind: str, response: Any) -> str:
 def allows_draft(response: Any) -> bool | None:
     """The last review's ``DRAFT:`` answer, ``None`` without one.
 
-    Only a bare ``yes`` between the verdict and ``VERIFICATION:`` allows a draft,
-    and any other answer beside it wins. A line in a code fence is quoted text.
+    Only a line that is a bare ``yes`` allows a draft, and any other answer beside
+    it wins. Reviewers put the line before or after ``VERIFICATION:``, so both
+    count. A line in a code fence or a code span is quoted text, never an answer.
     """
     text = _reply_text(response)
     match = _verdict_match(DIFF, text)
@@ -1286,11 +1301,7 @@ def allows_draft(response: Any) -> bool | None:
         return None
     answers: list[str] = []
     for line, quoted in _with_fences(text[match.end() :]):
-        if quoted:
-            continue
-        if _VERIFICATION_HEAD.match(line):
-            break
-        if found := _DRAFT_LINE.match(line):
+        if not quoted and (found := _DRAFT_LINE.match(line)):
             answers.append(found.group(1).lower())
     return all(answer == "yes" for answer in answers) if answers else None
 
@@ -2217,7 +2228,10 @@ def _post_diff(
         state["diff_approved_fingerprint"] = digest
         state["rejected"] = None
         state["findings"] = None
-        return _context(event, f"review_diff round {round_}: APPROVED. Go to phase publish.")
+        text = f"review_diff round {round_}: APPROVED. Go to phase publish."
+        if FIX_TEXT_NOTE in _reply_text(response):
+            text += f' Make each "{FIX_TEXT_NOTE}" correction in the pull request body first.'
+        return _context(event, text)
     diff.update(round=round_, verdict="CHANGES")
     state["rejected"] = digest
     _retain(state, f"review_diff round {round_}", findings_of(DIFF, response))
