@@ -114,9 +114,23 @@ line, and `</details>`. It holds these sections in this order:
 ## The repository's own rules
 
 They win. A line that the repository's pull request template or checks need goes
-into the closed section, on its own line with the exact wording, for example
-`Fix pin: <selector>`. What the repository wants visible stays visible. The title
-still ends with the issue reference.
+into the closed section, once, with the exact wording. A script reads it, so it
+is plain text that starts at the beginning of its own line, with a blank line
+before and after. No list marker, no backticks, no bold, no quote mark and no
+code block around it, also when the lines next to it are a list. Between two
+other parts of the body it looks like this:
+
+```text
+- `uv run pytest -q api/tests/test_export.py`: exit 0, 4 passed.
+
+Fix pin: apps/api/tests/test_export.py::test_export_limit
+
+| Criterion | Check | Location | Evidence | Delegation |
+```
+
+Check this line before you publish, and don't count on a CI repair to correct
+it. What the repository wants visible stays visible. The title still ends with
+the issue reference.
 
 Do not link to the diff: the pull request has no number yet when you write the
 text. Use the references under `See it in the code`.
@@ -129,7 +143,8 @@ the code behind them changed.
 
 ## Full example
 
-Everything in it is made up. Copy the layout, not the content. Its
+Everything in it is made up. Copy the layout, not the content. The
+`Release note:` line stands for a line that this repository's checks need. Its
 title is `Download the open questions as one file (#123)`.
 
 ````markdown
@@ -277,6 +292,8 @@ RISK: medium - the export hands customers' email addresses to every team member,
 
 - `uv run pytest -q api/tests/test_export.py`: exit 0, 4 passed.
 - `pnpm --dir web test`: exit 0, 31 passed.
+
+Release note: The open questions can be downloaded as a file.
 
 | Criterion | Check | Location | Evidence | Delegation |
 |---|---|---|---|---|
