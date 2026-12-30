@@ -7,8 +7,10 @@ that one example; they are not a Markdown parser for other layouts.
 
 from __future__ import annotations
 
+import importlib.util
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -108,6 +110,30 @@ def test_the_example_says_what_was_tested(visible: str) -> None:
     assert 1 <= len(results) <= 8
     assert all(re.match(r"(Passed|Failed|Not run)\b", result) for result in results)
     assert re.search(r"^Real use: ", tested, re.MULTILINE)
+
+
+def test_a_line_for_the_repositorys_checks_is_one_that_they_can_read() -> None:
+    """The guard of this repository reads the line exactly as the reference shows it."""
+    guard = ROOT / "tools/fix-pin-ci/check.py"
+    spec = importlib.util.spec_from_file_location("fix_pin_guard_for_reference", guard)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    text = REFERENCE.read_text(encoding="utf-8")
+    (shown,) = [b for b in re.findall(r"^```text\n(.*?)^```$", text, re.M | re.S) if "Fix pin" in b]
+
+    declared = module._declaration(shown)
+    assert declared.selector == "apps/api/tests/test_export.py::test_export_limit"
+
+    (line,) = [line for line in shown.splitlines() if "Fix pin" in line]
+    for wrapped in (f"- {line}", f"`{line}`", f"- `{line}`", f"  {line}"):
+        with pytest.raises(ValueError):
+            module._declaration(shown.replace(line, wrapped))
+
+
+def test_the_example_keeps_a_checked_line_plain(example: str) -> None:
+    assert re.search(r"\n\nRelease note: [^\n]+\n\n", example)
 
 
 def test_the_example_passes_the_pull_request_body_check(example: str, tmp_path: Path) -> None:
