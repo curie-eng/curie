@@ -259,8 +259,8 @@ harms nobody while nothing is merged, and a person has to see it to fix it.
 
 A review can take many minutes, and its reviewer can't be asked afterwards. So
 every review that starts 30 minutes or less before the round cutoff, or after it,
-gets the question. When the verdict still comes before the cutoff, the next
-round opens as usual and the answer is not used.
+gets the question. When the verdict still comes before the cutoff and a review is
+left, the next round opens as usual and the answer is not used.
 
 After `VERDICT: CHANGES` with `DRAFT: yes` in the last review, the hook tells
 the agent to publish that exact checkout. It refuses any other checkout, and it

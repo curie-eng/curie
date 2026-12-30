@@ -69,7 +69,7 @@ less before the round cutoff, or after it, gets the same question as
 ``CHANGES`` spends the loop, or comes at or after the round cutoff and before D,
 the run stops. On ``DRAFT: yes`` the stop text then tells the
 agent to publish, and ``publish_changes`` accepts only the checkout that review
-read, until D. A ``CHANGES`` before the cutoff opens the next round as usual, and
+read, until D. Any other ``CHANGES`` opens the next round as usual, and
 its answer counts for nothing: a checkout edited after it needs its own review.
 The gate rewrites its body: a notice that review did not approve, with
 the open findings, opens it, and the platform opens every such body as a draft.
