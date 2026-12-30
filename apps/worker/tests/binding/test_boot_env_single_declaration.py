@@ -528,6 +528,9 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         "CURIE_HARNESS",
         # RunnerConfig reads this local cleanup bound from the runner environment.
         "CURIE_RUNNER_CLEANUP_TIMEOUT_S",
+        # runner-local off switch for the OpenRouter credit relay; read by
+        # RunnerConfig from the runner's own env via extraEnv, on by default.
+        "CURIE_CREDIT_RETRY",
         # runner-local SDK deny list (#2429); read by the runner from its own env
         # via extraEnv, unset keeps every tool available. Not a boot contract key.
         "CURIE_DISALLOWED_TOOLS",

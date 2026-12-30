@@ -1,10 +1,13 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: a "Background" line indented by four spaces, which renders as a code block, does not match "Background" in the top part, so problems() reports nothing and the label check passes. The repository has no such line in docs/example-ticket.md or any Markdown file.
-- Known limit: a criterion written as " 3. text" with one space before the number is not seen by the criterion loop, so a missing "Verified by:" on it is not reported. The repository has no such line.
-- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item is accepted, so a criterion whose only check sits in that fence passes. The repository has no ~~~ fence.
-RISK: low - This is a test-only change in one new file that passes on the current example, so a mistake would only let a later format edit slip past the test, and no published docs or behavior change.
+- Known limit: a "Background" line indented by four spaces in the top part, which renders as a code block, problems() accepts it as a label. This input appears in neither the example nor the issue.
+- Known limit: a criterion written " 3. text" with one leading space, problems() does not see it, so its missing "Verified by:" line is not reported. This input appears in no Markdown file in the repository.
+- Known limit: a "~~~" fence in the top part, problems() does not report it, because only ``` fences are checked. No ~~~ fence appears in the repository.
+- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item, problems() accepts it as the check. No such fence appears in the repository.
+- Note: test_a_criterion_without_a_check_is_reported replaces the first "Verified by:" in the whole file and expects "criterion 1". It passes now, but it depends on the example's layout. Selecting the criterion from the details block would make it sturdier.
+- TEXT: none in this round; the case gives no draft pull request text to check.
+RISK: low - a malformed example could slip past this test in the rare cases above, which only affects maintainers editing the ticket guide's example. Reverting the test file undoes the change with no runtime effect.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_example_ticket.py -k "label or fence", exit 0
 - AC2: sandbox python -m pytest tests/test_example_ticket.py -k criterion, exit 0

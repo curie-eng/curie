@@ -1,11 +1,13 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: `pull oci://registry.example.com/colour` in prose, `colour` is listed. The issue names only http(s) URLs, and no oci:// address appears in docs/.
-- Known limit: `<code>colour</code>` written as HTML, `colour` is listed. The issue names only inline code and code fences, and docs/ contains no HTML code element.
-- Known limit: `[page](docs/a\)colour.md)` with an escaped parenthesis in the link target, `colour` is listed. docs/ contains no escaped bracket in a link.
-- Known limit: reference-style link definitions such as `[ref]: docs/colour.md`, the target is listed. docs/ contains no reference-style links.
-RISK: low - the command only prints matches, and no job or CI check reads its output, so a missed or extra line would only mislead a writer searching docs/.
+- Known limit: `pull oci://registry.example.com/colour`, colour is listed because the skip rules cover only inline code, fences, link targets and http(s) URLs.
+- Known limit: `<code>colour</code>` written as an HTML element, colour is listed.
+- Known limit: `[page](docs/a\)colour.md)` with an escaped bracket in the link target, colour is listed because the target match stops at the escaped parenthesis.
+- Known limit: double-backtick inline code ``` ``colour`` ```, colour is listed because the inline-code pattern matches only single-backtick spans.
+- Known limit: an unclosed ``` or ~~~ fence, every later line of that file is skipped silently and its words are not listed.
+- TEXT: none; the case gives no draft pull request text to check.
+RISK: low - the change adds a print-only command that no job or CI check runs, so a wrong listing would at worst mislead a writer, and the ten tests that ran cover both criteria.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints", exit 0
 - AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence", exit 0

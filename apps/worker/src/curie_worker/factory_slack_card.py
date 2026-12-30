@@ -470,7 +470,11 @@ _PUBLIC_LINES: dict[str, str] = {
     "needs a person": "Paused. Please see the message below.",
     "finished": "Finished.",
     "stopped": "This run was cancelled. There's nothing you need to do.",
-    "waiting on answers": "There's a question for you. Please see the message below.",
+    # A question notice follows only when the asked person is linked in Slack.
+    "waiting on answers": (
+        "There's a question for you on this ticket. Please answer it there, and the work will "
+        "continue."
+    ),
 }
 _PUBLIC_STATES: dict[str, CardState] = {
     "queued": "starting",

@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1: widgets/orders.py, `order_summary`: when `teams.of(request.user)` raises `teams.LookupFailed`, the code sets `team = None`, and the route then returns `[]` with HTTP 200. The repository's own facts say the team service times out a few times a day, so a team lead will sometimes see an empty summary with no error, which is a wrong result for a criterion that asks for the teams that ordered. Change it so a lookup failure returns an explicit error response (for example 503), or otherwise fails visibly. Also either use the looked-up team in the query or remove the lookup, since the count does not depend on it. Add a test that covers `LookupFailed`.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: delegated Database tests
+- AC2: delegated Database tests
