@@ -1,11 +1,13 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: "pull oci://registry.example.com/colour", the word is listed, because the command skips only inline code, fences, Markdown link targets and http(s) URLs. The search of docs/ finds no oci:// address, and AC2 does not name that form, so this is a made-up input.
-- Known limit: "<code>colour</code>" written as HTML, the word is listed. The search of docs/ finds no HTML <code> element.
-- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, the word is listed. The search of docs/ finds no escaped bracket in a link.
-- Known limit: a line of ``` inside a ~~~ fence, or the reverse, closes the fence early, because the one toggle accepts either marker. The search of docs/ does not report mixed markers, so no input in the repository triggers this.
-RISK: low - the command only prints matches and no job or CI check uses it. A wrong line would only mislead a writer who reads the output, and the change is covered by tests that ran after the last edit.
+- Known limit: `pull oci://registry.example.com/colour`, colour is listed because the skip rules cover only inline code, fences, link targets and http(s) URLs.
+- Known limit: `<code>colour</code>` written as an HTML element, colour is listed.
+- Known limit: `[page](docs/a\)colour.md)` with an escaped bracket in the link target, colour is listed because the target match stops at the escaped parenthesis.
+- Known limit: double-backtick inline code ``` ``colour`` ```, colour is listed because the inline-code pattern matches only single-backtick spans.
+- Known limit: an unclosed ``` or ~~~ fence, every later line of that file is skipped silently and its words are not listed.
+- TEXT: none; the case gives no draft pull request text to check.
+RISK: low - the change adds a print-only command that no job or CI check runs, so a wrong listing would at worst mislead a writer, and the ten tests that ran cover both criteria.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints", exit 0
 - AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence", exit 0

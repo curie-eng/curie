@@ -1,10 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1 (widgets/notices.py, `close_notices`): the `except client.EditFailed` branch does `return`, so the loop stops at the first failed edit and every later notice keeps "queued". The repository facts give a real input: `client.edit` raises `EditFailed` for a notice a person deleted, and one job in nine had at least one deleted notice. A job with a deleted notice before its other notices leaves those other notices showing "queued", which is the bug in the issue. Change the handler to log and continue to the next notice, and keep the job result unchanged.
-- AC2 (tests/test_notices.py, `test_a_failed_edit_keeps_the_job_result`): this test cannot fail on the base code. Base edits only `job.notices[0]` ("a"), so `fail_on("b")` never triggers and `job.result == "done"` holds without the change. The row is therefore an invalid test. Rewrite it so it fails on base, for example by making the first notice's edit fail and asserting that the later notices still get `"done"` and that the job result is unchanged.
-- AC1 coverage gap: `test_two_notices_are_closed` covers only the no-failure path. Add a case where an earlier notice's edit fails and a later notice must still be closed. That is the case the fix above needs, and it is the input the repository facts name.
+- AC1: `widgets/notices.py`, `close_notices`: the `except client.EditFailed` branch returns, so when one notice has been deleted, every notice after it stays "queued". The input is named in the repository facts: people delete notices, `client.edit` raises `EditFailed` for a deleted notice, and one job in nine has one. The fix is to log the failure and continue to the next notice, and to report the failure after the loop if it is needed.
+- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`: this test would also pass on the base code. The base edits only `job.notices[0]`, so `fail_on("b")` is never reached and `job.result` is `"done"` either way. The test does not show that a failed edit leaves the job result unchanged. It needs an assertion that fails on base, for example that the edit of "b" is attempted and the job result still holds after the failure in the loop. The test should also be run after the change to show it fails on base.
 OPEN QUESTIONS:
-- none
+- When a notice has been deleted, should the job still try the notices after it, or is a warning on that one notice the intended result?
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices, exit 0 (passes, but the criterion is not met for a failure before the last notice; see finding 1)
+- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices, exit 0 (passed, but the early return leaves later notices unedited when an edit fails)
 - AC2: refused invalid_test

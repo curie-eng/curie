@@ -1,7 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- widgets/dashboard.py:8 (AC1, correctness): `sorted(widgets, key=lambda w: w.created)[-1]` raises IndexError when `account.widgets()` is empty. The input is an account with no widgets, the ordinary state of a new account opening the dashboard. The base code renders that page without error (`widgets=[]`), so this breaks existing behavior. Handle the empty case, for example by passing no `newest` name when the list is empty, and add a test for an account with no widgets.
+- AC1, tests/test_dashboard.py `test_newest_widget_is_shown`: the test asserts only that `"cog"` appears in the dashboard text. Base code passes every widget to the template, so if the page lists widget names, `"cog"` already appears without this change and the test passes on base. It does not show that the newest widget is shown. Change the test to assert something only the new code produces, such as the newest name in the place the template renders `newest`, and confirm it fails on base.
+- AC1, widgets/dashboard.py, the added `newest = sorted(widgets, key=lambda w: w.created)[-1]`: an account with no widgets gives an empty list and raises IndexError. The base code renders that dashboard. Input: the dashboard of a new account with no widgets, an ordinary use of the feature. Guard the empty case, for example by passing `newest=None` and handling it in the template, and add a test for it.
+- AC1, candidate.patch: the patch passes `newest=newest.name` to `dashboard.html`, but contains no template hunk. Nothing in the candidate shows that the name is rendered. If the existing template already renders `newest`, cite that line. If not, the criterion is unmet and the template change must be in the patch.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_dashboard.py -k newest, exit 0
+- AC1: refused invalid_test

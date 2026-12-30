@@ -190,6 +190,19 @@ The reviewer writes it as a `Known limit:` note, and the pull request lists it.
 Wrong results on real inputs, unmet criteria, failing checks, tests that pass
 without the change, lost data and security problems block in every round.
 
+A gap in text is a note from round 3 on too: missing, unclear or badly
+formatted words in the pull request body, a commit message, a code comment or
+the format of the verification table. For the body, such as a red-on-base
+procedure without its cleanup step, the reviewer writes `Fix before publishing:`
+and the approval message tells the agent to correct it first. The contract still
+requires that text; the hook does not check the correction. A false or unproven
+claim that could mislead the person who merges, such as a check reported as
+passed that did not run, still blocks. The plain text at the top of the body, from
+`## In short` to `## Before you merge`, is the exception in every round: the
+reviewer writes a `TEXT:` note and the agent corrects it before it publishes. The
+hook refuses a second review of an unchanged checkout, so sending back only that
+text would stop the run.
+
 [`hooks/review_gate.py`](hooks/review_gate.py) enforces this, because the main
 model does not follow the protocol reliably. It routes every sub-agent call to
 the right reviewer and refuses any other named `subagent_type`, strips
@@ -303,7 +316,10 @@ per-subagent ceiling, so the cap applies to the factory model's requests too.
 Plan on 5 USD of OpenRouter credit per run. Both the account balance and the
 key's own limit count, and the smaller one is what a run can spend. When
 OpenRouter refuses a reviewer call for credit (HTTP 402), the run ends with the
-out-of-credits cause and the review is not retried.
+out-of-credits cause and the review is not retried. One HTTP 402 is different:
+when only other running requests hold the credit, the runner waits about a
+minute and sends the same request again, up to three times. This covers the
+factory model and both reviewers.
 
 ## What the bundle can reach
 

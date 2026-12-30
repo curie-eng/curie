@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: `problems()` detects only backtick fences (`^\s*```` ), so a `~~~` fence in the top part is not reported. The criterion says "a code fence". Detect `~~~` fences too, and add a test for a `~~~` fence in the top part.
-- AC1: `^\s*` lets a label indented by four or more spaces count as present (`    Background`), but Markdown renders that line as a code block, so the label is not in the top part as text. Require at most three leading spaces (`^ {0,3}`) for labels and add a test that a four-space-indented label is reported.
-- AC2: the criterion pattern `^(\d+)\. ` misses a criterion written with one leading space (` 3. text`), which is still an ordered list item in Markdown. A criterion without a check is therefore not reported. Allow up to three leading spaces (`^ {0,3}(\d+)\. `) and add a test for this case.
-- AC2: a "Verified by:" line inside a `~~~` fence nested in a list item counts as a check, although it is code and not a check line. Ignore fenced content when searching for "Verified by:", and add a test for this case.
+- AC1 (`problems()`, label check in `tests/test_example_ticket.py`): the pattern `^\s*` accepts a label indented by four spaces. Markdown renders that line as a code block, so a top part missing the label still passes. Limit leading indentation to at most three spaces, for both plain labels and headings.
+- AC1 (fence check): the pattern `^\s*```` matches only backtick fences. A `~~~` fence in the top part is not reported, although the criterion covers any code fence. Match both `` ` `` and `~` fences of three or more characters, with the same indentation limit.
+- AC2 (criterion loop, `^(\d+)\. `): a criterion written with one leading space (` 3. text`), which Markdown still renders as a list item, is not found. A criterion without "Verified by:" can therefore pass unreported. Allow up to three leading spaces before the number.
+- AC2 (`"Verified by:" not in body`): the check accepts a "Verified by:" line inside a `~~~` fence nested in a list item, where a reader does not see it as a check. Remove fenced blocks from the body before searching for the line.
 OPEN QUESTIONS:
 - none
 VERIFICATION:

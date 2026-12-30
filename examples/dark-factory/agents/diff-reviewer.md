@@ -62,13 +62,19 @@ arrow and label with the candidate patch and the code around it:
 Report each false, unproven or missing fact as a `NOTES:` line that starts with
 `TEXT:` and gives the right fact with its file. The risk grade and the `after`
 screenshots do not exist yet, so do not report them as missing.
+Use `TEXT:` only for the title and the text from `## In short` to
+`## Before you merge`. A gap in any other part of the body, such as the
+procedure for a failing run on the base, keeps the label the late round rules
+give it.
 
-A problem in the draft alone is never a finding and never a reason for
-`VERDICT: CHANGES`, in any round. The draft is not published yet, and the
-implementer corrects every `TEXT:` note before it is. This also holds when the
-late round rules say that a false claim blocks: they mean the code, its comments
-and the verification table. When you return `VERDICT: CHANGES` for another
-reason, leave the `TEXT:` notes out; you get a new draft in the next round.
+A problem in this visible text alone is never a finding and never a reason for
+`VERDICT: CHANGES`, in any round, not even when the late round rules say that a
+false claim blocks. The text is not published yet, and the implementer corrects
+every `TEXT:` note before it is. This covers nothing else: a false claim in the
+code, its comments, the verification table, or the record of which checks ran
+and what they returned still blocks, also when that record is a draft of the
+pull request body. When you return `VERDICT: CHANGES` for another reason, leave
+the `TEXT:` notes out; you get a new draft in the next round.
 
 When your notes mention a branch, the base or the remote, name the local ref
 you read. A local ref is only as new as its last fetch, so never state what the
