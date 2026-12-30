@@ -323,7 +323,8 @@ def _with_url(line: str, url: object) -> str:
 
 
 def _root_line(payload: dict[str, Any]) -> str:
-    line = f"Factory run: {_escaped(payload.get('repository_path') or '')} {_issue_label(payload)}"
+    repository = _escaped(payload.get("repository_path") or "")
+    line = f"Factory run: {repository} issue ticket {_issue_label(payload)}"
     title = payload.get("title")
     if title:
         line += f" {_escaped(title)}"
@@ -601,7 +602,10 @@ class PublicIssueReference:
 def _public_root_text(reference: PublicIssueReference) -> str:
     """A public root: the repository, the issue number, any title, and the link."""
 
-    line = f"Factory run: {_escaped(reference.repository_path)} #{_escaped(reference.issue_id)}"
+    line = (
+        f"Factory run: {_escaped(reference.repository_path)} "
+        f"issue ticket #{_escaped(reference.issue_id)}"
+    )
     title = inert_title(reference.title)
     return _with_url(f"{line} {title}" if title else line, reference.url)
 

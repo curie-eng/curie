@@ -3625,7 +3625,7 @@ An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
-A configured thread's root is one line, `Factory run: <repository> <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
+A configured thread's root is one line, `Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
 1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
@@ -3662,7 +3662,7 @@ this root-only exception is recorded in
 [ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md).
 
 For a publicly accessible repository, the root then gets the issue title:
-`Factory run: <repository> #<number> <issue title>`, with the same link. The
+`Factory run: <repository> issue ticket #<number> <issue title>`, with the same link. The
 root is posted first, and the title is edited in after the API has verified
 the repository's visibility, usually within seconds. A private repository
 keeps the root without a title. So does a repository whose visibility could
