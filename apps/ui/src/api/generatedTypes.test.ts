@@ -66,4 +66,18 @@ describe("generated API type gate", { timeout: 30_000 }, () => {
     expect(missing.status).toBe(1);
     expect(missing.stderr).toContain("API types are missing");
   });
+
+  // Mirrors the CI `pnpm gen:api-types --check` drift gate against the real
+  // committed schema and artifact, not only the temporary copies above, so a
+  // stale `src/api/generated.ts` fails here before CI sees it.
+  it("keeps the committed generated types current with openapi.json", () => {
+    const committedOutput = fileURLToPath(new URL("./generated.ts", import.meta.url));
+    const committed = spawnSync(
+      process.execPath,
+      [generator, "--schema", source, "--output", committedOutput, "--check"],
+      { encoding: "utf8" },
+    );
+    expect(committed.status).toBe(0);
+    expect(committed.stderr).toBe("");
+  });
 });
