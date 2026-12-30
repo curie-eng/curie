@@ -201,10 +201,17 @@ provide the equivalent provider-specific steps.
    invoke
    `$review-pr <pr-url>`. The [PR review guide](guides/factory-pr-review.md)
    covers component details, coverage, manual tests and approved feedback.
-5. **Answer questions or request a revision.** When the factory needs
-   something it cannot find, it investigates first, then posts its numbered
+5. **Answer questions or request a revision.** The factory decides small open
+   choices itself, such as a format or a default, and lists them under "Decided
+   without asking" near the top of the pull request; a comment there changes
+   them. It asks when a choice is hard to undo: it deletes or migrates data,
+   changes permissions or security, costs a lot of money, changes something
+   users see that the ticket doesn't mention, or overturns a recorded decision.
+   It also asks when the ticket contradicts itself or lacks a fact that only its
+   people have. It investigates first, then posts at most three numbered
    questions as one comment on the ticket and stops; the ticket carries
-   `curie-factory:questions`. Answer with a plain comment on the ticket, from
+   `curie-factory:questions`. Each question has 2 to 4 options with the
+   recommended one first, so `1A` is a full answer. Answer with a plain comment on the ticket, from
    someone who could have started it (on Jira, someone the binding allows to
    start work). No mention and no relabel: the factory reads the whole thread
    and starts again. It asks at most three rounds per ticket. Edits, bot
@@ -318,7 +325,10 @@ A ticket can also be too big for one run, because it needs several new
 mechanisms at once. When one part is useful on its own and the rest builds on
 it, the factory builds that part, and the pull request says what is left out.
 Merging it may close the ticket, so open a new ticket for the rest. Otherwise
-the factory asks one question that proposes how to split the ticket. A comment
+the factory asks one question that proposes how to split the ticket. When a part
+keeps drawing review findings and the main part works without it, the factory
+takes that part out after the third review and names it as a follow-up in the
+pull request. What it publishes still needs the diff reviewer's approval. A comment
 that says which part to build, or to build all of it, settles that.
 
 ## CI is part of the result

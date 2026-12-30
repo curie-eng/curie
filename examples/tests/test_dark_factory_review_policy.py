@@ -518,6 +518,8 @@ def test_diff_round_ci_rounds_keep_their_three_round_marker(
 
 
 LATE_RULES = "LATE ROUND RULES"
+NARROWED_RULES = "NARROWED CHANGE RULES"
+NARROW = "find out whether it keeps growing"
 
 
 def _diff_prompt(s: Any) -> str:
@@ -547,6 +549,7 @@ def test_late_round_rules_reach_the_diff_reviewer_from_round_three_only(tmp_path
             assert f"sent back {round_ - 1} times" in rules
             # The label the approval message looks for.
             assert '"- Fix before publishing: ' in rules
+            assert (NARROWED_RULES in rules) == (round_ > 3)
         if round_ < 5:
             _diff_changes(s, f"finding of round {round_}")
             _edit_source(s, f"rework {round_}")
@@ -602,6 +605,85 @@ def test_late_round_text_note_is_repeated_when_the_run_goes_to_publish(
 def test_late_round_rules_never_reach_the_plan_reviewer(tmp_path: Path) -> None:
     s = _prompted(tmp_path)
     assert LATE_RULES not in s.pre("Agent", PLAN_INPUT)["updatedInput"]["prompt"]
+
+
+def _late_rounds(s: Any) -> list[tuple[bool, bool]]:
+    """For rounds 1 to 4: did the reviewer get the narrowed rules, and the agent the hint?"""
+    seen = []
+    for round_ in range(1, 5):
+        rules = NARROWED_RULES in _diff_prompt(s)
+        context = _diff_changes(s, f"finding of round {round_}")
+        assert f"finding of round {round_}" not in context.partition(NARROW)[2]
+        assert f"round {round_ + 1} of 5" in context
+        seen.append((rules, NARROW in context))
+        _edit_source(s, f"rework {round_}")
+    return seen
+
+
+def test_a_change_may_be_narrowed_after_the_third_round_that_asks_for_changes(
+    tmp_path: Path,
+) -> None:
+    """The agent hears it with the third CHANGES; the next reviewer knows the rule."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+
+    assert _late_rounds(s) == [(False, False), (False, False), (False, True), (True, True)]
+
+
+def test_a_narrowed_change_still_needs_an_approval(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _late_rounds(s)
+    # The checkout after the last edit is the narrowed one, and nobody has read it yet.
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _edit_source(s, "a part taken out after the approval")
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+def test_the_hint_counts_the_reviews_that_are_really_left(tmp_path: Path) -> None:
+    """An approval that a later edit cleared is one of the seven reviews."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for number in range(3):
+        s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+        _edit_source(s, f"edit {number}")
+    for number in range(2):
+        _diff_changes(s, FINDING)
+        _edit_source(s, f"rework {number}")
+
+    assert "sent back 3 times, and 1 review is left" in _diff_changes(s, FINDING)
+
+
+def test_a_state_file_without_the_follow_up_flag_never_narrows(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    (path,) = (tmp_path / "state").glob("*.json")
+    state = json.loads(path.read_text())
+    del state["pull_request_follow_up"]
+    path.write_text(json.dumps(state))
+
+    assert _late_rounds(s) == [(False, False)] * 4
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [f"{gate.ISSUE}\nCurie pull request follow-up.", _ci_text(2)],
+    ids=["follow-up", "ci-round"],
+)
+def test_a_change_with_an_open_pull_request_is_never_narrowed(tmp_path: Path, prompt: str) -> None:
+    """The part may be published there already."""
+    s = _session(tmp_path)
+    s.fire("UserPromptSubmit", prompt=prompt)
+    s.load_workflow()
+    if "follow-up" in prompt:
+        _plan_approved(s)
+    _edit_source(s, "a first change")
+
+    assert _late_rounds(s) == [(False, False)] * 4
 
 
 def test_round_cap_five_changes_log_one_review_refused_line(tmp_path: Path) -> None:

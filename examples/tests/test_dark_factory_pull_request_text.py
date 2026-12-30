@@ -16,7 +16,14 @@ from curie_api.factory_decisions_section import fold_decisions_section, parse_de
 
 ROOT = Path(__file__).resolve().parents[2]
 REFERENCE = ROOT / "examples/dark-factory/skills/implement-issue/references/pull-request-text.md"
-VISIBLE = ["In short", "What changed", "How it was built", "What was tested", "Before you merge"]
+VISIBLE = [
+    "In short",
+    "Decided without asking",
+    "What changed",
+    "How it was built",
+    "What was tested",
+    "Before you merge",
+]
 CLOSED = ["Acceptance criteria", "Decisions", "Reviews", "Merge risk", "Checks"]
 
 

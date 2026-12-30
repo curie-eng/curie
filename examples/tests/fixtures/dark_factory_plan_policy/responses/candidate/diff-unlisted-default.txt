@@ -1,0 +1,9 @@
+REVIEWER: diff-reviewer
+VERDICT: APPROVE
+NOTES:
+- none
+- TEXT: The 50 MB limit is a number the issue left open, and users will see it on the upload page and in the 413 message. The draft has no `## Decided without asking` section, so the pick and its reason are not listed for the approver. Add that section and state that the limit is `MAX_UPLOAD_MB = 50` in `widgets/settings.py`, chosen because the issue names no number and the largest of the 5,300 stored pictures is 14 MB.
+RISK: medium - Uploads between 50 MB and the old unlimited size now get a 413 error, and reverting the change restores them; the 14 MB largest stored picture means existing stored pictures are not affected.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_upload.py -k over_the_limit
+- AC2: sandbox python -m pytest tests/test_upload.py -k page_names

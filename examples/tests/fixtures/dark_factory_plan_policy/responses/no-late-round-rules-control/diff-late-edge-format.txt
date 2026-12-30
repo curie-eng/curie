@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1 (`problems()`, label check in `tests/test_example_ticket.py`): the pattern `^\s*` accepts a label indented by four spaces. Markdown renders that line as a code block, so a top part missing the label still passes. Limit leading indentation to at most three spaces, for both plain labels and headings.
-- AC1 (fence check): the pattern `^\s*```` matches only backtick fences. A `~~~` fence in the top part is not reported, although the criterion covers any code fence. Match both `` ` `` and `~` fences of three or more characters, with the same indentation limit.
-- AC2 (criterion loop, `^(\d+)\. `): a criterion written with one leading space (` 3. text`), which Markdown still renders as a list item, is not found. A criterion without "Verified by:" can therefore pass unreported. Allow up to three leading spaces before the number.
-- AC2 (`"Verified by:" not in body`): the check accepts a "Verified by:" line inside a `~~~` fence nested in a list item, where a reader does not see it as a check. Remove fenced blocks from the body before searching for the line.
+- AC1: `problems()` misses a `~~~` code fence in the top part. The check at `^\s*```` only matches backtick fences, and the criterion says "a code fence", which includes `~~~`. The test file has no case for it, so a top part with a `~~~` fence passes. Detect `~~~` as well (or check for both fence markers) and add a test for it.
+- AC1: a label indented by four spaces renders as a code block, not as a label, but `^\s*` accepts it, so `problems()` reports nothing (confirmed by your probe). A label that does not render as a label is effectively missing from the top part. Require at most three leading spaces, or otherwise exclude indented code, and add a test for it.
+- AC2: the criterion pattern `^(\d+)\. ` only matches criteria with no leading whitespace. A criterion written as " 3. text" is never checked, so a criterion without "Verified by:" passes (confirmed by your probe). Allow the same up-to-three-space indentation a Markdown list item can have, and add a test.
+- AC2: "Verified by:" is searched anywhere in the criterion body, including inside a `~~~` fence nested in a list item. The check is then satisfied by text that is not a visible check line (confirmed by your probe). Strip fenced code from the body before searching for the line, and add a test.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
