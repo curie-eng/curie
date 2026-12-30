@@ -1700,7 +1700,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11720
+      "cardinality_bound": 11760
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -2028,7 +2028,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11720
+      "cardinality_bound": 11760
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2349,7 +2349,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2344
+      "cardinality_bound": 2352
     },
     "curie.background.loop": {
       "type": "counter",
