@@ -76,12 +76,12 @@ async def offer_account_link(
     )
     relink = False
     if resolution.principal_id is not None:
-        # Only a person who signed in with GitHub can restore a GitHub link here:
+        # Only a person who signed in with this GitHub host can restore a link here:
         # this sign-in would find a different person for anyone else.
         person = await session.get(Principal, resolution.principal_id)
         relink = (
             person is not None
-            and account_linking.is_github_issuer(person.idp_issuer)
+            and person.idp_issuer == account_linking.github_issuer(item.repository.host)
             and not await code_host_links(session, person.id, item.repository)
         )
     if resolution.reason != "no_link" and not relink:

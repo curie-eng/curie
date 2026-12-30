@@ -5697,6 +5697,8 @@ app needs `app_mentions:read` and `chat:write`, which it already has. With
 workspace name; without them it shows the ids only.
 
 Until every value is set, the private message names the ones that are missing.
+Curie cannot check step 1: when the callback URL is not registered, GitHub shows
+the person a `redirect_uri` error. Try the link once yourself after the setup.
 `factory.accountLinking: false` turns the offer off: open links stop working and
 existing links stay. This flow is not offered in personal mode, on a tenant with
 a configured directory or HTTP identity authority, or for a repository outside

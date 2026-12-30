@@ -1340,7 +1340,8 @@ personalClaude:
 # The console's absolute origin, as a person's browser opens it, for example
 # https://console.example.com. The rejected Claude plan direct message links to
 # <origin>/settings/claude-plan (#5720); empty omits its button. Account linking
-# in service mode (factory.accountLinking) needs an https origin here.
+# in service mode (factory.accountLinking) needs an https origin here, unless
+# CURIE_OIDC_REDIRECT_URI is set: then it uses that address.
 console:
   origin: ""
 # ---------------------------------------------------------------------------

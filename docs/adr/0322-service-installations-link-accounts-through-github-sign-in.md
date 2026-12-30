@@ -72,7 +72,7 @@ that GitHub account to one principal. Linking grants nothing by itself.**
 5. **No new permission.** A link says who someone is. What they may do is still
    read from the code host each time they act, as ADR 0291 decision 3 requires.
 6. **Operator control.** Linking is offered only when the App client id, its
-   client secret and an `https` Console origin are configured; until then the
+   client secret and an `https` public address are configured; until then the
    private message names the settings that are missing. One setting turns it off:
    no new link is issued and open links stop working, while existing links stay.
    An operator can list the links and remove one.
@@ -102,9 +102,11 @@ Alternative 1 removes this risk at the cost of more setup.
 
 1. A person becomes recognizable in Slack without an operator, and the same pair
    lets the factory mention the person who applied a label.
-2. The factory's GitHub App needs a callback URL and a client secret. Their
-   absence leaves the refusals as they are, plus a message that says what is
-   missing.
+2. The factory's GitHub App needs a callback URL and a client secret. Without the
+   client settings or the public address the refusals stay as they are, plus a
+   message that says what is missing. Curie cannot see whether the callback URL
+   is registered: without it GitHub shows the person an error after they open the
+   sign-in, and nothing is linked.
 3. The people of such an installation are keyed by GitHub accounts. If it later
    adds an organization sign-in, that sign-in creates separate principals; an
    operator removes the old links before the accounts can be linked to them.

@@ -134,8 +134,9 @@ REFUSALS: dict[int, tuple[str, tuple[str, ...]]] = {
     401: (
         "Sign in required",
         (
-            "Your organization sign-in did not carry over to this step.",
-            "Open the link from Slack again and sign in.",
+            "Your sign-in did not carry over to this step, or the link expired.",
+            "Open the link from Slack again and sign in. If it no longer works, send your "
+            "request again in Slack to get a new link.",
         ),
     ),
     403: (

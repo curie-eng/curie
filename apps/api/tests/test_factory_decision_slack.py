@@ -737,7 +737,7 @@ def test_a_threaded_mention_decides_through_the_dispatcher_and_the_worker(
     _acknowledged(
         stack.steer_queued(stranger.slack_user, _reply("once", ref, "4"), thread_ts=run.root_ts),
         "sender_unverified",
-        "Your Slack account is not verified for this workspace.",
+        "its sender's Slack account is not linked to a GitHub account.",
     )
 
     stale = stack.steer(writer.slack_user, _reply("once", ref, "3"), thread_ts=run.root_ts)

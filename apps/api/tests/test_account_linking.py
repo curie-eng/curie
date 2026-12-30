@@ -360,8 +360,13 @@ def test_linking_gives_no_permission_the_github_account_does_not_have(
             SecretStr(""),
             "factory.githubAppClientSecretExistingSecret",
         ),
-        ("console_origin", "", "console.origin"),
-        ("console_origin", "http://console.example.com", "console.origin"),
+        ("console_origin", "", "console.origin (an https address)"),
+        ("console_origin", "http://console.example.com", "console.origin (an https address)"),
+        (
+            "oidc_redirect_uri",
+            "http://console.example.com/api/console/oidc/callback",
+            "CURIE_OIDC_REDIRECT_URI (an https address)",
+        ),
     ],
 )
 def test_a_missing_setting_is_named_and_no_link_is_issued(
@@ -485,6 +490,19 @@ def test_an_older_sign_in_cannot_replace_a_newer_one(
 
 def test_a_person_from_another_sign_in_gets_no_link_that_must_fail(stack: SteeringStack) -> None:
     run, person = stack.open_steered_run(), stack.person(github=False)
+    refused, private = _ask(stack, person.slack_user, run)
+    _api_refused(refused, "code_host_identity_missing")
+    assert private is None
+
+
+def test_a_person_of_another_github_host_gets_no_link_that_must_fail(
+    stack: SteeringStack,
+) -> None:
+    run, person = stack.open_steered_run(), stack.person(github=False)
+    sql_rows(
+        "UPDATE curie.principals SET idp_issuer = 'github-app:ghe.example.com' WHERE id = :id",
+        {"id": person.principal_id},
+    )
     refused, private = _ask(stack, person.slack_user, run)
     _api_refused(refused, "code_host_identity_missing")
     assert private is None

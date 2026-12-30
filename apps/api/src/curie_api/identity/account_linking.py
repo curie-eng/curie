@@ -37,6 +37,10 @@ class AccountTaken(ValueError):
     """The Slack or GitHub account, or the person, already has another link."""
 
 
+def github_issuer(host: str) -> str:
+    return ISSUER_PREFIX + host.lower()
+
+
 def is_github_issuer(issuer: str) -> bool:
     return issuer.startswith(ISSUER_PREFIX)
 
@@ -74,7 +78,7 @@ def public_api_base(settings: Settings) -> str | None:
 
 
 def missing_settings(settings: Settings) -> list[str]:
-    """The chart values an operator still has to fill in, by name."""
+    """The settings an operator still has to fill in, by the name they set them under."""
 
     missing = []
     if forges_registry(settings).github_code_host() is None:
@@ -84,7 +88,12 @@ def missing_settings(settings: Settings) -> list[str]:
     if not settings.factory_github_app_client_secret.get_secret_value():
         missing.append("factory.githubAppClientSecretExistingSecret")
     if public_api_base(settings) is None:
-        missing.append("console.origin")
+        # A configured sign-in address wins, so only fixing that one helps.
+        missing.append(
+            "CURIE_OIDC_REDIRECT_URI (an https address)"
+            if settings.oidc_redirect_uri
+            else "console.origin (an https address)"
+        )
     return missing
 
 
@@ -103,7 +112,7 @@ def configuration(settings: Settings) -> Configuration | None:
 
 def issuer(settings: Settings) -> str | None:
     config = configuration(settings)
-    return None if config is None else ISSUER_PREFIX + config.host.lower()
+    return None if config is None else github_issuer(config.host)
 
 
 def authorize_url(settings: Settings, config: Configuration, *, state: str, verifier: str) -> str:
