@@ -176,6 +176,20 @@ def github(monkeypatch: pytest.MonkeyPatch) -> GitHubSignIn:
     return provider
 
 
+def _forget_people() -> None:
+    """The database outlives a test, and these tests count its tokens, links and people."""
+
+    mine = "(SELECT id FROM curie.principals WHERE idp_issuer LIKE 'github-app:%')"
+    for statement in (
+        "DELETE FROM curie.identity_connect_tokens",
+        f"DELETE FROM curie.identity_audit_events WHERE principal_id IN {mine}",
+        f"DELETE FROM curie.identity_links WHERE principal_id IN {mine}",
+        f"DELETE FROM curie.principals WHERE id IN {mine}",
+        "UPDATE curie.identity_links SET revoked_at = now() WHERE revoked_at IS NULL",
+    ):
+        sql_rows(statement)
+
+
 @pytest.fixture
 def stack(steering: SteeringStack, monkeypatch: pytest.MonkeyPatch) -> Iterator[SteeringStack]:
     """The steering stack with account linking set up as an operator sets it up."""
@@ -185,7 +199,9 @@ def stack(steering: SteeringStack, monkeypatch: pytest.MonkeyPatch) -> Iterator[
     monkeypatch.setattr(settings, "factory_github_app_client_id", CLIENT_ID)
     monkeypatch.setattr(settings, "factory_github_app_client_secret", SecretStr(CLIENT_SECRET))
     monkeypatch.setattr(settings, "console_origin", ORIGIN)
+    _forget_people()
     yield steering
+    _forget_people()
 
 
 _USERS = iter(range(1, 1000))
@@ -207,7 +223,7 @@ def _ask(stack: SteeringStack, user: str, run: SteerRun) -> tuple[Attempt, Slack
 
     since = len(stack.slack.calls)
     attempt = stack.steer_queued(user, "Please rename the helper", thread_ts=run.root_ts)
-    private = [c for c in stack.slack.calls[since:] if c.method == "chat.postEphemeral"]
+    private = [c for c in stack.slack.calls[since:] if c.method == "chat.postEphemeral" and c.ok]
     assert len(private) <= 1
     return attempt, private[0] if private else None
 
@@ -256,7 +272,8 @@ def _links() -> list[dict[str, Any]]:
 
 def _principals() -> list[dict[str, Any]]:
     return sql_dicts(
-        "SELECT id, idp_issuer, idp_subject FROM curie.principals WHERE idp_issuer <> ''"
+        "SELECT id, idp_issuer, idp_subject FROM curie.principals "
+        "WHERE idp_issuer LIKE 'github-app:%'"
     )
 
 
@@ -314,7 +331,9 @@ def test_a_refused_person_links_both_accounts_and_is_then_accepted(
     # The link worked once.
     assert Browser(stack.client).get(link).status_code == 400
     # Signing in made no Console session and no administrator.
-    assert sql_dicts("SELECT id FROM curie.console_sessions") == []
+    assert not sql_rows(
+        "SELECT id FROM curie.console_sessions WHERE principal_id = :id", {"id": person["id"]}
+    )
 
 
 def test_linking_gives_no_permission_the_github_account_does_not_have(
@@ -396,7 +415,8 @@ def test_an_undelivered_private_message_is_said_in_the_thread(
         monkeypatch.setattr(factory_steering, "_LINK_NOTICE_S", 0.2)
         stack.slack.hold_next(lambda method, _: method == "chat.postEphemeral")
     else:
-        stack.slack.fail_next("chat.postEphemeral", token=None, error="user_not_in_channel")
+        for _ in range(10):  # the gateway retries a refused post
+            stack.slack.fail_next("chat.postEphemeral", token=None, error="user_not_in_channel")
     try:
         refused, _ = _ask(stack, _slack_user(), run)
         assert stack.slack.hold_entered.is_set() == slow
@@ -542,6 +562,8 @@ def test_an_operator_sees_and_removes_a_link_and_the_person_can_link_again(
         if code == "code_host_identity_missing":
             wrong = browser.confirm(again, browser.sign_in(again, github, _account(stack)))
             assert wrong.status_code == 409
+            # The same page lets the person pick the right account.
+            assert "Use a different GitHub account" in browser.get(again).text
         assert browser.confirm(again, browser.sign_in(again, github, account)).status_code == 200
         accepted, _ = _ask(stack, user, run)
         assert accepted.reply is not None and accepted.reply["outcome"] == "admitted"

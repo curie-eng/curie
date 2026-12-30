@@ -244,10 +244,12 @@ def render_pair_page(
         )
     else:
         github = action.who
+        target = escape(action.target, quote=True)
         step = (
-            f'<form method="post" action="{escape(action.target, quote=True)}/confirm">'
+            f'<form method="post" action="{target}/confirm">'
             f'<input type="hidden" name="csrf" value="{escape(action.csrf, quote=True)}">'
             '<button type="submit">Link these accounts</button></form>'
+            f'<p class="note"><a href="{target}/github">Use a different GitHub account</a></p>'
         )
     return _document(
         "Link accounts",
