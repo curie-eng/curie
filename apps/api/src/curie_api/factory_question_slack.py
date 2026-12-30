@@ -65,9 +65,8 @@ from .factory_slack import (
     thread_mapping,
 )
 from .forges.errors import ForgeError
-from .forges.github.tracker import GitHubTracker
 from .forges.registry import forges_registry
-from .forges.trackers import issue_link, tracker_for_work_item
+from .forges.trackers import github_tracker_for_work_item, issue_link
 from .forges.types import GITHUB, ReplyTarget
 from .github_app import GitHubAppError
 from .github_review_events import FeedbackUnavailable
@@ -314,10 +313,10 @@ async def answer(
         code_host, link = linked
 
     try:
-        tracker = tracker_for_work_item(
+        tracker = github_tracker_for_work_item(
             registry, client, issue, repository, item.code_host_installation_id
         )
-        if not isinstance(tracker, GitHubTracker):
+        if tracker is None:
             return refused(TICKET_ONLY)
         # A renamed repository's reused name must not answer for the bound one.
         if not await tracker.repository_is_bound():

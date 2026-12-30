@@ -149,7 +149,8 @@ class Thread:
         row = _round_row(self.job.work_item_id)
         fence = self.world.github.clock if row is None else row["answer_after"]
         assert fence is not None
-        return Reply(user, text, f"{fence.timestamp() + after:.0f}.{next(_N):06d}")
+        # Whole seconds, rounded down as the question's own second is.
+        return Reply(user, text, f"{int(fence.timestamp() + after)}.{next(_N):06d}")
 
     def data(self, reply: Reply) -> FactorySlackSteerIn:
         delivery_id = f"Ev0ANS{uuid.uuid4().hex[:10].upper()}"
