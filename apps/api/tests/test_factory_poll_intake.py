@@ -2614,3 +2614,129 @@ def test_backfill_transient_failure_retries_without_an_issue_edit(
     assert [row["id"] for row in _requests(number)] == [
         _label_request_id(number, event_id)
     ]
+
+
+def test_backfill_shares_one_permission_read_across_answered_issues_for_one_actor(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    _client, github = poll_factory
+    first = github.plant_issue()
+    second = github.plant_issue()
+    _run_once(github)
+    event_ids = {number: github.issues[number].event_id for number in (first, second)}
+    first_request = _requests(first)
+    second_request = _requests(second)
+
+    _clear_occurrences(first)
+    _clear_occurrences(second)
+    github.calls.clear()
+    github._etags["issues"] = '"shared-backfill"'
+    github._etags["events"] = '"shared-backfill-events"'
+    _run_once(github)
+
+    permission_reads = [
+        request
+        for request in github.calls
+        if request.url.path == f"/repos/{REPO}/collaborators/{SENDER}/permission"
+    ]
+    assert len(permission_reads) == 1
+    for number in (first, second):
+        [occurrence] = _occurrences(number)
+        assert occurrence["provider_event_id"] == str(event_ids[number])
+    assert _requests(first) == first_request
+    assert _requests(second) == second_request
+
+
+def test_backfill_shares_failed_permission_read_and_retries_next_pass(
+    poll_factory: tuple[TestClient, PollGitHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, github = poll_factory
+    first = github.plant_issue()
+    second = github.plant_issue()
+    _run_once(github)
+    event_ids = {number: github.issues[number].event_id for number in (first, second)}
+    _clear_occurrences(first)
+    _clear_occurrences(second)
+    [before_cursor] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    before_etag = before_cursor["etags"][f"issues:{LABEL}"]
+
+    permission_path = f"/repos/{REPO}/collaborators/{SENDER}/permission"
+    original = github.handle
+    failed_attempts: list[httpx.Request] = []
+
+    def permission_unavailable(request: httpx.Request) -> httpx.Response:
+        if request.url.path == permission_path:
+            failed_attempts.append(request)
+            return httpx.Response(503, json={"message": "Permission unavailable"})
+        return original(request)
+
+    monkeypatch.setattr(github, "handle", permission_unavailable)
+    github.calls.clear()
+    github._etags["issues"] = '"shared-backfill-failed"'
+    github._etags["events"] = '"shared-backfill-failed-events"'
+    _run_once(github)
+
+    assert len(failed_attempts) == 1
+    assert _occurrences(first) == []
+    assert _occurrences(second) == []
+    [after_failed] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    assert after_failed["etags"][f"issues:{LABEL}"] == before_etag
+    assert after_failed["etags"][f"issues:{LABEL}"] != github._etags["issues"]
+
+    # A fresh pass retries the provider read without an issue edit.
+    monkeypatch.setattr(github, "handle", original)
+    github.calls.clear()
+    _run_once(github)
+
+    assert len([r for r in github.calls if r.url.path == permission_path]) == 1
+    for number in (first, second):
+        [recovered] = _occurrences(number)
+        assert recovered["provider_event_id"] == str(event_ids[number])
+
+
+def test_pass_permissions_shares_an_in_flight_failure_and_retries_next_pass() -> None:
+    from types import SimpleNamespace
+
+    from curie_api.factory_poll_intake import _PassPermissions
+    from curie_api.forges.errors import Unavailable
+
+    class Tracker:
+        def __init__(self, *, fail: bool) -> None:
+            self.fail = fail
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def label_permission(self, notice: Any) -> str | None:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            if self.fail:
+                raise Unavailable("permission")
+            return None
+
+    async def exercise() -> None:
+        first = SimpleNamespace(sender_id=1, sender_login="example-reviewer")
+        second = SimpleNamespace(sender_id=1, sender_login="example-reviewer")
+        failing = Tracker(fail=True)
+        cache = _PassPermissions()
+        one = asyncio.create_task(cache.check(failing, first))
+        await failing.started.wait()
+        assert not one.done()
+        two = asyncio.create_task(cache.check(failing, second))
+        await asyncio.sleep(0)
+        # The second eligible issue is waiting on the in-flight shared read.
+        assert not two.done()
+        failing.release.set()
+        outcomes = await asyncio.gather(one, two, return_exceptions=True)
+        assert all(isinstance(outcome, Unavailable) for outcome in outcomes)
+        assert failing.calls == 1
+
+        recovering = Tracker(fail=False)
+        recovering.release.set()
+        next_pass = _PassPermissions()
+        assert await next_pass.check(recovering, first) is None
+        assert recovering.calls == 1
+
+    asyncio.run(exercise())

@@ -273,11 +273,37 @@ async def _label_already_admitted(
         )
 
 
+class _PassPermissions:
+    """One repository label pass's shared provider actor-permission reads.
+
+    Every eligible already-answered issue in a pass may backfill its occurrence,
+    but the provider permission is a property of the actor and repository. The
+    first caller starts one task for the read and concurrent or later callers in
+    the same pass await that task, so they share its result or failure and a
+    provider outage does not retry serially inside the pass. Awaiting the task
+    is a dependency the simulated cadence clock already recognizes. Each result
+    is still only reused after the issue's own eligibility checks, and the next
+    pass builds a new cache and retries.
+    """
+
+    def __init__(self) -> None:
+        self._reads: dict[tuple[int, str], asyncio.Task[str | None]] = {}
+
+    async def check(self, tracker: GitHubTracker, notice: FactoryNotice) -> str | None:
+        key = (notice.sender_id, notice.sender_login)
+        read = self._reads.get(key)
+        if read is None:
+            read = asyncio.create_task(tracker.label_permission(notice))
+            self._reads[key] = read
+        return await read
+
+
 async def _selection_backfill_allowed(
     sessionmaker: async_sessionmaker[AsyncSession],
     tracker: GitHubTracker,
     notice: FactoryNotice,
     issue: TrackerIssueRef,
+    permissions: _PassPermissions,
 ) -> bool:
     """Whether this unchanged canonical label event may backfill an occurrence.
 
@@ -319,7 +345,7 @@ async def _selection_backfill_allowed(
             return False
     if notice.actor_refusal is not None:
         return False
-    return await tracker.label_permission(notice) is None
+    return await permissions.check(tracker, notice) is None
 
 
 async def poll_once(
@@ -749,6 +775,7 @@ async def _admit_labeled(
         agent_id = matches[0].agent_id if len(matches) == 1 else None
 
     held: set[int] = set()
+    permissions = _PassPermissions()
 
     async def admit(issue: Any) -> bool:
         if not isinstance(issue, dict) or "pull_request" in issue:
@@ -816,7 +843,7 @@ async def _admit_labeled(
                 try:
                     issue = tracker.issue(number)
                     if await _selection_backfill_allowed(
-                        sessionmaker, tracker, notice, issue
+                        sessionmaker, tracker, notice, issue, permissions
                     ):
                         issue_url: str | None
                         try:
