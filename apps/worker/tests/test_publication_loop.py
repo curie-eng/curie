@@ -1335,6 +1335,9 @@ class _CodeHost:
         self.metadata_head_sha = PRIOR_HEAD
         self.metadata_updated_at: datetime | None = METADATA_UPDATED_AT
         self.metadata_error: Exception | None = None
+        self.text_refresh_calls: list[tuple[uuid.UUID, str]] = []
+        self.text_refresh_error: Exception | None = None
+        self.text_refresh_before: Callable[[], None] | None = None
 
     def _pull(self, *, number: int, url: str, state: str, head_sha: str) -> Any:
         return self.module.PublicationPullState(
@@ -1425,6 +1428,22 @@ class _CodeHost:
                 head_sha=self.metadata_head_sha,
             ),
             updated_at=self.metadata_updated_at,
+        )
+
+    def refresh_pull_request_text(
+        self, publication_id: uuid.UUID, *, expected_head_sha: str
+    ) -> Any:
+        self.calls.append("refresh_pull_request_text")
+        self.text_refresh_calls.append((publication_id, expected_head_sha))
+        if self.text_refresh_before is not None:
+            self.text_refresh_before()
+        if self.text_refresh_error is not None:
+            raise self.text_refresh_error
+        return self._pull(
+            number=123,
+            url=self.pr_url,
+            state=self.state,
+            head_sha=self.head_sha,
         )
 
     def allow_exact_revision(
@@ -5267,11 +5286,91 @@ async def test_post_push_stored_pull_is_read_again_and_published(
         "read_pull_request",
         "verify_revision_commit",
         "read_pull_request",
+        "refresh_pull_request_text",
     ]
     assert github.recover_calls == []
     assert len(cluster.applied) == 1
     assert [a["head_sha"] for a in lineage.advances] == [REVISION_HEAD]
     assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+
+
+async def test_existing_pull_request_text_is_refreshed_once_before_publishing(
+    publication: Any,
+) -> None:
+    lineage = _Lineage()
+    loop, store, _, _, github, _ = _loop(publication, lineage=lineage)
+    observed_at_refresh: list[tuple[str | None, list[dict[str, Any]], bool]] = []
+    github.text_refresh_before = lambda: observed_at_refresh.append(
+        (github.branch_head, list(lineage.advances), PUBLICATION_ID in store.completed)
+    )
+
+    await loop.reconcile(_lineage_work(publication))
+
+    assert github.text_refresh_calls == [(PUBLICATION_ID, REVISION_HEAD)]
+    assert observed_at_refresh == [(REVISION_HEAD, [], False)], (
+        "text refresh runs after the simulated push and before the lineage advance or result"
+    )
+    assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+    assert [a["head_sha"] for a in lineage.advances] == [REVISION_HEAD]
+
+
+async def test_first_commit_does_not_refresh_pull_request_text(publication: Any) -> None:
+    loop, store, _, _, github, _ = _loop(publication)
+
+    await loop.reconcile(_work(publication))
+
+    assert github.text_refresh_calls == []
+    assert "refresh_pull_request_text" not in github.calls
+    assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+
+
+async def test_metadata_only_revision_does_not_refresh_pull_request_text(publication: Any) -> None:
+    loop, store, _, _, github, _ = _loop(publication)
+
+    await loop.reconcile(_metadata_work(publication))
+
+    assert github.text_refresh_calls == []
+    assert github.calls == ["update_pull_request_metadata"]
+    assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+
+
+async def test_base_conflict_merge_does_not_refresh_pull_request_text(publication: Any) -> None:
+    lineage = _Lineage()
+    loop, store, _, _, github, _ = _loop(publication, lineage=lineage)
+    work = replace(_conflict_work(publication), expected_merge_sha=REVISION_HEAD)
+    github.pushed(REVISION_HEAD)
+    github.second_parent_sha = work.base_sha
+
+    await loop.reconcile(work)
+
+    assert github.text_refresh_calls == []
+    assert "refresh_pull_request_text" not in github.calls
+    assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+    assert [a["head_sha"] for a in lineage.advances] == [REVISION_HEAD]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PublicationReconcileError("pull request text refresh returned HTTP 409: refused"),
+        PublicationReconcileError("pull request text refresh was unreachable"),
+        PublicationReconcileError("pull request text refresh returned HTTP 404"),
+    ],
+)
+async def test_text_refresh_error_never_stops_a_publication(
+    publication: Any, caplog: pytest.LogCaptureFixture, error: Exception
+) -> None:
+    loop, store, _, _, github, _ = _loop(publication)
+    github.text_refresh_error = error
+
+    with caplog.at_level(logging.WARNING):
+        await loop.reconcile(_lineage_work(publication))
+
+    assert github.text_refresh_calls == [(PUBLICATION_ID, REVISION_HEAD)]
+    assert store.completed == {PUBLICATION_ID: ("published", PR_URL)}
+    assert store.retries == []
+    assert str(PUBLICATION_ID) in caplog.text
+    assert str(error) in caplog.text
 
 
 async def test_adopting_an_existing_job_validates_its_transport_without_redeeming(
