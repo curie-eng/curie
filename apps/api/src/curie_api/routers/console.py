@@ -72,6 +72,7 @@ from ..auth import (
 )
 from ..config import get_settings
 from ..deps import SessionDep
+from ..identity import account_linking
 from ..identity import connect as identity_connect
 from ..models import Principal, TenantIdentityProvider
 from ..principal_authority import PrincipalAuthorityRefusal
@@ -526,6 +527,11 @@ async def oidc_callback(
             response = _refuse_callback_for(request, "invalid account connection")
             clear_connect_cookies(response)
             return response
+        if account_linking.is_github_issuer(connect_row.idp_issuer):
+            # A service-mode account link waits for GitHub, not for this sign-in,
+            # so an open one must not stop an ordinary Console login.
+            connect_token = connect_row = None
+    if connect_row is not None:
         if claims.issuer != connect_row.idp_issuer:
             response = _refuse_callback_for(request, "account connection issuer mismatch")
             clear_connect_cookies(response)

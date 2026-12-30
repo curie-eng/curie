@@ -87,6 +87,7 @@ async def identity_view(
             "tenant_id",
             "identity_namespace_id",
             "provider_native_id",
+            "display_label",
             "principal_id",
             "verification_source",
             "revoked_at",

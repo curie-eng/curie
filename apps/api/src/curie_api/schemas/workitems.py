@@ -509,6 +509,21 @@ class FactorySlackSteerIn(BaseModel):
     receipt: dict[str, Any]
 
 
+class FactoryAccountLinkOut(BaseModel):
+    """What a person without account links can do now (ADR 0321).
+
+    ``offered`` carries a single-use ``url`` for that person alone: it goes only
+    into a private message, never into a thread, a log or a stored row.
+    ``recent`` means a link was issued to them moments ago. ``setup_needed``
+    names the chart values the operator has not set. ``off`` means the operator
+    turned linking off.
+    """
+
+    state: Literal["offered", "recent", "setup_needed", "off"]
+    url: str | None = None
+    missing: list[str] = Field(default_factory=list)
+
+
 class FactorySlackSteerOut(BaseModel):
     outcome: FactorySlackSteerOutcome
     request_id: str | None = None
@@ -520,6 +535,9 @@ class FactorySlackSteerOut(BaseModel):
     # ``decision_stale`` the reference of the current offer.
     decision_reference: str | None = Field(default=None, exclude_if=lambda value: value is None)
     current_decision_reference: str | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    account_link: FactoryAccountLinkOut | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
 

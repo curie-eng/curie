@@ -28,6 +28,11 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
         r"\1?[REDACTED:github_link_callback_query]",
     ),
     RedactionRule(
+        "account_link_callback_query",
+        re.compile(r"(/identity/connect/github/callback/?)\?(?!\[REDACTED:)[^\s\"\']+"),
+        r"\1?[REDACTED:account_link_callback_query]",
+    ),
+    RedactionRule(
         "oidc_callback_query",
         re.compile(r"(/console/oidc/callback)\?(?!\[REDACTED:)[^\s\"\']+"),
         r"\1?[REDACTED:oidc_callback_query]",

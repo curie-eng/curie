@@ -3382,6 +3382,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/identity/connect/github/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finish Github Sign In
+         * @description Bind the proven GitHub account to this browser, then show the confirmation.
+         *
+         *     The state must match this browser's cookie, and the row spends it before
+         *     GitHub is asked, so neither a forwarded callback URL nor a replay works. No
+         *     link is written here: only the confirmation form writes one.
+         */
+        get: operations["finish_github_sign_in_identity_connect_github_callback_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/identity/connect/{token}": {
         parameters: {
             query?: never;
@@ -3410,6 +3434,26 @@ export interface paths {
         put?: never;
         /** Confirm Connection */
         post: operations["confirm_connection_identity_connect__token__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/identity/connect/{token}/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Start Github Sign In
+         * @description Send this browser to GitHub to prove which GitHub account it is signed in to.
+         */
+        get: operations["start_github_sign_in_identity_connect__token__github_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -10672,6 +10716,27 @@ export interface components {
             /** Value */
             value: unknown;
         };
+        /**
+         * FactoryAccountLinkOut
+         * @description What a person without account links can do now (ADR 0321).
+         *
+         *     ``offered`` carries a single-use ``url`` for that person alone: it goes only
+         *     into a private message, never into a thread, a log or a stored row.
+         *     ``recent`` means a link was issued to them moments ago. ``setup_needed``
+         *     names the chart values the operator has not set. ``off`` means the operator
+         *     turned linking off.
+         */
+        FactoryAccountLinkOut: {
+            /** Missing */
+            missing?: string[];
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "offered" | "recent" | "setup_needed" | "off";
+            /** Url */
+            url?: string | null;
+        };
         /** FactoryAutonomyActorOut */
         FactoryAutonomyActorOut: {
             /** Id */
@@ -11155,6 +11220,7 @@ export interface components {
         };
         /** FactorySlackSteerOut */
         FactorySlackSteerOut: {
+            account_link?: components["schemas"]["FactoryAccountLinkOut"] | null;
             /** Current Decision Reference */
             current_decision_reference?: string | null;
             /** Decision Reference */
@@ -24356,6 +24422,36 @@ export interface operations {
             };
         };
     };
+    finish_github_sign_in_identity_connect_github_callback_get: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            307: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     identity_connect_page_identity_connect__token__get: {
         parameters: {
             query?: never;
@@ -24410,6 +24506,35 @@ export interface operations {
                 content: {
                     "text/html": string;
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_github_sign_in_identity_connect__token__github_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            307: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

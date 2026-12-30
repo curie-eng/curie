@@ -359,6 +359,7 @@
         "githubAppClientId": {"type": "string"},
         "githubAppClientSecretExistingSecret": {"type": "string"},
         "githubAppClientSecretExistingSecretKey": {"type": "string"},
+        "accountLinking": {"type": "boolean"},
         "enabled": {"type": "boolean"},
         "intake": {"type": "string", "enum": ["poll", "webhook"]},
         "modelAuthMode": {"type": "string", "enum": ["service", "personal"]},
@@ -809,7 +810,7 @@
     "console": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Console origin for the rejected Claude plan direct message (#5720). Empty omits the reconnect button.",
+      "description": "Console origin for the rejected Claude plan direct message (#5720) and for service-mode account linking (ADR 0321). Empty omits the reconnect button and leaves account linking not set up.",
       "properties": {
         "origin": {"type": "string"}
       }

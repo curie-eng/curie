@@ -222,6 +222,42 @@ _KICKOFF_EARLIER_ATTEMPTS: Final = (
 )
 
 
+# What a person without account links reads, privately (ADR 0321). The API
+# decides the state; an unknown one is an ordinary refusal.
+_LINK_NOTICES: Final = {
+    "offered": (
+        "Your Slack account is not linked to a GitHub account yet, so this message was not "
+        "used.\nPlease select the button below, sign in with GitHub and confirm. Then send your "
+        "message again in this thread. The link works once, for 10 minutes, and only for you: "
+        "please do not share it."
+    ),
+    "recent": (
+        "Your Slack account is not linked to a GitHub account yet, so this message was not "
+        "used.\nA private link was sent to you a moment ago. Please use that one, or mention the "
+        "app again in a few minutes to get a new link."
+    ),
+    "setup_needed": (
+        "Your Slack account is not linked to a GitHub account, so this message was not used.\n"
+        "Linking accounts is not set up on this server yet. Please ask the operator to set "
+        "{missing}."
+    ),
+    "off": (
+        "Your Slack account is not linked to a GitHub account, so this message was not used.\n"
+        "Linking accounts is turned off on this server. Please ask the operator for help."
+    ),
+}
+_LINK_BUTTON: Final = "Link your accounts"
+_LINK_THREAD_TEXT: Final = (
+    "This message was not used, because its sender's Slack account is not linked to a GitHub "
+    "account. Please see the private message in this thread for the next step."
+)
+_LINK_UNDELIVERED_TEXT: Final = (
+    "This message was not used, because its sender's Slack account is not linked to a GitHub "
+    "account. The private message with the next step could not be delivered. Please mention the "
+    "app again in a few minutes."
+)
+
+
 UNCONFIRMED_TEXT: Final = (
     "I could not confirm this request yet. Please do not send it again; "
     "the run thread shows any new revision."
@@ -264,6 +300,8 @@ class SteeringReply:
     # A decision reply's answer (ADR 0299): its text names only the decision
     # reference, so a public thread shows it as it is.
     decision: bool = False
+    # The text is written for a public thread and is shown there as it is.
+    public_text: bool = False
 
     @property
     def admitted(self) -> bool:
@@ -607,8 +645,9 @@ class FactorySteeringClient:
                 return
             status = "received"
             body = "Received."
-        elif answer.decision:
-            # A decision answer's text names only its reference: public-safe.
+        elif answer.decision or answer.public_text:
+            # A decision answer's text names only its reference, and a missing
+            # link's text names nobody: public-safe.
             status = answer.outcome
             body = answer.text
         else:
@@ -655,6 +694,70 @@ class FactorySteeringClient:
                 )
         except Exception as exc:
             raise SteeringUnavailable("factory public acknowledgement is unavailable") from exc
+
+    async def _private_post(
+        self,
+        turn: _Turn,
+        receipt: SlackMentionReceipt,
+        message: OutboundMessage,
+        deadline: float | None,
+    ) -> str | None:
+        """Show ``message`` in the thread to the receipt's verified sender alone."""
+
+        async with asyncio.timeout_at(deadline):
+            ack = await self._replies.emit(
+                ReplyPost(
+                    version=SCOPED_REPLY_WIRE_VERSION,
+                    event="reply.post",
+                    target=ReplyTarget(
+                        kind=_SLACK_KIND,
+                        address=turn.handle.channel,
+                        conversation_id=turn.root_ts,
+                        reply_ref=None,
+                    ),
+                    audience_user=receipt.user_id,
+                    message=message,
+                    requested_by="",
+                    delivery_id=str(
+                        uuid.uuid5(uuid.NAMESPACE_URL, f"curie-connect:{turn.qevent.event_id}")
+                    ),
+                ),
+                route=TargetRoute(adapter=turn.identity),
+                best_effort_unreachable=False,
+            )
+        return ack.ref
+
+    async def _account_link_notice(
+        self,
+        turn: _Turn,
+        receipt: SlackMentionReceipt,
+        link: dict[str, Any],
+        deadline: float | None,
+    ) -> bool:
+        """Tell the sender privately how to link; False when Slack did not take it.
+
+        The refusal is already final, so a failed notice is not retried: a retry
+        would find the link just issued and could not send it again.
+        """
+
+        url = link.get("url")
+        missing = link.get("missing")
+        names = [str(name) for name in missing] if isinstance(missing, list) else []
+        message = OutboundMessage(
+            version=MESSAGE_VERSION,
+            text=_LINK_NOTICES[link["state"]].format(missing=_plain(", ".join(names))),
+            links=[MessageLink(label=_LINK_BUTTON, url=url)] if isinstance(url, str) else [],
+        )
+        try:
+            await self._private_post(turn, receipt, message, deadline)
+        except Exception as exc:  # noqa: BLE001 - the thread reply says it was not delivered
+            logger.warning(
+                "factory account link notice %s not delivered: %s",
+                turn.qevent.event_id,
+                type(exc).__name__,
+            )
+            return False
+        return True
 
     async def _steer(
         self,
@@ -707,6 +810,19 @@ class FactorySteeringClient:
             pending_text=UNCONFIRMED_TEXT,
         )
         outcome, reason, request_id, replayed = _decision(body, UNCONFIRMED_TEXT)
+        link = body.get("account_link")
+        if isinstance(link, dict) and link.get("state") in _LINK_NOTICES:
+            logger.info(
+                "factory steering %s outcome=%s account_link=%s",
+                qevent.event_id,
+                outcome,
+                link["state"],
+            )
+            told = await self._account_link_notice(turn, receipt, link, deadline)
+            text_ = _LINK_THREAD_TEXT if told else _LINK_UNDELIVERED_TEXT
+            return SteeringReply(
+                outcome=outcome, text=f"{text_}\n{_detail(outcome, None)}", public_text=True
+            )
         if outcome != NOT_MAPPED and (
             outcome in DECISION_OUTCOMES or body.get("decision_reference") is not None
         ):
@@ -864,41 +980,26 @@ class FactorySteeringClient:
                     private.rsplit("\n", 1)[0] + " Ask the operator to help connect your account."
                 )
             try:
-                async with asyncio.timeout_at(deadline):
-                    ack = await self._replies.emit(
-                        ReplyPost(
-                            version=SCOPED_REPLY_WIRE_VERSION,
-                            event="reply.post",
-                            target=ReplyTarget(
-                                kind=_SLACK_KIND,
-                                address=turn.handle.channel,
-                                conversation_id=turn.root_ts,
-                                reply_ref=None,
-                            ),
-                            audience_user=receipt.user_id,
-                            message=OutboundMessage(
-                                version=MESSAGE_VERSION,
-                                text=private,
-                                links=[MessageLink(label="Connect your Claude plan", url=url)]
-                                if url
-                                else [],
-                                footer=f"Code: {outcome}",
-                            ),
-                            requested_by="",
-                            delivery_id=str(
-                                uuid.uuid5(uuid.NAMESPACE_URL, f"curie-connect:{qevent.event_id}")
-                            ),
-                        ),
-                        route=TargetRoute(adapter=turn.identity),
-                        best_effort_unreachable=False,
-                    )
+                sent = await self._private_post(
+                    turn,
+                    receipt,
+                    OutboundMessage(
+                        version=MESSAGE_VERSION,
+                        text=private,
+                        links=[MessageLink(label="Connect your Claude plan", url=url)]
+                        if url
+                        else [],
+                        footer=f"Code: {outcome}",
+                    ),
+                    deadline,
+                )
             except Exception as exc:
                 raise SteeringUnavailable("private plan refusal could not be delivered") from exc
             logger.info(
                 "factory kickoff private post delivery=%s outcome=%s message_ts=%s",
                 qevent.event_id,
                 outcome,
-                ack.ref,
+                sent,
             )
             return SteeringReply(
                 outcome=outcome,

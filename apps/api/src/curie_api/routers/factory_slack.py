@@ -14,6 +14,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ..auth import require_internal_worker_token
 from ..config import get_settings
 from ..deps import SessionDep
+from ..factory_account_link import with_account_link
 from ..factory_slack import CodeHostUnavailable, steer
 from ..factory_slack_kickoff import kickoff
 from ..factory_slack_public import public_issue_reference, public_publication
@@ -89,10 +90,10 @@ async def steer_factory_run(
     """
 
     response.headers["Cache-Control"] = "no-store"
+    settings, client = get_settings(), request.app.state.http_client
     try:
-        return await steer(
-            session, data, settings=get_settings(), client=request.app.state.http_client
-        )
+        answer = await steer(session, data, settings=settings, client=client)
+        return await with_account_link(session, data, answer, settings=settings, client=client)
     except CodeHostUnavailable as exc:
         raise HTTPException(
             503,

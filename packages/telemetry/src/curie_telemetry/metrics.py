@@ -527,6 +527,8 @@ _HTTP_OPERATIONS = [
     "/identity/me/github-link/callback",
     "/identity/connect/{token}",
     "/identity/connect/{token}/confirm",
+    "/identity/connect/{token}/github",
+    "/identity/connect/github/callback",
     # Team directory sync status (#4584, ADR 0220).
     "/teams",
     "/teams/metrics",
