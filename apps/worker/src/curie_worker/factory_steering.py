@@ -241,6 +241,11 @@ _HEADLINES: Final = {
     # A reply to the run's questions (ADR 0304); ``render_answer_reply`` says more.
     "answer_received": "Thank you for your answer. The work is starting again.",
     "answer_refused": "This answer couldn't be used here.",
+    # A request to start a stopped run again; ``render_restart_reply`` says more.
+    "restart_started": (
+        "The work is starting again from the beginning. This is a new run, so it has its own cost."
+    ),
+    "restart_refused": "This run couldn't be restarted here.",
 }
 _FALLBACK_HEADLINE: Final = (
     "This message couldn't start a revision. Please see the pull request for its current state."
@@ -412,14 +417,18 @@ class SteeringReply:
     # run's card into it (or posts the card first when there is none).
     progress_card: bool = False
     # The answer to a decision reply (ADR 0299), to a reply to the run's questions
-    # (ADR 0304), or to a person without an account link (ADR 0322). Its text
-    # carries nothing a public thread may not show, so it is shown as it is.
+    # (ADR 0304), to a restart request, or to a person without an account link
+    # (ADR 0322). Its text carries nothing a public thread may not show, so it is
+    # shown as it is.
     decision: bool = False
 
     @property
     def admitted(self) -> bool:
         """Whether the decision queued (or had already queued) the request."""
-        return self.outcome in {ADMITTED, "queued", "applied", ANSWER_RECEIVED} or self.delivered
+        return (
+            self.outcome in {ADMITTED, "queued", "applied", ANSWER_RECEIVED, RESTART_STARTED}
+            or self.delivered
+        )
 
 
 @dataclass(frozen=True)
@@ -654,6 +663,133 @@ def render_unlinked_answer(*, told: bool, ticket_url: str | None) -> str:
         else "The private message with the next step couldn't be delivered. Please mention this "
         "app again in a few minutes, or answer on the ticket"
     )
+    return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
+
+
+# A request to start a stopped run again. The API answers it before, and instead of,
+# an answer or steering.
+RESTART_STARTED: Final = "restart_started"
+RESTART_REFUSED: Final = "restart_refused"
+RESTART_OUTCOMES: Final = frozenset({RESTART_STARTED, RESTART_REFUSED})
+_RESTART_SEE_TICKET: Final = "Please see the ticket for its current state"
+_RESTART_ON_TICKET: Final = (
+    "Please remove the factory label from the ticket and add it back, or ask your Curie "
+    "administrator to link your GitHub account"
+)
+_RESTART_AGAIN: Final = "Please send this message again if the run should start again."
+# Why nothing was started, and what to do. An ask without a final period is about the
+# ticket, so its link follows where the message may show one.
+_RESTART_REFUSALS: Final = {
+    "running": (
+        "This run is still working, so nothing new was started.",
+        "There's nothing you need to do right now.",
+    ),
+    "waiting": (
+        "This run is already waiting to start, so nothing more was started.",
+        "There's nothing more you need to do.",
+    ),
+    "waiting_for_answer": (
+        "This run is waiting for an answer, so it wasn't restarted.",
+        "Please answer the question on the ticket, or mention this app in a reply here with your "
+        'answer. If your answer is "restart", please write a full sentence.',
+    ),
+    "waiting_for_decision": (
+        "This run is waiting for a decision, so it wasn't restarted.",
+        "Please reply to the decision in this thread or on the ticket.",
+    ),
+    "pull_request_open": (
+        "This run has an open pull request, so it wasn't restarted from the beginning.",
+        "To change the pull request, please mention this app in a reply and describe the change.",
+    ),
+    "pull_request_unlinked": (
+        "An earlier pull request for this ticket is still open, so nothing was started.",
+        "Please continue on that pull request, or open a new ticket if more work is needed.",
+    ),
+    "pull_request_closed": (
+        "This run's pull request is closed, so nothing was started.",
+        "Please open a new ticket if more work is needed.",
+    ),
+    "completed": (
+        "This run is complete, so nothing was started.",
+        "Please open a new ticket if more work is needed.",
+    ),
+    "before_stop": (
+        "This message was written before the run stopped, so nothing was started.",
+        _RESTART_AGAIN,
+    ),
+    "work_item_cancelled": (
+        "This run was canceled, so nothing was started.",
+        "Please add the factory label again if the work should continue",
+    ),
+    "ticket_closed": (
+        "This ticket is closed, so nothing was started.",
+        "Please reopen it first if the work should continue",
+    ),
+    "trigger_label_absent": (
+        "The factory label was removed from this ticket, so nothing was started.",
+        "Please add the label again if the work should continue",
+    ),
+    "label_conflict": (
+        "This ticket has more than one factory label, so nothing was started.",
+        "Please keep only the label that started this run, then send this message again.",
+    ),
+    "sender_unverified": (
+        "Your Slack account isn't linked in Curie, so nothing was started.",
+        _RESTART_ON_TICKET,
+    ),
+    "code_host_identity_missing": (
+        "Your Slack account isn't linked to a GitHub account, so nothing was started.",
+        _RESTART_ON_TICKET,
+    ),
+    "code_host_identity_ambiguous": (
+        "Your Slack account is linked to more than one GitHub account, so nothing was started.",
+        "Please ask your Curie administrator for help.",
+    ),
+    "answer_not_authorized": (
+        "Your GitHub account doesn't have write access to the repository, so nothing was started.",
+        "Please ask someone with write access to restart it.",
+    ),
+    "owner_mismatch": (
+        "This run uses another person's Claude plan, so nothing was started.",
+        "Please ask that person to restart it.",
+    ),
+    "enrollment_inactive": (
+        "Your personal plan isn't connected, so nothing was started.",
+        "Please connect it, then send this message again.",
+    ),
+    "runtime_live": (
+        "The previous run is still stopping, so nothing was started yet.",
+        "Please send this message again in a few minutes.",
+    ),
+    "authority_changed": (
+        "Your access or the ticket changed while this message was being checked, so nothing was "
+        "started.",
+        _RESTART_AGAIN,
+    ),
+    "ticket_only": (
+        "Runs for this ticket can't be restarted in Slack.",
+        "Please remove the factory label from the ticket and add it back",
+    ),
+}
+
+
+def render_restart_reply(
+    outcome: str, *, reason: str | None, replayed: bool, ticket_url: str | None
+) -> str:
+    """The notice for one request to start a stopped run again.
+
+    ``ticket_url`` is None in a public thread, as for `render_answer_reply`.
+    """
+
+    if outcome == RESTART_STARTED:
+        if replayed:
+            return "This message already restarted the run, so nothing more was started."
+        return _HEADLINES[RESTART_STARTED]
+    state, ask = _RESTART_REFUSALS.get(
+        reason or "", (_HEADLINES[RESTART_REFUSED], _RESTART_SEE_TICKET)
+    )
+    if ask.endswith("."):
+        return f"{state}\n{ask}"
     return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
 
 
@@ -1076,20 +1212,19 @@ class FactorySteeringClient:
                 ),
                 decision=True,
             )
-        if outcome in ANSWER_OUTCOMES:
-            # A reply to the run's questions: answered instead of steering.
+        if outcome in ANSWER_OUTCOMES or outcome in RESTART_OUTCOMES:
+            # A reply to the run's questions or a restart request: answered instead of steering.
             logger.info(
-                "factory answer reply %s outcome=%s reason=%s", qevent.event_id, outcome, reason
+                "factory thread reply %s outcome=%s reason=%s", qevent.event_id, outcome, reason
             )
+            render = render_answer_reply if outcome in ANSWER_OUTCOMES else render_restart_reply
             try:
                 ticket_url = None if public else _optional_text(body, "ticket_url")
             except SteeringUnavailable as exc:
                 raise SteeringUnavailable(str(exc), pending_text=UNCONFIRMED_TEXT) from exc
             return SteeringReply(
                 outcome=outcome,
-                text=render_answer_reply(
-                    outcome, reason=reason, replayed=replayed, ticket_url=ticket_url
-                ),
+                text=render(outcome, reason=reason, replayed=replayed, ticket_url=ticket_url),
                 decision=True,
             )
         url = None

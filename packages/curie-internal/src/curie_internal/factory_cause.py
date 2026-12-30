@@ -245,6 +245,11 @@ NOTICE_TICKET_ASKS = {
         "Please add the missing details to the ticket, then add the factory label again"
     ),
 }
+# The causes whose text asks for the factory label again: the notice's own ask above,
+# or the sentence it takes from the ticket. A mention in the run's thread restarts
+# them too. Not ``pull_request_not_adopted``: a run with a pull request is never
+# started over.
+RESTART_CAUSES = frozenset({*NOTICE_TICKET_ASKS, "model_usage_limited"})
 NOTICE_PULL_REQUEST_ASKS = {
     "ci_failed": "Please take a look at the pull request",
     "ci_timeout": "Please take a look at the pull request",

@@ -4,12 +4,14 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from curie_internal.factory_cause import RESTART_CAUSES
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
     CardSubject,
     card_state,
     inert_title,
+    needs_person_text,
     public_stop_text,
     question_text,
     render_card,
@@ -261,3 +263,25 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
         answer_here=True,
     )
     assert here not in stopped.message.text
+
+
+@pytest.mark.parametrize("cause", sorted(RESTART_CAUSES))
+def test_a_stop_that_asks_for_the_label_says_how_to_restart_here(cause: str) -> None:
+    here = (
+        "You can also restart here, without changing the label. Please mention this app in a "
+        'reply with only the word "restart".'
+    )
+    assert "label" in needs_person_text(None, cause)
+    assert needs_person_text(None, cause, restart_here=True).endswith(f"\n{here}")
+    public = public_stop_text(None, None, cause, issue_url=_ISSUE, pull_url="", restart_here=True)
+    assert public.endswith(f"{_ISSUE}\n{here}")
+    stopped = replace(_request(terminal_cause=cause), status="failed")
+    card = render_card(_subject(), replace(stopped, restart_here=True), now=_NOW)
+    assert card.message.text.endswith(here)
+    # Never where a mention can't restart the run.
+    assert here not in needs_person_text(None, cause)
+    assert here not in render_card(_subject(), stopped, now=_NOW).message.text
+
+
+def test_a_stop_that_asks_for_something_else_does_not_offer_a_restart() -> None:
+    assert "restart" not in needs_person_text(None, "no_pull_request", restart_here=True)

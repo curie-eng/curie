@@ -493,6 +493,10 @@ FactorySlackSteerOutcome = Literal[
     # steers. ``reason`` says why one was refused.
     "answer_received",
     "answer_refused",
+    # A request to start a stopped run again; it never steers. ``reason`` says why
+    # one was refused.
+    "restart_started",
+    "restart_refused",
 ]
 
 
@@ -546,7 +550,7 @@ class FactorySlackSteerOut(BaseModel):
     account_link: FactoryAccountLinkOut | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
-    # Where to answer instead, for ``answer_refused`` outside a public thread.
+    # The ticket, for ``answer_refused`` and ``restart_refused`` outside a public thread.
     ticket_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 

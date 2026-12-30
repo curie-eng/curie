@@ -410,7 +410,7 @@ async def thread_mapping(
     return await mapped_slack_root(session, source.channel_identity, source.channel, source.root_ts)
 
 
-async def _voice_owner_refusal(
+async def owner_refusal_for(
     session: AsyncSession,
     item: WorkItem,
     principal_id: uuid.UUID,
@@ -582,7 +582,7 @@ async def _authorize(
         ):
             return RefusedSteering(reason="receipt_mismatch")
         mode = settings.factory_model_auth_mode
-        owner_refusal = await _voice_owner_refusal(
+        owner_refusal = await owner_refusal_for(
             reader, item, principal_id, mode, voice=source.file_id is not None
         )
         if owner_refusal is not None and source.file_id is not None:
@@ -788,7 +788,7 @@ async def _lock_authority(
     if item.cancelled_at is not None:
         return RefusedSteering(reason="authority_changed")
     mode = settings.factory_model_auth_mode
-    refused = await _voice_owner_refusal(
+    refused = await owner_refusal_for(
         session,
         item,
         authority.principal_id,
@@ -1127,7 +1127,14 @@ async def steer(
     decided = await decide(session, receipt, source, settings=settings, client=client)
     if decided is not None:
         return decided
-    # So is an answer to the questions the run asked (ADR 0304 decision 3).
+    # So is a request to start a stopped run again. It comes before an answer: a
+    # run that waits for one says so instead of taking "restart" as the answer.
+    from .factory_slack_restart import restart
+
+    restarted = await restart(session, receipt, source, settings=settings, client=client)
+    if restarted is not None:
+        return restarted
+    # And an answer to the questions the run asked (ADR 0304 decision 3).
     from .factory_question_slack import answer as answer_questions
 
     answered = await answer_questions(session, receipt, source, settings=settings, client=client)
