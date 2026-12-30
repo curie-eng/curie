@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 from sqlalchemy.orm import DeclarativeBase
+from sqlalchemy.pool import NullPool
 
 from .config import Settings, get_settings
 
@@ -176,6 +177,25 @@ def create_source_gate_engine() -> AsyncEngine:
         max_overflow=0,
         pool_timeout=30,
         pool_pre_ping=True,
+    )
+
+
+def create_transient_engine(url: Any | None = None) -> AsyncEngine:
+    """One short-lived, bounded connection outside any caller's pool.
+
+    Used for independent durable signal occurrences: it carries the same
+    asyncpg connect/command bounds and session statement/lock timeouts as the
+    main engine, but a NullPool connection that closes immediately afterwards.
+    """
+
+    settings = get_settings()
+    return _bounded(
+        create_async_engine(
+            url if url is not None else settings.database_url,
+            poolclass=NullPool,
+            connect_args=_connect_args(settings),
+        ),
+        settings,
     )
 
 

@@ -94,6 +94,7 @@ from .personal_execution import (
     OwnerContext,
     existing_work_item_refusal,
 )
+from .signal_occurrences import record_tracker_selection
 from .workitem_dispatch import Admission, DispatchConflict
 from .workspace_policy import repository_is_allowed
 
@@ -727,6 +728,43 @@ async def admit_selection(
     return Selected(outcome, result=result)
 
 
+async def _record_github_selection(
+    session: AsyncSession,
+    notice: FactoryNotice,
+    issue: TrackerIssueRef,
+    *,
+    tracker: GitHubTracker,
+) -> None:
+    """Persist the normalized tracker selection after authority is established.
+
+    The tracker issue link is evidence only; it is never allowed to block or
+    drop the occurrence.
+    """
+
+    issue_url: str | None
+    try:
+        issue_url = tracker.issue_url(issue)
+    except (ForgeError, NotFound, Unavailable):
+        issue_url = None
+    await record_tracker_selection(
+        session,
+        issue=issue,
+        label=notice.label or "",
+        provider_event_id=str(notice.label_event_id),
+        occurred_at=notice.label_event_at,
+        actor_id=str(notice.sender_id) if notice.sender_id > 0 else None,
+        actor_login=notice.sender_login or None,
+        issue_url=issue_url,
+        connection_provenance={
+            "tracker_kind": GITHUB,
+            "tracker_host": issue.host,
+            "repository_id": notice.repository_id,
+            "repository_path": notice.repo_full_name,
+            "code_host_installation_id": notice.installation_id,
+        },
+    )
+
+
 async def admit_notice(
     session: AsyncSession,
     notice: FactoryNotice,
@@ -755,8 +793,19 @@ async def admit_notice(
                 notice.actor_refusal is None
                 and await verified.tracker.label_permission(notice) is None
             ):
-                await record_base_label_notice(session, notice, verified, settings, client=client)
+                # The normalized occurrence is committed in its own short
+                # transaction before base reconciliation runs, so a deferral
+                # or refusal there cannot roll the verified row back while the
+                # legacy reconciliation commit and duplicate outcome stay
+                # unchanged.
+                await _record_github_selection(session, notice, issue, tracker=verified.tracker)
+                await record_base_label_notice(
+                    session, notice, verified, settings, client=client
+                )
             return WebhookResult(status="factory_duplicate")
+        # Preserve the legacy refusal precedence: a repository with no
+        # surface for this label refuses binding_missing before any provider
+        # permission read or occurrence write.
         grouped = await bound_labels(session, registry, GITHUB_CHANNEL_KIND, notice.repo_full_name)
         matches = grouped.get(notice.label or "", [])
         if not matches:
@@ -765,6 +814,12 @@ async def admit_notice(
         reason = notice.actor_refusal
         if reason is None:
             reason = await verified.tracker.label_permission(notice)
+        if reason is None:
+            # Source and actor authority passed. The normalized occurrence is
+            # independent of team ownership and is written before the
+            # remaining routing/admission decisions, without suppressing this
+            # admission path.
+            await _record_github_selection(session, notice, issue, tracker=verified.tracker)
         can_resume = (
             existing is not None
             and existing.model_auth_mode == "personal"

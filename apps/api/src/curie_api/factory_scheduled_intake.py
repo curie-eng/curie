@@ -132,6 +132,7 @@ from .models import (
     ThreadPublicationLineage,
     WorkItem,
 )
+from .signal_occurrences import record_scheduled_test_failure
 
 logger = logging.getLogger(__name__)
 
@@ -797,6 +798,7 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
                 binding_id=binding.id,
                 policy=current,
                 wrapper_created_at=created,
+                installation_id=run.installation_id,
             )
             for admission in result:
                 await admit.write(session, admission)
@@ -850,12 +852,14 @@ class ScheduledItems:
         binding_id: uuid.UUID,
         policy: EffectivePolicy,
         wrapper_created_at: datetime,
+        installation_id: int | None = None,
     ) -> None:
         self._sessionmaker = sessionmaker
         self._agent_id = agent_id
         self._binding_id = binding_id
         self._policy = policy
         self._wrapper_created_at = wrapper_created_at
+        self._installation_id = installation_id
 
     async def __call__(self, admission: ScheduledAdmission) -> uuid.UUID:
         async with self._sessionmaker() as session:
@@ -911,6 +915,18 @@ class ScheduledItems:
         which holds the key's lock (`lock`) and commits."""
 
         repository = admission.repository
+        # The eligible failed observation writes one durable normalized
+        # occurrence, separately from the unchanged repair key and receipts.
+        # Its event key is the observed wrapper run plus this specific failed
+        # child/job/assertion sub-result; a replay or concurrent pass collides
+        # here without touching the scheduled item or receipt path below.
+        await record_scheduled_test_failure(
+            session,
+            admission=admission,
+            installation_id=self._installation_id,
+            agent_id=self._agent_id,
+            binding_id=self._binding_id,
+        )
         identity = (
             FactoryScheduledItem.code_host_kind == repository.kind,
             FactoryScheduledItem.code_host_host == repository.host,

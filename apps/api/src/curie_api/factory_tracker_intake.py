@@ -119,6 +119,8 @@ from .forges.trackers import (
 )
 from .forges.types import (
     GITHUB,
+    GITLAB,
+    JIRA_CLOUD,
     LINEAR,
     Disposition,
     MarkedNotice,
@@ -135,6 +137,7 @@ from .models import (
     FactoryQuestionRound,
     WorkItem,
 )
+from .signal_occurrences import record_tracker_selection
 from .workitem_dispatch import Admission
 from .workitems import lifecycle
 
@@ -709,6 +712,49 @@ async def _comment(tracker: Tracker, issue: TrackerIssueRef, marker: str, body: 
         raise FeedbackUnavailable("refusal_comment_unavailable") from None
 
 
+async def _record_tracker_selection(
+    session: AsyncSession,
+    scope: _Scope,
+    tracker: Tracker,
+    issue: TrackerIssueRef,
+    label: str,
+    notice: MarkedNotice,
+) -> None:
+    """Persist the normalized selection after source and actor authority.
+
+    Only GitLab and Jira Cloud are implemented normalized tracker pairs in this
+    delivery; Linear keeps its existing admission path untouched. Jira's
+    synthetic ``creation:`` admission is not a canonical label-add event, so
+    it records no occurrence. A missing issue display key/link is optional
+    evidence and never drops an otherwise verified occurrence.
+    """
+
+    if issue.kind not in {GITLAB, JIRA_CLOUD}:
+        return
+    if issue.kind == JIRA_CLOUD and notice.event_id.startswith("creation:"):
+        return
+    issue_url: str | None
+    try:
+        issue_url = tracker.issue_url(issue)
+    except ForgeError:
+        issue_url = None
+    await record_tracker_selection(
+        session,
+        issue=issue,
+        label=label,
+        provider_event_id=notice.event_id,
+        occurred_at=notice.occurred_at,
+        actor=notice.actor,
+        issue_url=issue_url,
+        connection_provenance={
+            "tracker_kind": scope.tracker.kind,
+            "tracker_host": scope.tracker.host,
+            "tracker_scope_id": scope.binding.tracker_scope_id,
+            "binding": scope.binding.name,
+        },
+    )
+
+
 async def _admit(
     session: AsyncSession,
     scope: _Scope,
@@ -724,6 +770,7 @@ async def _admit(
             binding.name,
         )
         return
+    await _record_tracker_selection(session, scope, tracker, issue, label, notice)
     bound = await bound_labels(session, scope.registry, scope.surface_kind, scope.location)
     matches = bound.get(label, [])
     if len(matches) != 1:

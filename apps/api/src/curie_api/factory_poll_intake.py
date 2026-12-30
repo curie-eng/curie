@@ -113,9 +113,15 @@ from .models import (
     FactoryPollCursor,
     FactoryQuestionRound,
     FactoryStatusComment,
+    SignalOccurrence,
     WorkItem,
 )
 from .repo_full_name import InvalidRepoFullName, normalize_repo_full_name, repo_url_path
+from .signal_occurrences import (
+    NO_SUB_RESULT,
+    TRACKER_ISSUE_SELECTED,
+    record_tracker_selection,
+)
 from .workspace_policy import repository_is_allowed
 
 logger = logging.getLogger(__name__)
@@ -265,6 +271,55 @@ async def _label_already_admitted(
             default_branch=repository.get("default_branch"),
             settings=settings,
         )
+
+
+async def _selection_backfill_allowed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tracker: GitHubTracker,
+    notice: FactoryNotice,
+    issue: TrackerIssueRef,
+) -> bool:
+    """Whether this unchanged canonical label event may backfill an occurrence.
+
+    Records of a refusal (posted or not yet posted) always win over backfill.
+    The WorkItem must carry the request admitted for this exact canonical
+    timeline event, and the provider must still confirm the actor's repository
+    write authority before the occurrence is inserted. A failed provider read
+    lets the caller keep the already-answered replay outcome.
+    """
+
+    assert notice.label_event_id is not None
+    async with sessionmaker() as session:
+        stored = await session.scalar(
+            select(SignalOccurrence.id).where(
+                SignalOccurrence.signal_key == TRACKER_ISSUE_SELECTED,
+                SignalOccurrence.source_system_kind == issue.kind,
+                SignalOccurrence.source_host == issue.host,
+                SignalOccurrence.resource_native_id == issue.scope_id,
+                SignalOccurrence.subject_native_id == issue.issue_id,
+                SignalOccurrence.provider_event_id == str(notice.label_event_id),
+                SignalOccurrence.sub_result_key == NO_SUB_RESULT,
+            )
+        )
+        if stored is not None:
+            # Already recorded: no provider read and no rewrite on refresh.
+            return False
+        if (
+            await session.scalar(
+                select(FactoryIntakeNotice.id).where(
+                    *factory_intake_notices.event_key(issue, notice.label_event_id)
+                )
+            )
+            is not None
+        ):
+            return False
+        item = await github_factory.work_item_for(session, issue)
+        request = await session.get(ExecutionRequest, notice.request_id)
+        if item is None or request is None or request.work_item_id != item.id:
+            return False
+    if notice.actor_refusal is not None:
+        return False
+    return await tracker.label_permission(notice) is None
 
 
 async def poll_once(
@@ -752,6 +807,55 @@ async def _admit_labeled(
                 settings=settings,
             )
             if unchanged and notice.actor_refusal is None:
+                # The event is already answered and its canonical timeline
+                # event id is unchanged. Backfill the normalized occurrence
+                # only after the terminal replay checks above, only when the
+                # WorkItem holds this event's own request and the provider
+                # confirms actor write authority. A backfill failure never
+                # turns the answered event into a retry or a new admission.
+                try:
+                    issue = tracker.issue(number)
+                    if await _selection_backfill_allowed(
+                        sessionmaker, tracker, notice, issue
+                    ):
+                        issue_url: str | None
+                        try:
+                            issue_url = tracker.issue_url(issue)
+                        except ForgeError:
+                            issue_url = None
+                        async with sessionmaker() as session:
+                            await record_tracker_selection(
+                                session,
+                                issue=issue,
+                                label=label,
+                                provider_event_id=str(notice.label_event_id),
+                                occurred_at=notice.label_event_at,
+                                actor_id=(
+                                    str(notice.sender_id) if notice.sender_id > 0 else None
+                                ),
+                                actor_login=notice.sender_login or None,
+                                issue_url=issue_url,
+                                connection_provenance={
+                                    "tracker_kind": tracker.kind,
+                                    "tracker_host": tracker.host,
+                                    "repository_id": repository_id,
+                                    "repository_path": repo,
+                                    "code_host_installation_id": installation_id,
+                                    "repository_head_default_branch": repository.get(
+                                        "default_branch"
+                                    ),
+                                },
+                            )
+                except Exception:  # noqa: BLE001 - keep the answered outcome, retry later
+                    logger.exception(
+                        "factory labeled issue poll for %s issue %s occurrence backfill failed",
+                        repo,
+                        number,
+                    )
+                    # Do not save this listing's ETag: the same unchanged issue
+                    # must be listed again so the missing occurrence can be
+                    # backfilled once the provider read succeeds.
+                    return False
                 return True
             if admitted:
                 # Reconcile an observed base edit on the existing work item.

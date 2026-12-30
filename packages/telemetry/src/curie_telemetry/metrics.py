@@ -631,6 +631,7 @@ _HTTP_OPERATIONS = [
     # Forge credential health (#4630).
     "/forges/credentials/health",
     "/factory/facts",
+    "/signals/catalog",
     "/remediation-nominations",
     "/remediation-nominations/{nomination_id}",
     "/schedules",

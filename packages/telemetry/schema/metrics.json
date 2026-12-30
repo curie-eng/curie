@@ -1656,6 +1656,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -1698,7 +1699,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11680
+      "cardinality_bound": 11720
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1982,6 +1983,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -2024,7 +2026,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11680
+      "cardinality_bound": 11720
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2308,6 +2310,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -2343,7 +2346,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2336
+      "cardinality_bound": 2344
     },
     "curie.background.loop": {
       "type": "counter",

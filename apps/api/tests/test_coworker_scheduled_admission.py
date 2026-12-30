@@ -1308,3 +1308,27 @@ def test_two_tenants_settle_by_own_team_policy(
             _sql("DELETE FROM curie.agent_channels WHERE agent_id = :a", {"a": agent_b})
             _sql("DELETE FROM curie.agents WHERE id = :a", {"a": agent_b})
         _sql("DELETE FROM curie.tenants WHERE id = :t", {"t": tenant_b})
+
+
+def test_team_admission_records_one_scheduled_failure_occurrence(scheduled: Scheduled) -> None:
+    from test_scheduled_nightly_admission import _admitted_once, _occurrences
+
+    item, work_item = _admitted_once(scheduled)
+
+    [occurrence] = _occurrences()
+    assert occurrence["provider_event_id"] == str(item["wrapper_run_id"])
+    assert occurrence["logical_work_key"] == item["work_item_key"]
+    assert occurrence["subject_native_id"] == item["work_item_key"]
+    assert occurrence["state"] == "failed"
+    assert work_item["work_type_source"] == "admitted"
+    assert task_requests(work_item) == 1
+
+
+def task_requests(work_item: dict[str, Any]) -> int:
+    from test_scheduled_nightly_admission import _sql
+
+    [row] = _sql(
+        "SELECT count(*) AS requests FROM curie.execution_requests WHERE work_item_id = :id",
+        {"id": work_item["id"]},
+    )
+    return int(row["requests"])

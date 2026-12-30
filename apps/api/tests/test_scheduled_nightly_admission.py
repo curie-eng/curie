@@ -2647,3 +2647,140 @@ def test_personal_auth_after_the_issue_ends_the_item_with_a_comment(
         if c["issue_url"].endswith(f"/{item['issue_number']}")
     ]
     assert any("no person to own" in c["body"] for c in issue_comments)
+
+
+# --- normalized scheduled failures (ADR 0312, #6380) ------------------------------------
+
+
+def _occurrences() -> list[dict[str, Any]]:
+    return _sql(
+        "SELECT * FROM curie.signal_occurrences "
+        "WHERE signal_key = 'ci.scheduled_test_failure' AND source_system_kind = 'github' "
+        "ORDER BY created_at, id"
+    )
+
+
+def test_one_admission_emits_one_scheduled_failure_occurrence(scheduled: Scheduled) -> None:
+    item, _work_item = _admitted_once(scheduled)
+
+    [occurrence] = _occurrences()
+    assert occurrence["signal_family"] == "ci"
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "failed"
+    assert occurrence["source_system_kind"] == "github"
+    assert occurrence["source_host"] == "github.com"
+    assert occurrence["resource_native_id"] == str(REPO_ID)
+    assert occurrence["subject_native_id"] == item["work_item_key"]
+    assert occurrence["logical_work_key"] == item["work_item_key"]
+    assert occurrence["provider_event_id"] == str(item["wrapper_run_id"])
+    assert occurrence["sub_result_key"].startswith("sha256:")
+    assert len(occurrence["sub_result_key"]) <= 80
+    assert occurrence["envelope"]["job"] == JOB
+    assert occurrence["envelope"]["assertion"] == ASSERTION
+    assert occurrence["connection_provenance"]["code_host_installation_id"] is not None
+
+    _pass()
+    _pass()
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1
+
+
+def test_two_failures_in_one_wrapper_emit_two_distinct_occurrences(
+    scheduled: Scheduled,
+) -> None:
+    run_id = next(_RUNS)
+    other = "src/other.test.ts > Other > renders"
+    scheduled.runs.answer(run_id, (admission(run_id), admission(run_id, assertion=other)))
+
+    _pass()
+    _pass()
+
+    occurrences = _occurrences()
+    assert len(occurrences) == 2
+    assert {row["provider_event_id"] for row in occurrences} == {str(run_id)}
+    assert len({row["sub_result_key"] for row in occurrences}) == 2
+    assert {row["logical_work_key"] for row in occurrences} == {
+        _key(ASSERTION),
+        _key(other),
+    }
+    assert len(_signals()) == 2
+    assert len(_items()) == 2
+
+
+def test_excluded_observation_emits_no_scheduled_failure_occurrence(
+    scheduled: Scheduled,
+) -> None:
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, ScheduledExclusion(_repository(), run_id, "wrapper_rerun"))
+
+    _pass()
+
+    assert _occurrences() == []
+    assert _items() == []
+
+
+def test_later_generation_keeps_its_own_occurrence_identity(scheduled: Scheduled) -> None:
+    first, cancelled_at = _settle_by_closing(scheduled)
+    later = next(_RUNS)
+    scheduled.runs.answer(later, (admission(later, head=LATER_HEAD),))
+    scheduled.runs.created[later] = cancelled_at + timedelta(minutes=1)
+
+    _pass()
+    _pass()
+
+    occurrences = _occurrences()
+    assert {row["provider_event_id"] for row in occurrences} == {
+        str(first["wrapper_run_id"]),
+        str(later),
+    }
+    assert {row["logical_work_key"] for row in occurrences} == {_key(ASSERTION)}
+    assert len(occurrences) == 2
+
+
+def test_concurrent_replay_of_one_observation_emits_one_occurrence_and_receipt(
+    scheduled: Scheduled,
+) -> None:
+    first, _work_item = _admitted_once(scheduled)
+    run_id = next(_RUNS)
+    same = admission(run_id)
+    policy = EffectivePolicy(AutonomyLevel.TRUSTED, 7, "override")
+
+    async def go() -> list[uuid.UUID]:
+        engine = create_async_engine(get_settings().database_url, pool_size=12)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def admit() -> uuid.UUID:
+            items = factory_scheduled_intake.ScheduledItems(
+                maker,
+                agent_id=first["agent_id"],
+                binding_id=first["binding_id"],
+                policy=policy,
+                wrapper_created_at=datetime.now(UTC),
+            )
+            return await items(same)
+
+        try:
+            return list(await asyncio.gather(*(admit() for _ in range(6))))
+        finally:
+            await engine.dispose()
+
+    item_ids = asyncio.run(go())
+
+    assert len(set(item_ids)) == 1
+    assert len(_occurrences()) == 2
+    assert [row["wrapper_run_id"] for row in _signals()].count(run_id) == 1
+
+
+def test_long_annotation_keeps_a_bounded_occurrence_key_and_admits(scheduled: Scheduled) -> None:
+    long_assertion = "suite > renders " + "x" * 5000
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id, assertion=long_assertion),))
+
+    _pass()
+
+    [occurrence] = _occurrences()
+    assert occurrence["sub_result_key"].startswith("sha256:")
+    assert len(occurrence["sub_result_key"]) <= 80
+    assert occurrence["envelope"]["assertion"] == long_assertion
+    assert len(_signals()) == 1
+    assert len(_items()) == 1

@@ -17038,6 +17038,51 @@
         "title": "ProviderInstallationUpdate",
         "type": "object"
       },
+      "ProviderPair": {
+        "additionalProperties": false,
+        "properties": {
+          "adapter": {
+            "title": "Adapter",
+            "type": "string"
+          },
+          "notes": {
+            "default": "",
+            "title": "Notes",
+            "type": "string"
+          },
+          "provider_kind": {
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "provider_name": {
+            "title": "Provider Name",
+            "type": "string"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "signal_key": {
+            "title": "Signal Key",
+            "type": "string"
+          },
+          "status": {
+            "const": "implemented",
+            "default": "implemented",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider_kind",
+          "provider_name",
+          "signal_key",
+          "schema_version",
+          "adapter"
+        ],
+        "title": "ProviderPair",
+        "type": "object"
+      },
       "PublicationBranchHeadOut": {
         "description": "The head of a publication's branch; ``None`` when the branch does not exist.",
         "properties": {
@@ -21905,6 +21950,177 @@
           }
         },
         "title": "SettingsPackConfig",
+        "type": "object"
+      },
+      "SignalCatalog": {
+        "additionalProperties": false,
+        "properties": {
+          "definitions": {
+            "items": {
+              "$ref": "#/components/schemas/SignalDefinition"
+            },
+            "title": "Definitions",
+            "type": "array"
+          },
+          "families": {
+            "items": {
+              "$ref": "#/components/schemas/SignalFamily"
+            },
+            "title": "Families",
+            "type": "array"
+          },
+          "provider_pairs": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderPair"
+            },
+            "title": "Provider Pairs",
+            "type": "array"
+          },
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderPair"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "schema_version": {
+            "default": "1",
+            "title": "Schema Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "families",
+          "definitions",
+          "providers",
+          "provider_pairs"
+        ],
+        "title": "SignalCatalog",
+        "type": "object"
+      },
+      "SignalDefinition": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "family": {
+            "title": "Family",
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "$ref": "#/components/schemas/SignalField"
+            },
+            "title": "Fields",
+            "type": "array"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "logical_work_key": {
+            "title": "Logical Work Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sample": {
+            "additionalProperties": true,
+            "title": "Sample",
+            "type": "object"
+          },
+          "schema_version": {
+            "title": "Schema Version",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          },
+          "status": {
+            "const": "implemented",
+            "default": "implemented",
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key",
+          "family",
+          "name",
+          "description",
+          "schema_version",
+          "state",
+          "logical_work_key",
+          "fields",
+          "sample"
+        ],
+        "title": "SignalDefinition",
+        "type": "object"
+      },
+      "SignalFamily": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "title": "Description",
+            "type": "string"
+          },
+          "key": {
+            "title": "Key",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "signals": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/SignalDefinition"
+            },
+            "title": "Signals",
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "name",
+          "description"
+        ],
+        "title": "SignalFamily",
+        "type": "object"
+      },
+      "SignalField": {
+        "additionalProperties": false,
+        "properties": {
+          "meaning": {
+            "title": "Meaning",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "required": {
+            "default": true,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type",
+          "meaning"
+        ],
+        "title": "SignalField",
         "type": "object"
       },
       "SlackEvidence": {
@@ -43421,6 +43637,56 @@
         "summary": "Resume Schedule",
         "tags": [
           "schedules"
+        ]
+      }
+    },
+    "/signals/catalog": {
+      "get": {
+        "description": "Return the platform-owned catalog of implemented signals and providers.",
+        "operationId": "get_signal_catalog_signals_catalog_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignalCatalog"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Signal Catalog",
+        "tags": [
+          "signals"
         ]
       }
     },
