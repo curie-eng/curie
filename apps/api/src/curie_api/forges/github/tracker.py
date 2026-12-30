@@ -1129,14 +1129,19 @@ class GitHubTracker:
 
     async def label_permission(self, notice: FactoryNotice) -> str | None:
         """Authorize a canonical actor after duplicate and delegated-output checks."""
+        return await self.writer_permission(notice.sender_id, notice.sender_login)
+
+    async def writer_permission(self, actor_id: int, actor_login: str) -> str | None:
+        """None when the account may start work on this repository now, else the
+        refusal; `FeedbackUnavailable` when GitHub could not answer."""
         try:
             await verify_sender_write_permission(
                 self._client,
                 api=self._api,
                 token=await self._token(),
                 repo_path=self._repo_path,
-                sender_id=notice.sender_id,
-                sender_login=notice.sender_login,
+                sender_id=actor_id,
+                sender_login=actor_login,
             )
         except FeedbackIgnored as exc:
             if exc.code == "sender_permission_refused":

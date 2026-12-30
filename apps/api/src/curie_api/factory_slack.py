@@ -1127,6 +1127,12 @@ async def steer(
     decided = await decide(session, receipt, source, settings=settings, client=client)
     if decided is not None:
         return decided
+    # So is an answer to the questions the run asked (ADR 0304 decision 3).
+    from .factory_question_slack import answer as answer_questions
+
+    answered = await answer_questions(session, receipt, source, settings=settings, client=client)
+    if answered is not None:
+        return answered
     authority = await _authorize(session, source, settings=settings, client=client)
     if isinstance(authority, RefusedSteering):
         return _ordinary_answer(authority)

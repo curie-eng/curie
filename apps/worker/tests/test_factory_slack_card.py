@@ -13,6 +13,7 @@ from curie_worker.factory_slack_card import (
     public_stop_text,
     question_text,
     render_card,
+    render_public_card,
 )
 
 _NOW = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -201,3 +202,36 @@ def test_a_question_names_the_place_to_answer() -> None:
 )
 def test_an_untrusted_title_is_one_line_with_nothing_live(title: str, shown: str) -> None:
     assert inert_title(title) == shown
+
+
+def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
+    here = (
+        "You can also answer here: mention this app in a reply with your answer. "
+        "It will be copied to the ticket."
+    )
+    assert question_text(None, _ISSUE, answer_here=True) == (
+        "There's a question for you on this ticket.\n"
+        f"Please answer it there, and the work will continue:\n{_ISSUE}\n{here}"
+    )
+    waiting = render_public_card(
+        "completed",
+        None,
+        "",
+        terminal_cause="questions_asked",
+        work_item_cancelled=False,
+        answer_here=True,
+    )
+    assert waiting.message.text.endswith(f"and the work will continue.\n{here}")
+    card = render_card(_subject(), replace(_request(), answer_here=True), now=_NOW)
+    assert f"Reply on the ticket to continue. {here}" in card.message.text
+    assert here not in render_card(_subject(), _request(), now=_NOW).message.text
+    # A cancelled run asks nothing any more.
+    stopped = render_public_card(
+        "completed",
+        None,
+        "",
+        terminal_cause="questions_asked",
+        work_item_cancelled=True,
+        answer_here=True,
+    )
+    assert here not in stopped.message.text

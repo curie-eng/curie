@@ -708,6 +708,7 @@ def _render(row: RowMapping, reports: Sequence[RowMapping]) -> CardRender:
         plan_still_connected=row["plan_still_connected"] is True,
         personal=row["personal"] is True,
         work_item_cancelled=row["work_item_cancelled"] is True,
+        answer_here=row["answer_here"] is True,
     )
     return render_card(subject, request, now=row["now"])
 
@@ -732,7 +733,11 @@ class PostgresFactorySlackStore:
         | None = None,
         stop_links: Callable[[uuid.UUID], Awaitable[tuple[str, str]]] | None = None,
         titled_issue: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]] | None = None,
+        answers_in_thread: bool = False,
     ) -> None:
+        """``answers_in_thread`` is whether this installation can hand a thread
+        reply to the API at all; `_answer_here` adds the run's own conditions."""
+
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
         if not lease_owner:
@@ -766,6 +771,24 @@ class PostgresFactorySlackStore:
         self._ledger = f'"{schema}".factory_steering_ledger'
         self._decisions = f'"{schema}".factory_work_item_decisions'
         self._question_rounds = f'"{schema}".factory_question_rounds'
+        # Whether a reply in the thread of WorkItem ``w`` answers its questions, as
+        # `curie_api.factory_question_slack` decides it: a GitHub ticket on the
+        # repository's own host, in a tenant whose Slack turns carry a mention
+        # receipt (turns selected through the HTTP receiver never do).
+        self._answer_here = (
+            f"""(
+                w.tracker_kind = 'github' AND w.code_host_kind = 'github'
+                AND w.tracker_host = w.code_host_host
+                AND w.tracker_scope_id = w.repository_project_id
+                AND NOT EXISTS (
+                    SELECT 1 FROM {self._agents} h
+                      JOIN "{schema}".tenant_identity_providers i ON i.tenant_id = h.tenant_id
+                     WHERE h.id = w.agent_id AND i.http_selection IS NOT NULL
+                )
+            )"""
+            if answers_in_thread
+            else "false"
+        )
         self._question_surface = "slack_public" if public_role else "slack_origin"
         self._question_reply_due = f"""
             EXISTS (
@@ -1098,6 +1121,7 @@ class PostgresFactorySlackStore:
                         text(f"""
                 SELECT q.status, q.terminal_cause, clock_timestamp() AS now,
                        w.cancelled_at IS NOT NULL AS work_item_cancelled,
+                       {self._answer_here} AS answer_here,
                        (SELECT r.phase FROM {self._reports} r
                          WHERE r.execution_request_id = q.id ORDER BY r.id DESC LIMIT 1) AS phase,
                        EXISTS (SELECT 1 FROM {self._publications} b
@@ -1122,6 +1146,7 @@ class PostgresFactorySlackStore:
             publication,
             terminal_cause=facts["terminal_cause"],
             work_item_cancelled=facts["work_item_cancelled"],
+            answer_here=facts["answer_here"] is True,
         )
         return render, facts["now"]
 
@@ -1253,7 +1278,14 @@ class PostgresFactorySlackStore:
                 )
         if work.kind == "needs_answer":
             issue_url = (await self._public_links(work.work_item_id))[0] if self.public_role else ""
-            return question_text(_user(payload), issue_url)
+            async with self._engine.connect() as connection:
+                answer_here = await connection.scalar(
+                    text(f"""
+                    SELECT {self._answer_here} FROM {self._work_items} w WHERE w.id = :id
+                """),
+                    {"id": work.work_item_id},
+                )
+            return question_text(_user(payload), issue_url, answer_here=answer_here is True)
         if not self.public_role:
             return render_post(work.kind, payload)
         if work.kind == "ready":
@@ -1918,6 +1950,7 @@ class PostgresFactorySlackStore:
                    {self._issue_url} AS ticket_url,
                    q.id AS request_id, q.sequence, q.status, q.terminal_cause,
                    (w.cancelled_at IS NOT NULL) AS work_item_cancelled,
+                   {self._answer_here} AS answer_here,
                    (w.model_auth_mode = 'personal') AS personal,
                    EXISTS (
                        SELECT 1

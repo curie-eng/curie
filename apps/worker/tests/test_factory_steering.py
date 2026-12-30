@@ -1397,3 +1397,44 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
     assert answer["pull_request_url"] not in reply.text
     origin, _ = _card_decide(monkeypatch, answer, placeholder=_CARD_PLACEHOLDER, steer=True)
     assert origin is not None and answer["pull_request_url"] in origin.text
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "admitted"),
+    [
+        (
+            {"outcome": "answer_received"},
+            "Answer received. The run is starting again.",
+            True,
+        ),
+        (
+            {"outcome": "answer_received", "replayed": True},
+            "This answer was already received. Nothing new was started.",
+            True,
+        ),
+        (
+            {
+                "outcome": "answer_refused",
+                "reason": "code_host_identity_missing",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "Your Slack account isn't linked to a GitHub account, so this answer wasn't used.\n"
+            "Please answer on the ticket, or ask your Curie administrator to link your GitHub "
+            "account:\nhttps://github.com/acme/widgets/issues/7",
+            False,
+        ),
+        (
+            # A reason this worker does not know yet still says where to answer.
+            {"outcome": "answer_refused", "reason": "some_new_reason"},
+            "This answer couldn't be used here.\nPlease answer on the ticket.",
+            False,
+        ),
+    ],
+    ids=["received", "replayed", "refused", "unknown_reason"],
+)
+def test_an_answer_reply_is_a_plain_notice(
+    monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], expected: str, admitted: bool
+) -> None:
+    reply, _sent = _card_decide(monkeypatch, answer, placeholder=_CARD_PLACEHOLDER, steer=True)
+    assert reply is not None
+    assert (reply.text, reply.admitted) == (expected, admitted)

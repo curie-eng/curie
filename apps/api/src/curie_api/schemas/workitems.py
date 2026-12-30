@@ -486,6 +486,10 @@ FactorySlackSteerOutcome = Literal[
     "decision_not_eligible",
     "decision_unavailable",
     "decision_not_found",
+    # A reply to the run's outstanding questions (ADR 0304 decision 3); it never
+    # steers. ``reason`` says why one was refused.
+    "answer_received",
+    "answer_refused",
 ]
 
 
@@ -522,6 +526,8 @@ class FactorySlackSteerOut(BaseModel):
     current_decision_reference: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    # Where to answer instead, for ``answer_refused`` outside a public thread.
+    ticket_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactorySlackVoiceOut(BaseModel):
