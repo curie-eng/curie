@@ -472,7 +472,11 @@ def render_post(kind: str, payload: dict[str, Any]) -> str:
     if kind == "card":
         return starting_text(_subject(payload))
     if kind == "needs_person":
-        return needs_person_text(_user(payload), _str(payload.get("cause")))
+        return needs_person_text(
+            _user(payload),
+            _str(payload.get("cause")),
+            restart_here=payload.get("restart_here") is True,
+        )
     if kind == "ready":
         return ready_text(_user(payload), str(payload.get("url") or ""))
     if kind == "maintenance":
@@ -792,6 +796,7 @@ def _render(row: RowMapping, reports: Sequence[RowMapping]) -> CardRender:
         personal=row["personal"] is True,
         work_item_cancelled=row["work_item_cancelled"] is True,
         answer_here=row["answer_here"] is True,
+        restart_here=row["restart_here"] is True,
     )
     return render_card(subject, request, now=row["now"])
 
@@ -821,7 +826,8 @@ class PostgresFactorySlackStore:
         answers_in_thread: bool = False,
     ) -> None:
         """``answers_in_thread`` is whether this installation can hand a thread
-        reply to the API at all; `_answer_here` adds the run's own conditions."""
+        reply to the API at all; `_answer_here` and `_restart_here` add the run's
+        own conditions."""
 
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
@@ -875,6 +881,16 @@ class PostgresFactorySlackStore:
             if answers_in_thread
             else "false"
         )
+        # Whether "restart" there can start it again once it stopped, as
+        # `curie_api.factory_slack_restart` decides it: the same, and no pull request,
+        # linked to the WorkItem or not (`publication_truth.conversation_pr_lineage_id`).
+        self._restart_here = f"""(
+            {self._answer_here} AND w.cancelled_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM {self._lineages} o
+                 WHERE o.agent_id = w.agent_id AND o.conversation_id = w.conversation_id
+                   AND lower(o.repo_full_name) = lower(w.repository_path)
+                   AND o.pr_number IS NOT NULL)
+        )"""
         self._question_surface = "slack_public" if public_role else "slack_origin"
         self._question_reply_due = f"""
             EXISTS (
@@ -1229,8 +1245,10 @@ class PostgresFactorySlackStore:
         async with self._engine.connect() as connection:
             result = await connection.execute(
                 text(f"""
-                    SELECT q.terminal_cause, r.phase, r.loop_round
+                    SELECT q.terminal_cause, r.phase, r.loop_round,
+                           {self._restart_here} AS restart_here
                       FROM {self._requests} q
+                      JOIN {self._work_items} w ON w.id = q.work_item_id
                       LEFT JOIN LATERAL (
                           SELECT p.phase, p.loop_round FROM {self._reports} p
                            WHERE p.execution_request_id = q.id ORDER BY p.id DESC LIMIT 1
@@ -1247,6 +1265,7 @@ class PostgresFactorySlackStore:
             stopped["terminal_cause"],
             issue_url=issue_url,
             pull_url=pull_url,
+            restart_here=stopped["restart_here"] is True,
         )
 
     async def _help_over_text(self, work: FactorySlackWork) -> str:
@@ -1454,6 +1473,14 @@ class PostgresFactorySlackStore:
                 )
             return question_text(_user(payload), issue_url, answer_here=answer_here is True)
         if not self.public_role:
+            if work.kind == "needs_person":
+                async with self._engine.connect() as connection:
+                    payload["restart_here"] = await connection.scalar(
+                        text(f"""
+                        SELECT {self._restart_here} FROM {self._work_items} w WHERE w.id = :id
+                    """),
+                        {"id": work.work_item_id},
+                    )
             return render_post(work.kind, payload)
         if work.kind == "ready":
             return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
@@ -2201,6 +2228,7 @@ class PostgresFactorySlackStore:
                    q.id AS request_id, q.sequence, q.status, q.terminal_cause,
                    (w.cancelled_at IS NOT NULL) AS work_item_cancelled,
                    {self._answer_here} AS answer_here,
+                   {self._restart_here} AS restart_here,
                    (w.model_auth_mode = 'personal') AS personal,
                    EXISTS (
                        SELECT 1

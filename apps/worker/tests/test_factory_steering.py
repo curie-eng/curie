@@ -1426,15 +1426,56 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
             False,
         ),
         (
+            {"outcome": "restart_started"},
+            "The work is starting again from the beginning. This is a new run, so it has its own "
+            "cost.",
+            True,
+        ),
+        (
+            {"outcome": "restart_started", "replayed": True},
+            "This message already restarted the run, so nothing more was started.",
+            True,
+        ),
+        (
+            {
+                "outcome": "restart_refused",
+                "reason": "running",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "This run is still working, so nothing new was started.\n"
+            "There's nothing you need to do right now.",
+            False,
+        ),
+        (
+            {
+                "outcome": "restart_refused",
+                "reason": "some_new_reason",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "This run couldn't be restarted here.\n"
+            "Please see the ticket for its current state:\n"
+            "https://github.com/acme/widgets/issues/7",
+            False,
+        ),
+        (
             # A reason this worker does not know yet still says where to answer.
             {"outcome": "answer_refused", "reason": "some_new_reason"},
             "This answer couldn't be used here.\nPlease answer on the ticket.",
             False,
         ),
     ],
-    ids=["received", "replayed", "refused", "unknown_reason"],
+    ids=[
+        "received",
+        "replayed",
+        "refused",
+        "restarted",
+        "restart_replayed",
+        "restart_refused",
+        "restart_unknown_reason",
+        "unknown_reason",
+    ],
 )
-def test_an_answer_reply_is_a_plain_notice(
+def test_an_answer_or_restart_reply_is_a_plain_notice(
     monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], expected: str, admitted: bool
 ) -> None:
     reply, _sent = _card_decide(monkeypatch, answer, placeholder=_CARD_PLACEHOLDER, steer=True)

@@ -241,7 +241,10 @@ provide the equivalent provider-specific steps.
 6. **Stop or retry deliberately.** Remove the factory label or close the issue
    to cancel. Running work remains cancellation requested until termination
    is observed; an existing PR remains open and linked. After resolving a
-   failure, re-add the label or send an authorized mention. To answer the
+   failure, re-add the label or send an authorized mention. For a GitHub ticket,
+   mentioning the app with only the word `restart` in the run's Slack thread
+   starts a stopped run again too; see
+   [Follow a run's progress in Slack](#follow-a-runs-progress-in-slack). To answer the
    factory's questions, comment on the ticket and leave the label in place;
    removing it cancels the question. Relabeling replaces the current run;
    inspect existing work first.
@@ -362,9 +365,11 @@ A factory agent can name one Slack channel for run progress. Set it with `curie 
 
 In a public thread of a public repository, the reply that asks also shows the questions; for a private repository it only says that there is a question. While the factory's questions wait for an answer, a person can answer them in that thread: mention the app in a reply, with the answer in the same message. The answer is copied to the ticket as a comment that names the person's GitHub account, and the run starts again, exactly as if the person had answered there. So anyone who can read the ticket can read the answer. Who may answer is the ticket's own rule: the person needs a linked GitHub account with write access, the ticket must be open and still carry its label. A reply that cannot be used is told why and starts nothing, and the ticket always takes the answer instead. This works for GitHub tickets; for tickets on another tracker, answer on the ticket.
 
+When a run stopped without a pull request and needs a person, for example because the model account ran out of credit, mention the app in that thread with only the word `restart` (or `start again`). It starts a new run from the beginning, which has its own cost, exactly as removing the factory label and adding it back does. The same people may do it, and the reply says why when nothing was started. A run that has a pull request is not started over; while it is open, mention the app and describe the change instead. See [restarting a stopped run in Slack](operations.md#restarting-a-stopped-run-in-slack).
+
 At any other time, a person steers by explicitly mentioning the app in that run thread, which asks for a revision of the same pull request on its existing branch. Plain thread replies do not steer. The API resolves the Slack sender in the receiving app's workspace, requires one active GitHub account link for that person on the pull request's host, reads the account's current login and the pull request (open, on the run's branch), applies the existing pull request write authority, and admits the revision through the existing revision queue; a running request queues it behind. The full reply is kept as JSON in the revision objective, and no approval is added. Only the owner can steer a personal WorkItem. If the owner's enrollment generation has advanced, their mention revalidates the active enrollment after the worker confirms teardown. The revision runs as the owner. On an installation in personal mode a service WorkItem cannot be steered. Every other case is refused and the refusal code is posted in the thread. Nothing in a mapped root starts ordinary chat. GitHub is the only code host with account links today, so other hosts refuse. Worker settings are in the [operations reference](operations.md#factory-slack-progress), and account links in [factory Slack steering](operations.md#factory-slack-steering).
 
-A person whose reply is refused because they have no account link, for an answer as for steering, also gets a private message with a link to connect their own Slack and GitHub accounts, when the operator has [set it up](operations.md#account-linking-in-service-mode). Then they send the reply again.
+A person whose reply is refused because they have no account link, for an answer or a restart as for steering, also gets a private message with a link to connect their own Slack and GitHub accounts, when the operator has [set it up](operations.md#account-linking-in-service-mode). Then they send the reply again.
 
 Developers enroll and start a personal run from the [personal subscription guide](guides/personal-subscription.md).
 

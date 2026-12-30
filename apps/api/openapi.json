@@ -13031,7 +13031,9 @@
               "decision_unavailable",
               "decision_not_found",
               "answer_received",
-              "answer_refused"
+              "answer_refused",
+              "restart_started",
+              "restart_refused"
             ],
             "title": "Outcome",
             "type": "string"

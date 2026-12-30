@@ -29,6 +29,7 @@ from curie_internal.factory_cause import (
     NOTICE_PULL_REQUEST_ASKS,
     NOTICE_TICKET_ASKS,
     PERSONAL_RESUME_STEPS,
+    RESTART_CAUSES,
     cause_text,
     notice_cause_text,
 )
@@ -226,6 +227,8 @@ class CardRequest:
     work_item_cancelled: bool = False
     # Whether this thread takes the answers too, and not only the ticket.
     answer_here: bool = False
+    # Whether a mention in this thread starts a stopped run again.
+    restart_here: bool = False
 
 
 def _view(request: CardRequest) -> PhaseView | None:
@@ -381,6 +384,8 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         else:
             sentence = _sentence(cause_text(str(request.terminal_cause or "")))
         body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
+        if request.restart_here and request.terminal_cause in RESTART_CAUSES:
+            body.append(_RESTART_HERE)
         draft_url = _http(request.pr_url)
         if request.terminal_cause == REVIEW_NOT_APPROVED and draft_url is not None:
             label = f"View draft pull request #{request.pr_number}"
@@ -430,6 +435,12 @@ _ANSWER_HERE: Final = (
     "and it will be copied to the ticket."
 )
 
+# How to restart a stopped run in the thread, after a text that explains the label.
+_RESTART_HERE: Final = (
+    "You can also restart here, without changing the label. Please mention this app in a reply "
+    'with only the word "restart".'
+)
+
 
 _ANSWER_THERE: Final = "Please answer it there, and the work will continue"
 
@@ -440,8 +451,19 @@ def _ask(line: str, url: str) -> str:
     return f"{line}:\n{escaped(url)}" if url else f"{line}."
 
 
-def _stop_notice(cause: str, *, where: str = "", issue_url: str = "", pull_url: str = "") -> str:
-    """What happened to a stopped run, what to do, and the link to do it."""
+def _stop_notice(
+    cause: str,
+    *,
+    where: str = "",
+    issue_url: str = "",
+    pull_url: str = "",
+    restart_here: bool = False,
+) -> str:
+    """What happened to a stopped run, what to do, and the link to do it.
+
+    ``restart_here`` adds how to restart in the thread, only where that works and
+    only to a text that asks for the label again.
+    """
 
     happened = notice_cause_text(cause)
     general = cause not in NOTICE_HEADLINES and cause not in NOTICE_PULL_REQUEST_ASKS
@@ -459,14 +481,16 @@ def _stop_notice(cause: str, *, where: str = "", issue_url: str = "", pull_url: 
     if pull_url:
         lines.append(f"The pull request is still open: {escaped(pull_url)}")
     lines.append(_ask(NOTICE_TICKET_ASKS.get(cause, _SEE_TICKET), issue_url))
+    if restart_here and cause in RESTART_CAUSES:
+        lines.append(_RESTART_HERE)
     return "\n".join(lines)
 
 
-def needs_person_text(user: str | None, cause: str | None) -> str:
+def needs_person_text(user: str | None, cause: str | None, *, restart_here: bool = False) -> str:
     """The one notify reply for a request that needs a person."""
 
     who = mention(user)
-    notice = _stop_notice(str(cause or ""))
+    notice = _stop_notice(str(cause or ""), restart_here=restart_here)
     return f"{who} {notice}" if who else notice
 
 
@@ -477,6 +501,7 @@ def public_stop_text(
     *,
     issue_url: str,
     pull_url: str,
+    restart_here: bool = False,
 ) -> str:
     """Why a public run stopped, from its last reported step and its recorded cause only.
 
@@ -487,7 +512,13 @@ def public_stop_text(
     _, where = _PUBLIC_STAGES.get(phase or "", ("", ""))
     if where and loop_round is not None:
         where += f" (round {loop_round})"
-    return _stop_notice(str(cause or ""), where=where, issue_url=issue_url, pull_url=pull_url)
+    return _stop_notice(
+        str(cause or ""),
+        where=where,
+        issue_url=issue_url,
+        pull_url=pull_url,
+        restart_here=restart_here,
+    )
 
 
 def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = False) -> str:

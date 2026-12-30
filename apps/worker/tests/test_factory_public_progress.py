@@ -402,7 +402,9 @@ def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
         "credits or raise the key's limit.\n"
         "To restart, please remove the factory label from the ticket and add it back. "
         "The run will start from the beginning:\n"
-        f"https://github.com/{REPO}/issues/8023"
+        f"https://github.com/{REPO}/issues/8023\n"
+        "You can also restart here, without changing the label. Please mention this app in a "
+        'reply with only the word "restart".'
     )
 
 

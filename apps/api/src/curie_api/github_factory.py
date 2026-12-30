@@ -343,6 +343,36 @@ def _facts(selection: Selection, binding: AgentChannel, registry: ForgeRegistry)
     )
 
 
+def restart_facts(
+    item: WorkItem,
+    binding: AgentChannel,
+    registry: ForgeRegistry,
+    *,
+    label: str | None,
+    requester: str,
+    request_id: uuid.UUID,
+) -> Admission:
+    """The facts of ``item``'s label being added again, for a restart from Slack.
+
+    The same facts a label event on the ticket makes, so `workitem_dispatch.readmit`
+    creates the same run. ``label`` is the one that admitted the item
+    (`admitting_label`): None for a Slack kickoff, which stays without one.
+    """
+
+    assert item.code_host_installation_id is not None
+    selection = Selection(
+        disposition="admit",
+        repo_full_name=item.repository_path,
+        repository_id=int(item.repository.project_id),
+        issue_number=int(item.tracker_issue.issue_id),
+        installation_id=item.code_host_installation_id,
+        label=label,
+        requester=requester,
+        request_id=request_id,
+    )
+    return replace(_facts(selection, binding, registry), trigger_label=label)
+
+
 async def work_item_for(session: AsyncSession, issue: TrackerIssueRef) -> WorkItem | None:
     found: WorkItem | None = await session.scalar(select(WorkItem).where(*for_tracker_issue(issue)))
     return found
