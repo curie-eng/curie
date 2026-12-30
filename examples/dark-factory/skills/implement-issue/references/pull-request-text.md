@@ -210,7 +210,7 @@ What to check in review: whether everyone on the team may have the email address
 | Download a filtered list | The file has the same questions and order as the page | Passed |
 | Download when not on the team | An error and no file | Passed |
 | Download more than 10,000 questions | No file, and a message that asks for a filter | Passed |
-| A question that starts with a formula | The spreadsheet shows it as plain text | Passed |
+| A question that starts with a formula | The file marks it as plain text | Passed |
 | Open the file in a real spreadsheet program | Accents and line breaks look right | Not run: no such program here |
 
 Real use: nobody has tried it on a running site with real questions yet.
@@ -259,9 +259,12 @@ RISK: medium - the export hands customers' email addresses to every team member,
 - `uv run pytest -q api/tests/test_export.py`: exit 0, 4 passed.
 - `pnpm --dir web test`: exit 0, 31 passed.
 
-| Criterion | Check | Runs in | Result |
-|---|---|---|---|
-| AC1 to AC4 | `uv run pytest -q api/tests/test_export.py` | sandbox | exit 0, 4 passed |
+| Criterion | Check | Location | Evidence | Delegation |
+|---|---|---|---|---|
+| AC1 | `uv run pytest -q api/tests/test_export.py -k matches_the_page` | sandbox | exit 0, 1 passed | none |
+| AC2 | `uv run pytest -q api/tests/test_export.py -k refuses_other_people` | sandbox | exit 0, 1 passed | none |
+| AC3 | `uv run pytest -q api/tests/test_export.py -k limit` | sandbox | exit 0, 1 passed | none |
+| AC4 | `uv run pytest -q api/tests/test_export.py -k escapes_formulas` | sandbox | exit 0, 1 passed | none |
 
 </details>
 ````
