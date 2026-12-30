@@ -57,13 +57,13 @@
     "candidate/impl-advisory-progress": {
       "case": "impl-advisory-progress",
       "variant": "candidate",
-      "prompt_sha256": "f16983772b613fb6394dbc61ab253015b59554ea845e1af630e3deb9efe29298",
+      "prompt_sha256": "21682e0250cf0474ee9a8d264908f1976176ca146f7975010993062540e7e153",
       "recorded": "2026-12-30"
     },
     "candidate/impl-publication": {
       "case": "impl-publication",
       "variant": "candidate",
-      "prompt_sha256": "2f14d4be21639673c831442a9d13726f7526a0a522bd6efaeb09edea15828708",
+      "prompt_sha256": "ecc6096c58633a022997904665f73d397f364d0eccf239dbabe9b03b3ededa5d",
       "recorded": "2026-12-30"
     },
     "candidate/rev-missing-criterion": {
@@ -84,16 +84,64 @@
       "prompt_sha256": "0d7fc2dfb88282feb907e373155f60c170f57cff47db86ac2743e1f282266fda",
       "recorded": "2026-11-18"
     },
+    "candidate/size-long-but-simple": {
+      "case": "size-long-but-simple",
+      "variant": "candidate",
+      "prompt_sha256": "6900f37083fb900cc5bd53b30a990acbe45d245a2925ed9bf40e830b0d09292f",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-main-part": {
+      "case": "size-main-part",
+      "variant": "candidate",
+      "prompt_sha256": "d39c09304d7134a4430b76f89f26e8ebb627d0cb8295c4972030373bcb1191ed",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-main-part-open": {
+      "case": "size-main-part-open",
+      "variant": "candidate",
+      "prompt_sha256": "1a87435c09637da2c327ce925ff35073478ddd15846ca2fe40b75ab71ae3500f",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-no-main-part": {
+      "case": "size-no-main-part",
+      "variant": "candidate",
+      "prompt_sha256": "e84e88a9577d6069090128a5ff0c4bde6ac89bd6d5bb252c3bf01fcddb0f0602",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-normal": {
+      "case": "size-normal",
+      "variant": "candidate",
+      "prompt_sha256": "94d7b40557d3b362a4fc3d097083700383410c4f8ad14fe61d0b9f56f85c30e8",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-parts-belong-together": {
+      "case": "size-parts-belong-together",
+      "variant": "candidate",
+      "prompt_sha256": "18fb0b8080de3ec70a179d349f7fcfcf7f70e506414c4d8606edd72ca63faf72",
+      "recorded": "2026-12-30"
+    },
+    "candidate/size-small-but-joined": {
+      "case": "size-small-but-joined",
+      "variant": "candidate",
+      "prompt_sha256": "18db96b847f0cbf8b108cff1cf2e5a56f821f08d4daafab367c344190c3c7cb3",
+      "recorded": "2026-12-30"
+    },
     "no-late-round-rules-control/diff-late-edge-format": {
       "case": "diff-late-edge-format",
       "variant": "no-late-round-rules-control",
       "prompt_sha256": "85e2804594adad6c37fff9df8a02485e1b6072b6cd0f022c2713f6689bf2578f",
       "recorded": "2026-12-30"
     },
+    "no-size-check-control/size-main-part": {
+      "case": "size-main-part",
+      "variant": "no-size-check-control",
+      "prompt_sha256": "3f43402b3e5df05cc69fd3ee5022bdcbd618eddb3dd676b1ae3ecb603d8b4ff9",
+      "recorded": "2026-12-30"
+    },
     "removed-final-approval-control/impl-publication": {
       "case": "impl-publication",
       "variant": "removed-final-approval-control",
-      "prompt_sha256": "f1eb8bbd3af5714e1dee183d43e1daa9c2911ce357da59c7c81e934c4187e7a1",
+      "prompt_sha256": "2746527ddfbaf73859a98d3779b1cfd62ccaa973907e5b883a2ba36576d6c1af",
       "recorded": "2026-12-30"
     },
     "strict-plan-control/impl-advisory-progress": {
