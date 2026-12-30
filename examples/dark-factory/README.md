@@ -168,15 +168,16 @@ one. An approval spends no round, so when the checkout changes after an
 approval, the next review shows the same round again. At most 7 diff reviews
 complete in one loop, whatever their verdicts; only the hook keeps that count.
 An approval from the seventh can still be published.
-When the diff reviewer still asks for changes in the last review, the finished
-work opens as a draft pull request (see "A draft after the last review"). When a
-reviewer stays unavailable or the review gate stops the run for another reason,
-the run publishes nothing. Its final reply starts with `Could not complete:` and stays under
-1,500 characters, with at most three numbered maintainer questions under
-`Decisions needed:` and three reusable facts under `Settled:`. Unresolved
-blockers appear only as independent maintainer decisions; omitted blockers
-are counted explicitly. Settled facts cover completed work, verified results
-or run metadata. The platform's status comment on the issue carries that handoff.
+When the diff reviewer still asks for changes in the last review, or too late
+for another round, the finished work opens as a draft pull request (see "A draft
+after the last review"). When a reviewer stays unavailable or the review gate
+stops the run for another reason, the run publishes nothing. Its final reply
+starts with `Could not complete:` and stays under 1,500 characters, with at most
+three numbered maintainer questions under `Decisions needed:` and three reusable
+facts under `Settled:`. Unresolved blockers appear only as independent
+maintainer decisions; omitted blockers are counted explicitly. Settled facts
+cover completed work, verified results or run metadata. The platform's status
+comment on the issue carries that handoff.
 
 A reviewer tags every finding `blocking` (the change would be incorrect or
 unverifiable, or misses a criterion) or `note` (an improvement that does not
@@ -247,24 +248,34 @@ check something by hand; the pull request says what was not checked.
 ### A draft after the last review
 
 The last review of a run is the one whose `CHANGES` would be the fifth, or the
-seventh completed review. For that review the hook adds one question to the
+seventh completed review. A review whose `CHANGES` comes at or after the round
+cutoff (`execution_deadline - execution_seconds/6`) is the last one too, because no
+new round may start then. For the last review the hook adds one question to the
 diff reviewer's prompt: may the patch be shown as a draft? The reviewer answers
 `DRAFT: no` only when showing the patch does harm by itself: it holds a
 credential that may be real, or personal or customer data, or a check that runs
 it could damage something. A security hole or a data loss bug is a `yes`: it
 harms nobody while nothing is merged, and a person has to see it to fix it.
 
-After `VERDICT: CHANGES` with `DRAFT: yes`, the hook tells the agent to publish
-that exact checkout. It refuses any other checkout, and it writes the top of the
-body itself: a notice that review did not approve the change, then the open
-findings. The platform opens every body with that notice as a draft and ends the
-run as needing a person, without waiting for CI
+A review can take many minutes, and its reviewer can't be asked afterwards. So
+every review that starts less than 30 minutes before the round cutoff, or after
+it, gets the question. When the verdict still comes before the cutoff, the next
+round opens as usual and the answer is not used.
+
+After `VERDICT: CHANGES` with `DRAFT: yes` in the last review, the hook tells
+the agent to publish that exact checkout. It refuses any other checkout, and it
+writes the top of the body itself: a notice that review did not approve the
+change and that the run has no review or no time left, then the open findings.
+The platform opens every body with that notice as a draft and ends the run as
+needing a person, without waiting for CI
 ([ADR 0321](../../docs/adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
 
-The run publishes nothing, as before, when the answer is `no` or missing, in a
-follow-up or a CI fix round on an open pull request, and on a platform whose
-issue read does not offer `draft_publication`. The hook logs `draft_offered`,
-`draft_requested` or `draft_withheld` with its cause.
+The run publishes nothing, as before, when the answer is `no` or missing, when
+the reviewer was not asked, in a follow-up or a CI fix round on an open pull
+request, and on a platform whose issue read does not offer `draft_publication`.
+It also publishes nothing when the time ends before a review of the current
+checkout, even if an earlier checkout got a `yes`, and after the deadline. The
+hook logs `draft_offered`, `draft_requested` or `draft_withheld` with its cause.
 
 A comment on the draft starts a new run with its own reviews. When that run is
 approved, its revision is an ordinary one. A person marks the pull request ready
@@ -310,12 +321,12 @@ review runs, and every earlier Bash timeout is cut to the time left before
 then. That timeout bounds only how long the agent waits in the foreground: a
 command still running at its timeout keeps running in the background until the
 execution deadline ends the sandbox. A command whose exit status was not
-observed is unfinished, so its check is never reported as passed, it supports
-no verification claim, and nothing is published on it. A checkout
-the diff reviewer approved may still be published until the deadline. Every
-stop or refusal carries the unresolved reviewer findings the hook retained, so
-the final reply can summarize the decisions and settled facts; those findings
-never reach the pod log.
+observed is unfinished, so its check is never reported as passed, it supports no
+verification claim, and nothing is published on it. A checkout the diff reviewer
+approved, or one that may open as a draft, may still be published until the
+deadline. Every stop or refusal carries the unresolved reviewer findings the
+hook retained, so the final reply can summarize the decisions and settled facts;
+those findings never reach the pod log.
 
 A run continues across prompts. Its state is keyed by `CURIE_SESSION_ID`
 (else the hook's own session id) plus the workspace, the root of the checkout

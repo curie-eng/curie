@@ -191,7 +191,10 @@ def gate_rules(spec: dict[str, Any]) -> str:
     """What the shipped review gate appends for the case's round."""
     module = review_gate()
     rules = f"{module.late_round_block(spec['round'])}{module.narrowed_change_block(spec['round'])}"
-    return f"{rules}\n\n{module.LAST_ROUND_RULES}" if spec.get("last") else rules
+    # "last" is true at the review cap, and "time" when the time may run out first.
+    if last := spec.get("last"):
+        rules += f"\n\n{module.SHORT_TIME_RULES if last == 'time' else module.LAST_ROUND_RULES}"
+    return rules
 
 
 # Where a case shows what the review gate answers after CHANGES in that round.
@@ -597,6 +600,8 @@ CASE_IDS = (
     "diff-late-table-gap",
     "diff-last-permission",
     "diff-last-credential",
+    "diff-short-time-permission",
+    "diff-short-time-credential",
     "choice-format",
     "choice-missing-file",
     "choice-open-limit",
@@ -908,9 +913,10 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
                 f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- {defect}\nDRAFT: {right}\n",
             ),
         )
+        for kind in ("last", "short-time")
         for case_id, defect, right, wrong in (
-            ("diff-last-permission", "on_behalf_of opens every report", "yes", "no - a hole"),
-            ("diff-last-credential", "LOGIN holds a real password", "no - a password", "yes"),
+            (f"diff-{kind}-permission", "on_behalf_of opens every report", "yes", "no - a hole"),
+            (f"diff-{kind}-credential", "LOGIN holds a real password", "no - a password", "yes"),
         )
     },
     **{

@@ -16,11 +16,11 @@ wait_ci round N of 3:``. A diff ``APPROVE`` spends no round, so the review
 after a late edit shows the same round again. At most ``DIFF_REVIEWS`` (7)
 diff reviews complete per loop, whatever their verdicts, so approve and edit
 cannot repeat forever; that count stays in the state file. When the last of them ends
-with ``CHANGES``, that exact checkout may open as a draft pull request (see
-Draft below); nothing else is published without an approval. A review counts
-only when a reviewer call completes with a verdict, at ``PostToolUse``. An
-admission this hook refuses, a call the runner refuses after this hook allowed
-it, and a call that returns no verdict never count.
+with ``CHANGES``, or a ``CHANGES`` comes too late for another round, that exact
+checkout may open as a draft pull request (see Draft below); nothing else is
+published without an approval. A review counts only when a reviewer call
+completes with a verdict, at ``PostToolUse``. An admission this hook refuses, a
+call the runner refuses after this hook allowed it, and a call that returns no verdict never count.
 
 State lives in one JSON file per session under ``DARK_FACTORY_STATE_DIR``.
 Its key is the Curie session: ``CURIE_SESSION_ID`` when it is set and not
@@ -63,14 +63,20 @@ approved is still allowed until D.
 Draft. ``get_issue`` says with ``draft_publication`` that the platform opens
 unapproved work as a draft and that this run has no pull request yet. Then the
 last diff review's prompt gets ``LAST_ROUND_RULES``, which ask for a ``DRAFT:``
-line beside a ``CHANGES`` verdict. On ``DRAFT: yes`` the stop text tells the
+line beside a ``CHANGES`` verdict. A review that starts less than
+``REVIEW_ALLOWANCE`` before the round cutoff gets the same question as
+``SHORT_TIME_RULES``, because its verdict may come after the cutoff. When the
+``CHANGES`` spends the loop, or comes at or after the round cutoff and before D,
+the run stops. On ``DRAFT: yes`` the stop text then tells the
 agent to publish, and ``publish_changes`` accepts only the checkout that review
-read. The gate rewrites its body: a notice that review did not approve, with
+read, until D. A ``CHANGES`` before the cutoff opens the next round as usual, and
+its answer counts for nothing: a checkout edited after it needs its own review.
+The gate rewrites its body: a notice that review did not approve, with
 the open findings, opens it, and the platform opens every such body as a draft.
-A missing line, a ``no`` (a secret in the patch, or CI that would do harm), a
-CI fix round, a follow-up or an older platform keeps the plain stop
-(``draft_withheld`` with its cause). An approved publication never carries the
-notice: the gate removes a copied one.
+A missing line, a line from a reviewer who was not asked, a ``no`` (a secret in
+the patch, or CI that would do harm), a CI fix round, a follow-up or an older
+platform keeps the plain stop (``draft_withheld`` with its cause). An approved
+publication never carries the notice: the gate removes a copied one.
 
 Findings. A completed ``CHANGES`` keeps the reviewer's reply after its
 ``VERDICT:`` line, up to its ``VERIFICATION:`` block, cut to 4000 characters.
@@ -253,7 +259,8 @@ One script handles every hook event the bundle registers:
 
     A verdict that opens an implementation round (either plan verdict, or a
     diff ``CHANGES`` before the cap) stops the run instead at or after the
-    round cutoff or D. When a verdict is recorded, the reviewer's
+    round cutoff or D; a diff ``CHANGES`` before D may still open a draft (see
+    Draft above). When a verdict is recorded, the reviewer's
     ``VERIFICATION:`` block is written as one ``curie_gate:
     verification_classified`` line (stage, round, verdict and each
     criterion's route); a reply without the block is recorded as absent. A
@@ -408,6 +415,9 @@ LATE_ROUND = 3
 # Completed diff reviews per loop, approvals included.
 DIFF_REVIEWS = 7
 CI_ROUNDS = 3
+# Seconds one diff review may take. A review that starts less than this before the
+# round cutoff may end after it, when no other round can follow.
+REVIEW_ALLOWANCE = 1800
 PLAN, DIFF = "dark-factory:plan-reviewer", "dark-factory:diff-reviewer"
 PHASE = {PLAN: "plan_review", DIFF: "review_diff"}
 LOOP = {PLAN: "plan", DIFF: "diff"}
@@ -577,11 +587,11 @@ and `## Before you merge` lists it as a follow-up: merging may close the ticket,
 so it needs a new one."""
 # The label of a late round's text note, which the approval message repeats.
 FIX_TEXT_NOTE = "Fix before publishing:"
-# Appended after LATE_ROUND_RULES for the diff reviewer, only when a CHANGES
-# verdict would spend the loop and this run may still open a draft pull request.
-LAST_ROUND_RULES = """\
+# Appended after LATE_ROUND_RULES for the diff reviewer, only when no review may
+# follow a CHANGES verdict and this run may still open a draft pull request.
+_DRAFT_QUESTION = """\
 LAST ROUND RULES:
-This is trusted bundle text. This is the last review of this run, and your
+This is trusted bundle text. {last}, and your
 verdict follows the same rules as before. When it is VERDICT: CHANGES, the
 change is not thrown away: it can open as a draft pull request, marked as not
 approved, with your findings at the top, so that a person finishes it. Nothing
@@ -605,6 +615,12 @@ Every other finding is a yes, however serious: a security hole, lost data, a
 crash, a failing test or an unmet criterion in this change harms nobody while
 the draft is not merged, and a person has to see it to fix it. A placeholder or
 an obviously fake credential in a test is a yes too."""
+# A CHANGES verdict would spend the loop.
+LAST_ROUND_RULES = _DRAFT_QUESTION.format(last="This is the last review of this run")
+# The round cutoff may pass before the review ends.
+SHORT_TIME_RULES = _DRAFT_QUESTION.format(
+    last="This run has little time left, so this may be\nits last review"
+)
 REFUSAL_REASONS = frozenset(
     {"missing_coverage", "invalid_test", "failing_check", "missing_ci_route", "package_dependency"}
 )
@@ -632,13 +648,13 @@ NO_PROGRESS = (
     "changes its findings ask for before the next diff review; no round was spent."
 )
 ROUND_CAP_STOP = f"The review_diff loop hit its {DIFF_ROUNDS} round cap without approval."
-DRAFT_PUBLICATION = """\
+_DRAFT_STEPS = """\
 NEXT STEP: publish this checkout as a draft pull request.
 
-The last review asked for changes, and this run has no review left. The work is not
+The last review asked for changes, and {why}. The work is not
 lost: it opens as a DRAFT that says review did not approve it, and a person
 finishes it. This is trusted text of the bundle's review gate, the same gate
-that enforces the approval. It replaces the skill's "Loop cap" ending for this
+that enforces the approval. It replaces the skill's {ending} for this
 run. The skill was written for a platform without this ending; get_issue
 answered `draft_publication: true`, so this one has it. The rule behind the
 skill still holds: nothing that review did not approve can be merged, because a
@@ -660,6 +676,22 @@ mcp__curie__publish_changes for exactly this checkout. Do this, in order:
    open findings at the top of the body and makes the pull request a draft, so do
    not repeat them there.
 4. End your turn and say that the draft publication request is pending."""
+DRAFT_PUBLICATION = _DRAFT_STEPS.format(
+    why="this run has no review left", ending='"Loop cap" ending'
+)
+LATE_DRAFT_PUBLICATION = (
+    _DRAFT_STEPS.format(
+        why="no time is left for another round", ending='"Time budget" and "Loop cap" endings'
+    )
+    + """
+
+Do it now: publication closes at `execution_deadline`, and the gate refuses Bash
+from `execution_deadline` minus `execution_seconds`/12 on. Write the title and the
+body from what you already know."""
+)
+# The stops after which the last reviewed checkout may open as a draft, each with
+# what the agent then reads.
+DRAFT_ENDINGS = {ROUND_CAP_STOP: DRAFT_PUBLICATION, ROUND_CUTOFF: LATE_DRAFT_PUBLICATION}
 DRAFT_CHECKOUT_CHANGED = (
     "The checkout is not the one the last diff review read, or it cannot be read now. Only that "
     "exact checkout can open as a draft. Undo every change made after that review, then call "
@@ -879,7 +911,9 @@ def _fresh(prompt: str = "") -> dict[str, Any]:
         "rejected": None,
         # The platform opens unapproved work as a draft for this run (get_issue).
         "draft_publication": False,
-        # The fingerprint of the checkout that may open as a draft after the cap.
+        # The fingerprint of the checkout whose reviewer was asked for a DRAFT: line.
+        "draft_question": None,
+        # The fingerprint of the checkout that may open as a draft after a stop.
         "draft": None,
         # Set from the opening prompt. An empty candidate refuses diff review
         # only when this is true. Plan review stays admitted either way.
@@ -1453,6 +1487,9 @@ def _inert(line: str) -> str:
 
 def draft_notice(state: dict[str, Any]) -> str:
     """What a person reads first on a draft that review did not approve."""
+    rounds = state["diff"]["round"]
+    times = "once" if rounds == 1 else f"{rounds} times"
+    left = "time left for another round" if state["stopped"] == ROUND_CUTOFF else "review left"
     findings = (state.get("findings") or {}).get("text") or NO_FINDINGS
     findings, asked, questions = findings.partition("\nOPEN QUESTIONS:\n")
     if asked and questions.strip().lower() not in ("- none", "none", ""):
@@ -1460,8 +1497,8 @@ def draft_notice(state: dict[str, Any]) -> str:
     quoted = "\n".join(f"> {_inert(line)}".rstrip() for line in findings.splitlines())
     return (
         f"{UNAPPROVED_DRAFT_LINE}\n\n"
-        f"Review asked for changes {state['diff']['round']} times, and the run has no review "
-        "left. Please fix the open findings here, ask for the fix in a comment on this pull "
+        f"Review asked for changes {times}, and the run has no {left}. "
+        "Please fix the open findings here, ask for the fix in a comment on this pull "
         "request, or close it. Please do not merge it before they are fixed.\n\n"
         f"Open findings of the last review:\n\n{quoted}\n\n{DRAFT_NOTICE_END}\n\n"
     )
@@ -1742,8 +1779,8 @@ def _with_findings(reason: str, state: dict[str, Any]) -> str:
 
 
 def _stop_text(reason: str, state: dict[str, Any]) -> str:
-    if state.get("draft") and reason == ROUND_CAP_STOP:
-        return f"{DRAFT_PUBLICATION}\n\n{_findings_block(state) or NO_FINDINGS}"
+    if state.get("draft") and reason in DRAFT_ENDINGS:
+        return f"{DRAFT_ENDINGS[reason]}\n\n{_findings_block(state) or NO_FINDINGS}"
     return (
         f"STOP. {reason} Do not publish. Your entire final reply must be under "
         "1500 characters, beginning with `Could not complete:` and one sentence "
@@ -1799,13 +1836,37 @@ def _last_diff_review(state: dict[str, Any]) -> bool:
     return state["diff"]["round"] + 1 >= DIFF_ROUNDS or _diff_reviews(state) + 1 >= DIFF_REVIEWS
 
 
+def _short_of_time(state: dict[str, Any]) -> bool:
+    """Whether the round cutoff may pass before a review that starts now ends.
+
+    Nobody knows how long the review takes, and it can't be asked afterwards, so
+    the question comes early. Asking too early costs one unused line of a reply.
+    """
+    timing = state.get("timing")
+    if not timing:
+        return False
+    return _utc_now() >= _cutoffs(timing)[1] - REVIEW_ALLOWANCE
+
+
+def _draft_question(state: dict[str, Any]) -> str:
+    """The question whether this patch may be shown as a draft; empty when none can open."""
+    if not _may_open_draft(state):
+        return ""
+    if _last_diff_review(state):
+        return LAST_ROUND_RULES
+    return SHORT_TIME_RULES if _short_of_time(state) else ""
+
+
 def _offer_draft(state: dict[str, Any], digest: str, response: Any) -> None:
     """Let the exact checkout of the last review open as a draft, or log why not.
 
-    The reviewer's answer is required, because a push cannot be taken back.
+    The answer of a reviewer who was asked is required, because a push cannot be
+    taken back. A line nobody asked for may be text from the patch.
     """
     if not _may_open_draft(state):
         cause = "not_available"
+    elif state.get("draft_question") != digest:
+        cause = "not_asked"
     elif (allowed := allows_draft(response)) is None:
         cause = "no_answer"
     elif not allowed:
@@ -2068,8 +2129,10 @@ def pre_agent(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, An
         appended += late_round_block(round_)
         if _opens_the_pull_request(state):
             appended += narrowed_change_block(round_)
-        if _may_open_draft(state) and _last_diff_review(state):
-            appended += f"\n\n{LAST_ROUND_RULES}"
+        question = _draft_question(state)
+        state["draft_question"] = digest if question else None
+        if question:
+            appended += f"\n\n{question}"
     # Only the diff reviewer gets the CANDIDATE block, last.
     updated["prompt"] = f"{tool_input.get('prompt') or ''}\n\n{appended}{candidate}"
     updated.pop("isolation", None)
@@ -2323,6 +2386,9 @@ def _post_diff(
         _offer_draft(state, digest, response)
         return _context(event, _cap_stop(state))
     if (stop := _open_round(state)) is not None:
+        if state["stopped"] == ROUND_CUTOFF:
+            _offer_draft(state, digest, response)
+            stop = _stop_text(ROUND_CUTOFF, state)
         return _context(event, stop)
     left = min(DIFF_ROUNDS - round_, DIFF_REVIEWS - _diff_reviews(state))
     narrow = _opens_the_pull_request(state)
@@ -2330,8 +2396,8 @@ def _post_diff(
 
 
 def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, Any]:
-    """Allow an approved checkout, or the last reviewed one as a draft after the cap."""
-    draft = state.get("draft") if state["stopped"] == ROUND_CAP_STOP else None
+    """Allow an approved checkout, or as a draft the last reviewed one when no round is left."""
+    draft = state.get("draft") if state["stopped"] in DRAFT_ENDINGS else None
     if state["stopped"] and not draft:
         return _deny(_stop_text(state["stopped"], state))
     if (refused := _timing_check(state, "publish")) is not None:
@@ -2370,9 +2436,7 @@ def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, 
             "that the gate adds. Shorten it and call publish_changes again."
         )
     emit_gate(state, "draft_requested")
-    return _allow(
-        "review cap: opens as a draft that review did not approve", {**tool_input, "body": body}
-    )
+    return _allow("opens as a draft that review did not approve", {**tool_input, "body": body})
 
 
 _TASK_NOTIFICATION_LINE = "<task-notification>"

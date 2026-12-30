@@ -1,14 +1,16 @@
-"""The draft pull request after the review cap, decided by the real review gate (ADR 0321).
+"""The draft pull request after the last review, decided by the real review gate (ADR 0321).
 
 Each test drives ``examples/dark-factory/hooks/review_gate.py`` through its hook
-events. The run reaches the cap with five ``CHANGES`` verdicts. Only then, and
-only for the exact checkout of the last review, does ``publish_changes`` pass
-without an approval, and its body then says so on top.
+events. The run reaches the cap with five ``CHANGES`` verdicts, or a ``CHANGES``
+comes too late for another round. Only then, and only for the exact checkout of
+that review, does ``publish_changes`` pass without an approval, and its body then
+says so on top.
 """
 
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -284,3 +286,206 @@ def test_the_deadline_still_ends_a_draft(tmp_path: Path) -> None:
 
     assert "deadline" in _publish(s)["permissionDecisionReason"]
     assert _publish(s)["permissionDecision"] == "deny"
+
+
+# --- When the time runs out before the reviews do ------------------------------
+
+DEADLINE = 2_000_000_000
+# Seconds before the deadline: from here on no new round starts, and nothing is reviewed.
+ROUND_CUTOFF, WRAP_UP = gate.FAR_SECONDS // 6, gate.FAR_SECONDS // 12
+REVIEW = {"subagent_type": DIFF, "description": "r", "prompt": "p"}
+
+
+class _Timed:
+    """A run with one change to review, whose clock the test sets."""
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        path: Path,
+        *,
+        seconds: int = gate.FAR_SECONDS,
+        supported: bool = True,
+        prompt: str = gate.ISSUE,
+    ) -> None:
+        self.now = DEADLINE - seconds
+        monkeypatch.setattr(MODULE, "_utc_now", lambda: self.now)
+        self.s = gate.Session(path, auto_issue_read=False)
+        self.s.fire("UserPromptSubmit", prompt=prompt)
+        deadline = gate.iso_deadline(datetime.fromtimestamp(DEADLINE, UTC))
+        payload = gate.issue_payload(deadline, seconds) | {"draft_publication": supported}
+        self.s.read_issue(response=gate.issue_response(payload))
+        if "wait_ci" not in prompt:
+            self.s.approve_plan()
+            self.s.report("implement")
+        gate.rework(self.s, 0)
+
+    def left(self, seconds: int) -> None:
+        """Move the clock to ``seconds`` before the deadline."""
+        self.now = DEADLINE - seconds
+
+    def review(self, reply: str, *, starts: int, ends: int) -> tuple[str, str]:
+        """A review between two times before the deadline: its prompt, and the gate's answer."""
+        self.left(starts)
+        pre = self.s.pre("Agent", REVIEW)
+        assert pre["permissionDecision"] == "allow", pre
+        self.left(ends)
+        post = self.s.fire(
+            "PostToolUse",
+            tool_name="Agent",
+            tool_input=pre["updatedInput"],
+            tool_response={"content": [{"type": "text", "text": reply}]},
+        )
+        assert post is not None
+        context: str = post["hookSpecificOutput"]["additionalContext"]
+        return pre["updatedInput"]["prompt"], context
+
+    def refused(self) -> str:
+        """Why nothing can be published now."""
+        decision = _publish(self.s)
+        assert decision["permissionDecision"] == "deny", decision
+        return str(decision["permissionDecisionReason"])
+
+
+def test_a_review_that_ends_too_late_for_another_round_opens_a_draft(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _Timed(monkeypatch, tmp_path)
+
+    # Another round still fits when the review starts, and none when it ends.
+    prompt, context = run.review(
+        _reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF
+    )
+
+    assert MODULE.SHORT_TIME_RULES in prompt and MODULE.LAST_ROUND_RULES not in prompt
+    assert MODULE.LATE_DRAFT_PUBLICATION in context and FINDING in context
+    assert "Do not publish." not in context
+    run.left(1)
+    decision = _publish(run.s)
+    assert decision["permissionDecision"] == "allow", decision
+    top, _, rest = decision["updatedInput"]["body"].partition("\n---\n")
+    assert is_unapproved_draft(top)
+    assert "Review asked for changes once, and the run has no time left" in top
+    assert f"> - {FINDING}" in top and "no review left" not in top
+    assert rest.strip() == gate.VALID_PR_BODY.strip()
+    # The platform prompts a run that ended without publishing once more.
+    again = run.s.fire("UserPromptSubmit", prompt="Your last turn ended before it published.")
+    assert MODULE.LATE_DRAFT_PUBLICATION in gate.context_of(again)
+    assert FINDING not in run.s.log.read_text()
+    run.left(0)
+    assert "deadline" in run.refused()
+
+
+@pytest.mark.parametrize(
+    ("answer", "supported", "starts", "ends", "causes"),
+    [
+        ("no - an access key", True, ROUND_CUTOFF + 600, ROUND_CUTOFF, ["reviewer_refused"]),
+        (None, True, ROUND_CUTOFF + 600, ROUND_CUTOFF, ["no_answer"]),
+        ("yes", False, ROUND_CUTOFF + 600, ROUND_CUTOFF, ["not_available"]),
+        # Nobody asked this reviewer, so its line can be text from the patch.
+        ("yes", True, 9000, ROUND_CUTOFF, ["not_asked"]),
+        ("yes", True, ROUND_CUTOFF + 600, 0, []),
+    ],
+    ids=["refused", "no-line", "older-platform", "not-asked", "after-the-deadline"],
+)
+def test_out_of_time_without_a_clear_yes_publishes_nothing(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    answer: str | None,
+    supported: bool,
+    starts: int,
+    ends: int,
+    causes: list[str],
+) -> None:
+    run = _Timed(monkeypatch, tmp_path, supported=supported)
+
+    _, context = run.review(_reply(FINDING, answer), starts=starts, ends=ends)
+
+    assert "Do not publish." in context and "Could not complete:" in context
+    assert FINDING in run.refused()
+    assert _withheld(run.s) == causes
+
+
+def test_with_time_for_another_round_nothing_opens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _Timed(monkeypatch, tmp_path)
+
+    _, context = run.review(
+        _reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF + 1
+    )
+
+    assert "round 2 of 5" in context
+    run.refused()
+    # The yes was for that checkout alone: the next one needs its own answer.
+    gate.rework(run.s, 1)
+    _, context = run.review(_reply(FINDING, None), starts=WRAP_UP + 60, ends=WRAP_UP - 60)
+    assert "Do not publish." in context and _withheld(run.s) == ["no_answer"]
+    gate.rework(run.s, 0)
+    run.refused()
+
+
+def test_only_a_review_that_may_outlast_the_time_for_a_round_gets_the_question(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def asked(name: str, left: int, **run: Any) -> bool:
+        timed = _Timed(monkeypatch, tmp_path / name, **run)
+        timed.left(left)
+        prompt = timed.s.pre("Agent", REVIEW)["updatedInput"]["prompt"]
+        assert MODULE.LAST_ROUND_RULES not in prompt
+        return MODULE.SHORT_TIME_RULES in prompt
+
+    limit = ROUND_CUTOFF + MODULE.REVIEW_ALLOWANCE
+    assert not asked("early", limit + 1)
+    assert asked("late", limit)
+    assert not asked("older-platform", limit, supported=False)
+    assert not asked("follow-up", limit, prompt=FOLLOW_UP)
+    # A run of 30 minutes has time for hardly more than one review.
+    assert asked("short-run", 1500, seconds=1800)
+
+
+def test_out_of_time_only_the_reviewed_checkout_opens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _Timed(monkeypatch, tmp_path)
+    run.review(_reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF)
+
+    gate.rework(run.s, 1)
+    assert "exact checkout" in run.refused()
+    assert not gate.allowed(run.s.edit("Edit", gate.SOURCE))
+    assert run.s.pre("Agent", REVIEW)["permissionDecision"] == "deny"
+    gate.rework(run.s, 0)
+    assert _publish(run.s)["permissionDecision"] == "allow"
+
+
+def test_a_checkout_that_no_review_read_in_time_never_opens(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = _Timed(monkeypatch, tmp_path)
+    run.review(_reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF + 1)
+    gate.rework(run.s, 1)
+
+    run.left(WRAP_UP)
+    stopped = run.s.pre("Agent", REVIEW)["permissionDecisionReason"]
+
+    assert "Do not publish." in stopped and FINDING in stopped
+    run.refused()
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [FOLLOW_UP, f"{gate.ISSUE}\nCurie wait_ci round 2 of 3: checks failed.\n{{}}"],
+    ids=["follow-up", "ci-round"],
+)
+def test_out_of_time_on_an_open_pull_request_publishes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, prompt: str
+) -> None:
+    run = _Timed(monkeypatch, tmp_path, prompt=prompt)
+
+    asked, context = run.review(
+        _reply(FINDING, "yes"), starts=ROUND_CUTOFF + 600, ends=ROUND_CUTOFF
+    )
+
+    assert MODULE.SHORT_TIME_RULES not in asked and "Do not publish." in context
+    run.refused()
+    assert _withheld(run.s) == ["not_available"]
