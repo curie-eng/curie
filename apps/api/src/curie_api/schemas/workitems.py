@@ -317,6 +317,26 @@ class WorkItemUsageOut(BaseModel):
     pr_url: str | None = None
 
 
+class WorkItemCostSummaryOut(BaseModel):
+    """Cost per merged pull request over one period (#6515).
+
+    ``total_estimated_cost_usd`` is the sum of the priced estimates of every
+    ticket whose first run was admitted in the period; it is zero when no priced
+    row exists. ``incomplete_cost_tickets`` counts tickets whose cost is not
+    complete (an unpriced model with tokens, or a started request with no usage
+    report), so the total is a lower bound while it is positive.
+    ``average_per_merged_pull_request_usd`` is null when no pull request merged.
+    """
+
+    days: int
+    tickets: int
+    pull_requests: int
+    merged_pull_requests: int
+    total_estimated_cost_usd: Decimal
+    average_per_merged_pull_request_usd: Decimal | None
+    incomplete_cost_tickets: int
+
+
 WorkItemStageState = Literal["done", "current", "redo", "blocked", "pending"]
 
 

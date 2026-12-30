@@ -5797,6 +5797,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/work-items/cost-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Cost Summary
+         * @description Estimated cost per merged pull request over the last ``days`` days (#6515).
+         *
+         *     Declared before ``/{work_item_id}`` so the literal path is never shadowed.
+         */
+        get: operations["get_cost_summary_work_items_cost_summary_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/work-items/issue-read": {
         parameters: {
             query?: never;
@@ -16042,6 +16064,33 @@ export interface components {
              * @constant
              */
             owner?: "bundle";
+        };
+        /**
+         * WorkItemCostSummaryOut
+         * @description Cost per merged pull request over one period (#6515).
+         *
+         *     ``total_estimated_cost_usd`` is the sum of the priced estimates of every
+         *     ticket whose first run was admitted in the period; it is zero when no priced
+         *     row exists. ``incomplete_cost_tickets`` counts tickets whose cost is not
+         *     complete (an unpriced model with tokens, or a started request with no usage
+         *     report), so the total is a lower bound while it is positive.
+         *     ``average_per_merged_pull_request_usd`` is null when no pull request merged.
+         */
+        WorkItemCostSummaryOut: {
+            /** Average Per Merged Pull Request Usd */
+            average_per_merged_pull_request_usd: string | null;
+            /** Days */
+            days: number;
+            /** Incomplete Cost Tickets */
+            incomplete_cost_tickets: number;
+            /** Merged Pull Requests */
+            merged_pull_requests: number;
+            /** Pull Requests */
+            pull_requests: number;
+            /** Tickets */
+            tickets: number;
+            /** Total Estimated Cost Usd */
+            total_estimated_cost_usd: string;
         };
         /**
          * WorkItemDecisionOut
@@ -29325,6 +29374,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScopedCompletionContractOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_cost_summary_work_items_cost_summary_get: {
+        parameters: {
+            query?: {
+                days?: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkItemCostSummaryOut"];
                 };
             };
             /** @description Validation Error */

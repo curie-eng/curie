@@ -24241,6 +24241,57 @@
         "title": "WorkItemCorrectnessOut",
         "type": "object"
       },
+      "WorkItemCostSummaryOut": {
+        "description": "Cost per merged pull request over one period (#6515).\n\n``total_estimated_cost_usd`` is the sum of the priced estimates of every\nticket whose first run was admitted in the period; it is zero when no priced\nrow exists. ``incomplete_cost_tickets`` counts tickets whose cost is not\ncomplete (an unpriced model with tokens, or a started request with no usage\nreport), so the total is a lower bound while it is positive.\n``average_per_merged_pull_request_usd`` is null when no pull request merged.",
+        "properties": {
+          "average_per_merged_pull_request_usd": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Average Per Merged Pull Request Usd"
+          },
+          "days": {
+            "title": "Days",
+            "type": "integer"
+          },
+          "incomplete_cost_tickets": {
+            "title": "Incomplete Cost Tickets",
+            "type": "integer"
+          },
+          "merged_pull_requests": {
+            "title": "Merged Pull Requests",
+            "type": "integer"
+          },
+          "pull_requests": {
+            "title": "Pull Requests",
+            "type": "integer"
+          },
+          "tickets": {
+            "title": "Tickets",
+            "type": "integer"
+          },
+          "total_estimated_cost_usd": {
+            "title": "Total Estimated Cost Usd",
+            "type": "string"
+          }
+        },
+        "required": [
+          "days",
+          "tickets",
+          "pull_requests",
+          "merged_pull_requests",
+          "total_estimated_cost_usd",
+          "average_per_merged_pull_request_usd",
+          "incomplete_cost_tickets"
+        ],
+        "title": "WorkItemCostSummaryOut",
+        "type": "object"
+      },
       "WorkItemDecisionOut": {
         "description": "A work item's outstanding decision, else its latest resolved one.",
         "properties": {
@@ -49563,6 +49614,68 @@
           }
         },
         "summary": "Read Completion Contract",
+        "tags": [
+          "work-items"
+        ]
+      }
+    },
+    "/work-items/cost-summary": {
+      "get": {
+        "description": "Estimated cost per merged pull request over the last ``days`` days (#6515).\n\nDeclared before ``/{work_item_id}`` so the literal path is never shadowed.",
+        "operationId": "get_cost_summary_work_items_cost_summary_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "days",
+            "required": false,
+            "schema": {
+              "default": 30,
+              "maximum": 365,
+              "minimum": 1,
+              "title": "Days",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItemCostSummaryOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Cost Summary",
         "tags": [
           "work-items"
         ]

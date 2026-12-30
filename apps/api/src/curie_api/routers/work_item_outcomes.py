@@ -28,6 +28,7 @@ from fastapi.routing import APIRoute
 
 from curie_api.crud import agents as crud_agents
 from curie_api.schemas.workitems import (
+    WorkItemCostSummaryOut,
     WorkItemOutcomeList,
     WorkItemOutcomeOut,
     WorkItemRetryIn,
@@ -80,6 +81,22 @@ async def list_work_items(
         session, agent_id=agent_id, limit=limit, settings=get_settings(), tenant_id=tenant_id
     )
     return WorkItemOutcomeList(items=items, limit=limit, truncated=truncated)
+
+
+@router.get("/cost-summary", response_model=WorkItemCostSummaryOut)
+async def get_cost_summary(
+    session: SessionDep,
+    response: Response,
+    tenant_id: CallerTenantDep,
+    days: int = Query(30, ge=1, le=365),
+) -> WorkItemCostSummaryOut:
+    """Estimated cost per merged pull request over the last ``days`` days (#6515).
+
+    Declared before ``/{work_item_id}`` so the literal path is never shadowed.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    return await factory_usage.cost_summary(session, days=days, tenant_id=tenant_id)
 
 
 @router.get("/{work_item_id}", response_model=WorkItemOutcomeOut)

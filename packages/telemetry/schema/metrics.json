@@ -1663,6 +1663,7 @@
           "/schedules/{agent}/{name}/resume",
           "/work-items",
           "/work-items/completion-contract",
+          "/work-items/cost-summary",
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
@@ -1697,7 +1698,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11640
+      "cardinality_bound": 11680
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1988,6 +1989,7 @@
           "/schedules/{agent}/{name}/resume",
           "/work-items",
           "/work-items/completion-contract",
+          "/work-items/cost-summary",
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
@@ -2022,7 +2024,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11640
+      "cardinality_bound": 11680
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2313,6 +2315,7 @@
           "/schedules/{agent}/{name}/resume",
           "/work-items",
           "/work-items/completion-contract",
+          "/work-items/cost-summary",
           "/work-items/issue-read",
           "/work-items/questions",
           "/work-items/rule-proposal",
@@ -2340,7 +2343,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2328
+      "cardinality_bound": 2336
     },
     "curie.background.loop": {
       "type": "counter",

@@ -363,6 +363,14 @@ export type WorkItemStage = Schemas["WorkItemStageOut"];
 // Token usage and estimated cost summed over every request of a work item (#3223).
 export type WorkItemUsage = Schemas["WorkItemUsageOut"];
 
+// Estimated cost per merged pull request over the last `days` days (#6515).
+export type WorkItemCostSummary = Schemas["WorkItemCostSummaryOut"];
+
+export async function getWorkItemCostSummary(days = 30): Promise<WorkItemCostSummary> {
+  const resp = await request(`/work-items/cost-summary${query({ days })}`);
+  return jsonOrThrow<WorkItemCostSummary>(resp);
+}
+
 export async function listWorkItems(params: { agentId?: string } = {}): Promise<WorkItemsList> {
   const resp = await request(`/work-items${query({ agent_id: params.agentId })}`);
   return jsonOrThrow<WorkItemsList>(resp);
