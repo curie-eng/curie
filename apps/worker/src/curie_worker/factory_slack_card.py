@@ -32,6 +32,7 @@ from curie_internal.factory_cause import (
     cause_text,
     notice_cause_text,
 )
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
 CardState = Literal[
@@ -292,6 +293,10 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         else:
             sentence = _sentence(cause_text(str(request.terminal_cause or "")))
         body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
+        draft_url = _http(request.pr_url)
+        if request.terminal_cause == REVIEW_NOT_APPROVED and draft_url is not None:
+            label = f"View draft pull request #{request.pr_number}"
+            links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=draft_url))
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"

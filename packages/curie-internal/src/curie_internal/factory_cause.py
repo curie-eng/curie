@@ -6,6 +6,8 @@ The API status comment and the worker Slack progress lane both import
 
 from __future__ import annotations
 
+from .factory_draft import REVIEW_NOT_APPROVED
+
 PERSONAL_RESUME_RUNTIME_LIVE = "Curie is still stopping the previous run. Try again shortly."
 PERSONAL_RESUME_STEPS = (
     "The owner can reconnect or replace the enrollment on the Claude plan page if needed. "
@@ -178,6 +180,12 @@ _CAUSE_TEXT = {
     "ci_fix_unpublished": (
         "a CI fix round ended without pushing a fix. The pull request stays open."
     ),
+    # A finished change that used up its reviews (ADR 0321).
+    REVIEW_NOT_APPROVED: (
+        "review did not approve the change, so it was opened as a draft pull request. "
+        "The open findings are at the top of its description. Please fix them there, "
+        "ask for the fix in a comment on the pull request, or close it."
+    ),
     "scope_widened_after_decision": (
         "the cumulative CI repair scope exceeded what was authorized. "
         "No new revision was published, and the pull request stays open."
@@ -211,6 +219,10 @@ _NOTICE_TEXT = {
         "The pull request is open, but a failing check could not be fixed automatically."
     ),
     "merge_conflict": "The pull request is open, but it conflicts with its base branch.",
+    REVIEW_NOT_APPROVED: (
+        "A draft pull request is open, but review did not approve it. The open findings are at "
+        "the top of its description."
+    ),
     "question_rounds_exhausted": (
         "All three rounds of questions are used, and the ticket still needs more detail."
     ),
@@ -239,6 +251,9 @@ NOTICE_PULL_REQUEST_ASKS = {
     "ci_unverified": "Please check them before you merge the pull request",
     "ci_fix_unpublished": "Please take a look at the pull request",
     "merge_conflict": "Please resolve the conflict on the pull request",
+    REVIEW_NOT_APPROVED: (
+        "Please fix them there, ask for the fix in a comment on the pull request, or close it"
+    ),
 }
 
 

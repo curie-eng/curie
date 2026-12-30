@@ -136,6 +136,7 @@ from channel_protocol.reply import (
 )
 from curie_channel_gateway.reply_errors import InvalidReplyTargetError, reply_error_response
 from curie_internal.factory_cause import PERSONAL_RESUME_STEPS
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -1453,7 +1454,8 @@ class PostgresFactorySlackStore:
         )
         # One ready reply per implementation request whose own publication
         # succeeded on the WorkItem's pull request while it is still open; a
-        # merged or closed one is not ready for review. A pre-card
+        # merged or closed one is not ready for review, and neither is a draft
+        # that review did not approve (ADR 0321). A pre-card
         # pull_request post covers every request up to its sequence.
         ready = text(
             f"""
@@ -1475,6 +1477,7 @@ class PostgresFactorySlackStore:
                     WHERE b.execution_request_id = q.id
                       AND b.lineage_id = l.id
                       AND b.status = 'succeeded'
+                      AND NOT starts_with(b.body, :unapproved_draft_line)
                )
                AND NOT EXISTS (
                    SELECT 1
@@ -1589,7 +1592,7 @@ class PostgresFactorySlackStore:
             await connection.execute(needs_person)
             await connection.execute(needs_answer)
             await connection.execute(discard_stale_questions)
-            await connection.execute(ready)
+            await connection.execute(ready, {"unapproved_draft_line": UNAPPROVED_DRAFT_LINE})
             await connection.execute(maintenance)
             await connection.execute(decisions)
             await connection.execute(superseded)

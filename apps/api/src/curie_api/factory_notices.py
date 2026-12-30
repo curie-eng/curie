@@ -39,6 +39,7 @@ from typing import Any
 
 import httpx
 from curie_internal.factory_cause import cause_text as cause_text
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED, UNAPPROVED_DRAFT_LINE
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -527,6 +528,14 @@ def result_section(
             # tools/factory-e2e reads the cause from this line.
             f"Cause: {cause}\n"
         )
+    elif cause == REVIEW_NOT_APPROVED and isinstance(pr_url, str) and pr_url.strip():
+        text = (
+            "Review did not approve this change, so it was opened as a draft pull request: "
+            f"{pr_url.strip()}\n"
+            "The open findings are at the top of its description. Please fix them there, ask for "
+            "the fix in a comment on the pull request, or close it.\n"
+            f"Cause: {cause}\n"
+        )
     elif cause == "lineage_closed":
         text = (
             "Could not start this revision because its pull request closed "
@@ -824,6 +833,7 @@ def status_body(
     context_line: str | None = None,
     answer_text: str | None = None,
     pr_outcome: PullRequestOutcome | None = None,
+    opened_unapproved: bool = False,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -835,7 +845,8 @@ def status_body(
     A ``lead_line`` opens a non-final body, before the card, checklist or
     waiting placeholder; a final body carries none. A ``pr_outcome`` puts the
     state of ``pr_url`` on the first line; the run's own result stays in the
-    details.
+    details. ``opened_unapproved`` says that an earlier run opened ``pr_url`` as a
+    draft that review did not approve; only a person marks it ready (ADR 0321).
     """
 
     displayed_result = result
@@ -846,6 +857,11 @@ def status_body(
         first_line = f"Curie · ready for review: {pr_url}"
         if pr_outcome == "checks_passed":
             first_line += " (checks passed after the run ended)"
+        if opened_unapproved:
+            visible.append(
+                "Review approved this revision. If the pull request is still a draft, please "
+                "mark it as ready for review."
+            )
     elif final:
         before, separator, recorded = (result or "").partition("\n### Recorded result\n")
         text = recorded if separator else before
@@ -2351,6 +2367,21 @@ async def _render(
         first_line_pr_url = linked_pr_url
     elif cause == "completed" and request.status == "completed" and not unchanged:
         first_line_pr_url = pr_url
+    opened_unapproved = (
+        success
+        and not unchanged
+        and pr_state == "open"
+        and await session.scalar(
+            select(Publication.id)
+            .where(
+                Publication.lineage_id == work_item.publication_lineage_id,
+                Publication.status == "succeeded",
+                Publication.body.startswith(UNAPPROVED_DRAFT_LINE, autoescape=True),
+            )
+            .limit(1)
+        )
+        is not None
+    )
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
@@ -2370,6 +2401,7 @@ async def _render(
         context_line="\n\n".join(context_lines) or None,
         answer_text=answer_text,
         pr_outcome=pr_outcome,
+        opened_unapproved=opened_unapproved,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")

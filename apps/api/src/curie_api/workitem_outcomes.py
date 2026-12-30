@@ -28,6 +28,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
 from curie_internal.factory_cause import cause_text
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import phase_view
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -337,7 +338,12 @@ def _cause(
                 + _previous_start_failure(req)
             )
         text = f"failed: {cause}"
-        if cause in {"enrollment_fenced", "authentication_required", "maintenance_refused"}:
+        if cause in {
+            "enrollment_fenced",
+            "authentication_required",
+            "maintenance_refused",
+            REVIEW_NOT_APPROVED,
+        }:
             guidance = cause_text(cause)
             text += f". {guidance[:1].upper()}{guidance[1:]}"
         elif cause == "deadline_halted":
