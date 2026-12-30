@@ -1270,7 +1270,7 @@ _EXPECTED_USES = {
         "input_valid",
         "post_and_record",
     },
-    # The questions a public thread shows (Draft ADR 0323). It reads the row
+    # The questions a public thread shows (ADR 0323). It reads the row
     # and writes nothing. A row an older cancellation left is covered in
     # test_factory_public_questions.py, as "canceled by an earlier release".
     "curie_api/factory_slack_public.py": {

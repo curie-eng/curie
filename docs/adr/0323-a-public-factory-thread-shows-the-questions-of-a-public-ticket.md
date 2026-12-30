@@ -2,11 +2,13 @@
 
 Date: 2026-12-30
 
-Status: Draft
+Status: Accepted
 
-If accepted, this partially supersedes [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, which keeps source text out of public messages, for one message only: the reply that asks a person to answer a run's questions, on a repository verified as publicly readable. It follows the method of [ADR 0316](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md). Everything else in both stays.
+Accepted on 2026-12-30 with explicit maintainer approval from yichenzhang-curietech in [PR #6539](https://github.com/curie-eng/curie/pull/6539#issuecomment-8231523355).
 
-The implementation is in the same pull request, which must not merge before a maintainer accepts this decision ([ADR 0102](0102-accepted-alongside-implementation-with-explicit-approval.md)). The realizing code paths are `curie_api.factory_slack_public.public_questions`, `curie_worker.factory_slack_progress.FactorySlackProgressLoop.show_questions` and `curie_worker.factory_slack_card.question_text`.
+This partially supersedes [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, which keeps source text out of public messages, for one message only: the reply that asks a person to answer a run's questions, on a repository verified as publicly readable. It follows the method of [ADR 0316](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md). Everything else in both stays.
+
+The implementation is in the same pull request ([ADR 0102](0102-accepted-alongside-implementation-with-explicit-approval.md)). The realizing code paths are `curie_api.factory_slack_public.public_questions`, `curie_worker.factory_slack_progress.FactorySlackProgressLoop.show_questions` and `curie_worker.factory_slack_card.question_text`.
 
 ## Context
 

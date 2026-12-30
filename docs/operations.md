@@ -3731,7 +3731,7 @@ text. The reply stays as posted for a private repository, after three failed
 checks, after a worker restart before the edit, when someone edited or deleted
 the comment, and when the question no longer waits for an answer. The proposal
 is recorded in
-[Draft ADR 0323](adr/0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md).
+[ADR 0323](adr/0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md).
 
 The card, ready notice, pull request and CI links keep their shareability
 checks: a publicly accessible repository can show its pull request and checks

@@ -121,7 +121,7 @@ so a slow check holds back no post. The title is not owed: it is tried a few
 times from memory, and a root without one keeps its first text. A thread
 rooted at a person's own message has no root post and gets no title.
 
-A public ``needs_answer`` reply works the same way (Draft ADR 0323): it is
+A public ``needs_answer`` reply works the same way (ADR 0323): it is
 posted with the link only, and ``show_questions`` then edits the questions into
 it, in a lane of its own. The API reads them back from the ticket, because no
 question text is stored. The reply keeps its first text for a repository that

@@ -330,5 +330,5 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0316 | [A public factory run root shows the title of a public issue](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md) | Accepted |
 | 0321 | [Unapproved work may open a draft pull request that is never a completed run](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md) | Accepted |
 | 0322 | [Service installations link accounts through GitHub sign-in](0322-service-installations-link-accounts-through-github-sign-in.md) | Accepted |
-| 0323 | [A public factory thread shows the questions of a public ticket](0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md) | Draft |
+| 0323 | [A public factory thread shows the questions of a public ticket](0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md) | Accepted |
 <!-- END GENERATED: adr-index -->
