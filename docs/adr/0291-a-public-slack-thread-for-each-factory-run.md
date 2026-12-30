@@ -9,6 +9,11 @@ Status: Accepted
 only decision 2's omission of a restricted repository's name and issue URL from
 the new-run public root.
 
+**Partially superseded by [ADR 0316](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+only decision 2's rule that keeps source text out, for the issue title on the
+new-run root of a repository verified as publicly readable.
+
 The maintainer accepted this decision on 2026-11-23. The API reserves the
 public thread and admits guidance. The worker publishes progress and checks
 the execution input before reporting application. [Feature issue #5946](https://github.com/curie-eng/curie/issues/5946)

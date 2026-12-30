@@ -51,6 +51,18 @@ _MARKS: Final[dict[str, str]] = {
 }
 # A Slack user id as the dispatcher verified it; anything else is not mentioned.
 _SLACK_USER: Final = re.compile(r"^[UW][A-Z0-9]{2,}$")
+# Control characters, and the invisible ones that reorder or hide the text around them.
+_HIDDEN: Final = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+)
+# What Slack turns into a mention, a channel link or a web link by itself: "@name",
+# "#name", "scheme://" and "name.tld". A "mrkdwn" text object does so unless its
+# ``verbatim`` is true, and the gateway sends the default, false.
+# https://docs.slack.dev/reference/block-kit/composition-objects/text-object
+# The last branch keeps the gateway from reading "**" in a title as Markdown bold,
+# which would rewrite a path such as "**/*.py".
+_AUTO_LINKED: Final = re.compile(r"[@#](?=\w)|:(?=//)|(?<=\w)\.(?=[^\W\d_])|\*(?=\*)")
+_ZERO_WIDTH_SPACE: Final = "\u200b"
 _NEEDS_HELP: Final = "This run needs your help to continue."
 _SEE_TICKET: Final = "Please see the ticket for the details and a suggested next step"
 _NEEDS_A_PERSON: Final = frozenset({"failed", "expired"})
@@ -67,6 +79,21 @@ def escaped(value: object, *, limit: int = _TEXT_MAX) -> str:
     bounded = raw if len(raw) <= limit else raw[: limit - 3] + "..."
     return (
         bounded.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("](", "] (")
+    )
+
+
+def inert_title(title: str) -> str:
+    """An untrusted issue title as one bounded line with no live mention or link.
+
+    ``escaped`` keeps the title from using Slack's own markup. A zero width
+    space after each character that starts an automatic mention or link keeps
+    Slack from adding one by itself.
+    """
+
+    # The link break is made before the cut, so the space it adds counts.
+    visible = _HIDDEN.sub("", " ".join(title.split())).replace("](", "] (")
+    return _AUTO_LINKED.sub(
+        lambda found: found.group() + _ZERO_WIDTH_SPACE, escaped(visible, limit=_TITLE_MAX)
     )
 
 
@@ -515,6 +542,7 @@ __all__ = [
     "card_reports",
     "card_state",
     "escaped",
+    "inert_title",
     "mention",
     "needs_person_text",
     "public_stop_text",

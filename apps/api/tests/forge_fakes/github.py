@@ -339,6 +339,8 @@ class GitHubAPI:
         self.visibility = "private"
         self.fail_repository_read = False
         self.repository_reads: list[str] = []
+        # An issue's own title; None answers no title, as an unreadable answer would.
+        self.issue_title: str | None = None
         self.labels = [LABEL]
         self.permission = "write"
         self.permission_requests: list[httpx.Request] = []
@@ -479,14 +481,14 @@ class GitHubAPI:
             planted = self.planted_issues.get(number)
             if planted is not None:
                 return self._planted_issue(number, planted)
-            return httpx.Response(
-                200,
-                json={
-                    "number": number,
-                    "state": self.issue_state,
-                    "labels": [{"name": name} for name in self.labels],
-                },
-            )
+            issue: dict[str, Any] = {
+                "number": number,
+                "state": self.issue_state,
+                "labels": [{"name": name} for name in self.labels],
+            }
+            if self.issue_title is not None:
+                issue["title"] = self.issue_title
+            return httpx.Response(200, json=issue)
         if path == f"/repos/{REPO}/collaborators/{SENDER}/permission":
             self.permission_requests.append(request)
             return httpx.Response(
