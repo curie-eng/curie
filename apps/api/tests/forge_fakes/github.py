@@ -336,6 +336,9 @@ class GitHubAPI:
 
     def __init__(self) -> None:
         self.issue_state = "open"
+        self.visibility = "private"
+        self.fail_repository_read = False
+        self.repository_reads: list[str] = []
         self.labels = [LABEL]
         self.permission = "write"
         self.permission_requests: list[httpx.Request] = []
@@ -383,9 +386,18 @@ class GitHubAPI:
         if path == f"/repos/{REPO}" or (
             request.method == "GET" and path == f"/repositories/{self.repository_id}"
         ):
+            self.repository_reads.append(path)
+            if self.fail_repository_read:
+                return httpx.Response(503, json={"message": "Service Unavailable"})
             return httpx.Response(
                 200,
-                json={"id": self.repository_id, "full_name": REPO, "default_branch": "main"},
+                json={
+                    "id": self.repository_id,
+                    "full_name": REPO,
+                    "default_branch": "main",
+                    "visibility": self.visibility,
+                    "private": self.visibility != "public",
+                },
             )
         if self.answer_listings and request.method == "GET" and path in _POLL_LISTINGS:
             return httpx.Response(200, json=[])

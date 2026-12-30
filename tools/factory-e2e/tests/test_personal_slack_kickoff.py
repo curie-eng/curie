@@ -3834,7 +3834,7 @@ def _progress_observations() -> dict[str, Any]:
     # posted in Slack link markup (observed on a live kickoff thread in a test
     # Slack workspace, 2026-11-16).
     ready = _bot_reply(
-        READY_TS, f"<@{SENDER_USER}> your pull request is ready for review: <{PULL_URL}>"
+        READY_TS, f"<@{SENDER_USER}> The pull request is ready for you to review:\n<{PULL_URL}>"
     )
     return {
         "thread": THREAD,
@@ -4621,7 +4621,9 @@ def test_read_back_matcher_rejects_a_post_in_another_thread(tmp_path: Path) -> N
             **reply(CARD_TS, _card_body()),
             "blocks": _finished_card_blocks(),
         },
-        reply(READY_TS, f"<@{SENDER_USER}> your pull request is ready for review: {PULL_URL}"),
+        reply(
+            READY_TS, f"<@{SENDER_USER}> The pull request is ready for you to review:\n{PULL_URL}"
+        ),
     ]
     refusal = reply(REPLY_TS[2], "This run was refused.", sks.ENROLLMENT_INACTIVE)
     elsewhere = {**thread[2], "ts": "1800000009.000009", "thread_ts": OTHER_ROOT_TS}
@@ -4750,13 +4752,15 @@ def _person_first(observed: dict[str, Any]) -> None:
 
 
 def _ready_without_mention(observed: dict[str, Any]) -> None:
-    observed["thread_replies"][1]["text"] = f"your pull request is ready for review: {PULL_URL}"
+    observed["thread_replies"][1]["text"] = (
+        f"The pull request is ready for you to review:\n{PULL_URL}"
+    )
 
 
 def _ready_for_another_pull_request(observed: dict[str, Any]) -> None:
     other = "https://github.com/acme-corp/acme-fixture/pull/9"
     observed["thread_replies"][1]["text"] = (
-        f"<@{SENDER_USER}> your pull request is ready for review: <{other}>"
+        f"<@{SENDER_USER}> The pull request is ready for you to review:\n<{other}>"
     )
 
 
@@ -4856,13 +4860,15 @@ def test_progress_card_failed_run_needs_a_person_and_one_notify_reply(tmp_path: 
                 },
             },
         ]
-        notify["text"] = f"<@{SENDER_USER}> this run needs you: The plan failed review."
+        notify["text"] = (
+            f"<@{SENDER_USER}> This run needs your help to continue.\nThe plan failed review."
+        )
 
     assert _progress_judged(tmp_path, failed_run) == ["successful_pull_request"]
 
     def wrong_notify(observed: dict[str, Any]) -> None:
         failed_run(observed)
-        observed["thread_replies"][1]["text"] = f"<@{SENDER_USER}> your pull request is ready"
+        observed["thread_replies"][1]["text"] = f"<@{SENDER_USER}> The pull request is ready"
 
     assert _progress_judged(tmp_path / "again", wrong_notify) == [
         "successful_pull_request",
@@ -4918,7 +4924,7 @@ def test_progress_card_thread_dump_is_anonymized_and_printed_by_the_judge(tmp_pa
     )
     assert dump[1]["edited"] is True
     assert dump[2]["text"] == (
-        "<@SENDER> your pull request is ready for review: "
+        "<@SENDER> The pull request is ready for you to review:\n"
         "<https://github.com/example-org/example-repo/pull/8>"
     )
     blocks = dump[1]["blocks"]

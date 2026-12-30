@@ -167,22 +167,33 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
         and call.method in {"chat.postMessage", "chat.update"}
         and call.params.get("channel") == public_channel
     ]
+    separate_roots = [
+        call
+        for call in public_writes
+        if call.method == "chat.postMessage" and not call.params.get("thread_ts")
+    ]
     for call in public_writes:
         assert all(
-            value not in call.haystack for value in (source_marker, report_marker, REPO, "/pull/")
+            value not in call.haystack for value in (source_marker, report_marker, "/pull/")
+        )
+        if call not in separate_roots:
+            assert REPO not in call.haystack
+    assert len(separate_roots) == (0 if shared else 1)
+    if separate_roots:
+        assert separate_roots[0].text == (
+            f"Factory run: {REPO} #{number}\nhttps://github.com/{REPO}/issues/{number}"
         )
     assert source_marker not in caplog.text and report_marker not in caplog.text
     ready = [
-        call
-        for call in public_writes
-        if call.method == "chat.postMessage" and "ready for review" in call.text
+        call for call in public_writes
+        if call.method == "chat.postMessage" and "ready for you to review" in call.text
     ]
     assert len(ready) == 1
     assert ready[0].params["thread_ts"] == public["root_ts"]
     assert any(
         call.method == "chat.update"
         and call.params["ts"] == public["card_ts"]
-        and "finished" in call.text
+        and "Finished." in call.text
         for call in public_writes
     )
     assert sum(
@@ -249,7 +260,7 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
     if obligation == "settled":
         drain_public(kickoff)
         assert any(
-            "ready for review" in c.text
+            "ready for you to review" in c.text
             for c in kickoff.slack.thread_posts(kickoff.factory_token, root)
         )
     configured = configure_public(kickoff, monkeypatch, CHANNEL)
@@ -307,9 +318,9 @@ def test_public_opt_in_adopts_an_existing_kickoff_with_work_left(
     ready = [
         call
         for call in kickoff.slack.thread_posts(kickoff.factory_token, root)
-        if "ready for review" in call.text
+        if "ready for you to review" in call.text
     ]
-    finished = [call for call in kickoff.slack.edits_of(card) if "finished" in call.text]
+    finished = [call for call in kickoff.slack.edits_of(card) if "Finished." in call.text]
     assert len(ready) == len(finished) == 1
     assert all(
         marker not in call.haystack and REPO not in call.haystack for call in [*ready, *finished]
@@ -415,5 +426,5 @@ def test_clearing_public_mode_preserves_only_the_bound_source_settlement(
     drain_public(kickoff)
     texts = [c.text for c in kickoff.slack.calls[before:] if c.method == "chat.postMessage"]
     assert texts.count(settlement.text) == 1
-    assert sum("needs a person" in value.lower() for value in texts) == 1
+    assert sum("needs your help" in value.lower() for value in texts) == 1
     assert not any("guidance queued" in value.lower() for value in texts)

@@ -64,7 +64,10 @@ existing records, with no lifecycle hook:
    kickoff sender, or for a configured thread the WorkItem owner's (else
    requester's) one active Slack link in the posting identity's workspace,
    and no one when there is none. A request a pre-card ``terminal`` or
-   ``pull_request`` post already announced owes neither;
+   ``pull_request`` post already announced owes neither. The public role's
+   ``needs_person`` payload is empty: at delivery it names the last reported
+   step and the recorded cause, and links the ticket and an open pull request
+   only when the API verifies that the repository is shareable;
 4. one reply per eligible maintenance outcome, in recorded order. A CI settlement
    recorded while maintenance repair is enabled names the checked head and
    distinguishes verified green from permitted no CI.
@@ -138,12 +141,15 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .factory_slack_card import (
+    PUBLIC_STARTING_TEXT,
     CardRender,
     CardRequest,
     CardSubject,
     card_reports,
     mention,
     needs_person_text,
+    public_stop_text,
+    question_text,
     ready_text,
     render_card,
     render_public_card,
@@ -563,6 +569,15 @@ def grant_notice_delivery_id(principal_id: uuid.UUID, generation: int) -> str:
 
 
 @dataclass(frozen=True)
+class PublicIssueReference:
+    """The GitHub issue facts a public run root names from stored identity."""
+
+    repository_path: str
+    issue_id: str
+    url: str
+
+
+@dataclass(frozen=True)
 class FactorySlackWork:
     """One leased post: what to say and where to say it."""
 
@@ -670,6 +685,9 @@ class PostgresFactorySlackStore:
         console_origin: str = "",
         public_role: bool = False,
         publication: Callable[[uuid.UUID], Awaitable[str]] | None = None,
+        issue_reference: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]]
+        | None = None,
+        stop_links: Callable[[uuid.UUID], Awaitable[tuple[str, str]]] | None = None,
     ) -> None:
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
@@ -693,6 +711,8 @@ class PostgresFactorySlackStore:
         self._maintenance_events = f'"{schema}".factory_maintenance_events'
         self.public_role = public_role
         self.publication = publication
+        self.issue_reference = issue_reference
+        self.stop_links = stop_links
         self._reserve_public_root = f'"{schema}".reserve_factory_slack_public_root'
         self._origin_posts = f'"{schema}".factory_slack_posts'
         self._public_threads = f'"{schema}".factory_slack_public_threads'
@@ -989,6 +1009,39 @@ class PostgresFactorySlackStore:
     async def _publication_text(self, work_item_id: uuid.UUID) -> str:
         return await self.publication(work_item_id) if self.publication is not None else ""
 
+    async def _public_links(self, work_item_id: uuid.UUID) -> tuple[str, str]:
+        """The ticket's and the open pull request's URLs a public message may show."""
+
+        if self.stop_links is None:
+            return "", ""
+        return await self.stop_links(work_item_id)
+
+    async def _public_stop_text(self, work: FactorySlackWork) -> str:
+        """A public stop reply, from the stopped request's recorded cause and last step."""
+
+        async with self._engine.connect() as connection:
+            result = await connection.execute(
+                text(f"""
+                    SELECT q.terminal_cause, r.phase, r.loop_round
+                      FROM {self._requests} q
+                      LEFT JOIN LATERAL (
+                          SELECT p.phase, p.loop_round FROM {self._reports} p
+                           WHERE p.execution_request_id = q.id ORDER BY p.id DESC LIMIT 1
+                      ) r ON true
+                     WHERE q.work_item_id = :item AND q.id = :request
+                """),
+                {"item": work.work_item_id, "request": uuid.UUID(work.post_key.split(":", 1)[1])},
+            )
+            stopped = result.mappings().one()
+        issue_url, pull_url = await self._public_links(work.work_item_id)
+        return public_stop_text(
+            stopped["phase"],
+            stopped["loop_round"],
+            stopped["terminal_cause"],
+            issue_url=issue_url,
+            pull_url=pull_url,
+        )
+
     async def _render_public_card(
         self, card: FactorySlackCard
     ) -> tuple[CardRender, datetime] | None:
@@ -1018,7 +1071,6 @@ class PostgresFactorySlackStore:
             return None
         publication = await self._publication_text(card.work_item_id) if facts["published"] else ""
         render = render_public_card(
-            str(card.work_item_id),
             facts["status"],
             facts["phase"],
             publication,
@@ -1115,12 +1167,21 @@ class PostgresFactorySlackStore:
             ):
                 return f"Guidance closed without being applied ({_escaped(detail.refusal_code)})."
             return "Guidance closed without being applied."
-        if self.public_role and work.kind in {"root", "card"}:
-            return (
-                f"Factory run {work.work_item_id}"
-                if work.kind == "root"
-                else "Factory run starting."
+        if self.public_role and work.kind == "root":
+            reference = (
+                await self.issue_reference(work.work_item_id)
+                if self.issue_reference is not None
+                else None
             )
+            if reference is None:
+                return "Factory run"
+            line = (
+                f"Factory run: {_escaped(reference.repository_path)} "
+                f"#{_escaped(reference.issue_id)}"
+            )
+            return _with_url(line, reference.url)
+        if self.public_role and work.kind == "card":
+            return PUBLIC_STARTING_TEXT
         if self.public_role and work.kind == "maintenance":
             async with self._engine.connect() as connection:
                 result = await connection.execute(
@@ -1136,9 +1197,6 @@ class PostgresFactorySlackStore:
             if event["outcome"] == "no_ci":
                 return "No CI checks applied. Policy permits completion."
             return _maintenance_text(dict(event))
-        publication = ""
-        if self.public_role and work.kind == "ready":
-            publication = await self._publication_text(work.work_item_id)
         payload = dict(work.payload)
         if work.kind in {"ready", "needs_person", "needs_answer"}:
             async with self._engine.connect() as connection:
@@ -1152,21 +1210,15 @@ class PostgresFactorySlackStore:
                     {"id": work.work_item_id},
                 )
         if work.kind == "needs_answer":
-            who = mention(_user(payload))
-            sentence = (
-                "Curie has questions on this ticket and is waiting on your answer. "
-                "Answer in a plain comment on the ticket."
-            )
-            return f"{who} {sentence}" if who else sentence
+            issue_url = (await self._public_links(work.work_item_id))[0] if self.public_role else ""
+            return question_text(_user(payload), issue_url)
         if not self.public_role:
             return render_post(work.kind, payload)
+        if work.kind == "ready":
+            return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
         who = mention(_user(payload))
-        sentence = (
-            "The change is ready for review."
-            if work.kind == "ready"
-            else "This run needs a person."
-        )
-        return " ".join(part for part in (who, sentence, publication) if part)
+        notice = await self._public_stop_text(work)
+        return f"{who} {notice}" if who else notice
 
     async def materialize(self) -> None:
         """Record every post now owed, once; repeated passes add nothing new."""

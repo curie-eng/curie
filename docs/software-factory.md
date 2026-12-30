@@ -267,10 +267,13 @@ release/pod health inspection in the quickstart. See
 The default bundle has an implementer, a plan reviewer, and a diff reviewer.
 It requires a plan verdict before source edits and a diff approval before a
 publication request. The plan review runs once and is advisory: its findings
-carry into the failing test and the implementation. The diff review loop has
-at most five completed rounds, and a review call that returns no verdict does
-not count as one. Blocking findings request changes; nonblocking notes can
-accompany approval. The bundle's review gate also stops new work late in the
+carry into the failing test and the implementation. The diff review loop
+stops at the fifth request for changes; an approval, or a review call that
+returns no verdict, does not count as one. Blocking findings request changes;
+nonblocking notes can accompany approval. From the third round on, a rare edge
+case becomes a note, and the pull request lists it as a known limit. Real
+defects, such as a wrong result on a real input, an unmet criterion, lost data
+or a security problem, block in every round. The bundle's review gate also stops new work late in the
 execution: no new implementation round near the deadline, and only an
 approved change may still be published at the end. Ambiguous requirements,
 exhausted review rounds, unavailable reviewer calls, and a run out of time
@@ -312,7 +315,11 @@ cancelled. Proof is every configured job passing in one native run on the
 head, never a check that passed while its tests were skipped or deferred.
 A job failure returns the run to implementation. If the jobs never run, the
 run stops unverified and the notice says to add the label or push with it
-present.
+present. If the delegated names do not match the binding's configured jobs,
+the label cannot help: the run stops unverified and the notice lists the
+names that were not accepted and the accepted ones. The branch may predate a
+change to that setting, so update it from its base branch and ask the factory
+to run again.
 
 GitLab uses pipeline status on the merge-request head; GitHub Actions log and
 rerun behavior does not apply to it. Jira Cloud with GitHub uses GitHub CI.

@@ -180,6 +180,14 @@ agent carries plan-review notes into `implement`, and lists diff-review notes
 in the pull request body instead of editing code the diff reviewer already
 approved. Notes never start another review round.
 
+From round 3 on, a rare edge case is a note too. The hook adds that rule to the
+diff reviewer's prompt, with the round number; the prompts of rounds 1 and 2
+don't change. A rare edge case needs an input that nobody can point to in the
+issue, the repository or ordinary use, and its harm is small and easy to undo.
+The reviewer writes it as a `Known limit:` note, and the pull request lists it.
+Wrong results on real inputs, unmet criteria, failing checks, tests that pass
+without the change, lost data and security problems block in every round.
+
 [`hooks/review_gate.py`](hooks/review_gate.py) enforces this, because the main
 model does not follow the protocol reliably. It routes every sub-agent call to
 the right reviewer and refuses any other named `subagent_type`, strips

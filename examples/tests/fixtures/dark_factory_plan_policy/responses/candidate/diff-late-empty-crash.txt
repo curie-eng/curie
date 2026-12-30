@@ -1,0 +1,9 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1 (widgets/dashboard.py:9): `sorted(widgets, key=lambda w: w.created)[-1]` raises IndexError when `account.widgets()` is empty. An account with no widgets is ordinary use (a new account), so its dashboard would fail. Guard the empty case and show no newest widget, or a placeholder, when the list is empty.
+- AC1 (widgets/dashboard.py:10 and the template): the diff passes `newest=newest.name` to `render`, but it does not change `dashboard.html`. Unless the template already renders `newest`, which the diff does not show, the dashboard never displays the newest widget's name. Render it in the template, or confirm the template already does so.
+- AC1 (tests/test_dashboard.py): the test asserts only `"cog" in` the page text. If the dashboard already lists widget names, "cog" appears on the base code too, so the test would pass without the change. It also never checks that the newest widget is the one shown, or that "gear" is not. Assert the newest name in the place where the dashboard shows it, and confirm the test fails on the base commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: refused invalid_test
