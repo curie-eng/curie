@@ -3298,7 +3298,10 @@ def slack_plain(text: str) -> str:
 
 
 def ready_text(sender_user: str, pull_request_url: str) -> str:
-    return f"<@{sender_user}> The pull request is ready for you to review:\n{pull_request_url}"
+    return (
+        f"<@{sender_user}> The pull request is ready. Please review it when you have time:\n"
+        f"{pull_request_url}"
+    )
 
 
 def needs_person_prefix(sender_user: str) -> str:

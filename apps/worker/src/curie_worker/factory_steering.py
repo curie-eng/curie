@@ -128,101 +128,214 @@ _TEXT_MAX: Final = 300
 _READ_ERRORS: Final = (SQLAlchemyError, OSError, TimeoutError)
 
 _HEADLINES: Final = {
-    ADMITTED: "Revision queued for this pull request.",
-    "queued": "Your guidance is queued for the next eligible execution.",
-    "applied": "An execution has applied your guidance.",
-    "source_changed": "The source of this guidance changed.",
-    "target_mismatch": "This guidance belongs to a different factory run.",
-    "guidance_queue_full": "This run already has eight pending messages.",
-    "guidance_expired": "This guidance expired before an execution could apply it.",
-    "invalid_text": "The guidance was empty.",
-    EVIDENCE_MISSING: "This factory run cannot be steered from this message.",
-    UNCONFIGURED: "Steering is not configured on this worker, so it did not ask for a decision.",
+    ADMITTED: "Thank you. The change you asked for is queued for this pull request.",
+    "queued": "Thank you. Your message is saved, and the run will use it in its next part.",
+    "applied": "The run is now using your message.",
+    "source_changed": (
+        "The original message changed, so it wasn't used. Please send it again as a new message."
+    ),
+    "target_mismatch": (
+        "This message belongs to a different run, so it wasn't used. Please send it in that "
+        "run's thread."
+    ),
+    "guidance_queue_full": (
+        "This run already has eight messages waiting, so this one wasn't used. Please send it "
+        "again a little later."
+    ),
+    "guidance_expired": (
+        "This message expired before the run could use it. Please send it again if it's still "
+        "needed."
+    ),
+    "invalid_text": (
+        "This message had no text to use. Please mention this app again and write what you'd "
+        "like in the same message."
+    ),
+    EVIDENCE_MISSING: (
+        "This message can't be used for this run. Please send it again as a new message in this "
+        "thread."
+    ),
+    UNCONFIGURED: (
+        "This server isn't set up to take messages for a run. Please comment on the pull request, "
+        "or ask your Curie administrator for help."
+    ),
     BUDGET_EXPIRED: (
-        "This message ran out of time before a decision was confirmed. "
-        "The run thread shows any new revision."
+        "This message couldn't be confirmed in time. Please check this thread for a new revision "
+        "before you send it again."
     ),
     # Answered only when the API disagrees with this worker's mapped read,
     # which is refused here as steering_evidence_missing instead.
-    NOT_MAPPED: "This thread is not a factory run's thread.",
-    "receipt_mismatch": "This factory run cannot be steered from this message.",
-    "sender_unverified": "Your Slack account is not verified for this workspace.",
-    "code_host_identity_missing": "No code host account is linked to you for this repository.",
-    "code_host_identity_ambiguous": "More than one code host account is linked to you.",
-    "code_host_identity_unsupported": "This code host does not support linked accounts.",
-    "code_host_mismatch": "This pull request's code host is not the one configured here.",
-    "repository_mismatch": "This pull request's repository changed, so this message was refused.",
-    "not_authorized": "You do not have write access to this pull request's repository.",
-    "authority_changed": "Your access changed while this was decided, so this message was refused.",
-    "work_item_cancelled": "This factory run was cancelled.",
-    "lineage_closed": "This factory run's pull request is closed.",
-    "no_pull_request": "This factory run has no pull request yet.",
-    "pull_request_not_open": "This factory run's pull request is not open.",
-    "pull_request_branch_mismatch": "This factory run's pull request moved to another branch.",
-    "objective_too_large": "This message is too long to queue as a revision.",
-    "admission_refused": "This message was refused as a revision.",
+    NOT_MAPPED: "This thread doesn't belong to a run. Please send the message in the run's thread.",
+    "receipt_mismatch": (
+        "This message can't be used for this run. Please send it again as a new message in this "
+        "thread."
+    ),
+    "sender_unverified": (
+        "Your Slack account couldn't be verified for this workspace. Please ask your Curie "
+        "administrator for help."
+    ),
+    "code_host_identity_missing": (
+        "Your Slack account isn't linked to an account on this repository's code host. Please "
+        "comment on the pull request, or ask your Curie administrator to link it."
+    ),
+    "code_host_identity_ambiguous": (
+        "Your Slack account is linked to more than one code host account. Please comment on the "
+        "pull request, or ask your Curie administrator for help."
+    ),
+    "code_host_identity_unsupported": (
+        "This repository's code host doesn't support linked accounts. Please comment on the pull "
+        "request."
+    ),
+    "code_host_mismatch": (
+        "This pull request is on a code host that isn't set up here. Please ask your Curie "
+        "administrator for help."
+    ),
+    "repository_mismatch": (
+        "This pull request's repository changed, so this message wasn't used. Please comment on "
+        "the pull request."
+    ),
+    "not_authorized": (
+        "You don't have write access to this repository. Please ask someone who does to send this "
+        "message."
+    ),
+    "authority_changed": (
+        "Your access changed while this message was being checked, so it wasn't used. Please check "
+        "your access, then send it again."
+    ),
+    "work_item_cancelled": (
+        "This run was cancelled, so this message wasn't used. Please add the factory label again "
+        "if the work should continue."
+    ),
+    "lineage_closed": (
+        "This run's pull request is closed, so this message wasn't used. Please open a new ticket "
+        "if more work is needed."
+    ),
+    "no_pull_request": (
+        "This run has no pull request yet, so there's nothing to change. Please try again when "
+        "the pull request is ready."
+    ),
+    "pull_request_not_open": (
+        "This run's pull request isn't open, so this message wasn't used. Please open a new "
+        "ticket if more work is needed."
+    ),
+    "pull_request_branch_mismatch": (
+        "This run's pull request now uses another branch, so this message wasn't used. Please "
+        "make the change on the pull request."
+    ),
+    "objective_too_large": (
+        "This message is too long to use. Please send a shorter one, or write it in a comment on "
+        "the pull request."
+    ),
+    "admission_refused": (
+        "This message couldn't start a revision. Please see the pull request for its current state."
+    ),
     # A decision reply (ADR 0299); ``render_decision_reply`` names the reference.
     "decision_applied": "The decision was recorded. The run continues.",
     "decision_already_decided": "This decision was already decided. Nothing changed.",
     "decision_stale": "This decision is out of date, so nothing changed.",
     "decision_not_eligible": "You cannot make this decision for this run. Nothing changed.",
     "decision_unavailable": (
-        "This decision could not be checked right now. It is still waiting; reply again later."
+        "This decision could not be checked right now. It is still waiting; please reply again "
+        "later."
     ),
     "decision_not_found": "No such decision is waiting in this run's thread. Nothing changed.",
     # A reply to the run's questions (ADR 0304); ``render_answer_reply`` says more.
-    "answer_received": "Answer received. The run is starting again.",
+    "answer_received": "Thank you for your answer. The work is starting again.",
     "answer_refused": "This answer couldn't be used here.",
 }
-_FALLBACK_HEADLINE: Final = "This message was refused as a revision."
+_FALLBACK_HEADLINE: Final = (
+    "This message couldn't start a revision. Please see the pull request for its current state."
+)
 # Every refusal can follow an earlier attempt of the same delivery whose
 # admission committed with its answer lost (plan R1-1), so no refusal ever says
 # nothing was queued: it names this attempt's refusal and leaves the earlier
 # outcome to the run thread.
-_EARLIER_ATTEMPTS: Final = (
-    "Any earlier attempt of this message is unconfirmed here; "
-    "the run thread shows any new revision."
-)
+_EARLIER_ATTEMPTS: Final = "If this message did start a revision, you'll see it in this thread."
 
 # An admitted kickoff has no text: its reply is the run's progress card.
 _KICKOFF_HEADLINES: Final = {
-    KICKOFF_EVIDENCE_MISSING: "A factory run cannot be started from this message.",
+    KICKOFF_EVIDENCE_MISSING: (
+        "This message can't start a run. Please send it again as a new message."
+    ),
     KICKOFF_UNCONFIGURED: (
-        "Starting factory runs is not configured on this worker, so it did not ask for a decision."
+        "This server isn't set up to start runs from Slack. Please add the factory label to the "
+        "ticket, or ask your Curie administrator for help."
     ),
     KICKOFF_BUDGET_EXPIRED: (
-        "This message ran out of time before a decision was confirmed. "
-        "This thread shows the run if one started."
+        "This message couldn't be confirmed in time. Please check this thread for a run before "
+        "you send it again."
     ),
     # Never shown for an unmapped root, which takes the ordinary path on this
     # answer; a replay that meets it is refused as kickoff_evidence_missing.
-    NOT_FACTORY: "This installation does not run factory work for this repository.",
-    "receipt_mismatch": "A factory run cannot be started from this message.",
-    "test_driver_refused": "This test driver is not declared for this installation and channel.",
-    "binding_missing": "This agent is not bound to this channel as the identity you mentioned.",
-    "binding_ambiguous": "This agent has more than one binding in this channel.",
-    "link_missing": "This message links no issue.",
-    "link_multiple": "This message links more than one issue. Link exactly one.",
-    "link_malformed": "This link is not a link to an issue.",
-    "link_host_unsupported": "This issue is not on the code host configured here.",
-    "link_pull_request": "This link names a pull request, not an issue.",
-    "sender_unverified": "Your Slack account is not verified for this workspace.",
-    "enrollment_inactive": "You have no active personal subscription enrolled.",
-    "issue_inaccessible": "This issue cannot be read here.",
-    "issue_closed": "This issue is closed.",
-    "publication_exists": "This issue already has a factory pull request.",
-    "base_refused": "No base branch could be chosen for this issue.",
-    "thread_conflict": "This issue or this thread already belongs to another factory run.",
-    "authority_changed": "Your access changed while this was decided, so this message was refused.",
-    "admission_refused": "This message was refused as a factory run.",
+    NOT_FACTORY: (
+        "Factory work isn't set up for this repository here. Please ask your Curie administrator "
+        "for help."
+    ),
+    "receipt_mismatch": "This message can't start a run. Please send it again as a new message.",
+    "test_driver_refused": (
+        "This test driver isn't set up for this channel. Please ask your Curie administrator for "
+        "help."
+    ),
+    "binding_missing": (
+        "The app you mentioned isn't set up for this channel. Please ask your Curie administrator "
+        "for help."
+    ),
+    "binding_ambiguous": (
+        "The app you mentioned is set up more than once for this channel. Please ask your Curie "
+        "administrator for help."
+    ),
+    "link_missing": (
+        "This message has no link to an issue ticket. Please send it again with one link."
+    ),
+    "link_multiple": (
+        "This message links more than one issue ticket. Please send one message for each ticket."
+    ),
+    "link_malformed": (
+        "This link doesn't go to an issue ticket. Please check it and send it again."
+    ),
+    "link_host_unsupported": (
+        "This ticket is on a code host that isn't set up here. Please ask your Curie administrator "
+        "for help."
+    ),
+    "link_pull_request": (
+        "This link goes to a pull request. Please send a link to an issue ticket instead."
+    ),
+    "sender_unverified": (
+        "Your Slack account couldn't be verified for this workspace. Please ask your Curie "
+        "administrator for help."
+    ),
+    "enrollment_inactive": (
+        "Your personal plan isn't connected. Please connect it, then send this message again."
+    ),
+    "issue_inaccessible": (
+        "This ticket can't be read from here. Please check the link and the app's access to the "
+        "repository."
+    ),
+    "issue_closed": "This ticket is closed. Please reopen it first if the work should start.",
+    "publication_exists": (
+        "This ticket already has a factory pull request. Please continue there."
+    ),
+    "base_refused": (
+        "No base branch could be chosen for this ticket. Please check the base branch label on "
+        "the ticket."
+    ),
+    "thread_conflict": (
+        "This ticket or this thread already belongs to another run. Please continue in that run's "
+        "thread."
+    ),
+    "authority_changed": (
+        "Your access changed while this message was being checked, so it wasn't used. Please check "
+        "your access, then send it again."
+    ),
+    "admission_refused": (
+        "This message couldn't start a run. Please see the ticket for its current state."
+    ),
 }
-_KICKOFF_FALLBACK_HEADLINE: Final = "This message was refused as a factory run."
+_KICKOFF_FALLBACK_HEADLINE: Final = (
+    "This message couldn't start a run. Please see the ticket for its current state."
+)
 # As for steering: a refusal may follow an earlier attempt of this delivery
 # whose answer was lost, so it never says no run started.
-_KICKOFF_EARLIER_ATTEMPTS: Final = (
-    "Any earlier attempt of this message is unconfirmed here; "
-    "this thread shows the run if one started."
-)
+_KICKOFF_EARLIER_ATTEMPTS: Final = "If this message did start a run, you'll see it in this thread."
 
 
 # What a person without account links reads, privately (ADR 0322). The API
@@ -260,12 +373,12 @@ _LINK_UNDELIVERED_TEXT: Final = (
 
 
 UNCONFIRMED_TEXT: Final = (
-    "I could not confirm this request yet. Please do not send it again; "
-    "the run thread shows any new revision."
+    "This message isn't confirmed yet. Please don't send it again. If it starts a revision, "
+    "you'll see it in this thread."
 )
 KICKOFF_UNCONFIRMED_TEXT: Final = (
-    "I could not confirm this request yet. Please do not send it again; "
-    "this thread shows the run if one started."
+    "This message isn't confirmed yet. Please don't send it again. If it starts a run, you'll "
+    "see it in this thread."
 )
 
 
@@ -306,9 +419,7 @@ class SteeringReply:
     @property
     def admitted(self) -> bool:
         """Whether the decision queued (or had already queued) the request."""
-        return (
-            self.outcome in {ADMITTED, "queued", "applied", ANSWER_RECEIVED} or self.delivered
-        )
+        return self.outcome in {ADMITTED, "queued", "applied", ANSWER_RECEIVED} or self.delivered
 
 
 @dataclass(frozen=True)
@@ -356,14 +467,14 @@ def render_reply(
 
     headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
     if outcome == ADMITTED and replayed:
-        headline = "This revision was already queued."
+        headline = "This change was already queued, so there's nothing more you need to do."
     elif outcome == "admission_refused" and reason == "runtime_live":
         headline = PERSONAL_RESUME_RUNTIME_LIVE
     elif outcome == "queued" and replayed:
-        headline = "Your guidance was already queued."
+        headline = "This message was already saved, so there's nothing more you need to do."
     lines = [headline]
     if outcome == ADMITTED and pull_request_url:
-        lines.append(f"Pull request: {_plain(pull_request_url)}")
+        lines = [f"{headline.removesuffix('.')}:", _plain(pull_request_url)]
     if outcome in {"applied", "queued"} and request_id:
         try:
             lines.append(f"Execution: {uuid.UUID(request_id)}")
@@ -411,20 +522,28 @@ def render_decision_reply(
         headline = f"Decision {ref} was already decided. Nothing changed."
     elif outcome == "decision_stale":
         latest = f" The current decision is {_plain(current)}." if current else ""
-        headline = f"Decision {ref} is out of date, so nothing changed.{latest} Reply to that one."
+        headline = (
+            f"Decision {ref} is out of date, so nothing changed.{latest} Please reply to that one."
+        )
     elif outcome == "decision_not_eligible" and reason == "choice_not_offered":
-        headline = f"That choice is not offered for decision {ref}. Nothing changed."
+        headline = (
+            f"That choice isn't offered for decision {ref}. Please use one of the lines in the "
+            "question."
+        )
     elif outcome == "decision_not_eligible" and reason in _DECISION_CLOSED:
-        headline = f"Decision {ref} can no longer be answered. Nothing changed."
+        headline = f"Decision {ref} can no longer be answered, so nothing changed."
     elif outcome == "decision_not_eligible":
-        headline = f"You cannot decide {ref} for this run. Nothing changed."
+        headline = (
+            f"You can't make decision {ref} for this run. Please ask someone with write access to "
+            "the repository to answer."
+        )
     elif outcome == "decision_unavailable":
         headline = (
             f"Decision {ref} could not be checked right now. "
-            "It is still waiting; reply again later."
+            "It is still waiting; please reply again later."
         )
     elif outcome == "decision_not_found":
-        headline = f"No decision {ref} is waiting in this run's thread. Nothing changed."
+        headline = f"No decision {ref} is waiting in this thread. Please check the reference."
     else:
         headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
     return "\n".join([headline, _detail(outcome, reason)])
@@ -451,8 +570,7 @@ _ANSWER_REFUSALS: Final = {
         _ANSWER_LINK_FIRST,
     ),
     "code_host_identity_ambiguous": (
-        "Your Slack account is linked to more than one GitHub account, so this answer wasn't "
-        "used.",
+        "Your Slack account is linked to more than one GitHub account, so this answer wasn't used.",
         _ANSWER_ON_TICKET,
     ),
     "answer_not_authorized": (
@@ -513,7 +631,7 @@ def render_answer_reply(
 
     if outcome == ANSWER_RECEIVED:
         if replayed:
-            return "This answer was already received. Nothing new was started."
+            return "This answer was already received, so there's nothing more you need to do."
         return _HEADLINES[ANSWER_RECEIVED]
     state, ask = _ANSWER_REFUSALS.get(reason or "", _ANSWER_REFUSAL_DEFAULT)
     return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
@@ -644,7 +762,8 @@ class FactorySteeringClient:
         if row is None:
             return None
         return MappedRoot(
-            work_item_id=uuid.UUID(str(row.work_item_id)), kickoff_replay=bool(row.kickoff_replay),
+            work_item_id=uuid.UUID(str(row.work_item_id)),
+            kickoff_replay=bool(row.kickoff_replay),
             destination_role=str(row.destination_role),
         )
 
@@ -1102,15 +1221,19 @@ class FactorySteeringClient:
                 body, "connect_url" if outcome == "sender_unverified" else "plan_url"
             )
             private = (
-                "Curie doesn't know your Slack account yet. Connect it to your Claude plan, "
-                "then mention me again."
+                "Your Slack account isn't connected yet. Please connect it to your Claude plan, "
+                "then mention this app again."
                 if outcome == "sender_unverified"
-                else "You need to connect your Claude plan before Curie can start this run."
+                else (
+                    "Your Claude plan isn't connected. Please connect it, then send this message "
+                    "again."
+                )
             )
             if url is None:
                 private = render_kickoff_reply(outcome, reason=reason)
                 private = (
-                    private.rsplit("\n", 1)[0] + " Ask the operator to help connect your account."
+                    private.rsplit("\n", 1)[0]
+                    + " Please ask your Curie administrator to help connect your account."
                 )
             try:
                 sent = await self._private_post(
@@ -1136,7 +1259,10 @@ class FactorySteeringClient:
             )
             return SteeringReply(
                 outcome=outcome,
-                text="Not started. I sent you a private message about what to do next.",
+                text=(
+                    "This run didn't start. Please see the private message in this thread for the "
+                    "next step."
+                ),
             )
         return SteeringReply(
             outcome=outcome,

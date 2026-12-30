@@ -70,7 +70,7 @@ existing records, with no lifecycle hook:
    only when the API verifies that the repository is shareable;
 4. one reply per eligible maintenance outcome, in recorded order. A CI settlement
    recorded while maintenance repair is enabled names the checked head and
-   distinguishes verified green from permitted no CI.
+   distinguishes verified green from permitted no CI;
 
 5. one ``decision`` reply per offer of a factory work-item decision (ADR
    0299) asked at or after ``first_sequence`` while it is outstanding (keyed
@@ -81,7 +81,17 @@ existing records, with no lifecycle hook:
    decision row: the run id, the decision reference, the proposed level's
    name and what it permits, the reply forms, and after resolution the
    outcome. Never the repository, URLs, evidence or paths; the origin role
-   may add the category. No one is mentioned.
+   may add the category. No one is mentioned;
+6. one ``help_over`` reply for a thread's latest ``needs_person`` or
+   ``needs_answer`` reply that went out, once a person has nothing left to do:
+   a new request is live, the question is answered, the checks passed after the
+   run ended, or the pull request or the ticket is closed. The state is read
+   again at delivery, and a reply whose state no longer holds is never sent. It
+   covers only a change of the last hour, so a first start does not announce
+   old ones. It is a ``maintenance`` row keyed ``help_over:<request id>``: like
+   maintenance it says what happened after a run ended, and the kinds a stored
+   row may have do not change. A ``needs_person`` reply still unsent when the
+   next request is live is dropped, and then owes no ``help_over``.
 
 ``phase``, ``pull_request`` and ``terminal`` rows from before the card are
 never delivered and never hold a later post back. A worker from before the
@@ -153,11 +163,13 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .factory_slack_card import (
+    HELP_OVER_CHECKS_PASSED,
     PUBLIC_STARTING_TEXT,
     CardRender,
     CardRequest,
     CardSubject,
     card_reports,
+    help_over_text,
     inert_title,
     mention,
     needs_person_text,
@@ -197,22 +209,24 @@ def _escaped(value: object) -> str:
 
 _REFUSAL_SENTENCES: Final[dict[str, str]] = {
     "actor_bot": (
-        "the label was applied by a bot account. A person with write access applies it again."
+        "The factory label was added by a bot account. Please ask a person with write access to "
+        "add it again"
     ),
     "actor_own_app": (
-        "the label was applied through Curie's own GitHub App. Apply it directly or through "
-        "another tool."
+        "The factory label was added through Curie's own GitHub App. Please add it on GitHub, or "
+        "through another tool"
     ),
     "actor_unverifiable": (
-        "Curie could not verify who applied the label. A person with write access applies it again."
+        "It couldn't be confirmed who added the factory label. Please ask a person with write "
+        "access to add it again"
     ),
     "publication_completed": (
-        "a factory pull request for this issue already completed. Remove the label and apply it "
-        "again to rerun."
+        "This ticket already has a completed factory pull request. To run it again, please remove "
+        "the factory label and add it back"
     ),
     "installation_changed": (
-        "earlier factory work on this issue was recorded under a previous installation of the "
-        "GitHub App. The operator recovers or closes it, then the label is applied again."
+        "Earlier work on this ticket belongs to a previous installation of the GitHub App. Please "
+        "ask your Curie administrator to recover or close it, then add the factory label again"
     ),
 }
 _REFUSAL_REASONS: Final[tuple[str, ...]] = (
@@ -260,6 +274,12 @@ _ROOT_PAYLOAD_SQL = """
 # The kinds this lane delivers. Rows of the pre-card kinds stay in the table
 # and neither deliver nor hold a later post back.
 _DELIVERED_KINDS_SQL = "'root', 'card', 'needs_person', 'needs_answer', 'ready', 'maintenance'"
+# The post key prefix of a `help_over_text` reply.
+_HELP_OVER_KEY: Final = "help_over:"
+# ``moment`` came after the call for help ``h`` went out, and within the last hour.
+_AFTER_HELP_SQL = "({moment} > h.posted_at AND {moment} > now() - interval '1 hour')"
+# A restart removes the factory label and adds it back; only a longer absence is an end.
+_HELP_OVER_RELABEL: Final = "interval '3 minutes'"
 _LIVE_SQL = "'queued', 'waiting', 'running', 'cancellation_requested'"
 _CARD_SEND_TIMEOUT: Final = 30.0
 # A public root's title is tried this often in all, this far apart.
@@ -335,18 +355,21 @@ def _root_line(payload: dict[str, Any]) -> str:
 def _refusal_sentence(reason: str, login: object) -> str:
     if reason == "actor_no_permission":
         who = str(login) if login else "the account"
-        return f"{who} does not have write access. Ask a maintainer to apply it."
+        return (
+            f"{who} doesn't have write access to the repository. Please ask someone who does to "
+            "add the factory label"
+        )
     if reason == "personal_owner_required":
         who = str(login) if login else "the account"
         return (
-            f"{who} is not linked to a personal model account. The operator links them, "
-            "or a linked person applies the label."
+            f"{who} isn't linked to a personal model account. Please ask your Curie administrator "
+            "to link it, or ask someone who is linked to add the factory label"
         )
     if reason == "enrollment_inactive":
         who = str(login) if login else "the account"
         return (
-            f"{who} has no connected personal Claude plan. They connect it, "
-            "then apply the label again."
+            f"{who} has no connected personal Claude plan. Please connect it, then add the factory "
+            "label again"
         )
     sentence = _REFUSAL_SENTENCES.get(reason)
     if sentence is None:
@@ -354,44 +377,83 @@ def _refusal_sentence(reason: str, login: object) -> str:
     return sentence
 
 
+# Why no automatic repair was started. Only a reason a person can act on asks for something.
+_LOOK_AT_PULL_REQUEST: Final = "Please take a look at the pull request."
 _MAINTENANCE_REFUSALS = {
-    "repair_disabled": "Automatic repair is disabled.",
-    "reason_unavailable": "This kind of automatic repair is unavailable.",
-    "work_item_cancelled": "The work item was cancelled.",
-    "pr_closed": "The pull request is closed.",
-    "identity_unverified": "Curie could not verify the pull request identity.",
-    "owner_changed": "The work item owner changed.",
-    "enrollment_fenced": "The owner's model enrollment changed.",
-    "superseded": "A newer request supersedes this repair.",
-    "snapshot_changed": "The work item or pull request changed during verification.",
-    "foreign_head": "Repair paused because the pull request head differs from the factory head.",
-    "conflict_authority_mismatch": "The merge conflict repair no longer matches its admission.",
-    "base_changed": "The base branch changed.",
-    "window_expired": "The automatic repair window expired.",
-    "budget_exhausted": "The automatic repair allowance has been spent.",
-    "source_not_completed": "The source request has no successful completion.",
-    "prior_green_missing": "The source request has no verified green CI result.",
-    "evidence_unavailable": "Curie could not verify the current repair evidence.",
-    "failure_not_attributable": "Curie could not attribute a failing check to the pull request.",
-    "no_current_conflict": "The merge conflict could not be confirmed.",
-    "retarget_pending": "The pull request is waiting for a base branch change.",
+    "repair_disabled": f"automatic fixes are turned off. {_LOOK_AT_PULL_REQUEST}",
+    "reason_unavailable": (
+        f"this kind of problem can't be fixed automatically. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "work_item_cancelled": "the run was cancelled. There's nothing you need to do.",
+    "pr_closed": "the pull request is closed. There's nothing you need to do.",
+    "identity_unverified": f"the pull request couldn't be confirmed. {_LOOK_AT_PULL_REQUEST}",
+    "owner_changed": f"the owner of this run changed. {_LOOK_AT_PULL_REQUEST}",
+    "enrollment_fenced": (
+        "the owner's personal plan changed. Please check that plan, then take a look at the pull "
+        "request."
+    ),
+    "superseded": "a newer request takes its place. There's nothing you need to do.",
+    "snapshot_changed": (
+        "the ticket or the pull request changed during the check. There's nothing you need to do "
+        "right now."
+    ),
+    "foreign_head": f"someone else pushed to the pull request. {_LOOK_AT_PULL_REQUEST}",
+    "conflict_authority_mismatch": (
+        f"the merge conflict changed after the fix was planned. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "base_changed": f"the base branch changed. {_LOOK_AT_PULL_REQUEST}",
+    "window_expired": (
+        f"the time for automatic fixes on this pull request is over. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "budget_exhausted": (
+        f"this pull request has used all of its automatic fixes. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "source_not_completed": f"the run before it didn't complete. {_LOOK_AT_PULL_REQUEST}",
+    "prior_green_missing": (
+        f"the checks had not passed before on this pull request. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "evidence_unavailable": (
+        f"the current state of the checks couldn't be confirmed. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "failure_not_attributable": (
+        "it isn't clear that this pull request caused the failing check. "
+        f"{_LOOK_AT_PULL_REQUEST}"
+    ),
+    "no_current_conflict": (
+        "the merge conflict couldn't be confirmed. There's nothing you need to do right now."
+    ),
+    "retarget_pending": (
+        "the pull request is waiting for its base branch to change. There's nothing you need to "
+        "do right now."
+    ),
 }
 
 
 def _maintenance_text(payload: dict[str, Any]) -> str:
     outcome = str(payload.get("outcome"))
     if outcome in {"green", "no_ci"}:
-        head = str(payload.get("head_sha"))
-        if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head):
+        # A public thread's payload names no commit.
+        head = str(payload.get("head_sha") or "")
+        if head and not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head):
             return "The recorded CI result has no valid commit identifier."
+        on = f" on {head[:7]}" if head else ""
         if outcome == "green":
-            return f"CI verified green on {head}."
-        return f"No CI checks applied to {head}. Policy permits completion."
+            return f"The checks passed{on}."
+        return f"There are no checks to wait for{on}."
     if outcome == "admitted":
         if payload.get("reason") == "base_conflict":
-            return "Curie queued a repair for the merge conflict."
-        return "Curie queued a repair for failing CI."
-    return _MAINTENANCE_REFUSALS.get(outcome, "See the work item for the repair outcome.")
+            return (
+                "The pull request conflicts with its base branch. An automatic fix is starting, "
+                "and there's nothing you need to do right now."
+            )
+        return (
+            "Some checks failed. An automatic fix is starting, and there's nothing you need to do "
+            "right now."
+        )
+    reason = _MAINTENANCE_REFUSALS.get(outcome)
+    if reason is None:
+        return "Please see the ticket for the result of the automatic fix."
+    return f"No automatic fix was started, because {reason}"
 
 
 def render_post(kind: str, payload: dict[str, Any]) -> str:
@@ -472,7 +534,6 @@ def _level_words(level: int | None) -> str:
 
 
 def render_decision(
-    run_id: uuid.UUID,
     reference: str,
     required_level: int | None,
     offered_always: bool,
@@ -489,13 +550,13 @@ def render_decision(
         scope = "of unknown scope"
     else:
         level = str(required_level)
-        scope = f"at {DECISION_LEVELS[required_level][0]}"
+        scope = f"at the {DECISION_LEVELS[required_level][0]} level"
     lines = [
-        f"Factory run {run_id} needs one call ({_escaped(reference)}): allow this repair {scope}?"
+        f"This run needs your decision ({_escaped(reference)}): may it make this fix {scope}?"
     ]
     if category:
         lines.append(f"Category: {_escaped(category)}")
-    lines.append("To decide, reply in this thread mentioning this app with:")
+    lines.append("Please mention this app in a reply in this thread, with one of these lines:")
     lines.append(f"allow once {_escaped(reference)} level {level}")
     if offered_always and level != "unknown":
         lines.append(f"always allow {_escaped(reference)} level {level}")
@@ -503,7 +564,7 @@ def render_decision(
 
 
 def render_decision_resolved(
-    run_id: uuid.UUID, reference: str, choice: str | None, required_level: int | None
+    reference: str, choice: str | None, required_level: int | None
 ) -> str:
     """The reply naming how one decision was answered, from its allowlisted fields only."""
 
@@ -513,18 +574,22 @@ def render_decision_resolved(
         outcome = f"allowed once at {_level_words(required_level)}"
     else:
         outcome = "closed"
-    return f"Decision {_escaped(reference)} for factory run {run_id}: {outcome}."
+    return f"Decision {_escaped(reference)}: {outcome}. There's nothing more you need to do."
 
 
 def render_refusal(payload: dict[str, Any]) -> str:
-    """The channel text of one refused trigger label, from its payload only."""
+    """The channel text of one refused trigger label, from its payload only.
+
+    Its sentence has no final punctuation, because the ticket's link follows it.
+    """
 
     sentence = _refusal_sentence(str(payload.get("reason") or ""), payload.get("actor_login"))
     line = (
-        f"Refused: {_escaped(payload.get('repository_path') or '')} "
-        f"#{_escaped(payload.get('issue_id') or '')} · {_escaped(sentence)}"
+        f"This run didn't start: {_escaped(payload.get('repository_path') or '')} "
+        f"issue ticket #{_escaped(payload.get('issue_id') or '')}\n{_escaped(sentence)}"
     )
-    return _with_url(line, payload.get("issue_url"))
+    url = payload.get("issue_url")
+    return _with_url(f"{line}:", url) if url else f"{line}."
 
 
 def delivery_id_for(work_item_id: uuid.UUID, post_key: str) -> str:
@@ -800,9 +865,59 @@ class PostgresFactorySlackStore:
                    AND r.addressed_surface = '{self._question_surface}'
             )
         """
+        # What ended the need for help that request ``q`` of WorkItem ``w`` announced
+        # at ``h.posted_at``, as a `help_over_text` state, or NULL while a person is
+        # still needed. A merge is its lineage's last write
+        # (`mark_publication_lineage_terminal`). An answer given in Slack already got
+        # its own reply there.
+        self._help_over_state = f"""
+            (SELECT CASE
+                WHEN l.status = 'merged' AND {_AFTER_HELP_SQL.format(moment="l.updated_at")}
+                    THEN 'merged'
+                WHEN {_AFTER_HELP_SQL.format(moment="w.cancelled_at")}
+                     AND w.cancelled_at < now() - {_HELP_OVER_RELABEL}
+                     AND w.readmit_request_id IS NULL
+                    THEN 'cancelled'
+                WHEN w.cancelled_at IS NULL AND EXISTS (
+                    SELECT 1 FROM {self._requests} s
+                     WHERE s.work_item_id = w.id AND s.sequence > q.sequence
+                       AND s.status IN ({_LIVE_SQL})
+                       AND {_AFTER_HELP_SQL.format(moment="s.created_at")}
+                       AND (h.kind = 'needs_person' OR NOT EXISTS (
+                           SELECT 1 FROM "{schema}".factory_answer_receipts r
+                            WHERE r.work_item_id = w.id AND r.comment_key LIKE 'slack:%'
+                              AND r.created_at >= h.posted_at))
+                ) THEN CASE h.kind WHEN 'needs_person' THEN 'working'
+                                   ELSE 'answered' END
+                WHEN l.status = 'closed' AND {_AFTER_HELP_SQL.format(moment="l.updated_at")}
+                    THEN 'closed'
+                WHEN h.kind = 'needs_person' AND w.cancelled_at IS NULL
+                     AND l.status = 'open' AND EXISTS (
+                    SELECT 1 FROM "{schema}".factory_ci_observations o
+                     WHERE o.request_id = q.id AND o.status = 'completed'
+                       AND o.lineage_id = l.id AND o.head_sha = l.head_sha
+                       AND {_AFTER_HELP_SQL.format(moment="o.observed_at")}
+                ) THEN 'checks_passed'
+            END
+              FROM (SELECT 1) one
+              LEFT JOIN {self._lineages} l ON l.id = w.publication_lineage_id)
+        """
         self._threads = self._public_threads if public_role else self._origin_threads
         post_table = "factory_slack_public_posts" if public_role else "factory_slack_posts"
         self._posts = f'"{schema}".{post_table}'
+        # The state behind a ``help_over`` row ``p``, from its own help reply ``h``.
+        self._help_over_now = f"""
+            (SELECT {self._help_over_state}
+               FROM {self._posts} h
+               JOIN {self._requests} q
+                 ON q.work_item_id = h.work_item_id
+                AND h.post_key = h.kind || ':' || q.id
+               JOIN {self._work_items} w ON w.id = h.work_item_id
+              WHERE h.work_item_id = p.work_item_id
+                AND h.kind IN ('needs_person', 'needs_answer')
+                AND h.posted_at IS NOT NULL
+                AND p.post_key = '{_HELP_OVER_KEY}' || q.id)
+        """
         self._role_eligible = (
             "true"
             if public_role
@@ -1070,6 +1185,8 @@ class PostgresFactorySlackStore:
                      WHERE p.id = :post AND p.lease_owner = :owner AND p.failed_at IS NULL
                        AND p.posted_at IS NULL AND {self._role_eligible}
                        AND (p.kind <> 'needs_answer' OR {self._question_reply_due})
+                       AND (NOT starts_with(p.post_key, '{_HELP_OVER_KEY}')
+                            OR {self._help_over_now} IS NOT NULL)
                        AND {self._bound_thread} AND {self._post_delivery_enabled})
             """),
                 {"post": work.post_id, "owner": self._lease_owner},
@@ -1111,6 +1228,33 @@ class PostgresFactorySlackStore:
             issue_url=issue_url,
             pull_url=pull_url,
         )
+
+    async def _help_over_text(self, work: FactorySlackWork) -> str:
+        """Why nobody has to help any more, read when the reply is sent."""
+
+        async with self._engine.connect() as connection:
+            row = (
+                await connection.execute(
+                    text(f"""
+                    SELECT {self._help_over_now} AS state, l.pr_url
+                      FROM {self._posts} p
+                      JOIN {self._work_items} w ON w.id = p.work_item_id
+                      LEFT JOIN {self._lineages} l ON l.id = w.publication_lineage_id
+                     WHERE p.id = :post
+                """),
+                    {"post": work.post_id},
+                )
+            ).one()
+        if row.state is None:
+            raise FactorySlackProgressError("the state behind a help over reply changed")
+        pull_url = row.pr_url or ""
+        if self.public_role:
+            pull_url = (
+                (await self._public_links(work.work_item_id))[1]
+                if row.state == HELP_OVER_CHECKS_PASSED
+                else ""
+            )
+        return help_over_text(row.state, pull_url)
 
     async def _render_public_card(
         self, card: FactorySlackCard
@@ -1175,21 +1319,22 @@ class PostgresFactorySlackStore:
                 .first()
             )
         if row is None:
-            return f"A decision for factory run {work.work_item_id} is no longer open."
+            return "A decision in this thread is no longer open. There's nothing you need to do."
         if row["state"] == "binding_removed":
             reference = decision_reference(decision_id, int(row["question_version"]))
-            return f"Decision {reference} closed because its repository binding was removed."
+            return (
+                f"Decision {reference} was closed, because the repository is no longer connected. "
+                "There's nothing you need to do."
+            )
         if work.kind == "decision":
             version = int(key[2].removeprefix("v"))
             return render_decision(
-                work.work_item_id,
                 decision_reference(decision_id, version),
                 row["required_level"],
                 bool(row["offered_always"]),
                 category=None if self.public_role else _str(row["category"]),
             )
         return render_decision_resolved(
-            work.work_item_id,
             decision_reference(decision_id, int(row["question_version"])),
             _str(row["choice"]),
             row["required_level"],
@@ -1200,7 +1345,7 @@ class PostgresFactorySlackStore:
             return await self._decision_text(work)
         if work.kind.startswith("steering_"):
             if work.kind == "steering_queued":
-                return "Guidance queued for the next eligible execution."
+                return "A message is saved. The run will use it in its next part."
             async with self._engine.connect() as connection:
                 detail = (
                     await connection.execute(
@@ -1217,7 +1362,7 @@ class PostgresFactorySlackStore:
                     )
                 ).one()
             if work.kind == "steering_applied":
-                return f"Guidance applied to execution {detail.applied_request_id}."
+                return "The run is now using the saved message."
             if detail.at_source and (
                 not self.public_role
                 or detail.refusal_code
@@ -1237,8 +1382,13 @@ class PostgresFactorySlackStore:
                     "pull_request_branch_mismatch",
                 }
             ):
-                return f"Guidance closed without being applied ({_escaped(detail.refusal_code)})."
-            return "Guidance closed without being applied."
+                return (
+                    "A saved message wasn't used. Please send it again if it's still needed.\n"
+                    f"Outcome: {_escaped(detail.refusal_code)}"
+                )
+            return "A saved message wasn't used. Please send it again if it's still needed."
+        if work.post_key.startswith(_HELP_OVER_KEY):
+            return await self._help_over_text(work)
         if self.public_role and work.kind == "root":
             reference = (
                 await self.issue_reference(work.work_item_id)
@@ -1260,10 +1410,6 @@ class PostgresFactorySlackStore:
                     {"item": work.work_item_id, "event": int(work.post_key.split(":", 1)[1])},
                 )
                 event = result.mappings().one()
-            if event["outcome"] == "green":
-                return "CI checks passed."
-            if event["outcome"] == "no_ci":
-                return "No CI checks applied. Policy permits completion."
             return _maintenance_text(dict(event))
         payload = dict(work.payload)
         if work.kind in {"ready", "needs_person", "needs_answer"}:
@@ -1541,6 +1687,60 @@ class PostgresFactorySlackStore:
                AND NOT {self._question_reply_due}
             """
         )
+        # A help reply still unsent when the next request is live would ask for help
+        # that nobody needs. A leased send is left to finish.
+        discard_stale_help = text(
+            f"""
+            UPDATE {self._posts} p
+               SET failed_at = now(), last_error = 'superseded_by_new_request'
+              FROM {self._requests} q
+             WHERE p.kind = 'needs_person'
+               AND q.work_item_id = p.work_item_id
+               AND p.post_key = 'needs_person:' || q.id
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND EXISTS (
+                   SELECT 1 FROM {self._requests} s
+                    WHERE s.work_item_id = q.work_item_id AND s.sequence > q.sequence
+                      AND s.status IN ({_LIVE_SQL})
+               )
+            """
+        )
+        # One reply once nobody has to help any more, for the thread's latest call
+        # for help only, and only when that one went out.
+        help_over = text(
+            f"""
+            INSERT INTO {self._posts} AS p
+                   (work_item_id, post_key, kind, sequence, rank, ordinal, payload)
+            SELECT t.work_item_id, '{_HELP_OVER_KEY}' || q.id, 'maintenance',
+                   q.sequence, 6, 0, '{{}}'::jsonb
+              FROM ({live_threads}) t
+              JOIN {self._work_items} w ON w.id = t.work_item_id
+              JOIN LATERAL (
+                  SELECT x.*
+                    FROM {self._posts} x
+                   WHERE x.work_item_id = t.work_item_id
+                     AND x.kind IN ('needs_person', 'needs_answer')
+                     AND x.failed_at IS NULL
+                   ORDER BY x.sequence DESC, x.id DESC
+                   LIMIT 1
+              ) h ON h.posted_at IS NOT NULL
+              JOIN {self._requests} q
+                ON q.work_item_id = t.work_item_id AND h.post_key = h.kind || ':' || q.id
+             WHERE {self._help_over_state} IS NOT NULL
+            ON CONFLICT (work_item_id, post_key) DO NOTHING
+            """
+        )
+        discard_stale_help_over = text(
+            f"""
+            UPDATE {self._posts} p
+               SET failed_at = now(), last_error = 'help_needed_again'
+             WHERE starts_with(p.post_key, '{_HELP_OVER_KEY}')
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND {self._help_over_now} IS NULL
+            """
+        )
         # One ready reply per implementation request whose own publication
         # succeeded on the WorkItem's pull request while it is still open; a
         # merged or closed one is not ready for review, and neither is a draft
@@ -1681,6 +1881,9 @@ class PostgresFactorySlackStore:
             await connection.execute(needs_person)
             await connection.execute(needs_answer)
             await connection.execute(discard_stale_questions)
+            await connection.execute(discard_stale_help)
+            await connection.execute(discard_stale_help_over)
+            await connection.execute(help_over)
             await connection.execute(ready, {"unapproved_draft_line": UNAPPROVED_DRAFT_LINE})
             await connection.execute(maintenance)
             await connection.execute(decisions)

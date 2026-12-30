@@ -124,7 +124,7 @@ def test_the_pull_request_outcome_selects_the_pill_of_a_finished_run() -> None:
 
 
 def test_awaiting_answer_keeps_only_the_ask_line_above_the_fold() -> None:
-    ask = "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+    ask = "Questions asked (round 1 of 3). Please answer in a plain comment on this ticket."
     usage = "Usage: 12 turns, 3 minutes."
     evidence = "### Additional run evidence\n\nPlatform verification observations: none."
     result = f"{ask}\n{usage}\n\n{evidence}\n"
@@ -283,7 +283,7 @@ def test_questions_only_status_says_waiting_on_answers() -> None:
         card_url=None,
         pill_label=label,
         phase_view=view,
-        result="Questions asked (round 1 of 3). Answer in a plain comment on this ticket.\n",
+        result="Questions asked (round 1 of 3). Please answer in a plain comment on this ticket.\n",
     )
     assert "Status: WAITING ON ANSWERS" in body
     assert "Status: SUCCEEDED" not in body
@@ -302,10 +302,10 @@ def test_an_answered_questions_result_does_not_ask_for_an_answer() -> None:
         "questions_asked", pr_url=None, question_round=1, waiting_on_answers=False
     )
     assert waiting == (
-        "Questions asked (round 1 of 3). Answer in a plain comment on this ticket.\n"
+        "Questions asked (round 1 of 3). Please answer in a plain comment on this ticket.\n"
     )
     assert answered == "Questions asked (round 1 of 3).\n"
-    assert "Answer in a plain comment" not in answered
+    assert "answer in a plain comment" not in answered
 
 
 def test_github_issue_ask_line_says_comment_on_this_issue() -> None:

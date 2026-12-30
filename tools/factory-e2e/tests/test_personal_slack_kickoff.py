@@ -3834,7 +3834,9 @@ def _progress_observations() -> dict[str, Any]:
     # posted in Slack link markup (observed on a live kickoff thread in a test
     # Slack workspace, 2026-11-16).
     ready = _bot_reply(
-        READY_TS, f"<@{SENDER_USER}> The pull request is ready for you to review:\n<{PULL_URL}>"
+        READY_TS,
+            f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+            f"<{PULL_URL}>"
     )
     return {
         "thread": THREAD,
@@ -4622,7 +4624,9 @@ def test_read_back_matcher_rejects_a_post_in_another_thread(tmp_path: Path) -> N
             "blocks": _finished_card_blocks(),
         },
         reply(
-            READY_TS, f"<@{SENDER_USER}> The pull request is ready for you to review:\n{PULL_URL}"
+            READY_TS,
+            f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+            f"{PULL_URL}"
         ),
     ]
     refusal = reply(REPLY_TS[2], "This run was refused.", sks.ENROLLMENT_INACTIVE)
@@ -4753,14 +4757,15 @@ def _person_first(observed: dict[str, Any]) -> None:
 
 def _ready_without_mention(observed: dict[str, Any]) -> None:
     observed["thread_replies"][1]["text"] = (
-        f"The pull request is ready for you to review:\n{PULL_URL}"
+        f"The pull request is ready. Please review it when you have time:\n{PULL_URL}"
     )
 
 
 def _ready_for_another_pull_request(observed: dict[str, Any]) -> None:
     other = "https://github.com/acme-corp/acme-fixture/pull/9"
     observed["thread_replies"][1]["text"] = (
-        f"<@{SENDER_USER}> The pull request is ready for you to review:\n<{other}>"
+        f"<@{SENDER_USER}> The pull request is ready. Please review it when you have time:\n"
+        f"<{other}>"
     )
 
 
@@ -4924,7 +4929,7 @@ def test_progress_card_thread_dump_is_anonymized_and_printed_by_the_judge(tmp_pa
     )
     assert dump[1]["edited"] is True
     assert dump[2]["text"] == (
-        "<@SENDER> The pull request is ready for you to review:\n"
+        "<@SENDER> The pull request is ready. Please review it when you have time:\n"
         "<https://github.com/example-org/example-repo/pull/8>"
     )
     blocks = dump[1]["blocks"]

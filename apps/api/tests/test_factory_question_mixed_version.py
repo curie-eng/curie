@@ -106,7 +106,7 @@ from apps.api.tests.test_factory_slack_runtime import stack as stack
 NEEDS_HUMAN = "curie-factory:needs-human"
 PR_OPEN = "curie-factory:pr-open"
 RUNNING = "curie-factory:running"
-ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Please answer in a plain comment on this ticket."
 QUESTION_ENDING = {"status": "completed", "terminal_cause": "questions_asked"}
 
 # The settlement hooks #5785 added to the lifecycle. A replica built before

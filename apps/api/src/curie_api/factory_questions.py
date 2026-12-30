@@ -86,7 +86,7 @@ QUESTIONS_LABEL: Final = "curie-factory:questions"
 MARKER_PREFIX: Final = "curie-factory-questions:"
 _GITHUB_REQUESTER = re.compile(r"github:[0-9]+:([A-Za-z0-9][A-Za-z0-9-]{0,38})")
 ANSWER_LINE: Final = (
-    "Answer in a plain comment on this ticket. Anyone who could have started this "
+    "Please answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
 )
 
@@ -956,7 +956,7 @@ async def rows_an_older_replica_settled(
 # status comment says so, since the round takes no answer (#5787).
 QUESTIONS_UNRECORDED_LINE: Final = (
     "This run's questions could not be recorded, so a reply to them does not "
-    "restart this ticket. Add the label again to start a new run.\n"
+    "restart this ticket. Please add the label again to start a new run.\n"
 )
 
 

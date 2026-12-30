@@ -724,7 +724,7 @@ def test_a_threaded_mention_answers_through_the_dispatcher_and_the_worker(
     writer = stack.person()
     answered = stack.steer(writer.slack_user, TEXT, thread_ts=root_ts)
 
-    assert answered.edits[-1].text == "Answer received. The run is starting again."
+    assert answered.edits[-1].text == "Thank you for your answer. The work is starting again."
     (copy,) = stack.github.issue_comments[number]
     assert f"**{writer.login}** answered" in copy["body"] and f"> {TEXT}" in copy["body"]
     (created,) = answered.new_requests

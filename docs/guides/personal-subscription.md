@@ -211,7 +211,7 @@ When the pull request is open, or when the run needs you, the thread also gets
 one short reply that mentions you:
 
 ```text
-@you The pull request is ready for you to review:
+@you The pull request is ready. Please review it when you have time:
 https://github.com/acme-corp/acme-fixture/pull/12
 ```
 

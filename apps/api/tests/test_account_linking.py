@@ -368,7 +368,7 @@ def test_an_unlinked_person_links_and_then_answers_the_factorys_questions(
     assert number not in stack.github.issue_comments
 
     answered = stack.steer(user, text, thread_ts=root_ts)
-    assert answered.edits[-1].text == "Answer received. The run is starting again."
+    assert answered.edits[-1].text == "Thank you for your answer. The work is starting again."
     (copy,) = stack.github.issue_comments[number]
     assert f"**{account.login}** answered" in copy["body"] and f"> {text}" in copy["body"]
     (created,) = answered.new_requests

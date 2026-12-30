@@ -1404,7 +1404,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
     [
         (
             {"outcome": "answer_received"},
-            "Answer received. The run is starting again.",
+            "Thank you for your answer. The work is starting again.",
             True,
         ),
         (

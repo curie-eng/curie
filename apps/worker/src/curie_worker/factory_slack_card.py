@@ -331,10 +331,10 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
             label = f"View issue {subject.issue_label}"
             links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
     elif state == "waiting on answers":
-        where = "Reply on the ticket to continue."
+        where = "Please reply on the ticket to continue."
         if request.answer_here:
             where = f"{where} {_ANSWER_HERE}"
-        body.extend(["", f":question: *Waiting on answers.* {where}"])
+        body.extend(["", f":question: *Waiting for an answer.* {where}"])
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"
@@ -367,8 +367,8 @@ def starting_text(subject: CardSubject) -> str:
 # How to answer in the thread. It says that the reply leaves Slack, since the
 # ticket can have other readers than the channel.
 _ANSWER_HERE: Final = (
-    "You can also answer here: mention this app in a reply with your answer. "
-    "It will be copied to the ticket."
+    "You can also answer here. Please mention this app in a reply with your answer, "
+    "and it will be copied to the ticket."
 )
 
 
@@ -446,8 +446,50 @@ def ready_text(user: str | None, url: str) -> str:
     """The one notify reply for a request whose pull request is open."""
 
     who = mention(user)
-    notice = _ask("The pull request is ready for you to review", url)
+    notice = _ask("The pull request is ready. Please review it when you have time", url)
     return f"{who} {notice}" if who else notice
+
+
+# Why a run that asked for a person needs nobody any more, by its recorded state.
+HELP_OVER_WORKING: Final = "working"
+HELP_OVER_ANSWERED: Final = "answered"
+HELP_OVER_CHECKS_PASSED: Final = "checks_passed"
+HELP_OVER_MERGED: Final = "merged"
+HELP_OVER_CLOSED: Final = "closed"
+HELP_OVER_CANCELLED: Final = "cancelled"
+_NO_LONGER: Final = "This run no longer needs your help."
+_HELP_OVER_TEXT: Final[dict[str, str]] = {
+    HELP_OVER_WORKING: (
+        f"{_NO_LONGER} It's working again, and you'll get a message here when the pull request is "
+        "ready."
+    ),
+    HELP_OVER_ANSWERED: (
+        "The question on this ticket has been answered. The work is continuing, and there's "
+        "nothing you need to do right now."
+    ),
+    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged. Thank you!",
+    HELP_OVER_CLOSED: (f"{_NO_LONGER} The pull request was closed, so there's nothing left to do."),
+    HELP_OVER_CANCELLED: (
+        f"{_NO_LONGER} The ticket was closed or its factory label was removed, so there's nothing "
+        "left to do."
+    ),
+}
+
+
+def help_over_text(state: str, pull_url: str) -> str:
+    """The one reply after a call for help that nobody has to answer any more.
+
+    It mentions no one, because there is nothing to do. ``pull_url`` is empty
+    where the message may not show it.
+    """
+
+    if state == HELP_OVER_CHECKS_PASSED:
+        return _ask(
+            "This run no longer needs your help to continue. The pull request's checks have "
+            "passed. Please review it when you have time",
+            pull_url,
+        )
+    return _HELP_OVER_TEXT[state]
 
 
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
@@ -538,6 +580,12 @@ def render_public_card(
 
 
 __all__ = [
+    "HELP_OVER_ANSWERED",
+    "HELP_OVER_CANCELLED",
+    "HELP_OVER_CHECKS_PASSED",
+    "HELP_OVER_CLOSED",
+    "HELP_OVER_MERGED",
+    "HELP_OVER_WORKING",
     "PUBLIC_STARTING_TEXT",
     "CardRender",
     "CardReport",
@@ -547,6 +595,7 @@ __all__ = [
     "card_reports",
     "card_state",
     "escaped",
+    "help_over_text",
     "inert_title",
     "mention",
     "needs_person_text",

@@ -21,48 +21,48 @@ _CAUSE_TEXT = {
     "model_credit_exhausted": (
         "the model provider refused the request because the account has run "
         "out of credits. This may be temporary while other runs hold part of the "
-        "balance; if it keeps happening, add credits or raise the key's limit. To "
-        "restart, remove the factory label and add it again; the new run starts from "
+        "balance; if it keeps happening, please add credits or raise the key's limit. To "
+        "restart, please remove the factory label and add it again; the new run starts from "
         "the beginning."
     ),
     "model_usage_limited": (
         "the model provider's usage limit for this credential was reached; "
-        "re-add the label after the limit resets."
+        "please add the label again after the limit resets."
     ),
     "model_credential_rejected": (
-        "the model provider rejected the configured API key. Check the model "
+        "the model provider rejected the configured API key. Please check the model "
         "credential, then retry."
     ),
     "model_rate_limited": (
-        "the model provider kept rate limiting the request. Retry later or raise "
+        "the model provider kept rate limiting the request. Please retry later or raise "
         "the provider limit."
     ),
     "model_error": "the model provider returned an error the run could not recover from.",
     "model_unreachable": (
-        "the model provider could not be reached. Check the runner's network path "
+        "the model provider could not be reached. Please check the runner's network path "
         "to the model endpoint, then retry."
     ),
     "budget_exceeded": "the run reached a budget limit before it finished.",
     "runner_timeout": "the run took longer than its time limit.",
     "sandbox_terminated": (
-        "the sandbox terminated before the run finished. Check the Kubernetes "
+        "the sandbox terminated before the run finished. Please check the Kubernetes "
         "reason below, then retry after addressing the sandbox failure."
     ),
     "workspace_error": "the repository workspace could not be prepared for the run.",
     # Resource exhaustion the substrate positively identified (#5427). A clean
     # run retries automatically once the named limit delivered is larger.
     "sandbox_memory_exhausted": (
-        "the runner ran out of memory. Raise the agent's memory limit with "
+        "the runner ran out of memory. Please raise the agent's memory limit with "
         "curie cluster overrides <agent> --runner-resources; the automatic retry "
         "starts once the limit delivered to the sandbox is larger."
     ),
     "sandbox_storage_exhausted": (
-        "the sandbox ran out of ephemeral storage. Raise the agent's ephemeral-storage "
+        "the sandbox ran out of ephemeral storage. Please raise the agent's ephemeral-storage "
         "limit with curie cluster overrides <agent> --runner-resources; the automatic "
         "retry starts once the limit delivered to the sandbox is larger."
     ),
     "sandbox_scratch_exhausted": (
-        "a sandbox scratch volume filled up. Raise that volume's size limit in the "
+        "a sandbox scratch volume filled up. Please raise that volume's size limit in the "
         "chart's agentSandbox.resourceProfiles; the automatic retry starts once the "
         "size delivered to the sandbox is larger."
     ),
@@ -71,40 +71,40 @@ _CAUSE_TEXT = {
         "effects is retried automatically."
     ),
     "history_capacity": (
-        "conversation history capacity exceeded. Raise api.transcriptMaxThreadBytes "
+        "conversation history capacity exceeded. Please raise api.transcriptMaxThreadBytes "
         "(TRANSCRIPT_MAX_THREAD_BYTES); a run with no side effects retries automatically "
-        "once the cap is larger. If work may have happened, inspect the result and retry."
+        "once the cap is larger. If work may have happened, please inspect the result and retry."
     ),
     "runner_escalated": "the run stopped on an error and was handed to a person.",
     "runner_error": "the runner reported an error the run could not recover from.",
     "pull_request_not_adopted": (
         "an earlier pull request on this issue could not be continued. "
-        "A person should close or merge it, then re-add the label."
+        "Please close or merge it, then add the label again."
     ),
     "unclassified": (
         "the run failed and Curie could not name a more specific cause. "
-        "Read the worker log for the provider message, then retry or hand it to a person."
+        "Please read the worker log for the provider message, then retry or hand it to a person."
     ),
     "max_turns": (
-        "the run used its whole turn budget. Raise worker.workItemMaxTurns "
+        "the run used its whole turn budget. Please raise worker.workItemMaxTurns "
         "(CURIE_WORK_ITEM_MAX_TURNS); a run with no side effects retries automatically "
-        "once the budget is larger. If work may have happened, inspect the result and retry."
+        "once the budget is larger. If work may have happened, please inspect the result and retry."
     ),
     "runner_failed": "the run ended without a result.",
     "approval_create_failed": (
         "the publication request was refused, so no pull request was opened. "
-        "Read the details for the reason, fix it, then retry."
+        "Please read the details for the reason, fix it, then retry."
     ),
     "early_stop": "the agent stopped before doing any work on the issue.",
     "no_pull_request": "the run ended without publishing a pull request.",
     # The question ending and its round cap (#5785).
     "questions_asked": (
-        "the run posted its questions on the ticket and ended. Answer in a plain comment on "
+        "the run posted its questions on the ticket and ended. Please answer in a plain comment on "
         "the ticket to start the next attempt."
     ),
     "question_rounds_exhausted": (
         "the ticket's three question rounds are used, so the run could not ask again. "
-        "Make the ticket buildable, then re-add the label."
+        "Please add the missing details to the ticket, then add the label again."
     ),
     "revision_unchanged": (
         "the existing pull request is unchanged because this revision published nothing."
@@ -134,7 +134,7 @@ _CAUSE_TEXT = {
     ),
     "publication_failed": (
         "publishing the pull request failed. A branch or pull request from this run may still "
-        "exist; check the repository before retrying."
+        "exist; please check the repository before retrying."
     ),
     "publication_unrecorded": (
         "the agent tried to publish its change, but no valid publication was recorded. "
@@ -143,7 +143,7 @@ _CAUSE_TEXT = {
     # A policy refusal of the snapshot is terminal and buys no recovery (#5429).
     "publication_refused": (
         "publication policy refused the finished change, so no pull request was opened. "
-        "Read the details for the reason, fix it, then retry."
+        "Please read the details for the reason, fix it, then retry."
     ),
     # Publication recovery from a retained candidate (#5429).
     "publication_recovery_refused": (
@@ -162,19 +162,19 @@ _CAUSE_TEXT = {
     "ci_unverified": (
         "the pull request's CI could not be verified, so the run did not complete. "
         "The Reason line below says why. The pull "
-        "request stays open; check it yourself."
+        "request stays open; please check it yourself."
     ),
     "merge_conflict": (
         "the pull request has merge conflicts with its base branch, so GitHub ran "
-        "no pull request checks. The pull request stays open; resolve the conflicts "
+        "no pull request checks. The pull request stays open; please resolve the conflicts "
         "to continue."
     ),
     "nightly_dispatch_refused": (
         "GitHub refused the nightly dispatch for this scheduled repair, so the repair "
         "could not be verified and the run did not complete. The factory GitHub App "
-        "most likely lacks Actions: Read and write. Raise that permission in the App "
+        "most likely lacks Actions: Read and write. Please raise that permission in the App "
         "settings, accept it on the installation, then retry. The pull request stays "
-        "open; check it yourself."
+        "open; please check it yourself."
     ),
     "pr_closed": "a person closed the pull request without merging it during the CI wait.",
     "ci_fix_unpublished": (

@@ -101,7 +101,7 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     assert stack.client.portal.call(run)
     assert stack.client.portal.call(run)
     messages = stack.slack.thread_posts(stack.factory_token, root_ts)
-    assert [m.text for m in messages].count("CI checks passed.") == 1
+    assert [m.text for m in messages].count("The checks passed.") == 1
     assert all(private_head not in m.text for m in messages)
     assert _rows("SELECT kind FROM curie.factory_slack_posts") == []
     assert _rows("SELECT DISTINCT payload FROM curie.factory_slack_public_posts") == [
@@ -318,7 +318,7 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     assert "Please answer it there, and the work will continue." in edits[-1].haystack
     assert "see the message below" not in edits[-1].haystack
     # Anyone who is linked can answer here, so the card says how.
-    assert "You can also answer here: mention this app" in edits[-1].haystack
+    assert "You can also answer here. Please mention this app" in edits[-1].haystack
     notices = "SELECT id FROM curie.factory_slack_public_posts WHERE kind = 'needs_answer'"
     assert _rows(notices) == []
 

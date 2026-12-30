@@ -76,7 +76,7 @@ def test_a_questions_only_card_waits_on_answers_and_ticks_only_reported_phases()
     assert rendered.state == "waiting on answers"
     assert rendered.message.header == "Factory run: waiting on answers"
     text = rendered.message.text
-    assert "Waiting on answers" in text
+    assert "Waiting for an answer" in text
     assert "finished" not in rendered.message.header
     assert "Done." not in text
     assert "CI passed" not in text
@@ -93,7 +93,7 @@ def test_a_cancelled_questions_card_is_stopped() -> None:
     assert rendered.state == "stopped"
     assert rendered.message.header == "Factory run: stopped"
     text = rendered.message.text
-    assert "Waiting on answers" not in text
+    assert "Waiting for an answer" not in text
     assert "finished" not in rendered.message.header
     assert "Done." not in text
     assert "CI passed" not in text
@@ -112,7 +112,7 @@ def test_a_published_completion_stays_finished() -> None:
     assert rendered.state == "finished"
     assert rendered.message.header == "Factory run: finished"
     assert "Done." in rendered.message.text
-    assert "Waiting on answers" not in rendered.message.text
+    assert "Waiting for an answer" not in rendered.message.text
 
 
 def test_a_refused_maintenance_card_names_the_failure() -> None:
@@ -232,8 +232,8 @@ def test_an_untrusted_title_is_one_line_with_nothing_live(title: str, shown: str
 
 def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
     here = (
-        "You can also answer here: mention this app in a reply with your answer. "
-        "It will be copied to the ticket."
+        "You can also answer here. Please mention this app in a reply with your answer, "
+        "and it will be copied to the ticket."
     )
     assert question_text(None, _ISSUE, answer_here=True) == (
         "There's a question for you on this ticket.\n"
@@ -249,7 +249,7 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
     )
     assert waiting.message.text.endswith(f"and the work will continue.\n{here}")
     card = render_card(_subject(), replace(_request(), answer_here=True), now=_NOW)
-    assert f"Reply on the ticket to continue. {here}" in card.message.text
+    assert f"reply on the ticket to continue. {here}" in card.message.text
     assert here not in render_card(_subject(), _request(), now=_NOW).message.text
     # A cancelled run asks nothing any more.
     stopped = render_public_card(

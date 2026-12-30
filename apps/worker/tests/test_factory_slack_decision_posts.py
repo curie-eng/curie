@@ -83,13 +83,13 @@ ADMIN = Actor(id="platform-key", login="platform key")
 
 @pytest.mark.parametrize(
     ("level", "question", "reply"),
-    [(4, "at Autonomous", "4"), (None, "of unknown scope", "unknown")],
+    [(4, "at the Autonomous level", "4"), (None, "of unknown scope", "unknown")],
 )
 def test_decision_prompt_is_terse(level: int | None, question: str, reply: str) -> None:
     run_id = uuid.UUID(int=1)
     body = render_decision(run_id, "D-12345678v1", level, True, category="shared_contract")
     assert body.splitlines()[:2] == [
-        f"Factory run {run_id} needs one call (D-12345678v1): allow this repair {question}?",
+        f"This run needs your decision (D-12345678v1): may it make this fix {question}?",
         "Category: shared_contract",
     ]
     assert f"allow once D-12345678v1 level {reply}" in body
@@ -192,7 +192,7 @@ class Thread:
         return [call.text for call in self.replies() if call.text.startswith(prefix)]
 
     def offers(self) -> list[str]:
-        return self.texts(f"Factory run {self.work_item_id} needs one call (")
+        return self.texts("This run needs your decision (")
 
     def store(self, engine: AsyncEngine, owner: str) -> PostgresFactorySlackStore:
         return PostgresFactorySlackStore(
@@ -450,9 +450,9 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
 
     (offer,) = thread.offers()
     assert offer == (
-        f"Factory run {thread.work_item_id} needs one call ({ref}): "
-        "allow this repair at Autonomous?\n"
-        "To decide, reply in this thread mentioning this app with:\n"
+        f"This run needs your decision ({ref}): "
+        "may it make this fix at the Autonomous level?\n"
+        "Please mention this app in a reply in this thread, with one of these lines:\n"
         f"allow once {ref} level 4\n"
         f"always allow {ref} level 4"
     )
@@ -528,10 +528,10 @@ def test_an_older_worker_neither_delivers_decision_posts_nor_is_held_back_by_the
 
     (offer,) = thread.offers()
     assert offer.startswith(
-        f"Factory run {thread.work_item_id} needs one call ({ref}): "
-        "allow this repair at Autonomous?\n"
+        f"This run needs your decision ({ref}): "
+        "may it make this fix at the Autonomous level?\n"
         "Category: shared_contract\n"
-        "To decide, reply in this thread mentioning this app with:"
+        "Please mention this app in a reply in this thread, with one of these lines:"
     ), offer
     for secret in (REPO, "https://", "evidence-sentinel", PATH):
         assert secret not in offer, (secret, offer)
@@ -550,10 +550,10 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
     thread.deliver()
     offers = thread.offers()
     assert [line.split("\n", 1)[0] for line in offers] == [
-        f"Factory run {thread.work_item_id} needs one call ({first.reference}): "
-        "allow this repair at Autonomous?",
-        f"Factory run {thread.work_item_id} needs one call ({second.reference}): "
-        "allow this repair at Autonomous?",
+        f"This run needs your decision ({first.reference}): "
+        "may it make this fix at the Autonomous level?",
+        f"This run needs your decision ({second.reference}): "
+        "may it make this fix at the Autonomous level?",
     ]
 
     # A third offer is recorded, then answered before any worker sends it.

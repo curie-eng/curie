@@ -118,7 +118,7 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     ready = [
         c
         for c in stack.slack.thread_posts(stack.factory_token, root)
-        if "ready for you to review" in c.text
+        if "review it when you have time" in c.text
     ]
     assert len(ready) == 1
     assert f"<@{requester.slack_user}>" in ready[0].text and url in ready[0].text
@@ -174,7 +174,7 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     assert all(c.params.get("channel") == CHANNEL and marker not in c.haystack for c in messages)
     assert (
         sum(
-            "ready for you to review" in c.text
+            "review it when you have time" in c.text
             for c in messages
             if c.method == "chat.postMessage"
         )

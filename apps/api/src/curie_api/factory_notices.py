@@ -514,7 +514,9 @@ def result_section(
                 "so an answer starts nothing.\n"
             )
         elif waiting_on_answers:
-            text = f"Questions asked{of_rounds}. Answer in a plain comment on this ticket.\n"
+            text = (
+                f"Questions asked{of_rounds}. Please answer in a plain comment on this ticket.\n"
+            )
         else:
             text = f"Questions asked{of_rounds}.\n"
     elif cause == "issue_cancelled" and superseded:
@@ -524,7 +526,7 @@ def result_section(
     elif cause == "issue_cancelled":
         text = (
             "Stopped: this run was cancelled because the factory label was removed "
-            "or the issue was closed. Add the label again to start a new run.\n"
+            "or the issue was closed. Please add the label again to start a new run.\n"
             # tools/factory-e2e reads the cause from this line.
             f"Cause: {cause}\n"
         )
