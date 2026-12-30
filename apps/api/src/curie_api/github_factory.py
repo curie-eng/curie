@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 from curie_internal.factory_cause import PERSONAL_RESUME_RUNTIME_LIVE
 from fastapi import HTTPException
-from sqlalchemy import cast, func, select, text
+from sqlalchemy import Text, cast, func, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -64,7 +64,7 @@ from .forges.hosts import (
     factory_tracker,
 )
 from .forges.identity import issue_lock_keys
-from .forges.ports import CodeHost
+from .forges.ports import CodeHost, Tracker
 from .forges.registry import ForgeRegistry, forges_registry
 from .forges.surfaces import agent_binding, bound_labels, effective_trigger_label
 from .forges.trackers import reply_route
@@ -149,6 +149,21 @@ IGNORED = {
     # Co-worker team admission refusals (ADR 0307).
     *_ADMISSION_REFUSAL_CODES,
 }
+
+
+class AdmissionHeld(FeedbackUnavailable):
+    """A measured environment failure holds this ticket (ADR 0308).
+
+    Nothing was created and the label stays, so the ticket is judged again
+    like any deferred one. Once its transaction has ended, the caller posts
+    the ticket's hold comment with `factory_admission_hold.post_hold`.
+    """
+
+    def __init__(self, tracker: Tracker, issue: TrackerIssueRef, scope_path: str) -> None:
+        super().__init__("admission_held")
+        self.tracker = tracker
+        self.issue = issue
+        self.scope_path = scope_path
 
 
 @dataclass(frozen=True)
@@ -340,6 +355,7 @@ def _facts(selection: Selection, binding: AgentChannel, registry: ForgeRegistry)
         admission_signal=(
             AdmissionSignal("label") if selection.disposition == "admit" else None
         ),
+        hold_on_low_credit=selection.disposition == "admit",
     )
 
 
@@ -668,6 +684,15 @@ async def admit_selection(
                 )
             except ForgeError:
                 raise FeedbackUnavailable("label_refusal_unavailable") from None
+    if isinstance(result, DispatchConflict) and result.code == "env_model_credit":
+        logger.info(
+            "factory admission held reason=%s agent=%s repo=%s issue=%d",
+            result.code,
+            binding.agent_id,
+            selection.repo_full_name,
+            selection.issue_number,
+        )
+        raise AdmissionHeld(verified.tracker, facts.issue, selection.repo_full_name)
     if selection.disposition == "admit" and isinstance(result, DispatchConflict):
         reason: str | None = None
         if result.code == "personal_owner_required":
@@ -900,6 +925,11 @@ COMMENT_UNAVAILABLE = "comment_unavailable"
 # The poll cursor key prefix of an answer comment to read again (#5787): the
 # poll pass, or in webhook mode the work item reconciler, drains it.
 ANSWER_RETRY = "answer-retry:"
+# The poll cursor key prefix of an issue whose hold comment may stand (ADR 0308).
+ADMISSION_HOLD = "admission-hold:"
+# The keys a poll pass never carries in its cursor snapshot: `add_cursor_key`
+# and `drop_cursor_key` change them on the row as it is.
+CURSOR_ROW_KEYS = (ANSWER_RETRY, ADMISSION_HOLD)
 # Rows a comment can answer, or will once the round's tracker write lands.
 _ANSWERABLE = frozenset(
     {factory_questions.POSTING, factory_questions.OUTSTANDING, factory_questions.ANSWERED}
@@ -945,16 +975,38 @@ async def add_answer_retry(
     comment_id: int,
 ) -> None:
     """Keep ``answer-retry:<comment id>`` in the scope's poll cursor, in the
-    caller's transaction (#5787).
+    caller's transaction (#5787)."""
+
+    await add_cursor_key(
+        session,
+        f"{ANSWER_RETRY}{comment_id}",
+        kind=kind,
+        host=host,
+        scope_id=scope_id,
+        scope_path=scope_path,
+    )
+
+
+async def add_cursor_key(
+    session: AsyncSession,
+    key: str,
+    *,
+    kind: str,
+    host: str,
+    scope_id: str,
+    scope_path: str,
+) -> None:
+    """Keep one of `CURSOR_ROW_KEYS` in the scope's poll cursor, in the caller's
+    transaction.
 
     The key is merged into the row as it is now (jsonb ``||``, the row created
     with no since values when absent), never written from a cursor snapshot,
     so a concurrent writer of another key is kept. The poll pass's cursor save
-    never writes or drops these keys; only this and the retry drain's jsonb
-    ``-`` change them.
+    never writes or drops these keys; only this and `drop_cursor_key` change
+    them.
     """
 
-    added = cast({f"{ANSWER_RETRY}{comment_id}": "pending"}, JSONB)
+    added = cast({key: "pending"}, JSONB)
     await session.execute(
         pg_insert(FactoryPollCursor)
         .values(
@@ -974,6 +1026,26 @@ async def add_answer_retry(
                 "etags": FactoryPollCursor.etags.op("||")(added),
                 "updated_at": func.now(),
             },
+        )
+    )
+
+
+async def drop_cursor_key(
+    session: AsyncSession, key: str, *, kind: str, host: str, scope_id: str
+) -> None:
+    """Remove one key from the scope's poll cursor row as it is now (jsonb ``-``),
+    never by rewriting the cursor, so a key added meanwhile is kept."""
+
+    await session.execute(
+        update(FactoryPollCursor)
+        .where(
+            FactoryPollCursor.tracker_kind == kind,
+            FactoryPollCursor.tracker_host == host,
+            FactoryPollCursor.tracker_scope_id == scope_id,
+        )
+        .values(
+            etags=FactoryPollCursor.etags.op("-")(cast(key, Text)),
+            updated_at=func.now(),
         )
     )
 
@@ -1349,6 +1421,10 @@ async def handle_factory_delivery(
     except FeedbackUnavailable as exc:
         settle_review_delivery(audit, "retryable", exc.code)
         await session.commit()
+        if isinstance(exc, AdmissionHeld):
+            from .factory_admission_hold import post_hold
+
+            await post_hold(session, exc)
         raise HTTPException(503, {"code": exc.code}, headers={"Retry-After": "10"}) from None
     except FeedbackIgnored as exc:
         if exc.code == "invalid_delivery":

@@ -2129,7 +2129,17 @@ The worker treats the provider as OpenRouter when the model base URL host is ope
 
 Both halves at or above the minimum record sufficient. A null key limit counts as satisfied on the key half. Either readable half below the minimum records insufficient. A 401 from /key records unknown with reason credential_rejected. A half that cannot be read (a timeout, a 429, a 5xx response, or a 401 or 403 from /credits), when no readable half is below the minimum, records unknown with reason unreadable. The facts answer reports unknown with observation_expired when the row is older than 900 seconds, and unknown with observation_missing when no row exists.
 
-This observation does not admit or refuse a factory run. Admission remains the separate hold described by issue 4451.
+### Tickets held for low model credit
+
+A GitHub ticket labeled while its agent's current fact is insufficient waits instead of starting. The API creates no work item, starts no sandbox and calls no model. The trigger label stays, and one marked comment on the ticket says:
+
+> This ticket is waiting because the model account is low on credit. Please add credits. The run will start by itself after that.
+
+In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself: redeliver the webhook after credit is added. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
+
+Only a current insufficient fact holds a ticket. A missing, expired or unknown fact does not, so a provider that reports no balance is never held, and a held ticket starts if the reading becomes unknown. The hold applies to a labeled GitHub ticket that has no work item yet. It does not stop a run that was already accepted, and it does not apply to a label added again to a ticket that already has a work item, a mention, a Slack kickoff, a scheduled CI repair, another tracker, or an installation that runs on personal model accounts.
+
+The ticket never shows an amount, the provider or the account. The API logs `factory admission held reason=env_model_credit` with the agent, repository and issue each time it holds a ticket.
 
 ### The default factory agent
 
