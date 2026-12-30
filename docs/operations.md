@@ -1702,7 +1702,12 @@ run publishes, it waits on the pull request's checks inside its execution
 deadline; the request completes only when CI is green. A failure resumes the
 same run to fix the code and push to the same pull request, for at most 3
 rounds, then the issue gets `Could not complete:` with the failing checks and
-what each round tried. A failing check or commit status that is also failing
+what each round tried. When a fix turn is dead-lettered before it finishes, for
+example because no sandbox could be admitted, the run reads the checks again. A
+run that is green by then completes. If the checks still fail, the platform
+queues the same fix turn once more, and a second loss ends the run as
+`ci_fix_not_started` instead of waiting for the execution deadline. A fix turn
+that is queued or running is never queued twice. A failing check or commit status that is also failing
 on the commit the pull request's base branch points to is not counted against
 the change: it neither fails the run nor reaches a fix round, and a run that is
 otherwise green completes with the note `Also failing on the base branch, not
@@ -2535,7 +2540,7 @@ Other escalations use that same first line with their own token
 `approval-approvers-unverifiable`, `approval-route-unsupported`, `approval-no-email-approvers`,
 `approval-backend-missing`,
 `publication-unavailable`, or `approval-create-failed`). A failed run whose cause is `runner_escalated`,
-`sandbox_terminated`, `publication_unrecorded`, `unclassified`, `max_turns`, or `ci_failed`
+`sandbox_terminated`, `publication_unrecorded`, `unclassified`, `max_turns`, `ci_failed`, or `ci_fix_not_started`
 still shows as needing a person.
 A history capacity result tells the
 operator to inspect work already done and retry. A model provider that answers

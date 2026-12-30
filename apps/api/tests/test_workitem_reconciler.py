@@ -64,6 +64,7 @@ WIRE_CONVERSATION = "1700000000.000100"
 OBJECTIVE = "Reconcile the admitted work item"
 REQUESTER = "U0REQUEST1"
 RECONCILER_STEPS = (
+    "_release_lost_ci_turns",
     "_settle_publications",
     "_expire_waiting",
     "_release_provider_gates",

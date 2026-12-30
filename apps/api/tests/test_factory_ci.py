@@ -238,6 +238,7 @@ def test_ci_causes_match_the_literal_set_in_workitems() -> None:
     assert factory_ci.CI_CAUSES == frozenset(
         {
             "ci_failed",
+            "ci_fix_not_started",
             "ci_timeout",
             "ci_unverified",
             "merge_conflict",

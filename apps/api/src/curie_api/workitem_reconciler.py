@@ -36,6 +36,7 @@ from curie_api.workitems import lifecycle
 
 from . import (
     factory_ci,
+    factory_ci_lost,
     factory_ci_recovery,
     factory_decision_github,
     factory_label_reconcile,
@@ -62,13 +63,14 @@ logger = logging.getLogger(__name__)
 # Set the round's enqueue marker NX and append the turn atomically, so no crash
 # can leave a marker without its turn.
 _MARK_AND_XADD = """
-if redis.call('SET', KEYS[1], '1', 'NX', 'EX', ARGV[1]) then
+if redis.call('EXISTS', KEYS[1]) == 0 then
   local args = {KEYS[2], '*', ARGV[2], ARGV[3]}
   if ARGV[4] ~= '' and ARGV[5] ~= '' then
     table.insert(args, ARGV[4])
     table.insert(args, ARGV[5])
   end
-  redis.call('XADD', unpack(args))
+  local entry = redis.call('XADD', unpack(args))
+  redis.call('SET', KEYS[1], entry, 'EX', ARGV[1])
   return 1
 end
 return 0
@@ -92,6 +94,12 @@ class WorkItemReconciler:
         # budget goes to the least recently observed due requests first.
         self._ci_observed: dict[uuid.UUID, int] = {}
         self._ci_pass = 0
+        self._lost_ci_turns = factory_ci_lost.LostCiTurns(
+            valkey,
+            stream=self._stream(),
+            group=self._group(),
+            dead_letter_stream=settings.dead_letter_stream_name(),
+        )
         # Monotonic time of the next missed-label listing (#3081).
         self._labels_due = 0.0
         # Monotonic due time per tracker poll and refusal sweep (#4358 plan D2).
@@ -142,8 +150,8 @@ class WorkItemReconciler:
             fields: dict[EncodableT, EncodableT] = {}
             fields.update(carrier)
             if marker is not None:
-                # Set the round's marker NX and append atomically; a marker that is
-                # already set means the turn is already on the stream.
+                # Append and set the round's marker to the entry id atomically; a
+                # marker that is already set means the turn is already on the stream.
                 key, ttl = marker
                 await self._ensure_group()
                 try:
@@ -189,6 +197,8 @@ class WorkItemReconciler:
 
     async def run_once(self) -> None:
         for name, step in (
+            # Before the CI gate, so a released round is read again this pass.
+            ("release_lost_ci_turns", self._release_lost_ci_turns),
             ("settle_publications", self._settle_publications),
             ("expire_waiting", self._expire_waiting),
             # After expiry, so a passed deadline wins over a verified repair, and
@@ -232,6 +242,9 @@ class WorkItemReconciler:
                 self._step_consecutive_failures[name],
                 attributes=attributes,
             )
+
+    async def _release_lost_ci_turns(self) -> None:
+        await self._lost_ci_turns.release()
 
     async def _redispatch_lapsed_acquisitions(self) -> None:
         async with self._sessionmaker() as session:

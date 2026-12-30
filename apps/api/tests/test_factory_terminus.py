@@ -136,6 +136,7 @@ def test_failed_comment_leads_with_a_plain_sentence_not_the_cause_code() -> None
         "nightly_dispatch_refused",
         "pr_closed",
         "ci_fix_unpublished",
+        "ci_fix_not_started",
     ],
 )
 def test_every_terminus_cause_has_its_own_plain_sentence(cause: str) -> None:

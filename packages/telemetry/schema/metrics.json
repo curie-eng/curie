@@ -2602,6 +2602,7 @@
           "curie-api"
         ],
         "step": [
+          "release_lost_ci_turns",
           "settle_publications",
           "expire_waiting",
           "release_provider_gates",
@@ -2622,7 +2623,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 18
+      "cardinality_bound": 19
     },
     "curie.work_item.reconciler.step.consecutive_failures": {
       "type": "gauge",
@@ -2634,6 +2635,7 @@
           "curie-api"
         ],
         "step": [
+          "release_lost_ci_turns",
           "settle_publications",
           "expire_waiting",
           "release_provider_gates",
@@ -2654,7 +2656,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 18
+      "cardinality_bound": 19
     },
     "curie.eval.process": {
       "type": "counter",
