@@ -21,6 +21,7 @@ from ..factory_slack_public import (
     public_issue_reference,
     public_issue_title,
     public_publication,
+    public_questions,
 )
 from ..factory_slack_voice import SlackVoice, VoiceUnavailable
 from ..forges.errors import ForgeError
@@ -181,6 +182,35 @@ async def get_public_issue_title(
     try:
         return await public_issue_title(
             session, work_item_id, settings=get_settings(), client=request.app.state.http_client
+        )
+    except ForgeError:
+        raise HTTPException(
+            503, {"code": "code_host_unavailable"}, headers={"Cache-Control": "no-store"}
+        ) from None
+
+
+@internal_router.get("/issue/{work_item_id}/questions/{request_id}")
+async def get_public_questions(
+    work_item_id: uuid.UUID,
+    request_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+) -> dict[str, str | list[str]]:
+    """The questions ``request_id`` waits on, for a repository verified public now.
+
+    Empty when they may not be shown or no longer wait. A code host that did
+    not answer is 503, so the worker may ask again.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await public_questions(
+            session,
+            work_item_id,
+            request_id,
+            settings=get_settings(),
+            client=request.app.state.http_client,
         )
     except ForgeError:
         raise HTTPException(

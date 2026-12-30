@@ -3722,6 +3722,17 @@ and it cannot mention anyone or add a link. It is set once: a later title
 change on the issue does not change the message. The decision is recorded in
 [ADR 0316](adr/0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md).
 
+The reply that asks a person to answer a run's questions works the same way.
+It is posted without them, and for a publicly accessible repository they are
+then edited in: at most three, each cut at 500 characters,
+with their choices and any recommendation as the run wrote them. The API reads
+them back from the run's comment on the ticket, because Curie stores no question
+text. The reply stays as posted for a private repository, after three failed
+checks, after a worker restart before the edit, when someone edited or deleted
+the comment, and when the question no longer waits for an answer. The proposal
+is recorded in
+[Draft ADR 0323](adr/0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md).
+
 The card, ready notice, pull request and CI links keep their shareability
 checks: a publicly accessible repository can show its pull request and checks
 for the observed head. Outside that root, the app omits issue titles, and it

@@ -14,6 +14,7 @@ from curie_worker.factory_slack_card import (
     question_text,
     render_card,
     render_public_card,
+    with_questions,
 )
 
 _NOW = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -261,3 +262,54 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
         answer_here=True,
     )
     assert here not in stopped.message.text
+
+
+@pytest.mark.parametrize(
+    ("question", "shown"),
+    [
+        (
+            "One?\nT\u034fwo\u2028Thr\U000e0100ee\n \u200b \nFour",
+            "1. One?\n   Two\n   Three\n   Four",
+        ),
+        ("x" * 500, "1. " + "x" * 500),
+        ("x" * 501, "1. " + "x" * 497 + "..."),
+        # The recommendation survives the cut, whether it is a line or a sentence.
+        (
+            "x" * 600 + "\nRecommended: the first.",
+            "1. " + "x" * 473 + "...\n   Recommended: the first.",
+        ),
+        (
+            "x" * 600 + "? My recommendation is B.",
+            "1. " + "x" * 473 + "...\n   My recommendation is B.",
+        ),
+        ("x" * 480 + ". I recommend A.", "1. " + "x" * 480 + ". I recommend A."),
+        (
+            "x" * 480 + ". I recommend A over B.",
+            "1. " + "x" * 475 + "...\n   I recommend A over B.",
+        ),
+        (
+            "x" * 600 + ". We recommend " + "y" * 300,
+            "1. " + "x" * 296 + "...\n   We recommend " + "y" * 184 + "...",
+        ),
+        # The question's own "recommend" is not the recommendation.
+        (
+            "Which do you recommend for " + "x" * 510 + "? I recommend B.",
+            "1. Which do you recommend for " + "x" * 455 + "...\n   I recommend B.",
+        ),
+        # One that starts well before the cut stays in place.
+        ("Recommended: " + "y" * 600, "1. Recommended: " + "y" * 484 + "..."),
+    ],
+)
+def test_a_shown_question_is_bounded(question: str, shown: str) -> None:
+    # Every posted sentence stays, and a missing link is added.
+    for link in ("", _ISSUE):
+        assert with_questions(question_text(None, link), _ISSUE, [question]) == (
+            f"There's a question for you on this ticket.\n\n{shown}\n\n"
+            f"Please answer it there, and the work will continue:\n{_ISSUE}"
+        )
+
+
+def test_questions_past_the_third_are_counted() -> None:
+    four = with_questions(question_text(None, _ISSUE), _ISSUE, ["A?", "B?", "C?", "D?"])
+    assert "3. C?\nThere's 1 more question on the ticket.\n\nPlease" in four
+    assert "D?" not in four

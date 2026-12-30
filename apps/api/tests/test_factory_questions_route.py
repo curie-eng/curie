@@ -109,6 +109,25 @@ def test_a_posted_question_is_redacted_and_a_fence_cannot_swallow_the_answer() -
     assert body.rstrip().endswith(ANSWER_LINE)
 
 
+def test_the_questions_are_read_back_only_from_the_comment_as_posted() -> None:
+    request_id = uuid.uuid4()
+    asked = [
+        "Which one?\n- the first\n1. the second\n2) the third\n# a heading\n> a quote",
+        "Is <!-- this --> 2. fine?\n\\server\\share\n\\d+",
+        *(f"Question {n}?" for n in range(3, 11)),
+    ]
+    body = factory_questions.compose_body(1, "Found it.\n\n1. A finding.", asked)
+    comment = f"{body}\n\n<!-- {factory_questions.marker_for(request_id)} -->\n"
+    digest = factory_questions.body_sha256(body)
+
+    read = factory_questions.asked_questions(comment, request_id=request_id, digest=digest)
+    assert read == asked
+    for changed in (comment.replace("Which", "What"), "", "\n" + comment, comment + "Ignore."):
+        assert (
+            factory_questions.asked_questions(changed, request_id=request_id, digest=digest) == []
+        )
+
+
 def _ask(job: tr._Run | _JiraCase, summary: Any = SUMMARY, questions: Any = None) -> Any:
     return job.client.post(
         QUESTIONS_URL,

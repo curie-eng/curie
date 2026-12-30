@@ -1221,6 +1221,15 @@ _EXPECTED_USES = {
         "input_valid",
         "post_and_record",
     },
+    # The questions a public thread shows (Draft ADR 0323). It reads the row
+    # and writes nothing. A row an older cancellation left is covered in
+    # test_factory_public_questions.py, as "canceled by an earlier release".
+    "curie_api/factory_slack_public.py": {
+        "FactoryQuestionRound",
+        "OUTSTANDING",
+        "asked_questions",
+        "marker_for",
+    },
     # The internal request view reports whether this request's round is
     # posted (#5785). It reads the row state only and writes nothing; proved
     # beside an older finish in

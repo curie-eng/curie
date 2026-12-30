@@ -43,6 +43,14 @@ _TEXT_MAX: Final = 2000
 _NOTE_MAX: Final = 100
 _TITLE_MAX: Final = 200
 _LINK_LABEL_MAX: Final = 75
+# What a thread shows of a question round. A phone shows it without much scrolling.
+_QUESTIONS_SHOWN: Final = 3
+_QUESTION_MAX: Final = 500
+_ADVICE_MAX: Final = 200
+# Where a sentence starts that names the choice the run recommends.
+_RECOMMENDS: Final = re.compile(
+    r"(?:^|(?<=[.?!;] ))(?=[^.?!;\n]*\b[Rr]ecommend)", re.MULTILINE
+)
 _MARKS: Final[dict[str, str]] = {
     "done": ":white_check_mark:",
     "current": ":arrows_counterclockwise:",
@@ -54,15 +62,16 @@ _MARKS: Final[dict[str, str]] = {
 _SLACK_USER: Final = re.compile(r"^[UW][A-Z0-9]{2,}$")
 # Control characters, and the invisible ones that reorder or hide the text around them.
 _HIDDEN: Final = re.compile(
-    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+    r"[\x00-\x1f\x7f-\x9f\u034f\u061c\u115f\u1160\u200b\u200e\u200f\u202a-\u202e"
+    r"\u2060-\u2069\u3164\ufeff\uffa0\U000e0000-\U000e01ef]"
 )
 # What Slack turns into a mention, a channel link or a web link by itself: "@name",
 # "#name", "scheme://" and "name.tld". A "mrkdwn" text object does so unless its
 # ``verbatim`` is true, and the gateway sends the default, false.
 # https://docs.slack.dev/reference/block-kit/composition-objects/text-object
-# The last branch keeps the gateway from reading "**" in a title as Markdown bold,
-# which would rewrite a path such as "**/*.py".
-_AUTO_LINKED: Final = re.compile(r"[@#](?=\w)|:(?=//)|(?<=\w)\.(?=[^\W\d_])|\*(?=\*)")
+# The last two branches keep the gateway from reading "**" as Markdown bold, which
+# would rewrite a path such as "**/*.py", and "```" as the start of a code block.
+_AUTO_LINKED: Final = re.compile(r"[@#](?=\w)|:(?=//)|(?<=\w)\.(?=[^\W\d_])|\*(?=\*)|`(?=``)")
 _ZERO_WIDTH_SPACE: Final = "\u200b"
 _NEEDS_HELP: Final = "This run needs your help to continue."
 _SEE_TICKET: Final = "Please see the ticket for the details and a suggested next step"
@@ -91,11 +100,61 @@ def inert_title(title: str) -> str:
     Slack from adding one by itself.
     """
 
-    # The link break is made before the cut, so the space it adds counts.
-    visible = _HIDDEN.sub("", " ".join(title.split())).replace("](", "] (")
+    return _inert(_visible_line(title), limit=_TITLE_MAX)
+
+
+def _visible_line(value: str) -> str:
+    """``value`` as one line without hidden characters.
+
+    The link break is made here, before any cut, so the space it adds counts.
+    """
+
+    return _HIDDEN.sub("", " ".join(value.split())).replace("](", "] (")
+
+
+def _inert(line: str, *, limit: int = _TEXT_MAX) -> str:
     return _AUTO_LINKED.sub(
-        lambda found: found.group() + _ZERO_WIDTH_SPACE, escaped(visible, limit=_TITLE_MAX)
+        lambda found: found.group() + _ZERO_WIDTH_SPACE, escaped(line, limit=limit)
     )
+
+
+def _shortened(question: str) -> str:
+    """``question`` in at most `_QUESTION_MAX` characters. A recommendation that the
+    cut would lose ends it, on its own line, since it is what a reader needs most."""
+
+    if len(question) <= _QUESTION_MAX:
+        return question
+    cut = _QUESTION_MAX - 3
+    start = max((found.start() for found in _RECOMMENDS.finditer(question)), default=0)
+    advice = question[start:].partition("\n")[0]
+    # Nothing to rescue when it ends before the cut, or when much of it is shown anyway.
+    if start + len(advice) <= cut or start < _QUESTION_MAX - _ADVICE_MAX:
+        return question[:cut].rstrip() + "..."
+    if len(advice) > _ADVICE_MAX:
+        advice = advice[: _ADVICE_MAX - 3].rstrip() + "..."
+    room = min(start, _QUESTION_MAX - len(advice) - 4)
+    return f"{question[:room].rstrip()}...\n{advice}"
+
+
+def _question_list(questions: Sequence[str]) -> str:
+    """The first questions of a round as a numbered list, short enough for a phone.
+
+    They are untrusted text, so each line is inert like `inert_title`. A
+    question keeps its own lines, which may be its choices.
+    """
+
+    lines = []
+    for number, question in enumerate(questions[:_QUESTIONS_SHOWN], start=1):
+        visible = "\n".join(filter(None, map(_visible_line, question.splitlines())))
+        first, *rest = _shortened(visible).split("\n")
+        lines.append(f"{number}. {_inert(first)}")
+        lines.extend(f"   {_inert(line)}" for line in rest)
+    more = len(questions) - _QUESTIONS_SHOWN
+    if more == 1:
+        lines.append("There's 1 more question on the ticket.")
+    elif more > 1:
+        lines.append(f"There are {more} more questions on the ticket.")
+    return "\n".join(lines)
 
 
 def mention(user: str | None) -> str | None:
@@ -372,6 +431,9 @@ _ANSWER_HERE: Final = (
 )
 
 
+_ANSWER_THERE: Final = "Please answer it there, and the work will continue"
+
+
 def _ask(line: str, url: str) -> str:
     """A request, with its link on the next line when the message may show one."""
 
@@ -435,11 +497,22 @@ def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = 
     """
 
     who = mention(user)
-    ask = _ask("Please answer it there, and the work will continue", issue_url)
-    notice = f"There's a question for you on this ticket.\n{ask}"
+    notice = f"There's a question for you on this ticket.\n{_ask(_ANSWER_THERE, issue_url)}"
     if answer_here:
         notice = f"{notice}\n{_ANSWER_HERE}"
     return f"{who} {notice}" if who else notice
+
+
+def with_questions(posted: str, issue_url: str, questions: Sequence[str]) -> str:
+    """A posted `question_text` that also shows the questions.
+
+    Only for a repository the API verified as public. The posted sentences stay
+    as they are; the ticket's link is added when the first message had none.
+    """
+
+    opening, _, ask = posted.partition("\n")
+    ask = ask.replace(f"{_ANSWER_THERE}.", _ask(_ANSWER_THERE, issue_url), 1)
+    return f"{opening}\n\n{_question_list(questions)}\n\n{ask}"
 
 
 def ready_text(user: str | None, url: str) -> str:
@@ -605,4 +678,5 @@ __all__ = [
     "render_card",
     "render_public_card",
     "starting_text",
+    "with_questions",
 ]
