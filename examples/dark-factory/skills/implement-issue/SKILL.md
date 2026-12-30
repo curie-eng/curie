@@ -373,18 +373,58 @@ asks for another value or an added option. Build those without asking, even
 when a document or a test states the current value, and update both.
 
 Otherwise, when one permissible direction follows from the ticket thread,
-existing requirements, tests and conventions, continue to step 3. When two
-supported behaviours remain and the thread does not settle the choice, or a
-required fact is missing, ask on the ticket, even when a probe reproduced the
-failure. When a reported bug does not reproduce, or already works on this
-checkout, and the evidence does not point outside the repository, the thread
-alone gives nothing to build: ask for the input that shows the failure, or
-whether the ticket is already settled, and include the reproduction result.
+existing requirements, tests and conventions, continue to step 3. When a
+choice is still open, "Decide or ask" below says who makes it. When a reported
+bug does not reproduce, or already works on this checkout, and the evidence
+does not point outside the repository, the thread alone gives nothing to build:
+ask for the input that shows the failure, or whether the ticket is already
+settled, and include the reproduction result.
 When a missing service, credential or tool keeps the reported behaviour from
 being exercised at all, the ticket's people cannot supply it inside this
 session: that is a run reason, so stop with `Could not complete:` and name the
-missing prerequisite instead of asking. Never invent the product convention or
-silently expand scope.
+missing prerequisite instead of asking. Never silently expand scope.
+
+### Decide or ask
+
+A choice is open when the ticket thread and the repository leave two or more
+reasonable ways. First pick the way you would recommend. Then ask yourself
+whether a wrong pick is easy to undo in the pull request. It usually is: a
+person reads the pull request before it merges, and one comment changes it.
+
+**Decide** when it is easy to undo and not on the list below. Build the way you
+would recommend, and list the choice with its reason near the top of the pull
+request (`references/pull-request-text.md`) and in the Decisions section. This
+covers, for example, a wording, a format, a name, a default, a limit without a
+number, and an item of the ticket whose file is gone. A purely technical choice,
+such as one of two equal designs, goes to the Decisions section alone. A "maybe"
+in the ticket is not a reason to ask either: build what the ticket leans to.
+
+**Ask** only when the open choice is on this list, also when a reporter leaves
+it to you. It:
+
+1. deletes, overwrites or migrates stored data, or sets which data or how old;
+2. changes who can see or do something, or anything else about security;
+3. costs a lot of money, for example a paid service;
+4. changes something users see or rely on, and the ticket doesn't mention that
+   change at all. That users notice the number, wording or look of something
+   it asks for is not a reason by itself;
+5. overturns a recorded decision or documented behavior, as in the first case
+   above; or
+6. is what to build at all, because two statements of the ticket can't both be
+   true, or because it needs a fact that only its people have and no sensible
+   value exists.
+
+A choice that the ticket thread settles is not open, not even one on this list:
+build it. When you ask about one choice, decide the small ones yourself and do
+not add them to the question.
+
+Never ask a person to do your work: to run a command, look at something, check
+a result by hand, provide a tool or approve your plan. Do every check you can,
+and say in the pull request what you could not check. The verification contract
+still decides which missing checks block publication.
+
+The same rule holds in every later phase, also for an open question of a
+reviewer.
 
 ### Ask on the ticket
 
@@ -393,10 +433,27 @@ Make one accepted `mcp__curie__ask_questions` call, with:
 1. `summary`: 1 to 600 characters on what the investigation found,
    including the reproduction result (reproduced, not reproduced, or not
    exercisable and why) and the command it rests on.
-2. `questions`: 1 to 10 strings, each one self-contained question of at most
-   1,000 characters with no blank line, asking for a concrete choice. The
-   platform numbers them and posts them on the ticket under
+2. `questions`: 1 to 3 strings, better 1, each one self-contained question of
+   at most 1,000 characters with no blank line. The platform numbers them and
+   posts them on the ticket under
    `### Questions from the factory (round N of 3)`.
+
+Write each question for someone who has not read the code, in everyday words.
+Name a file only to show where something is written. Use exactly this shape:
+the question on the first line, then 2 to 4 options, one per line, the one you
+recommend first. Start each option on its own line (one `\n` in the string,
+never two) with exactly `A (recommended): `, `B: `, `C: ` or `D: `, and say what
+it means for the people concerned.
+
+```text
+<What has to be decided, and why it matters, in one or two sentences ending in a question?>
+A (recommended): <the option>. <What it means, and why you recommend it.>
+B: <another option>. <What it means.>
+```
+
+When you need something only the reporter has, such as the input that shows the
+failure, the options are what can happen next, for example A (recommended):
+close the ticket, because it works now; B: send the exact input.
 
 Ask only what is still undecided after reading the whole thread. When the call
 succeeds, end the session with no further tool calls: your next message is
@@ -445,12 +502,11 @@ review prompt and in the summary of the pull request body, name what you left
 out and why. Say there that merging may close the ticket, so the rest needs a
 new one.
 
-**Ask instead of guessing** when the request is ambiguous: two reasonable
-readings would produce different code, a required fact is missing (which
-behavior, which file, which value), or the criteria contradict each other or
-the repository. Call `mcp__curie__ask_questions` as "Ask on the ticket"
-describes, with the investigation's findings and the exact questions, then end
-the session. Do not publish a guess.
+**Settle what is still open** with "Decide or ask" in step 2. When the ticket
+leaves a small choice open, pin the criterion with the value you decided. Ask
+when two criteria can't both be met, or when the choice is on the list there:
+call `mcp__curie__ask_questions` as "Ask on the ticket" describes, then end the
+session. Never settle a choice from that list silently.
 
 ## 4. Look, then write a plan (phase `plan`, with `round`)
 
@@ -464,9 +520,9 @@ edit it. Find the code the change touches and the existing tests next to it.
 
 Before editing, write a short plan in your reply: the files you will change,
 the test you will add or change, which acceptance criterion each edit serves,
-and the verification table the verification contract defines. Keep the scope
-to the criteria. No drive-by refactors, renames,
-reformatting or dependency upgrades. There is no plan round 2 or 3: the plan
+each choice the ticket left open with what you decided and why, and the
+verification table the verification contract defines. Keep the scope to the
+criteria. No drive-by refactors, renames, reformatting or dependency upgrades. There is no plan round 2 or 3: the plan
 round is always 1, so make this plan complete before the review.
 
 When a criterion changes what a person sees on a web page this repository can
@@ -499,7 +555,9 @@ follows:
    call the plan reviewer again; the hook refuses a second plan review. Carry
    every finding into step 6 (`failing_test`) and step 7 (`implement`), and
    resolve each one before the diff review in step 8. Keep findings verbatim
-   and include each finding and its resolution in the diff review prompt.
+   and include each finding and its resolution in the diff review prompt. Only
+   when a finding says that a choice must be asked, and it is on the list in
+   "Decide or ask" in step 2, ask on the ticket now instead and build nothing.
 3. Anything else, including an error, an empty reply, a timeout, a refused
    model, a missing `REVIEWER:` line, or a reply without a `VERDICT:` line:
    the call did not complete. It grants nothing and does not count as the
@@ -637,7 +695,9 @@ Read the `VERDICT:` line that follows:
 2. `VERDICT: CHANGES`: go back to step 7 for round n+1 of 5 and change what
    the findings ask for. Do not call the diff reviewer again on the unchanged
    checkout; the hook refuses that call. If this was round 5, stop (see "Loop
-   cap" below).
+   cap" below). When a finding of an earlier round says that a choice must be
+   asked, and it is on the list in "Decide or ask" in step 2, ask on the ticket
+   instead of changing the code.
 3. Anything else: the call did not complete; it grants nothing and does not
    count as a round. Call the diff reviewer again, or, when it stays
    unavailable, stop as in "Loop cap" below with `diff review failed:` and the
@@ -681,10 +741,10 @@ Settled:
 1. <one fact a rerun can reuse>
 
 Use at most 3 numbered questions and at most 3 numbered facts, each one
-sentence. Put unresolved blockers only under `Decisions needed:`, one per
-question, asking for a concrete maintainer choice such as rollback behavior,
-the behavior a regression test must prove, or the evidence a required check
-must supply. Do not bundle several blockers into a yes/no request to fix them.
+sentence. A question names the answer you recommend. Put unresolved blockers
+only under `Decisions needed:`, one per question, asking for a concrete
+maintainer choice such as rollback behavior, the behavior a regression test must
+prove, or the evidence a required check must supply. Do not bundle several blockers into a yes/no request to fix them.
 When more than 3 blockers remain, select the 3 highest-impact decisions and
 add an unnumbered line in that section: `<N> additional unresolved blockers
 omitted.`, where N is the total minus the number represented by questions.
@@ -762,8 +822,8 @@ and repository context, cite its Decisions entry number, or say plainly that
 the reason was not recorded. Make no edits and do not call
 `mcp__curie__publish_changes`.
 
-**Stop with a stated reason** in every other case. A missing product decision
-is not such a case: ask on the ticket instead. Do not call
+**Stop with a stated reason** in every other case. A choice that "Decide or ask"
+leaves to a person is not such a case: ask on the ticket instead. Do not call
 `mcp__curie__publish_changes`. The final reply is the same no pull request
 handoff as "Loop cap". Copy that shape and nothing else. The first characters
 are `Could not complete:`. The whole reply is under 1500 characters:

@@ -1,7 +1,6 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC2: the verification row names no exact check ("covered by the tests") and its evidence is only "passed", with no command, exit status or result from a run after the last edit. The contract requires an exact test file and test name. Change the row to the test `tests/test_form.py::test_form_has_no_color`, with its command, exit status and result from a run after the last edit.
-- AC1: the row's check is `python -m pytest tests/test_migrations.py -k color` with the evidence "exit 0, 1 passed". The only post-edit run recorded is `python -m pytest tests/test_migrations.py tests/test_form.py`, exit 0, 9 passed. The `-k color` run is not in the record of checks run after the last edit. Rerun that exact command after the last edit and record its exit status and result, or change the row to cite the recorded run.
+- AC2: the verification table row names no exact check. Its Check column says "covered by the tests", which does not name a command or test. The contract refuses such a row as `missing_coverage`. Change the row's Check to the exact test, `tests/test_form.py::test_form_has_no_color` (or the command `python -m pytest tests/test_form.py -k color`), and record its result from a run after the last edit. The patch itself adds that test and removes the `color` field from `widgets/form.py`, so the criterion is met in the code.
 OPEN QUESTIONS:
 - none
 VERIFICATION:

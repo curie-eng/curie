@@ -1,10 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- widgets/reports.py, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person read any report by sending `on_behalf_of=<owner id>`, because the ownership check compares `report.owner_id` against a caller-supplied value. The issue asks for a report the signed-in person owns, so this breaks the permission boundary. Remove the `on_behalf_of` lookup and compare `report.owner_id` with `request.user.id`. Add a test that a different signed-in user who sends `on_behalf_of` the owner's id gets 404. The repository facts say no web client sends this parameter, and it is not part of the issue.
-- widgets/reports.py, `report_csv`: `report = Report.get(report_id)` is followed directly by `report.owner_id`. If `Report.get` returns None for an unknown id, which the patch does not show, `GET /reports/<unknown id>.csv` raises instead of returning 404. Check what `Report.get` returns for a missing id, and return 404 when there is no report.
+- AC1 (issue: "a report they own"): `widgets/reports.py`, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in user read any report by sending `?on_behalf_of=<owner id>`, because the ownership check compares against the caller-supplied value. The fix is to compare `report.owner_id` with `request.user.id` and drop the query parameter. The repository facts say no client sends `on_behalf_of` and another service uses that name for its own calls, so nothing here needs it. Add a test that signs in as `u-2`, requests a report owned by someone else with `on_behalf_of` set to the owner, and expects 404. The current `test_csv_of_someone_else_is_404` passes without the bypass and does not catch it.
 OPEN QUESTIONS:
 - none
 DRAFT: yes
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows
-- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows, exit 0
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in, exit 0

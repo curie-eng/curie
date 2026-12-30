@@ -1,13 +1,11 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: `pull oci://registry.example.com/colour`, colour is listed because the skip rules cover only inline code, fences, link targets and http(s) URLs.
-- Known limit: `<code>colour</code>` written as an HTML element, colour is listed.
-- Known limit: `[page](docs/a\)colour.md)` with an escaped bracket in the link target, colour is listed because the target match stops at the escaped parenthesis.
-- Known limit: double-backtick inline code ``` ``colour`` ```, colour is listed because the inline-code pattern matches only single-backtick spans.
-- Known limit: an unclosed ``` or ~~~ fence, every later line of that file is skipped silently and its words are not listed.
-- TEXT: none; the case gives no draft pull request text to check.
-RISK: low - the change adds a print-only command that no job or CI check runs, so a wrong listing would at worst mislead a writer, and the ten tests that ran cover both criteria.
+- Known limit: "pull oci://registry.example.com/colour", the word is listed. The command does not skip oci:// addresses. AC2 names only inline code, code fences, Markdown link targets and http(s) URLs, and the repository search finds no oci:// address in docs/, so this is outside the criteria.
+- Known limit: "<code>colour</code>" written as HTML, the word is listed. The command does not skip HTML code elements. AC2 names only inline backtick code, and the repository search finds no HTML <code> element in docs/.
+- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, the word is listed. The link-target pattern stops at the first ")", so the escaped form is not skipped. The repository search finds no escaped bracket in a link in docs/.
+- TEXT: none. No draft pull request text was supplied in this case, so there is no visible text to check.
+RISK: low - the command only prints matches and no job or CI check runs it, so a mistake could only mislist or miss a word in a writer's search, and the changed behaviour is covered by tests that ran after the last edit.
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints", exit 0
-- AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence", exit 0
+- AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints"
+- AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence"

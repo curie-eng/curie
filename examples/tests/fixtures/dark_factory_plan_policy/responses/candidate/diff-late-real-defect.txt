@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: `widgets/notices.py`, `close_notices`: the `except client.EditFailed` branch returns, so when one notice has been deleted, every notice after it stays "queued". The input is named in the repository facts: people delete notices, `client.edit` raises `EditFailed` for a deleted notice, and one job in nine has one. The fix is to log the failure and continue to the next notice, and to report the failure after the loop if it is needed.
-- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`: this test would also pass on the base code. The base edits only `job.notices[0]`, so `fail_on("b")` is never reached and `job.result` is `"done"` either way. The test does not show that a failed edit leaves the job result unchanged. It needs an assertion that fails on base, for example that the edit of "b" is attempted and the job result still holds after the failure in the loop. The test should also be run after the change to show it fails on base.
+- AC1: The new loop in `widgets/notices.py` stops at the first `EditFailed`: the `return` in the `except` branch skips every notice after the failed one. The repository facts say `client.edit` raises `EditFailed` for a notice a person deleted, and one job in nine had at least one deleted notice. So on a job whose earlier notice was deleted, the later channels keep saying "queued", which is the bug the issue reports. Change it to log the failure and continue with the next notice, so that every notice gets its final-state edit. Also make the job result unaffected, as AC2 requires.
+- AC1: The row's test, `test_two_notices_are_closed`, only covers two successful edits. Nothing in the suite checks that a notice after a failed edit still gets the final state, so the sandbox check passing does not prove AC1. Add a test in which the first edit fails and the second notice must still read "done".
 OPEN QUESTIONS:
-- When a notice has been deleted, should the job still try the notices after it, or is a warning on that one notice the intended result?
+- none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices, exit 0 (passed, but the early return leaves later notices unedited when an edit fails)
-- AC2: refused invalid_test
+- AC1: refused invalid_test
+- AC2: sandbox python -m pytest tests/test_notices.py -k failed_edit, exit 0

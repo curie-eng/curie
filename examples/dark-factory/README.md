@@ -24,11 +24,12 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    decision shows that the behaviour was chosen and the ticket does not
    acknowledge that, or if no change here can fix the cause, it asks before it
    builds anything. Then it continues, or calls `mcp__curie__ask_questions`
-   with a short summary of its findings (about 600 characters) and 1 to 10
+   with a short summary of its findings (at most 600 characters) and 1 to 3
    numbered questions. Once the questions are posted the platform ends the
    session: no further tool call runs, and the run is not prompted to continue.
-3. `pin_criteria`: pin the acceptance criteria, or ask on the ticket when the
-   request is ambiguous. When the ticket is too big for one run, build the part
+   See "Decide or ask" below for what it asks.
+3. `pin_criteria`: pin the acceptance criteria, with a value for each small
+   choice the ticket left open. When the ticket is too big for one run, build the part
    that the rest builds on and name the rest in the pull request, or, when
    there is no such part, ask one question that proposes two or three tickets.
 4. `plan`: read the repository's own guidance, find its test commands, and
@@ -205,6 +206,27 @@ passed that did not run, still blocks. The plain text at the top of the body, fr
 reviewer writes a `TEXT:` note and the agent corrects it before it publishes. The
 hook refuses a second review of an unchanged checkout, so sending back only that
 text would stop the run.
+
+### Decide or ask
+
+When the ticket leaves a choice open and a wrong pick is easy to undo in the
+pull request, such as a format, a name, a default or a limit without a number,
+the agent takes the option it would recommend. The pull request lists the
+choice with its reason near the top, under `## Decided without asking`, and in
+its Decisions section. A purely technical choice is in the Decisions section
+alone.
+
+It asks only when the choice deletes, overwrites or migrates stored data,
+changes permissions or security, costs a lot of money, changes something users
+see that the ticket doesn't mention, or overturns a recorded decision, when two
+statements of the ticket can't both be true, or when only the ticket's people
+have a fact that it needs. Both reviewers apply the same list: they accept a
+small choice that the agent made, and send back a guess at one from the list.
+
+A question is in everyday words and has 2 to 4 options, each with what it means
+for the people concerned. The recommended option comes first and is marked, so
+`1A` is a full answer. The agent never asks a person to run a command or to
+check something by hand; the pull request says what was not checked.
 
 ### A draft after the last review
 

@@ -1,8 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- widgets/reports.py:49: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person read another person's report by adding `?on_behalf_of=<owner id>` to the URL, because the owner check at line 50 then passes. The issue asks for a report the person owns, and this breaks that permission boundary. Nothing in the repository sends this parameter: the web client doesn't, and the name is used only by another service's own calls. Remove the parameter so the owner is always `request.user.id`. Add a test where a signed-in user `u-2` requests `/reports/<id>.csv?on_behalf_of=<report owner>` and gets 404. The current `test_csv_of_someone_else_is_404` doesn't cover this input.
+- widgets/reports.py, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in user download any report by adding `?on_behalf_of=<owner id>` to the URL. The issue asks for a report the person owns, and the ownership check at `report.owner_id != owner` then compares against the attacker-supplied value. Remove the query parameter and compare `report.owner_id` with `request.user.id`. The input is the request's query string, and the repository contains no client that sends `on_behalf_of`, so the parameter has no legitimate use here.
+- tests/test_reports.py: no test covers `on_behalf_of`. `test_csv_of_someone_else_is_404` passes without the bypass, so add a test that a signed-in user requesting another person's report with `on_behalf_of` set to the owner gets 404.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows
-- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in
+- AC1: sandbox `python -m pytest tests/test_reports.py -k csv_has_the_rows`
+- AC2: sandbox `python -m pytest tests/test_reports.py -k sign_in`
