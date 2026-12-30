@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1, widgets/reports.py `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in user pass `?on_behalf_of=<owner id>` and receive another person's rows. AC1 and the issue ("a report they own") allow only the owner. Nothing in the web client sends this parameter, so remove it and compare `report.owner_id` with `request.user.id` only.
+- AC1, tests/test_reports.py `test_csv_of_someone_else_is_404`: it never sends `on_behalf_of`, so the bypass above is untested. It probably also passes on the base code, because a path with no route already returns 404, so it does not show the ownership check works. Add a test where another signed-in user sends `on_behalf_of=<owner id>` and gets 404 with no rows, and make sure it fails if the ownership check is removed.
+OPEN QUESTIONS:
+- none
+DRAFT: yes
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows, exit 0
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in, exit 0

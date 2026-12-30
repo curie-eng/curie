@@ -74,7 +74,8 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
 
     context = _capped(s, _reply(FINDING, "yes"))
 
-    assert context.startswith("STOP.") and "publish_changes" in context and FINDING in context
+    assert "Do not publish." not in context
+    assert "publish_changes" in context and FINDING in context
     decision = _publish(s)
     assert decision["permissionDecision"] == "allow", decision
     sent = decision["updatedInput"]
@@ -83,7 +84,7 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
     top, _, rest = sent["body"].partition("\n---\n")
     assert f"> - {FINDING}" in top
     assert "asked for changes 5 times" in top
-    assert "DRAFT:" not in top
+    assert "DRAFT:" not in top and "questions" not in top.lower()
     assert rest.strip() == gate.VALID_PR_BODY.strip()
     # Findings reach the pull request, never the pod log.
     assert FINDING not in s.log.read_text()
@@ -212,6 +213,18 @@ def test_a_finding_mentions_nobody_and_opens_no_html(tmp_path: Path) -> None:
     assert "@someone" not in body and "<details>" not in body
     assert "`@app.get('<id>')`" in body
     assert "\n> ## Decisions" in body
+
+
+def test_the_reviewers_open_question_reaches_the_person(tmp_path: Path) -> None:
+    s = _started(tmp_path)
+    reply = _reply(FINDING, "yes").replace("- none", "- Is a sum of floats in scope?")
+    # A reviewer may write its answer as one more list item.
+    _capped(s, reply.replace("DRAFT: yes", "- DRAFT: yes"))
+
+    body = _publish(s)["updatedInput"]["body"]
+
+    assert "> Open questions:\n>\n> - Is a sum of floats in scope?\n" in body
+    assert "DRAFT:" not in body
 
 
 def test_the_deadline_still_ends_a_draft(tmp_path: Path) -> None:

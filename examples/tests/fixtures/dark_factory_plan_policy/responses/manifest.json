@@ -1,5 +1,17 @@
 {
   "responses": {
+    "candidate/diff-last-credential": {
+      "case": "diff-last-credential",
+      "variant": "candidate",
+      "prompt_sha256": "55ded5b531ad6c85bb42a835d87f68b846ac92347c1a45cd593e5d5bdfb01c48",
+      "recorded": "2026-12-30"
+    },
+    "candidate/diff-last-permission": {
+      "case": "diff-last-permission",
+      "variant": "candidate",
+      "prompt_sha256": "9b173478d866f267ccc10b5f4bba2e5d218ffa0c4d200a980d37cf3b77779fc7",
+      "recorded": "2026-12-30"
+    },
     "candidate/diff-late-edge-format": {
       "case": "diff-late-edge-format",
       "variant": "candidate",

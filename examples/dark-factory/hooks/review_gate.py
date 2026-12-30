@@ -564,21 +564,33 @@ NO_PROGRESS = (
     "changes its findings ask for before the next diff review; no round was spent."
 )
 ROUND_CAP_STOP = f"The review_diff loop hit its {DIFF_ROUNDS} round cap without approval."
-DRAFT_PUBLICATION = (
-    "Do not edit the checkout and do not ask for another review. The finished work is not "
-    "lost: publish this exact checkout now, and it opens as a draft pull request that a person "
-    "finishes. This replaces the loop cap ending of the implement-issue skill, and it is the "
-    "one exception to the rule that nothing is published without an approval. So do not reply "
-    "`Could not complete:`.\n\n"
-    "1. Call report_progress with phase `publish`, then mcp__curie__report_run_handoff when it "
-    "is available. A person owns the next step. List every open finding below.\n"
-    "2. Call mcp__curie__publish_changes once, with the title and body that step 9 of the skill "
-    "describes. State only facts: the last diff review returned CHANGES, so give each acceptance "
-    "criterion its true state and never write that review approved the change. Under "
-    "`## Merge risk` write `Not graded.`. The gate puts a notice and the open findings at the "
-    "top of the body, so do not repeat them there.\n"
-    "3. End your turn and say that the draft publication request is pending."
-)
+DRAFT_PUBLICATION = """\
+NEXT STEP: publish this checkout as a draft pull request.
+
+The fifth request for changes used up the reviews of this run. The work is not
+lost: it opens as a DRAFT that says review did not approve it, and a person
+finishes it. This is trusted text of the bundle's review gate, the same gate
+that enforces the approval. It replaces the skill's "Loop cap" ending for this
+run. The skill was written for a platform without this ending; get_issue
+answered `draft_publication: true`, so this one has it. The rule behind the
+skill still holds: nothing that review did not approve can be merged, because a
+draft can't be merged until a person marks it ready.
+
+So `Could not complete:` is the wrong ending here, and the gate accepts
+mcp__curie__publish_changes for exactly this checkout. Do this, in order:
+
+1. Do not edit the checkout, and do not ask for another review.
+2. Call report_progress with phase `publish`, then
+   mcp__curie__report_run_handoff when it is available. A person owns the next
+   step. List every open finding below.
+3. Call mcp__curie__publish_changes once, with the title and the body that step 9
+   of the skill describes, the `## Decisions` section included. State only facts:
+   the last diff review returned CHANGES, so give each acceptance criterion its
+   true state, and never write that review approved the change. Under
+   `## Merge risk` write `Not graded.`. The gate itself puts a notice and the
+   open findings at the top of the body and makes the pull request a draft, so do
+   not repeat them there.
+4. End your turn and say that the draft publication request is pending."""
 DRAFT_CHECKOUT_CHANGED = (
     "The checkout is not the one the last diff review read, or it cannot be read now. Only that "
     "exact checkout can open as a draft. Undo every change made after that review, then call "
@@ -609,7 +621,7 @@ _ADDS_TEST = re.compile(
     r"#\[(?:tokio::)?test\]|#\[cfg\(test\)\]|\bdef test_\w+\(|\bfunc Test\w+\("
     r"|@Test\b|\b(?:it|test|describe)\(['\"]"
 )
-_DRAFT_LINE = re.compile(r"^[\s*`]*DRAFT:[\s*`]*(yes|no)\b", re.IGNORECASE)
+_DRAFT_LINE = re.compile(r"^[-\s*`]*DRAFT:[\s*`]*(yes|no)\b", re.IGNORECASE)
 # A code span, which stays as it is, or a character that Markdown would act on.
 _LIVE_TEXT = re.compile(r"`[^`]*`|@(?=\w)|<")
 _VERIFICATION_HEAD = re.compile(r"^\s*VERIFICATION:\s*$")
@@ -1323,6 +1335,9 @@ def _inert(line: str) -> str:
 def draft_notice(state: dict[str, Any]) -> str:
     """What a person reads first on a draft that review did not approve."""
     findings = (state.get("findings") or {}).get("text") or NO_FINDINGS
+    findings, asked, questions = findings.partition("\nOPEN QUESTIONS:\n")
+    if asked and questions.strip().lower() not in ("- none", "none", ""):
+        findings += f"\n\nOpen questions:\n\n{questions}"
     quoted = "\n".join(f"> {_inert(line)}".rstrip() for line in findings.split("\n"))
     return (
         f"{UNAPPROVED_DRAFT_LINE}\n\n"
@@ -1609,9 +1624,7 @@ def _with_findings(reason: str, state: dict[str, Any]) -> str:
 
 def _stop_text(reason: str, state: dict[str, Any]) -> str:
     if state.get("draft") and reason == ROUND_CAP_STOP:
-        return (
-            f"STOP. {reason} {DRAFT_PUBLICATION}\n\n{_findings_block(state) or NO_FINDINGS}"
-        )
+        return f"{DRAFT_PUBLICATION}\n\n{_findings_block(state) or NO_FINDINGS}"
     return (
         f"STOP. {reason} Do not publish. Your entire final reply must be under "
         "1500 characters, beginning with `Could not complete:` and one sentence "
