@@ -141,7 +141,7 @@ def test_connect_plan_private_kickoff_settles_placeholder(
     assert post.params["user"] == user and post.token == stack.factory_token
     assert post.params["thread_ts"] == attempt.delivery.message_ts
     assert f"Code: {code}" not in post.text
-    assert "Connect your Claude plan" in post.haystack if oidc else "operator" in post.text
+    assert "Connect your Claude plan" in post.haystack if oidc else "administrator" in post.text
     blocks = post.params.get("blocks", [])
     if isinstance(blocks, str):
         blocks = json.loads(blocks)
@@ -161,7 +161,9 @@ def test_connect_plan_private_kickoff_settles_placeholder(
     if oidc:
         assert buttons[0]["text"]["text"] == "Connect your Claude plan"
         assert buttons[0]["url"] == attempt.answer["plan_url" if linked else "connect_url"]
-    public = "Not started. I sent you a private message about what to do next."
+    public = (
+        "This run didn't start. Please see the private message in this thread for the next step."
+    )
     assert [c.text for c in attempt.edits] == [public]
     assert attempt.posts == []
     assert all(code not in c.haystack for c in attempt.edits)
@@ -1409,7 +1411,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
         ),
         (
             {"outcome": "answer_received", "replayed": True},
-            "This answer was already received. Nothing new was started.",
+            "This answer was already received, so there's nothing more you need to do.",
             True,
         ),
         (

@@ -86,8 +86,7 @@ ADMIN = Actor(id="platform-key", login="platform key")
     [(4, "at the Autonomous level", "4"), (None, "of unknown scope", "unknown")],
 )
 def test_decision_prompt_is_terse(level: int | None, question: str, reply: str) -> None:
-    run_id = uuid.UUID(int=1)
-    body = render_decision(run_id, "D-12345678v1", level, True, category="shared_contract")
+    body = render_decision("D-12345678v1", level, True, category="shared_contract")
     assert body.splitlines()[:2] == [
         f"This run needs your decision (D-12345678v1): may it make this fix {question}?",
         "Category: shared_contract",
@@ -463,8 +462,8 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
 
     (resolved,) = thread.texts("Decision ")
     assert resolved == (
-        f"Decision {ref} for factory run {thread.work_item_id}: "
-        "allowed once at level 4 (Autonomous)."
+        f"Decision {ref}: "
+        "allowed once at level 4 (Autonomous). There's nothing more you need to do."
     )
     _never_public(resolved)
     decision_posts = [row for row in thread.posts() if row["kind"].startswith("decision")]
@@ -571,6 +570,6 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
     )
     assert thread.offers() == offers
     assert thread.texts("Decision ") == [
-        f"Decision {third.reference} for factory run {thread.work_item_id}: "
-        "allowed once at level 4 (Autonomous)."
+        f"Decision {third.reference}: "
+        "allowed once at level 4 (Autonomous). There's nothing more you need to do."
     ]

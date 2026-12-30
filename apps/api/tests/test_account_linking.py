@@ -457,7 +457,7 @@ def test_turning_linking_off_stops_new_and_open_links(
     refused, private = _ask(stack, late, run)
     _api_refused(refused, "sender_unverified")
     assert private is None
-    assert "Your Slack account is not verified for this workspace." in refused.edits[-1].text
+    assert "Your Slack account couldn't be verified for this workspace." in refused.edits[-1].text
     # A person linked before stays recognized.
     accepted, _ = _ask(stack, linked, run)
     assert accepted.reply is not None and accepted.reply["outcome"] == "admitted"

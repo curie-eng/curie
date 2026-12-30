@@ -728,7 +728,7 @@ def test_a_threaded_mention_decides_through_the_dispatcher_and_the_worker(
     # In another run's thread: refused, acknowledged, and that run is not steered.
     wrong = stack.steer(writer.slack_user, _reply("once", ref, "4"), thread_ts=other.root_ts)
     _acknowledged(
-        wrong, "decision_not_found", f"No decision {ref} is waiting in this run's thread."
+        wrong, "decision_not_found", f"No decision {ref} is waiting in this thread."
     )
     assert wrong.new_requests == []
 
