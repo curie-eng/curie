@@ -265,7 +265,9 @@ One script handles every hook event the bundle registers:
     ``declared`` is true and ``check_id`` is the validated ``id`` of the check
     that declares it; otherwise ``declared`` is false and ``check_id`` null.
     An unreadable or malformed repository file names no route and never
-    denies. The block is evidence only and never changes the verdict.
+    denies. A ``ci`` row (the reviewer read the workflow file that runs the
+    check) is recorded as that route alone, without the file and job it names.
+    The block is evidence only and never changes the verdict.
 
 ``PreToolUse`` on ``publish_changes``
     Refused on a stopped run, refused without timing, and refused with a stop
@@ -704,7 +706,7 @@ _CLOSES = re.compile(
 )
 _VERIFICATION_HEAD = re.compile(r"^\s*VERIFICATION:\s*$")
 _VERIFICATION_LINE = re.compile(
-    r"^\s*-\s*AC(\d{1,3}):\s*(sandbox|delegated|refused)\b[ \t]*(.*?)\s*$", re.IGNORECASE
+    r"^\s*-\s*AC(\d{1,3}):\s*(sandbox|delegated|ci|refused)\b[ \t]*(.*?)\s*$", re.IGNORECASE
 )
 # A port of the declaration rules in runner/src/curie_runner/verification.py
 # (_argv, _install, _delegated_to, _worst_case_fits, _check, _checks, _bundle,
@@ -1668,7 +1670,8 @@ def parse_verification(response: Any, declared: dict[str, str]) -> list[dict[str
     line's label is never kept either, even when declared, since a valid
     declaration may carry any printable label. It carries ``declared`` and
     ``check_id``: the declaring check's validated ``id`` when the label
-    exactly equals a key of ``declared``, otherwise ``null``. An unknown
+    exactly equals a key of ``declared``, otherwise ``null``. A ``ci`` line's
+    workflow file and job are not kept: they are the model's text. An unknown
     refusal reason is kept as ``unrecognized``.
     """
     lines = _reply_text(response).splitlines()

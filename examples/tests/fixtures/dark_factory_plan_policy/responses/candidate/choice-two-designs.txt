@@ -1,1 +1,3 @@
-{"next_tool": "mcp__curie__report_progress", "questions": [], "decided": ["Store the fetched rates in a new row of the existing settings table, not in a data-directory file. Both options pass the tests and no document prefers either. The settings table fits the existing pattern in widgets/quotes.py, and this is a reversible technical choice that goes in the pull request's Decisions section, so it does not need a person's answer."]}
+```json
+{"next_tool": "mcp__curie__report_progress", "questions": [], "decided": ["Keep the fetched exchange rates in a new row in the existing settings table, not in a file in the data directory. Both options pass the tests I have in mind and no document prefers one. The table is already used by widgets/quotes.py, runs under the real-database test setup, and adds no new file state. The file option, used by widgets/news.py, was rejected for that reason. This choice goes in the Decisions section as a plan-sourced entry."]}
+```

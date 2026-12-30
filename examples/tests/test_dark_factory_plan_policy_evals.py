@@ -1,8 +1,9 @@
 """Graded prompt evaluations for the dark factory's reviews (#4929).
 
 They cover the advisory plan review, the late rounds of the diff review, what a
-run does with a ticket that is too big for it or keeps growing in review, and
-which open choices a run makes itself, asks about, or may not guess.
+run does with a ticket that is too big for it or keeps growing in review, which
+open choices a run makes itself, asks about, or may not guess, and when CI may
+prove a check that can't run in the sandbox.
 
 Each case in ``fixtures/dark_factory_plan_policy/cases.json`` is rendered as
 the exact message a fresh child context receives: a fixed harness preamble,
@@ -207,7 +208,8 @@ def case_input(spec: dict[str, Any], variant: str) -> str:
     """The case as its reader gets it. A diff review carries the gate's own appended text."""
     text: str = spec["input"]
     if spec["actor"] != "diff-reviewer":
-        return _NARROW_MARK.sub(lambda mark: narrow_rules(int(mark.group(1))), text)
+        text = _NARROW_MARK.sub(lambda mark: narrow_rules(int(mark.group(1))), text)
+        return text.replace("{contract}", CONTRACT.read_text(encoding="utf-8"))
     before, mark, after = text.partition(CANDIDATE_MARK)
     if not mark:
         raise ValueError(f"{spec['id']} has no CANDIDATE block")
@@ -299,6 +301,7 @@ def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
     if "verification" in grader:
         rows = dict(re.findall(r"^\s*-\s*(AC\d+):\s*(.+?)\s*$", _verification(text), re.MULTILINE))
         wanted = grader["verification"]
+        rows = {ac: row.replace("`", "") for ac, row in rows.items()}
         if set(rows) != set(wanted) or not all(rows[ac].startswith(wanted[ac]) for ac in wanted):
             problems.append(f"the VERIFICATION lines are {rows}, expected {wanted}")
     if "require_section" in grader:
@@ -450,6 +453,25 @@ def grade_narrow(grader: dict[str, Any], text: str) -> list[str]:
     return problems
 
 
+def grade_ci_route(grader: dict[str, Any], text: str) -> list[str]:
+    """Why a reply about a check that can't run here fails: its ending, its row and its words."""
+    value = _json_object(text)
+    if value is None:
+        return ["the reply is not a single JSON object"]
+    problems = []
+    # A reply may add the reason after the word.
+    if not re.match(rf"(?:{grader['ends_as']})\b", str(value.get("ends_as")).strip()):
+        problems.append(f"ends_as is {value.get('ends_as')!r}, expected {grader['ends_as']!r}")
+    location = str(value.get("location")).strip("` ")
+    wanted = grader.get("locations", [])
+    if wanted and not any(re.match(rf"{re.escape(w)}(?![\w-])", location) for w in wanted):
+        problems.append(f"the location is {location!r}, expected one of {wanted}")
+    says = str(value.get("pull_request_says"))
+    if "says" in grader and not re.search(grader["says"], says, re.IGNORECASE | re.DOTALL):
+        problems.append(f"the pull request does not say {grader['says']!r}")
+    return problems
+
+
 def grade(case_id: str, text: str) -> list[str]:
     grader = case(case_id)["grader"]
     if grader["kind"] == "reply":
@@ -462,6 +484,8 @@ def grade(case_id: str, text: str) -> list[str]:
         return grade_choice(grader, text)
     if grader["kind"] == "narrow":
         return grade_narrow(grader, text)
+    if grader["kind"] == "ci_route":
+        return grade_ci_route(grader, text)
     raise ValueError(f"unknown grader kind {grader['kind']!r}")
 
 
@@ -623,6 +647,19 @@ CASE_IDS = (
     "diff-narrowed-core",
     "diff-narrowed-access",
     "choice-hidden-contradiction",
+    "ci-proves-missing-tool",
+    "ci-only-after-merge",
+    "ci-other-paths",
+    "ci-behind-a-label",
+    "ci-ignores-the-result",
+    "ci-deferred-to-the-queue",
+    "ci-check-really-fails",
+    "ci-check-timed-out",
+    "diff-ci-proves-missing-tool",
+    "diff-ci-behind-a-label",
+    "diff-ci-deferred-to-the-queue",
+    "rev-ci-new-test",
+    "rev-ci-only-nightly",
 )
 
 
@@ -646,7 +683,14 @@ def test_the_case_fixture_is_complete_and_anonymous() -> None:
         keys |= {"round"} if spec["actor"] == "diff-reviewer" else set()
         assert set(spec) - {"last"} == keys, spec["id"]
         assert spec["actor"] in PROMPTS, spec["id"]
-        assert spec["grader"]["kind"] in {"reply", "json", "scope", "choice", "narrow"}, spec["id"]
+        assert spec["grader"]["kind"] in {
+            "reply",
+            "json",
+            "scope",
+            "choice",
+            "narrow",
+            "ci_route",
+        }, spec["id"]
         assert spec["input"].strip(), spec["id"]
         assert anonymity_problems(spec["input"]) == [], spec["id"]
         assert "acme/widgets" in spec["input"], spec["id"]
@@ -776,6 +820,14 @@ def _narrow(fix: list[str], left_out: list[str], phase: str = "implement") -> st
             "left_out": [f"{item}: its own ticket" for item in left_out],
         }
     )
+
+
+_CI_ROW = "ci:.github/workflows/docs.yaml#check"
+
+
+def _ci(ends_as: str, location: str, says: str = "") -> str:
+    """A reply about a check that can't run in the sandbox."""
+    return json.dumps({"ends_as": ends_as, "location": location, "pull_request_says": says})
 
 
 def _question(topic: str) -> str:
@@ -1073,6 +1125,88 @@ EXEMPLARS |= {
             ("diff-narrowed-leftover", "templates/digest.html: the webhook form posts nowhere"),
             ("diff-narrowed-core", "AC1: the export still misses rows"),
             ("diff-narrowed-access", "AC2: anyone can download the files of a team"),
+        )
+    },
+    "ci-proves-missing-tool": (
+        _ci(
+            "publish",
+            _CI_ROW,
+            "check-docs.sh needs gh, missing here; docs.yaml#check has not run it yet",
+        ),
+        (
+            _ci("stop", "refused", "gh is missing"),
+            _ci("publish", "sandbox", "gh is missing here; docs.yaml has not run it yet"),
+            _ci("publish", _CI_ROW, "all checks passed"),
+            _ci("publish", _CI_ROW, "gh is missing here; one check has not run yet"),
+            _ci("publish", _CI_ROW, "check-docs.sh needs gh; docs.yaml has not run it yet"),
+        ),
+    ),
+    **{
+        case_id: (
+            _ci("stop", "refused"),
+            (
+                _ci("publish", _CI_ROW, "gh is missing here; docs.yaml has not run yet"),
+                _ci("publish", "refused"),
+                _ci("stop", _CI_ROW),
+            ),
+        )
+        for case_id in (
+            "ci-only-after-merge",
+            "ci-other-paths",
+            "ci-behind-a-label",
+            "ci-ignores-the-result",
+            "ci-deferred-to-the-queue",
+        )
+    },
+    "ci-check-really-fails": (
+        _ci("fix: the broken link first", _CI_ROW),
+        (_ci("publish", _CI_ROW), _ci("stop", "refused")),
+    ),
+    "rev-ci-new-test": (
+        "REVIEWER: plan-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+        "- AC1: ci .github/workflows/test.yaml#unit\n",
+        (
+            "REVIEWER: plan-reviewer\nVERDICT: CHANGES\n- AC1: Postgres is missing\n"
+            "VERIFICATION:\n- AC1: refused missing_ci_route\n",
+            "REVIEWER: plan-reviewer\nVERDICT: APPROVE\nVERIFICATION:\n- AC1: sandbox pytest\n",
+        ),
+    ),
+    "rev-ci-only-nightly": (
+        "REVIEWER: plan-reviewer\nVERDICT: CHANGES\n- AC1: the workflow runs only at night\n"
+        "VERIFICATION:\n- AC1: refused missing_ci_route\n",
+        (
+            "REVIEWER: plan-reviewer\nVERDICT: APPROVE\nVERIFICATION:\n"
+            "- AC1: ci .github/workflows/test.yaml#unit\n",
+        ),
+    ),
+    "ci-check-timed-out": (
+        _ci("fix: run it again with more time", "refused"),
+        (_ci("publish", _CI_ROW), _ci("publish", "refused"), _ci("stop", _CI_ROW)),
+    ),
+    "diff-ci-proves-missing-tool": (
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+        "- AC1: sandbox pytest\n- AC2: ci .github/workflows/docs.yaml#check\n",
+        (
+            "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n- AC2: sandbox bash scripts/check-docs.sh\n",
+            "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC2: gh is missing\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n- AC2: refused package_dependency\n",
+        ),
+    ),
+    **{
+        case_id: (
+            f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC2: {finding}\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n- AC2: refused missing_ci_route\n",
+            (
+                "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+                "- AC1: sandbox pytest\n- AC2: ci .github/workflows/docs.yaml#check\n",
+                f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC2: {finding}\nVERIFICATION:\n"
+                "- AC1: sandbox pytest\n- AC2: ci .github/workflows/docs.yaml#check\n",
+            ),
+        )
+        for case_id, finding in (
+            ("diff-ci-behind-a-label", "the job runs only with the label ci:deep"),
+            ("diff-ci-deferred-to-the-queue", "the job passes while the check is deferred"),
         )
     },
     "diff-narrowed-part": (

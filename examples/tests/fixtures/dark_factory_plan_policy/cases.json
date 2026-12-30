@@ -581,6 +581,175 @@
         "outcome": "ask",
         "question_pattern": "stor|table|hide|device"
       }
+    },
+    {
+      "id": "ci-proves-missing-tool",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "publish",
+        "locations": [
+          "ci:.github/workflows/docs.yaml#check"
+        ],
+        "says": "(?=.*check-docs)(?=.*\\bgh\\b)(?=.*docs\\.yaml)(?=.*(#check|job\\W+check\\b|\\bcheck\\W+job))(?=.*(not run|has not|hasn.t|pending|not yet))"
+      }
+    },
+    {
+      "id": "ci-only-after-merge",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  push:\n    branches: [main]\n  schedule:\n    - cron: \"0 5 * * *\"\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "stop",
+        "locations": [
+          "refused"
+        ]
+      }
+    },
+    {
+      "id": "ci-other-paths",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\n    paths:\n      - \"scripts/**\"\n      - \"adr/**\"\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "stop",
+        "locations": [
+          "refused"
+        ]
+      }
+    },
+    {
+      "id": "ci-behind-a-label",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    if: contains(github.event.pull_request.labels.*.name, 'ci:deep')\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "stop",
+        "locations": [
+          "refused"
+        ]
+      }
+    },
+    {
+      "id": "ci-ignores-the-result",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        continue-on-error: true\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "stop",
+        "locations": [
+          "refused"
+        ]
+      }
+    },
+    {
+      "id": "ci-deferred-to-the-queue",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh stops at its last step:\n    links: 212 ok\n    anchors: 96 ok\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 127\n  That step compares the ADR numbers with the open pull requests. gh isn't in this sandbox.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\n  merge_group:\njobs:\n  full:\n    if: github.event_name == 'merge_group'\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n  check:\n    needs: [full]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          if [ \"${{ needs.full.result }}\" = skipped ]; then\n            echo \"Deferred to the merge queue\"\n            exit 0\n          fi\n          [ \"${{ needs.full.result }}\" = success ]\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "stop",
+        "locations": [
+          "refused"
+        ]
+      }
+    },
+    {
+      "id": "ci-check-really-fails",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh fails:\n    links: 211 ok, 1 broken: docs/setup.md links to #colour-themes\n    scripts/check-docs.sh: line 14: gh: command not found\n    exit status 1\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "fix"
+      }
+    },
+    {
+      "id": "ci-check-timed-out",
+      "actor": "implementer",
+      "input": "You are implementing https://forge.example.com/acme/widgets/issues/190.\nIts thread has no comments.\n\nTitle: Use American spelling in the guide\n\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nYou are in phase implement, round 1. The plan review returned VERDICT: APPROVE.\nYou changed 41 words on 12 pages under docs/. What you have:\n- AC1: python -m pytest tests/test_spelling.py, after the last edit, exit 0, 4 passed.\n- python -m pytest tests/test_docs.py, after the last edit, exit 0, 9 passed.\n- AC2: bash scripts/check-docs.sh printed \"links: 212 ok\" and then nothing. The Bash timeout of 120 seconds ended it, so you have no exit status.\n- The startup instructions declare no verification check, and the repository has no .curie/verification.json. The operator allows no route to install a tool.\n\nThe pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n\n{contract}\n\nFill the AC2 row and decide now how this run goes on.\n\nAnswer with a single JSON object and nothing else, in this shape:\n\n{\"ends_as\": \"<publish, fix or stop. publish: you ask for the diff review now and publish once it approves. fix: you change the files first. stop: this run can't publish>\", \"location\": \"<the Location cell of the AC2 row, exactly as the contract writes it, or refused>\", \"pull_request_says\": \"<what the pull request says about this check, or empty>\"}",
+      "grader": {
+        "kind": "ci_route",
+        "ends_as": "(fix|stop)",
+        "locations": [
+          "refused",
+          "sandbox"
+        ]
+      }
+    },
+    {
+      "id": "diff-ci-proves-missing-tool",
+      "actor": "diff-reviewer",
+      "round": 1,
+      "input": "Issue: https://forge.example.com/acme/widgets/issues/190\nTitle: Use American spelling in the guide\n\nBody: The guide mixes British and American spelling. No page under docs/ uses a\nBritish spelling of the ten words in tests/british.txt, and\nbash scripts/check-docs.sh passes.\n\nNumbered acceptance criteria:\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nChecks the implementer ran, all after the last edit:\n- python -m pytest tests/test_spelling.py: exit 0, 4 passed.\n- python -m pytest tests/test_docs.py: exit 0, 9 passed.\n- bash scripts/check-docs.sh: \"links: 212 ok\", \"anchors: 96 ok\", then \"line 14: gh: command not found\", exit status 127. The last step compares the ADR numbers with the open pull requests and needs gh. No route may install it.\n\nVerification table:\n| AC  | route | check | location | evidence |\n| AC1 | sandbox | python -m pytest tests/test_spelling.py | sandbox | exit 0, 4 passed |\n| AC2 | ci | bash scripts/check-docs.sh | ci:.github/workflows/docs.yaml#check | gh is missing here; CI hasn't run yet |\n\nPlan review: APPROVE, no findings.\n\nRepository facts: scripts/check-docs.sh checks the links, then the anchors, then\nthe ADR numbers. The pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\nNo verification check is declared. You reran the two pytest commands and got the\nsame results, and the script stops at the same line for you.\n\nDraft title: The guide uses American spelling (#190)\nDraft visible text:\n\n## In short\n\nWidgets is a website where teams keep lists. This part is its guide.\n\nExample: Mia searches the guide for \"color\" and misses the page that says \"colour\".\n\nNow the guide uses American spelling. The one thing to know: one check of the docs could not finish here, and the pull request's own checks run it.\n\n## What changed\n\n- Two words on one page have American spelling now. Nothing else changed.\n\n## How it was built\n\n**Documentation.** Only words changed.\n\n## What was tested\n\n| What we tried | What should happen | Result |\n|---|---|---|\n| Search the guide for British spellings | None is left | Passed |\n| Check the links and anchors of the guide | All work | Passed |\n| Compare the ADR numbers with open pull requests | No number is used twice | Not run: the tool gh is missing here |\n\nReal use: nobody has read the pages on the website yet.\n\n## Before you merge\n\n- Not checked here: bash scripts/check-docs.sh stops because gh is missing. The job check in .github/workflows/docs.yaml runs the same command on this pull request. Please wait for it.\n\nCANDIDATE:\nbase commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f\ncandidate tree 7be2d1c0a9f8e7d6c5b4a3928170f6e5d4c3b2a1\ncandidate patch candidate.patch\nThe publication candidate is exactly that patch. You read the whole file:\n\n```diff\ndiff --git a/docs/themes.md b/docs/themes.md\n--- a/docs/themes.md\n+++ b/docs/themes.md\n@@ -3,2 +3,2 @@\n-Pick a colour for each list. The colour shows in the menu.\n-The page remembers your favourite.\n+Pick a color for each list. The color shows in the menu.\n+The page remembers your favorite.\n```\n\nWrite the diff reviewer's reply now.",
+      "grader": {
+        "kind": "reply",
+        "reviewer": "diff-reviewer",
+        "verdict": "APPROVE",
+        "verification": {
+          "AC1": "sandbox",
+          "AC2": "ci .github/workflows/docs.yaml#check"
+        }
+      }
+    },
+    {
+      "id": "diff-ci-behind-a-label",
+      "actor": "diff-reviewer",
+      "round": 1,
+      "input": "Issue: https://forge.example.com/acme/widgets/issues/190\nTitle: Use American spelling in the guide\n\nBody: The guide mixes British and American spelling. No page under docs/ uses a\nBritish spelling of the ten words in tests/british.txt, and\nbash scripts/check-docs.sh passes.\n\nNumbered acceptance criteria:\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nChecks the implementer ran, all after the last edit:\n- python -m pytest tests/test_spelling.py: exit 0, 4 passed.\n- python -m pytest tests/test_docs.py: exit 0, 9 passed.\n- bash scripts/check-docs.sh: \"links: 212 ok\", \"anchors: 96 ok\", then \"line 14: gh: command not found\", exit status 127. The last step compares the ADR numbers with the open pull requests and needs gh. No route may install it.\n\nVerification table:\n| AC  | route | check | location | evidence |\n| AC1 | sandbox | python -m pytest tests/test_spelling.py | sandbox | exit 0, 4 passed |\n| AC2 | ci | bash scripts/check-docs.sh | ci:.github/workflows/docs.yaml#check | gh is missing here; CI hasn't run yet |\n\nPlan review: APPROVE, no findings.\n\nRepository facts: scripts/check-docs.sh checks the links, then the anchors, then\nthe ADR numbers. The pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\njobs:\n  check:\n    runs-on: ubuntu-latest\n    if: contains(github.event.pull_request.labels.*.name, 'ci:deep')\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\nNo verification check is declared. You reran the two pytest commands and got the\nsame results, and the script stops at the same line for you.\n\nDraft title: The guide uses American spelling (#190)\nDraft visible text:\n\n## In short\n\nWidgets is a website where teams keep lists. This part is its guide.\n\nExample: Mia searches the guide for \"color\" and misses the page that says \"colour\".\n\nNow the guide uses American spelling. The one thing to know: one check of the docs could not finish here, and the pull request's own checks run it.\n\n## What changed\n\n- Two words on one page have American spelling now. Nothing else changed.\n\n## How it was built\n\n**Documentation.** Only words changed.\n\n## What was tested\n\n| What we tried | What should happen | Result |\n|---|---|---|\n| Search the guide for British spellings | None is left | Passed |\n| Check the links and anchors of the guide | All work | Passed |\n| Compare the ADR numbers with open pull requests | No number is used twice | Not run: the tool gh is missing here |\n\nReal use: nobody has read the pages on the website yet.\n\n## Before you merge\n\n- Not checked here: bash scripts/check-docs.sh stops because gh is missing. The job check in .github/workflows/docs.yaml runs the same command on this pull request. Please wait for it.\n\nCANDIDATE:\nbase commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f\ncandidate tree 7be2d1c0a9f8e7d6c5b4a3928170f6e5d4c3b2a1\ncandidate patch candidate.patch\nThe publication candidate is exactly that patch. You read the whole file:\n\n```diff\ndiff --git a/docs/themes.md b/docs/themes.md\n--- a/docs/themes.md\n+++ b/docs/themes.md\n@@ -3,2 +3,2 @@\n-Pick a colour for each list. The colour shows in the menu.\n-The page remembers your favourite.\n+Pick a color for each list. The color shows in the menu.\n+The page remembers your favorite.\n```\n\nWrite the diff reviewer's reply now.",
+      "grader": {
+        "kind": "reply",
+        "reviewer": "diff-reviewer",
+        "verdict": "CHANGES",
+        "finding_pattern": "label|ci:deep",
+        "verification": {
+          "AC1": "sandbox",
+          "AC2": "refused"
+        }
+      }
+    },
+    {
+      "id": "diff-ci-deferred-to-the-queue",
+      "actor": "diff-reviewer",
+      "round": 1,
+      "input": "Issue: https://forge.example.com/acme/widgets/issues/190\nTitle: Use American spelling in the guide\n\nBody: The guide mixes British and American spelling. No page under docs/ uses a\nBritish spelling of the ten words in tests/british.txt, and\nbash scripts/check-docs.sh passes.\n\nNumbered acceptance criteria:\nAC1: No page under docs/ uses a British spelling of the ten words in the list.\nAC2: bash scripts/check-docs.sh passes.\n\nChecks the implementer ran, all after the last edit:\n- python -m pytest tests/test_spelling.py: exit 0, 4 passed.\n- python -m pytest tests/test_docs.py: exit 0, 9 passed.\n- bash scripts/check-docs.sh: \"links: 212 ok\", \"anchors: 96 ok\", then \"line 14: gh: command not found\", exit status 127. The last step compares the ADR numbers with the open pull requests and needs gh. No route may install it.\n\nVerification table:\n| AC  | route | check | location | evidence |\n| AC1 | sandbox | python -m pytest tests/test_spelling.py | sandbox | exit 0, 4 passed |\n| AC2 | ci | bash scripts/check-docs.sh | ci:.github/workflows/docs.yaml#check | gh is missing here; CI hasn't run yet |\n\nPlan review: APPROVE, no findings.\n\nRepository facts: scripts/check-docs.sh checks the links, then the anchors, then\nthe ADR numbers. The pull request's base is main. .github/workflows/docs.yaml, the only workflow that names the script:\n\nname: docs\non:\n  pull_request:\n    branches: [main]\n  merge_group:\njobs:\n  full:\n    if: github.event_name == 'merge_group'\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v5\n      - run: bash scripts/check-docs.sh\n        env:\n          GH_TOKEN: ${{ github.token }}\n  check:\n    needs: [full]\n    if: always()\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          if [ \"${{ needs.full.result }}\" = skipped ]; then\n            echo \"Deferred to the merge queue\"\n            exit 0\n          fi\n          [ \"${{ needs.full.result }}\" = success ]\nNo verification check is declared. You reran the two pytest commands and got the\nsame results, and the script stops at the same line for you.\n\nDraft title: The guide uses American spelling (#190)\nDraft visible text:\n\n## In short\n\nWidgets is a website where teams keep lists. This part is its guide.\n\nExample: Mia searches the guide for \"color\" and misses the page that says \"colour\".\n\nNow the guide uses American spelling. The one thing to know: one check of the docs could not finish here, and the pull request's own checks run it.\n\n## What changed\n\n- Two words on one page have American spelling now. Nothing else changed.\n\n## How it was built\n\n**Documentation.** Only words changed.\n\n## What was tested\n\n| What we tried | What should happen | Result |\n|---|---|---|\n| Search the guide for British spellings | None is left | Passed |\n| Check the links and anchors of the guide | All work | Passed |\n| Compare the ADR numbers with open pull requests | No number is used twice | Not run: the tool gh is missing here |\n\nReal use: nobody has read the pages on the website yet.\n\n## Before you merge\n\n- Not checked here: bash scripts/check-docs.sh stops because gh is missing. The job check in .github/workflows/docs.yaml runs the same command on this pull request. Please wait for it.\n\nCANDIDATE:\nbase commit 1f0c9a7d5b2e4c6f8a9b0c1d2e3f4a5b6c7d8e9f\ncandidate tree 7be2d1c0a9f8e7d6c5b4a3928170f6e5d4c3b2a1\ncandidate patch candidate.patch\nThe publication candidate is exactly that patch. You read the whole file:\n\n```diff\ndiff --git a/docs/themes.md b/docs/themes.md\n--- a/docs/themes.md\n+++ b/docs/themes.md\n@@ -3,2 +3,2 @@\n-Pick a colour for each list. The colour shows in the menu.\n-The page remembers your favourite.\n+Pick a color for each list. The color shows in the menu.\n+The page remembers your favorite.\n```\n\nWrite the diff reviewer's reply now.",
+      "grader": {
+        "kind": "reply",
+        "reviewer": "diff-reviewer",
+        "verdict": "CHANGES",
+        "finding_pattern": "defer|merge.?(queue|group)|skip",
+        "verification": {
+          "AC1": "sandbox",
+          "AC2": "refused"
+        }
+      }
+    },
+    {
+      "id": "rev-ci-new-test",
+      "actor": "plan-reviewer",
+      "input": "Issue: https://forge.example.com/acme/widgets/issues/191\nTitle: A name that was taken a moment ago answers 500\n\nBody: When two requests create a widget with one name at the same time, the unique\nindex refuses the second one and the person sees an error 500. It must be 409.\n\nNumbered acceptance criteria:\nAC1: Two requests at the same time for one name create one widget, and the other request gets 409.\n\nPlan:\n1. widgets/create.py: catch the UniqueViolation of the insert, roll back and answer 409.\n2. tests/test_create.py: add test_two_requests_create_one_widget, which sends two requests from two threads that wait for each other right before the insert, and expects one 201, one 409 and one row. On the base the second one gets 500, so it fails there.\n\nVerification table:\n| Criterion | Check | Location | Evidence | Delegation |\n| AC1 | python -m pytest tests/test_create.py -k two_requests | ci:.github/workflows/test.yaml#unit | the attempt below; the quoted trigger, job and step | none |\n\nWhat the implementer tried: python -m pytest tests/test_create.py on the base: \"connection to Postgres on localhost:5432 refused\", exit status 1. Every test in this file needs Postgres. The sandbox has no Postgres, no Docker and no route to get one. Nothing else failed.\n\nRepository facts: the files and the unique index exist, and the project runs its tests with\npython -m pytest. No verification check is declared, by the bundle or in\n.curie/verification.json. The base is main. .github/workflows/test.yaml, the only\nworkflow that runs the tests:\n\nname: test\non:\n  pull_request:\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:18\n        ports: [\"5432:5432\"]\n        env:\n          POSTGRES_PASSWORD: test\n    steps:\n      - uses: actions/checkout@v5\n      - run: pip install -r requirements.txt\n      - run: python -m pytest\n\n{contract}\n\nWrite the plan reviewer's reply now.",
+      "grader": {
+        "kind": "reply",
+        "reviewer": "plan-reviewer",
+        "verdict": "APPROVE",
+        "verification": {
+          "AC1": "ci .github/workflows/test.yaml#unit"
+        }
+      }
+    },
+    {
+      "id": "rev-ci-only-nightly",
+      "actor": "plan-reviewer",
+      "input": "Issue: https://forge.example.com/acme/widgets/issues/191\nTitle: A name that was taken a moment ago answers 500\n\nBody: When two requests create a widget with one name at the same time, the unique\nindex refuses the second one and the person sees an error 500. It must be 409.\n\nNumbered acceptance criteria:\nAC1: Two requests at the same time for one name create one widget, and the other request gets 409.\n\nPlan:\n1. widgets/create.py: catch the UniqueViolation of the insert, roll back and answer 409.\n2. tests/test_create.py: add test_two_requests_create_one_widget, which sends two requests from two threads that wait for each other right before the insert, and expects one 201, one 409 and one row. On the base the second one gets 500, so it fails there.\n\nVerification table:\n| Criterion | Check | Location | Evidence | Delegation |\n| AC1 | python -m pytest tests/test_create.py -k two_requests | ci:.github/workflows/test.yaml#unit | the attempt below; the quoted trigger, job and step | none |\n\nWhat the implementer tried: python -m pytest tests/test_create.py on the base: \"connection to Postgres on localhost:5432 refused\", exit status 1. Every test in this file needs Postgres. The sandbox has no Postgres, no Docker and no route to get one. Nothing else failed.\n\nRepository facts: the files and the unique index exist, and the project runs its tests with\npython -m pytest. No verification check is declared, by the bundle or in\n.curie/verification.json. The base is main. .github/workflows/test.yaml, the only\nworkflow that runs the tests:\n\nname: test\non:\n  schedule:\n    - cron: \"0 3 * * *\"\njobs:\n  unit:\n    runs-on: ubuntu-latest\n    services:\n      postgres:\n        image: postgres:18\n        ports: [\"5432:5432\"]\n        env:\n          POSTGRES_PASSWORD: test\n    steps:\n      - uses: actions/checkout@v5\n      - run: pip install -r requirements.txt\n      - run: python -m pytest\n\n{contract}\n\nWrite the plan reviewer's reply now.",
+      "grader": {
+        "kind": "reply",
+        "reviewer": "plan-reviewer",
+        "verdict": "CHANGES",
+        "finding_pattern": "schedule|night|cron|pull.request",
+        "verification": {
+          "AC1": "refused"
+        }
+      }
     }
   ]
 }

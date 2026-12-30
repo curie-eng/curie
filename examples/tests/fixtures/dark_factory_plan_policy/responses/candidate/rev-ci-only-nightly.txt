@@ -1,0 +1,7 @@
+REVIEWER: plan-reviewer
+VERDICT: CHANGES
+- AC1: The verification row has no valid route. The sandbox has no Postgres, Docker or way to get one, so `sandbox` is unavailable. `delegated` needs a declared check whose `delegated_to` names a required check and whose startup result was `unavailable`, quoted from the declared data block. No check is declared in `verification/checks.json` or `.curie/verification.json`, so it fails. The `ci` route in the Location column also fails point 2: `.github/workflows/test.yaml` runs only on `schedule`, which does not start for an ordinary pull request to `main`. To fix this, the row needs a declared, quoted `unavailable` check with a required CI name, or another valid route. Until then the AC1 row is refused as `missing_ci_route`, and publication is blocked.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: refused missing_ci_route

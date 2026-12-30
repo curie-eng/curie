@@ -223,6 +223,24 @@ when it no longer does the main thing the ticket asks for, is less safe, or
 still holds pieces of the part. What ships needs an approval as before. A run on
 an open pull request never leaves a part out, because it may be published there.
 
+### Checks that only CI can run
+
+A check can be impossible here only because a tool, package or service is
+missing, for example `gh: command not found`. Then the agent may publish when the
+workflow files in the checkout prove that the repository's CI runs the same check
+on this pull request: a workflow that starts for an ordinary pull request to this
+base and these files, a job and a step that always run, the same command, and a
+failure that fails the job. The agent quotes those lines, the diff reviewer reads
+the files itself, and the pull request says that the check has not run yet.
+
+When one point is not certain, nothing changes: the row is refused and the run
+does not publish. A workflow that runs only after a merge, in a merge queue, for
+other paths or behind a label is not enough, and neither is a job that can pass
+while its tests are deferred. A check that ran and failed is fixed, never left to
+CI. A check with a declared route still uses `delegated`, because the platform
+then waits for that named check. A `ci` row adds no such requirement: the usual
+gate on the pull request's checks applies, with its reruns and repair rounds.
+
 ### Decide or ask
 
 When the ticket leaves a choice open and a wrong pick is easy to undo in the
@@ -294,7 +312,8 @@ lines still record those rounds. The hook hands the agent and both reviewers
 the same verification contract,
 [`verification/contract.md`](verification/contract.md): the per-criterion
 verification table, when a check that needs an absent service may be delegated
-to a required pull request check, what always blocks, and the `VERIFICATION:`
+to a required pull request check, when the repository's workflow files prove that
+CI runs a check this sandbox has no tool for, what always blocks, and the `VERIFICATION:`
 block each reviewer returns, which the hook records as a
 `curie_gate: verification_classified` line. When the bundle ships a
 `verification/checks.json`, both reviewers also get it after the contract.

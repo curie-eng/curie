@@ -589,9 +589,9 @@ package installs or new egress, and the three locked fetch commands in step 7
 remain the only dependency fetches. A failure at import or connection is not
 the red you need. If the service cannot be provided with this run's authorized
 capabilities, write the test anyway. The verification contract decides whether
-it may be delegated to required pull request CI, what you record for it, and
-the procedure the pull request body carries. Do not stop for want of a red run
-you cannot obtain when the contract permits that delegation. When a test is
+pull request CI may prove it, what you record for it, and the procedure the
+pull request body carries. Do not stop for want of a red run you cannot obtain
+when the contract permits that. When a test is
 not feasible (documentation, pure configuration, or a project with no test
 framework), say so and say how you will verify the change instead.
 
@@ -600,7 +600,8 @@ framework), say so and say how you will verify the change instead.
 Call report_progress with phase `implement` and round `<n>`.
 
 Make the smallest change that satisfies the criteria. Follow the style of the
-surrounding code. Rerun the focused test until it passes. On round 1 after a
+surrounding code. Rerun the focused test until it passes, or follow the
+verification contract when it can't run here. On round 1 after a
 plan review `VERDICT: CHANGES`, resolve every plan review finding. From round
 2 on, fix every finding from the previous diff review. When the third review
 still asks for changes, the hook also tells you when to take out a part that
@@ -664,9 +665,10 @@ exit status and result for each check you run, and update the verification
 table. Before treating Postgres or another service as unavailable, use this
 run's authorized tools to start it as step 6 describes. If it cannot be
 provided, record which check it blocks, the missing service and why the
-authorized capabilities cannot provide it; the verification contract decides
-whether that check is delegated or blocks publication. Name each blocked or
-delegated check and its cause in the pull request body; never claim it passed.
+authorized capabilities cannot provide it. Do the same for a missing tool or
+package. The verification contract decides whether pull request CI may prove
+that check or whether it blocks publication. Name each check that did not run
+here and its cause in the pull request body; never claim it passed.
 A real product check failure or an unmet criterion still requires a fix or a
 stated stop reason. Never fake a missing package, service or file with a stub,
 a mock presented as real, or a fixed result.

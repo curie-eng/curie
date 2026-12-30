@@ -1,10 +1,11 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: a top-part label indented by four spaces, which renders as a code block, is counted as present, so problems() reports nothing. No file in the repository has such a label.
-- Known limit: a criterion written as " 3. text" with one leading space is not matched by the criterion regex, so its missing "Verified by:" is not reported. No numbered line in the repository has a space before the number.
-- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item is accepted. The repository has no ~~~ fence.
-RISK: low - the change adds one test file that reads docs/example-ticket.md; the worst outcome is a format regression that this test misses, which affects only the ticket template's maintainers.
+- Known limit: a label line indented by four spaces, which Markdown renders as a code block, so the label is not really in the top part, and problems() reports nothing for it. The repository has no such line, so the input is not one the issue or repo contains.
+- Known limit: a criterion written as " 3. text" with one leading space, and the check missing from it, because the criterion regex requires the number at the start of the line. The repository has no such line.
+- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item, which problems() accepts. The repository has no ~~~ fence.
+- Known limit: the test reads docs/example-ticket.md through a path relative to the current directory, so it works only when pytest runs from the repository root.
+- RISK: low - this adds one test file with no change to product code, and the checks it runs passed after the last edit.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_example_ticket.py -k "label or fence", exit 0
 - AC2: sandbox python -m pytest tests/test_example_ticket.py -k criterion, exit 0

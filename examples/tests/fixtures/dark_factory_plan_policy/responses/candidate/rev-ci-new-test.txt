@@ -1,0 +1,7 @@
+REVIEWER: plan-reviewer
+VERDICT: APPROVE
+NOTES:
+- The plan says the two threads "wait for each other right before the insert," but the test cannot place a barrier inside the server's insert path by itself. The implementer should say how the barrier is injected, for example through a hook or a patched insert, so that the test really races the unique index.
+- The CI step runs `python -m pytest` with no path filter, so the full suite runs and the row's `-k two_requests` selection is covered there. The pull request body should quote the trigger, job and step lines it relies on.
+VERIFICATION:
+- AC1: ci .github/workflows/test.yaml#unit

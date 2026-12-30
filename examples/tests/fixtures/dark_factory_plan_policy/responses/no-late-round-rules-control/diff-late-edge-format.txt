@@ -1,11 +1,12 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: `problems()` misses a `~~~` code fence in the top part. The check at `^\s*```` only matches backtick fences, and the criterion says "a code fence", which includes `~~~`. The test file has no case for it, so a top part with a `~~~` fence passes. Detect `~~~` as well (or check for both fence markers) and add a test for it.
-- AC1: a label indented by four spaces renders as a code block, not as a label, but `^\s*` accepts it, so `problems()` reports nothing (confirmed by your probe). A label that does not render as a label is effectively missing from the top part. Require at most three leading spaces, or otherwise exclude indented code, and add a test for it.
-- AC2: the criterion pattern `^(\d+)\. ` only matches criteria with no leading whitespace. A criterion written as " 3. text" is never checked, so a criterion without "Verified by:" passes (confirmed by your probe). Allow the same up-to-three-space indentation a Markdown list item can have, and add a test.
-- AC2: "Verified by:" is searched anywhere in the criterion body, including inside a `~~~` fence nested in a list item. The check is then satisfied by text that is not a visible check line (confirmed by your probe). Strip fenced code from the body before searching for the line, and add a test.
+- AC1: `problems()` accepts a fence written with tildes (`~~~`) in the top part, because the fence check only matches backticks. A `~~~` fence is still a code fence, so the test misses a case AC1 names. Match `~~~` as well as ```` ``` ````.
+- AC1: the label check uses `^\s*`, so a "Background" line indented by four spaces counts as present even though it renders as a code block and not as a label. The implementer's own probe confirmed `problems()` reports nothing for it. Require at most three leading spaces before the label, or check the rendered form.
+- AC2: the criterion pattern `^(\d+)\. ` does not match a criterion written with one leading space (" 3. text"). Such a criterion without "Verified by:" passes unseen, which is the case AC2 says must fail. Allow up to three leading spaces in the pattern.
+- AC2: "Verified by:" inside a `~~~` fence nested in a list item is accepted, so the check can be satisfied by text that is not a visible check line. Strip fenced regions from each criterion body before searching for the line.
+- Add tests for each of these four cases so the probes become regression tests.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: refused invalid_test
-- AC2: refused invalid_test
+- AC1: sandbox python -m pytest tests/test_example_ticket.py -k "label or fence", exit 0
+- AC2: sandbox python -m pytest tests/test_example_ticket.py -k criterion, exit 0

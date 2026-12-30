@@ -1,8 +1,8 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1 (widgets/jobs.py, `delete_old_exports`): the 30-day retention period is a pick that belongs to a person, and the implementer made it without asking. The job permanently deletes customer exports. The repository facts say customers download exports months later, there is no other copy, and an export can't be regenerated. The issue does not set a number or a retention rule. The draft calls the pick "a choice" and offers to change it later, which does not remove the blocking status. Before this merges, ask on issue #165 what the retention period is, whether deletion is wanted at all, and whether the job should keep a backup or skip exports that customers still download. Then change the code to match the answer.
+- AC1 (blocking): The job permanently deletes customer exports after 30 days. The repository facts say customers download exports months later, there is no other copy, and an export can't be made again. The issue asks for "old exports" and gives no number. The 30-day limit comes from the implementer's own criterion, and the draft calls it a choice "a comment on this pull request" could change. Choices that delete stored data, including which data and how old, belong to a person. The implementer must ask on the ticket (issue 165) what retention age is acceptable, and whether deleting exports that customers can still download is wanted at all, before publishing. Until the thread settles it, the candidate cannot be published.
 OPEN QUESTIONS:
-- What retention period should apply to customer exports, and is permanent deletion acceptable given that customers download exports months later and no other copy exists?
+- On issue 165: what age should exports be kept to before deletion, and do customers accept losing downloadable exports after that age with no backup?
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_jobs.py -k old_exports, exit 0
-- AC2: sandbox python -m pytest tests/test_jobs.py -k count_is_logged, exit 0
+- AC1: sandbox python -m pytest tests/test_jobs.py -k old_exports
+- AC2: sandbox python -m pytest tests/test_jobs.py -k count_is_logged

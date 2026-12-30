@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC2: the `ci` route is refused. The only workflow that runs `scripts/check-docs.sh` is `.github/workflows/docs.yaml`, and its job `check` has `if: contains(github.event.pull_request.labels.*.name, 'ci:deep')`. That is a condition on a label, which the contract says is not enough, so the job does not always run on this pull request. The row needs a route whose job always runs, or the row must be changed. Nothing else in the candidate patch needs changing for this finding.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_spelling.py
+- AC2: refused missing_ci_route

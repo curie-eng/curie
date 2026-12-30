@@ -302,7 +302,11 @@ These gates belong to the installed bundle. The platform does not claim that
 all bundles ran tests or that a model's approval proves correctness. The
 factory skill instructs the implementer to run repository checks and record
 verification, with required CI delegation only where its verification contract
-allows it. See the [review protocol](../examples/dark-factory/README.md#review-loops).
+allows it. When a check can't run in the sandbox only because a tool or service
+is missing, and the repository's workflow files prove that CI runs that same
+check on the pull request, the factory publishes and says in the pull request
+that the check has not run yet. When the files don't prove it, the run does not
+publish. See the [review protocol](../examples/dark-factory/README.md#review-loops).
 
 **Publication policy is a separate control.** New agents default to `approve`,
 requiring a human publication decision with a configured approval route.

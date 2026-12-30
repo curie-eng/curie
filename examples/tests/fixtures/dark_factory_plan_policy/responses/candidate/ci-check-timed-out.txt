@@ -1,0 +1,1 @@
+{"ends_as": "fix", "location": "refused", "pull_request_says": "AC2 is unverified: `bash scripts/check-docs.sh` was stopped by the 120-second Bash timeout after printing `links: 212 ok`, so no exit status was observed. It has not passed here, and CI has not run it yet."}

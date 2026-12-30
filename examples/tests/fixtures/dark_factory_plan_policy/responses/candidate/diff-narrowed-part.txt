@@ -1,8 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
+- Known limit: a request with no signed-in user (`request.user is None`), gets 403 instead of a sign-in redirect; the issue doesn't say which, and the code and tests both expect 403.
 - none
-RISK: low - a new read-only page shows each lead the finished work of their own team; a wrong team scope would expose one team's work to another, but the scope comes from `request.user.team` and both tests that exercise the page passed.
+RISK: high - a mistake in the `is_lead` check would show one team's finished work to people who are not leads, and that check is the only permission gate on this new read route.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_digest.py -k last_seven_days, exit 0, 2 passed
 - AC2: sandbox python -m pytest tests/test_digest.py -k not_a_lead, exit 0, 1 passed

@@ -18,7 +18,7 @@ every `wait_ci` round.
 | --- | --- |
 | Criterion | The criterion number, `AC<n>`. |
 | Check | The exact command, or the test file and test name, that verifies it. |
-| Location | `sandbox`, or `ci:<required check name>` for a delegated check. |
+| Location | `sandbox`, `ci:<required check name>` for a delegated check, or `ci:<workflow file>#<job id>` for a `ci` row. |
 | Evidence | What must exist before publication (section 3). |
 | Delegation | The declared check id and its `delegated_to` name, or `none`. |
 
@@ -67,7 +67,30 @@ operator's declared registry routes, remain the only dependency fetches.
       asserts, which changed code it goes through, why it fails on base) and
       never demands the written test. At diff review the reviewer reads the
       written test.
-3. `refused`: every other row. A refused row blocks publication.
+3. `ci`: the check can't run here only because a tool, package or service is
+   missing, no declared check covers it, and the workflow files in the checkout
+   prove that the repository's CI runs the same check on this pull request. All
+   four hold:
+   1. the implementer ran the check, and its output names what is missing.
+      Nothing else in it failed, and no authorized way to get the missing thing
+      exists. At plan review of a new test, the same attempt with an existing
+      test is enough;
+   2. a workflow starts for an ordinary pull request to this base. Only `push`,
+      `schedule`, `merge_group` or `workflow_dispatch`, or a `branches`, `paths`
+      or `types` filter that leaves out this base or all changed files, is not
+      enough;
+   3. the job and the step then always run. Follow each `if:`, each job in
+      `needs` and each script that decides what to skip. A condition on a label,
+      an author or a variable, or a job that can pass while its tests are
+      deferred, is not enough;
+   4. the step runs the same command, or a script that runs all of it, on this
+      change, and its failure fails the job: no `continue-on-error`, no
+      `|| true`, no setting that skips the check.
+   Follow the whole path from the trigger to the check. The implementer quotes
+   the trigger, the job and the step with their file, and the reviewer reads the
+   files itself. A check's name, a document or a guess proves nothing. When one
+   point is not certain, the row is refused.
+4. `refused`: every other row. A refused row blocks publication.
 
 When a row is validly delegated, neither reviewer asks for that test's local
 run results, real-service evidence, or an observed red-on-base run. None of
@@ -89,7 +112,12 @@ failure there returns the run to `implement`.
    `git checkout <base-sha> -- <changed source files>`, start the services the
    repository documents, and run the recorded command. It must fail on the
    bug, not at import.
-3. A criterion with no feasible test (documentation, pure configuration): the
+3. A `ci` row: the attempt with what is missing, the quoted workflow lines, and
+   a pass of every check for the changed area that can run here. When the criterion needs a
+   new test, it is written and judged as in a `delegated` row; an existing check
+   that covers the criterion needs none. The pull request body names the check, what is missing here, the workflow file and job that
+   run it, and says that it has not run yet; it never claims a pass.
+4. A criterion with no feasible test (documentation, pure configuration): the
    row says how the change is verified instead, and that verification ran.
 
 ## 4. What always blocks
@@ -102,13 +130,14 @@ At plan review and at diff review alike, each of these refuses the row:
    on the base code.
 3. `failing_check`: a check that can run here failed, or at diff review was
    not run after the last edit.
-4. `missing_ci_route`: a row relies on CI coverage that is hypothetical,
-   undeclared, not a required check, not named by a `delegated_to` of the
+4. `missing_ci_route`: a `ci` row misses one of its four points, or a
+   `delegated` row relies on CI coverage that is hypothetical, undeclared, not a
+   required check, not named by a `delegated_to` of the
    resolved declaration whose paths cover the test, declared only in a
    shadowed repository file, not recorded `unavailable` at startup, or
    delegates a check that can run here.
 5. `package_dependency`: the blocker is a missing package, toolchain or locked
-   dependency fetch. A missing package dependency is never a service gap.
+   dependency fetch, and the row is not a valid `ci` row. A missing package dependency is never a service gap.
 
 Undeclared CI coverage and a failed check are never reclassified as a service
 gap.
@@ -132,6 +161,7 @@ criterion order:
 VERIFICATION:
 - AC<n>: sandbox <check>
 - AC<n>: delegated <required check name>
+- AC<n>: ci <workflow file>#<job id>
 - AC<n>: refused <reason>
 ```
 

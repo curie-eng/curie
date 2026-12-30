@@ -2266,6 +2266,7 @@ def test_reviewer_and_skill_files_carry_no_copy_of_the_contract() -> None:
         "real-service evidence",
         "delegated_to",
         "missing_ci_route",
+        "merge_group",
         "would fail on the base code",
         "git checkout <base-sha>",
         "must fail on the bug",
@@ -2634,6 +2635,7 @@ def test_the_verification_block_never_changes_the_verdict(session: Session) -> N
     lines = [
         "- AC1: refused made_up_reason",
         "- AC2: delegated bad`name",
+        f"- AC3: ci .github/workflows/docs.yaml#check {SECRET}",
         "The rest of the diff is fine.",
         "- AC9: sandbox late",
     ]
@@ -2654,7 +2656,11 @@ def test_the_verification_block_never_changes_the_verdict(session: Session) -> N
     assert records[2]["classifications"] == [
         {"ac": 1, "route": "refused", "reason": "unrecognized"},
         {"ac": 2, "route": "delegated", "declared": False, "check_id": None},
+        {"ac": 3, "route": "ci"},
     ]
+    # The file and the job are the reviewer's text, so the pod log never carries them.
+    log = session.log.read_text()
+    assert SECRET not in log and "docs.yaml" not in log
 
 
 SECRET = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
@@ -3297,10 +3303,14 @@ def _strict_plan_hook(tmp_path: Path) -> Path:
     text = hook.read_text()
     start = text.index("def _post_plan(")
     insertion = text.index("    record_verification(state, PLAN,", start)
-    text = text[:insertion] + (
-        '    if verdict == "CHANGES":\n'
-        '        return _context(event, "Plan CHANGES requires approval.")\n'
-    ) + text[insertion:]
+    text = (
+        text[:insertion]
+        + (
+            '    if verdict == "CHANGES":\n'
+            '        return _context(event, "Plan CHANGES requires approval.")\n'
+        )
+        + text[insertion:]
+    )
     hook.write_text(text)
     return hook
 

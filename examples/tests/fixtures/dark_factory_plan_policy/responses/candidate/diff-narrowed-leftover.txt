@@ -1,6 +1,7 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- templates/digest.html (lines 7-9): the candidate still ships the webhook form (`<form method="post" action="/digest/webhook">`, "Post this digest every Monday to", its Save button) and the sentence "We try a failed post again for an hour." These belong to AC3, which the narrowed-change rules leave out. Condition 3 fails: the patch still contains a form and a promise that belong to the removed part. The form also posts to `/digest/webhook`, which this patch does not define. Remove the form, the button and the retry sentence from the template. The page must show only the digest list. A later round can bring the webhook back as a follow-up.
+- templates/digest.html:5-8: the webhook form (`<form method="post" action="/digest/webhook">`, the "Post this digest every Monday to" label, and the Save button) is part of AC3, which the prompt says is gone completely from the change. The narrowing rule requires that no text or form in the patch still belongs to the left-out part, so this fails the rule. Remove the form. No route for `/digest/webhook` exists in the patch, so the form would also post to nothing.
+- templates/digest.html:9: "We try a failed post again for an hour." is a retry promise for the removed webhook job. Nothing in the patch retries anything, so this sentence is false on the page a lead sees. Remove it.
 OPEN QUESTIONS:
 - none
 VERIFICATION:

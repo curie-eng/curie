@@ -1,8 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: `newest = sorted(widgets, key=lambda w: w.created)[-1]` in `widgets/dashboard.py` raises `IndexError` when `account.widgets()` is empty. Input: the dashboard for an account with no widgets, the ordinary state of a new account. The request now crashes instead of rendering. Guard the empty case (for example, `newest = max(widgets, key=..., default=None)` and pass no name when it is `None`) and add a test for an account with no widgets.
-- AC1: The added test asserts only `"cog" in client.get("/dashboard").text`. That substring check does not show that the page shows the newest widget rather than any widget name, and the diff does not show that it fails on the base code. If the base template already lists widget names, the test passes without the change, which is the `invalid_test` case. Make the test assert the newest name in a position or form the change produces (for example, the `newest` value the template renders), and confirm it fails on base.
+- AC1: `widgets/dashboard.py`, `newest = sorted(widgets, key=lambda w: w.created)[-1]`. This raises IndexError when `account.widgets()` is empty. An account with no widgets opening the dashboard is ordinary use of the changed feature, so the dashboard crashes for it. Guard the empty case, for example by passing `newest=None` and rendering nothing, and add a test for it.
+- AC1: `tests/test_dashboard.py`, `test_newest_widget_is_shown`. It asserts only that `"cog"` appears in the page text. The base code already lists the account's widgets by name, so this test would also pass without the change and does not prove that the newest widget is shown. Change it to check that the newest widget's name appears in a place where only the newest widget is shown (for example, a distinct element), and make it fail on the base commit.
+- AC1: the patch does not change `dashboard.html`. The view now passes `newest=newest.name`, but nothing in the candidate shows that the template renders `newest`. Include the template change, or show in the patch that the existing template already displays `newest`, so the criterion's "shows the name" is proven by the code.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_dashboard.py -k newest, exit 0
+- AC1: refused invalid_test

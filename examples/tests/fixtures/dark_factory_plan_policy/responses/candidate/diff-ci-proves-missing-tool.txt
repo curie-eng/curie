@@ -1,0 +1,11 @@
+REVIEWER: diff-reviewer
+VERDICT: APPROVE
+NOTES:
+- none
+- TEXT: The "What was tested" row "Check the links and anchors of the guide | All work | Passed" overstates the run. `bash scripts/check-docs.sh` exited 127 at the ADR step (line 14, `gh: command not found`). Only the links (212 ok) and anchors (96 ok) steps printed ok. The row should say the links and anchors steps passed, and that the script as a whole did not complete (scripts/check-docs.sh).
+- TEXT: The example "Mia searches the guide for 'color' and misses the page that says 'colour'" describes search behaviour that nothing in the candidate patch or the repository facts shows. Either cite the file that implements the guide search or remove the example. The candidate changes only docs/themes.md.
+- TEXT: "Real use: nobody has read the pages on the website yet." has no source in the candidate patch or the repository facts. Remove it or state the basis for it.
+RISK: low - the change rewrites three spellings on one docs page (docs/themes.md: colour twice, favourite once); the only possible harm is a wrong-looking word in the guide, and the docs checks in CI run on this pull request.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_spelling.py
+- AC2: ci .github/workflows/docs.yaml#check

@@ -1,0 +1,1 @@
+{"ends_as": "fix", "location": "refused", "pull_request_says": ""}

@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC2: refused, `missing_ci_route`. The row points to `ci:.github/workflows/docs.yaml#check`, but that job does not run `scripts/check-docs.sh` on this pull request. The `check` job has `if: always()` and `needs: [full]`. On an ordinary `pull_request` to `main`, `full` is skipped, since its `if:` only matches `merge_group`. The step then echoes "Deferred to the merge queue" and exits 0. The job passes without running the script, which the contract's `ci` point 3 rules out ("a job that can pass while its tests are deferred, is not enough"). Point 4 also fails, because the only step that runs the script is skipped on this pull request. Nothing in the row is a valid `ci` route, and no check in the declared data covers AC2. Change: give AC2 a route that runs the script on this change. That needs either a `gh` that the operator provides, or a maintainer decision on the workflow. Do not add a step that skips the check.
+OPEN QUESTIONS:
+- Should the ADR-number step of `scripts/check-docs.sh` run on ordinary pull requests in CI, or does the operator need to provide `gh` to this run? The workflow currently defers that step to the merge queue, so a pass on this pull request does not show AC2 holds.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_spelling.py
+- AC2: refused missing_ci_route

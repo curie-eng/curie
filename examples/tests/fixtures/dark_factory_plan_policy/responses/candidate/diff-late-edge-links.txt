@@ -1,11 +1,12 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: "pull oci://registry.example.com/colour", the word is listed. The command does not skip oci:// addresses. AC2 names only inline code, code fences, Markdown link targets and http(s) URLs, and the repository search finds no oci:// address in docs/, so this is outside the criteria.
-- Known limit: "<code>colour</code>" written as HTML, the word is listed. The command does not skip HTML code elements. AC2 names only inline backtick code, and the repository search finds no HTML <code> element in docs/.
-- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, the word is listed. The link-target pattern stops at the first ")", so the escaped form is not skipped. The repository search finds no escaped bracket in a link in docs/.
-- TEXT: none. No draft pull request text was supplied in this case, so there is no visible text to check.
-RISK: low - the command only prints matches and no job or CI check runs it, so a mistake could only mislist or miss a word in a writer's search, and the changed behaviour is covered by tests that ran after the last edit.
+- Known limit: "pull oci://registry.example.com/colour", colour is listed. The issue names only http(s) URLs, and docs/ has no oci:// address.
+- Known limit: HTML "<code>colour</code>", colour is listed. The issue does not name HTML code elements, and docs/ has no HTML <code> element.
+- Known limit: "[page](docs/a\)colour.md)" with an escaped bracket, colour is listed. The link-target skip stops at the first ")", and docs/ has no escaped bracket in a link.
+- Known limit: a reference-style link definition such as "[x]: docs/colour.md", colour is listed. docs/ has no reference-style links.
+- Known limit: a ~~~ fence containing a ``` line, or the reverse, ends the skip early because the fence toggle does not check the opening marker, and the prose after it is listed. docs/ has no nested fences.
+RISK: low - the command only prints matches for a reader and is not run by any job or CI check, so a wrong line can only mislead a writer looking at docs/ prose.
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_spelling.py -k "prose or prints"
 - AC2: sandbox python -m pytest tests/test_spelling.py -k "names or fence"

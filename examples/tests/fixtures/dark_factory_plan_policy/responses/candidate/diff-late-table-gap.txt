@@ -1,9 +1,8 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC2: the verification row names no exact check. Its Check column says "covered by the tests", and its Evidence says only "passed", with no command, exit status or test name. The patch does add `test_form_has_no_color` in `tests/test_form.py`, which fails on base, so the row should name that test as its check and record a run after the last edit. Until then, AC2 is refused as `missing_coverage`.
-- AC1: the row's check is `pytest tests/test_migrations.py -k color` (exit 0, 1 passed), but the checks listed as run after the last edit are the two whole files (9 passed). The `-k color` run is not among them. Rerun that exact command after the last edit and record its exit status and result in the row. The new test `test_the_color_column_is_gone` in `tests/test_migrations.py` is the one it should select.
+- AC2: the verification table row has Check "covered by the tests", which names no exact command or test. The contract requires the test file and test name, so this row is `missing_coverage`. Change the row to name `tests/test_form.py::test_form_has_no_color`, run it after the last edit, and record its result. The patch already contains that test, and it fails on base because the base form has the `color` field.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox pytest tests/test_migrations.py -k color
+- AC1: sandbox python -m pytest tests/test_migrations.py -k color
 - AC2: refused missing_coverage
