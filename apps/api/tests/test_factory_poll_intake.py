@@ -146,6 +146,8 @@ class _PlantedIssue:
     base_labels: tuple[str, ...] = ()
     label: str = LABEL
     unlabeled_event_id: int | None = None
+    title: str = "Widget parser drops the last field"
+    body: str = "Parsing a three-field line yields two fields."
 
 
 @dataclass
@@ -379,6 +381,8 @@ class PollGitHub:
         return {
             "number": issue.number,
             "state": issue.state,
+            "title": issue.title,
+            "body": issue.body,
             "labels": [
                 {"name": name}
                 for name in ((issue.label,) if issue.labeled else ()) + issue.base_labels
@@ -2421,14 +2425,22 @@ def test_content_edit_keeps_the_occurrence_and_relabel_creates_a_new_one(
     number = github.plant_issue()
     _run_once(github)
     [first] = _occurrences(number)
+    [first_request] = _requests(number)
     first_event = github.issues[number].event_id
 
-    # A title/body edit after admission changes no intake-label event identity.
+    # A title/body edit after admission returns changed issue content while
+    # keeping the same canonical label event and the same occurrence/WorkItem.
+    github.issues[number].title = "Widget parser drops the last field (edited)"
+    github.issues[number].body = "Parsing an edited issue body yields two fields."
     github._etags["issues"] = '"edited-content"'
     github._etags["events"] = '"edited-events"'
     _run_once(github)
+    edited_body = github._issue_body(github.issues[number])
+    assert edited_body["title"] == "Widget parser drops the last field (edited)"
+    assert edited_body["body"] == "Parsing an edited issue body yields two fields."
+    assert github.issues[number].event_id == first_event
     assert [row["id"] for row in _occurrences(number)] == [first["id"]]
-    assert len(_requests(number)) == 1
+    assert _requests(number) == [first_request]
 
     # Remove then re-add the trigger label: a new canonical label event.
     github.unlabel_issue(number)
