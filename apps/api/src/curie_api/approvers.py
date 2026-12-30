@@ -144,7 +144,7 @@ class ExplicitUsers:
 class InvalidApprovers:
     """A declared approvers block the platform cannot read: a set admitting nobody.
 
-    Modelling this as a set rather than a special path is what keeps the
+    Modeling this as a set rather than a special path is what keeps the
     authorizer free of one. An unreadable block is not the absence of policy, it
     is policy nothing can evaluate, so it can determine nothing and admits
     nobody. That is exactly ``undetermined``, and the authorizer's existing
@@ -194,7 +194,7 @@ class UnboundRoute:
     as a binding present with no ``approvers`` block -- that one is still ADR-0034
     AC4's zero-setup default and still resolves through channel membership.
 
-    Like ``InvalidApprovers``, this is modelled as a set rather than a special
+    Like ``InvalidApprovers``, this is modeled as a set rather than a special
     path: it reports ``undetermined`` and the authorizer's existing fail-closed
     rule denies it, so nothing in ``authorizer.py`` needs to know this set
     exists. ``undetermined`` and not ``member=False`` because the clicker is not

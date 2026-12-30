@@ -21,7 +21,7 @@ silent, which is the defect that ticket closes.
     each other -- a case Bolt's self filter cannot see, since the two bot
     identities differ.
   - ``message``: only the direct-message lane (``channel_type == "im"``) is
-    processed. That is envelope validation, not a relevance judgement:
+    processed. That is envelope validation, not a relevance judgment:
     ``apps/dispatcher/slack-app-manifest.yaml`` subscribes to ``app_mention``
     and ``message.im`` only, so any other channel type is outside the declared
     subscription surface and is refused as ``UNSUBSCRIBED_LANE``. Bot authorship
@@ -217,7 +217,7 @@ def _post_placeholder(
     Whether the post may have landed still matters, but only for the log.
     A ``SlackApiError`` with Slack's own error code (other than ``fatal_error``)
     means Slack answered and refused, so no placeholder exists. Anything else (a
-    dropped connection, a timeout, ``fatal_error``, an unrecognised exception)
+    dropped connection, a timeout, ``fatal_error``, an unrecognized exception)
     may have failed after Slack accepted the post, so a placeholder may already
     be in the thread and the answer will arrive as a separate reply below it.
     That stale "On it" is the accepted cost of never losing the request.
@@ -1471,7 +1471,7 @@ def process_event(
     to its bot user id, from preflight's ``auth.test`` (ADR-0168 decision 6). A
     delivery from one of those bots is admitted in a thread, and its author is
     that bot user, never the event's ``user``, so the worker's sibling limit can
-    recognise it. That bot user is what an approval this turn raises later
+    recognize it. That bot user is what an approval this turn raises later
     shows as "Requested by", and what the agent sees as the turn's ``user``.
 
     ``admission`` is the caller-list check (ADR 0175). It has no default, so
@@ -1925,7 +1925,7 @@ def process_action(
         or action_id in (CONNECT_ACCOUNT_ACTION_ID, SOURCE_ACK_ACTION_ID)
     ):
         # URL buttons open a browser; confirming one must not replay a turn.
-        # Toggling a card's source acknowledgement (ADR 0297) resolves nothing.
+        # Toggling a card's source acknowledgment (ADR 0297) resolves nothing.
         if _retry_outcome is not None:
             _retry_outcome.append("refused")
         return None
@@ -2154,7 +2154,7 @@ class _DriverApprovalProbe:
                 result.append(503)
             finally:
                 # Keep the slot until the actual read-only task exits. Results
-                # are local to this envelope and published before signalling.
+                # are local to this envelope and published before signaling.
                 self._busy.release()
                 done.set()
                 self._work.task_done()
@@ -2576,7 +2576,7 @@ def register_handlers(
         context: dict[str, Any],
         next: Callable[[], BoltResponse],
     ) -> BoltResponse:
-        """Check release affinity before Events API's automatic acknowledgement.
+        """Check release affinity before Events API's automatic acknowledgment.
 
         Bolt event listeners auto-ack before their body runs (slack_bolt 1.30.0
         App.event / ThreadListenerRunner.run). Supported listener middleware

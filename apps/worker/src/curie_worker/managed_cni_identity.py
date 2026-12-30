@@ -358,7 +358,7 @@ class Placement:
             required = affinity.get("requiredDuringSchedulingIgnoredDuringExecution") or {}
             terms = []
             for term in required.get("nodeSelectorTerms") or []:
-                # Field selectors and numeric comparisons are not modelled: refuse.
+                # Field selectors and numeric comparisons are not modeled: refuse.
                 require(not term.get("matchFields"))
                 expressions = term.get("matchExpressions") or []
                 require(bool(expressions))

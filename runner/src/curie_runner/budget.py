@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 # The classification string carried on the error event and used by consumers
-# (F1's retry rules) to recognise a budget halt versus a model failure.
+# (F1's retry rules) to recognize a budget halt versus a model failure.
 BUDGET_CLASSIFICATION = "budget-exceeded"
 
 

@@ -333,7 +333,7 @@ class Agent(Base):
     # number, a ticket key, a thread ts -- and never a run id or a timestamp. A
     # partition IS a thread and owns a transcript, so an identity that changes
     # per delivery makes every transcript single-use and grows the state store
-    # without bound. Nothing secret belongs here either (the neighbouring
+    # without bound. Nothing secret belongs here either (the neighboring
     # `hook_generation` comment's discipline): a pointer is configuration, and it
     # must not be extended into anything carrying a VALUE from the payload.
     hook_partitions: Mapped[dict[str, Any] | None] = mapped_column(JSONB, default=None)
@@ -468,8 +468,8 @@ class AgentChannel(Base):
         #
         # Migration 0105 widens it by `trigger_label` (#4361, #4397 decision
         # 10): two agents may share a tracker location under different labels.
-        # Two unlabelled rows still collide; an explicit label equal to the
-        # configured tracker label beside an unlabelled row does not collide
+        # Two unlabeled rows still collide; an explicit label equal to the
+        # configured tracker label beside an unlabeled row does not collide
         # here, so `crud.channels.refuse_label_overlap` guards that case under
         # the pair advisory lock.
         UniqueConstraint(
@@ -633,7 +633,7 @@ class ThreadWorkspace(Base):
     )
 
 
-# ADR 0297: an approved flagged row stores the acknowledgement of exactly the
+# ADR 0297: an approved flagged row stores the acknowledgment of exactly the
 # snapshotted revision. Migration 0202 carries a frozen copy.
 APPROVAL_SOURCE_ACK_CHECK = (
     "(source_provenance IS NULL OR status <> 'approved' "
@@ -3309,7 +3309,7 @@ class FactorySlackRefusalPost(Base):
     """One Slack channel post owed for one refused trigger label (#5589).
 
     Keyed on the intake notice, because a refusal has no WorkItem. The lease,
-    attempt and acknowledgement columns match ``factory_slack_posts``.
+    attempt and acknowledgment columns match ``factory_slack_posts``.
     """
 
     __tablename__ = "factory_slack_refusal_posts"
@@ -3383,7 +3383,7 @@ class FactoryGrantNotice(Base):
     enrollment is still active at the WorkItem's generation. ``recipient`` is
     the owner's Slack user id at insert, null when no single link or binding
     could be resolved then. Delivery reads the active link again and does not
-    post to this snapshot. The lease, attempt and acknowledgement columns match
+    post to this snapshot. The lease, attempt and acknowledgment columns match
     ``factory_slack_posts``. The payload holds the issue key, title, issue URL
     and reconnect URL, and never a token, generation or Secret name.
     """
@@ -3786,7 +3786,7 @@ class Publication(Base):
     # A terminal publication does not release its thread fence until the
     # platform-authored outcome is durable in the transcript the next sandbox
     # rehydrates. Result delivery to Slack is a separate, independently retrying
-    # obligation and must not stand in for this acknowledgement.
+    # obligation and must not stand in for this acknowledgment.
     outcome_history_ready_at: Mapped[datetime | None] = mapped_column(default=None)
     result_delivery_attempts: Mapped[int] = mapped_column(server_default="0", default=0)
     result_delivery_error: Mapped[str | None] = mapped_column(Text, default=None)
@@ -4045,7 +4045,7 @@ class ApprovalAuditEntry(Base):
     actor: Mapped[str]
     actor_channel: Mapped[str | None] = mapped_column(default=None)
     # The proof attached to this actor (ADR-0106). Historical and system rows
-    # honestly retain NULL/false rather than being retro-labelled.
+    # honestly retain NULL/false rather than being retro-labeled.
     principal_kind: Mapped[str | None] = mapped_column(default=None)
     authenticated: Mapped[bool] = mapped_column(server_default="false", default=False)
     # The adapter that transported an `adapter` principal's decision (ADR-0154);
@@ -5670,7 +5670,7 @@ _PROVIDER_CK = (
 
 
 class ProviderInstallation(Base):
-    """A connected external account the tenant authorised (#2909, ADR 0166 step 4).
+    """A connected external account the tenant authorized (#2909, ADR 0166 step 4).
 
     ADR 0193 decision 3 restores this to ADR 0166's original meaning after ADR
     0168 decision 1 had made it one row per channel identity; that meaning now
@@ -6193,7 +6193,7 @@ class IdentityNamespace(Base):
     """Where a provider's user ids are unique, per tenant (#2910, ADR 0198 decision 1).
 
     For Slack, one ``slack_workspace`` per team id, and one ``slack_enterprise``
-    per Grid organisation id for HTTP receivers (ADR 0252, @spec
+    per Grid organization id for HTTP receivers (ADR 0252, @spec
     HTTP-INVOCATION-EXECUTION-21). ``authority`` is always the
     receiving installation's, never the event's (ADR 0198 decision 6, property
     3). Disabling a namespace keeps its links; resolution into it answers

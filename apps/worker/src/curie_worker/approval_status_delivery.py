@@ -362,7 +362,7 @@ class PostgresApprovalStatusStore:
     async def record_failure(
         self, work: ApprovalStatusWork, *, error: str, refused: bool
     ) -> str:
-        """Settle one failed attempt (counted at claim); returns the row's status afterwards."""
+        """Settle one failed attempt (counted at claim); returns the row's status afterward."""
 
         attempts = work.attempts
         if refused or attempts >= MAX_ATTEMPTS:

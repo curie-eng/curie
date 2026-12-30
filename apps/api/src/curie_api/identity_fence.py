@@ -144,7 +144,7 @@ class _WriterOwner:
                     if result not in (b"OK", "OK"):
                         raise IdentityWriterUnavailable()
                 else:
-                    # Acquisition or pending acknowledgement did not complete.
+                    # Acquisition or pending acknowledgment did not complete.
                     raise IdentityWriterUnavailable()
                 unlocked = await self.connection.scalar(text("SELECT pg_advisory_unlock(2250220)"))
                 if unlocked is not True:
@@ -206,7 +206,7 @@ async def mutation(
     pending: str | None = None
     primary: BaseException | None = None
     try:
-        # One deadline over the lock wait and the pending acknowledgement
+        # One deadline over the lock wait and the pending acknowledgment
         # (#5995). Expiry leaves pending unset, so finish() discards the lease,
         # and closing it releases the session lock on the server.
         try:

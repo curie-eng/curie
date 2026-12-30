@@ -5,7 +5,7 @@ Nothing else removes an acknowledged entry from ``curie:runs`` or
 settled turn stays in memory until the store refuses writes.
 
 The floor is computed and applied in one script (``_TRIM_SCRIPT``), so no
-delivery or acknowledgement can land between reading the groups and trimming.
+delivery or acknowledgment can land between reading the groups and trimming.
 Only the entries every group has already acknowledged, and that are older than
 the lag window, fall below it.
 """

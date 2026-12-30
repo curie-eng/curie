@@ -246,7 +246,7 @@ class RunnerHardening:
     drop_all_capabilities: bool = True
     no_new_privileges: bool = True
     # Bounded process/memory/cpu (chart runner limits: memory 768Mi, cpu "1").
-    # pids has no chart analogue; a fork-bomb ceiling is cheap defense here.
+    # pids has no chart analog; a fork-bomb ceiling is cheap defense here.
     pids_limit: int = 512
     memory_limit: str = "768m"
     cpu_limit: str = "1"

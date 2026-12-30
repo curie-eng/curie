@@ -67,7 +67,7 @@ def require_serving_token(runner_token: str | None, *, allow_tokenless: bool) ->
 
 # Claude Code built-ins that reach no one from a channel agent (#3336): the model
 # only burns a turn calling them, so a channel-bound turn drops them from the
-# catalogue.
+# catalog.
 CHANNEL_HIDDEN_TOOLS: tuple[str, ...] = ("SendMessage", "PushNotification")
 
 
@@ -171,7 +171,7 @@ class RunnerConfig:
     # Only require_serving_token consumes it; a set token always wins.
     allow_tokenless: bool = False
     # Whether this turn is bound to a channel, as the worker sent it (#3336).
-    # Absent or false keeps the catalogue unchanged.
+    # Absent or false keeps the catalog unchanged.
     channel_bound: bool = False
     # Per-agent reviewer override. None lets the adapter choose the credential's
     # provider default for the SDK's Opus alias (#4120).
@@ -193,7 +193,7 @@ class RunnerConfig:
 
     @property
     def catalogue_disallowed_tools(self) -> tuple[str, ...]:
-        """The tool names to remove from the model catalogue (#3336).
+        """The tool names to remove from the model catalog (#3336).
 
         The operator list in order, plus the channel-hidden built-ins when the
         turn is channel-bound.

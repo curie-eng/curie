@@ -151,7 +151,7 @@ def decision_marker(decision_id: uuid.UUID) -> str:
 
 
 def reply_marker(comment_id: int) -> str:
-    """The marker of the one acknowledgement of answering comment ``comment_id``."""
+    """The marker of the one acknowledgment of answering comment ``comment_id``."""
 
     return f"curie-factory-decision-reply:{comment_id}"
 

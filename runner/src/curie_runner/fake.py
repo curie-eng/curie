@@ -304,7 +304,7 @@ def progress_demo_turn() -> list[Any]:
 #     connector-call <name>: failed <reason> caller=<fp>
 #
 # ``<fp>`` is the first 16 hex characters of the sha256 of the X-Curie-Caller
-# value that connector was dialled with, or ``-`` without one, so a run can tie
+# value that connector was dialed with, or ``-`` without one, so a run can tie
 # a dial to its token without the token being printed. ``<reason>`` is the
 # caller proxy's refusal code when it refused, else the failure's exception
 # class name; neither ever carries exception text. With no connectors the
@@ -898,7 +898,7 @@ class FakeModelSession:
 
     ``connector_servers`` are the derived hosted connector entries the caller
     proxy fronts, headers already materialized. Only a prompt carrying
-    ``CONNECTOR_CALL_MARKER`` reads them; without it nothing is dialled.
+    ``CONNECTOR_CALL_MARKER`` reads them; without it nothing is dialed.
     """
 
     def __init__(

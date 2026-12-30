@@ -516,7 +516,7 @@ async def _cleanup_context(
     """Authority for cleaning up a capture's own checkpoint.
 
     Unlike ``_capture_context`` the source need not be the WorkItem's latest
-    request, nor unexpired, nor its WorkItem uncancelled: a predecessor whose
+    request, nor unexpired, nor its WorkItem uncanceled: a predecessor whose
     lease was lost after a successor was admitted, or whose WorkItem was
     cancelled after its capture, still tombstones its own checkpoint. Nor is the
     retained group

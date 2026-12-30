@@ -27,7 +27,7 @@ RoleBindings, which the provisioner creates before the webhook exists.
 
 What this prevents and what it only detects: the API server consults the guard
 before persisting a matched request, so an off-template workload in the
-workload namespace is refused, not observed afterwards. The webhook
+workload namespace is refused, not observed afterward. The webhook
 configuration itself cannot be guarded by any admission webhook, so its
 removal or change, and any request made while it is absent, is detected by
 reobservation of the control profile fact, never prevented here. The webhook

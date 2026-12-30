@@ -22,7 +22,7 @@ the id set keeps the overlap from delivering an event twice. History ids and
 comment ids are separate Jira sequences that share numbers, so each id is
 stored with its namespace (``h`` for a changelog history, ``c`` for a comment,
 ``i`` for an issue's creation). ``None`` is the first poll: only the latest
-label add of each labelled issue, or its creation when no add exists, is a
+label add of each labeled issue, or its creation when no add exists, is a
 notice. A redelivery that still happens (an event that left both window and
 set) is absorbed by the ``event_id`` keyed request id (ADR 0187).
 """

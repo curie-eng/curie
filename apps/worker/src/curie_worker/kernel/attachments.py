@@ -693,7 +693,7 @@ async def _discard_unclaimed_thread_set(
 ) -> None:
     """Discard a text boot's thread set whose claim raised, if nothing took it.
 
-    Only when the route afterwards is still what it was before the claim (none,
+    Only when the route afterward is still what it was before the claim (none,
     or the handle a failed handoff was replacing): then no new sandbox can be
     redeeming these capabilities. Any other answer, including a lookup that
     fails, leaves the bytes to the retention sweep rather than risk removing
