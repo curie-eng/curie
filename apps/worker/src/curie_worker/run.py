@@ -1407,7 +1407,7 @@ async def _supervise(
     restarting it keeps its siblings (runs, evals, killswitch, heartbeat) alive
     rather than letting the exception propagate out of the top-level gather and
     tear the whole worker down (#673). Paired with ``return_exceptions=True`` on
-    that gather, this is the defence-in-depth behind the per-entry isolation in
+    that gather, this is the defense-in-depth behind the per-entry isolation in
     ``StreamConsumer._consume``. ``CancelledError`` is a ``BaseException`` and
     still propagates, so cooperative shutdown is unaffected.
 

@@ -16,7 +16,7 @@ round record stores identities, a count, a digest and a fence, never question
 or answer text (ADR 0187, ADR 0199).
 
 It also owns answer admission (#5786): `admit_answer` is the one rule every
-tracker's intake hands a recognised, authorized ticket comment to. It decides
+tracker's intake hands a recognized, authorized ticket comment to. It decides
 whether the comment answers the current round, folds several answers into one
 attempt, queues one follow-up behind a live run, and keeps one receipt per
 comment so a redelivery returns its first outcome. It never reads the
@@ -1035,10 +1035,10 @@ _NOT_STARTED: Final = frozenset({"queued", "waiting"})
 
 @dataclass(frozen=True)
 class AnswerFacts:
-    """A recognised answer comment, as the tracker's intake hands it over.
+    """A recognized answer comment, as the tracker's intake hands it over.
 
     The intake has already checked the author's start authority, that the
-    author is a human and not the factory, and that the ticket is labelled and
+    author is a human and not the factory, and that the ticket is labeled and
     open. ``created_at`` is the tracker's own creation time of the comment;
     ``requester`` is the author in the ``<tracker kind>:<actor id>:<login>``
     form the mention paths write. The comment's text is never carried.

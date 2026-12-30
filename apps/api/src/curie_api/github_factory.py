@@ -1022,13 +1022,13 @@ async def _closed_round_answer(
 ) -> WebhookResult | None:
     """A comment on an issue whose round has ended: refused again when a
     webhook delivery of it was refused as an answer, for who wrote it or for
-    a closed or unlabelled ticket, else None.
+    a closed or unlabeled ticket, else None.
 
     That comment was an answer when it was made, so it never becomes a
     mention revision (#5787 decision 4) when the poll pass first lists it
     after another answer ended the round, however many rounds later, even
     if its author has since gained permission or the ticket was reopened or
-    labelled again. The webhook's own recorded verdict decides, not a
+    labeled again. The webhook's own recorded verdict decides, not a
     comparison of GitHub's whole-second creation time with the round's end.
     """
 
@@ -1112,7 +1112,7 @@ async def admit_answer_notice(
     notice: FactoryNotice,
     comment: Mapping[str, Any] | None,
 ) -> WebhookResult | None:
-    """Recognise one created issue comment as an answer and admit it (#5787).
+    """Recognize one created issue comment as an answer and admit it (#5787).
 
     The one GitHub recognition rule, shared by the webhook and the poll pass
     (ADR 0161: both doors admit identically). None when the comment is not an

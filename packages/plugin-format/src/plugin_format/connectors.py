@@ -429,7 +429,7 @@ class ConnectorSpec(BaseModel):
     #
     # The second exists because the first forces every deploy identity to be
     # able to read the credential -- CI, the operator, and anything driving a
-    # deploy. For a shared team token that is backwards, and it is what blocks
+    # deploy. For a shared team token that is backward, and it is what blocks
     # an in-cluster reconciler from ever applying a connector (ADR-0090): a
     # reconciler cannot hold every agent's credentials, but it can reference a
     # Secret that already exists.

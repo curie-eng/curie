@@ -221,7 +221,7 @@ class TurnIn(ChannelBinding):
     `attachments` are references, never bytes (ADR-0153 decision 1). Each `id`
     is the adapter's own, and the worker asks that adapter for the file. The
     empty default keeps a body from an adapter that predates the field valid.
-    The field has to be modelled: `extra="ignore"` would otherwise accept the
+    The field has to be modeled: `extra="ignore"` would otherwise accept the
     key and drop it.
     """
 

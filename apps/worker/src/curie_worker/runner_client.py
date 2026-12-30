@@ -575,7 +575,7 @@ class RunnerClient:
         self._connect_timeout_s = connect_timeout_s
         # Since ADR-0131 this is a per-request CEILING inside the delivery's one
         # overall deadline, not an independent clock. It stays the session
-        # default (so every caller without a budget is behaviourally unchanged)
+        # default (so every caller without a budget is behaviorally unchanged)
         # and is the upper half of the ``min`` in ``_request_timeout``.
         self._total_timeout_s = total_timeout_s
         self._session = session or aiohttp.ClientSession(

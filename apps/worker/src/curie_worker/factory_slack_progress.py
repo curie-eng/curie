@@ -12,7 +12,7 @@ whole life, across revisions. Its ``origin`` says how the root came to be:
    agent without a destination or whose destination has no single bound
    identity. The thread stays in the channel its root was posted to for as
    long as the agent has any destination: changing the destination moves only
-   WorkItems discovered afterwards, and clearing it stops every configured
+   WorkItems discovered afterward, and clearing it stops every configured
    thread.
 2. ``kickoff``: the API's Slack kickoff route inserts the thread already
    rooted at the message that started the run, so no root post is ever owed
@@ -196,7 +196,7 @@ _STEERING_AT_SOURCE: Final = """
 
 
 class FactorySlackProgressError(RuntimeError):
-    """A post lease or acknowledgement lost its compare and set."""
+    """A post lease or acknowledgment lost its compare and set."""
 
 
 def _escaped(value: object) -> str:
@@ -2029,7 +2029,7 @@ class PostgresFactorySlackStore:
         self,
         excluded: Sequence[uuid.UUID],
     ) -> AsyncIterator[tuple[FactorySlackCard, AsyncConnection] | None]:
-        """Claim one due card and hold its row lock through the send and acknowledgement."""
+        """Claim one due card and hold its row lock through the send and acknowledgment."""
 
         due = text(
             f"""

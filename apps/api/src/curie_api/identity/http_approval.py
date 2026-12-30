@@ -199,7 +199,7 @@ def approval_record_digest(approval: Approval) -> str:
         )
     if approval.source_provenance is not None:
         # ADR 0297: covered only on a row with a provenance snapshot, so no
-        # earlier seal changes. The acknowledgement rides with it.
+        # earlier seal changes. The acknowledgment rides with it.
         fields += ("source_provenance",)
         if approval.proof_request is None:
             fields += ("proof_source_ack",)
@@ -1400,7 +1400,7 @@ async def create_http_approval(
                     original_requester=require_linked,
                 )
                 # Held to the commit: a registration cannot land between this
-                # judgement and the insert (@spec REQUEST-APPROVAL-2).
+                # judgment and the insert (@spec REQUEST-APPROVAL-2).
                 try:
                     locked = await approver_tickets.locked_tool_route(writer, data)
                 except approver_tickets.ApproverTicketRefusal as error:

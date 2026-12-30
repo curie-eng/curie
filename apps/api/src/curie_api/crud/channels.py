@@ -424,7 +424,7 @@ async def update_channel_binding(
 
     That in-place mutation is exactly why `generation` exists (ADR-0096 D5): the
     row id is a stable identity, so a credential minted against this binding
-    before the move stays pointed at the row afterwards and would follow it to
+    before the move stays pointed at the row afterward and would follow it to
     its NEW owner. The generation is what makes the rebind observable to that
     credential. It is bumped UNCONDITIONALLY on every write to the ROUTE through
     this function, including one whose values are identical -- an operator

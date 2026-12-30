@@ -498,7 +498,7 @@ class GitLabTracker:
         return notices
 
     async def _cancellation(self, ref: TrackerIssueRef) -> _Pending | None:
-        """Cancel running issues that are closed, unlabelled or no longer available."""
+        """Cancel running issues that are closed, unlabeled or no longer available."""
 
         path = self._issue_path(ref)
         try:
@@ -534,8 +534,8 @@ class GitLabTracker:
     async def verify_current(self, notice: MarkedNotice) -> bool:
         """Re-reads the issue every time. A cancellation holds while the label is
         gone or the issue closed; an admission while its add is the latest one
-        on the open, labelled issue; a mention while its note stands; an answer
-        while its note stands on the open, labelled issue (#5789 decision 3)."""
+        on the open, labeled issue; a mention while its note stands; an answer
+        while its note stands on the open, labeled issue (#5789 decision 3)."""
 
         path = self._issue_path(notice.issue)
         try:

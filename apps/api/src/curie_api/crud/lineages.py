@@ -231,7 +231,7 @@ async def retire_abandoned_headless_lineage(
     expected_version = lineage.version
     # Capture the lookup keys too: the rollback on a compare-and-set miss
     # expires every persistent instance in this session, and touching an
-    # expired attribute afterwards would trigger implicit sync database I/O
+    # expired attribute afterward would trigger implicit sync database I/O
     # that the async session cannot run.
     expected_agent_id = lineage.agent_id
     expected_conversation_id = lineage.conversation_id

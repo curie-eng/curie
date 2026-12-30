@@ -6,7 +6,7 @@ tracker's `Tracker.read_ticket`, for every tracker kind: a GitHub issue with
 an App installation token minted fresh on every read, only for the
 installation the WorkItem recorded, so a run longer than the token's one hour
 lifetime keeps reading; a Jira issue with the tracker's own credential.
-Nothing is parsed, modelled or stored: the ticket is returned as the
+Nothing is parsed, modeled or stored: the ticket is returned as the
 tracker's markdown.
 """
 

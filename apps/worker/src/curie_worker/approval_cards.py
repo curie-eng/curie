@@ -141,7 +141,7 @@ class ApprovalCardRef:
 class LegacyCardMigration:
     """What one boot pass of the legacy rekey actually did.
 
-    Returned rather than only logged so the behaviour is directly assertable:
+    Returned rather than only logged so the behavior is directly assertable:
     "the pass ran" and "the pass moved something" are different facts, and a
     second run proving ``migrated == 0`` is how idempotence is pinned.
     """
@@ -177,7 +177,7 @@ def _parse_ref(data: dict[str, Any]) -> ApprovalCardRef | None:
     Shared by ``read`` and the legacy migration so the two can never drift on
     what a stored entry means. Unknown fields (notably the ``approval_id`` a
     pre-rekey entry carried) are dropped by construction: the ref is rebuilt
-    field by field rather than splatted, so re-serialising the result is how the
+    field by field rather than splatted, so re-serializing the result is how the
     stale discriminator gets stripped.
 
     The decode already happened in ``_load``; what is caught here is strictly
@@ -556,8 +556,8 @@ class ApprovalCardStore:
             # ``scan_iter`` yields ``str`` or ``bytes`` depending on how the
             # client was built (``decode_responses``), while every key this pass
             # DERIVES -- the target, the written-targets guard -- is always a
-            # ``str``. Normalise ONCE, here, and use only the normalised form
-            # below: an un-normalised ``bytes`` key compares unequal to its own
+            # ``str``. Normalize ONCE, here, and use only the normalized form
+            # below: an un-normalized ``bytes`` key compares unequal to its own
             # ``str`` target under ``decode_responses=False``, and for a legacy
             # entry whose thread key happens to equal its approval id that turns
             # the "already where it belongs" guard into a delete of a live
@@ -596,7 +596,7 @@ class ApprovalCardStore:
         False covers every "leave it alone" case as well as a lost NX race, so
         the caller's ``migrated`` count only ever grows on a real relocation.
 
-        ``key`` is the caller's ALREADY-NORMALISED ``str``, never the raw value
+        ``key`` is the caller's ALREADY-NORMALIZED ``str``, never the raw value
         ``scan_iter`` yielded, so the ``target == key`` comparison below is a
         like-for-like one whatever ``decode_responses`` the client was built
         with.
@@ -656,7 +656,7 @@ class ApprovalCardStore:
         # (never a renewed one) disposes of it -- which is categorically
         # different from minting a fresh fortnight for a dead ref.
         ttl_ms = pttl if pttl > 0 else self._ttl_s * 1000
-        # Re-serialised from the CURRENT ref shape, so the stale ``approval_id``
+        # Re-serialized from the CURRENT ref shape, so the stale ``approval_id``
         # discriminator does not travel to the new key and make the migrated
         # entry look legacy to the next pass.
         payload = json.dumps(asdict(ref))

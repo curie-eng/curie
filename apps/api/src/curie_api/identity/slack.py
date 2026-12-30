@@ -26,7 +26,7 @@ non-Grid workspace:
   (ADR 0261); ``derive`` is unchanged.
 
 The envelope ``team_id``, ``source_team``, ``authorizations`` and enterprise
-ids are never a sender team. Nothing is normalised: an id that differs only in
+ids are never a sender team. Nothing is normalized: an id that differs only in
 case or whitespace is a different id.
 """
 
@@ -89,7 +89,7 @@ class SlackEvidence(BaseModel):
     def _omit_absent_optionals(
         self, handler: SerializerFunctionWrapHandler, info: SerializationInfo,
     ) -> dict[str, Any]:
-        """Absent stays absent, so existing evidence serialises unchanged.
+        """Absent stays absent, so existing evidence serializes unchanged.
 
         @spec HTTP-INVOCATION-EXECUTION-24/26.
         """
@@ -182,7 +182,7 @@ def derive(
 
 SLACK_WORKSPACE_KIND = "slack_workspace"
 SLACK_ENTERPRISE_KIND = "slack_enterprise"
-# What the dispatcher's copier records for an organisation-wide install.
+# What the dispatcher's copier records for an organization-wide install.
 ENTERPRISE_INSTALL_SIGNAL = "is_enterprise_install"
 
 
@@ -229,8 +229,8 @@ def _ordinary_namespace(
     organisation = signals[0]
     if any(signal != organisation for signal in signals) or organisation not in organisations:
         return NAMESPACE_CONFLICT
-    # A member's user.team_id names their own workspace in the organisation,
-    # never the organisation id, so any home team other than the installation
+    # A member's user.team_id names their own workspace in the organization,
+    # never the organization id, so any home team other than the installation
     # qualifies for a mention and an answer alike (ADR 0261 decision 4).
     if home == installation_account:
         return NAMESPACE_CONFLICT
@@ -285,8 +285,8 @@ def _derive_grid(
     """ADR 0252 decisions 5 and 6 and ADR 0261 decisions 3 and 4.
 
     @spec HTTP-INVOCATION-EXECUTION-21/24. The context establishes the
-    organisation; payload enterprise ids only check it, and Grid team fields
-    can name a workspace or the organisation.
+    organization; payload enterprise ids only check it, and Grid team fields
+    can name a workspace or the organization.
     """
 
     user_id = evidence.user_id
@@ -383,7 +383,7 @@ def derive_registered_sender(
     nothing is exactly :func:`derive` with positive non-Grid evidence for its
     own account, except that a Slack Connect mention from its own members is
     attributed (ADR 0261); a Grid workspace registration resolves in its
-    organisation (ADR 0252). A plain one-to-one direct message resolves only in
+    organization (ADR 0252). A plain one-to-one direct message resolves only in
     the registration's own namespace from positive statements (ADR 0263), and
     only a direct message may carry a conversation type. A returned key is the
     registration's own key or the key of one of its trusted partner namespaces.

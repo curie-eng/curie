@@ -217,7 +217,7 @@ class Settings(BaseSettings):
     db_pool_ready_starved_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     db_pool_restart_starved_seconds: float = Field(default=120.0, ge=0, allow_inf_nan=False)
     # One deadline over the identity fence's advisory lock wait and its Valkey
-    # acknowledgement; expiry answers identity_writer_unavailable.
+    # acknowledgment; expiry answers identity_writer_unavailable.
     identity_fence_acquire_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
     # Single shared API key. Dev-only default; override in any shared deployment.

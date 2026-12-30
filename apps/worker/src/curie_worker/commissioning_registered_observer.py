@@ -1,6 +1,6 @@
 """Measured operator observer composition, not qualification, @spec COMMISSIONING-SERIES-8.
 
-No trial session is relabelled or exempted here. Complete membership, genuine
+No trial session is relabeled or exempted here. Complete membership, genuine
 SDK joins, checkpoints, final decisions and PC-6 publication remain unavailable.
 """
 

@@ -33,7 +33,7 @@ _STAGE_Y = 216
 _WRAPPED_STAGE_Y = 204
 _STAGE_LABEL_MAX = 20
 # Average advance of a 13 px semibold label character, and the clear space
-# kept between two neighbouring stage labels.
+# kept between two neighboring stage labels.
 _LABEL_CHAR_PX = 7.5
 _LABEL_GAP_PX = 8
 _LABEL_LINE_PX = 15
@@ -167,7 +167,7 @@ def _label_lines(label: str, count: int) -> list[str]:
     """A staged label on one line, or split at a word when it is too wide.
 
     The split falls at the word boundary that keeps the longer line shortest,
-    so neighbouring labels of a seven stage row do not run into each other.
+    so neighboring labels of a seven stage row do not run into each other.
     """
 
     width = _stage_step(count) - _LABEL_GAP_PX

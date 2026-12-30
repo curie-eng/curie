@@ -577,7 +577,7 @@ class ModelSession(Protocol):
         ...
 
     async def abort(self) -> None:
-        """Stop the subprocess group without waiting for a control acknowledgement."""
+        """Stop the subprocess group without waiting for a control acknowledgment."""
         ...
 
 
@@ -604,7 +604,7 @@ def hidden_restore_tools(
     *,
     probe_complete: bool,
 ) -> tuple[str, ...]:
-    """The connector ``restore`` tools to keep out of the model catalogue.
+    """The connector ``restore`` tools to keep out of the model catalog.
 
     @spec ACTION-EXECUTOR-8. A connector that advertises both ``restore`` and
     ``observe_version`` (from the boot ``tools/list``) has its
@@ -744,7 +744,7 @@ def build_options(
         tools=cast("Any", {"type": "preset", "preset": "claude_code"}),
         allowed_tools=[],
         # Anthropic documents WebSearch as a provider-executed server tool.
-        # ``disallowed_tools`` removes a tool from the model catalogue; unlike
+        # ``disallowed_tools`` removes a tool from the model catalog; unlike
         # ``allowed_tools`` it is not a permission preauthorization. See:
         # https://platform.claude.com/docs/en/agents-and-tools/tool-use/web-search-tool
         # https://github.com/anthropics/claude-agent-sdk-python#using-tools

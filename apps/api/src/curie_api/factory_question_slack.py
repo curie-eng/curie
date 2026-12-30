@@ -271,7 +271,7 @@ async def answer(
             )
             url = None
             if ask.mapping[1] != "public":
-                # A public acknowledgement carries no URL (ADR 0291 decision 2).
+                # A public acknowledgment carries no URL (ADR 0291 decision 2).
                 try:
                     url = issue_link(registry, issue, repository)
                 except ForgeError:

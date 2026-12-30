@@ -160,7 +160,7 @@ def verify(
     """
 
     claims = verify_claims(token, api_key, scope=scope, now=now)
-    # Equality, not "at least": a generation that ran BACKWARDS (a rolled-back
+    # Equality, not "at least": a generation that ran BACKWARD (a rolled-back
     # row) must not revive a token either.
     return (
         claims is not None

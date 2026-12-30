@@ -957,7 +957,7 @@ class FileTransport(Protocol):
 
 
 class RemoteFileSource:
-    """Bounded file reads using the worker's owned, cancellable HTTP transport."""
+    """Bounded file reads using the worker's owned, cancelable HTTP transport."""
 
     def __init__(
         self,
