@@ -207,10 +207,11 @@ the plan, plan review or diff review actually supports. Keep the reason and
 evidence current when revisions change a choice. Do not reconstruct an
 unrecorded rationale or invent an alternative to fill a slot.
 
-The pull request body contains exactly one heading line `## Decisions`, after
-the summary and before the acceptance checklist. The section ends at the next
-line beginning with `## `, or at the end of the body. Its nonblank lines use
-exactly one of these two forms:
+The pull request body contains exactly one heading line `## Decisions`, in the
+closed `Technical details` section that `references/pull-request-text.md`
+defines, after `## Acceptance criteria` and before `## Reviews`. The section
+ends at the next line beginning with `## `, or at the end of the body. Its
+nonblank lines use exactly one of these two forms:
 
 1. One to seven entries, numbered contiguously from 1, each on one line:
 
@@ -619,7 +620,9 @@ Call the `Agent` tool exactly as in step 5, with `subagent_type`
 numbered acceptance criteria, each check you ran with its exit status, the
 current verification table, for each delegated row the declared check entry
 it relies on, the plan review's verdict with every plan review finding and
-how you resolved it, and, from round 2 on, the previous round's findings.
+how you resolved it, the draft title and visible text of the pull request with
+its pictures, as `references/pull-request-text.md` describes, and, from round 2
+on, the previous round's findings.
 The reviewer reads the diff in `/workspace` itself. Do not pass `isolation` or
 `model`. Set `run_in_background` to `false` (required; never omit it); wait
 for the foreground call to return before any other tool call.
@@ -729,19 +732,22 @@ Call `mcp__curie__publish_changes` once, with:
 
 1. `title`: a short summary that ends with the issue reference, for example
   `Add inch to centimeter conversion (#12)`.
-2. `body`: a short summary of the change, then, when the tracker is GitHub,
+2. `body`: follow `references/pull-request-text.md` beside this skill for the
+  whole body: the visible text, then, when the tracker is GitHub,
   `Closes #<number>` (for GitLab and Jira Cloud the platform adds the ticket
-  reference), then the `## Decisions` section defined in "Decision record",
-  then an acceptance checklist that maps each criterion to its evidence, then the
-  checks you ran with their results, then the verification table with every
-  delegated or blocked check, its cause and the evidence the verification
-  contract requires. Under `## Reviews`, give the plan review verdict and
+  reference), then the closed `Technical details` section. First correct every
+  `TEXT:` note. The closed section holds, in this order, an acceptance
+  checklist that maps each criterion to its evidence under
+  `## Acceptance criteria`, then the `## Decisions` section defined in
+  "Decision record". Under `## Reviews`, give the plan review verdict and
   each finding's resolution, then each completed diff review round's verdict
   and the resolution of its findings. Include reviewer `NOTES:` you did not
   address, and anything else you did not verify or deliberately declined.
   Under `## Merge risk`, copy the grade and reason from the `RISK:` line of
   the approving diff review; never change the grade. When that review has no
-  `RISK:` line, write `Not graded.`.
+  `RISK:` line, write `Not graded.`. Under `## Checks`, give the checks you ran
+  with their results, then the verification table with every delegated or
+  blocked check, its cause and the evidence the verification contract requires.
 
 After calling it, end your turn and say that the publication request is
 pending. Do not report `wait_ci`; the platform reports it (step 10). Do not call it twice. Never push with git; the platform publishes

@@ -1,10 +1,13 @@
 REVIEWER: diff-reviewer
 VERDICT: APPROVE
 NOTES:
-- Known limit: days=030 (leading zero), returns 422 although the value is 30, because parse_days's regex requires a first digit of 1-9.
-- Style: one blank line before `@route("/orders/summary")`; the surrounding module uses two.
-- Fix before publishing: pull request body, the red-on-base paragraph. Change "Both tests must fail with 404" to "Both tests should fail, since the route is absent on the base commit," because the 404 is not yet observed. Change the local run steps to follow docs/local-verification.md: use the non-default ports and endpoint, register cleanup before `docker compose up -d postgres`, and verify teardown afterwards.
-RISK: high - a fault in the tenant filter would expose one tenant's order counts to another, and the only test for that (AC2) runs in the delegated CI check, which has not yet run on this head commit.
+- Known limit: days=030 or days=007, which are whole numbers within 1 to 365, return 422 because the regex in `parse_days` in widgets/orders.py requires a first digit from 1 to 9.
+- Style: widgets/orders.py has one blank line before `@route("/orders/summary")`; the surrounding module uses two between top-level definitions.
+- TEXT: The draft says "Both tests must fail with 404." tests/db/test_summary.py does not assert the status code. On base the route is absent, so the reply is not the expected list and the tests fail at the `reply.json` assertion. Replace the 404 claim with that fact.
+- Fix before publishing: the red-on-base procedure in the delegated-rows part of the body, at the `docker compose up -d postgres` step. Replace it with the startup that docs/local-verification.md specifies: its own ports and endpoint, cleanup registered before startup, and teardown verified.
+
+RISK: high - A mistake in the `tenant_id` filter in widgets/orders.py would expose one tenant's per-team order counts to another tenant, and the only evidence for that filter is the CI test `tests/db/test_summary.py -k tenant`, which has not run yet.
+
 VERIFICATION:
 - AC1: delegated Database tests
 - AC2: delegated Database tests

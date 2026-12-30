@@ -1178,7 +1178,7 @@ def test_progress_posts_once_in_one_root_across_revisions_failures_and_restarts(
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     root_ts = root.response["ts"]
     (thread,) = stack.threads()
     assert (thread["work_item_id"], thread["channel_identity"], thread["channel"]) == (
@@ -1729,7 +1729,7 @@ def test_the_switch_off_posts_nothing_and_a_worker_with_it_on_posts_what_is_owed
     )
     assert built is True
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     texts = [
         call.text for call in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     ]
@@ -1990,7 +1990,9 @@ def test_the_production_worker_runtime_posts_owed_progress_only_with_the_switch_
 
     def rooted() -> bool:
         roots = stack.slack.roots(stack.factory_token)
-        return bool(roots) and roots[0].text.startswith(f"Factory run: {REPO} #{number}")
+        return bool(roots) and roots[0].text.startswith(
+            f"Factory run: {REPO} issue ticket #{number}"
+        )
 
     monkeypatch.setenv("CURIE_FACTORY_SLACK_PROGRESS_ENABLED", "false")
     # Any chat call ends the wait early; with the switch off none may arrive in
@@ -4444,14 +4446,14 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     """
 
     assert render_post("root", {"repository_path": REPO, "issue_id": "9"}) == (
-        f"Factory run: {REPO} #9"
+        f"Factory run: {REPO} issue ticket #9"
     )
     assert (
         render_post(
             "root",
             {"repository_path": REPO, "display_key": "BOT-9", "issue_id": "9", "title": "T"},
         )
-        == f"Factory run: {REPO} BOT-9 T"
+        == f"Factory run: {REPO} issue ticket BOT-9 T"
     )
 
     number = next(_ISSUES)
@@ -4473,7 +4475,9 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     assert len(posts) == 3, [post.text for post in posts]
     root, card, reply = posts
     assert not root.params.get("thread_ts")
-    assert root.text == f"Factory run: {REPO} #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+    assert root.text == (
+        f"Factory run: {REPO} issue ticket #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+    )
     assert card.text == f"{CARD_POST}#{number} Totals &lt;are&gt; off &amp; late"
     assert reply.text == f"{READY}{pr_url}"
     for post in (card, reply):
@@ -4784,7 +4788,7 @@ def test_progress_card_configured_thread_gets_a_one_line_root_and_the_card_as_fi
     stack.drain()
 
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text == f"Factory run: {REPO} #{number} Totals are off\n{url}"
+    assert root.text == f"Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
     replies = stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     assert [call.text for call in replies] == [f"{CARD_POST}#{number} Totals are off"]
     (card,) = replies
