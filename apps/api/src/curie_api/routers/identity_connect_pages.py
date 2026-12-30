@@ -233,7 +233,7 @@ def render_connect_page(
 def render_pair_page(
     *, user_id: str, workspace_id: str, slack: SlackLabels, action: SignIn | ConfirmForm
 ) -> str:
-    """The service-mode page: sign in with GitHub, then confirm both accounts (ADR 0321)."""
+    """The service-mode page: sign in with GitHub, then confirm both accounts (ADR 0322)."""
     if isinstance(action, SignIn):
         github = None
         step = (

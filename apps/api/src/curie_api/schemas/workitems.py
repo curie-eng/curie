@@ -510,7 +510,7 @@ class FactorySlackSteerIn(BaseModel):
 
 
 class FactoryAccountLinkOut(BaseModel):
-    """What a person without account links can do now (ADR 0321).
+    """What a person without account links can do now (ADR 0322).
 
     ``offered`` carries a single-use ``url`` for that person alone: it goes only
     into a private message, never into a thread, a log or a stored row.

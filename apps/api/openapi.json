@@ -11739,7 +11739,7 @@
         "type": "object"
       },
       "FactoryAccountLinkOut": {
-        "description": "What a person without account links can do now (ADR 0321).\n\n``offered`` carries a single-use ``url`` for that person alone: it goes only\ninto a private message, never into a thread, a log or a stored row.\n``recent`` means a link was issued to them moments ago. ``setup_needed``\nnames the chart values the operator has not set. ``off`` means the operator\nturned linking off.",
+        "description": "What a person without account links can do now (ADR 0322).\n\n``offered`` carries a single-use ``url`` for that person alone: it goes only\ninto a private message, never into a thread, a log or a stored row.\n``recent`` means a link was issued to them moments ago. ``setup_needed``\nnames the chart values the operator has not set. ``off`` means the operator\nturned linking off.",
         "properties": {
           "missing": {
             "items": {

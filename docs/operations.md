@@ -3689,7 +3689,7 @@ its waiting deadline expires.
 
 ### Factory Slack steering
 
-A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an operator-managed account link from the person to a code-host account, created with the platform key:
+A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an active Slack link and an active code-host account link for the person. On a service-mode installation people create both themselves ([account linking in service mode](#account-linking-in-service-mode)). An operator can also map a code-host account to an existing principal with the platform key:
 
 1. `POST /identity/admin/{tenant_id}/code-host-links` with `principal_id`, `code_host_kind` (`github`), `host` (for example `github.com`), the numeric `account_id`, and `created_by_principal_id`. An account already actively linked answers 409 `link_exists`.
 2. `POST /identity/admin/{tenant_id}/links/{link_id}/revoke` ends a link. A revoked link, a disabled principal or a lost write permission refuses a mention that was queued before the change.
@@ -5656,6 +5656,65 @@ short-lived user token, and retains only the account link and display login.
 Without both client settings, the linking action is hidden and its routes
 answer 404. GitHub Enterprise Server uses the factory code host web and API
 bases. The callback requires HTTPS on the Console origin.
+
+### Account linking in service mode
+
+On an installation with `factory.modelAuthMode: service`, a person whose mention
+in a factory run's Slack thread is refused because no account is linked to them
+gets a private message with a **Link your accounts** button
+([ADR 0322](adr/0322-service-installations-link-accounts-through-github-sign-in.md)).
+They sign in with GitHub, check the two account names, confirm, and send their
+message again. The link works once, for 10 minutes. Linking gives no permission:
+Curie still reads the person's current repository access from GitHub each time.
+
+Set it up once:
+
+1. In the factory GitHub App's settings, under **Identifying and authorizing
+   users**, add the callback URL
+   `https://console.example.com/api/identity/connect/github/callback`, with your
+   Console origin in place of `https://console.example.com`. It must match exactly.
+   GitHub redirects the person's browser there, so the address has to open from
+   their browser and does not have to be public.
+2. On the same page, copy the **Client ID** and generate a client secret. Store
+   the secret in a Kubernetes Secret in the release namespace.
+3. Set these values and upgrade the release:
+
+   ```yaml
+   console:
+     origin: https://console.example.com
+   factory:
+     githubAppClientId: Iv1.example
+     githubAppClientSecretExistingSecret: acme-github-oauth
+     githubAppClientSecretExistingSecretKey: clientSecret
+   ```
+
+The Console must be served over `https` at that origin, with `/api` passed on to
+the API as the bundled Console image does. An installation that already uses
+Console organization sign-in keeps the origin and path of `CURIE_OIDC_REDIRECT_URI`
+instead of `console.origin`. The App needs no additional permission. The Slack
+app needs `app_mentions:read` and `chat:write`, which it already has. With
+`users:read` and `team:read` the page also shows the person's Slack name and
+workspace name; without them it shows the ids only.
+
+Until every value is set, the private message names the ones that are missing.
+`factory.accountLinking: false` turns the offer off: open links stop working and
+existing links stay. This flow is not offered in personal mode, on a tenant with
+a configured directory or HTTP identity authority, or for a repository outside
+the configured GitHub host.
+
+One person has one Slack account per workspace and one GitHub account per host.
+An account that belongs to someone else is refused and never moved. To see who
+is linked, and to remove a link:
+
+```bash
+curie cluster account-links
+curie cluster account-links --unlink <LINK_ID>
+```
+
+A removed link stops counting at the person's next message, and they can link
+the account again. Remove the links of a person who confirmed a link that
+someone else sent them: the Slack account in the pair could otherwise use their
+repository permission in factory threads.
 
 ### Factory voice drafts
 

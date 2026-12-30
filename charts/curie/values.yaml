@@ -1356,7 +1356,7 @@ factory:
   githubAppClientSecretExistingSecretKey: clientSecret
   # Service mode: a person whose Slack message the factory refuses, because no
   # GitHub account is linked to them, gets a private link and links both accounts
-  # by signing in with GitHub (ADR 0321). Needs githubAppClientId, the client
+  # by signing in with GitHub (ADR 0322). Needs githubAppClientId, the client
   # secret above and an https console.origin; until they are set the message names
   # what is missing. false stops new links and keeps existing ones.
   accountLinking: true

@@ -222,7 +222,7 @@ _KICKOFF_EARLIER_ATTEMPTS: Final = (
 )
 
 
-# What a person without account links reads, privately (ADR 0321). The API
+# What a person without account links reads, privately (ADR 0322). The API
 # decides the state; an unknown one is an ordinary refusal.
 _LINK_NOTICES: Final = {
     "offered": (

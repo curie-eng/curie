@@ -2729,6 +2729,10 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     // OAuth linking settings are first-class values from introduction (#5719).
     "FACTORY_GITHUB_APP_CLIENT_ID",
     "FACTORY_GITHUB_APP_CLIENT_SECRET",
+    // Account linking reads chart values from introduction (ADR 0322). The API
+    // never read CURIE_CONSOLE_ORIGIN before, so no release set it there.
+    "FACTORY_ACCOUNT_LINKING_ENABLED",
+    "CURIE_CONSOLE_ORIGIN",
     "FACTORY_INTAKE",
     // Repair is opt-in through its chart value from the first release.
     "FACTORY_MAINTENANCE_REPAIR_ENABLED",

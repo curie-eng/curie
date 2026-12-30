@@ -3296,6 +3296,29 @@ impl ApiClient {
             .context("decoding directory administration response")
     }
 
+    /// End one identity link (`POST /identity/admin/{tenant}/links/{id}/revoke`).
+    pub async fn revoke_identity_link(
+        &self,
+        tenant_id: uuid::Uuid,
+        link_id: uuid::Uuid,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/identity/admin/{tenant_id}/links/{link_id}/revoke",
+                self.base_url
+            ))
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await
+            .context("account link removal request")?;
+        Self::expect_ok(response, "account link removal")
+            .await?
+            .json()
+            .await
+            .context("decoding account link removal response")
+    }
+
     pub async fn put_directory_config(
         &self,
         tenant_id: &str,

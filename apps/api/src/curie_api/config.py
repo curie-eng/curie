@@ -501,7 +501,7 @@ class Settings(BaseSettings):
     factory_model_auth_mode: Literal["service", "personal"] = "service"
     factory_github_app_client_id: str = ""
     factory_github_app_client_secret: SecretStr = SecretStr("")
-    # Service mode: people link their own Slack and GitHub accounts (ADR 0321).
+    # Service mode: people link their own Slack and GitHub accounts (ADR 0322).
     # On by default; it offers nothing until the App client id and secret and an
     # https Console origin are set. False stops new links and keeps existing ones.
     factory_account_linking_enabled: bool = True

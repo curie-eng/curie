@@ -1,4 +1,4 @@
-"""Slack and GitHub account linking on a service-mode installation (ADR 0321).
+"""Slack and GitHub account linking on a service-mode installation (ADR 0322).
 
 A service-mode installation may have no Console organization sign-in, so nobody
 can become a principal there. This module makes the factory GitHub App's user

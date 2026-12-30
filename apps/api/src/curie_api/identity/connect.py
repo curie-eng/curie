@@ -148,7 +148,7 @@ async def issue_for_sender(
     """A new token for this sender, or None when none may be issued now.
 
     ``relink`` also accepts a linked sender: the caller found that the person's
-    GitHub link is gone, and confirming restores it (ADR 0321).
+    GitHub link is gone, and confirming restores it (ADR 0322).
     """
 
     resolution = await resolve_principal(

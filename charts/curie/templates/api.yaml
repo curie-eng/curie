@@ -462,7 +462,7 @@ spec:
             {{- $consoleOrigin := dig "console" "origin" "" (.Values | toYaml | fromYaml) }}
             {{- if $consoleOrigin }}
             # Where a person's browser reaches the console, for the account link
-            # and its GitHub callback URL (ADR 0321). The worker renders the same value.
+            # and its GitHub callback URL (ADR 0322). The worker renders the same value.
             - name: CURIE_CONSOLE_ORIGIN
               value: {{ $consoleOrigin | quote }}
             {{- end }}

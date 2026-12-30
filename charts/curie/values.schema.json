@@ -810,7 +810,7 @@
     "console": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Console origin for the rejected Claude plan direct message (#5720) and for service-mode account linking (ADR 0321). Empty omits the reconnect button and leaves account linking not set up.",
+      "description": "Console origin for the rejected Claude plan direct message (#5720) and for service-mode account linking (ADR 0322). Empty omits the reconnect button and leaves account linking not set up.",
       "properties": {
         "origin": {"type": "string"}
       }

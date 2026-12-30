@@ -1,4 +1,4 @@
-"""Offer a private account link to a person a factory thread refused (ADR 0321).
+"""Offer a private account link to a person a factory thread refused (ADR 0322).
 
 A refusal for a missing Slack or GitHub link is final for its message. On a
 service-mode installation this module adds what the person can do about it: a
