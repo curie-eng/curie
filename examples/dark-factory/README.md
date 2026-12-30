@@ -28,7 +28,9 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    numbered questions. Once the questions are posted the platform ends the
    session: no further tool call runs, and the run is not prompted to continue.
 3. `pin_criteria`: pin the acceptance criteria, or ask on the ticket when the
-   request is ambiguous.
+   request is ambiguous. When the ticket is too big for one run, build the part
+   that the rest builds on and name the rest in the pull request, or, when
+   there is no such part, ask one question that proposes two or three tickets.
 4. `plan`: read the repository's own guidance, find its test commands, and
    write a plan.
 5. `plan_review`: [`agents/plan-reviewer.md`](agents/plan-reviewer.md)
