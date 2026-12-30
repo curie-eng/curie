@@ -414,6 +414,7 @@ def test_valid_read_returns_the_issue_and_comments_verbatim_and_stores_nothing(
         "execution_seconds": int(
             (execution["execution_deadline"] - execution["started_at"]).total_seconds()
         ),
+        "draft_publication": True,
     }
     # Addressed by repository id, with the App installation token.
     assert [r.url.path for r in _github_reads(case)] == [
@@ -570,7 +571,14 @@ def test_a_jira_work_item_reads_its_ticket_through_the_jira_tracker(
     response = _read(case, context["capability"])
     assert response.status_code == 200, response.text
     result = response.json()
-    assert set(result) == {"issue", "url", "ticket", "execution_deadline", "execution_seconds"}
+    assert set(result) == {
+        "issue",
+        "url",
+        "ticket",
+        "execution_deadline",
+        "execution_seconds",
+        "draft_publication",
+    }
     assert result["issue"] == key
     assert result["url"] == f"https://{jira_fake.SITE_HOST}/browse/{key}"
     assert result["ticket"].startswith(f"# {JIRA_SUMMARY}\n\n{JIRA_DESCRIPTION}")
