@@ -981,6 +981,10 @@ class ThreadPublicationLineage(Base):
     code_host_installation_id: Mapped[int | None] = mapped_column(BigInteger, default=None)
     code_host_pr_id: Mapped[str | None] = mapped_column(default=None)
     base_ref: Mapped[str | None] = mapped_column(default=None)
+    # SHA-256 of the title and body the code host last confirmed for this
+    # lineage's pull request (#6529). NULL on rows created before this existed.
+    published_title_sha256: Mapped[str | None] = mapped_column(default=None)
+    published_body_sha256: Mapped[str | None] = mapped_column(default=None)
     # Revisions started by GitHub review feedback that does not mention the
     # factory, and when the first one past the cap was refused (#5794).
     plain_feedback_revisions: Mapped[int] = mapped_column(server_default="0", default=0)
