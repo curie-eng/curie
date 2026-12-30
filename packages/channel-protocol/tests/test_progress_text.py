@@ -49,7 +49,7 @@ def _milestone(
         (ProgressState.PUBLISHING, "Task status: Publishing"),
         (ProgressState.COMPLETE, "Task complete"),
         (ProgressState.FAILED, "Task failed"),
-        (ProgressState.CANCELLED, "Task cancelled"),
+        (ProgressState.CANCELLED, "Task canceled"),
     ],
 )
 def test_a_card_names_its_state_in_plain_words(state: ProgressState, heading: str) -> None:

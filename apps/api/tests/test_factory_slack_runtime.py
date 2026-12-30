@@ -4611,7 +4611,7 @@ def test_key_events_refused_posts_once_per_notice(
     assert all(not call.params.get("thread_ts") for call in refused)
     assert {call.params["channel"] for call in refused} == {CHANNEL}
     for call in refused:
-        issue = int(call.text.split(" #", 1)[1].split(" ·", 1)[0])
+        issue = int(call.text.split(" #", 1)[1].split("\n", 1)[0])
         assert call.params["client_msg_id"] == refusal_delivery_id(notice_ids[issue])
     assert (
         _rows("SELECT tracker_issue_id FROM curie.work_items WHERE tracker_issue_id LIKE '91%'")
@@ -4644,7 +4644,7 @@ def test_key_events_refused_posts_once_per_notice(
     )
     stack.drain()
     refused = [call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]
-    dupes = [call for call in refused if f"#{lost_number} ·" in call.text]
+    dupes = [call for call in refused if f"#{lost_number}\n" in call.text]
     assert len(dupes) == 2
     assert dupes[0].params["client_msg_id"] == refusal_delivery_id(lost_id)
     assert dupes[1].params["client_msg_id"] == refusal_delivery_id(lost_id)

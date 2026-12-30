@@ -265,12 +265,14 @@ def test_ci_causes_match_the_literal_set_in_workitems() -> None:
         (
             "merge_conflict",
             "the pull request has merge conflicts with its base branch, so GitHub ran no "
-            "pull request checks. The pull request stays open; resolve the conflicts to continue.",
+            "pull request checks. The pull request stays open; please resolve the conflicts to "
+            "continue.",
         ),
         (
             "ci_unverified",
             "the pull request's CI could not be verified, so the run did not complete. "
-            "The Reason line below says why. The pull request stays open; check it yourself.",
+            "The Reason line below says why. The pull request stays open; please check it "
+            "yourself.",
         ),
     ],
 )
