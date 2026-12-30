@@ -1,130 +1,115 @@
-"""The dark factory pull request text reference and its worked example.
+"""The worked example in the dark factory's pull request text reference (#6498).
 
-Run with ``PYTHONPATH=apps/api/src python3 examples/tests/test_dark_factory_pull_request_text.py``
-(the same test class is collected by ``uv run pytest -q`` in CI).
+The example is what a run copies, so it has to survive the code that reads a
+pull request body and follow the rules the same file states. These checks read
+that one example; they are not a Markdown parser for other layouts.
 """
 
 from __future__ import annotations
 
 import re
 import subprocess
-import tempfile
-import unittest
 from pathlib import Path
 
+import pytest
 from curie_api.factory_decisions_section import fold_decisions_section, parse_decisions_section
 
 ROOT = Path(__file__).resolve().parents[2]
-REFERENCE = (
-    ROOT
-    / "examples"
-    / "dark-factory"
-    / "skills"
-    / "implement-issue"
-    / "references"
-    / "pull-request-text.md"
-)
-PARTS = (
-    "Background",
-    "The problem",
-    "The fix",
-    "Before and after",
-    "Before you merge",
-)
+REFERENCE = ROOT / "examples/dark-factory/skills/implement-issue/references/pull-request-text.md"
+VISIBLE = ["In short", "What changed", "How it was built", "What was tested", "Before you merge"]
+CLOSED = ["Acceptance criteria", "Decisions", "Reviews", "Merge risk", "Checks"]
 
 
-def example_body() -> str:
-    """The one full example body from the reference file."""
+@pytest.fixture(scope="module")
+def example() -> str:
+    """The body in the reference's one ``markdown`` block.
+
+    The block has a longer fence, because the body holds ``mermaid`` blocks.
+    """
     text = REFERENCE.read_text(encoding="utf-8")
-    blocks = re.findall(
-        r"^```markdown[ \t]*\n(.*?)^```[ \t]*$",
-        text,
-        re.MULTILINE | re.DOTALL,
+    blocks = re.findall(r"^````markdown\n(.*?)^````$", text, re.MULTILINE | re.DOTALL)
+    assert len(blocks) == 1
+    return str(blocks[0])
+
+
+@pytest.fixture(scope="module")
+def visible(example: str) -> str:
+    """What a reader sees without opening the closed section."""
+    return example.split("<details>", 1)[0]
+
+
+def headings(text: str) -> list[str]:
+    return re.findall(r"^## (.+)$", text, re.MULTILINE)
+
+
+def section(text: str, name: str) -> str:
+    return text.split(f"\n## {name}\n", 1)[1].split("\n## ", 1)[0]
+
+
+def without_diagrams(text: str) -> str:
+    return re.sub(r"^```mermaid\n.*?^```$", "", text, flags=re.MULTILINE | re.DOTALL)
+
+
+def test_the_example_keeps_its_closed_section_after_the_decisions_fold(example: str) -> None:
+    assert parse_decisions_section(example)
+
+    folded = fold_decisions_section(example)
+    # The fold ran, and it did not rename the outer section.
+    assert folded != example
+    assert re.findall(r"^<summary>(.*)</summary>$", folded, re.MULTILINE)[0] == "Technical details"
+    depths = [0]
+    for tag in re.findall(r"^</?details>$", folded, re.MULTILINE):
+        depths.append(depths[-1] + (1 if tag == "<details>" else -1))
+    assert min(depths) == 0
+    assert max(depths) == 2
+    assert depths[-1] == 0
+    assert folded.rstrip().endswith("</details>")
+
+
+def test_the_example_has_its_sections_in_order(example: str, visible: str) -> None:
+    assert [name for name in headings(f"\n{visible}") if name in VISIBLE] == VISIBLE
+    assert headings(example.split("<details>", 1)[1]) == CLOSED
+    assert re.search(r"^Closes #\d+$", visible, re.MULTILINE)
+
+
+def test_the_example_stays_short_and_plain(visible: str) -> None:
+    in_short = section(f"\n{visible}", "In short")
+    assert len(in_short.split()) <= 110
+    assert in_short.count("Example:") == 1
+    assert "`" not in in_short
+    assert len(without_diagrams(visible).split()) <= 700
+
+
+def test_the_example_shows_the_parts_and_one_request(visible: str) -> None:
+    built = section(visible, "How it was built")
+    assert re.findall(r"^```mermaid\n(\w+)", built, re.MULTILINE) == [
+        "flowchart",
+        "sequenceDiagram",
+    ]
+    assert visible.count("```mermaid") == 2
+
+
+def test_the_example_says_what_was_tested(visible: str) -> None:
+    tested = section(visible, "What was tested")
+    rows = [
+        [cell.strip() for cell in line.strip("|").split("|")]
+        for line in tested.splitlines()
+        if line.startswith("|")
+    ]
+    assert rows[0] == ["What we tried", "What should happen", "Result"]
+    results = [row[2] for row in rows[2:]]
+    assert 1 <= len(results) <= 8
+    assert all(re.match(r"(Passed|Failed|Not run)\b", result) for result in results)
+    assert re.search(r"^Real use: ", tested, re.MULTILINE)
+
+
+def test_the_example_passes_the_pull_request_body_check(example: str, tmp_path: Path) -> None:
+    body = tmp_path / "body.md"
+    body.write_text(example, encoding="utf-8")
+    done = subprocess.run(
+        ["bash", str(ROOT / "scripts/check-pr-body.sh"), str(body)],
+        capture_output=True,
+        text=True,
+        check=False,
     )
-    if len(blocks) != 1:
-        raise AssertionError(f"expected one markdown example block, found {len(blocks)}")
-    return blocks[0].rstrip("\n") + "\n"
-
-
-class PullRequestTextReferenceTests(unittest.TestCase):
-    def test_example_is_accepted_and_folded_under_the_technical_summary(self) -> None:
-        body = example_body()
-
-        entries = parse_decisions_section(body)
-        self.assertGreaterEqual(len(entries), 1)
-
-        folded = fold_decisions_section(body)
-        first_details = folded.find("<details>")
-        self.assertNotEqual(first_details, -1, f"no closed section in: {folded}")
-        self.assertTrue(
-            folded[first_details:].startswith("<details>\n<summary>Technical details</summary>"),
-            "the outer closed section must be Technical details: "
-            f"{folded[first_details:first_details + 120]}",
-        )
-
-        depth = 0
-        outer_closed_at = None
-        inner_opened = False
-        for match in re.finditer(r"<details>|<summary>.*?</summary>|</details>", folded):
-            tag = match.group(0)
-            if tag == "<details>":
-                depth += 1
-                if depth == 2:
-                    inner_opened = True
-            elif tag == "</details>":
-                self.assertGreater(depth, 0, f"closing </details> before its <details>: {folded}")
-                depth -= 1
-                if depth == 0 and outer_closed_at is None:
-                    outer_closed_at = match.start()
-            elif depth == 1 and outer_closed_at is None:
-                summary = tag[len("<summary>") : -len("</summary>")]
-                self.assertEqual(summary, "Technical details")
-        self.assertEqual(depth, 0, f"unclosed <details> in: {folded}")
-        self.assertIsNotNone(outer_closed_at, f"outer <details> never closed: {folded}")
-        assert outer_closed_at is not None
-        self.assertEqual(
-            folded[outer_closed_at + len("</details>") :].strip(),
-            "",
-            "the outer Technical details block must close at the end of the body",
-        )
-        self.assertTrue(inner_opened, "the Decisions fold must be nested inside Technical details")
-
-    def test_example_follows_the_visible_top_rules_and_pr_body_guard(self) -> None:
-        body = example_body()
-        closing = re.search(r"^Closes #[0-9]+$", body, re.MULTILINE)
-        self.assertIsNotNone(closing, "the body needs a Closes #<number> line")
-        assert closing is not None
-        top = body[: closing.start()]
-        self.assertNotIn("<details>", body[: closing.end()])
-        self.assertTrue(top.startswith("**Background.** "), "the body must start with Background")
-
-        positions = []
-        for part in PARTS:
-            match = re.search(rf"^\*\*{re.escape(part)}\.\*\* \S", top, re.MULTILINE)
-            self.assertIsNotNone(match, f"missing visible part: {part}")
-            assert match is not None
-            positions.append(match.start())
-        self.assertEqual(positions, sorted(positions), "the five parts are out of order")
-
-        self.assertLessEqual(len(top.split()), 170, f"visible top is too long:\n{top}")
-        self.assertNotIn("`", top, "the visible top must not contain a code span")
-        self.assertNotIn("<details>", top, "the visible top must not be inside a closed section")
-        self.assertRegex(
-            top, r"\*\*Before you merge\.\*\* Risk: (?:low|medium|high|not graded)\."
-        )
-
-        with tempfile.TemporaryDirectory() as temp_dir:
-            body_file = Path(temp_dir) / "body.md"
-            body_file.write_text(body, encoding="utf-8")
-            done = subprocess.run(
-                ["bash", str(ROOT / "scripts" / "check-pr-body.sh"), str(body_file)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("passed", done.stdout)
-
-
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    assert done.returncode == 0, done.stdout + done.stderr
