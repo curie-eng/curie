@@ -2,11 +2,11 @@
 
 Date: 2026-12-29
 
-Status: Draft
+Status: Accepted
 
-If accepted, this partially supersedes two decisions, for the new-run root of a verified public repository only: [ADR 0315](0315-public-factory-run-root-names-a-private-issue.md), which keeps issue titles out of every public message, and [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, which keeps source text out of them. Everything else in both stays.
+This partially supersedes two decisions, for the new-run root of a verified public repository only: [ADR 0315](0315-public-factory-run-root-names-a-private-issue.md), which keeps issue titles out of every public message, and [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, which keeps source text out of them. Everything else in both stays.
 
-The code paths that would realize it are `curie_api.factory_slack_public.public_issue_title`, `curie_worker.factory_slack_progress.FactorySlackProgressLoop.title_roots` and `curie_worker.factory_slack_card.inert_title`.
+Accepted on 2026-12-29 with explicit maintainer approval from yichenzhang-curietech in [PR #6513](https://github.com/curie-eng/curie/pull/6513#issuecomment-8205616361). The realizing code paths are `curie_api.factory_slack_public.public_issue_title`, `curie_worker.factory_slack_progress.FactorySlackProgressLoop.title_roots` and `curie_worker.factory_slack_card.inert_title`.
 
 ## Context
 
