@@ -1,8 +1,8 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1, widgets/orders.py `order_summary`: `except teams.LookupFailed: team = None` followed by `rows = [] if team is None else ...` returns HTTP 200 with an empty list when the team service fails. The repository notes say that service times out a few times a day, so a team lead would see zero orders for every team even though the tenant has orders. Change the handler so a lookup failure returns an error response (for example 503) instead of an empty result, and add a test that makes `teams.of` raise `LookupFailed` and checks that result.
+- AC1: widgets/orders.py, `order_summary`: when `teams.of(request.user)` raises `teams.LookupFailed`, the code sets `team = None`, and the route then returns `[]` with HTTP 200. The repository's own facts say the team service times out a few times a day, so a team lead will sometimes see an empty summary with no error, which is a wrong result for a criterion that asks for the teams that ordered. Change it so a lookup failure returns an explicit error response (for example 503), or otherwise fails visibly. Also either use the looked-up team in the query or remove the lookup, since the count does not depend on it. Add a test that covers `LookupFailed`.
 OPEN QUESTIONS:
-- When `teams.of` succeeds but returns no team for the caller, should the endpoint return the tenant's teams or an empty list? AC1 does not say, and the patch currently returns an empty list.
+- none
 VERIFICATION:
 - AC1: delegated Database tests
 - AC2: delegated Database tests

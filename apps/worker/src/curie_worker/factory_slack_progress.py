@@ -306,7 +306,8 @@ def _with_url(line: str, url: object) -> str:
 
 
 def _root_line(payload: dict[str, Any]) -> str:
-    line = f"Factory run: {_escaped(payload.get('repository_path') or '')} {_issue_label(payload)}"
+    repository = _escaped(payload.get("repository_path") or "")
+    line = f"Factory run: {repository} issue ticket {_issue_label(payload)}"
     title = payload.get("title")
     if title:
         line += f" {_escaped(title)}"
@@ -1202,7 +1203,7 @@ class PostgresFactorySlackStore:
                 return "Factory run"
             line = (
                 f"Factory run: {_escaped(reference.repository_path)} "
-                f"#{_escaped(reference.issue_id)}"
+                f"issue ticket #{_escaped(reference.issue_id)}"
             )
             return _with_url(line, reference.url)
         if self.public_role and work.kind == "card":

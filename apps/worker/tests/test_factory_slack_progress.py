@@ -672,7 +672,7 @@ def test_tracker_started_runs_keep_configured_channel_behavior(stack: Stack) -> 
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     thread = _thread(work_item_id)
     assert (thread["origin"], thread["root_ts"]) == ("configured", root.response["ts"])
     assert [post["kind"] for post in _posts(work_item_id)] == ["root", "card"]
