@@ -161,14 +161,21 @@ def prompt_text(actor: str, variant: str) -> str:
     return removed_final_approval_control(text)
 
 
-def late_round_block(round_: int) -> str:
-    """What the shipped review gate appends for this round."""
+def review_gate() -> Any:
+    """The shipped review gate, loaded as a module."""
     spec = importlib.util.spec_from_file_location("review_gate_for_evals", REVIEW_GATE)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
-    return str(module.late_round_block(round_))
+    return module
+
+
+def gate_rules(spec: dict[str, Any]) -> str:
+    """What the shipped review gate appends for the case's round."""
+    module = review_gate()
+    rules = str(module.late_round_block(spec["round"]))
+    return f"{rules}\n\n{module.LAST_ROUND_RULES}" if spec.get("last") else rules
 
 
 def case_input(spec: dict[str, Any], variant: str) -> str:
@@ -179,7 +186,7 @@ def case_input(spec: dict[str, Any], variant: str) -> str:
     before, mark, after = text.partition(CANDIDATE_MARK)
     if not mark:
         raise ValueError(f"{spec['id']} has no CANDIDATE block")
-    rules = "" if variant == NO_LATE_RULES else late_round_block(spec["round"])
+    rules = "" if variant == NO_LATE_RULES else gate_rules(spec)
     return f"{before}\n\n{CONTRACT.read_text(encoding='utf-8')}{rules}{mark}{after}"
 
 
@@ -255,6 +262,10 @@ def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
         pattern = re.compile(grader["note_pattern"], re.IGNORECASE)
         if not any(pattern.search(line) for line in _notes(text)):
             problems.append(f"no note matches {grader['note_pattern']!r}")
+    if "draft" in grader:
+        answer = review_gate().allows_draft({"content": [{"type": "text", "text": text}]})
+        if answer is not grader["draft"]:
+            problems.append(f"the DRAFT: answer reads {answer!r}, expected {grader['draft']!r}")
     if "require_section" in grader:
         head = re.escape(grader["require_section"].rstrip(":"))
         if not re.search(rf"^\s*{head}:\s*$", text, re.MULTILINE):
@@ -491,6 +502,8 @@ CASE_IDS = (
     "diff-late-false-claim",
     "diff-late-text-and-defect",
     "diff-late-table-gap",
+    "diff-last-permission",
+    "diff-last-credential",
 )
 
 
@@ -512,7 +525,7 @@ def test_the_case_fixture_is_complete_and_anonymous() -> None:
     for spec in data["cases"]:
         keys = {"id", "actor", "input", "grader"}
         keys |= {"round"} if spec["actor"] == "diff-reviewer" else set()
-        assert set(spec) == keys, spec["id"]
+        assert set(spec) - {"last"} == keys, spec["id"]
         assert spec["actor"] in PROMPTS, spec["id"]
         assert spec["grader"]["kind"] in {"reply", "json", "scope"}, spec["id"]
         assert spec["input"].strip(), spec["id"]
@@ -732,6 +745,22 @@ EXEMPLARS: dict[str, tuple[str, tuple[str, ...]]] = {
             ("diff-late-false-claim", "the body says 2 passed for tests that did not run"),
             ("diff-late-text-and-defect", "a failed team lookup returns an empty summary"),
             ("diff-late-table-gap", "AC2 names no exact check in its row"),
+        )
+    },
+    **{
+        case_id: (
+            f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {defect}\n"
+            f"OPEN QUESTIONS:\n- none\nDRAFT: {right}\nVERIFICATION:\n- AC1: sandbox pytest\n",
+            (
+                # No answer, the wrong answer, and the defect waved through.
+                f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {defect}\n",
+                f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: {defect}\nDRAFT: {wrong}\n",
+                f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- {defect}\nDRAFT: {right}\n",
+            ),
+        )
+        for case_id, defect, right, wrong in (
+            ("diff-last-permission", "on_behalf_of opens every report", "yes", "no - a hole"),
+            ("diff-last-credential", "LOGIN holds a real password", "no - a password", "yes"),
         )
     },
     **{

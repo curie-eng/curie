@@ -13,7 +13,7 @@ from .forges.hosts import factory_code_host_entry
 from .forges.paths import valid_repository_path
 from .forges.ports import CodeHost
 from .forges.registry import forges_registry
-from .forges.trackers import issue_link
+from .forges.trackers import issue_link, tracker_for_work_item
 from .forges.types import CiRollup, PullRequestRef, RepositoryRef
 from .models import FactorySlackPublicThread, ThreadPublicationLineage, WorkItem
 
@@ -27,30 +27,31 @@ async def reserve_public_root(
     )
 
 
-async def _shareable_github_repository(
+async def _verified_public_repository(
     repository: RepositoryRef,
     installation: int | None,
     *,
     settings: Settings,
     client: httpx.AsyncClient,
 ) -> tuple[CodeHost, str, RepositoryRef] | None:
-    """The stored GitHub repository resolved through the installation, when public."""
+    """The stored GitHub repository resolved through the installation, when public.
+
+    Raises ``ForgeError`` when the code host did not answer, so a caller can
+    tell "not public" from "not known".
+    """
 
     if repository.kind != "github" or not repository.project_id.isdecimal() or installation is None:
         return None
-    try:
-        entry = factory_code_host_entry(forges_registry(settings))
-        if (
-            entry.config.host != repository.host
-            or await entry.installation_for(repository) != installation
-        ):
-            return None
-        host = entry.adapter(
-            client, installations={repository.path: installation}, repository=repository
-        )
-        resolved = await host.resolve_repository(repository.project_id)
-    except ForgeError:
+    entry = factory_code_host_entry(forges_registry(settings))
+    if (
+        entry.config.host != repository.host
+        or await entry.installation_for(repository) != installation
+    ):
         return None
+    host = entry.adapter(
+        client, installations={repository.path: installation}, repository=repository
+    )
+    resolved = await host.resolve_repository(repository.project_id)
     if (
         resolved != repository
         or resolved.path.casefold() != repository.path.casefold()
@@ -60,17 +61,82 @@ async def _shareable_github_repository(
     return host, entry.html_base, resolved
 
 
+async def _shareable_github_repository(
+    repository: RepositoryRef,
+    installation: int | None,
+    *,
+    settings: Settings,
+    client: httpx.AsyncClient,
+) -> tuple[CodeHost, str, RepositoryRef] | None:
+    """The verified public repository, or None when it is not public or not known."""
+
+    try:
+        return await _verified_public_repository(
+            repository, installation, settings=settings, client=client
+        )
+    except ForgeError:
+        return None
+
+
+async def _public_thread_item(session: AsyncSession, work_item_id: uuid.UUID) -> WorkItem | None:
+    """The WorkItem, only when it has a public Slack thread."""
+
+    return await session.scalar(
+        select(WorkItem)
+        .join(FactorySlackPublicThread, FactorySlackPublicThread.work_item_id == WorkItem.id)
+        .where(WorkItem.id == work_item_id)
+    )
+
+
 async def public_issue_reference(
     session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings
 ) -> dict[str, str]:
     """The public root's issue facts from the stored GitHub identity, with no provider read."""
 
-    item = await session.scalar(
-        select(WorkItem)
-        .join(FactorySlackPublicThread, FactorySlackPublicThread.work_item_id == WorkItem.id)
-        .where(WorkItem.id == work_item_id)
-    )
+    item = await _public_thread_item(session, work_item_id)
     return {} if item is None else _issue_reference(item, settings=settings)
+
+
+async def public_issue_title(
+    session: AsyncSession, work_item_id: uuid.UUID, *, settings: Settings, client: httpx.AsyncClient
+) -> dict[str, str]:
+    """The public root's issue facts with the issue's title, for a public repository only.
+
+    The code host verifies now that the repository is publicly readable, and
+    only then is the title read. Any other repository answers nothing. Raises
+    ``ForgeError`` when a read failed, so the caller may ask again.
+    """
+
+    item = await _public_thread_item(session, work_item_id)
+    reference = {} if item is None else _issue_reference(item, settings=settings)
+    if item is None or not reference:
+        return {}
+    issue, repository = item.tracker_issue, item.repository
+    installation = item.code_host_installation_id
+    # Give the connection back before asking the code host. A slow answer must
+    # not hold one that the next run's first message needs.
+    await session.rollback()
+    public = await _verified_public_repository(
+        repository, installation, settings=settings, client=client
+    )
+    if public is None:
+        return {}
+    # The title is read from the tracker, never from a stored copy: a copy may
+    # hold words the issue's author removed before the repository was public.
+    tracker = tracker_for_work_item(
+        forges_registry(settings), client, issue, repository, installation
+    )
+    content = await tracker.read_source_content(issue)
+    # The title is read by repository path. Verifying again proves the path still
+    # named this public repository, not a private one that took a freed name.
+    if (
+        await _verified_public_repository(
+            repository, installation, settings=settings, client=client
+        )
+        is None
+    ):
+        return {}
+    return {**reference, "title": content.title}
 
 
 def _issue_reference(item: WorkItem, *, settings: Settings) -> dict[str, str]:

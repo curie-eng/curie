@@ -65,7 +65,7 @@ builds and other toolchains need the setup described in the
 | [`kubectl`](https://kubernetes.io/docs/tasks/tools/) | Kubernetes operations, required for every context |
 | [`helm`](https://helm.sh/docs/intro/install/) | Curie installation, required for every context |
 | The released `curie` CLI | install it with the command below |
-| An [Anthropic](https://console.anthropic.com/) API key (`sk-ant-`) or an [OpenRouter](https://openrouter.ai/) API key (`sk-or-`) | Anthropic defaults to `claude-sonnet-5-5` for implementation and `claude-opus-5-5` for review. OpenRouter defaults to `z-ai/glm-5.3-flash` for implementation and `openai/gpt-6.1-sol` for review. Plan on about 5 USD of available OpenRouter credit per run; actual spend varies. The command asks once, or reads `CURIE_CREDENTIALS`. |
+| An [Anthropic](https://console.anthropic.com/) API key (`sk-ant-`) or an [OpenRouter](https://openrouter.ai/) API key (`sk-or-`) | Anthropic defaults to `claude-sonnet-5-6` for implementation and `claude-opus-5-5` for review. OpenRouter defaults to `z-ai/glm-5.3-flash` for implementation and `openai/gpt-6.2-sol` for review. Plan on about 5 USD of available OpenRouter credit per run; actual spend varies. The command asks once, or reads `CURIE_CREDENTIALS`. |
 | A GitHub account | your own GitHub App and the trial repository |
 
 For the default new-kind path on Docker Desktop, plan for **at least 16 GiB
@@ -1016,7 +1016,7 @@ State labels Curie manages, one at a time:
 | `curie-factory:pr-open` | Finished with a pull request; removed when that pull request merges (it stays if the pull request closes without merging) |
 | `curie-factory:needs-human` | Failed or expired; the status comment says why |
 
-A cancelled run removes every state label. When the pull request merges, the label is removed and the status comment ends with `Pull request merged: <url>`. The factory itself sends no status transition on any tracker, so Jira and GitLab status stays with your own automation; a closing keyword in the pull request (`Closes #<id>`) is the code host's own automation and may still close the issue. Curie never changes your `curie-factory` label.
+A canceled run removes every state label. When the pull request merges, the label is removed and the status comment ends with `Pull request merged: <url>`. The factory itself sends no status transition on any tracker, so Jira and GitLab status stays with your own automation; a closing keyword in the pull request (`Closes #<id>`) is the code host's own automation and may still close the issue. Curie never changes your `curie-factory` label.
 
 ## Local kind capacity and recovery
 

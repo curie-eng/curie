@@ -86,7 +86,7 @@ QUESTIONS_LABEL: Final = "curie-factory:questions"
 MARKER_PREFIX: Final = "curie-factory-questions:"
 _GITHUB_REQUESTER = re.compile(r"github:[0-9]+:([A-Za-z0-9][A-Za-z0-9-]{0,38})")
 ANSWER_LINE: Final = (
-    "Answer in a plain comment on this ticket. Anyone who could have started this "
+    "Please answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
 )
 
@@ -956,7 +956,7 @@ async def rows_an_older_replica_settled(
 # status comment says so, since the round takes no answer (#5787).
 QUESTIONS_UNRECORDED_LINE: Final = (
     "This run's questions could not be recorded, so a reply to them does not "
-    "restart this ticket. Add the label again to start a new run.\n"
+    "restart this ticket. Please add the label again to start a new run.\n"
 )
 
 
@@ -1151,6 +1151,45 @@ def _log_answer(
     logger.info(message, outcome, work_item_id, comment_id, request_id)
 
 
+async def _not_started(session: AsyncSession, pending: uuid.UUID | None) -> bool:
+    """Whether the request an answer created can still start, so it reads every
+    answer made until it does.
+
+    A waiting request past its wait deadline can no longer be claimed; the
+    expiry sweep (on the same clock) ends it, so an answer never coalesces into
+    it.
+    """
+
+    from .workitems.lifecycle import database_now
+
+    if pending is None:
+        return False
+    found = await session.scalar(
+        select(ExecutionRequest.id).where(
+            ExecutionRequest.id == pending,
+            ExecutionRequest.status.in_(_NOT_STARTED),
+            or_(
+                ExecutionRequest.wait_deadline.is_(None),
+                ExecutionRequest.wait_deadline > await database_now(session),
+            ),
+        )
+    )
+    return found is not None
+
+
+async def takes_answer(session: AsyncSession, row: FactoryQuestionRound) -> bool:
+    """Whether the run's Slack thread still answers this round, read with no lock.
+
+    The round is ``outstanding``, or its answer's attempt has not started and
+    reads a further answer too (ADR 0286 decision 7). A later message in the
+    thread is guidance for the attempt that runs, not an answer.
+    """
+
+    if row.state == OUTSTANDING:
+        return True
+    return row.state == ANSWERED and await _not_started(session, row.pending_request_id)
+
+
 async def admit_answer(session: AsyncSession, facts: AnswerFacts) -> AnswerOutcome:
     """Decide what one answer comment does, in one transaction; commits.
 
@@ -1265,26 +1304,7 @@ async def _decide(session: AsyncSession, work_item: WorkItem, facts: AnswerFacts
     seen_version, seen_state, seen_pending = row.version, row.state, row.pending_request_id
     asking_request_id = row.asking_request_id
     pending = seen_pending
-    # A waiting request past its wait deadline can no longer be claimed; the
-    # expiry sweep (on the same clock) ends it, so an answer never coalesces
-    # into it.
-    from .workitems.lifecycle import database_now
-
-    startable = (
-        await session.scalar(
-            select(ExecutionRequest.id).where(
-                ExecutionRequest.id == pending,
-                ExecutionRequest.status.in_(_NOT_STARTED),
-                or_(
-                    ExecutionRequest.wait_deadline.is_(None),
-                    ExecutionRequest.wait_deadline > await database_now(session),
-                ),
-            )
-        )
-        if pending is not None
-        else None
-    )
-    if startable is not None:
+    if await _not_started(session, pending):
         result = AnswerOutcome(COALESCED, None, False)
     else:
         pending = answer_request_id(work_item.tracker_issue, facts.comment_id)

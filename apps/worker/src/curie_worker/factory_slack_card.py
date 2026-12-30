@@ -32,6 +32,7 @@ from curie_internal.factory_cause import (
     cause_text,
     notice_cause_text,
 )
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
 CardState = Literal[
@@ -51,6 +52,18 @@ _MARKS: Final[dict[str, str]] = {
 }
 # A Slack user id as the dispatcher verified it; anything else is not mentioned.
 _SLACK_USER: Final = re.compile(r"^[UW][A-Z0-9]{2,}$")
+# Control characters, and the invisible ones that reorder or hide the text around them.
+_HIDDEN: Final = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f\u202a-\u202e\u2060-\u2069\ufeff]"
+)
+# What Slack turns into a mention, a channel link or a web link by itself: "@name",
+# "#name", "scheme://" and "name.tld". A "mrkdwn" text object does so unless its
+# ``verbatim`` is true, and the gateway sends the default, false.
+# https://docs.slack.dev/reference/block-kit/composition-objects/text-object
+# The last branch keeps the gateway from reading "**" in a title as Markdown bold,
+# which would rewrite a path such as "**/*.py".
+_AUTO_LINKED: Final = re.compile(r"[@#](?=\w)|:(?=//)|(?<=\w)\.(?=[^\W\d_])|\*(?=\*)")
+_ZERO_WIDTH_SPACE: Final = "\u200b"
 _NEEDS_HELP: Final = "This run needs your help to continue."
 _SEE_TICKET: Final = "Please see the ticket for the details and a suggested next step"
 _NEEDS_A_PERSON: Final = frozenset({"failed", "expired"})
@@ -67,6 +80,21 @@ def escaped(value: object, *, limit: int = _TEXT_MAX) -> str:
     bounded = raw if len(raw) <= limit else raw[: limit - 3] + "..."
     return (
         bounded.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("](", "] (")
+    )
+
+
+def inert_title(title: str) -> str:
+    """An untrusted issue title as one bounded line with no live mention or link.
+
+    ``escaped`` keeps the title from using Slack's own markup. A zero width
+    space after each character that starts an automatic mention or link keeps
+    Slack from adding one by itself.
+    """
+
+    # The link break is made before the cut, so the space it adds counts.
+    visible = _HIDDEN.sub("", " ".join(title.split())).replace("](", "] (")
+    return _AUTO_LINKED.sub(
+        lambda found: found.group() + _ZERO_WIDTH_SPACE, escaped(visible, limit=_TITLE_MAX)
     )
 
 
@@ -137,6 +165,8 @@ class CardRequest:
     # The work item was cancelled after a questions run. The card then stops
     # instead of saying the run is waiting on an answer.
     work_item_cancelled: bool = False
+    # Whether this thread takes the answers too, and not only the ticket.
+    answer_here: bool = False
 
 
 def _view(request: CardRequest) -> PhaseView | None:
@@ -292,12 +322,19 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         else:
             sentence = _sentence(cause_text(str(request.terminal_cause or "")))
         body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
+        draft_url = _http(request.pr_url)
+        if request.terminal_cause == REVIEW_NOT_APPROVED and draft_url is not None:
+            label = f"View draft pull request #{request.pr_number}"
+            links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=draft_url))
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"
             links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
     elif state == "waiting on answers":
-        body.extend(["", ":question: *Waiting on answers.* Reply on the ticket to continue."])
+        where = "Please reply on the ticket to continue."
+        if request.answer_here:
+            where = f"{where} {_ANSWER_HERE}"
+        body.extend(["", f":question: *Waiting for an answer.* {where}"])
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"
@@ -325,6 +362,14 @@ def starting_text(subject: CardSubject) -> str:
 
     title = escaped(subject.issue_title, limit=_TITLE_MAX) if subject.issue_title else ""
     return f"Factory run starting: {escaped(subject.issue_label)} {title}".strip()
+
+
+# How to answer in the thread. It says that the reply leaves Slack, since the
+# ticket can have other readers than the channel.
+_ANSWER_HERE: Final = (
+    "You can also answer here. Please mention this app in a reply with your answer, "
+    "and it will be copied to the ticket."
+)
 
 
 def _ask(line: str, url: str) -> str:
@@ -383,12 +428,17 @@ def public_stop_text(
     return _stop_notice(str(cause or ""), where=where, issue_url=issue_url, pull_url=pull_url)
 
 
-def question_text(user: str | None, issue_url: str = "") -> str:
-    """The one notify reply for a request that asked questions on its ticket."""
+def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = False) -> str:
+    """The one notify reply for a request that asked questions on its ticket.
+
+    ``answer_here`` adds how to answer in the thread, only where that works.
+    """
 
     who = mention(user)
     ask = _ask("Please answer it there, and the work will continue", issue_url)
     notice = f"There's a question for you on this ticket.\n{ask}"
+    if answer_here:
+        notice = f"{notice}\n{_ANSWER_HERE}"
     return f"{who} {notice}" if who else notice
 
 
@@ -398,6 +448,48 @@ def ready_text(user: str | None, url: str) -> str:
     who = mention(user)
     notice = _ask("The pull request is ready for you to review", url)
     return f"{who} {notice}" if who else notice
+
+
+# Why a run that asked for a person needs nobody any more, by its recorded state.
+HELP_OVER_WORKING: Final = "working"
+HELP_OVER_ANSWERED: Final = "answered"
+HELP_OVER_CHECKS_PASSED: Final = "checks_passed"
+HELP_OVER_MERGED: Final = "merged"
+HELP_OVER_CLOSED: Final = "closed"
+HELP_OVER_CANCELLED: Final = "cancelled"
+_NO_LONGER: Final = "This run no longer needs your help."
+_HELP_OVER_TEXT: Final[dict[str, str]] = {
+    HELP_OVER_WORKING: (
+        f"{_NO_LONGER} It's working again, and you'll get a message here when the pull request is "
+        "ready."
+    ),
+    HELP_OVER_ANSWERED: (
+        "The question on this ticket has been answered. The work is continuing, and there's "
+        "nothing you need to do right now."
+    ),
+    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged successfully.",
+    HELP_OVER_CLOSED: (f"{_NO_LONGER} The pull request was closed, so there's nothing left to do."),
+    HELP_OVER_CANCELLED: (
+        f"{_NO_LONGER} The ticket was closed or its factory label was removed, so there's nothing "
+        "left to do."
+    ),
+}
+
+
+def help_over_text(state: str, pull_url: str) -> str:
+    """The one reply after a call for help that nobody has to answer any more.
+
+    It mentions no one, because there is nothing to do. ``pull_url`` is empty
+    where the message may not show it.
+    """
+
+    if state == HELP_OVER_CHECKS_PASSED:
+        return _ask(
+            "This run no longer needs your help to continue. The pull request's checks have "
+            "passed. The pull request is ready for you to review",
+            pull_url,
+        )
+    return _HELP_OVER_TEXT[state]
 
 
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
@@ -442,7 +534,7 @@ _PUBLIC_LINES: dict[str, str] = {
     "working": "In progress.",
     "needs a person": "Paused. Please see the message below.",
     "finished": "Finished.",
-    "stopped": "This run was cancelled. There's nothing you need to do.",
+    "stopped": "This run was canceled. There's nothing you need to do.",
     # A question notice follows only when the asked person is linked in Slack.
     "waiting on answers": (
         "There's a question for you on this ticket. Please answer it there, and the work will "
@@ -467,6 +559,7 @@ def render_public_card(
     *,
     terminal_cause: str | None,
     work_item_cancelled: bool,
+    answer_here: bool = False,
 ) -> CardRender:
     state = (
         _completed_state(terminal_cause, work_item_cancelled)
@@ -478,6 +571,8 @@ def render_public_card(
     lines = [f"In progress: {doing}." if working else _PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
+    if state == "waiting on answers" and answer_here:
+        lines.append(_ANSWER_HERE)
     if publication:
         lines.append(publication)
     message = OutboundMessage(version=MESSAGE_VERSION, text="\n".join(lines))
@@ -485,6 +580,12 @@ def render_public_card(
 
 
 __all__ = [
+    "HELP_OVER_ANSWERED",
+    "HELP_OVER_CANCELLED",
+    "HELP_OVER_CHECKS_PASSED",
+    "HELP_OVER_CLOSED",
+    "HELP_OVER_MERGED",
+    "HELP_OVER_WORKING",
     "PUBLIC_STARTING_TEXT",
     "CardRender",
     "CardReport",
@@ -494,6 +595,8 @@ __all__ = [
     "card_reports",
     "card_state",
     "escaped",
+    "help_over_text",
+    "inert_title",
     "mention",
     "needs_person_text",
     "public_stop_text",

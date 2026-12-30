@@ -1741,12 +1741,12 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
     closed = outcome("completed", "completed", "closed", cancelled=True)
     assert closed.state == "cancelled"
     assert closed.actionable_cause == (
-        "cancelled: the issue label was removed or the issue was closed; "
+        "canceled: the issue label was removed or the issue was closed; "
         f"pull request #{PR_NUMBER} is retained"
     )
     later = outcome("cancelled", "issue_cancelled", "merged", cancelled=True)
     assert later.state == "cancelled"
-    assert later.actionable_cause.startswith("cancelled:")
+    assert later.actionable_cause.startswith("canceled:")
     assert "completed:" not in later.actionable_cause
     asked = outcome("completed", "questions_asked", "merged", cancelled=True, observed_at=now)
     assert asked.state == "cancelled"
@@ -2089,7 +2089,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
         state="cancelled",
         request_status="cancelled",
         terminal_cause="issue_cancelled",
-        cause_prefix="cancelled:",
+        cause_prefix="canceled:",
         cause_must_not_start="completed:",
     )
 
@@ -2107,7 +2107,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
         "failed merged closed outside tolerance",
         failed_closed_outside,
         state="cancelled",
-        cause_prefix="cancelled:",
+        cause_prefix="canceled:",
         cause_must_not_start="completed:",
     )
     expired_closed_outside = outcome(
@@ -2123,7 +2123,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
         "expired merged closed outside tolerance",
         expired_closed_outside,
         state="cancelled",
-        cause_prefix="cancelled:",
+        cause_prefix="canceled:",
         cause_must_not_start="completed:",
     )
     assert not failures, "\n".join(failures)

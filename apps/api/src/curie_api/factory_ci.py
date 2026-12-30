@@ -80,6 +80,7 @@ from channel_protocol.work_item_events import (
     ci_event_id,
     ci_round_key,
 )
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED, is_unapproved_draft
 from curie_internal.keyspace import WORK_ITEM_CI_DEEP_PREFIX, WORK_ITEM_CI_RERUN_PREFIX
 from curie_telemetry.redact import redact_text
 from redis.exceptions import RedisError
@@ -138,6 +139,7 @@ CI_CAUSES = frozenset(
         "merge_conflict",
         factory_scheduled_verification.NIGHTLY_DISPATCH_REFUSED,
         "pr_closed",
+        REVIEW_NOT_APPROVED,
     }
 )
 PYTHON_AGGREGATE_WAITING_ON_SHARDS = "required_python_aggregate_waiting_on_shards"
@@ -1726,6 +1728,32 @@ async def inspect_ci(
     return verdict, view, fresh_after, metadata_ci, now
 
 
+async def _settle_unapproved_draft(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settlement: lifecycle.PublicationSettlement,
+    subject: lifecycle.CISubject,
+) -> GateResult:
+    """End a run whose pull request is a draft that review did not approve (ADR 0321).
+
+    The run does not wait for CI. Green checks would not make the change approved,
+    and a failing one would start a fix round with new reviews after the review cap.
+    """
+
+    async with sessionmaker() as session:
+        result = await lifecycle.settle_ci_verdict(
+            session,
+            work_item_id=settlement.work_item_id,
+            request_id=settlement.request_id,
+            expected_work_item_version=settlement.work_item_version,
+            expected_request_version=settlement.request_version,
+            expected_subject=subject,
+            status="failed",
+            cause=REVIEW_NOT_APPROVED,
+            detail=None,
+        )
+    return "settled" if isinstance(result, lifecycle.WorkItemOutcome) else "waiting"
+
+
 async def gate(
     sessionmaker: async_sessionmaker[AsyncSession],
     valkey: redis.Redis,
@@ -1765,6 +1793,8 @@ async def gate(
         await session.rollback()
     if facts is None:
         return "waiting"
+    if facts.publications and is_unapproved_draft(facts.publications[-1].body):
+        return await _settle_unapproved_draft(sessionmaker, settlement, facts.subject)
     request, work_item, lineage = facts.request, facts.work_item, facts.lineage
     registry = forges_registry(settings)
     # The code host entry the lineage recorded, or its WorkItem's when the

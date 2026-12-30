@@ -414,6 +414,7 @@ def test_valid_read_returns_the_issue_and_comments_verbatim_and_stores_nothing(
         "execution_seconds": int(
             (execution["execution_deadline"] - execution["started_at"]).total_seconds()
         ),
+        "draft_publication": True,
     }
     # Addressed by repository id, with the App installation token.
     assert [r.url.path for r in _github_reads(case)] == [
@@ -570,7 +571,14 @@ def test_a_jira_work_item_reads_its_ticket_through_the_jira_tracker(
     response = _read(case, context["capability"])
     assert response.status_code == 200, response.text
     result = response.json()
-    assert set(result) == {"issue", "url", "ticket", "execution_deadline", "execution_seconds"}
+    assert set(result) == {
+        "issue",
+        "url",
+        "ticket",
+        "execution_deadline",
+        "execution_seconds",
+        "draft_publication",
+    }
     assert result["issue"] == key
     assert result["url"] == f"https://{jira_fake.SITE_HOST}/browse/{key}"
     assert result["ticket"].startswith(f"# {JIRA_SUMMARY}\n\n{JIRA_DESCRIPTION}")
@@ -940,3 +948,47 @@ def test_the_retired_triage_route_is_gone(
     assert gone.status_code == 405, gone.text
     assert gone.headers["allow"] == "GET"
     assert _contract(job.client, job.capability).status_code == 200
+
+
+def test_only_a_run_without_a_pull_request_may_open_an_unapproved_draft(
+    issue_case: dict[str, Any],
+) -> None:
+    """ADR 0321: the bundle's gate offers a draft only when this field is true."""
+
+    case = issue_case
+    capability = _mint(case)["capability"]
+    assert _read(case, capability).json()["draft_publication"] is True
+
+    lineage = uuid.uuid4()
+    version, deployment = uuid.uuid4(), uuid.uuid4()
+    _execute(
+        "INSERT INTO curie.agent_versions (id, agent_id, version_label, created_by) "
+        "VALUES (:id, :agent, 'v1', 'fixture')",
+        {"id": version, "agent": case["agent_id"]},
+    )
+    _execute(
+        "INSERT INTO curie.deployments (id, agent_id, version_id, environment, status) "
+        "VALUES (:id, :agent, :version, CAST('dev' AS curie.environment), 'active')",
+        {"id": deployment, "agent": case["agent_id"], "version": version},
+    )
+    _execute(
+        "INSERT INTO curie.thread_publication_lineages (id, agent_id, deployment_id, "
+        "conversation_id, repo_full_name, base_sha, branch, pr_number, pr_url, head_sha, "
+        "status, version, latest_revision) VALUES (:id, :agent, :deployment, :conversation, "
+        ":repo, :sha, 'curie/publication-1', 7, :url, :sha, 'open', 1, 1)",
+        {
+            "id": lineage,
+            "agent": case["agent_id"],
+            "deployment": deployment,
+            "conversation": f"issue-{ISSUE_NUMBER}",
+            "repo": REPO,
+            "sha": "a" * 40,
+            "url": f"https://github.com/{REPO}/pull/7",
+        },
+    )
+    _execute(
+        "UPDATE curie.work_items SET publication_lineage_id = :lineage WHERE id = :id",
+        {"lineage": lineage, "id": case["work_item_id"]},
+    )
+
+    assert _read(case, capability).json()["draft_publication"] is False

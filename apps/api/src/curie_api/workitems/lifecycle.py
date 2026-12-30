@@ -2121,6 +2121,7 @@ async def terminalize_execution(
         "merge_conflict",
         "nightly_dispatch_refused",
         "pr_closed",
+        "review_not_approved",
     }
     is_maintenance = (
         await session.scalar(

@@ -335,11 +335,11 @@ def _clear_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.mark.parametrize(
     ("ambient_credential", "reviewer"),
     [
-        # The service prefix rule would pick openai/gpt-6.1-sol for these.
+        # The service prefix rule would pick openai/gpt-6.2-sol for these.
         ("sk-or-PLACEHOLDER", "claude-opus-5-5"),
         ("PLACEHOLDER-non-anthropic", "claude-fable-5-1"),
         # And claude-opus-5-5 for this one.
-        ("sk-ant-oat01-PLACEHOLDER-owner", "claude-sonnet-5-5[1m]"),
+        ("sk-ant-oat01-PLACEHOLDER-owner", "claude-sonnet-5-6[1m]"),
     ],
 )
 def test_personal_options_keep_settings_loading_and_take_the_explicit_reviewer(
@@ -377,7 +377,7 @@ def test_personal_options_keep_settings_loading_and_take_the_explicit_reviewer(
     [
         ("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-PLACEHOLDER", "claude-opus-5-5"),
         ("ANTHROPIC_API_KEY", "sk-ant-api03-PLACEHOLDER", "claude-opus-5-5"),
-        ("ANTHROPIC_API_KEY", "sk-or-PLACEHOLDER", "openai/gpt-6.1-sol"),
+        ("ANTHROPIC_API_KEY", "sk-or-PLACEHOLDER", "openai/gpt-6.2-sol"),
     ],
 )
 @pytest.mark.parametrize("mode", [None, "service"], ids=["mode-absent", "mode-service"])
@@ -395,8 +395,8 @@ def test_service_options_keep_the_credential_prefix_reviewer_default(
 
     assert _options(None).env[_REVIEWER_ENV] == default
     # An explicit service reviewer is passed through as it is, Claude or not.
-    assert _options(None, reviewer_model="openai/gpt-6.1-sol").env[_REVIEWER_ENV] == (
-        "openai/gpt-6.1-sol"
+    assert _options(None, reviewer_model="openai/gpt-6.2-sol").env[_REVIEWER_ENV] == (
+        "openai/gpt-6.2-sol"
     )
     assert _options(None).setting_sources == _SETTING_SOURCES
 
@@ -404,11 +404,11 @@ def test_service_options_keep_the_credential_prefix_reviewer_default(
 @pytest.mark.parametrize(
     ("credential", "session_model", "default"),
     [
-        ("sk-ant-api03-PLACEHOLDER", "claude-sonnet-5-5", "claude-opus-5-5"),
-        ("sk-or-PLACEHOLDER", "claude-sonnet-5-5", "openai/gpt-6.1-sol"),
+        ("sk-ant-api03-PLACEHOLDER", "claude-sonnet-5-6", "claude-opus-5-5"),
+        ("sk-or-PLACEHOLDER", "claude-sonnet-5-6", "openai/gpt-6.2-sol"),
         # An unrecognised prefix takes the session's own model, the one model
         # the configured endpoint is known to serve.
-        ("PLACEHOLDER-gateway", "claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("PLACEHOLDER-gateway", "claude-sonnet-5-6", "claude-sonnet-5-6"),
         ("PLACEHOLDER-gateway", None, "claude-opus-5-5"),
     ],
 )

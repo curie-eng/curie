@@ -4,6 +4,11 @@ Date: 2026-12-29
 
 Status: Accepted
 
+**Partially superseded by [ADR 0316](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+only the rule that keeps the issue title out of the new-run public root, and only
+for a repository verified as publicly readable.
+
 **Partially supersedes [ADR 0291](0291-a-public-slack-thread-for-each-factory-run.md) decision 2, for the new-run root only.**
 
 Accepted on 2026-12-29 with explicit maintainer approval from jw3329 in [PR #6418](https://github.com/curie-eng/curie/pull/6418#issuecomment-8170686481); updated decision 2 of [#6341](https://github.com/curie-eng/curie/issues/6341) records this root-only exception. The realizing code paths are `curie_api.factory_slack_public.public_issue_reference` and `curie_worker.factory_slack_progress.PostgresFactorySlackStore.post_text`.

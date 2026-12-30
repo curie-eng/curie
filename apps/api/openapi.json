@@ -11738,6 +11738,43 @@
         "title": "ExecutionSample",
         "type": "object"
       },
+      "FactoryAccountLinkOut": {
+        "description": "What a person without account links can do now (ADR 0322).\n\n``offered`` carries a single-use ``url`` for that person alone: it goes only\ninto a private message, never into a thread, a log or a stored row.\n``recent`` means a link was issued to them moments ago. ``setup_needed``\nnames the settings the operator has not filled in.",
+        "properties": {
+          "missing": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Missing",
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "offered",
+              "recent",
+              "setup_needed"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "state"
+        ],
+        "title": "FactoryAccountLinkOut",
+        "type": "object"
+      },
       "FactoryAutonomyActorOut": {
         "properties": {
           "id": {
@@ -12928,6 +12965,16 @@
       },
       "FactorySlackSteerOut": {
         "properties": {
+          "account_link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAccountLinkOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "current_decision_reference": {
             "anyOf": [
               {
@@ -12982,7 +13029,9 @@
               "decision_stale",
               "decision_not_eligible",
               "decision_unavailable",
-              "decision_not_found"
+              "decision_not_found",
+              "answer_received",
+              "answer_refused"
             ],
             "title": "Outcome",
             "type": "string"
@@ -13035,6 +13084,17 @@
               }
             ],
             "title": "Request Status"
+          },
+          "ticket_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ticket Url"
           }
         },
         "required": [
@@ -14661,8 +14721,13 @@
         "type": "object"
       },
       "IssueReadResult": {
-        "description": "The ticket as its tracker renders it in markdown (title, description and\ncomments), its link, and the execution deadline and total allowed seconds.\n\nThe platform parses and stores none of the ticket content.",
+        "description": "The ticket as its tracker renders it in markdown (title, description and\ncomments), its link, and the execution deadline and total allowed seconds.\n``draft_publication`` says that this API opens a change that review did not\napprove as a draft pull request, and that this run may still open one (ADR 0321).\n\nThe platform parses and stores none of the ticket content.",
         "properties": {
+          "draft_publication": {
+            "default": false,
+            "title": "Draft Publication",
+            "type": "boolean"
+          },
           "execution_deadline": {
             "format": "date-time",
             "title": "Execution Deadline",
@@ -40699,6 +40764,53 @@
         ]
       }
     },
+    "/identity/connect/github/callback": {
+      "get": {
+        "description": "Bind the proven GitHub account to this browser, then show the confirmation.\n\nThe state must match this browser's cookie, and the row spends it before\nGitHub is asked, so neither a forwarded callback URL nor a replay works. No\nlink is written here: only the confirmation form writes one.",
+        "operationId": "finish_github_sign_in_identity_connect_github_callback_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "code",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "Code",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "State",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Finish Github Sign In",
+        "tags": [
+          "identity-connect"
+        ]
+      }
+    },
     "/identity/connect/{token}": {
       "get": {
         "operationId": "identity_connect_page_identity_connect__token__get",
@@ -40788,6 +40900,42 @@
           }
         },
         "summary": "Confirm Connection",
+        "tags": [
+          "identity-connect"
+        ]
+      }
+    },
+    "/identity/connect/{token}/github": {
+      "get": {
+        "description": "Send this browser to GitHub to prove which GitHub account it is signed in to.",
+        "operationId": "start_github_sign_in_identity_connect__token__github_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "title": "Token",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "307": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start Github Sign In",
         "tags": [
           "identity-connect"
         ]
@@ -44077,6 +44225,70 @@
           }
         },
         "summary": "Get Public Issue",
+        "tags": [
+          "internal-factory-slack"
+        ]
+      }
+    },
+    "/v1/internal/factory-slack/issue/{work_item_id}/title": {
+      "get": {
+        "description": "The same issue facts with the issue's title, for a repository verified public now.\n\nEmpty when the title may not be shown. A code host that did not answer is\n503, so the worker may ask again.",
+        "operationId": "get_public_issue_title_v1_internal_factory_slack_issue__work_item_id__title_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "work_item_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Work Item Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "title": "Response Get Public Issue Title V1 Internal Factory Slack Issue  Work Item Id  Title Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Public Issue Title",
         "tags": [
           "internal-factory-slack"
         ]

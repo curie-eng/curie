@@ -167,9 +167,10 @@ one. An approval spends no round, so when the checkout changes after an
 approval, the next review shows the same round again. At most 7 diff reviews
 complete in one loop, whatever their verdicts; only the hook keeps that count.
 An approval from the seventh can still be published.
-When the diff reviewer still asks for changes on round 5, a reviewer
-stays unavailable, or the review gate stops the run, the run publishes
-nothing. Its final reply starts with `Could not complete:` and stays under
+When the diff reviewer still asks for changes in the last review, the finished
+work opens as a draft pull request (see "A draft after the last review"). When a
+reviewer stays unavailable or the review gate stops the run for another reason,
+the run publishes nothing. Its final reply starts with `Could not complete:` and stays under
 1,500 characters, with at most three numbered maintainer questions under
 `Decisions needed:` and three reusable facts under `Settled:`. Unresolved
 blockers appear only as independent maintainer decisions; omitted blockers
@@ -205,6 +206,32 @@ reviewer writes a `TEXT:` note and the agent corrects it before it publishes. Th
 hook refuses a second review of an unchanged checkout, so sending back only that
 text would stop the run.
 
+### A draft after the last review
+
+The last review of a run is the one whose `CHANGES` would be the fifth, or the
+seventh completed review. For that review the hook adds one question to the
+diff reviewer's prompt: may the patch be shown as a draft? The reviewer answers
+`DRAFT: no` only when showing the patch does harm by itself: it holds a
+credential that may be real, or personal or customer data, or a check that runs
+it could damage something. A security hole or a data loss bug is a `yes`: it
+harms nobody while nothing is merged, and a person has to see it to fix it.
+
+After `VERDICT: CHANGES` with `DRAFT: yes`, the hook tells the agent to publish
+that exact checkout. It refuses any other checkout, and it writes the top of the
+body itself: a notice that review did not approve the change, then the open
+findings. The platform opens every body with that notice as a draft and ends the
+run as needing a person, without waiting for CI
+([ADR 0321](../../docs/adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
+
+The run publishes nothing, as before, when the answer is `no` or missing, in a
+follow-up or a CI fix round on an open pull request, and on a platform whose
+issue read does not offer `draft_publication`. The hook logs `draft_offered`,
+`draft_requested` or `draft_withheld` with its cause.
+
+A comment on the draft starts a new run with its own reviews. When that run is
+approved, its revision is an ordinary one. A person marks the pull request ready
+for review.
+
 [`hooks/review_gate.py`](hooks/review_gate.py) enforces this, because the main
 model does not follow the protocol reliably. It routes every sub-agent call to
 the right reviewer and refuses any other named `subagent_type`, strips
@@ -218,7 +245,7 @@ exact checkout that last got `CHANGES` (no progress, so no round is spent),
 and it stops the run when either cap leaves no review to continue with. A completed edit
 inside the checkout after a diff approval clears that approval; an edit outside
 the checkout keeps it. It refuses `publish_changes` until
-the diff reviewer approves the current checkout. It writes the `plan_review`
+the diff reviewer approves the current checkout, except for the draft above. It writes the `plan_review`
 and `review_diff` phase lines, with the round, to the pod log, along with
 `curie_gate` lines such as `review_refused` (its causes include `round_cap`,
 written when either cap stops the run), `review_incomplete`,
@@ -296,7 +323,7 @@ under `.curie/factory-investigation`, which the hook lists in the repository's
 fingerprint.
 
 Both reviewers declare the `opus` alias. The runner resolves it to
-`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.1-sol` for
+`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.2-sol` for
 an OpenRouter credential, or, for any other credential, the agent's own model
 when one is set and `claude-opus-5-5` otherwise, using the same credential as
 the main loop. Pin a reviewer model with
@@ -339,7 +366,7 @@ factory model and both reviewers.
   its comments, its link, the execution's absolute UTC `execution_deadline`
   and total duration in seconds as `execution_seconds`. It stores nothing.
   The sandbox holds no tracker credential at all.
-  A failed or capped review produces the short `Could not complete:` handoff,
+  A failed review produces the short `Could not complete:` handoff,
   and the platform's factory status comment on the issue carries that result.
 - **Publication.** The built-in `mcp__curie__publish_changes` tool. The platform
   captures the patch and publishes it from a separate trusted job. The agent

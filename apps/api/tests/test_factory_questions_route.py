@@ -65,7 +65,7 @@ QUESTIONS_URL = "/work-items/questions"
 SUMMARY = "The export test reproduces: 2 rows are written for 3 input rows."
 QUESTIONS = ["Should the trailing empty row be kept?", "Which delimiter do callers expect?"]
 ANSWER_LINE = (
-    "Answer in a plain comment on this ticket. Anyone who could have started this "
+    "Please answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
 )
 

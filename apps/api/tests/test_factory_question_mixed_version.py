@@ -106,7 +106,7 @@ from apps.api.tests.test_factory_slack_runtime import stack as stack
 NEEDS_HUMAN = "curie-factory:needs-human"
 PR_OPEN = "curie-factory:pr-open"
 RUNNING = "curie-factory:running"
-ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Please answer in a plain comment on this ticket."
 QUESTION_ENDING = {"status": "completed", "terminal_cause": "questions_asked"}
 
 # The settlement hooks #5785 added to the lifecycle. A replica built before
@@ -1182,6 +1182,26 @@ _EXPECTED_USES = {
         "QUEUED_FOLLOW_UP",
         "WORK_ITEM_CANCELLED",
         "admit_answer",
+    },
+    # An answer given in the run's Slack thread (ADR 0304). It writes the round
+    # state only through the answer core, as the webhook does; a round an older
+    # replica left behind is not outstanding for it either, so the mention
+    # steers, as on an older replica. It adds a second receipt keyed by the Slack
+    # message, which no older replica reads.
+    "curie_api/factory_question_slack.py": {
+        "ADMITTED",
+        "AnswerFacts",
+        "AnswerNotAdmitted",
+        "COALESCED",
+        "FactoryAnswerReceipt",
+        "FactoryQuestionRound",
+        "QUESTION_POSTING",
+        "QUEUED_FOLLOW_UP",
+        "RENDERED_MAX_CHARS",
+        "ROUND_LIMIT",
+        "TRACKER_WRITE_SECONDS",
+        "admit_answer",
+        "takes_answer",
     },
     "curie_api/routers/work_item_issue.py": {
         "ALREADY_ASKED",
