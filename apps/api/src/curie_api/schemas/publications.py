@@ -378,3 +378,9 @@ class PublicationPullRecover(BaseModel):
 
     expected_head_sha: str = Field(pattern=_COMMIT_SHA_PATTERN)
     adopt_only: bool
+
+
+class PublicationTextRefresh(BaseModel):
+    """Ask the API to refresh a stored pull request's text to the publication's."""
+
+    expected_head_sha: str = Field(pattern=_COMMIT_SHA_PATTERN)

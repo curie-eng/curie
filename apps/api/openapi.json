@@ -18149,6 +18149,21 @@
         "title": "PublicationRevisionVerify",
         "type": "object"
       },
+      "PublicationTextRefresh": {
+        "description": "Ask the API to refresh a stored pull request's text to the publication's.",
+        "properties": {
+          "expected_head_sha": {
+            "pattern": "^[0-9a-f]{40,64}$",
+            "title": "Expected Head Sha",
+            "type": "string"
+          }
+        },
+        "required": [
+          "expected_head_sha"
+        ],
+        "title": "PublicationTextRefresh",
+        "type": "object"
+      },
       "QuestionsOut": {
         "description": "The posted round: ``round`` of ``rounds_limit`` for the WorkItem.",
         "properties": {
@@ -46444,6 +46459,76 @@
           }
         },
         "summary": "Update Publication Pull Request Metadata",
+        "tags": [
+          "internal-publications"
+        ]
+      }
+    },
+    "/v1/internal/publications/{publication_id}/pull-request/text": {
+      "post": {
+        "description": "Replace the stored pull request's text with the publication's new text.\n\nThe worker calls this after pushing a later commit, before it records the\npublication as published. Only an active publication with a patch, on an\nopen lineage that already has a stored pull request, is accepted.",
+        "operationId": "refresh_publication_pull_request_text_v1_internal_publications__publication_id__pull_request_text_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "publication_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Publication Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Curie-Worker-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Curie-Worker-Token"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublicationTextRefresh"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublicationPullRequestOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Refresh Publication Pull Request Text",
         "tags": [
           "internal-publications"
         ]
