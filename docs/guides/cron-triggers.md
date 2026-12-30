@@ -44,6 +44,11 @@ Fields, checked at deploy by
 - `target`: optional channel address. When present, it must be a channel bound
   to this agent, and the turn's reply is a new top-level post in that channel.
   When omitted, the turn is targetless: it runs silently and posts nothing.
+  A scheduled turn with a target that finishes normally and has not posted in
+  the channel yet posts nothing when its final answer is exactly `[[no-post]]`
+  (ignoring spaces and line breaks around it), and still records `ran`; every
+  other answer or case posts as before, marker text included. Example prompt:
+  "Check the nightly build; if it is healthy, answer with exactly `[[no-post]]`."
 - `prompt`: required, non-empty. It is the text of the scheduled turn.
 
 ## What happens at runtime

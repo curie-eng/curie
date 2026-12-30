@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from aci_protocol import (
     QueuedTurn,
+    SessionStatus,
     TurnSource,
 )
 from channel_protocol.reply import (
@@ -54,6 +55,50 @@ if TYPE_CHECKING:
 
 from . import claim, clock, constants, failures, log, routing, work_items
 from .log import logger
+
+_NO_POST_MARKER = "[[no-post]]"
+# Only spaces and line breaks around the marker are ignored; other whitespace
+# such as a tab makes the final answer not exactly the marker.
+_NO_POST_MARKER_SURROUNDING = " \r\n"
+
+
+def _is_silent_cron_no_post(
+    self: Kernel,
+    qevent: QueuedTurn,
+    outcome: str,
+    turn: failures.TurnOutcome | None,
+    *,
+    notice: str | None,
+    scheduled: bool,
+    hook_closed_ran: bool,
+) -> bool:
+    """Whether this delivery is the one simple case that posts nothing.
+
+    A scheduled, targeted cron run that finished normally and has not posted
+    anything to its channel may end with the exact marker, ignoring spaces and
+    line breaks around it. Every other case keeps today's delivery, marker text
+    included.
+    """
+    if (
+        not scheduled
+        or not hook_closed_ran
+        or qevent.source is not TurnSource.CRON
+        or outcome != "delivered"
+        or turn is None
+        or turn.status is not SessionStatus.DONE
+        or turn.answer is None
+    ):
+        return False
+    text = turn.answer.text
+    if text is None or text.strip(_NO_POST_MARKER_SURROUNDING) != _NO_POST_MARKER:
+        return False
+    handle = qevent.reply_handle
+    if handle is None or handle.placeholder is not None:
+        return False
+    if notice is not None:
+        return False
+    event_id = qevent.event_id
+    return event_id not in self._minted_refs and event_id not in self._terminal_reply_attempted
 
 
 async def _complete(
@@ -297,6 +342,7 @@ async def _complete(
         hook_outcome = "failed"
     hook_carry = constants._HOOK_RUN_CARRY.get()
     notice: str | None = None
+    hook_closed_ran = False
     if (
         hook_outcome is not None
         and hook_carry is not None
@@ -309,11 +355,26 @@ async def _complete(
             hook_outcome,
             hook_reason or ("turn_error" if hook_outcome != "ran" else None),
         ):
+            hook_closed_ran = hook_outcome == "ran"
             # Computed now, posted only once the settle below is won. Kept on
             # the carry until then, so a settle that raises still leaves the
             # notice to the error close (#2878).
             notice = await self._coverage_notice(qevent, hook_outcome)
             hook_carry.notice_pending = notice
+    scheduled = (
+        hook_carry is not None
+        and hook_carry.state is not None
+        and hook_carry.state.source == "schedule"
+    )
+    silent_no_post = _is_silent_cron_no_post(
+        self,
+        qevent,
+        outcome,
+        turn,
+        notice=notice,
+        scheduled=scheduled,
+        hook_closed_ran=hook_closed_ran,
+    )
     event_id = qevent.event_id
     if routing._is_targetless(qevent):
         await self._settle_targetless(qevent, outcome, telemetry_outcome, lease)
@@ -336,6 +397,9 @@ async def _complete(
             else f"{delivery_order_token(lease.entry_id)}|{event_id}"
         )
         thread_order = (routing._thread_key_for(qevent), member)
+    delivered_answer = turn.answer if turn is not None and outcome == "delivered" else None
+    if silent_no_post:
+        delivered_answer = None
     record = CompletionRecord(
         event_id=event_id,
         event=TurnCompleted(
@@ -346,13 +410,7 @@ async def _complete(
             outcome=cast("Any", outcome),
         ),
         route=route,
-        answer=(
-            escalation_update
-            if outcome == "escalated"
-            else turn.answer
-            if turn is not None and outcome == "delivered"
-            else None
-        ),
+        answer=(escalation_update if outcome == "escalated" else delivered_answer),
         answer_best_effort=(
             self._is_approval_resume(qevent.event_id)
             and outcome == "delivered"
@@ -420,6 +478,14 @@ async def _complete(
     constants._LIFECYCLE_OUTCOME.set(telemetry_outcome)
     if notice is not None and hook_carry is not None:
         hook_carry.notice_pending = None
+    if silent_no_post:
+        hook = qevent.hook_run
+        logger.info(
+            "cron run agent=%s trigger=%s posted nothing: nothing was posted "
+            "because the agent asked for it",
+            hook.agent_id if hook is not None else "unknown",
+            hook.name if hook is not None else qevent.author,
+        )
     acknowledged = _UNCONFIRMED
     if record.answer is not None:
         acknowledged = await self._deliver_completion(record, generation=generation)
