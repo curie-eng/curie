@@ -2,9 +2,17 @@
 
 Date: 2026-12-29
 
-Status: Draft
+Status: Accepted
 
-This ADR would partially amend
+Accepted on 2026-12-29 with explicit maintainer approval from
+yichenzhang-curietech in
+[PR #6524](https://github.com/curie-eng/curie/pull/6524#issuecomment-8212403997),
+including the risk of a forwarded link. The realizing code paths are
+`curie_api.factory_account_link`, `curie_api.identity.account_linking`,
+`curie_api.routers.identity_connect` and
+`curie_worker.factory_steering.FactorySteeringClient`.
+
+This ADR partially amends
 [ADR 0281](0281-personal-mode-refusals-offer-self-service-account-linking.md):
 decision 1's sentence "Service mode is unchanged: it issues no token and offers
 no link under this ADR", and alternative 7's reason, "service mode has no
