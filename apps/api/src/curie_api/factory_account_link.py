@@ -4,9 +4,10 @@ A refusal for a missing Slack or GitHub link is final for its message. On a
 service-mode installation this module adds what the person can do about it: a
 single-use link only they receive, or the settings the operator has to fill in.
 
-`offer_account_link` is the one entry point. The steer route calls it through
-`with_account_link` for every answer in `LINKABLE_OUTCOMES`, so a surface that
-answers one of those outcomes needs no code of its own.
+The steer route passes every answer through `with_account_link`, so a surface
+behind that route needs no code of its own: it names one of `MISSING_LINK_CODES`
+as its outcome, or as the reason of its own refusal outcome. Any other surface
+calls `offer_account_link`.
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ from .schemas.workitems import FactoryAccountLinkOut, FactorySlackSteerIn, Facto
 
 logger = logging.getLogger(__name__)
 
-#: The outcomes a missing account link causes.
-LINKABLE_OUTCOMES: Final = frozenset({"sender_unverified", "code_host_identity_missing"})
+#: The refusal codes a missing account link causes.
+MISSING_LINK_CODES: Final = frozenset({"sender_unverified", "code_host_identity_missing"})
 
 
 async def offer_account_link(
@@ -140,10 +141,10 @@ async def with_account_link(
     """``answer``, with an offer when a missing link caused it.
 
     `factory_slack.steer` validated ``data.receipt`` before it can answer one of
-    these outcomes: the evidence is this delivery's own.
+    these codes: the evidence is this delivery's own.
     """
 
-    if answer.outcome not in LINKABLE_OUTCOMES:
+    if MISSING_LINK_CODES.isdisjoint({answer.outcome, answer.reason}):
         return answer
     offer = await offer_account_link(
         session,
