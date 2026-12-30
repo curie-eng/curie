@@ -54,6 +54,7 @@ compose/tests/test_skill_up_diagnostics.py
 compose/tests/test_terminal_provider_error.py
 examples/tests/test_alert_path_heartbeat.py
 examples/tests/test_dark_factory_bundle.py
+examples/tests/test_dark_factory_pull_request_text.py
 examples/tests/test_dark_factory_review_gate.py
 examples/tests/test_shipped_connector_tests_are_collected.py
 examples/tests/test_sre_bot_canary_evidence.py
