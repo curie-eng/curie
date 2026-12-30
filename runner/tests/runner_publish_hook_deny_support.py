@@ -276,12 +276,18 @@ def _load_review_gate(state_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Modul
 
 
 def seed_review_gate(
-    workspace: Path, state_dir: Path, monkeypatch: pytest.MonkeyPatch, *, diff_approved: bool
+    workspace: Path,
+    state_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    diff_approved: bool,
+    draft_finding: str | None = None,
 ) -> None:
     """The review gate's run state just before publication.
 
     Timing read, workflow loaded, and either an approving diff review of this
-    exact checkout or no diff approval at all.
+    exact checkout or no diff approval at all. With ``draft_finding`` the fifth
+    review ended with that finding and allowed a draft of this checkout.
     """
 
     gate = _load_review_gate(state_dir, monkeypatch)
@@ -301,6 +307,12 @@ def seed_review_gate(
         assert digest is not None
         state["diff"] = {"round": 1, "verdict": "APPROVE"}
         state["diff_approved_fingerprint"] = digest
+    if draft_finding is not None:
+        state["diff"] = {"round": 5, "verdict": "CHANGES"}
+        state["stopped"] = gate.ROUND_CAP_STOP
+        state["findings"] = {"source": "review_diff round 5", "text": draft_finding}
+        state["draft"] = gate.fingerprint(str(workspace), time.monotonic() + 7.0, base)
+        assert state["draft"] is not None
     gate.save(gate.state_path(_SESSION_ID), state)
 
 
