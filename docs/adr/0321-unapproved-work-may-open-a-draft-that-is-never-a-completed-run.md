@@ -2,9 +2,11 @@
 
 Date: 2026-12-29
 
-Status: Draft
+Status: Accepted
 
-**On acceptance, partially amends** (back-links are added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md) when this decision is Accepted):
+Accepted on 2026-12-29 with explicit maintainer approval from yichenzhang-curietech in [PR #6525](https://github.com/curie-eng/curie/pull/6525#issuecomment-8212404636). The code paths are listed under "Realizing code path".
+
+**Partially amends:**
 
 1. [ADR 0147](0147-publication-approval-is-a-per-agent-operator-policy.md), "Every other guardrail is unchanged, and the gate still runs": a draft is no longer only an operator setting. A publication can ask for one itself.
 2. [ADR 0286](0286-one-labelled-ticket-the-factory-investigates-asks-and-resumes-on-a-plain-answer.md), "Decision": a run that opened a pull request can also end needing a person, before any CI verdict.

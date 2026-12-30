@@ -4,6 +4,11 @@ Date: 2026-11-18
 
 Status: Accepted
 
+**Partially amended by [ADR 0321](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+a run that opened a pull request can also end needing a person before any CI
+verdict, when review did not approve the change.
+
 Accepted before implementation under the normal path of
 [`docs/adr/AGENTS.md`](AGENTS.md), not the coordinated exception of
 [ADR 0102](0102-accepted-alongside-implementation-with-explicit-approval.md).
