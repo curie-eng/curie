@@ -233,8 +233,8 @@ _LINK_NOTICES: Final = {
     ),
     "recent": (
         "Your Slack account is not linked to a GitHub account yet, so this message was not "
-        "used.\nA private link was sent to you a moment ago. Please use that one, or mention the "
-        "app again in a few minutes to get a new link."
+        "used.\nA private link was already created for you in the last few minutes. Please use it, "
+        "or mention the app again in a few minutes to get a new one."
     ),
     "setup_needed": (
         "Your Slack account is not linked to a GitHub account, so this message was not used.\n"
@@ -246,6 +246,8 @@ _LINK_NOTICES: Final = {
         "Linking accounts is turned off on this server. Please ask the operator for help."
     ),
 }
+# The private notice's own limit, so a slow Slack leaves time for the thread reply.
+_LINK_NOTICE_S: Final = 10.0
 _LINK_BUTTON: Final = "Link your accounts"
 _LINK_THREAD_TEXT: Final = (
     "This message was not used, because its sender's Slack account is not linked to a GitHub "
@@ -749,7 +751,8 @@ class FactorySteeringClient:
             links=[MessageLink(label=_LINK_BUTTON, url=url)] if isinstance(url, str) else [],
         )
         try:
-            await self._private_post(turn, receipt, message, deadline)
+            async with asyncio.timeout(_LINK_NOTICE_S):
+                await self._private_post(turn, receipt, message, deadline)
         except Exception as exc:  # noqa: BLE001 - the thread reply says it was not delivered
             logger.warning(
                 "factory account link notice %s not delivered: %s",

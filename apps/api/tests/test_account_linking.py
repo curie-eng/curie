@@ -8,6 +8,7 @@ its own cookies.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -15,7 +16,7 @@ import logging
 import re
 import types
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -26,6 +27,7 @@ from curie_api.config import Settings, get_settings
 from curie_api.identity import account_linking, github_link
 from curie_api.models import DEFAULT_TENANT_ID
 from curie_telemetry.redact import RedactingLogFilter
+from curie_worker import factory_steering
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 
@@ -60,6 +62,8 @@ class GitHubSignIn:
         self.challenges: dict[str, str] = {}
         self.account: dict[str, Any] = {}
         self.exchanges = self.revocations = 0
+        #: Runs while GitHub answers one code exchange.
+        self.during_exchange: Callable[[], None] | None = None
 
     def approve(self, authorize_url: str, account: Account) -> dict[str, str]:
         """The person signs in as ``account``; the callback query GitHub sends back."""
@@ -78,9 +82,11 @@ class GitHubSignIn:
         self.challenges[code] = query["code_challenge"]
         return {"code": code, "state": query["state"]}
 
-    def handle(self, request: httpx.Request) -> httpx.Response:
+    async def handle(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/login/oauth/access_token":
             self.exchanges += 1
+            if self.during_exchange is not None:
+                await asyncio.to_thread(self.during_exchange)
             form = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
             assert form["client_secret"] == CLIENT_SECRET
             assert form["redirect_uri"] == CALLBACK
@@ -378,16 +384,27 @@ def test_a_second_mention_within_a_minute_points_to_the_first_link(stack: Steeri
     refused, private = _ask(stack, user, run)
     _api_refused(refused, "sender_unverified")
     assert private is not None and _button(private) is None
-    assert "A private link was sent to you a moment ago." in private.text
+    assert "A private link was already created for you" in private.text
 
 
-def test_an_undelivered_private_message_is_said_in_the_thread(stack: SteeringStack) -> None:
+@pytest.mark.parametrize("slow", [False, True])
+def test_an_undelivered_private_message_is_said_in_the_thread(
+    stack: SteeringStack, monkeypatch: pytest.MonkeyPatch, slow: bool
+) -> None:
     run = stack.open_steered_run()
-    stack.slack.fail_next("chat.postEphemeral", token=None, error="user_not_in_channel")
-    refused, _ = _ask(stack, _slack_user(), run)
-    _api_refused(refused, "sender_unverified")
-    assert "could not be delivered" in refused.edits[-1].text
-    assert stack.pending() == 0
+    if slow:
+        monkeypatch.setattr(factory_steering, "_LINK_NOTICE_S", 0.2)
+        stack.slack.hold_next(lambda method, _: method == "chat.postEphemeral")
+    else:
+        stack.slack.fail_next("chat.postEphemeral", token=None, error="user_not_in_channel")
+    try:
+        refused, _ = _ask(stack, _slack_user(), run)
+        assert stack.slack.hold_entered.is_set() == slow
+        _api_refused(refused, "sender_unverified")
+        assert "could not be delivered" in refused.edits[-1].text
+        assert stack.pending() == 0
+    finally:
+        stack.slack.hold_release.set()
 
 
 @pytest.mark.parametrize("bad", ["forwarded", "replayed", "state", "verifier", "cancelled"])
@@ -420,6 +437,37 @@ def test_a_callback_that_is_not_this_browsers_own_sign_in_binds_nobody(
     assert "This link can&#x27;t be used" in response.text or "can't be used" in response.text
     assert github.exchanges == exchanges
     assert len(_principals()) == people and _links() == []
+
+
+def test_an_older_sign_in_cannot_replace_a_newer_one(
+    stack: SteeringStack, github: GitHubSignIn
+) -> None:
+    """The person starts again while GitHub still answers the first callback."""
+
+    link, browser = _offered(stack, _slack_user(), stack.open_steered_run()), Browser(stack.client)
+    old, new = _account(stack), _account(stack)
+    browser.get(link)
+    first = github.approve(browser.get(link + "/github").headers["location"], old)
+    second = Browser(stack.client)
+
+    def overtake() -> None:
+        github.during_exchange = None
+        assert second.sign_in(link, github, new).status_code == 200
+
+    github.during_exchange = overtake
+    assert browser.get(CALLBACK, params=first).status_code == 400
+    page = second.get(link)
+    assert f"@{new.login}" in page.text
+    assert second.confirm(link, page).status_code == 200
+    assert str(new.account_id) in {r["provider_native_id"] for r in _links()}
+    assert str(old.account_id) not in {p["idp_subject"] for p in _principals()}
+
+
+def test_a_person_from_another_sign_in_gets_no_link_that_must_fail(stack: SteeringStack) -> None:
+    run, person = stack.open_steered_run(), stack.person(github=False)
+    refused, private = _ask(stack, person.slack_user, run)
+    _api_refused(refused, "code_host_identity_missing")
+    assert private is None
 
 
 def test_the_confirmation_needs_this_browsers_proof_and_origin(

@@ -37,6 +37,10 @@ from .identity_connect_pages import (
 CONNECT_COOKIE = "__Host-curie_identity_connect"
 CSRF_COOKIE = "__Host-curie_identity_connect_csrf"
 PROOF_COOKIE = "__Host-curie_identity_connect_proof"
+#: A service-mode account link's token. Not `CONNECT_COOKIE`: the Console's OIDC
+#: callback reads that one, and an open account link must not redirect or refuse
+#: an ordinary Console login.
+PAIR_COOKIE = "__Host-curie_identity_connect_pair"
 #: The GitHub sign-in this browser started: ``<state>.<PKCE verifier>``.
 GITHUB_COOKIE = "__Host-curie_identity_connect_github"
 PRIVATE_HEADERS = {
@@ -166,7 +170,7 @@ def set_browser_proof_cookie(response: Response, proof: str) -> None:
 
 
 def clear_connect_cookies(response: Response) -> None:
-    for name in (CONNECT_COOKIE, CSRF_COOKIE, PROOF_COOKIE, GITHUB_COOKIE):
+    for name in (CONNECT_COOKIE, CSRF_COOKIE, PROOF_COOKIE, PAIR_COOKIE, GITHUB_COOKIE):
         response.delete_cookie(name, path="/", secure=True, httponly=True, samesite="lax")
 
 
@@ -224,7 +228,7 @@ async def connect_page(token: str, request: Request, session: SessionDep) -> HTM
         ),
         headers=PRIVATE_HEADERS,
     )
-    for name, value in ((CONNECT_COOKIE, token), (CSRF_COOKIE, csrf)):
+    for name, value in ((PAIR_COOKIE if pair else CONNECT_COOKIE, token), (CSRF_COOKIE, csrf)):
         response.set_cookie(
             name, value, max_age=600, path="/", secure=True, httponly=True, samesite="lax"
         )
@@ -250,7 +254,7 @@ async def start_github_sign_in(token: str, session: SessionDep) -> RedirectRespo
         account_linking.authorize_url(settings, config, state=state, verifier=verifier),
         status_code=303,
     )
-    for name, value in ((CONNECT_COOKIE, token), (GITHUB_COOKIE, flow)):
+    for name, value in ((PAIR_COOKIE, token), (GITHUB_COOKIE, flow)):
         response.set_cookie(
             name, value, max_age=600, path="/", secure=True, httponly=True, samesite="lax"
         )
@@ -269,7 +273,7 @@ async def finish_github_sign_in(
     """
     settings = get_settings()
     config = account_linking.configuration(settings)
-    token = request.cookies.get(CONNECT_COOKIE, "")
+    token = request.cookies.get(PAIR_COOKIE, "")
     flow = request.cookies.get(GITHUB_COOKIE, "")
     expected, _, verifier = flow.partition(".")
     if (
@@ -296,9 +300,10 @@ async def finish_github_sign_in(
         raise refused() from None
     claims = OidcClaims(issuer=issuer, subject=account_id, email=None, display_name=login)
     try:
-        # Again, and first: the link can lapse, and linking can be switched off,
-        # while GitHub answers. A refused sign-in leaves no person behind.
-        await connect.live_token(session, token, lock=True)
+        # Again, and first: while GitHub answers, the link can lapse, linking can be
+        # switched off and a newer sign-in can start. A refusal leaves no person behind.
+        row = await connect.live_token(session, token, lock=True)
+        connect.require_spent_sign_in(row, flow)
         person = await crud_console.resolve_principal(session, claims, tenant_id=tenant_id)
         proof = await connect.bind_browser_proof(
             session, token=token, principal=person, claims=claims
@@ -321,12 +326,11 @@ async def confirm_connection(
     csrf: Annotated[str, Form(min_length=43, max_length=43)],
 ) -> Response:
     enforce_console_cookie_origin(request)
-    bound = request.cookies.get(CONNECT_COOKIE, "")
+    bound = [request.cookies.get(name, "") for name in (CONNECT_COOKIE, PAIR_COOKIE)]
     expected = request.cookies.get(CSRF_COOKIE, "")
     if (
-        not bound
-        or not expected
-        or not hmac.compare_digest(token.encode(), bound.encode())
+        not expected
+        or not any(hmac.compare_digest(token.encode(), value.encode()) for value in bound)
         or not hmac.compare_digest(csrf.encode(), expected.encode())
     ):
         raise refused()

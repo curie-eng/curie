@@ -1563,6 +1563,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -1695,7 +1697,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11560
+      "cardinality_bound": 11640
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1886,6 +1888,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -2018,7 +2022,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11560
+      "cardinality_bound": 11640
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2209,6 +2213,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -2334,7 +2340,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2312
+      "cardinality_bound": 2328
     },
     "curie.background.loop": {
       "type": "counter",

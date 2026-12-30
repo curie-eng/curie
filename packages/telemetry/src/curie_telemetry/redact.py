@@ -44,7 +44,7 @@ REDACTION_RULES: tuple[RedactionRule, ...] = (
     ),
     RedactionRule(
         "identity_connect_token",
-        re.compile(r"(/identity/connect/)(?!\[REDACTED:)[^/\s?\"\'#]+"),
+        re.compile(r"(/identity/connect/)(?!\[REDACTED:|github/callback)[^/\s?\"\'#]+"),
         r"\1[REDACTED:identity_connect_token]",
     ),
     RedactionRule(

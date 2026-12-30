@@ -27,6 +27,7 @@ from .models import (
     DEFAULT_TENANT_ID,
     IdentityConnectToken,
     IdentityNamespace,
+    Principal,
     TenantIdentityProvider,
     WorkItem,
 )
@@ -74,7 +75,14 @@ async def offer_account_link(
     )
     relink = False
     if resolution.principal_id is not None:
-        relink = not await code_host_links(session, resolution.principal_id, item.repository)
+        # Only a person who signed in with GitHub can restore a GitHub link here:
+        # this sign-in would find a different person for anyone else.
+        person = await session.get(Principal, resolution.principal_id)
+        relink = (
+            person is not None
+            and account_linking.is_github_issuer(person.idp_issuer)
+            and not await code_host_links(session, person.id, item.repository)
+        )
     if resolution.reason != "no_link" and not relink:
         return None
     if not account_linking.enabled(settings):

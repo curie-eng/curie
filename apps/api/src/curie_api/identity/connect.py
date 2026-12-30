@@ -351,15 +351,25 @@ def start_browser_sign_in(row: IdentityConnectToken, flow: str) -> None:
     row.verified_email = None
 
 
+def _waits_for(row: IdentityConnectToken, value: str) -> bool:
+    return (
+        row.verified_principal_id is None
+        and row.browser_proof_hash is not None
+        and hmac.compare_digest(row.browser_proof_hash, hash_token(value))
+    )
+
+
 def spend_browser_sign_in(row: IdentityConnectToken, flow: str) -> None:
     """Consume the sign-in ``flow`` started; refuse any other, or a second use."""
-    if (
-        row.verified_principal_id is not None
-        or row.browser_proof_hash is None
-        or not hmac.compare_digest(row.browser_proof_hash, hash_token(flow))
-    ):
+    if not _waits_for(row, flow):
         raise ConnectRefused("invalid_connect")
-    row.browser_proof_hash = None
+    row.browser_proof_hash = hash_token(f"spent.{flow}")
+
+
+def require_spent_sign_in(row: IdentityConnectToken, flow: str) -> None:
+    """Refuse a sign-in that a newer one replaced while its provider answered."""
+    if not _waits_for(row, f"spent.{flow}"):
+        raise ConnectRefused("invalid_connect")
 
 
 async def bind_browser_proof(
