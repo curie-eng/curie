@@ -1585,6 +1585,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -1698,7 +1699,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11680
+      "cardinality_bound": 11720
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1911,6 +1912,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -2024,7 +2026,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11680
+      "cardinality_bound": 11720
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2237,6 +2239,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -2343,7 +2346,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2336
+      "cardinality_bound": 2344
     },
     "curie.background.loop": {
       "type": "counter",

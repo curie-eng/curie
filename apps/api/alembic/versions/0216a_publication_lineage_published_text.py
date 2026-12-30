@@ -3,7 +3,7 @@
 Expand only: adds two nullable SHA-256 columns to ``thread_publication_lineages``
 for the title and body the code host last confirmed. Historical rows stay NULL.
 
-Revision ID: 0216
+Revision ID: 0216a
 Revises: 0215
 """
 
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0216"
+revision: str = "0216a"
 down_revision: str = "0215"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

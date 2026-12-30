@@ -2323,7 +2323,12 @@ def test_first_publication_ancestry_is_constant_forge_calls_when_the_base_is_100
         else:
             assert len(code_host.opened) == 1
             assert code_host.opened[0]["base_ref"] == "main"
-    assert _stored_state(publication) == before
+    _assert_stored_state(
+        before,
+        _stored_state(publication),
+        opened=True,
+        publication=publication,
+    )
 
 
 def test_provider_outage_does_not_settle_or_open_and_retry_is_live(approved: Seeded) -> None:
