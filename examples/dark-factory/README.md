@@ -207,6 +207,22 @@ reviewer writes a `TEXT:` note and the agent corrects it before it publishes. Th
 hook refuses a second review of an unchanged checkout, so sending back only that
 text would stop the run.
 
+### Narrow a change that keeps growing
+
+When the third review, or the fourth, still asks for changes, the hook tells the
+agent to look at where the findings are. A part of the ticket with its own
+mechanism, which the main part works without and which drew findings in at least
+two rounds, is taken out completely. The pull request names it as a follow-up.
+Findings about the main part are fixed as usual. A permission check, the safety
+of data, a wrong result and a missing test are never left out, and neither is
+anything when the ticket wants all of it together.
+
+From round 4 on the diff reviewer gets the matching rule. A part that was taken
+out this way is not an unmet criterion, but the reviewer sends the change back
+when it no longer does the main thing the ticket asks for, is less safe, or
+still holds pieces of the part. What ships needs an approval as before. A run on
+an open pull request never leaves a part out, because it may be published there.
+
 ### Decide or ask
 
 When the ticket leaves a choice open and a wrong pick is easy to undo in the

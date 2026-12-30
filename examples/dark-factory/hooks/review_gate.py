@@ -203,12 +203,15 @@ One script handles every hook event the bundle registers:
     bundle declares one, fenced as declared data. From round ``LATE_ROUND``
     (3) on, the diff reviewer also gets ``LATE_ROUND_RULES``: a rare edge case
     or a gap in text is then a note, so it can't use up the last rounds, while
-    real defects still block. The diff reviewer's prompt then gets a ``CANDIDATE:`` block
-    last, naming the run's base commit, C's tree id and C's rendered patch,
-    written with mode 0600 to ``candidate-<tree>.patch`` in the state
-    directory, and asking for a review of that whole patch, not of git diff
-    of the working tree; the plan reviewer's gets neither. A patch that
-    cannot be written refuses the review without a stop. The admission
+    real defects still block. In the round after that, a run without a pull
+    request also gives it ``NARROWED_CHANGE_RULES``: a part that the
+    implementer took out and names as a follow-up is not an unmet criterion.
+    The diff reviewer's prompt then gets a ``CANDIDATE:`` block last, naming
+    the run's base commit, C's tree id and C's rendered patch, written with
+    mode 0600 to ``candidate-<tree>.patch`` in the state directory, and asking
+    for a review of that whole patch, not of git diff of the working tree; the
+    plan reviewer's gets neither. A patch that cannot be written refuses the
+    review without a stop. The admission
     records the patch's path and sha256 with the reviewed fingerprint. When
     the contract or the checks cannot be read the call is denied and the run
     stops. An admitted call writes the
@@ -241,7 +244,9 @@ One script handles every hook event the bundle registers:
     not defeat a transient replace and restore, or forged gate state. A
     recorded verdict counts the review and drops the patch record;
     publication never needs the patch file. ``APPROVE`` binds the approval to that fingerprint.
-    ``CHANGES`` spends the round and marks the checkout rejected, and on round
+    ``CHANGES`` spends the round and marks the checkout rejected. From round
+    ``LATE_ROUND`` on, a run without a pull request also gets ``NARROW_RULES``:
+    it may take out a part that keeps growing. On round
     ``DIFF_ROUNDS`` or review ``DIFF_REVIEWS`` it stops the run and writes the
     ``round_cap`` line (``curie_gate: review_refused``, with ``stage``,
     ``round`` and ``cap``).
@@ -521,6 +526,55 @@ These still block, as in every round:
 
 Each blocking finding names where its input comes from: the sentence of the
 issue, the file, or the step of ordinary use."""
+# Appended after LATE_ROUND_RULES for the diff reviewer once a change can be narrowed:
+# the round after the first CHANGES that carried NARROW_RULES.
+NARROWED_CHANGE_RULES = """\
+NARROWED CHANGE RULES:
+This is trusted bundle text. A change that keeps growing in review may be
+narrowed now: the implementer takes a part out and names it as a follow-up. The
+prompt lists what was left out apart from the numbered criteria. A criterion
+left out like this is outside this change: it is not an unmet criterion and
+needs no row and no VERIFICATION line, when all of these are true:
+1. The part has its own mechanism, and the prompt names findings about it from
+   the review that led to this and from an earlier one.
+2. What is left gives the issue's people the main thing they asked for, and
+   works and is safe without the part. A check of who may do or see something,
+   the safety of data, a wrong result and a missing test are never a part of
+   their own.
+3. The part is gone completely: no code, setting, form, migration, document or
+   text in the patch still belongs to it or promises it.
+4. Nobody in the issue thread says that the parts have to ship together. An
+   issue that asks for several things doesn't say that by itself.
+When one of them is false, that is a blocking finding: say what has to come back
+or go. When the visible text doesn't name the part as a follow-up, write a TEXT:
+note. Review everything that ships as strictly as before."""
+# Told to the implementer with a CHANGES of round LATE_ROUND or later.
+NARROW_RULES = """\
+This change has been sent back {round} times, and {left} left. Before you edit,
+find out whether it keeps growing.
+
+The main part is what the ticket's people asked for first, together with
+everything that keeps it right and safe. A part of its own is a criterion with
+its own mechanism that the main part works without, such as a notification, an
+import or a settings page.
+
+Take a part out when findings of at least two rounds are about it, this round
+included. Don't fix it once more. Remove all of it: its code, tests, migration,
+settings and texts. Fix every finding about the rest as usual; such a finding is
+no reason to keep the part.
+
+Take nothing out when no part qualifies, when someone in the ticket thread says
+that it has to ship together, or when the change would be wrong, misleading or
+less safe without the part. Fix every finding then. A check of who may do or see
+something, the safety of data, a wrong result and a missing test are never a
+part of their own.
+
+When you took a part out, your criteria from now on are the ones that are left,
+with their old numbers. In each later diff review prompt, list apart from them
+what you left out, with the reason and the findings of each round about it. In
+the pull request, `## In short` says that the part is not included,
+and `## Before you merge` lists it as a follow-up: merging may close the ticket,
+so it needs a new one."""
 # The label of a late round's text note, which the approval message repeats.
 FIX_TEXT_NOTE = "Fix before publishing:"
 # Appended after LATE_ROUND_RULES for the diff reviewer, only when a CHANGES
@@ -768,8 +822,8 @@ def _pull_request_follow_up(prompt: str) -> bool:
     ``_PULL_REQUEST_FOLLOW_UP_MARKER``. A copy further down, including inside
     quoted issue or review text, does not count. The line is read inside the
     sender frame, so a marker in the frame header or after the frame does not
-    count either. Old state files omit the flag; callers treat a missing key
-    as false.
+    count either. Old state files omit the flag; the empty patch refusal treats
+    a missing key as false, and no draft or narrowing is offered without it.
     """
 
     lines = _message_lines(prompt)
@@ -1355,6 +1409,28 @@ def late_round_block(round_: int) -> str:
     return "\n\n" + LATE_ROUND_RULES.format(round=round_, rounds=DIFF_ROUNDS, changes=round_ - 1)
 
 
+def narrowed_change_block(round_: int) -> str:
+    """What a review of a change that may have been narrowed adds; empty before that."""
+    return f"\n\n{NARROWED_CHANGE_RULES}" if round_ > LATE_ROUND else ""
+
+
+def changes_text(round_: int, *, reviews_left: int, narrow: bool) -> str:
+    """What the implementer reads after a ``CHANGES`` that leaves another round.
+
+    ``narrow`` says whether this run may leave a part out: not when its pull
+    request is already open, because the part may be published there.
+    """
+    text = (
+        f"review_diff round {round_}: CHANGES. Go back to phase implement, round "
+        f"{round_ + 1} of {DIFF_ROUNDS}, and address every finding. A diff review of "
+        "this unchanged checkout is refused."
+    )
+    if not narrow or round_ < LATE_ROUND:
+        return text
+    reviews = "1 review is" if reviews_left == 1 else f"{reviews_left} reviews are"
+    return f"{text}\n\n{NARROW_RULES.format(round=round_, left=reviews)}"
+
+
 def without_draft_notice(body: str) -> str:
     """``body`` without the notice of an unapproved draft at its top.
 
@@ -1372,9 +1448,7 @@ def without_draft_notice(body: str) -> str:
 def _inert(line: str) -> str:
     """A finding line that mentions nobody, closes no issue and opens no HTML."""
     line = _CLOSES.sub("\\1\u200b", line)
-    return _LIVE_TEXT.sub(
-        lambda m: {"@": "@\u200b", "<": "&lt;"}.get(m.group(0), m.group(0)), line
-    )
+    return _LIVE_TEXT.sub(lambda m: {"@": "@\u200b", "<": "&lt;"}.get(m.group(0), m.group(0)), line)
 
 
 def draft_notice(state: dict[str, Any]) -> str:
@@ -1703,17 +1777,21 @@ def _diff_loop_spent(state: dict[str, Any]) -> bool:
     return state["diff"]["round"] >= DIFF_ROUNDS or _diff_reviews(state) >= DIFF_REVIEWS
 
 
+def _opens_the_pull_request(state: dict[str, Any]) -> bool:
+    """Whether this run has no pull request yet: not a CI fix round, not a follow-up.
+
+    A state file from before the follow-up flag can't tell, so it says no.
+    """
+    return not state.get("ci_round") and state.get("pull_request_follow_up") is False
+
+
 def _may_open_draft(state: dict[str, Any]) -> bool:
     """Whether unapproved work of this run can open a draft pull request.
 
     Only the run that opens the pull request can: a follow-up or a CI fix round
     would push unapproved work onto a pull request that may be ready to merge.
     """
-    return (
-        state.get("draft_publication") is True
-        and not state.get("ci_round")
-        and not state.get("pull_request_follow_up")
-    )
+    return state.get("draft_publication") is True and _opens_the_pull_request(state)
 
 
 def _last_diff_review(state: dict[str, Any]) -> bool:
@@ -1988,6 +2066,8 @@ def pre_agent(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, An
     appended = contract_block(contract) + (f"\n\n{checks}" if checks else "")
     if kind == DIFF:
         appended += late_round_block(round_)
+        if _opens_the_pull_request(state):
+            appended += narrowed_change_block(round_)
         if _may_open_draft(state) and _last_diff_review(state):
             appended += f"\n\n{LAST_ROUND_RULES}"
     # Only the diff reviewer gets the CANDIDATE block, last.
@@ -2244,12 +2324,9 @@ def _post_diff(
         return _context(event, _cap_stop(state))
     if (stop := _open_round(state)) is not None:
         return _context(event, stop)
-    return _context(
-        event,
-        f"review_diff round {round_}: CHANGES. Go back to phase implement, round "
-        f"{round_ + 1} of {DIFF_ROUNDS}, and address every finding. A diff review of "
-        "this unchanged checkout is refused.",
-    )
+    left = min(DIFF_ROUNDS - round_, DIFF_REVIEWS - _diff_reviews(state))
+    narrow = _opens_the_pull_request(state)
+    return _context(event, changes_text(round_, reviews_left=left, narrow=narrow))
 
 
 def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, Any]:

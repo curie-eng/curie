@@ -1,9 +1,9 @@
 REVIEWER: diff-reviewer
 VERDICT: CHANGES
-- AC1: The new loop in `widgets/notices.py` stops at the first `EditFailed`: the `return` in the `except` branch skips every notice after the failed one. The repository facts say `client.edit` raises `EditFailed` for a notice a person deleted, and one job in nine had at least one deleted notice. So on a job whose earlier notice was deleted, the later channels keep saying "queued", which is the bug the issue reports. Change it to log the failure and continue with the next notice, so that every notice gets its final-state edit. Also make the job result unaffected, as AC2 requires.
-- AC1: The row's test, `test_two_notices_are_closed`, only covers two successful edits. Nothing in the suite checks that a notice after a failed edit still gets the final state, so the sandbox check passing does not prove AC1. Add a test in which the first edit fails and the second notice must still read "done".
+- AC1: `widgets/notices.py`, in `close_notices`: the new loop does `return` on `client.EditFailed`, so every notice after a failed edit keeps "queued". The input is in the repository: people delete notices in their channels, `client.edit` raises `EditFailed` for a deleted notice, and one job in nine had at least one deleted notice in the last month. Change it so a failed edit is logged and the loop continues with the next notice. A failed edit must not stop the remaining edits.
+- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`: the test calls `client.fail_on("b")`, but `close_notices` never changes `job.result`, and the base code makes only the first edit, so it never reaches the failing notice. The test would pass on the base code, which makes it `invalid_test` and the row refused. Rewrite it so the failing edit happens on a notice that is reached before the rest, and assert that the later notices still get the final text and that `job.result` is unchanged. Then confirm it fails on the base code.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: refused invalid_test
-- AC2: sandbox python -m pytest tests/test_notices.py -k failed_edit, exit 0
+- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices
+- AC2: refused invalid_test

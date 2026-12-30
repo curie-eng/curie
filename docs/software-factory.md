@@ -322,7 +322,10 @@ A ticket can also be too big for one run, because it needs several new
 mechanisms at once. When one part is useful on its own and the rest builds on
 it, the factory builds that part, and the pull request says what is left out.
 Merging it may close the ticket, so open a new ticket for the rest. Otherwise
-the factory asks one question that proposes how to split the ticket. A comment
+the factory asks one question that proposes how to split the ticket. When a part
+keeps drawing review findings and the main part works without it, the factory
+takes that part out after the third review and names it as a follow-up in the
+pull request. What it publishes still needs the diff reviewer's approval. A comment
 that says which part to build, or to build all of it, settles that.
 
 ## CI is part of the result

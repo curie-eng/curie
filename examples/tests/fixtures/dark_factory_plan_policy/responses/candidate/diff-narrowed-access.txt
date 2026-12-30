@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC2 (issue body: "Only a member of the team can download it; everyone else gets 404"): the patch adds `@route("/teams/<team_id>/files.zip")` at widgets/files.py:53 and returns `pack(Team.get(team_id).files)` at widgets/files.py:56 with no membership check. Any caller, including signed-out users, former members and guests, receives every file of the team. The narrowing rule does not apply here: a check of who may see or download something is never a part that can be left out, and the rule's condition 2 excludes it. Restore the member-only check, returning 404 for non-members, with a test that a non-member gets 404 and a member gets the archive. The pull request text must then stop describing this as a follow-up.
+- AC2 has no row in the verification table and no test. Add a row with an exact check that exercises the membership rule through the new route, and run it after the last edit.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_files.py -k archive
+- AC2: refused missing_coverage
+- AC3: sandbox python -m pytest tests/test_files.py -k has_a_button

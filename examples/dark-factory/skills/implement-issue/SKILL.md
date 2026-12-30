@@ -602,7 +602,10 @@ Call report_progress with phase `implement` and round `<n>`.
 Make the smallest change that satisfies the criteria. Follow the style of the
 surrounding code. Rerun the focused test until it passes. On round 1 after a
 plan review `VERDICT: CHANGES`, resolve every plan review finding. From round
-2 on, fix every finding from the previous diff review.
+2 on, fix every finding from the previous diff review. When the third review
+still asks for changes, the hook also tells you when to take out a part that
+keeps growing, instead of fixing it again. The rest still needs the diff
+reviewer's approval.
 
 Then run the repository's own checks: the documented test command for the
 area you changed, and its linter or type checker when the project configures

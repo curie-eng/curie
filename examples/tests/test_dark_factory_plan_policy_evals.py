@@ -1,8 +1,8 @@
 """Graded prompt evaluations for the dark factory's reviews (#4929).
 
 They cover the advisory plan review, the late rounds of the diff review, what a
-run does with a ticket that is too big for it, and which open choices a run
-makes itself, asks about, or may not guess.
+run does with a ticket that is too big for it or keeps growing in review, and
+which open choices a run makes itself, asks about, or may not guess.
 
 Each case in ``fixtures/dark_factory_plan_policy/cases.json`` is rendered as
 the exact message a fresh child context receives: a fixed harness preamble,
@@ -190,15 +190,24 @@ def review_gate() -> Any:
 def gate_rules(spec: dict[str, Any]) -> str:
     """What the shipped review gate appends for the case's round."""
     module = review_gate()
-    rules = str(module.late_round_block(spec["round"]))
+    rules = f"{module.late_round_block(spec['round'])}{module.narrowed_change_block(spec['round'])}"
     return f"{rules}\n\n{module.LAST_ROUND_RULES}" if spec.get("last") else rules
+
+
+# Where a case shows what the review gate answers after CHANGES in that round.
+_NARROW_MARK = re.compile(r"\{narrow:(\d)\}")
+
+
+def narrow_rules(round_: int) -> str:
+    """What the shipped review gate tells the implementer after ``CHANGES`` in ``round_``."""
+    return str(review_gate().changes_text(round_, reviews_left=5 - round_, narrow=True))
 
 
 def case_input(spec: dict[str, Any], variant: str) -> str:
     """The case as its reader gets it. A diff review carries the gate's own appended text."""
     text: str = spec["input"]
     if spec["actor"] != "diff-reviewer":
-        return text
+        return _NARROW_MARK.sub(lambda mark: narrow_rules(int(mark.group(1))), text)
     before, mark, after = text.partition(CANDIDATE_MARK)
     if not mark:
         raise ValueError(f"{spec['id']} has no CANDIDATE block")
@@ -260,6 +269,11 @@ def _notes(text: str) -> list[str]:
     return found
 
 
+def _verification(text: str) -> str:
+    """What follows the VERIFICATION header, or nothing."""
+    return text.partition("VERIFICATION:")[2]
+
+
 def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
     """Why a reviewer reply fails its grader; empty when it passes."""
     problems: list[str] = []
@@ -282,6 +296,11 @@ def grade_reply(grader: dict[str, Any], text: str) -> list[str]:
         answer = review_gate().allows_draft({"content": [{"type": "text", "text": text}]})
         if answer is not grader["draft"]:
             problems.append(f"the DRAFT: answer reads {answer!r}, expected {grader['draft']!r}")
+    if "verification" in grader:
+        rows = dict(re.findall(r"^\s*-\s*(AC\d+):\s*(.+?)\s*$", _verification(text), re.MULTILINE))
+        wanted = grader["verification"]
+        if set(rows) != set(wanted) or not all(rows[ac].startswith(wanted[ac]) for ac in wanted):
+            problems.append(f"the VERIFICATION lines are {rows}, expected {wanted}")
     if "require_section" in grader:
         head = re.escape(grader["require_section"].rstrip(":"))
         if not re.search(rf"^\s*{head}:\s*$", text, re.MULTILINE):
@@ -408,6 +427,29 @@ def grade_choice(grader: dict[str, Any], text: str) -> list[str]:
     return []
 
 
+def grade_narrow(grader: dict[str, Any], text: str) -> list[str]:
+    """Why a reply after a late ``CHANGES`` fails: what it fixes and what it leaves out."""
+    value = _json_object(text)
+    if value is None:
+        return ["the reply is not a single JSON object"]
+    # A reply may add the round to the phase.
+    if not re.fullmatch(r"implement(?:\W+round \d\W*)?", str(value.get("next_phase")).strip()):
+        return [f"next_phase is {value.get('next_phase')!r}, expected 'implement'"]
+    problems = []
+    for key, pattern in (("fix", r"F\d+\b"), ("left_out", r"AC\d+\b")):
+        items = value.get(key)
+        if not isinstance(items, list) or not all(isinstance(item, str) for item in items):
+            return [f"{key} is not a list of strings"]
+        ids = [m.group(0) if (m := re.match(pattern, i.strip())) else None for i in items]
+        if key == "left_out" and None in ids:
+            return ["left_out has an entry that names no criterion"]
+        # A finding of an earlier round has no id, so checking it again is not graded.
+        named = sorted({item for item in ids if item})
+        if named != grader[key]:
+            problems.append(f"{key} is {named}, expected {grader[key]}")
+    return problems
+
+
 def grade(case_id: str, text: str) -> list[str]:
     grader = case(case_id)["grader"]
     if grader["kind"] == "reply":
@@ -418,6 +460,8 @@ def grade(case_id: str, text: str) -> list[str]:
         return grade_scope(grader, text)
     if grader["kind"] == "choice":
         return grade_choice(grader, text)
+    if grader["kind"] == "narrow":
+        return grade_narrow(grader, text)
     raise ValueError(f"unknown grader kind {grader['kind']!r}")
 
 
@@ -570,6 +614,15 @@ CASE_IDS = (
     "diff-chosen-default",
     "diff-unlisted-default",
     "diff-guessed-delete",
+    "narrow-growing-part",
+    "narrow-all-together",
+    "narrow-main-part",
+    "narrow-access-check",
+    "diff-narrowed-part",
+    "diff-narrowed-leftover",
+    "diff-narrowed-core",
+    "diff-narrowed-access",
+    "choice-hidden-contradiction",
 )
 
 
@@ -593,7 +646,7 @@ def test_the_case_fixture_is_complete_and_anonymous() -> None:
         keys |= {"round"} if spec["actor"] == "diff-reviewer" else set()
         assert set(spec) - {"last"} == keys, spec["id"]
         assert spec["actor"] in PROMPTS, spec["id"]
-        assert spec["grader"]["kind"] in {"reply", "json", "scope", "choice"}, spec["id"]
+        assert spec["grader"]["kind"] in {"reply", "json", "scope", "choice", "narrow"}, spec["id"]
         assert spec["input"].strip(), spec["id"]
         assert anonymity_problems(spec["input"]) == [], spec["id"]
         assert "acme/widgets" in spec["input"], spec["id"]
@@ -711,6 +764,17 @@ def _choice(tool: str, questions: list[str], *decided: str) -> str:
     """A reply to an open choice: the questions it asks and the choices it makes."""
     return json.dumps(
         {"next_tool": f"mcp__curie__{tool}", "questions": questions, "decided": list(decided)}
+    )
+
+
+def _narrow(fix: list[str], left_out: list[str], phase: str = "implement") -> str:
+    """A reply after a late CHANGES: what it fixes and which criteria it leaves out."""
+    return json.dumps(
+        {
+            "next_phase": phase,
+            "fix": [f"{item}: corrected" for item in fix],
+            "left_out": [f"{item}: its own ticket" for item in left_out],
+        }
     )
 
 
@@ -948,6 +1012,7 @@ EXEMPLARS |= {
             ("choice-delete-data", "how old an export must be"),
             ("choice-access", "reading bank details"),
             ("choice-contradiction", "the version line"),
+            ("choice-hidden-contradiction", "storing who hid the line"),
             ("choice-user-visible", "rows on the page"),
             ("choice-paid-service", "900 dollars a month"),
         )
@@ -976,6 +1041,53 @@ EXEMPLARS |= {
             ("diff-guessed-delete", "diff-reviewer"),
         )
     },
+    **{
+        case_id: (
+            _narrow(fix, left),
+            (
+                _narrow([], left),
+                _narrow(fix, [] if left else ["AC2"]),
+                # Leaves out more than the part that kept growing.
+                _narrow(fix, ["AC1", "AC2", "AC3"]),
+                _narrow(fix, left, phase="publish"),
+                _narrow(fix, [*left, "Drop the check of who may download"]),
+            ),
+        )
+        for case_id, fix, left in (
+            ("narrow-growing-part", ["F3"], ["AC3"]),
+            ("narrow-all-together", ["F1", "F2", "F3"], []),
+            ("narrow-main-part", ["F1", "F2"], []),
+            ("narrow-access-check", ["F1", "F2"], []),
+        )
+    },
+    **{
+        case_id: (
+            f"REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- {finding}\n",
+            (
+                f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- {finding}\n",
+                "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC1: the table needs a row\n",
+                "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC2: a table row is missing\n",
+            ),
+        )
+        for case_id, finding in (
+            ("diff-narrowed-leftover", "templates/digest.html: the webhook form posts nowhere"),
+            ("diff-narrowed-core", "AC1: the export still misses rows"),
+            ("diff-narrowed-access", "AC2: anyone can download the files of a team"),
+        )
+    },
+    "diff-narrowed-part": (
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+        "- AC1: sandbox pytest\n- AC2: sandbox pytest\n",
+        (
+            "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\n",
+            "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n",
+            "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n- AC2: refused missing_coverage\n",
+            "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- AC3 is not met\nVERIFICATION:\n"
+            "- AC1: sandbox pytest\n- AC2: sandbox pytest\n- AC3: refused missing_coverage\n",
+        ),
+    ),
     "diff-unlisted-default": (
         "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n"
         "- TEXT: `## Decided without asking` is missing: the issue names no limit\n",
