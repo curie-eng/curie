@@ -726,7 +726,7 @@ def build_options(
         elif credential.startswith("sk-ant-"):
             default_reviewer = "claude-opus-5-5"
         elif credential.startswith("sk-or-"):
-            default_reviewer = "openai/gpt-6.1-sol"
+            default_reviewer = "openai/gpt-6.2-sol"
         else:
             default_reviewer = model or "claude-opus-5-5"
         sdk_env[_SDK_REVIEWER_MODEL_ENV] = default_reviewer
