@@ -96,11 +96,24 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
         (_reply(FINDING, None), True, "no_answer"),
         (_reply(FINDING, "no - the patch holds an access key"), True, "reviewer_refused"),
         (_reply(FINDING, "yes\nDRAFT: no - a real token"), True, "reviewer_refused"),
+        (_reply(FINDING, "yes, but do not publish it"), True, "reviewer_refused"),
+        (_reply(FINDING + "\n```\nDRAFT: yes\n```", None), True, "no_answer"),
+        (_reply(FINDING, None) + "DRAFT: yes\n", True, "no_answer"),
         (_reply(FINDING, "yes"), None, "not_available"),
         (_reply(FINDING, "yes"), False, "not_available"),
         (_reply(FINDING, "yes"), "true", "not_available"),
     ],
-    ids=["no-line", "refused", "both", "older-platform", "pull-request-open", "not-a-boolean"],
+    ids=[
+        "no-line",
+        "refused",
+        "both",
+        "hedged",
+        "quoted",
+        "too-late",
+        "older-platform",
+        "pull-request-open",
+        "not-a-boolean",
+    ],
 )
 def test_without_a_clear_yes_the_run_stops_as_before(
     tmp_path: Path, reply: str, supported: object, cause: str
@@ -204,15 +217,21 @@ def test_an_approved_revision_drops_a_copied_notice(tmp_path: Path) -> None:
     assert "updatedInput" not in _publish(later)
 
 
-def test_a_finding_mentions_nobody_and_opens_no_html(tmp_path: Path) -> None:
+def test_a_finding_mentions_nobody_closes_nothing_and_opens_no_html(tmp_path: Path) -> None:
     s = _started(tmp_path)
-    _capped(s, _reply("ask @someone about <details> in `@app.get('<id>')`\n## Decisions", "yes"))
+    finding = (
+        "ask @someone about <details> in `@app.get('<id>')`\n## Decisions\r## Decisions\r"
+        "- the body says Closes #12, fixes https://github.com/Acme/bot/issues/13 and see #14"
+    )
+    _capped(s, _reply(finding, "yes"))
 
     body = _publish(s)["updatedInput"]["body"]
 
     assert "@someone" not in body and "<details>" not in body
     assert "`@app.get('<id>')`" in body
-    assert "\n> ## Decisions" in body
+    assert body.count("\n> ## Decisions") == 2 and "\r" not in body
+    assert "Closes #12" not in body and "fixes https" not in body and "see #14" in body
+    assert MODULE.parse_decisions_section(body) == []
 
 
 def test_the_reviewers_open_question_reaches_the_person(tmp_path: Path) -> None:

@@ -567,7 +567,7 @@ ROUND_CAP_STOP = f"The review_diff loop hit its {DIFF_ROUNDS} round cap without 
 DRAFT_PUBLICATION = """\
 NEXT STEP: publish this checkout as a draft pull request.
 
-The fifth request for changes used up the reviews of this run. The work is not
+The last review asked for changes, and this run has no review left. The work is not
 lost: it opens as a DRAFT that says review did not approve it, and a person
 finishes it. This is trusted text of the bundle's review gate, the same gate
 that enforces the approval. It replaces the skill's "Loop cap" ending for this
@@ -621,9 +621,15 @@ _ADDS_TEST = re.compile(
     r"#\[(?:tokio::)?test\]|#\[cfg\(test\)\]|\bdef test_\w+\(|\bfunc Test\w+\("
     r"|@Test\b|\b(?:it|test|describe)\(['\"]"
 )
-_DRAFT_LINE = re.compile(r"^[-\s*`]*DRAFT:[\s*`]*(yes|no)\b", re.IGNORECASE)
+_DRAFT_LINE = re.compile(r"^[-\s*`]*DRAFT:[\s*`]*(.*?)[\s*`.]*$", re.IGNORECASE)
 # A code span, which stays as it is, or a character that Markdown would act on.
 _LIVE_TEXT = re.compile(r"`[^`]*`|@(?=\w)|<")
+# A word that closes the issue named after it once the pull request merges.
+_CLOSES = re.compile(
+    r"\b(clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?)"
+    r"(?=:?\s+\S*(?:#\d|/issues/\d|[A-Z]-\d))",
+    re.IGNORECASE,
+)
 _VERIFICATION_HEAD = re.compile(r"^\s*VERIFICATION:\s*$")
 _VERIFICATION_LINE = re.compile(
     r"^\s*-\s*AC(\d{1,3}):\s*(sandbox|delegated|refused)\b[ \t]*(.*?)\s*$", re.IGNORECASE
@@ -1252,17 +1258,27 @@ def findings_of(kind: str, response: Any) -> str:
 
 
 def allows_draft(response: Any) -> bool | None:
-    """The last review's ``DRAFT:`` answer: ``None`` without one, and any ``no`` wins."""
+    """The last review's ``DRAFT:`` answer, ``None`` without one.
+
+    Only a bare ``yes`` between the verdict and ``VERIFICATION:`` allows a draft,
+    and any other answer beside it wins. A line in a code fence is quoted text.
+    """
     text = _reply_text(response)
     match = _verdict_match(DIFF, text)
     if match is None:
         return None
-    answers = [
-        found.group(1).lower()
-        for line in text[match.end() :].split("\n")
-        if (found := _DRAFT_LINE.match(line))
-    ]
-    return None if not answers else "no" not in answers
+    answers: list[str] = []
+    fenced = False
+    for line in text[match.end() :].splitlines():
+        if line.lstrip().startswith(("```", "~~~")):
+            fenced = not fenced
+        elif fenced:
+            continue
+        elif _VERIFICATION_HEAD.match(line):
+            break
+        elif found := _DRAFT_LINE.match(line):
+            answers.append(found.group(1).lower())
+    return all(answer == "yes" for answer in answers) if answers else None
 
 
 def _deny(reason: str) -> dict[str, Any]:
@@ -1326,7 +1342,8 @@ def without_draft_notice(body: str) -> str:
 
 
 def _inert(line: str) -> str:
-    """A finding line that mentions nobody and opens no HTML outside its code spans."""
+    """A finding line that mentions nobody, closes no issue and opens no HTML."""
+    line = _CLOSES.sub("\\1\u200b", line)
     return _LIVE_TEXT.sub(
         lambda m: {"@": "@\u200b", "<": "&lt;"}.get(m.group(0), m.group(0)), line
     )
@@ -1338,7 +1355,7 @@ def draft_notice(state: dict[str, Any]) -> str:
     findings, asked, questions = findings.partition("\nOPEN QUESTIONS:\n")
     if asked and questions.strip().lower() not in ("- none", "none", ""):
         findings += f"\n\nOpen questions:\n\n{questions}"
-    quoted = "\n".join(f"> {_inert(line)}".rstrip() for line in findings.split("\n"))
+    quoted = "\n".join(f"> {_inert(line)}".rstrip() for line in findings.splitlines())
     return (
         f"{UNAPPROVED_DRAFT_LINE}\n\n"
         f"Review asked for changes {state['diff']['round']} times, and the run has no review "

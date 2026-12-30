@@ -1906,6 +1906,9 @@ class PostgresFactorySlackStore:
                    WHERE b.execution_request_id = q.id
                      AND b.lineage_id = l.id
                      AND b.status = 'succeeded'
+                     -- An unapproved draft is never "finished" while its run settles.
+                     AND (q.terminal_at IS NOT NULL
+                          OR NOT starts_with(b.body, :unapproved_draft_line))
                    ORDER BY b.terminal_at NULLS LAST, b.id
                    LIMIT 1
               ) pub ON true
@@ -1922,7 +1925,13 @@ class PostgresFactorySlackStore:
         )
         async with self._engine.connect() as connection:
             row = (
-                (await connection.execute(facts, {"work_item_id": card.work_item_id}))
+                (await connection.execute(
+                        facts,
+                        {
+                            "work_item_id": card.work_item_id,
+                            "unapproved_draft_line": UNAPPROVED_DRAFT_LINE,
+                        },
+                    ))
                 .mappings()
                 .first()
             )

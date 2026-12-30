@@ -1298,6 +1298,7 @@ def test_an_unapproved_draft_is_never_announced_as_ready(stack: Stack) -> None:
     )
     stack.drain(fresh=True)
     assert _post_kinds(work_item_id) == ["card"]
+    assert "Done." not in _last_card(stack, work_item_id)
 
     _rows(
         "UPDATE curie.execution_requests SET status = 'failed', "

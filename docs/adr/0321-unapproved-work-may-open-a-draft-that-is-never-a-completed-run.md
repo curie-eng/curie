@@ -34,9 +34,10 @@ A push cannot be taken back. A bundle that uses this must first make sure that t
 
 1. A person gets a finished change with its open findings, instead of a message that nothing was published.
 2. Some draft pull requests will be closed unused. Their number shows how often review does not converge.
-3. The repository's CI runs on the draft like on any pull request, but nobody at Curie reads the result.
+3. The repository's CI runs on the draft like on any pull request, but the run does not use the result. The Console still shows the live checks.
 4. A code host plan without draft pull requests refuses to open one. The run then ends as `publication_failed`, and the branch stays.
-5. A revision does not rewrite the description, so the notice stays at the top after an approved revision. It is worded so that it stays true.
+5. If the API is rolled back between the issue read and the publication, the older API opens a normal pull request. Its first line still says that review did not approve it. Hold factory runs during an upgrade, as the upgrade procedure already does.
+6. A revision does not rewrite the description, so the notice stays at the top after an approved revision. It is worded so that it stays true.
 
 ## Alternatives considered
 
