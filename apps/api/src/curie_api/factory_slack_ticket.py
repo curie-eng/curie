@@ -51,7 +51,7 @@ from .models import DEFAULT_TENANT_ID, Principal, WorkItem
 from .schemas.workitems import FactorySlackSteerOut
 
 if TYPE_CHECKING:
-    from .factory_slack import _Link
+    from .factory_slack import CodeHostLink
     from .forges.ports import CodeHost
 
 TICKET_ONLY: Final = "ticket_only"
@@ -67,7 +67,7 @@ class TicketSender:
     principal_id: uuid.UUID
     resolution: Resolution
     code_host: CodeHost
-    link: _Link
+    link: CodeHostLink
 
 
 @dataclass(frozen=True)

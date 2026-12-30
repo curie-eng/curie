@@ -86,7 +86,7 @@ class CodeHostUnavailable(Exception):
 
 
 @dataclass(frozen=True)
-class _Link:
+class CodeHostLink:
     link_id: uuid.UUID
     account_id: str
 
@@ -130,7 +130,7 @@ class SlackVoiceAuthorization:
     principal_id: uuid.UUID
     source: SlackSource
     resolution: Resolution
-    link: _Link
+    link: CodeHostLink
     login: str
     run: _Run
     public_source: bool
@@ -263,7 +263,7 @@ async def resolve_slack_principal(
 
 async def code_host_links(
     session: AsyncSession, principal_id: uuid.UUID, repository: RepositoryRef
-) -> list[_Link]:
+) -> list[CodeHostLink]:
     """The principal's active links in the namespace of ``repository``'s host."""
 
     host = repository.host.lower()
@@ -285,7 +285,7 @@ async def code_host_links(
             .order_by(IdentityLink.id)
         )
     ).all()
-    return [_Link(row[0], row[1]) for row in rows]
+    return [CodeHostLink(row[0], row[1]) for row in rows]
 
 
 async def resolve_github_requester(
@@ -373,7 +373,7 @@ async def linked_code_host(
     principal_id: uuid.UUID,
     repository: RepositoryRef,
     installation_id: int | None,
-) -> tuple[CodeHost, _Link] | FactorySlackSteerOut:
+) -> tuple[CodeHost, CodeHostLink] | FactorySlackSteerOut:
     """The code host of ``repository`` and the principal's sole active link on it."""
 
     code_host = _code_host(registry, client, repository, installation_id)
