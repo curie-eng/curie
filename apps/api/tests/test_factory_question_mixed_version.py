@@ -1183,6 +1183,26 @@ _EXPECTED_USES = {
         "WORK_ITEM_CANCELLED",
         "admit_answer",
     },
+    # An answer given in the run's Slack thread (ADR 0304). It writes the round
+    # state only through the answer core, as the webhook does; a round an older
+    # replica left behind is not outstanding for it either, so the mention
+    # steers, as on an older replica. It adds a second receipt keyed by the Slack
+    # message, which no older replica reads.
+    "curie_api/factory_question_slack.py": {
+        "ADMITTED",
+        "AnswerFacts",
+        "AnswerNotAdmitted",
+        "COALESCED",
+        "FactoryAnswerReceipt",
+        "FactoryQuestionRound",
+        "QUESTION_POSTING",
+        "QUEUED_FOLLOW_UP",
+        "RENDERED_MAX_CHARS",
+        "ROUND_LIMIT",
+        "TRACKER_WRITE_SECONDS",
+        "admit_answer",
+        "takes_answer",
+    },
     "curie_api/routers/work_item_issue.py": {
         "ALREADY_ASKED",
         "ALREADY_PUBLISHED",

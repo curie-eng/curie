@@ -30,6 +30,7 @@ use crate::scaffold::{
 use crate::state::{self, RunnerState};
 
 mod access_policy;
+mod account_links;
 mod actions;
 mod agent_actions;
 mod agents;
@@ -62,6 +63,7 @@ mod subscription;
 mod work;
 
 pub use access_policy::*;
+pub use account_links::*;
 pub use actions::*;
 pub use agent_actions::*;
 pub use agents::*;

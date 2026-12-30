@@ -59,6 +59,10 @@ curie cluster status --context "$CURIE_CONTEXT" \
 Run one small issue with an authorized labeler. Read its final status and linked
 PR or merge request before onboarding more repositories.
 
+To let people answer and steer the co-worker from Slack, set up
+[account linking](../operations.md#account-linking-in-service-mode). Each person
+then links their own Slack and GitHub accounts once.
+
 Use [operations](../operations.md) and the
 [co-worker bundle reference](../../examples/dark-factory/README.md#deploy-it-as-the-factory-agent)
 for production settings.

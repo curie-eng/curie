@@ -42,8 +42,8 @@ use curie::api::{
 };
 use curie::channel_token::ChannelTokenOutput;
 use curie::commands::{
-    AccessPolicyOutput, ActionsOutput, ApprovalsOutput, BudgetOutput, CallersOutput,
-    ChannelsOutput, CodingInstructionsOutput, CoworkerTeamsBackfillOutput,
+    AccessPolicyOutput, AccountLinksOutput, ActionsOutput, ApprovalsOutput, BudgetOutput,
+    CallersOutput, ChannelsOutput, CodingInstructionsOutput, CoworkerTeamsBackfillOutput,
     CoworkerTeamsBackfillSummary, DeleteOutput, DirectoryOutput, FactoryAutonomyOutput,
     FactoryProgressOutput, HookFireOutput, HookOutput, KillOutput, MemoryChannel, MemoryOutput,
     MemoryRulesOutput, OverridesOutput, PublicationPolicyOutput, ResetThreadOutput, ResumeOutput,
@@ -577,6 +577,28 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                     updated_at: Some("2026-10-14T00:00:00Z".to_string()),
                 },
                 changed: true,
+            },
+        ],
+    );
+    m.insert(
+        "AccountLinksOutput",
+        samples![
+            "DryRun" => AccountLinksOutput::DryRun(plan()),
+            "List" => AccountLinksOutput::List {
+                tenant_id: "00000000-0000-0000-0000-000000000001".to_string(),
+                links: vec![serde_json::json!({
+                    "person_id": "00000000-0000-0000-0000-0000000000c1",
+                    "provider": "slack",
+                    "account_id": "U0EXAMPLE1",
+                    "name": null,
+                    "source": "provider_event_verified",
+                    "link_id": "00000000-0000-0000-0000-0000000000d1",
+                })],
+            },
+            "Removed" => AccountLinksOutput::Removed {
+                tenant_id: "00000000-0000-0000-0000-000000000001".to_string(),
+                link_id: "00000000-0000-0000-0000-0000000000d1".to_string(),
+                revoked_at: "2026-12-29T00:00:00Z".to_string(),
             },
         ],
     );

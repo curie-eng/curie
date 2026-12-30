@@ -1,0 +1,119 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.curietech.ai/cli/account-links/v1.json",
+  "title": "curie cluster account-links --json",
+  "description": "The agent-facing payload of `curie cluster account-links`: the dry-run plan, the active account links of the tenant's people, or, with `--unlink`, the link this invocation removed (ADR 0322). Links of one person share `person_id`.",
+  "$defs": {
+    "dryRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "const": true
+        },
+        "plan": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "dry_run",
+        "plan"
+      ]
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/dryRun"
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tenant_id": {
+          "type": "string"
+        },
+        "links": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "person_id": {
+                "type": "string"
+              },
+              "provider": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Where the account lives, for example slack or github."
+              },
+              "account_id": {
+                "type": "string",
+                "description": "The provider's own id: a Slack user id, a numeric GitHub account id or a mailbox address."
+              },
+              "name": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The account's name when it was linked, or null when it was not read."
+              },
+              "source": {
+                "type": "string",
+                "description": "How the link was proven: provider_event_verified by the person, admin_mapped by an operator, idp_directory by the directory."
+              },
+              "link_id": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "person_id",
+              "provider",
+              "account_id",
+              "name",
+              "source",
+              "link_id"
+            ]
+          }
+        }
+      },
+      "required": [
+        "tenant_id",
+        "links"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tenant_id": {
+          "type": "string"
+        },
+        "removed": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "link_id": {
+              "type": "string"
+            },
+            "revoked_at": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "link_id",
+            "revoked_at"
+          ]
+        }
+      },
+      "required": [
+        "tenant_id",
+        "removed"
+      ]
+    }
+  ]
+}

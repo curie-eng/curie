@@ -157,6 +157,7 @@ api:
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_POLICY: worker.image.pullPolicy
   CURIE_CONNECTOR_PROXY_IMAGE_PULL_SECRETS: worker.imagePullSecrets
   CURIE_CONNECTOR_SERVICE_ACCOUNTS: connectorServiceAccounts
+  CURIE_CONSOLE_ORIGIN: console.origin
   CURIE_DELIVERY_BUDGET_S: worker.deliveryBudgetSeconds
   CURIE_E2E_BUILDER_IMAGE: e2eConnector.builderImage
   CURIE_E2E_BUILD_CACHE_REPO: e2eConnector.buildCacheRepo
@@ -206,6 +207,7 @@ api:
   DATABASE_URL: postgres.host / postgres.port / postgres.auth / postgres.sslMode
   DB_SCHEMA: the chart-managed database schema (remove this override)
   ENVIRONMENT: api.environment
+  FACTORY_ACCOUNT_LINKING_ENABLED: factory.accountLinking
   FACTORY_CI_WAIT_S: factory.ciWaitSeconds
   FACTORY_MAINTENANCE_REPAIR_ENABLED: factory.maintenanceRepairEnabled
   FACTORY_ENABLED: factory.enabled

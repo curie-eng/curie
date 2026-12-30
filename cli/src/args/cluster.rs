@@ -1567,6 +1567,24 @@ pub(crate) enum ClusterAction {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Show the accounts people linked to themselves (Slack, GitHub), or remove one link.
+    ///
+    /// A person links their own accounts from the private message a factory
+    /// thread sends them (ADR 0322). A removed link stops counting at the next
+    /// message, and the person can link that account again.
+    AccountLinks {
+        /// Tenant whose links to show. The default is the installation's own.
+        #[arg(long, default_value = "00000000-0000-0000-0000-000000000001")]
+        tenant: uuid::Uuid,
+        /// Remove this link. The list shows the id of each link.
+        #[arg(long, value_name = "LINK_ID")]
+        unlink: Option<uuid::Uuid>,
+        #[command(flatten)]
+        conn: ClusterConn,
+        /// Print what would be done and exit without making a request.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Inspect tenant identities or apply IdP configuration, namespace or team JSON.
     /// Writes use the API's expected-version contract; links and people are read-only.
     Directory {

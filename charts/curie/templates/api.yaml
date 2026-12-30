@@ -457,6 +457,15 @@ spec:
                   name: {{ get (.Values.factory | default dict) "githubAppClientSecretExistingSecret" | quote }}
                   key: {{ get (.Values.factory | default dict) "githubAppClientSecretExistingSecretKey" | default "clientSecret" | quote }}
             {{- end }}
+            - name: FACTORY_ACCOUNT_LINKING_ENABLED
+              value: {{ dig "accountLinking" true (.Values.factory | default dict) | quote }}
+            {{- $consoleOrigin := dig "console" "origin" "" (.Values | toYaml | fromYaml) }}
+            {{- if $consoleOrigin }}
+            # Where a person's browser reaches the console, for the account link
+            # and its GitHub callback URL (ADR 0322). The worker renders the same value.
+            - name: CURIE_CONSOLE_ORIGIN
+              value: {{ $consoleOrigin | quote }}
+            {{- end }}
             - name: FACTORY_INTAKE
               value: {{ get (.Values.factory | default dict) "intake" | default "poll" | quote }}
             # factory.modelAuthMode; the worker renders the same helper.

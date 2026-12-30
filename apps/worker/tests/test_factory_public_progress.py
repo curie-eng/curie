@@ -262,6 +262,39 @@ def test_public_root_issue_link_requires_a_public_thread(stack: Stack) -> None:
     assert response.json() == {}
 
 
+@pytest.mark.parametrize("unserved", ["tracker", "http_receiver"])
+def test_a_questions_card_offers_the_thread_only_where_it_takes_answers(
+    stack: Stack, unserved: str
+) -> None:
+    run = _public_progress(stack)
+    # A ticket on another tracker than the code host the account links name.
+    jira = {"kind": "jira_cloud", "host": "acme.atlassian.net", "scope_id": "1", "issue_id": "2"}
+    request, item = stack.admit(8020, tracker=jira if unserved == "tracker" else None)
+    # The settled asking request; the runtime path needs that tracker's surface.
+    _posted_question_round(item, request)
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'completed', "
+        "terminal_cause = 'questions_asked', execution_attempts = 1, started_at = now(), "
+        "execution_deadline = now() + interval '1 hour', terminal_at = now() WHERE id = :id",
+        {"id": request},
+    )
+    if unserved == "http_receiver":
+        # Turns selected through the HTTP receiver carry no mention receipt.
+        _rows(
+            "INSERT INTO curie.tenant_identity_providers "
+            "(tenant_id, issuer, http_selection, lifecycle_generation) "
+            "SELECT tenant_id, 'https://idp.example', '{}'::jsonb, 1 "
+            "FROM curie.agents WHERE id = :id",
+            {"id": uuid.UUID(stack.agent_id)},
+        )
+
+    assert stack.client.portal.call(run)
+
+    card = [call for call in stack.slack.calls if call.method == "chat.update"][-1].haystack
+    assert "Please answer it there, and the work will continue." in card
+    assert "You can also answer here" not in card
+
+
 def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -> None:
     run = _public_progress(stack)
     request, item = stack.admit(8013)
@@ -284,6 +317,8 @@ def test_public_questions_card_waits_for_answers_until_cancelled(stack: Stack) -
     # Nobody is linked, so the question goes to the ticket and no message follows here.
     assert "Please answer it there, and the work will continue." in edits[-1].haystack
     assert "see the message below" not in edits[-1].haystack
+    # Anyone who is linked can answer here, so the card says how.
+    assert "You can also answer here: mention this app" in edits[-1].haystack
     notices = "SELECT id FROM curie.factory_slack_public_posts WHERE kind = 'needs_answer'"
     assert _rows(notices) == []
 

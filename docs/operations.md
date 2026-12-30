@@ -3679,7 +3679,7 @@ A configured thread's root is one line, `Factory run: <repository> issue ticket 
 1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
-4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket. When a questions run was stopped because the label was removed, it says an answer starts nothing.
+4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing.
 5. The elapsed time: `Running for <n> min` while live, then `Finished in`, `Waiting on answers after`, or `Stopped after`.
 
 The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: `<mention> this run needs you: <cause>` when a run ends failed or expired with no automatic retry admitted, and `<mention> your pull request is ready for review: <url>` when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
@@ -3708,11 +3708,24 @@ private GitHub repositories, using the configured factory code host's web
 origin and no GitHub visibility lookup. A generic `Factory run` root replaces
 that only when the stored tracker identity is missing, invalid or mismatched;
 this root-only exception is recorded in
-[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md). The
-card, ready notice, pull request and CI links keep their shareability checks:
-a publicly accessible repository can show its pull request and checks for the
-observed head, while the app omits issue titles, private links, source
-messages and steering text. When a run stops and needs a person, one reply
+[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md).
+
+For a publicly accessible repository, the root then gets the issue title:
+`Factory run: <repository> issue ticket #<number> <issue title>`, with the same link. The
+root is posted first, and the title is edited in after the API has verified
+the repository's visibility, usually within seconds. A private repository
+keeps the root without a title. So does a repository whose visibility could
+not be verified in three tries, 30 seconds apart, and a root whose worker
+restarted before the edit. In a long GitHub outage a worker keeps at most 100
+roots waiting for a title and leaves the others as they are. The title is one line of at most 200 characters,
+and it cannot mention anyone or add a link. It is set once: a later title
+change on the issue does not change the message. The decision is recorded in
+[ADR 0316](adr/0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md).
+
+The card, ready notice, pull request and CI links keep their shareability
+checks: a publicly accessible repository can show its pull request and checks
+for the observed head. Outside that root, the app omits issue titles, and it
+always omits private links, source messages and steering text. When a run stops and needs a person, one reply
 names the last reported step, the recorded cause in a sentence, and where the
 next step is. It links the ticket, and the pull request when one is open, only
 when the repository is publicly accessible. Tracker runs and
@@ -3738,7 +3751,7 @@ its waiting deadline expires.
 
 ### Factory Slack steering
 
-A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an operator-managed account link from the person to a code-host account, created with the platform key:
+A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an active Slack link and an active code-host account link for the person. On a service-mode installation people create both themselves ([account linking in service mode](#account-linking-in-service-mode)). An operator can also map a code-host account to an existing principal with the platform key:
 
 1. `POST /identity/admin/{tenant_id}/code-host-links` with `principal_id`, `code_host_kind` (`github`), `host` (for example `github.com`), the numeric `account_id`, and `created_by_principal_id`. An account already actively linked answers 409 `link_exists`.
 2. `POST /identity/admin/{tenant_id}/links/{link_id}/revoke` ends a link. A revoked link, a disabled principal or a lost write permission refuses a mention that was queued before the change.
@@ -3750,6 +3763,17 @@ The dispatcher stores a short-lived receipt for each threaded human app mention 
 Every worker intercepts a mention in a mapped run root before any sandbox starts. A worker without its internal worker token refuses it with `steering_unconfigured`; a delivery with too little budget left is refused with `steering_budget_expired`. When the worker cannot read a decision, the delivery stays pending under its usual lease and delivery cap, and a request whose answer was lost is replied to as unconfirmed rather than with an invitation to send it again. Each reply names its outcome code.
 
 Live Slack Socket Mode delivery and the runner's checkout of the revised branch are not covered by the automated verification of this feature.
+
+#### Answering the factory's questions in Slack
+
+While a question round is open, a threaded mention of the app in the run's Slack thread is an answer and never steers ([ADR 0304](adr/0304-a-factory-ask-is-addressed-to-a-person.md) decision 3). It uses the same account links, mention receipt and worker token as steering, and the ticket's own rule for who may answer: current write or admin permission, an open ticket, and its trigger label still on it.
+
+1. The API writes the answer to the ticket as one comment by the factory's App. The comment names the person's GitHub login and quotes the text, with Slack ids removed, secrets redacted and mentions made inert. No answer text is stored or logged, and the thread shows none of it.
+2. The API then admits that comment by its id, with the person as the requester. The App's comments are never answers when they are only read on the ticket, so nobody can produce one there.
+3. One Slack message is one answer. A redelivery or an edit of it changes nothing. Answers that arrive before the next attempt starts, on the ticket or in Slack, join that one attempt, which reads them all.
+4. A message written before the question, or after the answered run has started, is handled as steering, as before.
+
+A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the comment cannot be written, nothing starts and the person is told to answer on the ticket. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
 
 ### Factory Slack kickoff
 
@@ -5705,6 +5729,67 @@ short-lived user token, and retains only the account link and display login.
 Without both client settings, the linking action is hidden and its routes
 answer 404. GitHub Enterprise Server uses the factory code host web and API
 bases. The callback requires HTTPS on the Console origin.
+
+### Account linking in service mode
+
+On an installation with `factory.modelAuthMode: service`, a person whose mention
+in a factory run's Slack thread is refused because no account is linked to them
+gets a private message with a **Link your accounts** button
+([ADR 0322](adr/0322-service-installations-link-accounts-through-github-sign-in.md)).
+They sign in with GitHub, check the two account names, confirm, and send their
+message again. The link works once, for 10 minutes. Linking gives no permission:
+Curie still reads the person's current repository access from GitHub each time.
+
+Set it up once:
+
+1. In the factory GitHub App's settings, under **Identifying and authorizing
+   users**, add the callback URL
+   `https://console.example.com/api/identity/connect/github/callback`, with your
+   Console origin in place of `https://console.example.com`. It must match exactly.
+   GitHub redirects the person's browser there, so the address has to open from
+   their browser and does not have to be public.
+2. On the same page, copy the **Client ID** and generate a client secret. Store
+   the secret in a Kubernetes Secret in the release namespace.
+3. Set these values and upgrade the release:
+
+   ```yaml
+   console:
+     origin: https://console.example.com
+   factory:
+     githubAppClientId: Iv1.example
+     githubAppClientSecretExistingSecret: acme-github-oauth
+     githubAppClientSecretExistingSecretKey: clientSecret
+   ```
+
+The Console must be served over `https` at that origin, with `/api` passed on to
+the API as the bundled Console image does. An installation that already uses
+Console organization sign-in keeps the origin and path of `CURIE_OIDC_REDIRECT_URI`
+instead of `console.origin`. The App needs no additional permission. The Slack
+app needs `app_mentions:read` and `chat:write`, which it already has. With
+`users:read` and `team:read` the page also shows the person's Slack name and
+workspace name; without them it shows the ids only.
+
+Until every value is set, the private message names the ones that are missing.
+Curie cannot check step 1: when the callback URL is not registered, GitHub shows
+the person a `redirect_uri` error. Try the link once yourself after the setup.
+`factory.accountLinking: false` turns the offer off: open links stop working,
+existing links stay, and an unlinked person reads only the thread's refusal. This flow is not offered in personal mode, on a tenant with
+a configured directory or HTTP identity authority, or for a repository outside
+the configured GitHub host.
+
+One person has one Slack account per workspace and one GitHub account per host.
+An account that belongs to someone else is refused and never moved. To see who
+is linked, and to remove a link:
+
+```bash
+curie cluster account-links
+curie cluster account-links --unlink <LINK_ID>
+```
+
+A removed link stops counting at the person's next message, and they can link
+the account again. Remove the links of a person who confirmed a link that
+someone else sent them: the Slack account in the pair could otherwise use their
+repository permission in factory threads.
 
 ### Factory voice drafts
 

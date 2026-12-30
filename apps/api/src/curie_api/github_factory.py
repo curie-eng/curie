@@ -1040,6 +1040,71 @@ async def _closed_round_answer(
     return _refuse_answer(reason, item, notice)
 
 
+async def answer_item_refusal(
+    session: AsyncSession,
+    settings: Settings,
+    item: WorkItem,
+    *,
+    repo_full_name: str,
+    installation_id: int | None,
+) -> str | None:
+    """Why ``item`` takes no answer now, from stored facts alone, or None.
+
+    Shared by every door an answer comes through (a ticket comment, the run's
+    Slack thread), so they judge the WorkItem identically.
+    """
+
+    if item.cancelled_at is not None:
+        return factory_questions.WORK_ITEM_CANCELLED
+    if await agent_binding(session, item.agent_id, GITHUB_CHANNEL_KIND, repo_full_name) is None:
+        return "binding_missing"
+    if (
+        item.code_host_installation_id is not None
+        and item.code_host_installation_id != installation_id
+    ):
+        return "installation_mismatch"
+    mode_refusal = await existing_work_item_refusal(
+        session, item, _AnswerOwner(settings.factory_model_auth_mode)
+    )
+    return None if mode_refusal is None else mode_refusal.code
+
+
+async def answer_ticket_refusal(
+    session: AsyncSession,
+    registry: ForgeRegistry,
+    github: GitHubTracker,
+    item: WorkItem,
+    *,
+    issue_number: int,
+    actor_id: int,
+    actor_login: str,
+) -> str | None:
+    """Why this person's answer is refused, read from GitHub now, or None.
+
+    The person needs the authority that starts the ticket, and the ticket must
+    be open and still carry its trigger label (ADR 0286 decisions 5, 6 and 10).
+    Shared by every door, like `answer_item_refusal`. `FeedbackUnavailable`
+    when GitHub could not answer.
+    """
+
+    if await github.writer_permission(actor_id, actor_login) is not None:
+        return ANSWER_NOT_AUTHORIZED
+    try:
+        state = await github.issue_state(issue_number)
+    except NotFound:
+        return TICKET_CLOSED
+    except ForgeError:
+        raise FeedbackUnavailable("issue_unavailable") from None
+    if state.state != "open" or state.pull_request:
+        return TICKET_CLOSED
+    label = admitting_label(
+        registry, item, kickoff_items=await kickoff_work_items(session, [item.id])
+    )
+    if label is not None and label not in state.labels:
+        return TRIGGER_LABEL_ABSENT
+    return None
+
+
 async def admit_answer_notice(
     session: AsyncSession,
     settings: Settings,
@@ -1114,23 +1179,15 @@ async def admit_answer_notice(
         return None
     if row.state not in _ANSWERABLE:
         return await _closed_round_answer(session, item, notice)
-    if item.cancelled_at is not None:
-        return _refuse_answer(factory_questions.WORK_ITEM_CANCELLED, item, notice)
-    if (
-        await agent_binding(session, item.agent_id, GITHUB_CHANNEL_KIND, notice.repo_full_name)
-        is None
-    ):
-        return _refuse_answer("binding_missing", item, notice)
-    if (
-        item.code_host_installation_id is not None
-        and item.code_host_installation_id != notice.installation_id
-    ):
-        return _refuse_answer("installation_mismatch", item, notice)
-    mode_refusal = await existing_work_item_refusal(
-        session, item, _AnswerOwner(settings.factory_model_auth_mode)
+    refusal = await answer_item_refusal(
+        session,
+        settings,
+        item,
+        repo_full_name=notice.repo_full_name,
+        installation_id=notice.installation_id,
     )
-    if mode_refusal is not None:
-        return _refuse_answer(mode_refusal.code, item, notice)
+    if refusal is not None:
+        return _refuse_answer(refusal, item, notice)
     github = tracker if isinstance(tracker, GitHubTracker) else await tracker()
     if comment is None:
         try:
@@ -1160,22 +1217,17 @@ async def admit_answer_notice(
             ANSWER_FROM_BOT if exc.code in {"actor_bot", "actor_own_app"} else ANSWER_NOT_AUTHORIZED
         )
         return _refuse_answer(code, item, notice)
-    author = replace(notice, sender_id=actor_id, sender_login=actor_login)
-    if await github.label_permission(author) is not None:
-        return _refuse_answer(ANSWER_NOT_AUTHORIZED, item, notice, actor_id)
-    try:
-        state = await github.issue_state(notice.issue_number)
-    except NotFound:
-        return _refuse_answer(TICKET_CLOSED, item, notice, actor_id)
-    except ForgeError:
-        raise FeedbackUnavailable("issue_unavailable") from None
-    if state.state != "open" or state.pull_request:
-        return _refuse_answer(TICKET_CLOSED, item, notice, actor_id)
-    label = admitting_label(
-        registry, item, kickoff_items=await kickoff_work_items(session, [item.id])
+    refusal = await answer_ticket_refusal(
+        session,
+        registry,
+        github,
+        item,
+        issue_number=notice.issue_number,
+        actor_id=actor_id,
+        actor_login=actor_login,
     )
-    if label is not None and label not in state.labels:
-        return _refuse_answer(TRIGGER_LABEL_ABSENT, item, notice, actor_id)
+    if refusal is not None:
+        return _refuse_answer(refusal, item, notice, actor_id)
     facts = factory_questions.AnswerFacts(
         work_item_id=item.id,
         issue=issue,

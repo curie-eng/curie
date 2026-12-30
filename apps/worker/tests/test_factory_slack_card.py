@@ -3,14 +3,17 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import pytest
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
     CardSubject,
     card_state,
+    inert_title,
     public_stop_text,
     question_text,
     render_card,
+    render_public_card,
 )
 
 _NOW = datetime(2026, 11, 23, 12, 0, tzinfo=UTC)
@@ -203,3 +206,58 @@ def test_an_unapproved_draft_asks_for_a_person_and_links_the_draft() -> None:
         _PULL,
         "https://github.com/acme/widgets/issues/7",
     ]
+
+
+@pytest.mark.parametrize(
+    ("title", "shown"),
+    [
+        ("Fix the greeting", "Fix the greeting"),
+        ("Prepare v0.18.7 (#42) for A & B", "Prepare v0.18.7 (#\u200b42) for A &amp; B"),
+        ("Match **/*.py", "Match *\u200b*/*.py"),
+        ("Rename main.py", "Rename main.\u200bpy"),
+        ("Two\r\nlines\tand\u2028more", "Two lines and more"),
+        ("<!channel> @here", "&lt;!channel&gt; @\u200bhere"),
+        ("[a](https://b.example)", "[a] (https:\u200b//b.\u200bexample)"),
+        # The hidden character must not shield the Markdown link from the escape.
+        ("[a]\u200b(b)", "[a] (b)"),
+        ("\u202egnp.exe", "gnp.\u200bexe"),
+        (" \u200b\u202e ", ""),
+        ("x" * 256, "x" * 197 + "..."),
+        ("](" * 100, "] (" * 65 + "] ..."),
+    ],
+)
+def test_an_untrusted_title_is_one_line_with_nothing_live(title: str, shown: str) -> None:
+    assert inert_title(title) == shown
+
+
+def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
+    here = (
+        "You can also answer here: mention this app in a reply with your answer. "
+        "It will be copied to the ticket."
+    )
+    assert question_text(None, _ISSUE, answer_here=True) == (
+        "There's a question for you on this ticket.\n"
+        f"Please answer it there, and the work will continue:\n{_ISSUE}\n{here}"
+    )
+    waiting = render_public_card(
+        "completed",
+        None,
+        "",
+        terminal_cause="questions_asked",
+        work_item_cancelled=False,
+        answer_here=True,
+    )
+    assert waiting.message.text.endswith(f"and the work will continue.\n{here}")
+    card = render_card(_subject(), replace(_request(), answer_here=True), now=_NOW)
+    assert f"Reply on the ticket to continue. {here}" in card.message.text
+    assert here not in render_card(_subject(), _request(), now=_NOW).message.text
+    # A cancelled run asks nothing any more.
+    stopped = render_public_card(
+        "completed",
+        None,
+        "",
+        terminal_cause="questions_asked",
+        work_item_cancelled=True,
+        answer_here=True,
+    )
+    assert here not in stopped.message.text
