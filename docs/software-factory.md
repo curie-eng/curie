@@ -273,11 +273,18 @@ returns no verdict, does not count as one. Blocking findings request changes;
 nonblocking notes can accompany approval. From the third round on, a rare edge
 case becomes a note, and the pull request lists it as a known limit. Real
 defects, such as a wrong result on a real input, an unmet criterion, lost data
-or a security problem, block in every round. The bundle's review gate also stops new work late in the
+or a security problem, block in every round. When the last review of the run
+still asks for changes, the work is not lost: it opens as a **draft** pull
+request that says on top that review did not approve it, with the open
+findings. The run then ends as needing a person. Please fix the findings there,
+ask for the fix in a comment on the pull request, or close it. Only a person
+marks the draft ready for review. The bundle's review gate also stops new work late in the
 execution: no new implementation round near the deadline, and only an
 approved change may still be published at the end. Ambiguous requirements,
-exhausted review rounds, unavailable reviewer calls, and a run out of time
-end with `Could not complete:` rather than an invented result.
+unavailable reviewer calls, and a run out of time
+end with `Could not complete:` rather than an invented result. So does the last
+review when showing the change would do harm by itself, for example because the
+patch holds a real credential.
 
 These gates belong to the installed bundle. The platform does not claim that
 all bundles ran tests or that a model's approval proves correctness. The

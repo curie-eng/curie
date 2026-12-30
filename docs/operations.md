@@ -2064,9 +2064,11 @@ publishes it as `ghcr.io/curie-eng/curie-dark-factory-runner:<version>`, and
 digest in the bundle's lock. A source built CLI has no published layer, says
 so, and names `curie build --plugin-dir <dir> --registry <ref>` instead; the
 deploy refuses the bundle until its lock records the layer. After a
-failed or capped review the agent ends its reply with `Could not complete:` and
+failed review the agent ends its reply with `Could not complete:` and
 the unresolved findings, and the factory status comment on the issue carries
-that result. The chart now ships
+that result. When the last review of the run still asks for changes, the
+bundle publishes the reviewed checkout as a draft pull request instead
+([ADR 0321](adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)). The chart now ships
 `worker.deliveryBudgetSeconds` and `worker.runnerTotalTimeoutSeconds` at 10800,
 matching a three hour run, so a stock install does not cut a factory run at 600
 seconds. The agent execution deadline still defaults to 1800, so a three hour
@@ -2432,7 +2434,13 @@ URL. A follow-up that needs no change, including a relabel that continues the
 open pull request, ends with `Status: SUCCEEDED` and a result starting
 `No changes needed:` that names the open pull request.
 When the run cannot complete, the result starts with `Could not complete:`
-and a plain sentence for the cause. A request whose settlement admitted an
+and a plain sentence for the cause. A run that opened a draft pull request
+because review did not approve the change ends with `Cause: review_not_approved`
+and the draft's URL. It keeps `curie-factory:needs-human`, does not wait for CI
+and is not retried. A comment on the draft starts a revision as on any factory
+pull request, and a person marks the pull request ready for review. The code
+host must support draft pull requests; one that refuses the draft ends the run
+as `publication_failed`. A request whose settlement admitted an
 automatic retry, whether it was lost with its worker or failed with no side
 effects, shows `Status: RETRYING`. Its result starts with `Retrying:`, names
 which of the two automatic retries it spent, and then says
