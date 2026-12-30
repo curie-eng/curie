@@ -10723,8 +10723,7 @@ export interface components {
          *     ``offered`` carries a single-use ``url`` for that person alone: it goes only
          *     into a private message, never into a thread, a log or a stored row.
          *     ``recent`` means a link was issued to them moments ago. ``setup_needed``
-         *     names the chart values the operator has not set. ``off`` means the operator
-         *     turned linking off.
+         *     names the settings the operator has not filled in.
          */
         FactoryAccountLinkOut: {
             /** Missing */
@@ -10733,7 +10732,7 @@ export interface components {
              * State
              * @enum {string}
              */
-            state: "offered" | "recent" | "setup_needed" | "off";
+            state: "offered" | "recent" | "setup_needed";
             /** Url */
             url?: string | null;
         };
