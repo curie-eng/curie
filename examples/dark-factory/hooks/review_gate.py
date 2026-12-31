@@ -417,8 +417,9 @@ LATE_ROUND = 3
 # Completed diff reviews per loop, approvals included.
 DIFF_REVIEWS = 7
 CI_ROUNDS = 3
-# Seconds one diff review is expected to take at most. A review that starts this
-# long before the round cutoff, or later, may end after it, when no round can follow.
+# Seconds one diff review is expected to take at most, and never more than a third of
+# the execution. A review that starts this long before the round cutoff, or later, may
+# end after it, when no round can follow.
 REVIEW_ALLOWANCE = 1800
 PLAN, DIFF = "dark-factory:plan-reviewer", "dark-factory:diff-reviewer"
 PHASE = {PLAN: "plan_review", DIFF: "review_diff"}
@@ -1848,7 +1849,8 @@ def _short_of_time(state: dict[str, Any]) -> bool:
     timing = state.get("timing")
     if not timing:
         return False
-    return _utc_now() >= _cutoffs(timing)[1] - REVIEW_ALLOWANCE
+    allowance = min(REVIEW_ALLOWANCE, int(timing["seconds"]) // 3)
+    return _utc_now() >= _cutoffs(timing)[1] - allowance
 
 
 def _draft_question(state: dict[str, Any]) -> str:

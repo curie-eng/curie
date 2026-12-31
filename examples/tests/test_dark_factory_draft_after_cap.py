@@ -445,8 +445,9 @@ def test_only_a_review_that_may_outlast_the_time_for_a_round_gets_the_question(
     assert asked("late", limit)
     assert not asked("older-platform", limit, supported=False)
     assert not asked("follow-up", limit, prompt=FOLLOW_UP)
-    # A run of 30 minutes has time for hardly more than one review.
-    assert asked("short-run", 1500, seconds=1800)
+    # A run of 30 minutes gets the question from its middle on, not in every review.
+    assert not asked("short-run-early", 901, seconds=1800)
+    assert asked("short-run", 900, seconds=1800)
 
 
 def test_out_of_time_only_the_reviewed_checkout_opens(
