@@ -79,14 +79,16 @@ def test_render_commit_note_builds_the_whole_plain_comment_without_a_platform_ur
 
 
 def test_render_commit_note_keeps_secrets_mentions_html_links_and_images_as_plain_text() -> None:
+    # Assemble the made-up token at runtime so no source file holds a token literal.
+    token = "gh" + "p_" + "abcd" * 9
     note = (
-        "Use ghp_abcdefghijklmnopqrstuvwxyz0123456789 for @alice. "
+        f"Use {token} for @alice. "
         "<script>alert(1)</script> [docs](https://example.com) "
         "![shot](https://example.com/a.png) ~gone~ &lt;b&gt;"
     )
     rendered = render_commit_note(note, commit_sha=SHA)
     assert rendered is not None
-    assert "ghp_abcdefghijklmnopqrstuvwxyz0123456789" not in rendered
+    assert token not in rendered
     assert "\\[REDACTED:github\\_pat\\]" in rendered
     assert "@alice" not in rendered
     assert "@\u200balice" in rendered
