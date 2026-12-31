@@ -755,6 +755,7 @@ _STATE_LEGACY_TOKEN_ATTRIBUTES = {
 _WORK_ITEM_RECONCILER_STEP_ATTRIBUTES = {
     "service.name": ["curie-api"],
     "step": [
+        "release_lost_ci_turns",
         "settle_publications",
         "expire_waiting",
         "release_provider_gates",
