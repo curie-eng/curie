@@ -80,9 +80,10 @@ from curie_channel_gateway.slack.slack_sink import (
     UnconfiguredSlackIdentityError,
 )
 from curie_internal import sandbox_token
-from curie_internal.factory_cause import cause_text
+from curie_internal.factory_cause import cause_text, notice_cause_text
 from curie_test_support.valkey import connect_or_skip
 from curie_worker.factory_slack_progress import (
+    _REFUSAL_SENTENCES,
     FactorySlackProgressError,
     FactorySlackProgressLoop,
     PostgresFactorySlackStore,
@@ -490,6 +491,7 @@ class Stack:
         tag: str,
         agent_id: str,
         deployment_id: str,
+        api_url: str = "",
     ) -> None:
         self.client = client
         self.slack = slack
@@ -498,6 +500,8 @@ class Stack:
         self.tag = tag
         self.agent_id = agent_id
         self.deployment_id = deployment_id
+        self.api_url = api_url
+        self.github: Any = None
         self.worker: Worker
 
     # API surfaces ------------------------------------------------------------
@@ -1011,7 +1015,9 @@ def stack(
             tag=base.tag,
             agent_id=base.agent_id,
             deployment_id=base.deployment_id,
+            api_url=base.api_url,
         )
+        built.github = github
         built.worker = base.owned.enter_context(
             base.client.portal.wrap_async_context_manager(
                 _worker(
@@ -1032,8 +1038,10 @@ def _thread_texts(stack: Stack, root_ts: str) -> list[str]:
 # --- the progress card (#5715) ---------------------------------------------------------
 
 CARD_POST = "Factory run starting: "
-NEEDS_YOU = "This run needs you: "
-READY = "Your pull request is ready for review: "
+NEEDS_YOU = "This run needs your help to continue.\n"
+SEE_TICKET = "\nPlease see the ticket for the details and a suggested next step."
+NOT_STARTED = "This run didn't start:"
+READY = "The pull request is ready for you to review:\n"
 _KICKOFF_ROOTS = itertools.count(1)
 
 
@@ -1172,7 +1180,7 @@ def test_progress_posts_once_in_one_root_across_revisions_failures_and_restarts(
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     root_ts = root.response["ts"]
     (thread,) = stack.threads()
     assert (thread["work_item_id"], thread["channel_identity"], thread["channel"]) == (
@@ -1341,7 +1349,7 @@ def test_destination_enabled_mid_run_delivers_owed_posts_and_skips_runs_already_
     ]
     assert texts == [
         f"{CARD_POST}#{live_number}",
-        f"{NEEDS_YOU}{cause_text('runner_failed')}",
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}",
     ], texts
     (edit,) = _card_edits(stack, live_item)
     assert "Factory run: needs a person" in edit.haystack
@@ -1629,7 +1637,14 @@ async def _factory_gateway(slack_url: str, identity: str, factory_token: str) ->
 
 
 async def _switched_progress_pass(
-    worker: Worker, slack_url: str, identity: str, factory_token: str, *, enabled: bool
+    worker: Worker,
+    slack_url: str,
+    identity: str,
+    factory_token: str,
+    *,
+    enabled: bool,
+    api_url: str = "",
+    worker_token: str = "",
 ) -> bool:
     """One pass by the loop ``run.build`` assembles, or False when it builds none."""
 
@@ -1640,12 +1655,18 @@ async def _switched_progress_pass(
             "group": f"test:curie:factory-slack:{tag}:runs:group",
             "prefix": f"test:curie:factory-slack:{tag}:worker",
         }
+        overrides: dict[str, object] = {}
+        if api_url:
+            overrides["api_base_url"] = api_url
+        if worker_token:
+            overrides["internal_worker_token"] = worker_token
         config = make_config(
             names,
             channel_gateway_url=gateway_url,
             channel_gateway_token="test-worker-credential",
             channel_gateway_allow_insecure=True,
             factory_slack_progress_enabled=enabled,
+            **overrides,
         )
         sink = build_reply_sink(config)
         try:
@@ -1710,7 +1731,7 @@ def test_the_switch_off_posts_nothing_and_a_worker_with_it_on_posts_what_is_owed
     )
     assert built is True
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     texts = [
         call.text for call in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     ]
@@ -1971,7 +1992,9 @@ def test_the_production_worker_runtime_posts_owed_progress_only_with_the_switch_
 
     def rooted() -> bool:
         roots = stack.slack.roots(stack.factory_token)
-        return bool(roots) and roots[0].text.startswith(f"Factory run: {REPO} #{number}")
+        return bool(roots) and roots[0].text.startswith(
+            f"Factory run: {REPO} issue ticket #{number}"
+        )
 
     monkeypatch.setenv("CURIE_FACTORY_SLACK_PROGRESS_ENABLED", "false")
     # Any chat call ends the wait early; with the switch off none may arrive in
@@ -4391,30 +4414,9 @@ def _intake_notice(
 
 def _refused_line(number: int, sentence: str) -> str:
     url = f"https://github.com/{REPO}/issues/{number}"
-    return f"Refused: {REPO} #{number} · {sentence}\n{url}"
+    return f"This run didn't start: {REPO} issue ticket #{number}\n{sentence}:\n{url}"
 
 
-# Sentences the Slack post uses. They are not the GitHub comment body.
-_REFUSAL_SENTENCE = {
-    "actor_bot": (
-        "the label was applied by a bot account. A person with write access applies it again."
-    ),
-    "actor_own_app": (
-        "the label was applied through Curie's own GitHub App. Apply it directly or through "
-        "another tool."
-    ),
-    "actor_unverifiable": (
-        "Curie could not verify who applied the label. A person with write access applies it again."
-    ),
-    "publication_completed": (
-        "a factory pull request for this issue already completed. Remove the label and apply it "
-        "again to rerun."
-    ),
-    "installation_changed": (
-        "earlier factory work on this issue was recorded under a previous installation of the "
-        "GitHub App. The operator recovers or closes it, then the label is applied again."
-    ),
-}
 
 
 def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -> None:
@@ -4425,14 +4427,14 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     """
 
     assert render_post("root", {"repository_path": REPO, "issue_id": "9"}) == (
-        f"Factory run: {REPO} #9"
+        f"Factory run: {REPO} issue ticket #9"
     )
     assert (
         render_post(
             "root",
             {"repository_path": REPO, "display_key": "BOT-9", "issue_id": "9", "title": "T"},
         )
-        == f"Factory run: {REPO} BOT-9 T"
+        == f"Factory run: {REPO} issue ticket BOT-9 T"
     )
 
     number = next(_ISSUES)
@@ -4454,7 +4456,9 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     assert len(posts) == 3, [post.text for post in posts]
     root, card, reply = posts
     assert not root.params.get("thread_ts")
-    assert root.text == f"Factory run: {REPO} #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+    assert root.text == (
+        f"Factory run: {REPO} issue ticket #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+    )
     assert card.text == f"{CARD_POST}#{number} Totals &lt;are&gt; off &amp; late"
     assert reply.text == f"{READY}{pr_url}"
     for post in (card, reply):
@@ -4509,7 +4513,7 @@ def test_key_events_needs_a_person_for_failed_and_expired(stack: Stack) -> None:
     stack.drain()
 
     def expect(item: uuid.UUID, cause: str) -> None:
-        assert _needs_lines(stack, item) == [f"{NEEDS_YOU}{cause_text(cause)}"]
+        assert _needs_lines(stack, item) == [f"{NEEDS_YOU}{notice_cause_text(cause)}{SEE_TICKET}"]
         assert cause not in _needs_lines(stack, item)[0]
         card = _last_card(stack, item)
         assert "Factory run: needs a person" in card
@@ -4570,7 +4574,7 @@ def test_key_events_refused_posts_once_per_notice(
     expected: dict[int, str] = {}
     notice_ids: dict[int, int] = {}
     number = 91001
-    for reason, sentence in _REFUSAL_SENTENCE.items():
+    for reason, sentence in _REFUSAL_SENTENCES.items():
         notice_ids[number] = _intake_notice(number=number, reason=reason, agent_id=stack.agent_id)
         expected[number] = _refused_line(number, sentence)
         number += 1
@@ -4578,7 +4582,9 @@ def test_key_events_refused_posts_once_per_notice(
         number=number, reason="actor_no_permission", agent_id=stack.agent_id, login="a<b"
     )
     expected[number] = _refused_line(
-        number, "a&lt;b does not have write access. Ask a maintainer to apply it."
+        number,
+        "a&lt;b doesn't have write access to the repository. Please ask someone who does to add "
+        "the factory label",
     )
     number += 1
     notice_ids[number] = _intake_notice(
@@ -4586,8 +4592,8 @@ def test_key_events_refused_posts_once_per_notice(
     )
     expected[number] = _refused_line(
         number,
-        "pat is not linked to a personal model account. The operator links them, "
-        "or a linked person applies the label.",
+        "pat isn't linked to a personal model account. Please ask your Curie administrator to "
+        "link it, or ask someone who is linked to add the factory label",
     )
     number += 1
     quiet_number = number
@@ -4600,12 +4606,12 @@ def test_key_events_refused_posts_once_per_notice(
     _intake_notice(number=ambiguous_number, reason="binding_ambiguous", agent_id=None)
 
     stack.drain()
-    refused = [call for call in _chat(stack) if call.text.startswith("Refused:")]
+    refused = [call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]
     assert sorted(call.text for call in refused) == sorted(expected.values())
     assert all(not call.params.get("thread_ts") for call in refused)
     assert {call.params["channel"] for call in refused} == {CHANNEL}
     for call in refused:
-        issue = int(call.text.split(" #", 1)[1].split(" ·", 1)[0])
+        issue = int(call.text.split(" #", 1)[1].split("\n", 1)[0])
         assert call.params["client_msg_id"] == refusal_delivery_id(notice_ids[issue])
     assert (
         _rows("SELECT tracker_issue_id FROM curie.work_items WHERE tracker_issue_id LIKE '91%'")
@@ -4614,7 +4620,7 @@ def test_key_events_refused_posts_once_per_notice(
     assert _rows("SELECT count(*) AS n FROM curie.factory_slack_refusal_posts") == [{"n": 7}]
     stack.drain()
     stack.drain(fresh=True)
-    assert len([call for call in _chat(stack) if call.text.startswith("Refused:")]) == 7
+    assert len([call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]) == 7
 
     lost_number = number + 1
     lost_id = _intake_notice(number=lost_number, reason="actor_bot", agent_id=stack.agent_id)
@@ -4637,14 +4643,14 @@ def test_key_events_refused_posts_once_per_notice(
         "lease_expires_at = NULL, not_before = NULL WHERE posted_at IS NULL"
     )
     stack.drain()
-    refused = [call for call in _chat(stack) if call.text.startswith("Refused:")]
-    dupes = [call for call in refused if f"#{lost_number} ·" in call.text]
+    refused = [call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]
+    dupes = [call for call in refused if f"#{lost_number}\n" in call.text]
     assert len(dupes) == 2
     assert dupes[0].params["client_msg_id"] == refusal_delivery_id(lost_id)
     assert dupes[1].params["client_msg_id"] == refusal_delivery_id(lost_id)
     assert _rows("SELECT count(*) AS n FROM curie.factory_slack_refusal_posts") == [{"n": 8}]
     stack.drain(fresh=True)
-    assert len([call for call in _chat(stack) if call.text.startswith("Refused:")]) == len(refused)
+    assert len([call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]) == len(refused)
     haystack = "\n".join(call.text for call in _chat(stack))
     assert f"#{quiet_number}" not in haystack
     assert f"#{stale_number}" not in haystack
@@ -4660,12 +4666,12 @@ def test_label_enrollment_inactive_posts_one_channel_refusal(stack: Stack) -> No
         number=number, reason="enrollment_inactive", agent_id=stack.agent_id, login="pat"
     )
     stack.drain()
-    refused = [call for call in _chat(stack) if call.text.startswith("Refused:")]
+    refused = [call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]
     assert [call.text for call in refused] == [
         _refused_line(
             number,
-            "pat has no connected personal Claude plan. They connect it, "
-            "then apply the label again.",
+            "pat has no connected personal Claude plan. Please connect it, then add the factory "
+            "label again",
         )
     ]
     assert refused[0].params["client_msg_id"] == refusal_delivery_id(notice_id)
@@ -4680,7 +4686,7 @@ def test_label_enrollment_inactive_posts_one_channel_refusal(stack: Stack) -> No
     )
     assert _rows("SELECT count(*) AS n FROM curie.factory_slack_refusal_posts") == [{"n": 1}]
     stack.drain(fresh=True)
-    assert len([call for call in _chat(stack) if call.text.startswith("Refused:")]) == 1
+    assert len([call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]) == 1
 
 
 @pytest.mark.parametrize("reason", ["personal_owner_required", "enrollment_inactive"])
@@ -4732,14 +4738,14 @@ def test_connect_plan_label_notice_posts_tokenless_button(
         "https://console.example.com/settings/claude-plan"
     ), payloads
     stack.drain()
-    posts = [call for call in _chat(stack) if call.text.startswith("Refused:")]
+    posts = [call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]
     assert len(posts) == 1
     assert "Connect your Claude plan" in posts[0].haystack
     assert "https://console.example.com/settings/claude-plan" in posts[0].haystack
     assert "/identity/connect/" not in posts[0].haystack
     assert not posts[0].params.get("thread_ts")
     stack.drain(fresh=True)
-    assert len([call for call in _chat(stack) if call.text.startswith("Refused:")]) == 1
+    assert len([call for call in _chat(stack) if call.text.startswith(NOT_STARTED)]) == 1
 
 
 # --- the progress card (#5715): AC2, AC3, AC5 ----------------------------------------
@@ -4765,7 +4771,7 @@ def test_progress_card_configured_thread_gets_a_one_line_root_and_the_card_as_fi
     stack.drain()
 
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text == f"Factory run: {REPO} #{number} Totals are off\n{url}"
+    assert root.text == f"Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
     replies = stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     assert [call.text for call in replies] == [f"{CARD_POST}#{number} Totals are off"]
     (card,) = replies
@@ -4865,7 +4871,7 @@ def test_progress_card_needs_a_person_edits_the_card_and_replies_once(stack: Sta
 
     (failed_thread,) = stack.threads(failed_item)
     assert _replies(stack, failed_thread["root_ts"], NEEDS_YOU) == [
-        f"{NEEDS_YOU}{cause_text('runner_failed')}"
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
     ]
     card = _last_card(stack, failed_item)
     assert "Factory run: needs a person" in card
@@ -4972,7 +4978,8 @@ def test_progress_card_leftover_pre_card_rows_never_block_the_card_or_a_notify_r
 
     pr_url = f"https://github.com/{REPO}/pull/{pr}"
     prefix = READY if published else NEEDS_YOU
-    expected = f"{READY}{pr_url}" if published else f"{NEEDS_YOU}{cause_text('runner_failed')}"
+    failed = f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
+    expected = f"{READY}{pr_url}" if published else failed
     assert _replies(stack, root_ts, prefix) == ([] if delivered else [expected])
     state = "finished" if published else "needs a person"
     assert f"Factory run: {state}" in _last_card(stack, work_item_id)
@@ -5159,16 +5166,20 @@ def test_progress_card_configured_thread_mentions_the_requesters_linked_slack_us
     stack.finish(plain, plain_epoch)
     stack.drain()
 
-    sentence = cause_text("runner_failed")
+    sentence = notice_cause_text("runner_failed")
     (linked_thread,) = stack.threads(linked_item)
     linked_replies = [
         call.text
         for call in stack.slack.thread_posts(stack.factory_token, linked_thread["root_ts"])
-        if "needs you" in call.text
+        if "your help" in call.text
     ]
-    assert linked_replies == [f"<@{slack_user}> this run needs you: {sentence}"]
+    assert linked_replies == [
+        f"<@{slack_user}> {NEEDS_YOU}{sentence}{SEE_TICKET}"
+    ]
     (plain_thread,) = stack.threads(plain_item)
-    assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [f"{NEEDS_YOU}{sentence}"]
+    assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [
+        f"{NEEDS_YOU}{sentence}{SEE_TICKET}"
+    ]
 
 
 # --- AC1: a kickoff run's card is its placeholder, edited through to finished ----------
@@ -5234,7 +5245,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
     assert [call.response["ts"] for call in thread][0] == placeholder
     bot_replies = [call for call in thread if call.response["ts"] != placeholder]
     assert [call.text for call in bot_replies] == [
-        f"<@{person.slack_user}> your pull request is ready for review: {pull_url}"
+        f"<@{person.slack_user}> {READY}{pull_url}"
     ]
     assert stack.slack.roots(stack.factory_token) == []
 
@@ -5437,7 +5448,7 @@ def test_grant_notice_card_names_the_claude_plan_page(stack: Stack) -> None:
     assert "Slack thread if the run has an open pull request" in card
     assert "personal Claude grant was missing" not in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]
 
 
@@ -5468,7 +5479,7 @@ def test_grant_notice_card_keeps_a_rejection_after_the_owner_reconnects(stack: S
     card, root = ended_card(disconnected, active=False, generation=1)
     assert rejection in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]
 
     replaced, _other = _seed_principal(f"U0{stack.tag.upper()}CR")
@@ -5476,5 +5487,5 @@ def test_grant_notice_card_keeps_a_rejection_after_the_owner_reconnects(stack: S
     card, root = ended_card(replaced, active=True, generation=2)
     assert rejection in card
     assert _replies(stack, root, NEEDS_YOU) == [
-        f"{NEEDS_YOU}{cause_text('authentication_required')}"
+        f"{NEEDS_YOU}{notice_cause_text('authentication_required')}{SEE_TICKET}"
     ]

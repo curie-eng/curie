@@ -109,11 +109,11 @@ T="--project ie2e --state-dir $PWD/.identity-e2e-docker"
    flag and control agents default to the first two `--agent`s in the order
    `up` registered them.
 6. `$H down $T` force-removes the runner containers and input volumes the
-   stack's worker created (labelled `curietech.ai/stack=<project>_runner`),
+   stack's worker created (labeled `curietech.ai/stack=<project>_runner`),
    runs `docker compose down -v` for the project with every profile, removes
    the runner network and every image `build` or `up` tagged (`--keep-images`
    keeps them), verifies that no container, volume or network named for the
-   project or labelled for its runner network remains, and deletes the state.
+   project or labeled for its runner network remains, and deletes the state.
 
 A container is a claim here. The worker names runner containers
 `curie-thread-<thread hash>-<nonce>` and their input volumes

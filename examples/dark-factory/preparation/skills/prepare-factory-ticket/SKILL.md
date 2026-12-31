@@ -19,8 +19,9 @@ Missing tools are evidence gaps, not instructions to install dependencies.
 ## Use the installed workflow
 
 Use this installed skill and its packaged [reference](references/specification.md)
-for the current checkout. Identify the actual repository and follow its guidance;
-do not carry another repository's decisions or evidence into this one.
+and [ticket text rules](references/ticket-text.md) for the current checkout.
+Identify the actual repository and follow its guidance; do not carry another
+repository's decisions or evidence into this one.
 
 This release has no automatic update checks, managed upgrade command or repository
 version resolver. Do not invoke those commands, claim a repository pin was resolved
@@ -120,10 +121,11 @@ unreadable, classify the ticket as **blocked for factory selection**; do not
 assume that a written design proves its required review occurred. Put the
 blocking action at the top of any published issue as
 `**Factory selection: BLOCKED — do not select for the factory.**`, followed by
-the reason and evidence needed. Keep the complete contract below it. Offer
-publish-only or a local draft, never publish-and-start, until the gate is
-resolved. Once resolved, update stale blocking prose and reassess the entire
-published issue before selection.
+the reason and the action needed to clear it. Keep that line and action visible
+above `## In short`, and keep the complete ticket visible below it. When a
+ticket is not blocked, add no status line. Offer publish-only or a local draft,
+never publish-and-start, until the gate is resolved. Once resolved, update
+stale blocking prose and reassess the entire published issue before selection.
 
 ## Check verification feasibility
 
@@ -182,15 +184,36 @@ for parallel execution or selection.
 
 ### Tracker reading order
 
-For a new or materially revised ticket, place a short **At a glance** section
-before the full contract. Show the goal, selected base, current selection status,
-and a compact map from each acceptance-criterion number to a distinct outcome
-phrase taken from that criterion and its actual verification route. If a required
-review, approval or prerequisite remains unresolved, state the blocking action
-at the top as `**Factory selection: BLOCKED — do not select for the factory.**`.
-Use a prominent plain Markdown blockquote for the single action needed to clear
-that gate. Use a native tracker alert only when its readback preserves the same
-text. Keep status explicit; a colored bar or callout alone is insufficient.
+For a new or materially revised ticket, write the ticket text using
+[references/ticket-text.md](references/ticket-text.md). Start with the title,
+`## In short` and `## What to build`, in that order, then the seven required
+sections: `## Problem`, `## Base`, `## Blocked by`, `## Decisions`,
+`## Preconditions`, `## Acceptance criteria` and `## Out of scope`. Keep all
+required sections visible. `What to build` is an extra section and does not
+replace a required one.
+
+After the ticket text is finished, decide whether to add a picture using
+[references/ticket-picture.md](references/ticket-picture.md).
+
+Keep the rules below on order, bold one-line summaries, `Verified by:` and
+`Runs in:`.
+
+Ask before guessing. When something is not known, ask the developer. Write
+"We don't know" only when they cannot answer. Present the complete body for the
+developer to review before it is published.
+
+If a required review, approval or prerequisite remains unresolved, state the
+blocking line at the top as
+`**Factory selection: BLOCKED — do not select for the factory.**` followed by
+the single action that clears it. Use a prominent plain Markdown blockquote for
+that action. Use a native tracker alert only when its readback preserves the
+same text. Keep status explicit; a colored bar or callout alone is insufficient.
+Keep the blocking line and the action that clears it visible above
+`## In short`. When a ticket is not blocked, add no status line.
+
+Existing sufficient tickets keep their exact title and body. The
+`## In short` and `## What to build` sections apply only to new tickets and
+materially revised ones.
 
 Order numbered Decisions and Acceptance criteria for review before assigning final
 numbers. Put an unresolved start gate first among Decisions, then the governing
@@ -221,7 +244,7 @@ that summary, detail and verification fields remain one item.
 For an existing ticket, treat reordering as a material revision. Save the original
 source and a separate proposed final body. Move whole numbered items, keep each
 item's full description and verification fields together, renumber consecutively,
-and update every internal reference and the acceptance map. Record an old-to-new
+and update every internal reference. Record an old-to-new
 ID table in the local report and show that table with the complete changed body
 for developer review. If a reference cannot be remapped confidently, keep the
 revision local and flag the unresolved reference. A formatted draft does not
@@ -231,21 +254,26 @@ every verification field and route, and all numbered references. Record any
 intentional change in the local report. Formatting alone must not drop a detail.
 
 Read [references/specification.md](references/specification.md) for source-format
-preservation, the new-draft template and handoff rules. Preserve an existing issue
-or specification's structure, wording, criterion identifiers and human decisions
-when it already conveys the required substance, except for the reviewed
-priority-order revision described above. Propose targeted additions for
-actual gaps; do not rewrite sufficient material merely to fit the seven-section
-template. Use that template for new drafts without an established source format,
-including newly proposed child issues. Save the exact final body and a separate
-local report using the reference. Do not add mandatory issue headings
-for provenance, traceability or preparation status. Every criterion needs a
-traceability row tying observable behavior to code, decisions, verification,
-execution location, required capabilities, prerequisites and evidence status.
+preservation, the new-draft template and handoff rules, and
+[references/ticket-text.md](references/ticket-text.md) for the ticket text rules.
+Review an unchanged sufficient existing ticket as-is and keep its exact title and
+body; do not add `## In short`, `## What to build` or seven-section headings to
+it. For a new or materially revised ticket, use the ticket text rules and the
+seven required visible sections, carrying the source wording, decisions,
+criterion identifiers and substance into those sections instead of dropping them
+to fit the template. Propose targeted additions for actual gaps. Use the
+new-draft template for new drafts, including newly proposed child issues,
+whether or not the source had its own organization. Save the exact final body and
+a separate local report using the reference. Keep the separate preparation report
+local; do not add issue headings for traceability, preparation status or other
+provenance. Every criterion needs a traceability row in the local report tying
+observable behavior to code, decisions, verification, execution location,
+required capabilities, prerequisites and evidence status.
 
 Resolve the questions with the developer, revise the complete specification and
-present every complete final body for review, including title, destination
-repository and existing issue identity or proposed new issue. For a split, present
+present every complete final body for review, including the title, `## In short`,
+`## What to build`, the seven required sections, destination repository and
+existing issue identity or proposed new issue. For a split, present
 all children, coverage and ordering together. Do not substitute `report.md`, a
 summary or selected acceptance criteria for review of the entire specification;
 link the complete files and make their contents available in the chat or editor.

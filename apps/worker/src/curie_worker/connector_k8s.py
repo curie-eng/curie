@@ -108,7 +108,7 @@ class KubernetesConnectorClient:
     # -- reads ---------------------------------------------------------------
 
     def list_owned(self, namespace: str, owner: str) -> list[dict[str, Any]]:
-        """Every connector object in the namespace labelled for this agent.
+        """Every connector object in the namespace labeled for this agent.
 
         The label selector is the ownership boundary, and it is applied by the
         API server rather than by us: a client-side filter over a wider list is

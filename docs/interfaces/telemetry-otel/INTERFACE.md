@@ -475,11 +475,11 @@ its event or intake recovery, whichever is later, within this polling envelope:
 | --- | --- |
 | Served repositories | 20 |
 | Bound trigger labels per repository | 4 |
-| Open labelled issues per repository | 50, one listing page per label |
+| Open labeled issues per repository | 50, one listing page per label |
 | Unanswered events per pass | 10, in any distribution |
-| Events per labelled issue | 99, one response |
-| Comments per labelled issue | 200, three responses |
-| Labels per labelled issue | 99, one response |
+| Events per labeled issue | 99, one response |
+| Comments per labeled issue | 200, three responses |
+| Labels per labeled issue | 99, one response |
 | Pull requests of any state per repository | 2,500, 25 pages of 100 |
 | Tracker response time | 200 milliseconds |
 | Tracker and factory credential | Available |
@@ -490,7 +490,7 @@ Publication discovery shares one complete repository listing within each pass.
 Webhook intake keeps its separate reconciler interval and has no polling promise.
 A label removed before the next pass may never be observed.
 
-`curie.factory.intake.label_pass.age_seconds`, labelled by `repository`, records
+`curie.factory.intake.label_pass.age_seconds`, labeled by `repository`, records
 the age since that repository's last clean label pass at each completion. A
 retried row leaves the reference time unchanged. Outside the envelope, the age
 and `curie.factory.intake.notice.oldest_owed_age_seconds` show delayed intake

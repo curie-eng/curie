@@ -529,6 +529,8 @@ _HTTP_OPERATIONS = [
     "/identity/me/github-link/callback",
     "/identity/connect/{token}",
     "/identity/connect/{token}/confirm",
+    "/identity/connect/{token}/github",
+    "/identity/connect/github/callback",
     # Team directory sync status (#4584, ADR 0220).
     "/teams",
     "/teams/metrics",
@@ -551,6 +553,7 @@ _HTTP_OPERATIONS = [
     "/v1/internal/publications/{publication_id}/credential",
     "/v1/internal/publications/{publication_id}/pull-request",
     "/v1/internal/publications/{publication_id}/pull-request/metadata",
+    "/v1/internal/publications/{publication_id}/pull-request/text",
     "/v1/internal/publications/{publication_id}/branch-head",
     "/v1/internal/publications/{publication_id}/revision-commit",
     "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -607,6 +610,9 @@ _HTTP_OPERATIONS = [
     "/v1/internal/factory-slack/voice",
     "/v1/internal/factory-slack/kickoff",
     "/v1/internal/factory-slack/publication/{work_item_id}",
+    "/v1/internal/factory-slack/issue/{work_item_id}",
+    "/v1/internal/factory-slack/issue/{work_item_id}/title",
+    "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}",
     "/v1/internal/channel-read/context",
     # The thread attachment ledger (ADR 0205).
     "/v1/internal/thread-attachments/query",
@@ -753,6 +759,7 @@ _STATE_LEGACY_TOKEN_ATTRIBUTES = {
 _WORK_ITEM_RECONCILER_STEP_ATTRIBUTES = {
     "service.name": ["curie-api"],
     "step": [
+        "release_lost_ci_turns",
         "settle_publications",
         "expire_waiting",
         "release_provider_gates",

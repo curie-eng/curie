@@ -274,7 +274,7 @@ class SlackChannelReader:
 
     @staticmethod
     def _window_params(window: ResolvedWindow, limit: int, cursor: str | None) -> dict[str, str]:
-        # Both ends are sent inclusive; the end is dropped afterwards, so a
+        # Both ends are sent inclusive; the end is dropped afterward, so a
         # boundary page sends the microsecond before its exclusive end.
         params = {
             "oldest": _slack_ts(window.oldest),

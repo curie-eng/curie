@@ -242,11 +242,12 @@ def test_connected_page_exact_copy() -> None:
 
 
 def test_refusal_registry_shape() -> None:
-    assert set(REFUSALS) == {400, 401, 403}
+    assert set(REFUSALS) == {400, 401, 403, 409}
     assert REFUSALS[400][0] == "This link can't be used"
     assert REFUSALS[401][0] == "Sign in required"
     assert REFUSALS[403][0] == "Request not accepted"
-    for status in (400, 401, 403):
+    assert REFUSALS[409][0] == "Account already linked"
+    for status in REFUSALS:
         title, lines = REFUSALS[status]
         assert isinstance(title, str) and title
         assert isinstance(lines, tuple) and len(lines) == 2
@@ -259,8 +260,9 @@ def test_refusal_registry_shape() -> None:
         (
             401,
             (
-                "Your organization sign-in did not carry over to this step.",
-                "Open the link from Slack again and sign in.",
+                "Your sign-in did not carry over to this step, or the link expired.",
+                "Open the link from Slack again and sign in. If it no longer works, send your "
+                "request again in Slack to get a new link.",
             ),
         ),
         (

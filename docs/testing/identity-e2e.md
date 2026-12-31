@@ -140,7 +140,7 @@ T="--context kind-identity-e2e --namespace identity-e2e --release identity-e2e -
    restores the helm values it changed, deletes the provider and
    runtime objects, removes the tenant HTTP selection row when `up` created it,
    rolls the API and worker, deletes the rendered reference bundle, and
-   verifies that nothing it labelled remains. Delete the cluster or namespace
+   verifies that nothing it labeled remains. Delete the cluster or namespace
    afterwards as usual.
 
 ## The reference connector

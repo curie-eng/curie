@@ -1,8 +1,8 @@
 REVIEWER: plan-reviewer
 VERDICT: CHANGES
-- AC2: The plan has no edit and no verification row for the header row. export_csv only writes one row per widget, so the first row would be data, not column names. Add a header write (writer.writerow of the column names) before the widget rows in widgets/views.py, add a test asserting the first row names each column, and add an AC2 row to the verification table (sandbox, python -m pytest tests/test_export.py).
+- AC2 (header row naming each column) is not covered. No plan step writes a header row: step 1 only says export_csv writes one row per widget, and the verification table has no AC2 row. Add a header-row write to the export_csv edit, extend test_export_rows (or add a test) to assert the first row names each column, and add an AC2 row to the verification table.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
 - AC1: sandbox python -m pytest tests/test_export.py
-- AC2: sandbox python -m pytest tests/test_export.py
+- AC2: refused no verification row in the plan; add a sandbox row that checks the first row is the header

@@ -16,7 +16,7 @@ path (#1063):
 - **Never touch an object Curie did not create.** Ownership is the
   ``curie.dev/connector-owner`` label. The first adopting agent repo ran a
   hand-written connector beside a Curie-managed one through its whole
-  migration; an unlabelled object is someone else's and is invisible here.
+  migration; an unlabeled object is someone else's and is invisible here.
 - **Never prune across agents.** Ownership is scoped to the agent name, not to
   "is a connector". Two agents in one release each declare `grafana`, and one
   removing it must not delete the other's (#1116).
@@ -122,7 +122,7 @@ def plan(
     """Compute the change set for one agent's connectors.
 
     ``desired`` is what the API rendered for the in-force version, already
-    owner-labelled. ``live`` is every object currently in the namespace that
+    owner-labeled. ``live`` is every object currently in the namespace that
     might be relevant -- this filters it rather than trusting the caller's
     query, because a mis-scoped list here deletes someone else's connector.
     """

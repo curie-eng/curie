@@ -292,7 +292,7 @@ class LocalCluster:
         self.ledger.bind(ticket, owner=self.owner, uid=uid)
 
     def create(self, manifest: Mapping[str, Any], *, timeout: float = 60) -> str:
-        """Register, create and bind one labelled object; return its UID.
+        """Register, create and bind one labeled object; return its UID.
 
         ``kubectl create`` refuses an existing name, so nothing is adopted.
         @spec PROTECTED-COMMISSIONING-5.

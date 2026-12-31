@@ -42,6 +42,8 @@ class IssueReadContext(BaseModel):
 class IssueReadResult(BaseModel):
     """The ticket as its tracker renders it in markdown (title, description and
     comments), its link, and the execution deadline and total allowed seconds.
+    ``draft_publication`` says that this API opens a change that review did not
+    approve as a draft pull request, and that this run may still open one (ADR 0321).
 
     The platform parses and stores none of the ticket content.
     """
@@ -51,6 +53,7 @@ class IssueReadResult(BaseModel):
     ticket: str
     execution_deadline: AwareDatetime
     execution_seconds: int
+    draft_publication: bool = False
 
 
 class ExecutionBindingOut(BaseModel):
@@ -506,6 +509,14 @@ FactorySlackSteerOutcome = Literal[
     "decision_not_eligible",
     "decision_unavailable",
     "decision_not_found",
+    # A reply to the run's outstanding questions (ADR 0304 decision 3); it never
+    # steers. ``reason`` says why one was refused.
+    "answer_received",
+    "answer_refused",
+    # A request to start a stopped run again; it never steers. ``reason`` says why
+    # one was refused.
+    "restart_started",
+    "restart_refused",
 ]
 
 
@@ -529,6 +540,20 @@ class FactorySlackSteerIn(BaseModel):
     receipt: dict[str, Any]
 
 
+class FactoryAccountLinkOut(BaseModel):
+    """What a person without account links can do now (ADR 0322).
+
+    ``offered`` carries a single-use ``url`` for that person alone: it goes only
+    into a private message, never into a thread, a log or a stored row.
+    ``recent`` means a link was issued to them moments ago. ``setup_needed``
+    names the settings the operator has not filled in.
+    """
+
+    state: Literal["offered", "recent", "setup_needed"]
+    url: str | None = None
+    missing: list[str] = Field(default_factory=list)
+
+
 class FactorySlackSteerOut(BaseModel):
     outcome: FactorySlackSteerOutcome
     request_id: str | None = None
@@ -542,6 +567,11 @@ class FactorySlackSteerOut(BaseModel):
     current_decision_reference: str | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
+    account_link: FactoryAccountLinkOut | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    # The ticket, for ``answer_refused`` and ``restart_refused`` outside a public thread.
+    ticket_url: str | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
 class FactorySlackVoiceOut(BaseModel):

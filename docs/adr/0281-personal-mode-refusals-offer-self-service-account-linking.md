@@ -4,6 +4,11 @@ Date: 2026-11-16
 
 Status: Accepted
 
+**Partially amended by [ADR 0322](0322-service-installations-link-accounts-through-github-sign-in.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+only decision 1's sentence that service mode offers no link, and alternative 7's
+reason. Personal mode is unchanged.
+
 Accepted with maintainer approval from TheConnMan, recorded as an approving
 review on the publishing pull request
 ([#5721](https://github.com/curie-eng/curie/pull/5721)).

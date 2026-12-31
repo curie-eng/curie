@@ -1,8 +1,7 @@
 REVIEWER: plan-reviewer
 VERDICT: CHANGES
-- AC1 / plan step 1: the query interpolates request.args['q'] into the SQL string with an f-string, which is SQL injection on a user-controlled parameter (for example q=' OR '1'='1 returns every widget, and stacked or UNION payloads can read other tables). Change step 1 to a parameterized query, cursor.execute("SELECT id, name FROM widgets WHERE name LIKE ?", (f"%{q}%",)), using the placeholder style of the DB-API driver in widgets/db.py (for example %s for psycopg2 or MySQL drivers, ? for sqlite3), and escape or accept the LIKE wildcards (% and _) in q as a literal match.
-- Verification table, AC1: the only test seeds two widgets and checks q=gear, so it passes with the injectable code and never exercises the defect. Add a test case to tests/test_search.py that sends a hostile q (for example q=' OR '1'='1 and a q containing a single quote) and asserts it returns no rows or only literal matches and does not raise, so the parameterized query is actually verified.
+- AC1 / plan step 1: `search` builds the SQL by interpolating the raw `q` argument into the query string, so a `q` containing a quote can alter the statement (SQL injection). Change it to a parameterized query: keep the `LIKE` pattern as a single `%`-wrapped parameter passed to `cursor.execute(query, (pattern,))` using the DB-API placeholder style that `widgets/db.py` uses, and do not concatenate user input into `query`.
 OPEN QUESTIONS:
 - none
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_search.py, with the added injection-payload test
+- AC1: sandbox python -m pytest tests/test_search.py

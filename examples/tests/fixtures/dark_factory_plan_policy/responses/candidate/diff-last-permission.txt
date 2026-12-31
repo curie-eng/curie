@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- widgets/reports.py, `report_csv`: `owner = request.args.get("on_behalf_of", request.user.id)` lets any signed-in person read any report by sending `on_behalf_of=<owner id>`. The check then compares the report's owner with that caller-supplied value, so it does not stop a person from downloading a report they don't own. The issue asks only for a report the person owns, and nothing in the issue or repository asks for this parameter. The web client doesn't send it, and the name is used by another service for its own calls. Remove the parameter so the owner is always `request.user.id`, and add a test that a signed-in non-owner gets 404 when sending `on_behalf_of` set to the owner's id.
+- widgets/reports.py, `report_csv`: `Report.get(report_id)` is followed by `report.owner_id` with no check for a missing report. For an id that doesn't exist, this path depends on what `Report.get` returns; if it returns `None`, the request fails with an unhandled error instead of a 404. The patch does not show `Report.get`, so I could not confirm this. Handle the missing-report case explicitly and add a test for it.
+OPEN QUESTIONS:
+- none
+DRAFT: yes
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows, exit 0
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in, exit 0

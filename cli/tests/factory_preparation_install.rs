@@ -10,7 +10,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const SKILL: &str = "prepare-factory-ticket";
-const FILES: [(&str, &[u8]); 2] = [
+const FILES: [(&str, &[u8]); 4] = [
     (
         "SKILL.md",
         include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/SKILL.md"),
@@ -18,6 +18,14 @@ const FILES: [(&str, &[u8]); 2] = [
     (
         "references/specification.md",
         include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/specification.md"),
+    ),
+    (
+        "references/ticket-text.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md"),
+    ),
+    (
+        "references/ticket-picture.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md"),
     ),
 ];
 const AGENTS: [(&str, &str, &str); 5] = [

@@ -360,7 +360,7 @@ def test_status_comment_names_the_round_and_carries_the_questions_label(
     body = _status_body(sink, job.request_id)
     assert body.splitlines()[0] == "Curie · needs an answer"
     assert "Questions asked (round 1 of 3)" in body.split("<details>", 1)[0]
-    assert "Questions asked (round 1 of 3). Answer in a plain comment on this ticket." in body
+    assert "Please answer in a plain comment on this ticket." in body
     assert "Status: WAITING ON ANSWERS" in body
     assert "Status: NEEDS HUMAN" not in body
     assert "Could not complete" not in body
@@ -390,7 +390,7 @@ def test_an_answered_round_drops_the_waiting_label(
     assert "SUCCEEDED" not in body
     assert "Status: QUESTIONS ASKED" in body
     assert "Questions asked (round 1 of 3)" in body
-    assert "Answer in a plain comment" not in body
+    assert "answer in a plain comment" not in body
     svg = _card_svg(job.client, job.request_id)
     assert "WAITING ON ANSWERS" not in svg
     assert "Waiting on answers" not in svg
@@ -751,7 +751,7 @@ def test_a_question_comment_rendered_after_cancel_does_not_ask_for_an_answer(
     _reconcile()
     body = _status_body(sink, job.request_id)
     assert body.startswith("Curie · stopped: ")
-    assert "Answer in a plain comment" not in body
+    assert "answer in a plain comment" not in body
     assert "Questions asked (round 1 of 3). The factory label was removed" in body
     assert "Status: WAITING ON ANSWERS" not in body
     assert "SUCCEEDED" not in body

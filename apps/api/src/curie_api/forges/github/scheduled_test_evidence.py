@@ -51,7 +51,7 @@ def file_counts(log: str, file: str) -> TestCounts | None:
     """The unique unprefixed getModuleLog summary for this relative file.
 
     The default Vitest 5.1.1 reporter emits the count group in this order.
-    The fixture's 3.2.4 pin uses the same grammar for files with no todos.
+    The fixture's 4.1.12 pin uses the same grammar for files with no todos.
     """
     pattern = re.compile(rf" ?(?P<state>[✓❯×]) {re.escape(file)} {_COUNT_GROUP}")
     candidates: list[str] = []

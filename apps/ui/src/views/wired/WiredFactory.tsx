@@ -308,7 +308,7 @@ function Board({
           </div>
           {cancelled > 0 ? (
             <div data-testid="factory-cancelled" style={{ marginTop: 10, fontSize: 12, color: C.muted }}>
-              {`${cancelled} cancelled`}
+              {`${cancelled} canceled`}
             </div>
           ) : null}
         </div>

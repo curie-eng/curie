@@ -262,7 +262,7 @@ async def _fix_expiry(session: AsyncSession, candidate: Candidate) -> None:
     and it reads that owner's ``terminal_at`` in the same statement, so an
     expiry is never fixed from a request that no longer owns the candidate.
     An owner that is not yet terminal leaves the row untouched; a later call
-    fixes it. The ORM row is refreshed from the database afterwards.
+    fixes it. The ORM row is refreshed from the database afterward.
     """
 
     if candidate.status != "complete" or candidate.expires_at is not None:

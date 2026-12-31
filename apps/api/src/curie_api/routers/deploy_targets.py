@@ -4,7 +4,7 @@ Its own router because it belongs to no agent and no version: it is a pure
 function of the text posted to it, with no database, no bundle store, and no
 cluster. Hanging it off the bundle router would have given it the prefix
 ``/agents/{agent_id}/versions/{version_id}/bundle/...``, which is exactly
-backwards -- the caller uses this BEFORE an agent exists, to find out which
+backward -- the caller uses this BEFORE an agent exists, to find out which
 agent to create.
 """
 

@@ -582,7 +582,7 @@ def _check_transcript_reach(
 
     On a binding path, the path's binding must be the credential's; with a key,
     the key's binding must be too (``_transcript_key_admitted``), so neither
-    can launder the other. A listing (``key`` None) is filtered afterwards by
+    can launder the other. A listing (``key`` None) is filtered afterward by
     ``_visible_transcripts``. A legacy token keeps its ordinary reach, with a
     warning and a metric; protected history is excluded. The platform key is
     unaffected and the app token is already fenced off by ``forbid_reserved_namespace``.

@@ -287,7 +287,7 @@ Before selection, the agent rechecks the approved content, open state and actual
 prerequisites. It adds the configured label only to the explicitly selected,
 eligible issues. Split children remain unselected until their prerequisites merge
 into their base; the parent epic is not automatically selected. Existing labels
-are preserved, and an already selected issue is not relabelled to restart it.
+are preserved, and an already selected issue is not relabeled to restart it.
 Conflicting remote edits require another review. Partial or timed-out operations
 are reconciled against actual tracker state before retrying to avoid duplicates.
 

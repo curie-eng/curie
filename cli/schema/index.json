@@ -10,6 +10,12 @@
       "version": "1.0"
     },
     {
+      "result": "AccountLinksOutput",
+      "kind": "CliOutput",
+      "schema": "account-links.schema.json",
+      "version": "1.0"
+    },
+    {
       "result": "ActionsOutput",
       "kind": "CliOutput",
       "schema": "actions.schema.json",

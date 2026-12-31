@@ -173,7 +173,7 @@ def merge_base_skill_text(root: Path = ROOT) -> str:
 
 
 def _merge_base(root: Path) -> str:
-    for base in ("origin/next", "next"):
+    for base in ("origin/next", "next", "origin/main", "main"):
         verify = subprocess.run(
             ["git", "rev-parse", "--verify", "--quiet", base],
             cwd=root,

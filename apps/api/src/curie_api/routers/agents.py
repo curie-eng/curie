@@ -173,7 +173,7 @@ _UNIQUE_CONSTRAINT_MESSAGES = {
     # repository builds many agents now. The mapping is kept because a
     # pre-0018 database still has the unique index, and an operator hitting it
     # deserves the actionable message rather than the generic fallback. It
-    # names the fix, since the constraint is no longer intended behaviour.
+    # names the fix, since the constraint is no longer intended behavior.
     "ix_agents_repo_full_name": (
         "an agent for that repository already exists. One repository may build "
         "several agents (ADR-0091) -- run `alembic upgrade head` to apply "

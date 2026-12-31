@@ -91,7 +91,7 @@ verbs, scoped to *their* agent.
 per-dev runtime namespaces for compute and a single shared ingress for exposure.**
 
 - **Naming.** Every per-dev object (agent, deployment, the runtime namespace it
-  runs sandboxes in) is prefixed/labelled with an `owner` (the dev's handle, e.g.
+  runs sandboxes in) is prefixed/labeled with an `owner` (the dev's handle, e.g.
   `arao`). `agents.name` is globally unique today (ADR-0008), so either (a) scope
   uniqueness to `(owner, name)` or (b) keep names globally unique and require the
   `owner` prefix by convention. Recommend (a) with an explicit `owner` column so

@@ -89,11 +89,11 @@ def _version_of(trace: dict[str, Any]) -> str | None:
 
 
 def _model_of(trace: dict[str, Any] | None) -> str | None:
-    """The model tag/metadata on an eval trace, or None when unlabelled/absent.
+    """The model tag/metadata on an eval trace, or None when unlabeled/absent.
 
     Mirrors ``_version_of``: metadata field first (what the recorder writes
     straight onto the trace), falling back to the ``model:`` tag. A run with no
-    resolved model records neither, so the case is model-unlabelled (``None``);
+    resolved model records neither, so the case is model-unlabeled (``None``);
     a missing trace for the (version, case) cell is likewise ``None``.
     """
     if trace is None:

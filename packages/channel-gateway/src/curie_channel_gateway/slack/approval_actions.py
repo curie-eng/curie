@@ -88,7 +88,7 @@ def source_ack_value(revision: str) -> str:
 def checked_source_ack(body: dict[str, Any]) -> str | None:
     """The revision digest a click's card has checked, or None when unchecked.
 
-    Read from the interaction's ``state.values`` for the acknowledgement block,
+    Read from the interaction's ``state.values`` for the acknowledgment block,
     which Slack sends with every block action on the message.
     """
 
@@ -113,7 +113,7 @@ def _ack_digest(value: object) -> str | None:
 
 
 def ack_kwargs(digest: str | None) -> dict[str, Any]:
-    """Resolver keyword for a checked acknowledgement; nothing when unchecked."""
+    """Resolver keyword for a checked acknowledgment; nothing when unchecked."""
 
     return {"source_revision_sha256": digest} if digest is not None else {}
 
@@ -446,7 +446,7 @@ class ApprovalResolveClient:
 
 
 # A requester is a Slack user id only when it matches the documented id shape:
-# a ``U`` (workspace member) or ``W`` (organisation member) followed by at
+# a ``U`` (workspace member) or ``W`` (organization member) followed by at
 # least eight uppercase alphanumerics. Anything else a requester supplies --
 # an email address, a plain display name, text already wrapped in mention
 # syntax -- is display text, never an id.
@@ -774,7 +774,7 @@ def build_note_modal(
                 "channel": channel,
                 "card_ts": card_ts,
                 "decision": decision,
-                # ADR 0297: the card's checked acknowledgement, carried to submit.
+                # ADR 0297: the card's checked acknowledgment, carried to submit.
                 **({} if source_revision_sha256 is None
                    else {"source_revision_sha256": source_revision_sha256}),
             }
@@ -894,7 +894,7 @@ def resolve_note_submission(
 
     The pre-ack half. It parses ``private_metadata``, extracts the note, and
     resolves; the returned ``NoteSubmission`` carries the body Bolt must ack the
-    view with, so the caller can ack immediately and render afterwards. Returns
+    view with, so the caller can ack immediately and render afterward. Returns
     None when the payload is unusable, in which case there is nothing to render.
 
     The resolve genuinely cannot move past the ack: a view ack CARRIES the

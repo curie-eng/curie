@@ -39,7 +39,7 @@ def redacted_endpoint(url: str | None) -> str:
     return f"{parts.scheme}://{parts.hostname}{port}"
 
 
-# The most acknowledgement body the worker will read off an adapter. The ack
+# The most acknowledgment body the worker will read off an adapter. The ack
 # carries one optional ``ref`` string, so 64 KiB is orders of magnitude more than
 # any honest adapter needs -- and the ceiling matters because the endpoint is
 # operator-configured and answers on the worker's own heap: an unbounded read of
@@ -302,7 +302,7 @@ class HttpReplyAdapter:
 
 
 async def read_capped_ack(response: aiohttp.ClientResponse, endpoint: str) -> bytes:
-    """The acknowledgement body, or refuse it once it passes the cap.
+    """The acknowledgment body, or refuse it once it passes the cap.
 
     A LOOP, not one sized read: ``StreamReader.read(n)`` returns whatever has
     arrived so far, so a chunked response answers a short first buffer and a

@@ -723,6 +723,17 @@ def test_repair_verification_acceptance_records_the_result_of_every_control(
         assert len(entry["fixture_head_sha"]) == 40
 
 
+def test_repair_verification_reads_the_ci_report_when_a_coding_agent_runs_it(
+    tmp_path, candidate, monkeypatch
+):
+    # Vitest 4 leaves passing files out of its default report in this environment.
+    monkeypatch.setenv("AI_AGENT", "example")
+    result, observed = run_phase(
+        tmp_path, candidate, "verify", synthetic_recording(), case="repair"
+    )
+    assert result == 0, observed
+
+
 def test_repair_verification_changes_the_vitest_count_with_colour(
     tmp_path, candidate, monkeypatch
 ):

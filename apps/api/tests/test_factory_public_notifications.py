@@ -118,11 +118,16 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     ready = [
         c
         for c in stack.slack.thread_posts(stack.factory_token, root)
-        if "ready for review" in c.text
+        if "is ready for you to review" in c.text
     ]
     assert len(ready) == 1
     assert f"<@{requester.slack_user}>" in ready[0].text and url in ready[0].text
-    assert HEAD[:12] in ready[0].text and "pending" in ready[0].text
+    # The checks belong to the card, which later updates keep current.
+    card = stack.slack.thread_posts(stack.factory_token, root)[0].response["ts"]
+    assert any(
+        HEAD[:12] in edit.haystack and "pending" in edit.haystack
+        for edit in stack.slack.edits_of(card)
+    )
 
     stack.github.check_conclusion = "success"
     _rows(
@@ -142,7 +147,7 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     roots = stack.slack.roots(stack.factory_token)
     assert len(roots) == 2 and roots[1].response["ts"] != root
     failure_replies = stack.slack.thread_posts(stack.factory_token, roots[1].response["ts"])
-    failures = [c.text for c in failure_replies if "needs a person" in c.text.lower()]
+    failures = [c.text for c in failure_replies if "needs your help" in c.text.lower()]
     assert len(failures) == 1 and "<@" not in failures[0]
     assert _rows(
         "SELECT id FROM curie.execution_requests WHERE work_item_id=:item", {"item": failed_item}
@@ -168,9 +173,53 @@ def test_tracker_ready_checks_and_failure_reach_their_public_threads_once(
     messages = [c for c in stack.slack.calls if c.method in {"chat.postMessage", "chat.update"}]
     assert all(c.params.get("channel") == CHANNEL and marker not in c.haystack for c in messages)
     assert (
-        sum("ready for review" in c.text for c in messages if c.method == "chat.postMessage") == 1
+        sum(
+            "is ready for you to review" in c.text
+            for c in messages
+            if c.method == "chat.postMessage"
+        )
+        == 1
     )
     assert not any(c.method == "conversations.open" for c in stack.slack.calls)
     assert [c for c in messages if "<@" in c.haystack] == ready
     payloads = _rows("SELECT payload FROM curie.factory_slack_public_posts")
     assert marker not in json.dumps(payloads)
+
+
+def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
+    steering: SteeringStack,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = steering
+    enabled = configure_public(stack, monkeypatch, CHANNEL)
+    assert enabled.is_success, enabled.text
+    marker = "private source text for this stop"
+    request, item = label_run(stack, marker)
+    epoch = stack.start(request)
+    stack.report(request, "implement", marker)
+    pr = next(_PULLS)
+    _, branch = stack.own_pull_request(item, pr)
+    stack.github.open_pull(pr, branch)
+    stack.github.check_conclusion = "failure"
+    stack.github.public_repository = True
+    stack.finish(request, epoch)
+    drain_public(stack)
+
+    (root,) = stack.slack.roots(stack.factory_token)
+    (ticket,) = _rows(
+        "SELECT tracker_issue_id AS number FROM curie.work_items WHERE id = :item", {"item": item}
+    )
+    (stop,) = [
+        c.text
+        for c in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
+        if "It stopped" in c.text
+    ]
+    assert stop == (
+        "This run needs your help to continue.\n"
+        "It stopped while writing the change. "
+        "An internal error ended the run before it had a result.\n"
+        f"The pull request is still open: https://github.com/{REPO}/pull/{pr}\n"
+        "Please see the ticket for the details and a suggested next step:\n"
+        f"https://github.com/{REPO}/issues/{ticket['number']}"
+    )
+    assert all(marker not in c.haystack for c in stack.slack.calls)

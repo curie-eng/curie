@@ -293,7 +293,7 @@ class ApprovalAnswer:
 def _source_ack(
     row: Approval, decision: str, revision: str | None, revision_sha256: str | None,
 ) -> dict[str, str] | None:
-    """The acknowledgement to store, or 403 ``source_ack_required`` (ADR 0297)."""
+    """The acknowledgment to store, or 403 ``source_ack_required`` (ADR 0297)."""
     try:
         return approver_tickets.source_acknowledgement(
             row, decision=decision, revision=revision, revision_sha256=revision_sha256,
@@ -459,7 +459,7 @@ def _authenticate_actor(
     ):
         _invalid()
     # The registered-sender owner: an ordinary workspace keeps the existing
-    # derivation; a Grid workspace resolves in its organisation and only from
+    # derivation; a Grid workspace resolves in its organization and only from
     # its own workspace (@spec HTTP-INVOCATION-EXECUTION-21); a trusted partner
     # resolves in its own entry (@spec HTTP-INVOCATION-EXECUTION-24).
     try:
@@ -1565,7 +1565,7 @@ async def _answer(
             saved = verified_capsule(runtime, row)
             if saved is None or saved.status != "pending" or row.purpose != "session":
                 _refuse(403, "unsupported_approval")
-            # ADR 0297: the acknowledgement is judged only in the writer phase,
+            # ADR 0297: the acknowledgment is judged only in the writer phase,
             # after the actor is authenticated and authorized, so a caller who
             # may not answer learns nothing about the row's revision.
             route_binding = await approvals_crud.get_approval_route_binding(session, row)

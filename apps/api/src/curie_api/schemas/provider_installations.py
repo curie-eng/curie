@@ -1,6 +1,6 @@
 """Provider installations: a connected external account (#2909, ADR 0166 step 4).
 
-A row is the connection a tenant authorised -- ADR 0166's original meaning,
+A row is the connection a tenant authorized -- ADR 0166's original meaning,
 restored by ADR 0193 decision 3 after ADR 0168 decision 1 had made it one row
 per channel identity (now :mod:`.channel_identities`). ``authority`` is the
 provider endpoint ``external_account_id`` belongs to: empty for a provider

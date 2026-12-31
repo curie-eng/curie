@@ -13,7 +13,8 @@ The name prefixes select the acceptance criteria: ``test_advisory_plan_*``
 ``test_continuation_*``, ``test_retained_findings_*`` and
 ``test_approval_after_edit_*`` (AC6). ``test_protected_path_*`` keeps the root
 ``.github`` refused through symlinks. ``test_round_cap_*`` keeps the diff round
-cap's own ``review_refused`` line (cause ``round_cap``).
+cap's own ``review_refused`` line (cause ``round_cap``). ``test_late_round_*``
+covers the rules the diff reviewer gets from round 3 on.
 """
 
 from __future__ import annotations
@@ -387,7 +388,7 @@ def test_diff_round_four_changes_then_an_approve_on_the_fifth_publishes(tmp_path
 
     assert "round 5: APPROVED" in context
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
-    assert _state(s)["diff"] == {"round": 5, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 4, "verdict": "APPROVE"}
     assert [p for p in s.phases() if p[0] == "review_diff"] == [
         ("review_diff", n) for n in range(1, 6)
     ]
@@ -471,7 +472,8 @@ def test_diff_round_a_call_the_runner_denied_does_not_count(tmp_path: Path) -> N
 
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
     assert "round 2: APPROVED" in context
-    assert _state(s)["diff"] == {"round": 2, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff_reviews"] == 2
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -491,7 +493,8 @@ def test_diff_round_after_an_approve_the_same_checkout_is_not_reviewed_again(
     assert _review_refusals(s) == [("already_approved", "review_diff")]
     assert s.phases() == phases
     state = _state(s)
-    assert state["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert state["diff"] == {"round": 0, "verdict": "APPROVE"}
+    assert state["diff_reviews"] == 1
     assert state["stopped"] is None
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -512,6 +515,175 @@ def test_diff_round_ci_rounds_keep_their_three_round_marker(
 
 
 # --- the diff round cap writes its own gate line --------------------------------
+
+
+LATE_RULES = "LATE ROUND RULES"
+NARROWED_RULES = "NARROWED CHANGE RULES"
+NARROW = "find out whether it keeps growing"
+
+
+def _diff_prompt(s: Any) -> str:
+    """The prompt the gate sends to the diff reviewer now."""
+    out = s.pre("Agent", DIFF_INPUT)
+    assert out["permissionDecision"] == "allow", out
+    return str(out["updatedInput"]["prompt"])
+
+
+def test_late_round_rules_reach_the_diff_reviewer_from_round_three_only(tmp_path: Path) -> None:
+    """Rounds 1 and 2 keep their exact prompt; rounds 3 to 5 name the round."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    base = gate._head(s)
+
+    for round_ in range(1, 6):
+        prompt = _diff_prompt(s)
+        candidate = gate.expected_candidate_block(s, base)
+        start = f"{DIFF_INPUT['prompt']}\n\n"
+        assert prompt.startswith(start) and prompt.endswith(candidate)
+        middle = prompt.removeprefix(start).removesuffix(candidate)
+        if round_ < 3:
+            assert middle.endswith(gate.contract()), round_
+        else:
+            rules = middle.rpartition(gate.contract())[2]
+            assert rules.startswith(f"\n\n{LATE_RULES} (review round {round_} of 5):"), rules
+            assert f"sent back {round_ - 1} times" in rules
+            # The label the approval message looks for.
+            assert '"- Fix before publishing: ' in rules
+            assert (NARROWED_RULES in rules) == (round_ > 3)
+        if round_ < 5:
+            _diff_changes(s, f"finding of round {round_}")
+            _edit_source(s, f"rework {round_}")
+
+
+def test_late_round_approval_with_notes_still_needs_the_final_checkout(tmp_path: Path) -> None:
+    """A known limit approves the change it was found in, and only that change."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for round_ in (1, 2):
+        _diff_changes(s, f"finding of round {round_}")
+        _edit_source(s, f"rework {round_}")
+    assert LATE_RULES in _diff_prompt(s)
+    s.review(
+        DIFF,
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n"
+        "- Known limit: a date in Arabic digits, it is accepted\n",
+    )
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _edit_source(s, "one more edit")
+
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+    # The approval spent no round, so the next review is round 3 again.
+    assert f"{LATE_RULES} (review round 3 of 5):" in _diff_prompt(s)
+
+
+@pytest.mark.parametrize(
+    ("note", "reminded"),
+    [
+        ("Fix before publishing: pull request body, name the private port", True),
+        ("Known limit: a date in Arabic digits, it is accepted", False),
+    ],
+)
+def test_late_round_text_note_is_repeated_when_the_run_goes_to_publish(
+    tmp_path: Path, note: str, reminded: bool
+) -> None:
+    """The body is corrected after the approval, which stays valid without another review."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for round_ in (1, 2):
+        _diff_changes(s, f"finding of round {round_}")
+        _edit_source(s, f"rework {round_}")
+
+    _, context = s.review(DIFF, f"REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- {note}\n")
+
+    assert "Go to phase publish" in context
+    instruction = 'Make each "Fix before publishing:" correction in the pull request body first.'
+    assert (instruction in context) == reminded
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+
+def test_late_round_rules_never_reach_the_plan_reviewer(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    assert LATE_RULES not in s.pre("Agent", PLAN_INPUT)["updatedInput"]["prompt"]
+
+
+def _late_rounds(s: Any) -> list[tuple[bool, bool]]:
+    """For rounds 1 to 4: did the reviewer get the narrowed rules, and the agent the hint?"""
+    seen = []
+    for round_ in range(1, 5):
+        rules = NARROWED_RULES in _diff_prompt(s)
+        context = _diff_changes(s, f"finding of round {round_}")
+        assert f"finding of round {round_}" not in context.partition(NARROW)[2]
+        assert f"round {round_ + 1} of 5" in context
+        seen.append((rules, NARROW in context))
+        _edit_source(s, f"rework {round_}")
+    return seen
+
+
+def test_a_change_may_be_narrowed_after_the_third_round_that_asks_for_changes(
+    tmp_path: Path,
+) -> None:
+    """The agent hears it with the third CHANGES; the next reviewer knows the rule."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+
+    assert _late_rounds(s) == [(False, False), (False, False), (False, True), (True, True)]
+
+
+def test_a_narrowed_change_still_needs_an_approval(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    _late_rounds(s)
+    # The checkout after the last edit is the narrowed one, and nobody has read it yet.
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+    s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+    assert s.pre(PUBLISH)["permissionDecision"] == "allow"
+
+    _edit_source(s, "a part taken out after the approval")
+    assert s.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+def test_the_hint_counts_the_reviews_that_are_really_left(tmp_path: Path) -> None:
+    """An approval that a later edit cleared is one of the seven reviews."""
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    for number in range(3):
+        s.review(DIFF, gate.reply(DIFF, "APPROVE"))
+        _edit_source(s, f"edit {number}")
+    for number in range(2):
+        _diff_changes(s, FINDING)
+        _edit_source(s, f"rework {number}")
+
+    assert "sent back 3 times, and 1 review is left" in _diff_changes(s, FINDING)
+
+
+def test_a_state_file_without_the_follow_up_flag_never_narrows(tmp_path: Path) -> None:
+    s = _prompted(tmp_path)
+    _plan_approved(s)
+    (path,) = (tmp_path / "state").glob("*.json")
+    state = json.loads(path.read_text())
+    del state["pull_request_follow_up"]
+    path.write_text(json.dumps(state))
+
+    assert _late_rounds(s) == [(False, False)] * 4
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [f"{gate.ISSUE}\nCurie pull request follow-up.", _ci_text(2)],
+    ids=["follow-up", "ci-round"],
+)
+def test_a_change_with_an_open_pull_request_is_never_narrowed(tmp_path: Path, prompt: str) -> None:
+    """The part may be published there already."""
+    s = _session(tmp_path)
+    s.fire("UserPromptSubmit", prompt=prompt)
+    s.load_workflow()
+    if "follow-up" in prompt:
+        _plan_approved(s)
+    _edit_source(s, "a first change")
+
+    assert _late_rounds(s) == [(False, False)] * 4
 
 
 def test_round_cap_five_changes_log_one_review_refused_line(tmp_path: Path) -> None:
@@ -547,20 +719,18 @@ def test_round_cap_a_sixth_diff_review_is_refused_and_logs_the_cap_again(tmp_pat
     _finding_never_logged(s)
 
 
-def test_round_cap_an_edit_after_the_fifth_approve_meets_the_cap_at_the_next_review(
-    tmp_path: Path,
-) -> None:
+def test_round_cap_changes_after_a_late_approve_and_edit_log_the_cap(tmp_path: Path) -> None:
     s = _prompted(tmp_path)
     _plan_approved(s)
-    _four_changes(s, FINDING)
+    _four_changes(s, "an earlier finding")
     s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert _state(s)["diff"] == {"round": 5, "verdict": "APPROVE"}
-    # An accepted edit clears the approval; the next review would be a sixth round.
+    assert _state(s)["diff"] == {"round": 4, "verdict": "APPROVE"}
+    # An accepted edit clears the approval; round 5 is still open for the new checkout.
     _edit_source(s, "after approval")
 
-    reason = _deny(s.pre("Agent", DIFF_INPUT))
+    context = _diff_changes(s, FINDING)
 
-    assert reason.startswith("STOP.")
+    assert context.startswith("STOP.") and FINDING in context
     assert _round_cap_fields(s) == [("review_diff", 5, 5)]
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
     assert _round_cap_fields(s) == [("review_diff", 5, 5)]
@@ -1340,7 +1510,8 @@ def test_unchanged_candidate_after_a_real_change_is_reviewed_and_counts(tmp_path
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
 
     assert "round 2: APPROVED" in context
-    assert _state(s)["diff"] == {"round": 2, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff_reviews"] == 2
     assert _gates(s, "review_refused") == []
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -1859,7 +2030,7 @@ def test_approval_after_edit_clears_it_until_a_fresh_review(tmp_path: Path) -> N
     assert _state(s)["diff"]["verdict"] is None
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert "round 2: APPROVED" in context
+    assert "round 1: APPROVED" in context
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -1874,7 +2045,7 @@ def test_approval_after_edit_requested_but_never_run_keeps_it(tmp_path: Path) ->
     assert gate.allowed(s.edit_with("Write", tool_input))
 
     assert _gates(s, "diff_approval_cleared") == []
-    assert _state(s)["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert _state(s)["diff"] == {"round": 0, "verdict": "APPROVE"}
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
 
@@ -1894,7 +2065,7 @@ def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str
 
     assert _gates(s, "diff_approval_cleared") == []
     state = _state(s)
-    assert state["diff"] == {"round": 1, "verdict": "APPROVE"}
+    assert state["diff"] == {"round": 0, "verdict": "APPROVE"}
     assert state["diff_approved_fingerprint"] == approved
     assert s.pre(PUBLISH)["permissionDecision"] == "allow"
 
@@ -1907,7 +2078,7 @@ def test_approval_after_edit_outside_checkout_keeps_it(tmp_path: Path, tool: str
     assert s.pre(PUBLISH)["permissionDecision"] == "deny"
 
     _, context = s.review(DIFF, gate.reply(DIFF, "APPROVE"))
-    assert "round 2: APPROVED" in context
+    assert "round 1: APPROVED" in context
     _complete_edit(s, tool, str(outside), "another body\n")
     assert len(_gates(s, "diff_approval_cleared")) == 1
     assert _state(s)["diff"]["verdict"] == "APPROVE"

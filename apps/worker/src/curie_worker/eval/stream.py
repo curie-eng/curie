@@ -530,7 +530,7 @@ class EvalStreamConsumer(StreamConsumer):
                     )
                     return
                 await self._ack(entry_id)
-                # Terminal acknowledgement removes the delivery STATE as well as
+                # Terminal acknowledgment removes the delivery STATE as well as
                 # the lease; the base's release drops only the lease. Best-effort:
                 # the ack above already happened.
                 await self._settle_delivery_best_effort(entry_id)
@@ -684,7 +684,7 @@ class EvalStreamConsumer(StreamConsumer):
         than wrap into "no deadline", which is how a budget check turns into the
         opposite of itself. ``None`` (no recorded lease) maps to
         ``asyncio.timeout(None)`` -- unbounded, exactly the pre-ADR-0131
-        behaviour a base-only consumer had. That is the UNFENCED lane: the shared
+        behavior a base-only consumer had. That is the UNFENCED lane: the shared
         base registers a lease in ``_held_leases`` only when there is a real one
         to register, never the permissive sentinel, so a consumer built with no
         lease store records nothing here and its suite is bounded by nothing --
@@ -766,12 +766,12 @@ class EvalStreamConsumer(StreamConsumer):
         the eval's runner is booted with after stored and platform settings are
         resolved. The dev/test
         ``target_url`` shortcut evals a runner we did not boot, so unless the caller
-        named a model its model is unknown and left unlabelled.
+        named a model its model is unknown and left unlabeled.
 
         A fake-model install (the sealed default, or ``CURIE_FAKE_MODEL=1``) runs
         the canned ``FakeModelSession`` regardless of the requested model, so a row
-        is left unlabelled rather than tagged with a model that was never called:
-        labelling it would fabricate a cross-model comparison the sweep never
+        is left unlabeled rather than tagged with a model that was never called:
+        labeling it would fabricate a cross-model comparison the sweep never
         performed (#606, ADR-0041's "an empty success is a lie"). The runner we did
         not boot (``target_url``) is exempt -- our fake flag says nothing about what
         it ran."""

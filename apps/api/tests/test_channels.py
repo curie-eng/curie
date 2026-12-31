@@ -1516,6 +1516,15 @@ def test_a_channel_token_is_refused_on_every_other_router(
         assert resp.status_code == 400, resp.text
         assert resp.json()["detail"] == "invalid or expired account connection"
     elif (method, path) in {
+        ("GET", "/identity/connect/{token}/github"),
+        ("GET", "/identity/connect/github/callback"),
+    }:
+        # Public browser steps of the same connection (ADR 0322): the first needs
+        # its single-use path token, the second this browser's own state cookie.
+        # A channel credential supplies neither.
+        assert resp.status_code == 400, resp.text
+        assert resp.json()["detail"] == "invalid or expired account connection"
+    elif (method, path) in {
         ("POST", "/v1/connector-proofs/exchange"),
         ("POST", "/v1/connector-proofs/approval-redemption"),
         ("POST", "/v1/connector-proofs/approval-withdrawal"),

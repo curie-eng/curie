@@ -7,7 +7,7 @@ Mirrors the ACI contract v0.1 (docs/reference/detailed-architecture.md section 0
       -> interrupt  {reason}
       <- response   NDJSON: {type: text_delta|tool_note|final|error|side_effect_flag, ...}
 
-Inbound messages are modelled as a discriminated union on a ``kind`` tag so a
+Inbound messages are modeled as a discriminated union on a ``kind`` tag so a
 single control channel can carry both event and interrupt frames self
 describingly. Outbound events are a discriminated union on ``type``; every
 outbound event carries a ``version`` equal to PROTOCOL_VERSION.

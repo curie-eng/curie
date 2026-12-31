@@ -26,6 +26,7 @@ from curie_internal.connector_endpoints import (
     parse_endpoint_json,
 )
 
+from .credit_retry import credit_retry_enabled
 from .harness.registry import DEFAULT_HARNESS
 from .memory_facts import MAX_FACTS_PER_MEMORY
 from .thinking import parse_thinking
@@ -66,7 +67,7 @@ def require_serving_token(runner_token: str | None, *, allow_tokenless: bool) ->
 
 # Claude Code built-ins that reach no one from a channel agent (#3336): the model
 # only burns a turn calling them, so a channel-bound turn drops them from the
-# catalogue.
+# catalog.
 CHANNEL_HIDDEN_TOOLS: tuple[str, ...] = ("SendMessage", "PushNotification")
 
 
@@ -170,7 +171,7 @@ class RunnerConfig:
     # Only require_serving_token consumes it; a set token always wins.
     allow_tokenless: bool = False
     # Whether this turn is bound to a channel, as the worker sent it (#3336).
-    # Absent or false keeps the catalogue unchanged.
+    # Absent or false keeps the catalog unchanged.
     channel_bound: bool = False
     # Per-agent reviewer override. None lets the adapter choose the credential's
     # provider default for the SDK's Opus alias (#4120).
@@ -192,7 +193,7 @@ class RunnerConfig:
 
     @property
     def catalogue_disallowed_tools(self) -> tuple[str, ...]:
-        """The tool names to remove from the model catalogue (#3336).
+        """The tool names to remove from the model catalog (#3336).
 
         The operator list in order, plus the channel-hidden built-ins when the
         turn is channel-bound.
@@ -236,6 +237,9 @@ class RunnerConfig:
         cleanup_timeout_s = float(env.get("CURIE_RUNNER_CLEANUP_TIMEOUT_S", "30"))
         if not math.isfinite(cleanup_timeout_s) or cleanup_timeout_s <= 0:
             raise ValueError("CURIE_RUNNER_CLEANUP_TIMEOUT_S must be finite and positive")
+        # Runner-local switch, read again where the session connects. A value it
+        # cannot read must fail the boot, not leave the relay on.
+        credit_retry_enabled(env)
         endpoints = (
             ConnectorEndpointBinding.model_validate(parse_endpoint_json(env[BINDING_ENV]))
             if BINDING_ENV in env

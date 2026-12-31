@@ -52,7 +52,8 @@ from curie_api.factory_maintenance import MaintenanceObservation
 from curie_api.factory_maintenance_progress import record_ci_settlement, record_event
 from curie_api.models import ExecutionRequest, WorkItem
 from curie_channel_gateway.slack.slack_sink import SlackReplyAdapter
-from curie_internal.factory_cause import cause_text
+from curie_internal.factory_cause import notice_cause_text
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from curie_worker.factory_slack_progress import (
     FactorySlackProgressError,
     FactorySlackProgressLoop,
@@ -83,6 +84,7 @@ from apps.api.tests.test_factory_slack_runtime import (
     OTHER_CHANNEL,
     READY,
     REPO,
+    SEE_TICKET,
     Stack,
     _admit_revision_directly,
     _age_card,
@@ -98,25 +100,32 @@ from apps.api.tests.test_factory_slack_runtime import (
     _post_kinds,
     _replies,
     _rows,
+    _seed_succeeded_publication,
 )
 from apps.api.tests.test_factory_slack_runtime import stack as stack
 
 _ISSUES = itertools.count(8401)
 _PULLS = itertools.count(9401)
+_NO_FIX = "No automatic fix was started, because"
+_LOOK = "Please take a look at the pull request."
+_FIX_STARTING = (
+    "Some checks failed. An automatic fix is starting, and there's nothing you need to do "
+    "right now."
+)
 
 
 def test_maintenance_messages_distinguish_published_verified_and_permitted_no_ci() -> None:
     head = "a1" * 20
     payload = {"head_sha": head, "reason": "ci_settlement", "objective": "<!channel>"}
     assert render_post("maintenance", {**payload, "outcome": "green"}) == (
-        f"CI verified green on {head}."
+        f"The checks passed on {head[:7]}."
     )
     assert render_post("maintenance", {**payload, "outcome": "no_ci"}) == (
-        f"No CI checks applied to {head}. Policy permits completion."
+        f"There are no checks to wait for on {head[:7]}."
     )
     assert "green" not in render_post("ready", {"url": "https://example.com/pull/1"})
     assert render_post("maintenance", {**payload, "outcome": "foreign_head"}) == (
-        "Repair paused because the pull request head differs from the factory head."
+        f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}"
     )
     assert "<!channel>" not in render_post(
         "maintenance", {"head_sha": "<!channel>", "outcome": "green"}
@@ -217,17 +226,17 @@ def test_maintenance_history_survives_polls_and_worker_restart(
         (thread,) = stack.threads(item_id)
         messages = _texts(stack, thread["root_ts"])
         expected = [
-            f"CI verified green on {HEAD}.",
-            f"No CI checks applied to {HEAD}. Policy permits completion.",
-            "Repair paused because the pull request head differs from the factory head.",
-            "Curie could not verify the current repair evidence.",
-            "Repair paused because the pull request head differs from the factory head.",
-            "Curie queued a repair for failing CI.",
-            "Curie queued a repair for failing CI.",
-            "The automatic repair allowance has been spent.",
-            "The base branch changed.",
-            "The base branch changed.",
-            "The base branch changed.",
+            f"The checks passed on {HEAD[:7]}.",
+            f"There are no checks to wait for on {HEAD[:7]}.",
+            f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}",
+            f"{_NO_FIX} the current state of the checks couldn't be confirmed. {_LOOK}",
+            f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}",
+            _FIX_STARTING,
+            _FIX_STARTING,
+            f"{_NO_FIX} this pull request has used all of its automatic fixes. {_LOOK}",
+            f"{_NO_FIX} the base branch changed. {_LOOK}",
+            f"{_NO_FIX} the base branch changed. {_LOOK}",
+            f"{_NO_FIX} the base branch changed. {_LOOK}",
         ]
         assert messages[-len(expected) :] == expected
         assert all("private-branch-sentinel" not in message for message in messages)
@@ -437,7 +446,7 @@ def test_a_failed_run_with_an_automatic_retry_queued_does_not_ask_for_a_person(
 
     texts = _texts(stack, root_ts)
     assert len(texts) == 1 and texts[0].startswith(CARD_POST), texts
-    assert all("needs you" not in text for text in texts), texts
+    assert all("your help" not in text for text in texts), texts
     card = _last_card(stack, work_item_id)
     assert "Factory run: working" in card
     assert "needs a person" not in card
@@ -490,7 +499,7 @@ def test_origin_delivery_when_the_configured_progress_channel_differs(stack: Sta
     assert sorted(call.method for call in sent) == ["chat.postMessage", "chat.update"], sent
     (reply,) = [call for call in sent if call.method == "chat.postMessage"]
     assert reply.params["thread_ts"] == root_ts
-    assert reply.text == f"{NEEDS_YOU}{cause_text('runner_failed')}"
+    assert reply.text == f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
     (edit,) = [call for call in sent if call.method == "chat.update"]
     assert edit.params["ts"] == _card_ts(work_item_id)
     assert "Factory run: needs a person" in edit.haystack
@@ -527,7 +536,7 @@ def test_a_kickoff_thread_needs_no_configured_destination(stack: Stack) -> None:
     assert keys == {"card", f"needs_person:{current}"}, keys
     assert _texts(stack, root_ts) == [
         f"{CARD_POST}#{number}",
-        f"{NEEDS_YOU}{cause_text('runner_failed')}",
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}",
     ]
     card = _last_card(stack, work_item_id)
     assert "Factory run: needs a person" in card
@@ -671,7 +680,7 @@ def test_tracker_started_runs_keep_configured_channel_behavior(stack: Stack) -> 
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} #{number}"), root.text
+    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
     thread = _thread(work_item_id)
     assert (thread["origin"], thread["root_ts"]) == ("configured", root.response["ts"])
     assert [post["kind"] for post in _posts(work_item_id)] == ["root", "card"]
@@ -692,8 +701,8 @@ def test_label_enrollment_inactive_renders_the_disconnected_plan_sentence() -> N
     """A linked labeller with no connected plan is told to connect it, then relabel."""
 
     sentence = (
-        "pat&lt;lab&gt; has no connected personal Claude plan. They connect it, "
-        "then apply the label again."
+        "pat&lt;lab&gt; has no connected personal Claude plan. Please connect it, "
+        "then add the factory label again"
     )
     text = render_refusal(
         {
@@ -705,7 +714,8 @@ def test_label_enrollment_inactive_renders_the_disconnected_plan_sentence() -> N
         }
     )
     assert text == (
-        f"Refused: acme/widgets #17 · {sentence}\nhttps://github.com/acme/widgets/issues/17"
+        f"This run didn't start: acme/widgets issue ticket #17\n{sentence}:\n"
+        "https://github.com/acme/widgets/issues/17"
     )
     missing = render_refusal(
         {
@@ -715,8 +725,9 @@ def test_label_enrollment_inactive_renders_the_disconnected_plan_sentence() -> N
         }
     )
     assert missing == (
-        "Refused: acme/widgets #18 · the account has no connected personal Claude plan. "
-        "They connect it, then apply the label again."
+        "This run didn't start: acme/widgets issue ticket #18\n"
+        "the account has no connected personal Claude plan. "
+        "Please connect it, then add the factory label again."
     )
 
 
@@ -798,7 +809,9 @@ def test_progress_card_final_render_is_sent_at_once_inside_the_spacing(stack: St
         {"id": work_item_id},
     )
     assert recorded["recent"] is True
-    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{cause_text('runner_failed')}"]
+    assert _replies(stack, root_ts, NEEDS_YOU) == [
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
+    ]
 
 
 def test_progress_card_restarted_worker_resends_no_notify_card_post_or_unchanged_edit(
@@ -822,7 +835,9 @@ def test_progress_card_restarted_worker_resends_no_notify_card_post_or_unchanged
 
     stack.finish(request_id, epoch)
     stack.drain()
-    assert _replies(stack, root_ts, NEEDS_YOU) == [f"{NEEDS_YOU}{cause_text('runner_failed')}"]
+    assert _replies(stack, root_ts, NEEDS_YOU) == [
+        f"{NEEDS_YOU}{notice_cause_text('runner_failed')}{SEE_TICKET}"
+    ]
     assert len(_card_edits(stack, work_item_id)) == 2
 
     since = len(stack.slack.calls)
@@ -1030,8 +1045,8 @@ def _posted_question_round(work_item_id: uuid.UUID, request_id: uuid.UUID) -> No
 
 
 _QUESTION_NOTIFY = (
-    "Curie has questions on this ticket and is waiting on your answer. "
-    "Answer in a plain comment on the ticket."
+    "There's a question for you on this ticket.\n"
+    "Please answer it there, and the work will continue."
 )
 
 
@@ -1248,8 +1263,8 @@ def test_a_cancelled_questions_run_refreshes_the_acknowledged_waiting_card(stack
 
     stack.drain()
     waiting = _last_card(stack, work_item_id)
-    assert "Waiting on answers" in waiting
-    assert "Reply on the ticket" in waiting
+    assert "Waiting for an answer" in waiting
+    assert "reply on the ticket" in waiting
     (acked,) = _rows(
         "SELECT card_edited_at > q.terminal_at AS after_terminal "
         "FROM curie.factory_slack_threads t "
@@ -1272,7 +1287,224 @@ def test_a_cancelled_questions_run_refreshes_the_acknowledged_waiting_card(stack
     assert cancelled.status_code == 200, cancelled.text
     stack.drain()
     stopped = _last_card(stack, work_item_id)
-    assert "Waiting on answers" not in stopped
-    assert "Reply on the ticket" not in stopped
+    assert "Waiting for an answer" not in stopped
+    assert "reply on the ticket" not in stopped
     assert "The factory label was removed, so an answer starts nothing." in stopped
     assert "Factory run: stopped" in stopped
+
+
+def test_an_unapproved_draft_is_never_announced_as_ready(stack: Stack) -> None:
+    """ADR 0321: before and after its run settles, the thread asks for a person instead."""
+
+    number, request_id, work_item_id, _epoch, root_ts = _kickoff_run(stack)
+    stack.own_pull_request(work_item_id, next(_PULLS))
+    _seed_succeeded_publication(stack, request_id)
+    _rows(
+        "UPDATE curie.publications SET open_as_draft = true, body = :body "
+        "WHERE execution_request_id = :id",
+        {"id": request_id, "body": f"{UNAPPROVED_DRAFT_LINE}\n\n> - AC1\n\n---\n\nChange."},
+    )
+    stack.drain(fresh=True)
+    assert _post_kinds(work_item_id) == ["card"]
+    assert "Done." not in _last_card(stack, work_item_id)
+
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'review_not_approved', "
+        "version = version + 1 WHERE id = :id",
+        {"id": request_id},
+    )
+    stack.drain(fresh=True)
+
+    assert _post_kinds(work_item_id) == ["card", "needs_person"]
+    card, notice = _texts(stack, root_ts)
+    assert card == f"{CARD_POST}#{number}"
+    assert "review did not approve it" in notice
+    assert "is ready for you to review" not in notice
+
+
+# --- a call for help that nobody has to answer any more ----------------------------------
+
+_HELP_OVER = {
+    "working": "It's working again",
+    "checks_passed": "checks have passed",
+    "merged": "The pull request was merged",
+    "closed": "The pull request was closed",
+    "cancelled": "The ticket was closed or its factory label was removed",
+    "answered": "The question on this ticket has been answered",
+}
+
+
+def _help_over(stack: Stack, root_ts: str) -> list[str]:
+    """The kinds of help over replies in the thread, in order."""
+
+    return [
+        kind
+        for body in _texts(stack, root_ts)
+        for kind, words in _HELP_OVER.items()
+        if words in body
+    ]
+
+
+def _stopped_run(stack: Stack, *, notify: bool = True) -> tuple[int, uuid.UUID, uuid.UUID, str]:
+    """A run with an open pull request that failed, and whether its call for help went out."""
+
+    number, request_id, work_item_id, _epoch, root_ts = _kickoff_run(stack)
+    stack.own_pull_request(work_item_id, next(_PULLS))
+    _seed_succeeded_publication(stack, request_id)
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'ci_unverified', "
+        "version = version + 1 WHERE id = :id",
+        {"id": request_id},
+    )
+    if notify:
+        stack.drain(fresh=True)
+        assert _post_kinds(work_item_id)[-1] == "needs_person"
+    return number, request_id, work_item_id, root_ts
+
+
+def _end_lineage(work_item_id: uuid.UUID, status: str, age: str = "0") -> None:
+    _rows(
+        "UPDATE curie.thread_publication_lineages l SET status = :status, "
+        f"updated_at = clock_timestamp() - interval '{age} minutes' "
+        "FROM curie.work_items w WHERE w.id = :id AND l.id = w.publication_lineage_id",
+        {"id": work_item_id, "status": status},
+    )
+
+
+def _pass_checks(request_id: uuid.UUID) -> None:
+    """The proof the CI recovery loop records for a run that ended before its checks."""
+
+    _rows(
+        "INSERT INTO curie.factory_ci_observations (request_id, work_item_id, lineage_id, "
+        "head_sha, status, created_at, expires_at, next_due_at, observed_at) "
+        "SELECT q.id, w.id, l.id, l.head_sha, 'completed', now(), "
+        "now() + interval '86400 seconds', now(), clock_timestamp() "
+        "FROM curie.execution_requests q "
+        "JOIN curie.work_items w ON w.id = q.work_item_id "
+        "JOIN curie.thread_publication_lineages l ON l.id = w.publication_lineage_id "
+        "WHERE q.id = :id",
+        {"id": request_id},
+    )
+
+
+def _cancel(work_item_id: uuid.UUID, age: str) -> None:
+    # A cancellation is moved only by lifting it first, as a restart does.
+    _rows("UPDATE curie.work_items SET cancelled_at = NULL WHERE id = :id", {"id": work_item_id})
+    _rows(
+        "UPDATE curie.work_items SET "
+        f"cancelled_at = clock_timestamp() - interval '{age} minutes' WHERE id = :id",
+        {"id": work_item_id},
+    )
+
+
+def _asked_long_ago(work_item_id: uuid.UUID) -> None:
+    """Move the call for help back, so a change of a few minutes ago came after it."""
+
+    _rows(
+        "UPDATE curie.factory_slack_posts SET posted_at = posted_at - interval '1 day' "
+        "WHERE work_item_id = :id AND kind IN ('needs_person', 'needs_answer')",
+        {"id": work_item_id},
+    )
+
+
+@pytest.mark.parametrize("end", ["merged", "closed", "cancelled", "checks_passed", "working"])
+def test_a_call_for_help_is_taken_back_once_when_nobody_has_to_act(
+    stack: Stack, end: str
+) -> None:
+    """One reply per call for help, by the way it ended, and none again after a restart."""
+
+    number, request_id, work_item_id, root_ts = _stopped_run(stack)
+    stack.drain(fresh=True)
+    assert _help_over(stack, root_ts) == []
+
+    if end in {"merged", "closed"}:
+        _end_lineage(work_item_id, end)
+    elif end == "cancelled":
+        _asked_long_ago(work_item_id)
+        # The label is removed and added back to restart a run, so this one waits.
+        _cancel(work_item_id, "1")
+        stack.drain(fresh=True)
+        assert _help_over(stack, root_ts) == []
+        _cancel(work_item_id, "5")
+    elif end == "checks_passed":
+        _pass_checks(request_id)
+    else:
+        _admit_revision_directly(stack, number, uuid.uuid4())
+    for _ in range(3):
+        stack.drain(fresh=True)
+
+    assert _help_over(stack, root_ts) == [end]
+    (over,) = [body for body in _texts(stack, root_ts) if _HELP_OVER[end] in body]
+    assert "<@" not in over
+    # The ready reply went out when the pull request was opened, and is not repeated.
+    assert _post_kinds(work_item_id).count("ready") == 1
+
+
+@pytest.mark.parametrize("case", ["never_asked", "ended_before_the_reply", "old_change"])
+def test_nothing_is_taken_back_without_a_recent_change_after_a_call_for_help(
+    stack: Stack, case: str
+) -> None:
+    if case == "never_asked":
+        _number, request_id, work_item_id, _epoch, root_ts = _kickoff_run(stack)
+        stack.own_pull_request(work_item_id, next(_PULLS))
+        _seed_succeeded_publication(stack, request_id)
+        stack.drain(fresh=True)
+        _end_lineage(work_item_id, "merged")
+    elif case == "ended_before_the_reply":
+        number, _request_id, work_item_id, root_ts = _stopped_run(stack, notify=False)
+        _admit_revision_directly(stack, number, uuid.uuid4())
+    else:
+        # A worker that starts for the first time does not announce old changes.
+        _number, _request_id, work_item_id, root_ts = _stopped_run(stack)
+        _asked_long_ago(work_item_id)
+        _end_lineage(work_item_id, "merged", age="120")
+    stack.drain(fresh=True)
+
+    assert _help_over(stack, root_ts) == []
+    asked = [body for body in _texts(stack, root_ts) if body.startswith(NEEDS_YOU)]
+    assert len(asked) == (1 if case == "old_change" else 0)
+
+
+def test_a_run_that_needs_help_again_gets_one_reply_for_each_call(stack: Stack) -> None:
+    number, _request_id, work_item_id, root_ts = _stopped_run(stack)
+    revision = uuid.uuid4()
+    _admit_revision_directly(stack, number, revision)
+    stack.drain(fresh=True)
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'expired', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'capacity_wait_expired', "
+        "version = version + 1 WHERE id = :id",
+        {"id": revision},
+    )
+    stack.drain(fresh=True)
+    _end_lineage(work_item_id, "merged")
+    stack.drain(fresh=True)
+
+    assert _help_over(stack, root_ts) == ["working", "merged"]
+    assert sum(body.startswith(NEEDS_YOU) for body in _texts(stack, root_ts)) == 2
+
+
+@pytest.mark.parametrize("answered_in", ["ticket", "slack"])
+def test_an_answered_question_is_taken_back_unless_slack_already_said_so(
+    stack: Stack, answered_in: str
+) -> None:
+    number, request_id, work_item_id, epoch, root_ts = _kickoff_run(stack)
+    _posted_question_round(work_item_id, request_id)
+    _set_round_surface(work_item_id, "slack_origin")
+    _finish_questions(stack, request_id, epoch)
+    stack.drain(fresh=True)
+    assert any(_QUESTION_NOTIFY in body for body in _texts(stack, root_ts))
+
+    _admit_revision_directly(stack, number, uuid.uuid4())
+    if answered_in == "slack":
+        _rows(
+            "INSERT INTO curie.factory_answer_receipts (work_item_id, comment_key, outcome) "
+            "VALUES (:id, 'slack:T0:C0:1.1', 'admitted')",
+            {"id": work_item_id},
+        )
+    for _ in range(2):
+        stack.drain(fresh=True)
+
+    assert _help_over(stack, root_ts) == (["answered"] if answered_in == "ticket" else [])

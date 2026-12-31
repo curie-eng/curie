@@ -998,7 +998,7 @@ async def append_approval_audit(
 # commits internally, and so does ``append_approval_audit``; composing the two
 # leaves a crash window in which the status flipped and the audit row that
 # explains it never existed. For a path whose whole justification is that every
-# use is reviewable afterwards, that window is the failure, so recovery does
+# use is reviewable afterward, that window is the failure, so recovery does
 # the compare-and-set and the audit append inside a single ``session.begin()``
 # block instead of calling either.
 #

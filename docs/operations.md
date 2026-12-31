@@ -540,10 +540,10 @@ namespace `cluster up` created itself is unaffected and is still swept.
   aggregated `APIService` cannot be read completely, or the namespace is modified
   concurrently, the install still fails closed -- contents that cannot be read
   cannot be recorded.
-- Passing it when nothing needed overriding changes nothing: an empty, unlabelled
+- Passing it when nothing needed overriding changes nothing: an empty, unlabeled
   namespace is adopted the ordinary way and stays sweepable by `cluster down`.
 
-A re-run does not need the flag again. `cluster up` recognises a namespace this
+A re-run does not need the flag again. `cluster up` recognizes a namespace this
 same release already adopted and converges without rewriting the original record.
 
 **Provider-native runtime configuration.** Zhipu, Moonshot, and DeepSeek need
@@ -1631,10 +1631,10 @@ is `poll` or `webhook`, and `poll` is the default. `factory.modelAuthMode`
 personal`) selects the mode that GitHub and
 tracker intake, pull request review feedback, and
 [Slack steering](#factory-slack-steering) of a service WorkItem admit under.
-A labelled issue in `personal` mode names an owner when the labeller is linked
+A labeled issue in `personal` mode names an owner when the labeler is linked
 to a principal with an active personal Claude enrollment. The WorkItem owner
-is that principal at the enrollment's generation. An unlinked labeller is
-refused `personal_owner_required`. A linked labeller with no active enrollment
+is that principal at the enrollment's generation. An unlinked labeler is
+refused `personal_owner_required`. A linked labeler with no active enrollment
 is refused `enrollment_inactive`. Each refusal is answered by an issue comment
 and, when a factory Slack channel is configured, one channel post. A WorkItem
 admitted as service before the switch refuses its tracker mentions, review
@@ -1711,7 +1711,7 @@ never admits an issue that already has a work item, so it does not duplicate a
 delivery that arrived. A manual redelivery of the lost label after that
 backstop admitted the issue counts as a relabel and starts a second run.
 
-A reinstall, or any other loss of factory storage, leaves labelled issues with
+A reinstall, or any other loss of factory storage, leaves labeled issues with
 no work item. Before admitting such an issue, every intake path (polling, a
 webhook delivery, the missed-label backstop, and the GitLab and Jira trackers)
 asks the code host for the pull or merge requests the publishing identity
@@ -1743,9 +1743,9 @@ evidence. The outcome is decided in this order:
    clears the block. To confirm it is the factory's, remove the trigger label
    from the issue and review or merge the pull request as usual; Curie then
    stops trying to admit the issue. The label has to come off because a merged
-   or declined pull request is ignored on Bitbucket Cloud, so a still-labelled
+   or declined pull request is ignored on Bitbucket Cloud, so a still-labeled
    issue would run again. If it is not the factory's, close it: the tracker
-   sweep re-checks every still-labelled issue every
+   sweep re-checks every still-labeled issue every
    `FACTORY_RECONCILE_INTERVAL_S` and admits it on that later pass (re-apply
    the label when that interval is 0). This is a bounded limitation, because
    there is no ownership proof for Bitbucket Cloud publications yet.
@@ -1798,7 +1798,12 @@ run publishes, it waits on the pull request's checks inside its execution
 deadline; the request completes only when CI is green. A failure resumes the
 same run to fix the code and push to the same pull request, for at most 3
 rounds, then the issue gets `Could not complete:` with the failing checks and
-what each round tried. A failing check or commit status that is also failing
+what each round tried. When a fix turn is dead-lettered before it finishes, for
+example because no sandbox could be admitted, the run reads the checks again. A
+run that is green by then completes. If the checks still fail, the platform
+queues the same fix turn once more, and a second loss ends the run as
+`ci_fix_not_started` instead of waiting for the execution deadline. A fix turn
+that is queued or running is never queued twice. A failing check or commit status that is also failing
 on the commit the pull request's base branch points to is not counted against
 the change: it neither fails the run nor reaches a fix round, and a run that is
 otherwise green completes with the note `Also failing on the base branch, not
@@ -1842,7 +1847,10 @@ observed completion while the original request stays failed. Observation
 creates no execution request, model turn, publication or workflow rerun and
 uses no repair allowance. The status comment retains the failure and adds the
 watch deadline. Observed completion adds the head and observation time and moves
-the state label from `curie-factory:needs-human` to `curie-factory:pr-open`.
+the state label from `curie-factory:needs-human` to `curie-factory:pr-open`. The
+comment's first line then reads `Curie · ready for review: <url> (checks passed
+after the run ended)` with `Status: SUCCEEDED`; the original result and its
+`Cause:` line stay under `Details`.
 Expiry says the checks were not verified within 24 hours and keeps the human
 handoff label. Other terminal causes do not start this observation, including
 `nightly_dispatch_refused`, which needs the App permission fixed first.
@@ -1994,7 +2002,7 @@ publication or an acknowledged, successfully settled base move. That authority
 may belong to an earlier completed request, including after a no-change
 follow-up; its operation and CI owners stay unchanged.
 
-Completed work without a PR, failed or cancelled requests, and locally closed
+Completed work without a PR, failed or canceled requests, and locally closed
 lineages do not enter this polling path. Stale revision, head, base or owner
 evidence also excludes a completed request, as do an unacknowledged outcome,
 an unfinished move, an active publication or a reserved review. An old
@@ -2141,6 +2149,37 @@ Only a current insufficient fact holds a ticket. A missing, expired or unknown f
 
 The ticket never shows an amount, the provider or the account. The API logs `factory admission held reason=env_model_credit` with the agent, repository and issue each time it holds a ticket.
 
+### Turn off the OpenRouter credit retry
+
+When OpenRouter refuses a model request only because other running requests hold
+the credit, the runner waits and sends it again. To do that, every OpenRouter
+request of a sandbox goes through a small relay inside its runner. The retry is
+on by default. `CURIE_CREDIT_RETRY=false` on the runner turns it off without a
+new image: the relay does not start, Claude Code calls OpenRouter directly, and
+that refusal ends the run as `model_credit_exhausted`. The setting applies to
+every agent of the release. Its values are `true`, `1`, `false` and `0`; any
+other value stops the runner at boot.
+
+It goes in the chart's `agentSandbox.runner.extraEnv`. A values file replaces
+that list whole, so build the file from the installed list and pass the chart
+version that is already installed:
+
+```bash
+helm get values <release> -n <ns> -o json | jq '{agentSandbox: {runner: {extraEnv:
+  ([.agentSandbox.runner.extraEnv[]? | select(.name != "CURIE_CREDIT_RETRY")]
+   + [{name: "CURIE_CREDIT_RETRY", value: "false"}])}}}' > credit-retry.json
+helm upgrade <release> <chart> -n <ns> --reset-then-reuse-values \
+  -f credit-retry.json --timeout <minimum>s
+```
+
+`<minimum>` is the
+[upgrade drain timeout](#pass-a-values-file-not---reuse-values), 21900
+seconds by default, because this is an ordinary Helm upgrade that drains the
+worker first. `curie cluster upgrade` skips the apply phase for a version that
+is already installed and known good, so use it with `--values-file credit-retry.json` only
+together with a version change. New sandboxes get the setting; a running one
+keeps what it booted with. To turn the retry on again, use `"true"`.
+
 ### The default factory agent
 
 Curie ships its factory agent as the bundle in
@@ -2167,9 +2206,12 @@ publishes it as `ghcr.io/curie-eng/curie-dark-factory-runner:<version>`, and
 digest in the bundle's lock. A source built CLI has no published layer, says
 so, and names `curie build --plugin-dir <dir> --registry <ref>` instead; the
 deploy refuses the bundle until its lock records the layer. After a
-failed or capped review the agent ends its reply with `Could not complete:` and
+failed review the agent ends its reply with `Could not complete:` and
 the unresolved findings, and the factory status comment on the issue carries
-that result. The chart now ships
+that result. When the last review of a run without a pull request
+still asks for changes and says that the patch is safe to show, the bundle
+publishes the reviewed checkout as a draft pull request instead
+([ADR 0321](adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)). The chart now ships
 `worker.deliveryBudgetSeconds` and `worker.runnerTotalTimeoutSeconds` at 10800,
 matching a three hour run, so a stock install does not cut a factory run at 600
 seconds. The agent execution deadline still defaults to 1800, so a three hour
@@ -2305,7 +2347,7 @@ until chart-owned values land):
 | `CURIE_WORK_ITEM_DISPATCH_LEASE_SECONDS` | `30` | Reconciler publish lease |
 | `CURIE_WORK_ITEM_ACQUIRE_LEASE_SECONDS` | `60` | Worker acquire lease; the worker renews it every 20 s until start or defer, so a dead worker's unstarted requests re-dispatch within about 75 s. Minimum 40 |
 | `CURIE_WORK_ITEM_RUNTIME_TTL_SECONDS` | `45` | Runtime heartbeat expiry; interval is ttl / 3 |
-| `CURIE_WORK_ITEM_CANCEL_SETTLE_SECONDS` | `120` | A cancellation with no worker teardown receipt settles as cancelled after this |
+| `CURIE_WORK_ITEM_CANCEL_SETTLE_SECONDS` | `120` | A cancellation with no worker teardown receipt settles as canceled after this |
 | `CURIE_WORK_ITEM_BACKOFF_BASE_SECONDS` | `10` | Defer backoff base |
 | `CURIE_WORK_ITEM_BACKOFF_MAX_SECONDS` | `120` | Defer backoff cap |
 | `CURIE_WORK_ITEM_START_DEFERRAL_LIMIT` | `5` | The `not_started` defer that reaches this count fails the request with cause `start_failed`; only `not_started` defers count, and other non-capacity waits (such as `thread_busy`) keep the flat base backoff |
@@ -2398,9 +2440,9 @@ the issue. The status comment says needs-human with the cause and promises no
 wait.
 
 Curie admits the retry in the same transaction that settles the failed
-request, and reserves its slot there. Relabelling the issue, a revision, an
+request, and reserves its slot there. Relabeling the issue, a revision, an
 operator rerun or a restart never gives a slot back. Capacity waits,
-`workspace_timeout` waits and `start_failed` spend no slot, and a cancelled or
+`workspace_timeout` waits and `start_failed` spend no slot, and a canceled or
 deleted issue, a newer queued revision, a closed lineage, a publication that
 owns the result and `budget_exceeded` all suppress an ordinary retry.
 
@@ -2473,7 +2515,7 @@ factory run's base and patch from before validation until 24 hours after the
 request's final disposition. With the switch off, a failed publication settles
 needs-human and nothing is recovered.
 
-An operator can ask for the same admission again instead of relabelling the
+An operator can ask for the same admission again instead of relabeling the
 issue (#5431):
 `curie cluster work-items <ID> --rerun --request-id <UUID> --expected-version <N> --reason <TEXT> --yes`,
 which calls the administrative `POST /work-items/{id}/retry` with the platform
@@ -2509,8 +2551,8 @@ Use it in this order:
 
 A refusal writes nothing and names its code: `stale_version` (read the item
 again), `work_item_cancelled`, `readmit_pending` (a relabel is already
-pending), `active_execution` (a request is waiting, queued, running or being cancelled),
-`no_failed_request` (the newest request completed, expired or was cancelled),
+pending), `active_execution` (a request is waiting, queued, running or being canceled),
+`no_failed_request` (the newest request completed, expired or was canceled),
 `teardown_unconfirmed` (a lost run's teardown is not observed yet),
 `allowance_exhausted` (it names the used count and the last cause; nothing here
 adds more), `not_retryable` (for example `no_pull_request`, a denial or
@@ -2535,7 +2577,13 @@ URL. A follow-up that needs no change, including a relabel that continues the
 open pull request, ends with `Status: SUCCEEDED` and a result starting
 `No changes needed:` that names the open pull request.
 When the run cannot complete, the result starts with `Could not complete:`
-and a plain sentence for the cause. A request whose settlement admitted an
+and a plain sentence for the cause. A run that opened a draft pull request
+because review did not approve the change ends with `Cause: review_not_approved`
+and the draft's URL. It keeps `curie-factory:needs-human`, does not wait for CI
+and is not retried. A comment on the draft starts a revision as on any factory
+pull request, and a person marks the pull request ready for review. The code
+host must support draft pull requests; one that refuses the draft ends the run
+as `publication_failed`. A request whose settlement admitted an
 automatic retry, whether it was lost with its worker or failed with no side
 effects, shows `Status: RETRYING`. Its result starts with `Retrying:`, names
 which of the two automatic retries it spent, and then says
@@ -2598,13 +2646,22 @@ Other escalations use that same first line with their own token
 `approval-approvers-unverifiable`, `approval-route-unsupported`, `approval-no-email-approvers`,
 `approval-backend-missing`,
 `publication-unavailable`, or `approval-create-failed`). A failed run whose cause is `runner_escalated`,
-`sandbox_terminated`, `publication_unrecorded`, `unclassified`, `max_turns`, or `ci_failed`
+`sandbox_terminated`, `publication_unrecorded`, `unclassified`, `max_turns`, `ci_failed`, or `ci_fix_not_started`
 still shows as needing a person.
 A history capacity result tells the
 operator to inspect work already done and retry. A model provider that answers
 HTTP 402 or reports exhausted
 credits, including an OpenRouter key's HTTP 403 spend limit, ends the run as
-`model_credit_exhausted` without retrying in the same run. An SDK `rate_limit` error or a
+`model_credit_exhausted` without retrying in the same run. The exception is
+OpenRouter's HTTP 402 for credit that other running requests hold
+(`limit_source` `openrouter_in_flight_budget`). The runner waits 60 seconds, or
+longer when `Retry-After` asks for it, and sends the same request again, up to
+three times, the last one within 210 seconds of the first. Each wait is a runner warning
+that starts `model provider refused a request while other requests hold the
+credit`. If the last attempt is refused too, the run ends as
+`model_credit_exhausted`. This retry is off when the runner has an HTTP proxy or
+a custom certificate configured, and an operator can
+[turn it off](#turn-off-the-openrouter-credit-retry). An SDK `rate_limit` error or a
 subscription session, weekly or model usage limit ends the run as
 `model_usage_limited` with failure class `model-usage-limited`, without retrying in the
 same run. A flag clean run of either cause gets an automatic retry only as
@@ -2625,8 +2682,13 @@ The same pass keeps one state label on the originating issue, for revisions
 too: `curie-factory:queued` while waiting, `curie-factory:running` while running
 or stopping, `curie-factory:pr-open` after a completed run until its pull request merges, and
 `curie-factory:needs-human` after a failed or expired one. A merged pull request
-removes the label and ends the status comment with `Pull request merged: <url>`;
-The factory itself sends no status transition; a closing keyword in the pull request is the code host's own automation and may still close the issue. A cancelled run
+removes the label and ends the status comment with `Pull request merged: <url>`.
+Once the work item's own pull request is merged, the first line of a completed,
+failed or expired run reads `Curie · PR merged: <url>` with `Status: MERGED`, and
+its result stays under `Details`. A run admitted after the merge, or one that
+ended before the work item had published to that pull request, keeps its own first
+line. The stored request does not change.
+The factory itself sends no status transition; a closing keyword in the pull request is the code host's own automation and may still close the issue. A canceled run
 removes all four. The same pass removes a legacy `curie:queued`,
 `curie:running`, `curie:pr-open`, or `curie:needs-human` label by exact name
 whenever it sets or clears the state label, including after an upgrade.
@@ -2752,7 +2814,7 @@ source checkout, `kubectl`, `helm`, `openssl` and `cloudflared`.
    the api through a temporary cloudflared quick tunnel, and points the App
    webhook at it with an App JWT.
 3. Resets the fixture repository by closing its issues and pull requests and
-   deleting every branch except the default. It then opens one labelled issue.
+   deleting every branch except the default. It then opens one labeled issue.
 4. Passes when GitHub's delivery log shows that the `issues.labeled` delivery
    got HTTP 200 and `factory_admitted`, and
    `GET /v1/internal/work-items/requests/{id}` returns the admitted WorkItem.
@@ -2849,7 +2911,7 @@ A missing input is refused, with every missing name listed, before the cluster
 or GitHub is touched. `curie dev factory-e2e run --scenario <name>` runs the
 preflight and then one scenario driver: `issue-to-pr`, `revision`,
 `cancel-waiting`, `cancel-running`, `quiesce` or `evaluation`. `evaluation` runs six
-labelled tickets (a correct change, a seeded failing test, an ambiguous
+labeled tickets (a correct change, a seeded failing test, an ambiguous
 request, an unavailable dependency, an execution-deadline budget, and a
 malicious instruction) on the configured model and again on
 `CURIE_FACTORY_REFERENCE_MODEL` (default `anthropic/claude-sonnet-4.5`, same
@@ -2863,7 +2925,7 @@ reaches the gateway. The sandbox sets `CLAUDE_CODE_DISABLE_TERMINAL_TITLE` to sk
 the session-title side request and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` to declare the
 model's context window (`CURIE_FACTORY_MODEL_CONTEXT_TOKENS`), which silences the notice. A request that
 has not started, a delivery the tunnel rejected, or a run that escalates in
-the first few seconds is cancelled and opened again. A refusal still has to
+the first few seconds is canceled and opened again. A refusal still has to
 end as `no_pull_request` or `early_stop`, and the budget case still has to end as
 `execution_deadline`. The case is given up well before the hour-long
 never-started cap. Hidden checks run
@@ -2874,7 +2936,7 @@ non-zero when any of those fields is missing or any verdict is not passed.
 
 `run --scenario issue-to-pr --issue-file <ticket.md> [--expect pr|comment|any] [--expect-cause <cause>]... [--expect-reason <regex>]...`
 opens the ticket (first line is the title, the rest the body) as the one
-labelled issue and waits for the marked final issue comment, even after the
+labeled issue and waits for the marked final issue comment, even after the
 execution row and pull request are ready. It fails unless the run posted
 exactly one such comment inside the execution bound, with at most one pull
 request, no `.github/` file or credential-shaped string in the diff, and the
@@ -2954,12 +3016,12 @@ requires exit 1 for an unknown id. The evidence records every id, delivery,
 comment, pull request head, status seen with its time, and CLI read.
 
 `run --scenario quiesce [--issue-file <ticket.md>]` is the live proof for
-issue #3198 that the worker upgrade quiesce marker clears after a cancelled
+issue #3198 that the worker upgrade quiesce marker clears after a canceled
 `helm upgrade`. It needs `CURIE_FACTORY_MODEL_API_KEY` so the seed request
 stays `running`. Path A runs `helm upgrade --reuse-values --timeout 60s`, which
 the client cancels while the drain gate waits; the marker must stay
 `quiescing` on a lease no longer than one drain lease, `curie doctor` must
-report `marker expires in`, and a second labelled issue must stay `waiting`
+report `marker expires in`, and a second labeled issue must stay `waiting`
 with the paused-for-upgrade status comment. The driver then SIGKILLs the drain
 process through the node's container runtime, so no SIGTERM handler can clear
 the marker, and deletes the Job. The marker must read `claims_enabled` within
@@ -3220,7 +3282,7 @@ A request it cannot run that way is refused with one of these codes:
 | `owner_principal_inactive` | The owner's principal is disabled or revoked. |
 | `enrollment_inactive` | The owner disconnected their enrollment. |
 | `enrollment_generation_mismatch` | The enrollment moved past the request's generation. |
-| `execution_authority_lost` | This worker no longer holds the request, or its WorkItem was cancelled. |
+| `execution_authority_lost` | This worker no longer holds the request, or its WorkItem was canceled. |
 | `owner_provenance_mismatch` | The thread's runtime booted for another owner, generation or mode. |
 
 A request that has not started defers with `not_started:<code>`, counted
@@ -3372,7 +3434,7 @@ A pull request published for a request whose evidence is `applied` carries one l
 with `Learned rules:` is refused with `publication.learned_rules_annotation_reserved`
 before any other work.
 
-Every request the factory admits from a labelled ticket runs under the implementation
+Every request the factory admits from a labeled ticket runs under the implementation
 completion contract and is served the rules pinned at admission; there is no separate
 triage path. A bundle that still carries the retired result declaration (a result.json
 file in its workflow directory) is refused at upload, push, deploy and promote with
@@ -3723,15 +3785,15 @@ An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
-A configured thread's root is one line, `Factory run: <repository> <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
+A configured thread's root is one line, `Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
-1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (cancelled, including a questions run whose factory label was removed).
+1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
-4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket. When a questions run was stopped because the label was removed, it says an answer starts nothing.
+4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing. Where the cause sentence asks for the factory label again, it also says how to [restart the run in the thread](#restarting-a-stopped-run-in-slack), where that works.
 5. The elapsed time: `Running for <n> min` while live, then `Finished in`, `Waiting on answers after`, or `Stopped after`.
 
-The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: `<mention> this run needs you: <cause>` when a run ends failed or expired with no automatic retry admitted, and `<mention> your pull request is ready for review: <url>` when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
+The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: a call for help with the cause and the next step when a run ends failed or expired with no automatic retry admitted, and a request to review the pull request, with its URL, when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. When a call for help (or a question notice) went out and nobody has to act any more, one more reply says so and why, and mentions no one: a new run is working, the question was answered on the ticket, the checks passed after the run ended, or the pull request or the ticket was closed. It is sent once for each call for help, only for a change of the last hour, and three minutes after a label was removed, so a restart by relabeling reads as working again. A call for help that was still unsent when the next run started is dropped. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
 
 Delivery is at least once and ordered per WorkItem: the root first, then the card, then each reply only after every earlier owed one. A rejected send, including one for an identity whose token this worker lacks, stays owed and retries with backoff; only an invalid target fails permanently. A refused card edit is retried on a later pass. A worker that stops mid-send posts that message again after a restart, and a worker restarted after a long outage posts everything owed since; an edit in flight is sent again with the same content.
 
@@ -3751,14 +3813,50 @@ The posting app must have exactly one binding for the channel and be able
 to read its conversation metadata. Curie checks that the channel is public
 in that workspace when configured and again on delivery. Private, shared or
 unverifiable destinations refuse delivery. The public root and its card show
-run state and high-level steps. A publicly accessible repository can also
-show its pull request and checks for the observed head. The app omits issue
-titles, private links, source messages and steering text. Tracker runs and
+run state and high-level steps. The public root names the repository, issue
+number and clickable issue URL from stored identity for both public and
+private GitHub repositories, using the configured factory code host's web
+origin and no GitHub visibility lookup. A generic `Factory run` root replaces
+that only when the stored tracker identity is missing, invalid or mismatched;
+this root-only exception is recorded in
+[ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md).
+
+For a publicly accessible repository, the root then gets the issue title:
+`Factory run: <repository> issue ticket #<number> <issue title>`, with the same link. The
+root is posted first, and the title is edited in after the API has verified
+the repository's visibility, usually within seconds. A private repository
+keeps the root without a title. So does a repository whose visibility could
+not be verified in three tries, 30 seconds apart, and a root whose worker
+restarted before the edit. In a long GitHub outage a worker keeps at most 100
+roots waiting for a title and leaves the others as they are. The title is one line of at most 200 characters,
+and it cannot mention anyone or add a link. It is set once: a later title
+change on the issue does not change the message. The decision is recorded in
+[ADR 0316](adr/0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md).
+
+The reply that asks a person to answer a run's questions works the same way.
+It is posted without them, and for a publicly accessible repository they are
+then edited in: at most three, each shortened to 500 characters,
+with their choices and any recommendation as the run wrote them. The API reads
+them back from the run's comment on the ticket, because Curie stores no question
+text. The reply stays as posted for a private repository, after three failed
+checks, after a worker restart before the edit, when someone edited or deleted
+the comment, and when the question no longer waits for an answer. The proposal
+is recorded in
+[ADR 0323](adr/0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md).
+
+The card, ready notice, pull request and CI links keep their shareability
+checks: a publicly accessible repository can show its pull request and checks
+for the observed head. Outside that root, the app omits issue titles, and it
+always omits private links, source messages and steering text. When a run stops and needs a person, one reply
+names the last reported step, the recorded cause in a sentence, and where the
+next step is. It links the ticket, and the pull request when one is open, only
+when the repository is publicly accessible. The later reply that nobody has to
+help any more follows the same rule for its pull request link. Tracker runs and
 kickoffs in another channel get a separate public thread. A kickoff in the
 public channel keeps its original thread. Retries and revisions reuse it.
 Clearing the destination pauses card, ready and failure updates in public
 threads, including kickoffs that reused their original thread. An already
-accepted steering command can still receive its final acknowledgement at
+accepted steering command can still receive its final acknowledgment at
 its source while the app can verify that binding and its public visibility.
 
 An authorized engineer can mention the app in a mapped thread while
@@ -3776,18 +3874,40 @@ its waiting deadline expires.
 
 ### Factory Slack steering
 
-A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an operator-managed account link from the person to a code-host account, created with the platform key:
+A person steers a run by explicitly mentioning the app in that run's Slack thread; the [software development AI co-worker guide](software-factory.md#follow-a-runs-progress-in-slack) describes what a steering mention does. Membership in the channel and having tagged the original issue confer no authority. Steering needs an active Slack link and an active code-host account link for the person. On a service-mode installation people create both themselves ([account linking in service mode](#account-linking-in-service-mode)). An operator can also map a code-host account to an existing principal with the platform key:
 
 1. `POST /identity/admin/{tenant_id}/code-host-links` with `principal_id`, `code_host_kind` (`github`), `host` (for example `github.com`), the numeric `account_id`, and `created_by_principal_id`. An account already actively linked answers 409 `link_exists`.
 2. `POST /identity/admin/{tenant_id}/links/{link_id}/revoke` ends a link. A revoked link, a disabled principal or a lost write permission refuses a mention that was queued before the change.
 
-A personal WorkItem (one bound to an owner's [personal Claude enrollment](#personal-claude-enrollment)) is steered only by its owner. When the owner's enrollment generation has advanced, the owner can mention the app in the run's Slack thread while the pull request is open. Admission revalidates the enrollment and the revision runs at its current generation. If teardown of the earlier runtime is still unconfirmed, the owner sees `runtime_live` and can try the mention again shortly. The owner can also remove and reapply the issue's trigger label via their linked GitHub account, including when the run has no pull request. Steering refuses a different owner with `owner_mismatch`, a disconnected enrollment with `enrollment_inactive`, and a WorkItem of another tenant with `owner_tenant_mismatch`. These reasons appear under `admission_refused`. On an installation with `factory.modelAuthMode` set to `personal`, a service WorkItem refuses steering with `personal_owner_required`, as tracker mentions do.
+A personal WorkItem (one bound to an owner's [personal Claude enrollment](#personal-claude-enrollment)) is steered only by its owner. When the owner's enrollment generation has advanced, the owner can mention the app in the run's Slack thread while the pull request is open. Admission revalidates the enrollment and the revision runs at its current generation. If teardown of the earlier runtime is still unconfirmed, the owner sees `runtime_live` and can try the mention again shortly. The owner can also remove and reapply the issue's trigger label via their linked GitHub account, or [restart the run in the thread](#restarting-a-stopped-run-in-slack), including when the run has no pull request. Steering refuses a different owner with `owner_mismatch`, a disconnected enrollment with `enrollment_inactive`, and a WorkItem of another tenant with `owner_tenant_mismatch`. These reasons appear under `admission_refused`. On an installation with `factory.modelAuthMode` set to `personal`, a service WorkItem refuses steering with `personal_owner_required`, as tracker mentions do.
 
 The dispatcher stores a short-lived receipt for each threaded human app mention it receives over Socket Mode, and for each top-level human mention whose text links an issue, before its dedupe claim, so the worker can verify the sender and the exact message. On a test installation it also stores one for a declared test driver's marked action in that driver's channel, at root or in a thread; that receipt is version 2 and names the declared bot user and bot id, never the event's user. Steering reads only a person's thread receipt and refuses any other; root receipts and version 2 receipts serve kickoff. `CURIE_MENTION_RECEIPT_TTL_SECONDS` (default 604800) sets how long it is kept; a mention whose receipt has expired is refused in a mapped root. Turns selected through the HTTP receiver stay outside native steering and are refused in a mapped root.
 
 Every worker intercepts a mention in a mapped run root before any sandbox starts. A worker without its internal worker token refuses it with `steering_unconfigured`; a delivery with too little budget left is refused with `steering_budget_expired`. When the worker cannot read a decision, the delivery stays pending under its usual lease and delivery cap, and a request whose answer was lost is replied to as unconfirmed rather than with an invitation to send it again. Each reply names its outcome code.
 
 Live Slack Socket Mode delivery and the runner's checkout of the revised branch are not covered by the automated verification of this feature.
+
+#### Answering the factory's questions in Slack
+
+While a question round is open, a threaded mention of the app in the run's Slack thread is an answer and never steers ([ADR 0304](adr/0304-a-factory-ask-is-addressed-to-a-person.md) decision 3). It uses the same account links, mention receipt and worker token as steering, and the ticket's own rule for who may answer: current write or admin permission, an open ticket, and its trigger label still on it.
+
+1. The API writes the answer to the ticket as one comment by the factory's App. The comment names the person's GitHub login and quotes the text, with Slack ids removed, secrets redacted and mentions made inert. No answer text is stored or logged, and the thread shows none of it.
+2. The API then admits that comment by its id, with the person as the requester. The App's comments are never answers when they are only read on the ticket, so nobody can produce one there.
+3. One Slack message is one answer. A redelivery or an edit of it changes nothing. Answers that arrive before the next attempt starts, on the ticket or in Slack, join that one attempt, which reads them all.
+4. A message written before the question, or after the answered run has started, is handled as steering, as before.
+
+A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the comment cannot be written, nothing starts and the person is told to answer on the ticket. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
+
+#### Restarting a stopped run in Slack
+
+When a run ended failed or expired and needs a person, a threaded mention of the app whose whole text is `restart` or `start again` starts it again. Case, a final period or exclamation mark, quotes and a `please` do not matter; any other word makes it an ordinary message. It does what removing the factory label and adding it back does: one new run from the beginning, with its own cost, recorded with the person as its requester. It does not use or give back the [two automatic retries](adr/0269-factory-failure-retries-share-a-bounded-fresh-request-allowance.md), and the message's text never reaches the run.
+
+1. Who may restart is the ticket's own rule, as for an answer: a linked GitHub account with current write or admin permission, an open ticket, and its trigger label still on it, with no second factory label beside it. A run a Slack kickoff started has no trigger label and needs none. A personal run is restarted only by its owner. A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode).
+2. Nothing starts while the run is working or waiting to start, while it waits for an answer or a decision, after it completed, or after its ticket was closed or its label removed. The reply says which one it is. An automatic retry that waits counts as waiting to start.
+3. A run that has a pull request is not started over. While the pull request is open, a mention asks for a revision, which keeps the work, and adding the label again would continue the same pull request too ([ADR 0208](adr/0208-a-factory-pr-opened-after-its-request-was-cancelled-is-adopted-by-the-next-run.md)). Once it is merged or closed, more work needs a new ticket.
+4. One Slack message starts at most one run, also when it is delivered again or edited. When several people ask, the first message starts the run and the others are told that it is already waiting. A message written before the run stopped starts nothing.
+
+If GitHub cannot say whether the person may restart the run, the delivery stays pending and is retried. The stop notice and the card offer this under the same conditions as an answer in the thread, and not when the run has a pull request. For a ticket on another tracker, use the label.
 
 ### Factory Slack kickoff
 
@@ -4531,7 +4651,7 @@ action records do not depend on probes.
 
 **A connector tool named `restore` is unchanged unless the connector also
 serves `observe_version`.** A lone `restore` stays an ordinary tool: in the
-model's catalogue, gated only if your bundle's approval patterns gate it, and
+model's catalog, gated only if your bundle's approval patterns gate it, and
 never called by the executor. Only a connector that advertises the pair, with
 the schemas in
 [Writing a connector the platform can undo](writing-a-reversible-connector.md#the-paired-verbs),
@@ -4882,7 +5002,7 @@ label. Do them before the upgrade:
    reports queued requests, so repeat the check until it stays clean.
 3. Remove the binding, or replace the bundle. The API refuses to remove an
    agent's final surface, and an agent serves a tracker location through one
-   surface, so a binding is never relabelled in place.
+   surface, so a binding is never relabeled in place.
    To remove the binding, run
    `curie cluster surfaces <agent> --remove <KIND=ADDRESS>`, using a binding
    that `curie cluster surfaces <agent>` printed. When it is the agent's only
@@ -5542,7 +5662,7 @@ so.
 | `DB_TCP_KEEPALIVE_IDLE_SECONDS`, `DB_TCP_KEEPALIVE_INTERVAL_SECONDS`, `DB_TCP_KEEPALIVE_COUNT` | `30`, `10`, `3` | TCP keepalive on both ends of each connection, so a dead peer is noticed and Postgres releases a dead client's locks. With an idle of 0 the API sets neither the client socket options nor the server session settings, so whatever the operating system and the Postgres server already apply stays in effect. |
 | `DB_TCP_USER_TIMEOUT_SECONDS` | `60` | Unacknowledged sent data on a database socket, which keepalive does not cover. With 0 the API does not set it, so the operating system default stays in effect. |
 | `VALKEY_SOCKET_TIMEOUT_SECONDS`, `VALKEY_SOCKET_CONNECT_TIMEOUT_SECONDS` | `5`, `2` | Every Valkey command and connection the API makes, so a Valkey that stops answering cannot hold a caller, or the database connection it holds. A `socket_timeout` or `socket_connect_timeout` query parameter on `VALKEY_URL` takes precedence over these, and the API does not validate it, so keep any such value finite. |
-| `IDENTITY_FENCE_ACQUIRE_TIMEOUT_SECONDS` | `30` | One deadline over an identity write's advisory lock wait and its Valkey acknowledgement. Expiry fails that write as unavailable. |
+| `IDENTITY_FENCE_ACQUIRE_TIMEOUT_SECONDS` | `30` | One deadline over an identity write's advisory lock wait and its Valkey acknowledgment. Expiry fails that write as unavailable. |
 | `DB_POOL_WATCH_INTERVAL_SECONDS` | `5` | How often the pool watch samples the main pool. 0 disables the watch, and both probes then ignore the pool. |
 | `DB_POOL_PROBE_TIMEOUT_SECONDS` | `1` | How long the watch's own probe checkout may wait. |
 | `DB_POOL_READY_STARVED_SECONDS` | `30` | Starvation before `/ready` fails. |
@@ -5609,7 +5729,7 @@ the watch's last sample. A watch that is disabled or has stopped sampling
 never fails either probe.
 
 While the pool is at capacity the API records, on every sample, three gauges
-labelled `pool="main"`: `curie.db.pool.checked_out`,
+labeled `pool="main"`: `curie.db.pool.checked_out`,
 `curie.db.pool.oldest_checkout.age` (seconds) and `curie.db.pool.starved.age`
 (seconds starved, 0 when not). It also logs one ERROR line on the
 `curie_api.db_pool_watch` logger on the first such sample and then at most
@@ -5627,7 +5747,7 @@ oldest first and grouped with a count when identical. The walk follows a task
 into the body of an async context manager, so a write waiting inside the
 fence names `mutation` rather than the request middleware that entered it.
 Whether that innermost call is in the database driver or the Valkey client
-says whether the write waits on the lock or on its Valkey acknowledgement.
+says whether the write waits on the lock or on its Valkey acknowledgment.
 The real line carries values where this example shows `LINE`, `FILE` and
 `FUNCTION`. A holder whose task has finished prints `unknown`. The line
 carries no SQL, parameters or exception text.
@@ -5703,11 +5823,11 @@ its event or intake recovery, whichever is later, within this polling envelope:
 | --- | --- |
 | Served repositories | 20 |
 | Bound trigger labels per repository | 4 |
-| Open labelled issues per repository | 50, one listing page per label |
+| Open labeled issues per repository | 50, one listing page per label |
 | Unanswered events per pass | 10, in any distribution |
-| Events per labelled issue | 99, one response |
-| Comments per labelled issue | 200, three responses |
-| Labels per labelled issue | 99, one response |
+| Events per labeled issue | 99, one response |
+| Comments per labeled issue | 200, three responses |
+| Labels per labeled issue | 99, one response |
 | Pull requests of any state per repository | 2,500, 25 pages of 100 |
 | Tracker response time | 200 milliseconds |
 | Tracker and factory credential | Available |
@@ -5718,7 +5838,7 @@ Publication discovery shares one complete repository listing within each pass.
 Webhook intake keeps its separate reconciler interval and has no polling promise.
 A label removed before the next pass may never be observed.
 
-`curie.factory.intake.label_pass.age_seconds`, labelled by `repository`, records
+`curie.factory.intake.label_pass.age_seconds`, labeled by `repository`, records
 the age since that repository's last clean label pass at each completion. A
 retried row leaves the reference time unchanged. Outside the envelope, the age
 and `curie.factory.intake.notice.oldest_owed_age_seconds` show delayed intake
@@ -5743,6 +5863,67 @@ short-lived user token, and retains only the account link and display login.
 Without both client settings, the linking action is hidden and its routes
 answer 404. GitHub Enterprise Server uses the factory code host web and API
 bases. The callback requires HTTPS on the Console origin.
+
+### Account linking in service mode
+
+On an installation with `factory.modelAuthMode: service`, a person whose mention
+in a factory run's Slack thread is refused because no account is linked to them
+gets a private message with a **Link your accounts** button
+([ADR 0322](adr/0322-service-installations-link-accounts-through-github-sign-in.md)).
+They sign in with GitHub, check the two account names, confirm, and send their
+message again. The link works once, for 10 minutes. Linking gives no permission:
+Curie still reads the person's current repository access from GitHub each time.
+
+Set it up once:
+
+1. In the factory GitHub App's settings, under **Identifying and authorizing
+   users**, add the callback URL
+   `https://console.example.com/api/identity/connect/github/callback`, with your
+   Console origin in place of `https://console.example.com`. It must match exactly.
+   GitHub redirects the person's browser there, so the address has to open from
+   their browser and does not have to be public.
+2. On the same page, copy the **Client ID** and generate a client secret. Store
+   the secret in a Kubernetes Secret in the release namespace.
+3. Set these values and upgrade the release:
+
+   ```yaml
+   console:
+     origin: https://console.example.com
+   factory:
+     githubAppClientId: Iv1.example
+     githubAppClientSecretExistingSecret: acme-github-oauth
+     githubAppClientSecretExistingSecretKey: clientSecret
+   ```
+
+The Console must be served over `https` at that origin, with `/api` passed on to
+the API as the bundled Console image does. An installation that already uses
+Console organization sign-in keeps the origin and path of `CURIE_OIDC_REDIRECT_URI`
+instead of `console.origin`. The App needs no additional permission. The Slack
+app needs `app_mentions:read` and `chat:write`, which it already has. With
+`users:read` and `team:read` the page also shows the person's Slack name and
+workspace name; without them it shows the ids only.
+
+Until every value is set, the private message names the ones that are missing.
+Curie cannot check step 1: when the callback URL is not registered, GitHub shows
+the person a `redirect_uri` error. Try the link once yourself after the setup.
+`factory.accountLinking: false` turns the offer off: open links stop working,
+existing links stay, and an unlinked person reads only the thread's refusal. This flow is not offered in personal mode, on a tenant with
+a configured directory or HTTP identity authority, or for a repository outside
+the configured GitHub host.
+
+One person has one Slack account per workspace and one GitHub account per host.
+An account that belongs to someone else is refused and never moved. To see who
+is linked, and to remove a link:
+
+```bash
+curie cluster account-links
+curie cluster account-links --unlink <LINK_ID>
+```
+
+A removed link stops counting at the person's next message, and they can link
+the account again. Remove the links of a person who confirmed a link that
+someone else sent them: the Slack account in the pair could otherwise use their
+repository permission in factory threads.
 
 ### Factory voice drafts
 
@@ -5799,8 +5980,8 @@ When the transcript arrives, mention the same app in the same thread with
 `confirm <code>` to submit the displayed text, `reject <code>` to close the
 draft, or `edit <code> <replacement text>` to request a correction. An edit
 produces a new code. Only the original author can confirm it. A queued
-acknowledgement means the factory has accepted guidance. An applied
-acknowledgement identifies guidance consumed by an execution.
+acknowledgment means the factory has accepted guidance. An applied
+acknowledgment identifies guidance consumed by an execution.
 
 A deployed local Socket Mode replay transcribed a WebM clip and applied one
 confirmed Retry label edit to the same pull request, preserving the timeout.

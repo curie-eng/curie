@@ -187,7 +187,7 @@ class EvalTriggerRequest(BaseModel):
     # one trigger per model, then reads GET /evals/matrix sliced by model back.
     # Blank and whitespace-only are refused (#1389): "" is not None, so it won the
     # binding's override ternary but was then falsy, CURIE_MODEL was never emitted
-    # and the run booted the BYO endpoint's own default while the matrix labelled
+    # and the run booted the BYO endpoint's own default while the matrix labeled
     # the row ''. Whitespace was worse -- it passed the falsy check and rode
     # through as a garbage model id. Send null to get the worker default.
     model: str | None = None

@@ -238,11 +238,13 @@ def test_ci_causes_match_the_literal_set_in_workitems() -> None:
     assert factory_ci.CI_CAUSES == frozenset(
         {
             "ci_failed",
+            "ci_fix_not_started",
             "ci_timeout",
             "ci_unverified",
             "merge_conflict",
             "nightly_dispatch_refused",
             "pr_closed",
+            "review_not_approved",
         }
     )
     assert "ci_fix_unpublished" not in factory_ci.CI_CAUSES
@@ -264,12 +266,14 @@ def test_ci_causes_match_the_literal_set_in_workitems() -> None:
         (
             "merge_conflict",
             "the pull request has merge conflicts with its base branch, so GitHub ran no "
-            "pull request checks. The pull request stays open; resolve the conflicts to continue.",
+            "pull request checks. The pull request stays open; please resolve the conflicts to "
+            "continue.",
         ),
         (
             "ci_unverified",
             "the pull request's CI could not be verified, so the run did not complete. "
-            "The Reason line below says why. The pull request stays open; check it yourself.",
+            "The Reason line below says why. The pull request stays open; please check it "
+            "yourself.",
         ),
     ],
 )
@@ -2105,6 +2109,12 @@ def test_delegated_proof_mismatch_is_unverified() -> None:
     verdict = _delegated_proof(detail, 130, delegated=("Python (ruff + mypy + pytest)",))
     assert verdict.kind == "unverified"
     assert verdict.reason == "delegated_proof_mismatch"
+    note = verdict.note or ""
+    assert "Python (ruff + mypy + pytest)" in note
+    assert API_JOB in note
+    assert WORKER_JOB in note
+    assert "update it from its base branch" in note
+    assert "ci:deep" not in note
 
 
 def test_delegated_proof_from_another_head_is_stale() -> None:
