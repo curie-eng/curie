@@ -833,6 +833,7 @@ const PREPARE_FACTORY_TICKET_PREVIOUS_VERSIONS: &[&str] = &[
     "123752a5668200fae36335d9488412fe96a29824121e539ae44935a40a86f800",
     "86506ca4202f79be09f06d5c5df1d441b6c66a4784b3a8c5c91e20d51a1b058e",
     "28b85d7b77958da7e454f4b5e90167ab6ade37209f29fa0d8de755810523d528",
+    "ac199a4e8c8bc2da9400475e4451945071dfea4d76e29e94f27ed2da4c61af7e",
 ];
 
 /// Install all human-facing Curie workflows without factory execution assets.
@@ -1012,6 +1013,10 @@ pub const DARK_FACTORY_BUNDLE_FILES: &[(&str, &[u8])] = &[
     (
         "preparation/skills/prepare-factory-ticket/references/ticket-text.md",
         include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md"),
+    ),
+    (
+        "preparation/skills/prepare-factory-ticket/references/ticket-picture.md",
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md"),
     ),
     (
         "environment/skills/factory-environment-setup/SKILL.md",
