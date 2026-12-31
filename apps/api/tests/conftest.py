@@ -285,7 +285,7 @@ def migrated(_disposable_db: Any) -> None:
 def _truncate_sql() -> Any:
     _lazy_db_imports()
     return text(
-    "TRUNCATE curie.execution_requests, curie.work_items, "
+    "TRUNCATE curie.signal_occurrences, curie.execution_requests, curie.work_items, "
     "curie.deploy_notice_outbox, "
     "curie.approvals, curie.deployments, "
     "curie.agent_versions, curie.agents, "

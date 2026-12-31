@@ -145,6 +145,7 @@ PUBLIC_API_SOURCES: tuple[str, ...] = (
     "apps/api/src/curie_api/identity/slack.py",
     "apps/api/src/curie_api/memory_rules_context.py",
     "apps/api/src/curie_api/requester_instruction_context.py",
+    "apps/api/src/curie_api/signal_catalog.py",
     "apps/api/src/curie_api/turn_progress.py",
     "apps/api/src/curie_api/workitem_dispatch.py",
     "packages/aci-protocol/src/aci_protocol/events.py",

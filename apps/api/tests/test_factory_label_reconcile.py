@@ -401,3 +401,54 @@ def test_label_actor_permission_identity_mismatch(factory: tuple[TestClient, Git
     assert _reconcile(github) == 0
     github.permission_user_id = SENDER_ID
     assert _reconcile(github) == 1
+
+
+# --- normalized tracker selections (ADR 0312, #6380) -----------------------------------
+
+
+def _occurrences(number: int) -> list[dict[str, Any]]:
+    async def go() -> list[dict[str, Any]]:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.connect() as connection:
+                result = await connection.execute(
+                    text(
+                        "SELECT * FROM curie.signal_occurrences "
+                        "WHERE signal_key = 'tracker.issue_selected' "
+                        "AND source_system_kind = 'github' "
+                        "AND resource_native_id = :repo AND subject_native_id = :number"
+                    ),
+                    {"repo": str(REPO_ID), "number": str(number)},
+                )
+                return [dict(row) for row in result.mappings()]
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(go())
+
+
+def test_reconcile_writes_one_occurrence_and_refusals_write_none(
+    factory: tuple[TestClient, GitHubAPI],
+) -> None:
+    _client, github = factory
+    admitted = next(_ISSUES)
+    github.label(admitted, age=timedelta(minutes=30))
+    assert _reconcile(github) == 1
+    [occurrence] = _occurrences(admitted)
+    assert occurrence["provider_event_id"] == str(github.label_event_ids[admitted])
+    assert occurrence["sub_result_key"] == ""
+    assert _reconcile(github) == 0
+    assert [row["id"] for row in _occurrences(admitted)] == [occurrence["id"]]
+
+    refused_permission = next(_ISSUES)
+    github.label(refused_permission, age=timedelta(minutes=30))
+    github.permission = "read"
+    assert _reconcile(github) == 0
+    assert _occurrences(refused_permission) == []
+
+    refused_actor = next(_ISSUES)
+    github.label(refused_actor, age=timedelta(minutes=30))
+    github.permission = "write"
+    github.label_app = {"id": 51}
+    assert _reconcile(github) == 0
+    assert _occurrences(refused_actor) == []

@@ -4000,6 +4000,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/signals/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Signal Catalog
+         * @description Return the platform-owned catalog of implemented signals and providers.
+         */
+        get: operations["get_signal_catalog_signals_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/teams": {
         parameters: {
             query?: never;
@@ -13143,6 +13163,30 @@ export interface components {
             /** Status */
             status?: ("connected" | "disconnected") | null;
         };
+        /** ProviderPair */
+        ProviderPair: {
+            /** Adapter */
+            adapter: string;
+            /**
+             * Notes
+             * @default
+             */
+            notes?: string;
+            /** Provider Kind */
+            provider_kind: string;
+            /** Provider Name */
+            provider_name: string;
+            /** Schema Version */
+            schema_version: string;
+            /** Signal Key */
+            signal_key: string;
+            /**
+             * Status
+             * @default implemented
+             * @constant
+             */
+            status?: "implemented";
+        };
         /**
          * PublicationBranchHeadOut
          * @description The head of a publication's branch; ``None`` when the branch does not exist.
@@ -15311,6 +15355,79 @@ export interface components {
              * @default []
              */
             settings?: components["schemas"]["SettingConfig"][];
+        };
+        /** SignalCatalog */
+        SignalCatalog: {
+            /** Definitions */
+            definitions: components["schemas"]["SignalDefinition"][];
+            /** Families */
+            families: components["schemas"]["SignalFamily"][];
+            /** Provider Pairs */
+            provider_pairs: components["schemas"]["ProviderPair"][];
+            /** Providers */
+            providers: components["schemas"]["ProviderPair"][];
+            /**
+             * Schema Version
+             * @default 1
+             */
+            schema_version?: string;
+        };
+        /** SignalDefinition */
+        SignalDefinition: {
+            /** Description */
+            description: string;
+            /** Family */
+            family: string;
+            /** Fields */
+            fields: components["schemas"]["SignalField"][];
+            /** Key */
+            key: string;
+            /** Logical Work Key */
+            logical_work_key: string;
+            /** Name */
+            name: string;
+            /** Sample */
+            sample: {
+                [key: string]: unknown;
+            };
+            /** Schema Version */
+            schema_version: string;
+            /** State */
+            state: string;
+            /**
+             * Status
+             * @default implemented
+             * @constant
+             */
+            status?: "implemented";
+        };
+        /** SignalFamily */
+        SignalFamily: {
+            /** Description */
+            description: string;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /**
+             * Signals
+             * @default []
+             */
+            signals?: components["schemas"]["SignalDefinition"][];
+        };
+        /** SignalField */
+        SignalField: {
+            /** Meaning */
+            meaning: string;
+            /** Name */
+            name: string;
+            /**
+             * Required
+             * @default true
+             */
+            required?: boolean;
+            /** Type */
+            type: string;
         };
         /**
          * SlackEvidence
@@ -26080,6 +26197,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScheduleControlOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_signal_catalog_signals_catalog_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignalCatalog"];
                 };
             };
             /** @description Validation Error */

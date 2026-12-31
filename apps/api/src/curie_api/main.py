@@ -142,6 +142,7 @@ from .routers import (
     remediation_receipts,
     runs,
     schedules,
+    signals,
     state,
     teams,
     thread_attachments,
@@ -971,6 +972,7 @@ def create_app(
     app.include_router(evals.router)
     app.include_router(runs.router)
     app.include_router(schedules.router)
+    app.include_router(signals.router)
     app.include_router(hook_fire.router)
     app.include_router(hook_wake.admin_router)
     # Before `state.router`, so `_rules` never reaches the key/value namespace routes (#5801).

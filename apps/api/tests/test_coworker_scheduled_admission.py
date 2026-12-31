@@ -78,6 +78,7 @@ from test_scheduled_nightly_admission import (  # noqa: E402
     _items,
     _key,
     _observations,
+    _occurrences,
     _pass,
     _repository,
     _sql,
@@ -205,14 +206,13 @@ def scheduled_real_policy(scheduled: Scheduled) -> Iterator[Scheduled]:
     "scenario",
     ["override_off", "default_off", "admission_denied", "trigger_disabled", "no_team"],
 )
-def test_observe_runs_refuses_before_polling_runs(
+def test_observe_runs_records_verified_occurrence_before_policy_refusal(
     scheduled_real_policy: Scheduled,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
 ) -> None:
-    # Breaks if `_observe_runs` moves the `resolve_admission` check after
-    # `completed_schedule_runs` or relies on `run.policy.resolve` alone
-    # (which ignores `admission_mode="deny"`).
+    # Breaks if `_observe_runs` refuses before verifying and recording the
+    # observation, or admits repair work despite the policy/team refusal.
     _seed_refusing_team(_agent_id(), scenario)
 
     list_calls = 0
@@ -229,9 +229,15 @@ def test_observe_runs_refuses_before_polling_runs(
     scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
     _pass()
 
-    assert list_calls == 0
-    assert scheduled_real_policy.runs.calls == []
-    assert _observations() == []
+    assert list_calls == 1
+    assert scheduled_real_policy.runs.calls == [run_id]
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert occurrence["logical_work_key"] == _key(ASSERTION)
+    [observation] = _observations()
+    assert observation["wrapper_run_id"] == run_id and observation["outcome"] is None
     assert _items() == []
     assert scheduled_real_policy.hub.posts == 0
     assert _work_items() == []
@@ -245,12 +251,14 @@ def test_admission_denied_mid_resolution_defers_without_creating_item(
     team = _seed_enrolled_team(_agent_id(), ci_override=int(AutonomyLevel.GUIDED))
     assert team.ci_work_type_id is not None
 
-    original_call = FakeRuns.__call__
+    from curie_api import coworker_policy
+
+    original_resolve = coworker_policy.resolve_admission
     flipped = False
 
-    async def flip_to_deny(self: FakeRuns, source: ScheduledSource, wrapper_run_id: int) -> Any:
+    async def flip_to_deny(*args: Any, **kwargs: Any) -> Any:
         nonlocal flipped
-        result = await original_call(self, source, wrapper_run_id)
+        decision = await original_resolve(*args, **kwargs)
         if not flipped:
             flipped = True
             engine = create_async_engine(get_settings().database_url)
@@ -265,9 +273,9 @@ def test_admission_denied_mid_resolution_defers_without_creating_item(
                     )
             finally:
                 await engine.dispose()
-        return result
+        return decision
 
-    monkeypatch.setattr(FakeRuns, "__call__", flip_to_deny)
+    monkeypatch.setattr(coworker_policy, "resolve_admission", flip_to_deny)
 
     run_id = next(_RUNS)
     scheduled_real_policy.runs.answer(run_id, (admission(run_id),))
@@ -282,6 +290,10 @@ def test_admission_denied_mid_resolution_defers_without_creating_item(
     assert _items() == []
     assert scheduled_real_policy.hub.posts == 0
     assert _work_items() == []
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
     [obs] = _observations()
     assert obs["wrapper_run_id"] == run_id and obs["outcome"] is None
 
@@ -293,6 +305,7 @@ def test_admission_denied_mid_resolution_defers_without_creating_item(
     _pass()
     [item] = _items()
     assert item["work_item_id"] is not None and item["terminal_reason"] is None
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
 
 
 @pytest.mark.parametrize(
@@ -1279,12 +1292,21 @@ def test_two_tenants_settle_by_own_team_policy(
         work_a = [row for row in _work_items() if row["agent_id"] == agent_a]
         assert len(work_a) == 1
 
-        # Tenant B refused both pre-poll and in `_drive`, never using Tenant A's team.
-        assert list_calls[str(_REPO_B_ID)] == 0
-        assert runs_b.calls == []
+        # Tenant B verifies its run and records the verified occurrence without
+        # repair work, and never uses Tenant A's team.
+        assert list_calls[str(_REPO_B_ID)] == 1
+        assert runs_b.calls == [run_b]
         assert repo_b_posts == 0
+        occurrences_b = [
+            row for row in _occurrences() if row["resource_native_id"] == str(_REPO_B_ID)
+        ]
+        assert len(occurrences_b) == 1
+        [occurrence_b] = occurrences_b
+        assert occurrence_b["provider_event_id"] == str(run_b)
+        assert occurrence_b["logical_work_key"] == _key(ASSERTION)
         obs_b = [row for row in _observations() if row["repository_project_id"] == str(_REPO_B_ID)]
-        assert obs_b == []
+        assert len(obs_b) == 1
+        assert obs_b[0]["wrapper_run_id"] == run_b and obs_b[0]["outcome"] is None
         items_b = [row for row in _items() if row["agent_id"] == agent_b]
         assert len(items_b) == 1
         assert items_b[0]["id"] == item_b_id
@@ -1302,9 +1324,37 @@ def test_two_tenants_settle_by_own_team_policy(
             "DELETE FROM curie.factory_scheduled_observations WHERE repository_project_id = :proj",
             {"proj": str(_REPO_B_ID)},
         )
+        _sql(
+            "DELETE FROM curie.signal_occurrences WHERE resource_native_id = :proj",
+            {"proj": str(_REPO_B_ID)},
+        )
         if agent_b is not None:
             _sql("DELETE FROM curie.work_items WHERE agent_id = :a", {"a": agent_b})
             _sql("DELETE FROM curie.coworker_teams WHERE tenant_id = :t", {"t": tenant_b})
             _sql("DELETE FROM curie.agent_channels WHERE agent_id = :a", {"a": agent_b})
             _sql("DELETE FROM curie.agents WHERE id = :a", {"a": agent_b})
         _sql("DELETE FROM curie.tenants WHERE id = :t", {"t": tenant_b})
+
+
+def test_team_admission_records_one_scheduled_failure_occurrence(scheduled: Scheduled) -> None:
+    from test_scheduled_nightly_admission import _admitted_once, _occurrences
+
+    item, work_item = _admitted_once(scheduled)
+
+    [occurrence] = _occurrences()
+    assert occurrence["provider_event_id"] == str(item["wrapper_run_id"])
+    assert occurrence["logical_work_key"] == item["work_item_key"]
+    assert occurrence["subject_native_id"] == item["work_item_key"]
+    assert occurrence["state"] == "failed"
+    assert work_item["work_type_source"] == "admitted"
+    assert task_requests(work_item) == 1
+
+
+def task_requests(work_item: dict[str, Any]) -> int:
+    from test_scheduled_nightly_admission import _sql
+
+    [row] = _sql(
+        "SELECT count(*) AS requests FROM curie.execution_requests WHERE work_item_id = :id",
+        {"id": work_item["id"]},
+    )
+    return int(row["requests"])

@@ -2481,6 +2481,78 @@ class FactoryScheduledSignal(Base):
     )
 
 
+class SignalOccurrence(Base):
+    """One minimal durable normalized signal occurrence (ADR 0312, #6380).
+
+    The event key is ``(source_system_kind, source_host, resource_native_id,
+    subject_native_id, signal_key, provider_event_id, sub_result_key)``.
+    ``sub_result_key`` is always non-null, using the empty-string sentinel for
+    signals that have no sub-result. Team binding, credential/installation
+    identity, schema version, co-worker, WorkItem, issue title/body,
+    ``updated_at`` and content hashes are provenance or presentation, never
+    part of the key. The row stores the normalized envelope, source references
+    and evidence links, not tracker issue content.
+    """
+
+    __tablename__ = "signal_occurrences"
+    __table_args__ = (
+        UniqueConstraint(
+            "source_system_kind",
+            "source_host",
+            "resource_native_id",
+            "subject_native_id",
+            "signal_key",
+            "provider_event_id",
+            "sub_result_key",
+            name="signal_occurrences_event_key",
+        ),
+        CheckConstraint(
+            "length(btrim(source_system_kind)) > 0 AND length(btrim(source_host)) > 0 "
+            "AND length(btrim(resource_native_id)) > 0 "
+            "AND length(btrim(subject_native_id)) > 0 "
+            "AND length(btrim(signal_family)) > 0 AND length(btrim(signal_key)) > 0 "
+            "AND length(btrim(schema_version)) > 0 AND length(btrim(state)) > 0 "
+            "AND length(btrim(logical_work_key)) > 0 "
+            "AND length(btrim(provider_event_id)) > 0 AND sub_result_key IS NOT NULL",
+            name="signal_occurrences_shape_ck",
+        ),
+        Index("ix_signal_occurrences_logical_work_key", "logical_work_key"),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    signal_family: Mapped[str] = mapped_column(Text)
+    signal_key: Mapped[str] = mapped_column(Text)
+    schema_version: Mapped[str] = mapped_column(Text)
+    source_system_kind: Mapped[str] = mapped_column(Text)
+    source_host: Mapped[str] = mapped_column(Text)
+    resource_native_id: Mapped[str] = mapped_column(Text)
+    subject_native_id: Mapped[str] = mapped_column(Text)
+    provider_event_id: Mapped[str] = mapped_column(Text)
+    # Non-null sentinel (empty string) for signals with no sub-result.
+    sub_result_key: Mapped[str] = mapped_column(Text, default="")
+    state: Mapped[str] = mapped_column(Text)
+    occurred_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    logical_work_key: Mapped[str] = mapped_column(Text)
+    envelope: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb")
+    )
+    source_references: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
+    evidence_links: Mapped[list[str]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
+    connection_provenance: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+
+
 # A posted status comment has exactly one id: an integer ``comment_id``, or a
 # ``comment_ref`` for a tracker whose ids are text. Migration 0216 freezes it.
 FACTORY_STATUS_COMMENT_CHECK = (
