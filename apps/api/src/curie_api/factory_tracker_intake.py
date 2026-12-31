@@ -723,15 +723,14 @@ async def _record_tracker_selection(
     """Persist the normalized selection after source and actor authority.
 
     Only GitLab and Jira Cloud are implemented normalized tracker pairs in this
-    delivery; Linear keeps its existing admission path untouched. Jira's
-    synthetic ``creation:`` admission is not a canonical label-add event, so
-    it records no occurrence. A missing issue display key/link is optional
-    evidence and never drops an otherwise verified occurrence.
+    delivery; Linear keeps its existing admission path untouched. A Jira issue
+    created with the pickup label already present uses the adapter's stable
+    ``creation:<issue_id>:<created_ms>`` notice identity. A missing issue
+    display key/link is optional evidence and never drops an otherwise verified
+    occurrence.
     """
 
     if issue.kind not in {GITLAB, JIRA_CLOUD}:
-        return
-    if issue.kind == JIRA_CLOUD and notice.event_id.startswith("creation:"):
         return
     issue_url: str | None
     try:

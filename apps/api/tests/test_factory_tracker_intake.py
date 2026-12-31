@@ -2689,7 +2689,106 @@ def test_a_jira_label_admission_records_one_idempotent_selection_occurrence(
     assert len(_work_items(issue)) == 1
 
 
-def test_a_jira_creation_with_label_keeps_legacy_admission_without_a_selection_occurrence(
+def test_an_authorized_jira_creation_with_label_records_one_selection_occurrence(
+    intake: Intake,
+) -> None:
+    from curie_api.signal_occurrences import tracker_issue_logical_work_key
+
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created with the factory label",
+        "No label-add changelog event exists.",
+        creator=intake.starter,
+        labels=[LABEL],
+    )
+    event = f"creation:{created.id}:{created.created_ms}"
+
+    intake.poll()
+
+    [item] = _work_items(created)
+    occurrences = _occurrences(created)
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == event
+    assert occurrence["sub_result_key"] == ""
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "selected"
+    assert occurrence["logical_work_key"] == tracker_issue_logical_work_key(
+        kind="jira_cloud",
+        host=jira_fake.SITE_HOST,
+        scope_id=jira_fake.CLOUD_ID,
+        issue_id=str(created.id),
+    )
+    assert occurrence["envelope"]["label"] == LABEL
+    assert occurrence["envelope"]["actor"]["id"] == STARTER_ID
+    assert occurrence["envelope"]["occurred_at"] is not None
+    assert "No label-add changelog event exists" not in str(occurrence)
+    assert item["trigger_label"] == LABEL
+
+    # A separate, later genuine label add records its canonical history id.
+    added = _issue(intake)
+    history = intake.jira.add_label(added.id, LABEL, intake.starter)
+    intake.poll()
+    [added_occurrence] = _occurrences(added)
+    assert added_occurrence["provider_event_id"] == history
+
+
+def test_an_unauthorized_jira_creation_with_label_records_nothing(
+    intake: Intake,
+) -> None:
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created by an account without start authority",
+        "No label-add changelog event exists.",
+        creator=intake.outsider,
+        labels=[LABEL],
+    )
+
+    intake.poll()
+
+    assert _work_items(created) == []
+    assert _occurrences(created) == []
+
+
+def test_a_jira_creation_with_label_redelivery_keeps_one_occurrence(
+    intake: Intake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api import factory_tracker_intake
+
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created with the factory label",
+        "No label-add changelog event exists.",
+        creator=intake.starter,
+        labels=[LABEL],
+    )
+    event = f"creation:{created.id}:{created.created_ms}"
+    intake.poll()
+    [item] = _work_items(created)
+    occurrences = _occurrences(created)
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == event
+
+    redelivered: list[str] = []
+    original = factory_tracker_intake.record_tracker_selection
+
+    async def spy(session: Any, **kwargs: Any) -> bool:
+        redelivered.append(str(kwargs["provider_event_id"]))
+        return await original(session, **kwargs)
+
+    monkeypatch.setattr(factory_tracker_intake, "record_tracker_selection", spy)
+
+    # The sweep re-observes the creation notice without a cursor; the same
+    # stable creation identity deduplicates the occurrence and WorkItem.
+    intake.sweep()
+
+    assert redelivered == [event]
+    assert [row["id"] for row in _occurrences(created)] == [occurrence["id"]]
+    assert [row["id"] for row in _work_items(created)] == [item["id"]]
+
+
+def test_a_jira_creation_then_remove_and_readd_records_a_separate_occurrence(
     intake: Intake,
 ) -> None:
     intake.agent()
@@ -2699,17 +2798,31 @@ def test_a_jira_creation_with_label_keeps_legacy_admission_without_a_selection_o
         creator=intake.starter,
         labels=[LABEL],
     )
+    creation_event = f"creation:{created.id}:{created.created_ms}"
+    intake.poll()
+    [original_item] = _work_items(created)
+    creation_occurrences = _occurrences(created)
+    assert len(creation_occurrences) == 1
+    [creation_occurrence] = creation_occurrences
+    assert creation_occurrence["provider_event_id"] == creation_event
+
+    intake.jira.advance(5)
+    intake.jira.remove_label(created.id, LABEL, intake.starter)
+    intake.poll()
+    assert _work_items(created)[0]["cancelled_at"] is not None
+
+    intake.jira.advance(5)
+    relabel = intake.jira.add_label(created.id, LABEL, intake.starter)
     intake.poll()
 
-    assert len(_work_items(created)) == 1
-    assert _occurrences(created) == []
-
-    # A separate, later genuine label add records its canonical history id.
-    added = _issue(intake)
-    history = intake.jira.add_label(added.id, LABEL, intake.starter)
-    intake.poll()
-    [occurrence] = _occurrences(added)
-    assert occurrence["provider_event_id"] == history
+    occurrences = _occurrences(created)
+    assert {row["provider_event_id"] for row in occurrences} == {creation_event, relabel}
+    assert len(occurrences) == 2
+    assert {row["logical_work_key"] for row in occurrences} == {
+        creation_occurrence["logical_work_key"]
+    }
+    [item] = _work_items(created)
+    assert item["id"] == original_item["id"]
 
 
 def test_authorized_jira_event_without_a_display_key_still_commits_the_occurrence(

@@ -10,9 +10,9 @@ WorkItem identity.
 The row is durable independently of the admission transaction. ``record_*``
 commits the occurrence through its own short transaction when the caller's
 session is bound to an async engine, so a later admission deferral or refusal
-(including legacy base-label reconciliation) cannot roll the verified
-occurrence back. This is the commit boundary for callers that own a longer
-transaction.
+(including legacy base-label reconciliation and scheduled settlement
+rollback) cannot roll the verified occurrence back. This is the commit
+boundary for callers that own a longer transaction.
 """
 
 from __future__ import annotations
@@ -473,12 +473,12 @@ async def record_scheduled_test_failure(
     occurred_at: datetime | None = None,
     evidence_links: Sequence[str] | None = None,
     connection_provenance: Mapping[str, Any] | None = None,
-    commit: bool = False,
+    commit: bool = True,
 ) -> bool:
     """Normalize one eligible scheduled test failure into a durable occurrence.
 
-    The default writes in the caller's transaction so the occurrence commits
-    with the existing scheduled item, receipt and observation settlement.
+    The default commits independently of the caller's transaction, so an
+    admission or settlement rollback cannot erase a verified occurrence.
     """
 
     repository = admission.repository

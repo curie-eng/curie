@@ -135,6 +135,20 @@ def test_catalog_builder_rejects_an_unsupported_provider() -> None:
         build_catalog(SIGNAL_DEFINITIONS, (unsupported,))
 
 
+def test_catalog_documents_the_jira_creation_event_id() -> None:
+    catalog = build_catalog()
+    tracker = next(
+        definition
+        for definition in catalog.definitions
+        if definition.key == "tracker.issue_selected"
+    )
+    event_field = next(field for field in tracker.fields if field.name == "provider_event_id")
+    assert "label-add" in event_field.meaning
+    assert "creation:" in event_field.meaning
+    jira = next(pair for pair in catalog.provider_pairs if pair.provider_kind == "jira_cloud")
+    assert "creation" in jira.notes
+
+
 def test_catalog_builder_reports_the_serialized_provider_issue_fields() -> None:
     catalog = build_catalog()
     assert {pair.signal_key for pair in catalog.provider_pairs} == {

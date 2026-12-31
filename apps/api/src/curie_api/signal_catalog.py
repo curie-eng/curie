@@ -129,7 +129,11 @@ _TRACKER_FIELDS = (
     SignalField(
         name="provider_event_id",
         type="string",
-        meaning="Provider canonical label-add event id, shared by webhook and poll reconciliation.",
+        meaning=(
+            "Provider canonical label-add event id, shared by webhook and poll "
+            "reconciliation; for a Jira issue created with the pickup label, the "
+            "stable creation id creation:<issue_id>:<created_ms>."
+        ),
     ),
     SignalField(
         name="sub_result_key",
@@ -307,10 +311,10 @@ SIGNAL_DEFINITIONS: tuple[SignalDefinition, ...] = (
         family=TRACKER_FAMILY,
         name="Tracker issue selected",
         description=(
-            "A verified person added a configured trigger label to a tracker issue. "
-            "Actor and source authority are checked before the durable occurrence is written, "
-            "and the existing admission path keeps its authority, refusal, replay and "
-            "WorkItem identity."
+            "A verified person added a configured trigger label to a tracker issue, or "
+            "created a Jira issue with it already present. Actor and source authority are "
+            "checked before the durable occurrence is written, and the existing admission "
+            "path keeps its authority, refusal, replay and WorkItem identity."
         ),
         schema_version="1",
         state="selected",
@@ -357,8 +361,10 @@ SIGNAL_DEFINITIONS: tuple[SignalDefinition, ...] = (
         family=CI_FAMILY,
         name="Scheduled test failure",
         description=(
-            "An eligible failed scheduled wrapper/child/test observation. The occurrence is "
-            "keyed on the observed run and specific failed sub-result, separately from the "
+            "An eligible failed scheduled wrapper/child/test observation verified from the "
+            "source before team autonomy or admission policy is evaluated; source-level "
+            "exclusions such as already-fixed observations emit no occurrence. The occurrence "
+            "is keyed on the observed run and specific failed sub-result, separately from the "
             "existing scheduled repair key and receipts."
         ),
         schema_version="1",
@@ -438,7 +444,10 @@ PROVIDER_PAIRS: tuple[ProviderPair, ...] = (
         signal_key=TRACKER_ISSUE_SELECTED,
         schema_version="1",
         adapter="curie_api.forges.jira_cloud.tracker",
-        notes="Verified label-add changelog history; creation-with-label keeps its legacy path.",
+        notes=(
+            "Verified label-add changelog history and stable creation-with-label "
+            "event identity."
+        ),
     ),
     ProviderPair(
         provider_kind="github",

@@ -218,7 +218,7 @@ def test_occurrence_commit_does_not_starve_a_small_caller_pool(
     assert rows == [{"provider_event_id": "small-pool"}]
 
 
-def test_scheduled_occurrence_uses_the_callers_transaction(
+def test_scheduled_occurrence_survives_the_callers_rollback(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
     from curie_api.factory_autonomy import (
@@ -242,31 +242,40 @@ def test_scheduled_occurrence_uses_the_callers_transaction(
         work_item_key="scheduled-ci:v1:example",
     )
 
-    async def go(*, commit: bool) -> None:
+    async def go(*, commit: bool) -> bool:
         engine = create_async_engine(get_settings().database_url)
         maker = async_sessionmaker(engine, expire_on_commit=False)
         try:
             async with maker() as session:
-                assert await record_scheduled_test_failure(session, admission=admission)
+                inserted = await record_scheduled_test_failure(session, admission=admission)
                 if commit:
                     await session.commit()
                 else:
                     await session.rollback()
+                return inserted
         finally:
             await engine.dispose()
 
-    asyncio.run(go(commit=False))
-    assert sql_dicts(
-        "SELECT * FROM curie.signal_occurrences WHERE signal_key = 'ci.scheduled_test_failure'"
-    ) == []
-    asyncio.run(go(commit=True))
-    [row] = sql_dicts(
+    assert asyncio.run(go(commit=False)) is True
+    rows = sql_dicts(
         "SELECT * FROM curie.signal_occurrences WHERE signal_key = 'ci.scheduled_test_failure'"
     )
+    assert len(rows) == 1
+    [row] = rows
     assert row["provider_event_id"] == "91000"
     assert row["logical_work_key"] == "scheduled-ci:v1:example"
     assert row["envelope"]["job"] == "job"
     assert row["envelope"]["assertion"] == "assertion"
+
+    # A replay through another caller transaction is a deduplicated no-op and
+    # the durable occurrence remains one row.
+    assert asyncio.run(go(commit=True)) is False
+    assert len(
+        sql_dicts(
+            "SELECT * FROM curie.signal_occurrences "
+            "WHERE signal_key = 'ci.scheduled_test_failure'"
+        )
+    ) == 1
 
 
 def test_transient_occurrence_engine_applies_configured_db_bounds(

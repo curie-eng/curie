@@ -14,22 +14,24 @@ Each pass, for each source:
 1. Zero or several agent bindings on the repository's GitHub surface observe
    nothing (``scheduled_binding_unavailable``), so the runs are retried while
    they are inside the lookback; a pending run still expires. The sole
-   binding's agent is the factory: its autonomy policy for the wrapper
-   workflow (`policy_settings`, the factory policy store) decides next. A
-   workflow not enrolled in that factory (``scheduled_workflow_not_enrolled``)
-   or set to Off (``scheduled_policy_off``) has its signals left alone: no
-   run is listed, observed or admitted.
+   binding's agent is the factory.
 2. Completed schedule runs of the wrapper created inside the lookback are
    listed. Each run gets an observation row on first sight, unsettled. An
    unsettled run is resolved; a pending or unreadable resolution leaves it for
    the next pass, and a row first seen longer ago than the lookback settles
    ``unresolved``, so every run reaches a settled row and restarts lose
-   nothing. An exclusion settles with its reason. Personal model auth settles
-   an admitting run ``refused`` (``personal_owner_required``) before any item
-   or issue exists. Otherwise the agent's policy for the wrapper workflow is
-   resolved, every admission is written to one item of its logical key (by
-   repository and work item key) plus a receipt for the wrapper run, and only
-   then does the run settle ``admitted``.
+   nothing. An exclusion settles with its reason. A verified failed
+   observation commits its durable normalized occurrence(s) before the
+   agent's autonomy policy or admission policy is read: a workflow not
+   enrolled in that factory (``scheduled_workflow_not_enrolled``), set to Off
+   (``scheduled_policy_off``), or admission-refused leaves the observation
+   unsettled and admits no repair, but keeps the occurrence. Personal model
+   auth settles an otherwise eligible admitting run ``refused``
+   (``personal_owner_required``) before any item or issue exists. Otherwise
+   the agent's policy for the wrapper workflow is resolved again in the
+   admission transaction, every admission is written to one item of its
+   logical key (by repository and work item key) plus a receipt for the
+   wrapper run, and only then does the run settle ``admitted``.
 
 Recurrence: a key has generations, at most one of them unsettled. An item
 settles when it can no longer repair: it ended (``terminal_at``), its WorkItem
@@ -674,23 +676,39 @@ async def _expire_observations(run: _Pass, source: ScheduledSource) -> None:
         _record(run, wrapper_run_id, "unresolved", "lookback_expired")
 
 
-async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) -> None:
+async def _record_scheduled_occurrences(
+    run: _Pass, binding: _Binding, admissions: Sequence[ScheduledAdmission]
+) -> None:
+    """Commit each verified failure occurrence before team policy is read."""
+
+    async with run.sessionmaker() as session:
+        for admission in admissions:
+            await record_scheduled_test_failure(
+                session,
+                admission=admission,
+                installation_id=run.installation_id,
+                agent_id=binding.agent_id,
+                binding_id=binding.id,
+                commit=True,
+            )
+
+
+async def _preflight_admission(
+    run: _Pass, source: ScheduledSource, binding: _Binding
+) -> str | None:
+    """Return an idle reason when the workflow is refused repair work."""
+
     from .factory_autonomy_store import WorkflowNotEnrolled
 
-    # The workflow's autonomy policy decides first: a workflow not enrolled in
-    # the agent's factory, or set to Off, has its signals left alone, so no
-    # run is listed, observed or admitted while it stays that way.
     try:
         policy = await run.policy.resolve(binding.agent_id, source.workflow)
     except WorkflowNotEnrolled:
-        _idle(run, "scheduled_workflow_not_enrolled")
-        return
+        return "scheduled_workflow_not_enrolled"
     except Exception:
         logger.exception("factory scheduled policy for %s unavailable", run.repo)
-        return
+        return "scheduled_policy_unavailable"
     if policy.level == AutonomyLevel.OFF:
-        _idle(run, "scheduled_policy_off")
-        return
+        return "scheduled_policy_off"
     signal = AdmissionSignal("ci_workflow", source.workflow)
     try:
         decision = await coworker_policy.resolve_admission(
@@ -698,10 +716,15 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         )
     except Exception:
         logger.exception("factory scheduled admission policy for %s unavailable", run.repo)
-        return
+        return "scheduled_admission_unavailable"
     if isinstance(decision, AdmissionRefused):
-        _idle(run, _admission_idle_reason(decision.reason))
-        return
+        return _admission_idle_reason(decision.reason)
+    return None
+
+
+async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) -> None:
+    from .factory_autonomy_store import WorkflowNotEnrolled
+
     lookback = timedelta(seconds=run.settings.factory_scheduled_lookback_s)
     async with run.sessionmaker() as session:
         now = await session.scalar(select(func.now()))
@@ -757,6 +780,14 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         ):
             await _settle(run, source, wrapper_run_id, "unresolved")
             continue
+        # The failure is verified from the source: commit its occurrence
+        # before team autonomy or admission policy is evaluated, so a refusal,
+        # rollback or restart cannot discard it.
+        await _record_scheduled_occurrences(run, binding, result)
+        reason = await _preflight_admission(run, source, binding)
+        if reason is not None:
+            _idle(run, reason)
+            continue
         if run.settings.factory_model_auth_mode == "personal":
             # A scheduled signal has no person to own a personal run (R16).
             await _settle(run, source, wrapper_run_id, "refused", reason="personal_owner_required")
@@ -766,6 +797,7 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         except _retryable():
             logger.info("factory scheduled run %s in %s deferred", wrapper_run_id, run.repo)
             continue
+        signal = AdmissionSignal("ci_workflow", source.workflow)
         # The whole admission set and the run's outcome commit together
         # (AC5): a stop part way leaves nothing, so the run is resolved
         # again, never settled with part of its admissions. Lock order matches
@@ -915,18 +947,6 @@ class ScheduledItems:
         which holds the key's lock (`lock`) and commits."""
 
         repository = admission.repository
-        # The eligible failed observation writes one durable normalized
-        # occurrence, separately from the unchanged repair key and receipts.
-        # Its event key is the observed wrapper run plus this specific failed
-        # child/job/assertion sub-result; a replay or concurrent pass collides
-        # here without touching the scheduled item or receipt path below.
-        await record_scheduled_test_failure(
-            session,
-            admission=admission,
-            installation_id=self._installation_id,
-            agent_id=self._agent_id,
-            binding_id=self._binding_id,
-        )
         identity = (
             FactoryScheduledItem.code_host_kind == repository.kind,
             FactoryScheduledItem.code_host_host == repository.host,
