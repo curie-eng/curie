@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1: `widgets/orders.py`, `order_summary`: when `teams.of(request.user)` raises `teams.LookupFailed`, the code sets `team = None`, skips the query, and returns `200` with `[]`. A team lead sees "no orders" when the lookup failed, and the repository says the team service times out a few times a day, so this input is real. Return an error status (for example 503) on `LookupFailed` instead of an empty success, and add a test that covers this path.
+OPEN QUESTIONS:
+- Should the endpoint gate on the caller's own teams (`teams.of(request.user)`) or on all teams of the caller's tenant? AC1 says "the teams of the caller's tenant", and the code only uses the caller's lookup as a gate, so a maintainer should confirm which reading is intended.
+VERIFICATION:
+- AC1: delegated Database tests
+- AC2: delegated Database tests

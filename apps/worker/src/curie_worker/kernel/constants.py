@@ -667,7 +667,7 @@ _RESET_INTERRUPT_TIMEOUT_S = 5.0
 _KILL_INTERRUPT_TIMEOUT_S = 5.0
 
 # The substrate release itself (#743) runs on `asyncio.to_thread`, which is not
-# cancellable -- a hang in the K8s control plane (as opposed to a wedged
+# cancelable -- a hang in the K8s control plane (as opposed to a wedged
 # runner, already bounded above) would otherwise park the maintenance tick on
 # this await indefinitely, the same stall shape as an unbounded interrupt.
 # Wrapping it in `asyncio.wait_for` cannot stop the underlying thread (the

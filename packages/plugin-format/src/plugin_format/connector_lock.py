@@ -78,7 +78,7 @@ class ConnectorLockEntry(BaseModel):
     # is refused at the one place an image reaches a Deployment.
     image: str
     # Control-bearing: it decides whether the cluster preflight refuses, so an
-    # unmodelled value is rejected loudly rather than degraded to a default
+    # unmodeled value is rejected loudly rather than degraded to a default
     # (the rule ADR-0036 sets for control-bearing enums).
     delivery: Literal["registry", "local-daemon"]
     # What the build targeted, recorded so an operator reading the lock can see

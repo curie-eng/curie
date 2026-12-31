@@ -321,8 +321,8 @@ overriding `database_url` (per the `apps/api/src/curie_api/db.py` module docstri
 ## Known leakage
 
 These Postgres-isms make the "just change the DSN" story leak for a non-Postgres store.
-The list is enumerated rather than totalled in prose on purpose: what counts as one ism
-is a judgement call, not something derivable from the tree.
+The list is enumerated rather than totaled in prose on purpose: what counts as one ism
+is a judgment call, not something derivable from the tree.
 
 1. **`postgresql.UUID` column type** — `apps/api/src/curie_api/models.py::UUID` is imported
    from `sqlalchemy.dialects.postgresql` and used as `UUID(as_uuid=True)` for entity

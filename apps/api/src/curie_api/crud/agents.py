@@ -413,7 +413,7 @@ async def update_agent_connector_requester_identity(
     already there, so a write names exactly the state it read. The agent row is
     locked first and held while the invariant is judged; a stored version other
     than the expected one means another writer moved it, and nothing changes.
-    The UPDATE follows the judgement, so storage's own selector check (ADR
+    The UPDATE follows the judgment, so storage's own selector check (ADR
     0271, migration 0153) never meets a write this writer refuses. The caller
     sends nothing else in the same request, so this is its only write.
     @spec CONNECTOR-REQUESTER-1.

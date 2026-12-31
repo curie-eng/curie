@@ -22,7 +22,7 @@ Release/main: the API stores a [WorkItem and ExecutionRequest](../apps/api/src/c
 3. Execution. The [reconciler](../apps/api/src/curie_api/workitem_reconciler.py) leases requests and publishes `curie:runs` wakes; the [worker](../apps/worker/src/curie_worker/run.py) defers the same request when capacity is unavailable. The sandbox receives scoped [issue-read authority](../apps/api/src/curie_api/routers/work_item_issue.py), not the publication credential.
 4. Review/verification. [Release v0.14.3](https://github.com/curie-eng/curie/blob/v0.14.3/examples/dark-factory/README.md#review-loops) documents three-round review loops. Main-only: plan review is advisory and runs once; diff review permits five completed rounds, with time-budget gates ([bundle guide](../examples/dark-factory/README.md#review-loops), [`examples/dark-factory/hooks/review_gate.py`](../examples/dark-factory/hooks/review_gate.py)). Both versions enforce the bundle’s verification contract.
 5. Publication. [Approval and publication](../apps/api/src/curie_api/crud/publications.py) are persisted together under per-agent operator policy ([ADR-0147](adr/0147-publication-approval-is-a-per-agent-operator-policy.md), Accepted). The [worker publication loop](../apps/worker/src/curie_worker/publication_loop.py) runs a push Job; the [API](../apps/api/src/curie_api/routers/publication_code_host.py) proves the commit and finds or opens the PR.
-6. Outcome. The [CI gate](../apps/api/src/curie_api/factory_ci.py) observes the published head and reruns failed jobs once. The reconciler updates the status comment and labels; [outcomes](operations.md#reading-work-item-outcomes) distinguish waiting, running, published, cancelled and failed. Published does not assert correctness.
+6. Outcome. The [CI gate](../apps/api/src/curie_api/factory_ci.py) observes the published head and reruns failed jobs once. The reconciler updates the status comment and labels; [outcomes](operations.md#reading-work-item-outcomes) distinguish waiting, running, published, canceled and failed. Published does not assert correctness.
 
 This describes implemented paths, not authorization from an unrealized ADR.
 
@@ -60,7 +60,7 @@ Design promises beyond these paths require separate implementation evidence.
 
 ## Extension points and their limits
 
-Release/main inventory: the 31 [catalogued seams](interfaces.md#the-seams) describe implementations, not 31 supported capabilities. Status below is the corresponding [canonical capability](capabilities.md), where one is classified; “Not classified” is absence of a canonical classification, not an added status or release promise. No additional main-only implementation is claimed. Unbuilt adapter lifecycle and commissioning installation are design gaps, even where supporting code exists.
+Release/main inventory: the 31 [cataloged seams](interfaces.md#the-seams) describe implementations, not 31 supported capabilities. Status below is the corresponding [canonical capability](capabilities.md), where one is classified; “Not classified” is absence of a canonical classification, not an added status or release promise. No additional main-only implementation is claimed. Unbuilt adapter lifecycle and commissioning installation are design gaps, even where supporting code exists.
 
 | Extension point | Implementations | Limit | Capability status |
 | --- | --- | --- | --- |

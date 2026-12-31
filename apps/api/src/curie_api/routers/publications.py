@@ -90,6 +90,7 @@ from ..publication_authority import (
     verify_code_host_identity,
     verify_publication_identity,
 )
+from ..publication_code_links import convert_code_references, repository_web_address
 from ..publication_policy import policy_still_authorizes
 from ..publication_precheck_token import PublicationPrecheckClaims, metadata_digest, mint
 from ..publication_pulls import PullRequestRefused
@@ -760,7 +761,16 @@ async def create_publication(
             or metadata_digest(metadata.body) != data.observed_body_sha256
         ):
             raise PublicationPrecheckRefused
-        if (metadata.title, metadata.body) == (data.title, data.body):
+        proposed_body = convert_code_references(
+            data.body,
+            repository_url=repository_web_address(
+                repository_kind=authority.repository.kind,
+                github_html_base=settings.github_html_base,
+                repo_full_name=authority.repo_full_name,
+            ),
+            commit=authority.expected_head,
+        )
+        if (metadata.title, metadata.body) == (data.title, proposed_body):
             raise crud_errors.PublicationLineageConflict(
                 "publication.no_change",
                 "neither files nor pull request metadata changed",

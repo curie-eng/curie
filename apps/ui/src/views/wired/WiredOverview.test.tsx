@@ -103,6 +103,37 @@ describe("WiredOverview parallel boot and React Query /agents cache", () => {
     expect(screen.getByText("$1.25")).toBeInTheDocument();
   });
 
+  it("explains an empty trace list with the 7-day window wording", async () => {
+    vi.mocked(getAgents).mockResolvedValue([AGENT]);
+    vi.mocked(listTraces).mockResolvedValue([]);
+
+    renderWithProviders(<WiredOverview />);
+
+    expect(
+      await screen.findByText("No runs in the last 7 days. Mention a co-worker in Slack to start one."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No runs yet/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/first trace/)).not.toBeInTheDocument();
+  });
+
+  it("keeps the trace loading notice while traces are pending", async () => {
+    vi.mocked(getAgents).mockResolvedValue([AGENT]);
+    vi.mocked(listTraces).mockReturnValue(new Promise(() => {}));
+
+    renderWithProviders(<WiredOverview />);
+
+    expect(await screen.findByText("Loading…")).toBeInTheDocument();
+  });
+
+  it("keeps the trace error notice when traces fail to load", async () => {
+    vi.mocked(getAgents).mockResolvedValue([AGENT]);
+    vi.mocked(listTraces).mockRejectedValue(new Error("traces down"));
+
+    renderWithProviders(<WiredOverview />);
+
+    expect(await screen.findByText("Could not load traces: Error: traces down")).toBeInTheDocument();
+  });
+
   it("shares the React Query ['agents'] cache between WiredProvider and useAgents(true)", async () => {
     vi.mocked(getAgents).mockResolvedValue([AGENT]);
 

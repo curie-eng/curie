@@ -10,13 +10,6 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .publication_k8s import (
-    HEADER_FORMS,
-    HeaderForm,
-    clean_origin,
-    valid_base_branch,
-    valid_repository_path,
-)
 from .publication_loop import (
     PublicationBranchHead,
     PublicationCredential,
@@ -28,6 +21,13 @@ from .publication_loop import (
     PublicationRemoteTerminalError,
     PublicationRevisionCommit,
     PublicationTranscriptPermanentError,
+)
+from .publication_spec import (
+    HEADER_FORMS,
+    HeaderForm,
+    clean_origin,
+    valid_base_branch,
+    valid_repository_path,
 )
 
 
@@ -436,6 +436,23 @@ class PublicationCodeHostClient:
             "POST",
             self._url(publication_id, "pull-request/metadata"),
             "pull request metadata update",
+        )
+        return _pull_state(response)
+
+    async def refresh_pull_request_text(
+        self, publication_id: uuid.UUID, *, expected_head_sha: str
+    ) -> PublicationPullState:
+        """Replace the stored pull request's text with the publication's new text."""
+
+        if _SHA.fullmatch(expected_head_sha) is None:
+            raise PublicationReconcileError(
+                "pull request text refresh expected commit is invalid"
+            )
+        response = await self._call(
+            "POST",
+            self._url(publication_id, "pull-request/text"),
+            "pull request text refresh",
+            body={"expected_head_sha": expected_head_sha},
         )
         return _pull_state(response)
 

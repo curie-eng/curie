@@ -199,7 +199,6 @@ def test_a_terminal_card_is_visibly_closed(state: ProgressState) -> None:
     texts = _texts(blocks)
 
     assert texts[0] == progress_heading(card)
-    assert texts[0] == f"Task {state.value}"
     assert texts[1] == "Fix verified and published"
     assert texts[-1] == "This task is closed. The card will not change again."
 

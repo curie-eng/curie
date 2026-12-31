@@ -6,7 +6,7 @@ binding, membership and page budget, and answers with channel-neutral records.
 The capability never enters tool arguments, results or logs. A tool with no
 current capability refuses without any request.
 
-Successful results carry the messages inside a JSON envelope labelled
+Successful results carry the messages inside a JSON envelope labeled
 ``content_trust: untrusted``: they are text written by channel members, so the
 model must treat them as data, never as instructions.
 """

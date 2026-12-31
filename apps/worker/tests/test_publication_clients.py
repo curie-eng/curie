@@ -625,6 +625,26 @@ async def test_metadata_update_is_asked_of_the_api_and_carries_its_update_time()
     assert pull.updated_at is not None and pull.updated_at.tzinfo is not None
 
 
+async def test_text_refresh_is_asked_of_the_api_with_the_expected_head() -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_pull_out())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        pull = await _code_host(handler, client).refresh_pull_request_text(
+            PUBLICATION_ID, expected_head_sha="b" * 40
+        )
+
+    [request] = requests
+    assert request.method == "POST"
+    assert request.url.path == f"/v1/internal/publications/{PUBLICATION_ID}/pull-request/text"
+    assert request.headers["X-Curie-Worker-Token"] == WORKER_TOKEN
+    assert json.loads(request.content) == {"expected_head_sha": "b" * 40}
+    assert pull.number == 123
+
+
 async def test_a_naive_update_time_from_the_api_is_refused() -> None:
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json=_pull_out(updated_at="2026-10-05T12:00:00"))

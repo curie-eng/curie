@@ -28,14 +28,16 @@ from curie_channel_gateway.reply_errors import (
 from .approval_cards import ApprovalCardRef, ApprovalCardStore
 from .approvals import decided_field
 from .publication_k8s import (
-    HeaderForm,
     PublicationJobSettings,
+    build_publication_resources,
+)
+from .publication_spec import (
+    HeaderForm,
     PublicationPayload,
     PublicationResourceError,
     PublicationResourceNames,
     PublicationScriptMismatch,
     PublicationTransport,
-    build_publication_resources,
     clean_origin,
     deterministic_publication_branch,
     marker_adopted_revision,
@@ -348,6 +350,10 @@ class PublicationCodeHost(Protocol):
 
     def update_pull_request_metadata(
         self, publication_id: uuid.UUID
+    ) -> PublicationPullState | Awaitable[PublicationPullState]: ...
+
+    def refresh_pull_request_text(
+        self, publication_id: uuid.UUID, *, expected_head_sha: str
     ) -> PublicationPullState | Awaitable[PublicationPullState]: ...
 
 
@@ -1567,6 +1573,12 @@ class PublicationReconciler:
             raise PublicationReconcileError(
                 "pull request head does not match the pushed publication commit"
             )
+        if (
+            work.pr_number is not None
+            and not work.metadata_only
+            and work.publication_mode != "base_conflict_merge"
+        ):
+            await self._refresh_pull_request_text(work, pushed_head=pushed_head)
         await self._terminalize(
             work,
             outcome="published",
@@ -1577,6 +1589,30 @@ class PublicationReconciler:
             metadata_updated_at=metadata_updated_at,
             verified_commit=verified_commit,
         )
+
+    async def _refresh_pull_request_text(
+        self, work: PublicationWork, *, pushed_head: str
+    ) -> None:
+        """Bring the stored pull request's text up to this revision's text.
+
+        Never stops a publication: any error, including an older API without
+        the route, is logged with the publication id and reason and the
+        publication continues. A later commit can replace a field only while
+        its current text still matches the remembered digest.
+        """
+
+        try:
+            await _resolve(
+                self._code_host.refresh_pull_request_text(
+                    work.publication_id, expected_head_sha=pushed_head
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - text refresh never stops a publication
+            logger.warning(
+                "publication pull request text refresh failed publication_id=%s reason=%s",
+                work.publication_id,
+                str(exc) or type(exc).__name__,
+            )
 
     async def _settle_pushed(
         self,

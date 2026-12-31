@@ -136,6 +136,7 @@ def test_failed_comment_leads_with_a_plain_sentence_not_the_cause_code() -> None
         "nightly_dispatch_refused",
         "pr_closed",
         "ci_fix_unpublished",
+        "ci_fix_not_started",
     ],
 )
 def test_every_terminus_cause_has_its_own_plain_sentence(cause: str) -> None:
@@ -144,7 +145,7 @@ def test_every_terminus_cause_has_its_own_plain_sentence(cause: str) -> None:
 
 
 _MODEL_UNREACHABLE_SENTENCE = (
-    "the model provider could not be reached. Check the runner's network path to the "
+    "the model provider could not be reached. Please check the runner's network path to the "
     "model endpoint, then retry."
 )
 
@@ -157,7 +158,7 @@ _PUBLICATION_UNRECORDED_SENTENCE = (
 
 _PUBLICATION_FAILED_SENTENCE = (
     "publishing the pull request failed. A branch or pull request from this run may still "
-    "exist; check the repository before retrying."
+    "exist; please check the repository before retrying."
 )
 
 
@@ -2272,7 +2273,7 @@ def test_a_no_change_reply_outside_an_open_follow_up_still_fails(
     _reconcile()
     bodies = [body or "" for _path, body in _posts(sink)]
     body = _assert_one_final_comment(bodies, request_id)
-    assert "Status: NEEDS HUMAN" in body
+    assert f"Status: {'MERGED' if case == 'merged' else 'NEEDS HUMAN'}" in body
     assert "Could not complete:" in body
     assert f"Cause: {cause}" in body
     if case == "merged":
@@ -2395,7 +2396,7 @@ def test_a_relabel_outside_an_adopted_pull_request_still_fails(admitted: Any, ca
     body = _assert_one_final_comment(
         [comment["body"] for comment in sink.lists[path]], second["id"]
     )
-    assert "Status: NEEDS HUMAN" in body
+    assert f"Status: {'MERGED' if case == 'merged' else 'NEEDS HUMAN'}" in body
     if case == "merged":
         assert not set(STATE_LABELS) & sink.issue_labels.get(number, set())
         assert f"Pull request: https://github.com/{REPO}/pull/{number} (merged)" in body
@@ -2820,7 +2821,7 @@ def test_factory_notices_usage_limited_finish_posts_the_reset_remedy_once(
     assert sink.posts == 1
     body = sink.comments[0]["body"]
     assert "the model provider's usage limit for this credential was reached" in body
-    assert "re-add the label after the limit resets" in body
+    assert "please add the label again after the limit resets" in body
     assert "add credits" not in body
     assert "Cause: model_usage_limited" in body
     assert "Failure class: model-usage-limited" in body

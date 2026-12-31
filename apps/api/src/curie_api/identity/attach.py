@@ -165,7 +165,7 @@ async def report_slack_identity(
         isinstance(enterprise_id, str) and is_enterprise_install is False
         and re.fullmatch(r"E[A-Z0-9]{2,}", enterprise_id) is not None
     ):
-        # A Grid workspace's home is also its organisation; only an operator
+        # A Grid workspace's home is also its organization; only an operator
         # registration names it. ADR 0252, @spec HTTP-INVOCATION-EXECUTION-21.
         await find_or_create_namespace(
             session,

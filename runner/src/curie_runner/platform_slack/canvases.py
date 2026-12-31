@@ -8,7 +8,7 @@ the sections read this turn and the page budget. The capability never enters
 tool arguments, results or logs. A tool with no current capability refuses
 without any request.
 
-Successful results carry the canvas inside a JSON envelope labelled
+Successful results carry the canvas inside a JSON envelope labeled
 ``content_trust: untrusted`` and ``source: canvas``: canvas text is written by
 channel members, so the model must treat it as data, never as instructions.
 """

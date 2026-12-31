@@ -20,6 +20,8 @@ from curie_api.routers.identity_connect_pages import (
     SlackLabels,
     render_connect_page,
     render_connected_page,
+    render_pair_connected_page,
+    render_pair_page,
     render_refusal_page,
 )
 
@@ -62,6 +64,29 @@ def connect(*, personal: bool = True, signed_in: bool = True, **values: str) -> 
     )
 
 
+def pair(*, signed_in: bool = True, **values: str) -> str:
+    v = {
+        "user_id": "UALICE001",
+        "workspace_id": "TEXAMPLE1",
+        "display_name": "Alice",
+        "handle": "alice",
+        "workspace_name": "Example Workspace",
+        "who": "acme-alice",
+        "login": "/api/identity/connect/example-token/github",
+        "target": "/api/identity/connect/example-token",
+        "csrf": "c" * 43,
+        **values,
+    }
+    return render_pair_page(
+        user_id=v["user_id"],
+        workspace_id=v["workspace_id"],
+        slack=SlackLabels(v["display_name"], v["handle"], v["workspace_name"]),
+        action=ConfirmForm(who=v["who"], target=v["target"], csrf=v["csrf"])
+        if signed_in
+        else SignIn(v["login"]),
+    )
+
+
 def every_page() -> dict[str, str]:
     pages = {
         f"connect-{'personal' if personal else 'directory'}-{'confirm' if signed else 'sign-in'}": (
@@ -71,6 +96,9 @@ def every_page() -> dict[str, str]:
         for signed in (True, False)
     }
     pages["connected"] = render_connected_page()
+    pages["pair-sign-in"] = pair(signed_in=False)
+    pages["pair-confirm"] = pair()
+    pages["pair-connected"] = render_pair_connected_page()
     for status in REFUSALS:
         pages[f"refusal-{status}"] = render_refusal_page(status)
     return pages
@@ -222,7 +250,12 @@ def test_connected_page_text() -> None:
 
 @pytest.mark.parametrize(
     ("status", "title"),
-    [(400, "This link can't be used"), (401, "Sign in required"), (403, "Request not accepted")],
+    [
+        (400, "This link can't be used"),
+        (401, "Sign in required"),
+        (403, "Request not accepted"),
+        (409, "Account already linked"),
+    ],
 )
 def test_refusal_pages(status: int, title: str) -> None:
     page = render_refusal_page(status)
@@ -232,8 +265,27 @@ def test_refusal_pages(status: int, title: str) -> None:
         assert "send your request again" in page
 
 
+@pytest.mark.parametrize(
+    "field",
+    ["user_id", "workspace_id", "display_name", "handle", "workspace_name", "who", "target"],
+)
+def test_pair_confirm_escapes_every_value(field: str) -> None:
+    page = pair(**{field: HOSTILE})
+    assert HOSTILE not in page and "<script" not in page
+    assert escape(HOSTILE) in page
+
+
+def test_pair_page_names_both_accounts_before_the_button() -> None:
+    page = pair()
+    button = page.index("Link these accounts")
+    for part in ("UALICE001", "TEXAMPLE1", "@acme-alice", "Confirm only if both accounts"):
+        assert page.index(part) < button, part
+    sign_in = pair(signed_in=False)
+    assert "Sign in with GitHub" in sign_in and "<form" not in sign_in
+
+
 def test_refusal_pages_cover_only_their_statuses() -> None:
-    assert set(REFUSALS) == {400, 401, 403}
+    assert set(REFUSALS) == {400, 401, 403, 409}
     with pytest.raises(KeyError):
         render_refusal_page(404)
 

@@ -61,7 +61,7 @@ test("Factory shows origins, the ask link, an answerable decision and the routin
   // Overview: the origin chips and the link to the ask on the waiting card.
   const cards = page.getByTestId("factory-card");
   await expect(cards.filter({ hasText: "#102" })).toContainText("CI", { timeout: 30_000 });
-  await expect(cards.filter({ hasText: "#101" }).first()).toContainText("labelled");
+  await expect(cards.filter({ hasText: "#101" }).first()).toContainText("labeled");
   const ask = page.getByTestId("factory-lane-needs-you").getByRole("link", { name: "open the ask on GitHub" });
   await expect(ask).toBeVisible();
   expect(await ask.getAttribute("href")).toMatch(new RegExp(`#issuecomment-${COMMENT_ID}$`));

@@ -1,8 +1,8 @@
 REVIEWER: plan-reviewer
 VERDICT: APPROVE
 NOTES:
-- Give widget_count a docstring, since the other helpers in widgets/stats.py each have one.
-- The AC2 check uses `-k empty`, which also selects any existing test with "empty" in its name; select `test_widget_count_empty` by name so the row proves only this criterion.
+- Add a docstring to `widget_count`, since the other helpers in `widgets/stats.py` each have one.
+- The plan assumes `items` holds only widgets, so `len(items)` is correct. If the list can contain other entries, the helper should count only widgets. The issue doesn't mention mixed lists, so this is a note, not a blocker.
 VERIFICATION:
-- AC1: sandbox python -m pytest tests/test_stats.py -k counts_items
-- AC2: sandbox python -m pytest tests/test_stats.py -k empty
+- AC1: sandbox `python -m pytest tests/test_stats.py -k counts_items`
+- AC2: sandbox `python -m pytest tests/test_stats.py -k empty`

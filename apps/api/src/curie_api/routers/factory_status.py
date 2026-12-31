@@ -31,6 +31,7 @@ from ..factory_card import CardInput, render_card
 from ..factory_notices import (
     cause_text,
     is_waiting_on_answers,
+    pull_request_outcome,
     question_round_outstanding,
     questions_asked_completion,
     retry_successor,
@@ -258,6 +259,7 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
             wait_at=latest_wait.reported_at if latest_wait else None,
             no_pull_request=terminal == "no_pull_request",
             pr_open=pr_open,
+            pr_outcome=await pull_request_outcome(session, request.id),
             next_owner=run_handoff.next_owner if run_handoff is not None else None,
             phase_view=phase_view(
                 row.declaration or {"phases": [], "loops": []},

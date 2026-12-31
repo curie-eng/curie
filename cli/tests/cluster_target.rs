@@ -161,6 +161,10 @@ fn cluster_cases() -> Vec<ClusterCase> {
             ],
         },
         ClusterCase {
+            name: "account-links",
+            args: &["account-links", "--dry-run"],
+        },
+        ClusterCase {
             name: "directory",
             args: &[
                 "directory",
@@ -410,7 +414,7 @@ fn coverage_inventory_names_every_cluster_verb() {
     let covered_names: BTreeSet<&str> = cluster_cases().iter().map(|case| case.name).collect();
 
     assert_eq!(covered_names, manifest_names);
-    assert_eq!(covered_names.len(), 46);
+    assert_eq!(covered_names.len(), 47);
 }
 
 #[test]

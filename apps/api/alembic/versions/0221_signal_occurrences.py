@@ -5,16 +5,16 @@ uniqueness fence and a logical-work index. Existing admission, scheduled
 receipt, observation and WorkItem tables are unchanged, so an older replica
 keeps serving while the new table is introduced.
 
-Revision ID: 0218
-Revises: 0217
+Revision ID: 0221
+Revises: 0220
 """
 
 from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0218"
-down_revision: str = "0217"
+revision: str = "0221"
+down_revision: str = "0220"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

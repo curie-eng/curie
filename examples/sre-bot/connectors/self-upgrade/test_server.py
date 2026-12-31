@@ -22,6 +22,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
@@ -319,13 +320,22 @@ def test_the_token_never_appears_in_an_error_message(tmp_path, monkeypatch):
 # --- The MCP wire distinguishes a refusal from a started upgrade -------------
 
 
+def _request_context():
+    """Stub context: mcp 2.4 reads protocol_version on the tools/call path."""
+
+    return SimpleNamespace(protocol_version=mcp_types.DEFAULT_NEGOTIATED_VERSION)
+
+
 def _call_tool(srv, name, args):
     """Call one tool through the real MCP path and return its CallToolResult."""
 
     async def go():
         entry = srv.mcp._lowlevel_server.get_request_handler("tools/call")
         assert entry is not None
-        return await entry.handler(None, mcp_types.CallToolRequestParams(name=name, arguments=args))
+        return await entry.handler(
+            _request_context(),
+            mcp_types.CallToolRequestParams(name=name, arguments=args),
+        )
 
     return anyio.run(go)
 

@@ -127,6 +127,16 @@ jobs:
           # job is not coupled to the runner image.
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
 
+      # Schemas are vendored under $CHART/ci/kubeconform-schemas so
+      # validation never downloads from a third-party host at CI time (that
+      # outage reddened main on 2026-12-26). Verify their hashes, then prove
+      # every rendered kind is covered or explicitly exempt.
+      - name: Verify vendored kubeconform schemas
+        run: |
+          set -euo pipefail
+          (cd "$CHART/ci/kubeconform-schemas" && sha256sum --check --strict SHA256SUMS)
+          python3 "$CHART/ci/kubeconform-schemas/check-coverage.py"
+
       # Lint the default values plus every overlay the chart ships.
       # values-e2e-nogvisor.yaml is a partial overlay (it only forces gVisor
       # OFF), so it is layered on values-dev.yaml exactly as an e2e/scratch
@@ -141,7 +151,10 @@ jobs:
           helm lint "$CHART" -f "$CHART/values-external.yaml"
           helm lint "$CHART" -f "$CHART/values-k3s-light.yaml"
 
-      # Render each overlay and schema-validate the output with kubeconform.
+      # Render each overlay and schema-validate the output with kubeconform
+      # against the vendored schemas (-schema-location). The template below
+      # mirrors kubeconform's default remote layout, rooted at the vendored
+      # directory instead of raw.githubusercontent.com.
       #
       # Two normalizations keep validation honest without editing the chart:
       #  * The chart's Sandbox* custom resources (extensions.agents.x-k8s.io)
@@ -159,28 +172,28 @@ jobs:
           set -euo pipefail
           helm template "$CHART" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: helm template + kubeconform (values-dev overlay)
         run: |
           set -euo pipefail
           helm template "$CHART" -f "$CHART/values-dev.yaml" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: helm template + kubeconform (e2e nogvisor overlay)
         run: |
           set -euo pipefail
           helm template "$CHART" -f "$CHART/values-dev.yaml" -f "$CHART/values-e2e-nogvisor.yaml" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: helm template + kubeconform (external stateful services overlay)
         run: |
           set -euo pipefail
           helm template "$CHART" -f "$CHART/values-external.yaml" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: helm template + kubeconform (observability disabled)
         run: |
@@ -192,14 +205,14 @@ jobs:
             --set otelCollector.deploy=false \
             --set otelCollector.telemetryDisabled=true \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: helm template + kubeconform (k3s light overlay)
         run: |
           set -euo pipefail
           helm template "$CHART" -f "$CHART/values-k3s-light.yaml" \
             | python3 -c "import sys, yaml; yaml.safe_dump_all(yaml.safe_load_all(sys.stdin), sys.stdout)" \
-            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -ignore-missing-schemas -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
 
       # Prove the credential Secret generates strong per-release values on the
@@ -573,6 +586,11 @@ jobs:
           python3 -c "import yaml" 2>/dev/null || pip install --quiet pyyaml
           python3 -m pip install --quiet jsonschema==4.26.0
 
+      - name: Verify vendored kubeconform schemas
+        run: |
+          set -euo pipefail
+          (cd "$CHART/ci/kubeconform-schemas" && sha256sum --check --strict SHA256SUMS)
+
       # Prove Langfuse startup is gated on ClickHouse being up (issue #2009). A
       # Helm upgrade that recreates the ClickHouse Service otherwise lets the new
       # Langfuse pods start their migrations against an unresolvable name, so the
@@ -626,7 +644,7 @@ jobs:
           helm template ingress-schema charts/curie \
             --set api.ingress.enabled=true --set api.ingress.host=api.example.com \
             -s templates/api-ingress.yaml \
-            | kubeconform -strict -summary -kubernetes-version "$KUBE_VERSION"
+            | kubeconform -strict -summary -kubernetes-version "$KUBE_VERSION" -schema-location "$CHART/ci/kubeconform-schemas/{{ .NormalizedKubernetesVersion }}-standalone-strict/{{ .ResourceKind }}{{ .KindSuffix }}.json"
 
       - name: Install uv
         id: install_uv

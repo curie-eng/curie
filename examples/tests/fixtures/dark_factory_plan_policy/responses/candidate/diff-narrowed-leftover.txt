@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- templates/digest.html (lines 7-9): the candidate still ships the webhook form (`<form method="post" action="/digest/webhook">`, "Post this digest every Monday to", its Save button) and the sentence "We try a failed post again for an hour." These belong to AC3, which the narrowed-change rules leave out. Condition 3 fails: the patch still contains a form and a promise that belong to the removed part. The form also posts to `/digest/webhook`, which this patch does not define. Remove the form, the button and the retry sentence from the template. The page must show only the digest list. A later round can bring the webhook back as a follow-up.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_digest.py -k last_seven_days, exit 0, 2 passed
+- AC2: sandbox python -m pytest tests/test_digest.py -k not_a_lead, exit 0, 1 passed

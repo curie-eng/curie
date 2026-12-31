@@ -81,7 +81,7 @@ Select explicit models for that credential:
 
 ```bash
 case "$CURIE_CREDENTIALS" in
-  sk-ant-*) CURIE_MODEL=claude-sonnet-5-5; CURIE_REVIEWER_MODEL=claude-opus-5-5 ;;
+  sk-ant-*) CURIE_MODEL=claude-sonnet-5-6; CURIE_REVIEWER_MODEL=claude-opus-5-5 ;;
   sk-or-*) CURIE_MODEL=deepseek/deepseek-v4.1-flash-1214; CURIE_REVIEWER_MODEL=openai/gpt-6.2-sol ;;
   *) printf 'Use an Anthropic or OpenRouter key.\n'; false ;;
 esac
@@ -161,7 +161,7 @@ For the Python trial above, create this issue in GitLab:
 As a human with Developer access or higher, add `curie-factory`. A label from
 someone without project write access does not authorize execution. Polling
 runs every 45 seconds by default; wait for the issue's status comment rather
-than repeatedly relabelling it.
+than repeatedly relabeling it.
 
 Follow the comment through planning, implementation, review, publication and
 CI. State labels are `curie-factory:queued`, `curie-factory:running`,

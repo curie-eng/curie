@@ -20,7 +20,7 @@ else here is the platform's creation-side wiring of decisions 1, 2 and 4:
    array (``verify_source_creation``). Both registration kinds share the
    two-way route lock and one owner per connector tool, and a ``cat2`` ticket's
    provenance is snapshotted on the row (``provenance_for``) for the resolve
-   owners' acknowledgement check.
+   owners' acknowledgment check.
 
 Every refusal here carries a stable code; the creation owners map it onto
 their own response envelope.
@@ -1002,7 +1002,7 @@ def provenance_for(
 ) -> dict[str, Any] | None:
     """The immutable source provenance a ``cat2`` row stores (ADR 0297), else None.
 
-    Both resolve owners compare an acknowledgement with ``source_revision``
+    Both resolve owners compare an acknowledgment with ``source_revision``
     here, never with the stored ticket text.
     """
 
@@ -1049,7 +1049,7 @@ def source_acknowledgement(
     revision: str | None,
     revision_sha256: str | None,
 ) -> dict[str, str] | None:
-    """The acknowledgement an approval stores, or a 403 ``source_ack_required``.
+    """The acknowledgment an approval stores, or a 403 ``source_ack_required``.
 
     ADR 0297: approving a flagged row needs the exact snapshotted revision,
     submitted as text (CLI and console) or as its SHA-256 (the Slack control,

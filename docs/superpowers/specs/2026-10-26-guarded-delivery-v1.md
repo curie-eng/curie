@@ -19,7 +19,7 @@ identity_delivery_window(facts, limits) -> DeliveryValidityWindow
 
 The generic types, exception and guarded append belong to `curie_api.delivery`. The pure T1 conversion belongs to `curie_api.identity.delivery_validity`, importing the generic window and public facts models. Generic delivery must not import HTTP identity schemas. Reuse the existing append script and permanent receipt argument rather than copying an enqueue implementation. No production call site supplies a guard in this slice.
 
-A guard is conditional write input, never an authorization token. Its caller must already have authenticated the sender, matched the immutable credential/configuration, applied any required lifecycle change with positive commit acknowledgement, and repeated original byte validation and current policy under the participating reader/writer boundary. This primitive does none of that. Its reservation must be the original attempt object fixed before acquisition and charging; possession does not prove a configured quota limit was observed successfully.
+A guard is conditional write input, never an authorization token. Its caller must already have authenticated the sender, matched the immutable credential/configuration, applied any required lifecycle change with positive commit acknowledgment, and repeated original byte validation and current policy under the participating reader/writer boundary. This primitive does none of that. Its reservation must be the original attempt object fixed before acquisition and charging; possession does not prove a configured quota limit was observed successfully.
 
 ## 2. Strict local validation
 

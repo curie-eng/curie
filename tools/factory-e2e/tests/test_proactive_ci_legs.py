@@ -2201,7 +2201,7 @@ def test_live_decisions_use_each_actor_surface_and_continue_once(
                 {
                     "bot_id": self.bot_id,
                     "text": (
-                        "Factory run item needs one call (D-feedfacev1): "
+                        "This run needs your decision (D-feedfacev1): "
                         f"allow this repair {scope}?"
                     ),
                 },
@@ -2335,7 +2335,7 @@ def test_live_slack_always_answers_over_github_and_settles_after_the_workers_res
 
         def read_slack(self, root):
             return [{"bot_id": self.bot_id, "text": (
-                "Factory run item needs one call (D-feedfacev1): "
+                "This run needs your decision (D-feedfacev1): "
                 "allow this repair at Autonomous?"
             )}]
 
@@ -4884,7 +4884,7 @@ def test_live_actor_finds_and_cleans_the_public_role_factory_root(monkeypatch):
     replies = [
         {"ts": "2.0", "bot_id": "fixture-bot", "text": f"Factory run {item}"},
         {"ts": "2.1", "bot_id": "fixture-bot", "text": (
-            f"Factory run {item} needs one call (D-b9d754aev1): "
+            "This run needs your decision (D-b9d754aev1): "
             "allow this repair at Autonomous?"
         )},
     ]

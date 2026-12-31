@@ -64,7 +64,9 @@ class ProviderRefused(Exception):
     pass
 
 
-async def verified_account(settings: Settings, config: Configuration, code: str) -> tuple[str, str]:
+async def verified_account(
+    settings: Settings, config: Configuration, code: str, *, code_verifier: str | None = None
+) -> tuple[str, str]:
     """Read only the account identity, then revoke before returning its proof."""
     verify: ssl.SSLContext | bool = True
     if settings.code_host_ca_bundle:
@@ -79,6 +81,7 @@ async def verified_account(settings: Settings, config: Configuration, code: str)
                     "client_secret": settings.factory_github_app_client_secret.get_secret_value(),
                     "code": code,
                     "redirect_uri": config.callback,
+                    **({"code_verifier": code_verifier} if code_verifier else {}),
                 },
             )
             response.raise_for_status()

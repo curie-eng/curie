@@ -46,6 +46,8 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import factory_run_support as tr
+import test_factory_question_slack as slack_answers
+import test_factory_slack_restart as slack_restart
 import test_github_answer_intake as intake
 from curie_api import factory_questions
 from curie_api.factory_comment_text import marker_for
@@ -106,7 +108,7 @@ from apps.api.tests.test_factory_slack_runtime import stack as stack
 NEEDS_HUMAN = "curie-factory:needs-human"
 PR_OPEN = "curie-factory:pr-open"
 RUNNING = "curie-factory:running"
-ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+ASKS_FOR_ANSWER = "Questions asked (round 1 of 3). Please answer in a plain comment on this ticket."
 QUESTION_ENDING = {"status": "completed", "terminal_cause": "questions_asked"}
 
 # The settlement hooks #5785 added to the lifecycle. A replica built before
@@ -1028,6 +1030,43 @@ def test_a_plain_answer_after_an_older_finish_is_the_one_continuation(
     assert _request(answer)["status"] == "running"
 
 
+def test_a_restart_from_slack_beside_an_older_finish_leaves_the_question(
+    world: intake.World,
+) -> None:
+    """An older replica settled the asker ``failed`` and left the row
+    ``outstanding``. Before the roll ends, someone asks in the run's Slack thread
+    to restart it. A new replica reads the row and refuses, so no fresh run
+    replaces the question. After the roll the asker ends with the question, the
+    same words are still refused, and a plain answer is its one continuation."""
+
+    number = 1233
+    job = intake._running(world, number)
+    assert _ask(job).status_code == 200
+    thread = slack_answers._map(world, job, number)
+    writer = thread.person(intake.WRITER)
+    with _older_replica():
+        tr._finish(job, "failed", "no_pull_request")
+    assert _request(job.request_id) == {"status": "failed", "terminal_cause": "no_pull_request"}
+    assert _round_row(job.work_item_id)["state"] == "outstanding"  # type: ignore[index]
+
+    def restart() -> None:
+        (reply,) = thread.deliver(thread.data(slack_restart._message(thread, writer)))
+        slack_restart._refused(reply, "waiting_for_answer")
+        assert _after_asker(job) == []
+
+    restart()
+    _after_the_roll()
+    assert _request(job.request_id) == QUESTION_ENDING
+    assert _round_row(job.work_item_id)["state"] == "outstanding"  # type: ignore[index]
+    restart()
+
+    comment = world.github.add_comment(number, intake.ANSWER, user=intake.WRITER)
+    result = intake._deliver(world, "webhook", comment, number)
+    assert result is not None and result["status"] == "factory_admitted", result
+    _after_the_roll()
+    assert _after_asker(job) == [(intake._answer_id(job, comment), "waiting")]
+
+
 def test_the_request_view_beside_an_older_replica_reports_only_a_posted_round(
     admitted: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1183,6 +1222,36 @@ _EXPECTED_USES = {
         "WORK_ITEM_CANCELLED",
         "admit_answer",
     },
+    # An answer given in the run's Slack thread (ADR 0304). It writes the round
+    # state only through the answer core, as the webhook does; a round an older
+    # replica left behind is not outstanding for it either, so the mention
+    # steers, as on an older replica. It adds a second receipt keyed by the Slack
+    # message, which no older replica reads.
+    "curie_api/factory_question_slack.py": {
+        "ADMITTED",
+        "AnswerFacts",
+        "AnswerNotAdmitted",
+        "COALESCED",
+        "FactoryAnswerReceipt",
+        "FactoryQuestionRound",
+        "QUESTION_POSTING",
+        "QUEUED_FOLLOW_UP",
+        "RENDERED_MAX_CHARS",
+        "ROUND_LIMIT",
+        "TRACKER_WRITE_SECONDS",
+        "admit_answer",
+        "takes_answer",
+    },
+    # A restart asked for in the run's Slack thread. It reads the row state only and
+    # writes nothing: a round that still waits for an answer refuses the restart,
+    # also when an older replica settled the asker. Proved in
+    # test_a_restart_from_slack_beside_an_older_finish_leaves_the_question.
+    "curie_api/factory_slack_restart.py": {
+        "FactoryQuestionRound",
+        "OUTSTANDING",
+        "QUESTIONS_ASKED",
+        "WORK_ITEM_CANCELLED",
+    },
     "curie_api/routers/work_item_issue.py": {
         "ALREADY_ASKED",
         "ALREADY_PUBLISHED",
@@ -1200,6 +1269,15 @@ _EXPECTED_USES = {
         "begin_round",
         "input_valid",
         "post_and_record",
+    },
+    # The questions a public thread shows (ADR 0323). It reads the row
+    # and writes nothing. A row an older cancellation left is covered in
+    # test_factory_public_questions.py, as "canceled by an earlier release".
+    "curie_api/factory_slack_public.py": {
+        "FactoryQuestionRound",
+        "OUTSTANDING",
+        "asked_questions",
+        "marker_for",
     },
     # The internal request view reports whether this request's round is
     # posted (#5785). It reads the row state only and writes nothing; proved

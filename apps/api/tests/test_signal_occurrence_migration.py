@@ -1,4 +1,4 @@
-"""Migration 0218 and durable normalized signal occurrences (ADR 0312, #6380)."""
+"""Migration 0221 and durable normalized signal occurrences (ADR 0312, #6380)."""
 
 from __future__ import annotations
 
@@ -28,8 +28,8 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-BELOW = "0217"
-REVISION = "0218"
+BELOW = "0220"
+REVISION = "0221"
 
 EXPECTED_COLUMNS = {
     "id",
@@ -83,7 +83,7 @@ def _insert_event(
     )
 
 
-def test_0218_adds_the_occurrence_table_with_the_event_uniqueness_fence(
+def test_0221_adds_the_occurrence_table_with_the_event_uniqueness_fence(
     isolated_migration_db: IsolatedMigrationDb,
 ) -> None:
     isolated_migration_db.at(BELOW)

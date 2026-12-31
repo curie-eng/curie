@@ -20,7 +20,7 @@ from typing import NoReturn, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from redis.exceptions import RedisError
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from curie_api.crud import publication_queries as crud_publication_queries
 from curie_api.factory_rediscovery import REFUSING, publishing_code_host, rediscover
@@ -35,10 +35,16 @@ from curie_api.forges.types import (
     PullRequestState,
     RepositoryRef,
 )
+from curie_api.publication_code_links import (
+    convert_code_references,
+    repository_web_address,
+)
+from curie_api.publication_precheck_token import metadata_digest
 from curie_api.publication_pulls import (
     PullRequestContract,
     PullRequestRefused,
     adopt_or_open,
+    refresh_text,
     update_metadata,
 )
 from curie_api.publication_verification import (
@@ -53,6 +59,7 @@ from curie_api.schemas.publications import (
     PublicationPullRequestOut,
     PublicationRevisionOut,
     PublicationRevisionVerify,
+    PublicationTextRefresh,
 )
 
 from ..auth import require_internal_worker_token
@@ -124,6 +131,73 @@ def _out(pull: PullRequest) -> PublicationPullRequestOut:
         head_ref=pull.head_ref,
         updated_at=pull.updated_at,
     )
+
+
+def _linked_body(*, repository_kind: str, repo_full_name: str, body: str, commit: str) -> str:
+    """The publication text with its code references linked to ``commit``.
+
+    Every call site uses the lineage's stored repository spelling so the text
+    compared with GitHub and the text sent to it are built from the same base.
+    """
+
+    return convert_code_references(
+        body,
+        repository_url=repository_web_address(
+            repository_kind=repository_kind,
+            github_html_base=get_settings().github_html_base,
+            repo_full_name=repo_full_name,
+        ),
+        commit=commit,
+    )
+
+
+async def _remember_published_text(
+    session: SessionDep,
+    lineage: ThreadPublicationLineage,
+    *,
+    expected_version: int,
+    expected_title_sha256: str | None,
+    expected_body_sha256: str | None,
+    title_sha256: str | None,
+    body_sha256: str | None,
+) -> None:
+    """Compare-and-set the title and body digests the code host last confirmed.
+
+    The compare-and-set fences a delayed forge answer against a newer lineage
+    baseline: it never bumps ``version`` or ``updated_at``.
+    """
+
+    if (expected_title_sha256, expected_body_sha256) == (title_sha256, body_sha256):
+        return
+    lineage_id = lineage.id
+    changed = await session.execute(
+        update(ThreadPublicationLineage)
+        .where(
+            ThreadPublicationLineage.id == lineage_id,
+            ThreadPublicationLineage.status == "open",
+            ThreadPublicationLineage.version == expected_version,
+            ThreadPublicationLineage.published_title_sha256.is_not_distinct_from(
+                expected_title_sha256
+            ),
+            ThreadPublicationLineage.published_body_sha256.is_not_distinct_from(
+                expected_body_sha256
+            ),
+        )
+        .values(
+            published_title_sha256=title_sha256,
+            published_body_sha256=body_sha256,
+            updated_at=ThreadPublicationLineage.updated_at,
+        )
+        .returning(ThreadPublicationLineage.id)
+    )
+    if changed.scalar_one_or_none() is None:
+        await session.rollback()
+        logger.warning(
+            "Publication text digest write skipped lineage_id=%s reason=lineage_changed",
+            lineage_id,
+        )
+        return
+    await session.commit()
 
 
 @router.get("/{publication_id}/pull-request", response_model=PublicationPullRequestOut)
@@ -351,6 +425,9 @@ async def recover_publication_pull_request(
         _refuse("not_approved", "the publication is not approved for a pull request")
     if lineage.status != "open":
         _refuse("lineage_terminal", "the pull request for this thread is merged or closed")
+    expected_version = lineage.version
+    expected_title_sha256 = lineage.published_title_sha256
+    expected_body_sha256 = lineage.published_body_sha256
     code_host, repository = await _code_host(request, session, lineage)
     try:
         base_branch = await publication_base_ref(session, code_host, publication, repository)
@@ -374,7 +451,12 @@ async def recover_publication_pull_request(
             branch=lineage.branch,
             base=base_branch,
             title=publication.title,
-            body=publication.body,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=data.expected_head_sha,
+            ),
             draft=publication.open_as_draft,
         )
         pull = await adopt_or_open(
@@ -392,6 +474,15 @@ async def recover_publication_pull_request(
     if pull is None:
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
     await _apply_publication_labels(request, publication, code_host, repository, pull)
+    await _remember_published_text(
+        session,
+        lineage,
+        expected_version=expected_version,
+        expected_title_sha256=expected_title_sha256,
+        expected_body_sha256=expected_body_sha256,
+        title_sha256=metadata_digest(pull.title),
+        body_sha256=metadata_digest(pull.body),
+    )
     return _out(pull)
 
 
@@ -432,6 +523,9 @@ async def update_publication_pull_request_metadata(
     assert lineage.pr_number is not None
     assert publication.observed_title_sha256 is not None
     assert publication.observed_body_sha256 is not None
+    expected_version = lineage.version
+    expected_title_sha256 = lineage.published_title_sha256
+    expected_body_sha256 = lineage.published_body_sha256
     code_host, repository = await _code_host(request, session, lineage)
     try:
         resolved = await resolve_stored(code_host, repository)
@@ -439,7 +533,12 @@ async def update_publication_pull_request_metadata(
             branch=lineage.branch,
             base=await publication_base_ref(session, code_host, publication, resolved),
             title=publication.title,
-            body=publication.body,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=publication.base_sha,
+            ),
             draft=publication.open_as_draft,
         )
         pull = await update_metadata(
@@ -454,4 +553,86 @@ async def update_publication_pull_request_metadata(
         _refuse(refused.code, refused.message)
     except ForgeError as exc:
         raise forge_failure(exc) from None
+    if pull.state is PullRequestState.OPEN:
+        try:
+            await _remember_published_text(
+                session,
+                lineage,
+                expected_version=expected_version,
+                expected_title_sha256=expected_title_sha256,
+                expected_body_sha256=expected_body_sha256,
+                title_sha256=metadata_digest(pull.title),
+                body_sha256=metadata_digest(pull.body),
+            )
+        except Exception as exc:  # noqa: BLE001 - the confirmed edit must still be returned
+            logger.warning(
+                "Publication text digest write failed publication_id=%s reason=%s",
+                publication.id,
+                str(exc) or type(exc).__name__,
+            )
     return _out(pull)
+
+
+@router.post("/{publication_id}/pull-request/text", response_model=PublicationPullRequestOut)
+async def refresh_publication_pull_request_text(
+    publication_id: uuid.UUID,
+    data: PublicationTextRefresh,
+    request: Request,
+    session: SessionDep,
+    response: Response,
+) -> PublicationPullRequestOut:
+    """Replace the stored pull request's text with the publication's new text.
+
+    The worker calls this after pushing a later commit, before it records the
+    publication as published. Only an active publication with a patch, on an
+    open lineage that already has a stored pull request, is accepted.
+    """
+
+    response.headers["Cache-Control"] = "no-store"
+    publication, lineage = await _stored(session, publication_id)
+    if publication.status not in _ACTIVE:
+        _refuse("not_approved", "the publication is not approved for a pull request")
+    if lineage.status != "open":
+        _refuse("lineage_terminal", "the pull request for this thread is merged or closed")
+    if publication.publication_mode == "base_conflict_merge" or not publication.patch_bytes:
+        _refuse("not_patch_publication", "the publication has no patch to refresh text for")
+    if lineage.pr_number is None:
+        _refuse("pull_request_absent", "the lineage has no stored pull request")
+    expected_version = lineage.version
+    expected_title_sha256 = lineage.published_title_sha256
+    expected_body_sha256 = lineage.published_body_sha256
+    code_host, repository = await _code_host(request, session, lineage)
+    try:
+        resolved = await resolve_stored(code_host, repository)
+        contract = PullRequestContract(
+            branch=lineage.branch,
+            base=await publication_base_ref(session, code_host, publication, resolved),
+            title=publication.title,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=data.expected_head_sha,
+            ),
+            draft=publication.open_as_draft,
+        )
+        refreshed = await refresh_text(
+            code_host,
+            PullRequestRef(resolved, str(lineage.pr_number)),
+            contract,
+            expected_head_sha=data.expected_head_sha,
+            published_title_sha256=lineage.published_title_sha256,
+            published_body_sha256=lineage.published_body_sha256,
+        )
+    except ForgeError as exc:
+        raise forge_failure(exc) from None
+    await _remember_published_text(
+        session,
+        lineage,
+        expected_version=expected_version,
+        expected_title_sha256=expected_title_sha256,
+        expected_body_sha256=expected_body_sha256,
+        title_sha256=refreshed.published_title_sha256,
+        body_sha256=refreshed.published_body_sha256,
+    )
+    return _out(refreshed.pull)

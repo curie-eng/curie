@@ -605,7 +605,7 @@ async def _prepare_boot_thread_set(
         ceiling = max(0.0, deadline_epoch - clock.time.time()) + (
             constants._THREAD_SET_PREPARE_GRACE_S
         )
-        return await asyncio.wait_for(
+        prepared: PreparedThreadSet = await asyncio.wait_for(
             asyncio.to_thread(
                 lane.prepare_thread_set,
                 thread_key=thread_key,
@@ -620,6 +620,7 @@ async def _prepare_boot_thread_set(
             ),
             timeout=ceiling,
         )
+        return prepared
     except Exception as exc:  # noqa: BLE001 - an earlier file never fails the boot
         reason = "deadline" if isinstance(exc, TimeoutError) else "fetch_failed"
         logger.warning(
@@ -692,7 +693,7 @@ async def _discard_unclaimed_thread_set(
 ) -> None:
     """Discard a text boot's thread set whose claim raised, if nothing took it.
 
-    Only when the route afterwards is still what it was before the claim (none,
+    Only when the route afterward is still what it was before the claim (none,
     or the handle a failed handoff was replacing): then no new sandbox can be
     redeeming these capabilities. Any other answer, including a lookup that
     fails, leaves the bytes to the retention sweep rather than risk removing

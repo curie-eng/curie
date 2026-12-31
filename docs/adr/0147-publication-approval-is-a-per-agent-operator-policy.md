@@ -4,6 +4,11 @@ Date: 2026-09-10
 
 Status: Accepted
 
+**Partially amended by [ADR 0321](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)**
+(back link added under [ADR 0045](0045-the-status-line-is-the-mutable-part-of-an-immutable-adr.md)):
+a publication can ask for a draft itself; `publication_draft` is no longer the
+only way to open one. Every other guardrail is unchanged.
+
 Proposed as part of the dark-factory decision set, discussed in
 [discussion #2551](https://github.com/curie-eng/curie/discussions/2551).
 

@@ -1946,7 +1946,7 @@ class StreamConsumer:
                 if not await self._entry_may_transfer(entry_id, fields):
                     continue
                 # Eligibility can involve several authority reads. Refresh the
-                # PEL snapshot afterwards so a slow verifier cannot use stale
+                # PEL snapshot afterward so a slow verifier cannot use stale
                 # delivery count or idle to overrun the retry cap or win a
                 # compare-and-claim after another owner already transferred it.
                 try:

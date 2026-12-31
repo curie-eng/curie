@@ -16,7 +16,7 @@ model; it is not a promise that every bundle implements every behavior.
 
 | Behavior | Concrete example and boundary |
 | --- | --- |
-| Receive delegated work | A labelled issue from a supported tracker starts a software development run; a workspace message starts an SRE investigation. Intake must be configured. |
+| Receive delegated work | A labeled issue from a supported tracker starts a software development run; a workspace message starts an SRE investigation. Intake must be configured. |
 | Inspect and clarify | The co-worker reads the issue and criteria. Ambiguous work can end with stated questions rather than a pull request. |
 | Show progress and a result | The co-worker reports execution phases and returns a PR or a failure reason. Bundle and channel behavior determine the available response surface. |
 | Use appropriate context | Memory can supply scoped records and facts. Writes depend on agent configuration and tools; memory is not automatic synthesis of every conversation. |

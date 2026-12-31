@@ -243,7 +243,7 @@ def _run_state(run: Mapping[str, Any]) -> CheckState:
         return CheckState.CANCELLED
     if conclusion in {"failure", "timed_out", "action_required", "startup_failure"}:
         return CheckState.FAILURE
-    # ``stale`` and anything unrecognised wait for a fresh conclusion.
+    # ``stale`` and anything unrecognized wait for a fresh conclusion.
     return CheckState.PENDING
 
 

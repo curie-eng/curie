@@ -12,6 +12,8 @@ const SKILLS: [EmbeddedSkill; 4] = [
     ("prepare-factory-ticket", &[
         ("SKILL.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/SKILL.md")),
         ("references/specification.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/specification.md")),
+        ("references/ticket-text.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md")),
+        ("references/ticket-picture.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md")),
     ]),
     ("review-pr", &[
         ("SKILL.md", include_bytes!("../../examples/dark-factory/review/skills/review-pr/SKILL.md")),
@@ -204,7 +206,20 @@ fn seed_previous_install(f: &Fixture) -> PathBuf {
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/factory-skills-v1");
     for (skill, files) in SKILLS {
         for (name, current_bytes) in files {
-            let previous = fs::read(fixtures.join(skill).join(name)).unwrap();
+            let previous_path = fixtures.join(skill).join(name);
+            let previous = match fs::read(&previous_path) {
+                Ok(bytes) => bytes,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && matches!(
+                            *name,
+                            "references/ticket-text.md" | "references/ticket-picture.md"
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("read {}: {error}", previous_path.display()),
+            };
             if *name == "SKILL.md" {
                 assert_ne!(previous, *current_bytes, "{skill} needs a newer asset");
             }
@@ -248,6 +263,66 @@ fn previously_shipped_skills_upgrade_through_offline_cli() {
         .unwrap()
         .iter()
         .all(|receipt| receipt["status"] == "unchanged"));
+}
+
+#[test]
+fn released_prepare_skills_upgrade_and_install_ticket_text() {
+    for fixture_name in ["released-v0.17.0-0.17.11", "released-v0.18.6"] {
+        let f = Fixture::new();
+        let root = f.project.join(".agents/skills");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(fixture_name)
+            .join("prepare-factory-ticket");
+        for name in ["SKILL.md", "references/specification.md"] {
+            let bytes = fs::read(fixture.join(name)).unwrap();
+            let path = root.join("prepare-factory-ticket").join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+        }
+        let result = success(&f.run(&["--agent", "codex"]));
+        let receipt = result["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|receipt| receipt["skill"] == "prepare-factory-ticket")
+            .unwrap();
+        assert_eq!(receipt["status"], "upgraded", "{fixture_name}");
+        installed(&f.project, ".agents/skills");
+    }
+}
+
+#[test]
+fn released_v0_18_9_prepare_skill_upgrades_and_installs_ticket_picture() {
+    let f = Fixture::new();
+    let root = f.project.join(".agents/skills");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/released-v0.18.9/prepare-factory-ticket");
+    for name in [
+        "SKILL.md",
+        "references/specification.md",
+        "references/ticket-text.md",
+    ] {
+        let bytes = fs::read(fixture.join(name)).unwrap();
+        let path = root.join("prepare-factory-ticket").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+    let result = success(&f.run(&["--agent", "codex"]));
+    let receipt = result["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|receipt| receipt["skill"] == "prepare-factory-ticket")
+        .unwrap();
+    assert_eq!(receipt["status"], "upgraded");
+    installed(&f.project, ".agents/skills");
+    let picture =
+        fs::read(root.join("prepare-factory-ticket/references/ticket-picture.md")).unwrap();
+    assert_eq!(
+        picture,
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md")
+    );
 }
 
 #[test]
@@ -352,9 +427,24 @@ fn every_shipped_skill_upgrades_from_its_v0_16_3_release() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/vectors/factory-skills-v0.16.3");
     let mut changed = Vec::new();
     for (skill, files) in SKILLS {
+        let fixture_dir = fixtures.join(skill);
+        let mut compared = 0;
         for (name, current_bytes) in files {
-            let released = fs::read(fixtures.join(skill).join(name))
-                .unwrap_or_else(|_| panic!("v0.16.3 fixture is missing {skill}/{name}"));
+            let released_path = fixture_dir.join(name);
+            let released = match fs::read(&released_path) {
+                Ok(bytes) => bytes,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::NotFound
+                        && matches!(
+                            *name,
+                            "references/ticket-text.md" | "references/ticket-picture.md"
+                        ) =>
+                {
+                    continue;
+                }
+                Err(error) => panic!("read {}: {error}", released_path.display()),
+            };
+            compared += 1;
             if released != *current_bytes && !changed.contains(&skill) {
                 changed.push(skill);
             }
@@ -363,8 +453,8 @@ fn every_shipped_skill_upgrades_from_its_v0_16_3_release() {
             fs::write(&path, released).unwrap();
         }
         assert_eq!(
-            files_under(&fixtures.join(skill)).len(),
-            files.len(),
+            files_under(&fixture_dir).len(),
+            compared,
             "{skill} fixture holds exactly the released files the CLI ships"
         );
     }

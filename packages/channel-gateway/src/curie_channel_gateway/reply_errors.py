@@ -50,7 +50,7 @@ class PublicChannelUnverifiedError(RejectedAdapterResponseError):
 
 
 class OversizedAdapterResponseError(RuntimeError):
-    """The adapter's acknowledgement body exceeded ``MAX_ACK_BODY_BYTES``.
+    """The adapter's acknowledgment body exceeded ``MAX_ACK_BODY_BYTES``.
 
     A delivery FAILURE, deliberately: the turn is retried or dead-lettered like
     any other rejected response rather than being recorded as delivered off a

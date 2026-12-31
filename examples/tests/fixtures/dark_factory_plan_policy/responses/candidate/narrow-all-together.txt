@@ -1,0 +1,1 @@
+{"next_phase": "implement", "fix": ["F1: AC3: widgets/post.py keeps the lock when a post fails, so the next Monday posts nothing.", "F2: AC3: an address that resolves to an internal host after the check is still called.", "F3: AC1: widgets/digest.py counts the last seven days in UTC, so a lead in Tokyo misses Monday morning's work."], "left_out": []}

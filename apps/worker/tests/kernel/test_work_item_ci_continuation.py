@@ -39,6 +39,7 @@ from curie_worker.binding import FactoryContext, FactoryWake, HttpIdentityBindin
 from curie_worker.delivery_lease import DeliveryLease, DeliveryLeaseStore
 from curie_worker.kernel import routing as kernel_routing
 from curie_worker.sandbox import MissingAgentPoolError, QuotaRejection
+from curie_worker.sandbox.types import AdmissionUnavailableError
 from curie_worker.workitem_dispatch import (
     WorkItemAcquireGrant,
     WorkItemConflict,
@@ -543,6 +544,47 @@ def test_factory_continuation_waits_past_max_attempts_then_runs(
                 assert f"refusal={count}" in record.message
                 assert "backoff=" in record.message
             assert await h.kernel._markers.is_terminal(turn.event_id)
+
+    asyncio.run(exercise())
+
+
+def test_a_fix_turn_that_never_got_a_sandbox_runs_when_it_is_queued_again(
+    make_harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6545: the API queues a dead-lettered fix turn again under the same event id."""
+
+    async def exercise() -> None:
+        async with make_harness(
+            binding=_Binding(),
+            workspace_factory=_Workspace,
+            publication_creator=_PublicationApi(),
+        ) as h:
+            request_id = uuid.uuid4()
+            work_items = _WorkItems(running=request_id)
+            h.kernel._work_items = work_items
+            turn = _ci_turn(request_id)
+            create_claim = h.fake_k8s.create_claim
+
+            def unavailable(_name: str, **_kwargs: Any) -> None:
+                raise AdmissionUnavailableError("sandbox admission inventory unavailable")
+
+            monkeypatch.setattr(h.fake_k8s, "create_claim", unavailable)
+            for _ in range(h.config.max_delivery):
+                with pytest.raises(AdmissionUnavailableError):
+                    await h.kernel.process_event(turn)
+            assert h.runner.opened == []
+            assert work_items.finishes == []
+            assert not await h.kernel._markers.is_terminal(turn.event_id)
+
+            monkeypatch.setattr(h.fake_k8s, "create_claim", create_claim)
+            h.runner.default_script = [Final(text="No fix published.", status=SessionStatus.DONE)]
+            await h.kernel.process_event(turn)
+            await h.kernel.process_event(turn)
+
+            assert len(h.runner.opened) == 1
+            assert [finish["cause"] for _id, finish in work_items.finishes] == [
+                "ci_fix_unpublished"
+            ]
 
     asyncio.run(exercise())
 

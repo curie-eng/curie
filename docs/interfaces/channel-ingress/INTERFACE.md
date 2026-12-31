@@ -276,7 +276,7 @@ tests assert the two sets equal in both directions.
 | `DropReason` | Documented rationale |
 |---|---|
 | `MALFORMED_ENVELOPE` | The delivery omits a field the turn is minted from -- the event id on an event, the channel, the thread key, or the interaction identity on a click -- and refusing it before the idempotency claim beats raising after it, because Bolt has already acked and would swallow the exception while the claim survived for work that never happened. |
-| `UNSUBSCRIBED_LANE` | The delivered envelope is outside the adapter's declared subscription surface — `apps/dispatcher/slack-app-manifest.yaml` subscribes to `app_mention` and `message.im` only, so a message event on any other channel type cannot legitimately arrive, and refusing it is envelope validation rather than a relevance judgement. |
+| `UNSUBSCRIBED_LANE` | The delivered envelope is outside the adapter's declared subscription surface — `apps/dispatcher/slack-app-manifest.yaml` subscribes to `app_mention` and `message.im` only, so a message event on any other channel type cannot legitimately arrive, and refusing it is envelope validation rather than a relevance judgment. |
 | `TEST_ACTION_REFUSED` | A bot-authored mention begins with `[test action]` after the target mention is stripped, but the installation is not enabled, the driver/channel is not listed, or the per-thread budget is exhausted. Refused after the caller check, with a fixed thread reply and no routing (ADR 0202). |
 | `BOT_AUTHORED_THREAD_REPLY` | Loop guard across installations: Curie's own replies and placeholders are always threaded, so admitting a bot-authored mention that carries a thread timestamp would let two Curie installations in one workspace mention-loop each other indefinitely, which Bolt's self filter cannot stop because the two bot identities differ. An exact operator-trusted sender/channel pair may bypass this refusal; self-event suppression remains mandatory. |
 | `NON_CONTENT_SUBTYPE` | The subtype marks something other than new user content: an edit, a delete, a tombstone, a body redacted by Enterprise Key Management, or an assistant thread-start marker. |
@@ -326,7 +326,7 @@ absent — it is *handled* by the dedicated approval listener, not dropped.
   subscribes to exactly `app_mention` and `message.im`
   (`apps/dispatcher/slack-app-manifest.yaml`), so refusing another lane is the adapter
   asserting that the delivered envelope matches its declared subscription — the same family
-  as refusing a payload with no event id, not a judgement that channel chatter is
+  as refusing a payload with no event id, not a judgment that channel chatter is
   uninteresting. It also could not move downstream even if we wanted it to: `QueuedTurn`
   carries no Slack lane and no subtype, and `BindingResolver.resolve` receives only the
   `(kind, channel)` pair, so the routing seam has no field on which to tell a mention from
@@ -340,7 +340,7 @@ absent — it is *handled* by the dedicated approval listener, not dropped.
   real user content. The open default is bounded by the manifest: with only `app_mention`
   and `message.im` subscribed, channel-lane noise (joins, leaves, topic and purpose
   changes, pins) cannot reach these lanes in production, so the denylist stays small rather
-  than becoming a speculative catalogue of every subtype Slack documents.
+  than becoming a speculative catalog of every subtype Slack documents.
 - **Marked test actions have a separate installation boundary (ADR 0202 decisions 2–3).**
   A bot-authored mention beginning with `[test action]` after stripping the target's
   mention bypasses the ordinary threaded-bot filter so the caller list can be checked
@@ -447,14 +447,14 @@ canonical ids under Enterprise Grid cannot be confirmed from these payloads.
 
 **Evidence.** A capture on 2026-10-05 of real Socket Mode deliveries to an app in an
 ordinary, non-Grid workspace recorded `app_mention`, `block_actions` and
-`view_submission`; a direct message was not captured. The anonymised records are
+`view_submission`; a direct message was not captured. The anonymized records are
 `apps/api/tests/fixtures/slack_identity_capture.json` (ADR 0201, decision 3: placeholder
 ids, field presence and equalities kept, no text, names or tokens). In the capture
 `event.team`, the envelope `team_id`, `user.team_id` and `team.id` were all the app's own
 workspace, which is why `event.team` is accepted only in a context that establishes the
 sender's team by itself. The same workspace's bot-token `auth.test`, observed on
 2026-10-07, omitted `enterprise_id` and carried `is_enterprise_install: false`; its
-anonymised keys are `apps/api/tests/fixtures/slack_auth_test_capture.json`, the basis of
+anonymized keys are `apps/api/tests/fixtures/slack_auth_test_capture.json`, the basis of
 the absent-or-null rule above.
 
 **Refusal reasons** (Slack mapping, decision 7 step 4):

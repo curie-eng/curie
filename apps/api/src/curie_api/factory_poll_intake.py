@@ -930,9 +930,9 @@ async def _cancel_stale(
     defer: set[int] | None = None,
     only: set[int] | None = None,
 ) -> set[int]:
-    """Cancel each watched WorkItem whose issue a person closed or unlabelled.
+    """Cancel each watched WorkItem whose issue a person closed or unlabeled.
 
-    An issue in ``defer`` found closed or unlabelled is left for a later call
+    An issue in ``defer`` found closed or unlabeled is left for a later call
     and returned; ``only`` limits the pass to those issues. Its ETag is never
     kept, so the later call reads it in full.
     """

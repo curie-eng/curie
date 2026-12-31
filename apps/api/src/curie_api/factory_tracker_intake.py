@@ -19,7 +19,7 @@ binding scope's WorkItems not cancelled, which the adapter re-reads for a
 cancellation, and ``answering``, those of them whose question row is
 ``posting``, ``outstanding`` or ``answered``. On an answering issue the adapter
 turns every new comment by a person into an ``ANSWER`` notice, mention or not.
-The notice passes ``verify_current`` (the issue is still labelled and open and
+The notice passes ``verify_current`` (the issue is still labeled and open and
 the comment stands) and the binding's start authority read now, then goes to
 `factory_questions.admit_answer` with the comment's tracker id and creation
 time, which owns the fence, the coalescing, the follow-up and the receipt. The
@@ -74,7 +74,7 @@ comment, the cursor stays, and every other issue in the page is still applied.
 The next poll replays the page, and an already applied notice replays under
 its request id. A refused admission is not held: every
 ``factory_reconcile_interval_s`` a sweep re-reads the latest label add of every
-labelled issue and applies it again under the original event's request id, so
+labeled issue and applies it again under the original event's request id, so
 a repaired ticket admits and an admitted one replays.
 
 The pass holds ``pg_try_advisory_lock(3745, 197)`` on one connection, so only
@@ -591,7 +591,7 @@ async def _sweep_label(
     label: str,
     held: set[TrackerIssueRef],
 ) -> None:
-    """Apply the latest label add of every labelled issue again (plan D2).
+    """Apply the latest label add of every labeled issue again (plan D2).
 
     No cursor is read or written. An admitted issue replays under its request
     id; a refused one is judged again on its current ticket. An issue in

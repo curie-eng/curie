@@ -52,7 +52,7 @@ connector consists of. Three methods:
 
 - `list_owned(namespace, owner) -> list[dict[str, Any]]`
   (`apps/worker/src/curie_worker/connector_apply.py::ConnectorClient.list_owned`)
-  — every connector object labelled for this owner. Each returned object **must**
+  — every connector object labeled for this owner. Each returned object **must**
   carry `kind` and `metadata.name`, because ownership and every prune decision is
   keyed on that pair by `identity`
   (`apps/worker/src/curie_worker/connector_reconcile.py::identity`).
@@ -102,7 +102,7 @@ from source (`build`, ADR-0113, a `ConnectorBuild`
 a bundle-relative `context`, its `dockerfile` and the `platforms` to build), or
 remote (`url`) — and unlike the rest of
 that package it forbids unknown keys: `connectors.yaml` is Curie's own file with
-no external producer, so an unrecognised key is a typo rather than a Claude Code
+no external producer, so an unrecognized key is a typo rather than a Claude Code
 extension to tolerate. Credentials are declared by **name** in three holder
 shapes — resolved by Curie, referenced out of band via `SecretRef`
 (`packages/plugin-format/src/plugin_format/connectors.py::SecretRef`), or carried
@@ -604,7 +604,7 @@ Deployment shape for capability probes to become eligible.
   second implementation. Of the two cluster appliers, the CLI applies the same
   rendered objects on the `cluster deploy`
   path (`cli/src/connectors.rs`) with a plain client-side `kubectl apply`, prunes
-  in one bulk labelled delete, mints and deletes the owned Secret, stamps the pod
+  in one bulk labeled delete, mints and deletes the owned Secret, stamps the pod
   template's `curie.dev/connector-secret-digest` rollout annotation
   (`CONNECTOR_SECRET_DIGEST`), and stamps no drift hash; the reconciler neither
   renders nor stamps that annotation and only tolerates it, because its

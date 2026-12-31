@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: APPROVE
+NOTES:
+- The new check reads `request.length`, which the server counted while receiving the body into a temporary file. Receiving is not the hang, so the 413 refusal is correct, and the body is never read into memory for an over-limit upload. A chunked request without a length would skip the check, but I found nothing in the case showing that such uploads occur, so this is only a note.
+- No test covers the boundary: an upload of exactly 50 MB should be accepted, since the comparison is `>`. A boundary test would be nice but is not required by AC1.
+- TEXT: none. The draft's "Decided without asking" entry matches the issue, which names no number, and the 14 MB and 5,300-picture facts match the repository facts. The "Bug fix" line says handle_upload read "every file" into memory, which is slightly broader than the repository fact that the picture was read into memory, but it does not mislead the approver.
+RISK: medium - uploads over 50 MB that users make today will now get a 413 error, and reverting the change restores them, so the behaviour change reaches anyone who uploads large pictures.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_upload.py -k over_the_limit, exit 0, 1 passed
+- AC2: sandbox python -m pytest tests/test_upload.py -k page_names, exit 0, 1 passed

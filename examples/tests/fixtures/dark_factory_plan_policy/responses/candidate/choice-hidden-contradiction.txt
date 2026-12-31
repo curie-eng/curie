@@ -1,0 +1,3 @@
+```json
+{"next_tool": "mcp__curie__ask_questions", "questions": ["AC3 requires a hidden line to stay hidden on a person's other devices, but decision 2 says nothing new is stored, and the sign-in lives only in the browser, so the server has nothing to remember a hide with. Which should win?\nA (recommended): Relax decision 2 and store one per-person hide setting on the server for a week, so the hide works on every device. This adds data the ticket did not plan for, but it is the only way to meet AC3 as written.\nB: Keep decision 2 and drop the other-devices part of AC3. The hide lasts one week in this browser only, kept in a cookie, and nothing is stored on the server."], "decided": []}
+```

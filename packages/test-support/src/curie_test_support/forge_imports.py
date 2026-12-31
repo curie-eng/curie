@@ -1,6 +1,6 @@
 """Scan Python sources for forge coupling outside the forge ports (ADR 0197).
 
-Two kinds of offence are found by parsing, not by grepping:
+Two kinds of offense are found by parsing, not by grepping:
 
 1. an import of a module the caller forbids (an adapter package such as
    ``curie_api.forges.github``, or for the worker any ``curie_api.forges``);
@@ -81,13 +81,13 @@ def scan_source(
     is_package: bool = False,
     forbidden_import: ImportRule,
 ) -> list[Offence]:
-    """Every offence in one module's source."""
+    """Every offense in one module's source."""
 
     tree = ast.parse(source, filename=path)
     docstrings = _docstring_nodes(tree)
     offences: list[Offence] = []
     for node in ast.walk(tree):
-        # One offence per import statement: its first forbidden name.
+        # One offense per import statement: its first forbidden name.
         for name in _imported(node, module, is_package):
             if forbidden_import(name):
                 offences.append(Offence(path, getattr(node, "lineno", 0), f"imports {name}"))
@@ -119,7 +119,7 @@ def scan_tree(
     forbidden_import: ImportRule,
     skip: Callable[[Path], bool] = lambda _path: False,
 ) -> dict[str, list[Offence]]:
-    """Offences per repo-relative path for every ``.py`` file under ``source_root``.
+    """Offenses per repo-relative path for every ``.py`` file under ``source_root``.
 
     Test directories are never scanned.
     """
