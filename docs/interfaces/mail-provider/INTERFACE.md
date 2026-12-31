@@ -63,6 +63,20 @@ on the wire between the adapter and the platform.
 - **Conformance**: `packages/channel-gateway/src/curie_channel_gateway/mail/provider_conformance.py::CHECKS`,
   plain functions an out-of-tree author runs from their own tests.
 
+## Attachments in interface 1.1
+
+A provider declaring `(1, 1)` implements both operations on
+`packages/channel-gateway/src/curie_channel_gateway/mail/provider.py::AttachmentProvider`.
+Providers declaring `(1, 0)` keep their text-only turns.
+
+1. `list_attachments(message_id)` returns an ordered tuple of `MailAttachment(id, name, mime_type=None, size_bytes=None)` or a neutral `Failure`. Return an empty tuple when the message has no files. List metadata without downloading bytes. Keep the ID stable across reads and restarts, and unique within the message. The same ID may identify a different file in another message or inbox.
+2. `fetch_attachment(message_id, attachment_id, max_bytes)` returns the named file as bytes or a neutral `Failure`. Enforce the byte limit as the service response is read, including when the service omits a length or reports an inaccurate length. At the first excess byte, stop and return `Failure("too_large")`.
+3. Run the base conformance `CHECKS` and seed a nonempty file with known content and metadata. Call `check_attachments(provider, message_id, expected_metadata, content)` from the conformance module. It checks repeatable metadata, exact bytes at the limit and refusal one byte below it.
+
+The adapter lists files after sender admission and approval handling. It carries up to ten references with an adapter-issued ID, a filename of up to 1,024 characters and optional MIME type of up to 255 characters and size of up to 32 MiB. Provider IDs may contain up to 512 characters. A listing failure or an unrepresentable file adds an omission notice to the text. Other eligible references remain in the turn.
+
+The worker presents the binding's `X-Curie-Adapter-Secret` on `GET /attachments/{id}`. The adapter returns 401 for an invalid credential and 404 for an unissued or foreign handle. The journal associates each handle with its inbox, binding, admitted message and provider file ID. Redemption is the first operation that reads file bytes.
+
 ## Implementations today
 
 One in tree: AgentMail

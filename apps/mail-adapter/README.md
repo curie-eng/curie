@@ -52,6 +52,12 @@ ownership live in a local SQLite file on a ReadWriteOnce volume. The chart pins
 one serialized writer and uses `Recreate`; persistence makes replacement safe,
 not multi-writer operation.
 
+## Admitted turns
+
+An interface 1.1 provider lists attachment metadata after the sender passes admission and the adapter handles any approval reply. The worker retrieves file bytes from the issuing adapter with the binding credential. Interface 1.0 providers retain their text-only behavior. The [mail provider contract](../../docs/interfaces/mail-provider/INTERFACE.md) specifies metadata, fetch limits and conformance checks.
+
+Turn text includes the subject and body. Forwarded messages with a `Fw:` or `Fwd:` subject use the full body, including the forwarded material. The adapter caps the text at 200 KiB of UTF-8 and the serialized request at 252 KiB, reserving room for every admitted file reference and delivery field. When text needs shortening, the turn ends with a visible notice. If the fixed fields and necessary notices exceed the budget, the journal records `oversize` and the adapter logs the envelope refusal before sending anything. Receiver-configured turns sign the exact serialized bytes and reuse those bytes on retry.
+
 ## Inbound security
 
 The inbound gate fails closed. A message may reach channel ingress or approval
