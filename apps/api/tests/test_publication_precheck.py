@@ -1377,3 +1377,88 @@ def test_an_implementation_request_mints_the_precheck_and_publishes(
     created = case["client"].post("/v1/internal/publications", json=payload, headers=WORKER_HEADERS)
     assert minted.status_code == 200, minted.text
     assert created.status_code == 201, created.text
+
+
+REFERENCE_BODY = (
+    "The reminder is sent only once.\n\n"
+    "**See it in the code**\n\n"
+    "- [The reminder is sent only once](code:src/reminders.py#L40-L52)\n"
+    "- [The check runs once](code:src/check.py#L12)\n"
+)
+
+
+def _linked_reference_body(commit: str) -> str:
+    return REFERENCE_BODY.replace(
+        "code:src/reminders.py#L40-L52",
+        f"https://github.com/{REPO}/blob/{commit}/src/reminders.py#L40-L52",
+    ).replace(
+        "code:src/check.py#L12",
+        f"https://github.com/{REPO}/blob/{commit}/src/check.py#L12",
+    )
+
+
+def test_precheck_compares_proposed_references_with_finished_links(
+    precheck_case: dict[str, Any],
+) -> None:
+    case = precheck_case
+    case["truth"]["body"] = _linked_reference_body(FIRST_REVISION_SHA)
+    context = _mint(case)
+    before = _durable_snapshot()
+
+    unchanged = _compare(case, context, title=OBSERVED_TITLE, body=REFERENCE_BODY)
+    changed = _compare(
+        case,
+        context,
+        title=OBSERVED_TITLE,
+        body=REFERENCE_BODY.replace("L40-L52", "L40-L53"),
+    )
+
+    assert unchanged.status_code == 200, unchanged.text
+    assert unchanged.json() == {"result": "unchanged"}
+    assert changed.status_code == 200, changed.text
+    assert changed.json() == {"result": "metadata_changed"}
+    assert _durable_snapshot() == before
+
+
+def test_metadata_only_admission_sees_referenced_text_as_unchanged(
+    precheck_case: dict[str, Any],
+) -> None:
+    case = precheck_case
+    case["truth"]["body"] = _linked_reference_body(FIRST_REVISION_SHA)
+    context = _mint(case)
+    _execute(
+        "UPDATE curie.publications SET outcome_history_ready_at = now() WHERE id = :id",
+        {"id": uuid.UUID(case["publication_id"])},
+    )
+    payload = _publication_payload(
+        case["deployment"]["id"],
+        patch=b"",
+        base_sha=FIRST_REVISION_SHA,
+        conversation_id=context["conversation_id"],
+    )
+    payload.update(
+        changed_paths=[],
+        reply_conversation_id=case["reply_conversation_id"],
+        title=OBSERVED_TITLE,
+        body=REFERENCE_BODY,
+        work_item_request_id=str(case["request_id"]),
+        work_item_runtime_epoch=7,
+        observed_title=context["observed_title"],
+        observed_body_sha256=context["observed_body_sha256"],
+        observed_lineage_id=context["lineage_id"],
+        observed_lineage_version=context["lineage_version"],
+    )
+
+    response = case["client"].post(
+        "/v1/internal/publications", json=payload, headers=WORKER_HEADERS
+    )
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "publication.no_change"
+    assert (
+        _rows(
+            "SELECT id FROM curie.publications WHERE id <> :id",
+            {"id": uuid.UUID(case["publication_id"])},
+        )
+        == []
+    )
