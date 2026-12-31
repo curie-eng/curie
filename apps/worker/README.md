@@ -1340,7 +1340,7 @@ That tail consumes unused claim reserve and never authorizes requester retry.
 - The client seam (`SandboxClient` protocol) is sync; wrap calls in a thread if
   the kernel goes async. Unit tests fake only this protocol (the K8s control
   plane); Valkey is never mocked. The env-gated e2e
-  (`tests/sandbox/test_e2e_k8scratch.py`, `CURIE_SANDBOX_E2E=1`) drives the
+  (`tests/sandbox/test_e2e_cluster.py`, `CURIE_SANDBOX_E2E=1`) drives the
   real cluster.
 
 ### Workspace recovery metadata (ADR 0251)

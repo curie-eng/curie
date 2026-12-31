@@ -1,7 +1,7 @@
 """The connector reconciler against a real cluster (ADR-0090, #1184).
 
 Gated: runs only with ``CURIE_CONNECTOR_E2E=1`` and a reachable cluster, the
-same shape as ``sandbox/test_e2e_k8scratch.py``. Everything else in this
+same shape as ``sandbox/test_e2e_cluster.py``. Everything else in this
 directory runs against a fake, which is right for the decision logic and
 useless for the questions here -- whether a server-side apply of a Service
 without a clusterIP is accepted, whether items in a List carry a `kind`,

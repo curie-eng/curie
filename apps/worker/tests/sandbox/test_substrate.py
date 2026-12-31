@@ -1,6 +1,6 @@
 """SandboxSubstrate lifecycle logic against real Valkey + the in-memory
 cluster fake (the K8s control plane is the one external service faked here;
-the real cluster path is the e2e in test_e2e_k8scratch.py)."""
+the real cluster path is the e2e in test_e2e_cluster.py)."""
 
 from __future__ import annotations
 
