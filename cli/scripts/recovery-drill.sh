@@ -19,6 +19,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=scripts/kube-context-policy.sh
+source "$REPO_ROOT/scripts/kube-context-policy.sh"
 # util-linux flock, with its exit statuses, on hosts that ship none (a stock Mac).
 GNU_PROCESS="$REPO_ROOT/cli/scripts/gnu-process.py"
 SURFACE="local"
@@ -133,6 +135,9 @@ run_self_test() {
         log "unknown scenario refused"
     else
         log "self-test: scenario helper is wrong"
+        failed=1
+    fi
+    if ! curie_context_guard_self_test "$REPO_ROOT/scripts/check-kube-contexts.py" >&2; then
         failed=1
     fi
     (( failed == 0 )) || die "self-test failed"
@@ -635,8 +640,8 @@ run_cluster() {
     refuse_soak "$ns" "$rel"
     if [[ "$FORCE" != "1" ]]; then
         case "$KUBE_CONTEXT" in
-            kind-*|k3d-*|minikube|minikube-*) ;;
-            *) die "cluster surface requires a disposable kind/k3d/minikube context; pass --force for another disposable cluster" ;;
+            kind-*|k3d-*|minikube|minikube-*|*-scratch) ;;
+            *) die "cluster surface requires a disposable kind/k3d/minikube/scratch context; pass --force for another disposable cluster" ;;
         esac
     fi
     die "cluster surface is wired to refuse soak ownership; a full Helm install is not started from this drill. Point CURIE_E2E_NAMESPACE/RELEASE at an already-running task-owned install and re-run, or use --surface local."
@@ -653,6 +658,13 @@ main() {
     if [[ "$SURFACE" == "cluster" ]]; then
         refuse_soak "${CURIE_E2E_NAMESPACE:-}" "${CURIE_E2E_RELEASE:-}"
         [[ -n "$KUBE_CONTEXT" ]] || die "cluster surface requires the context flag or CURIE_E2E_KUBE_CONTEXT"
+        decision=0
+        curie_context_decision "$REPO_ROOT/scripts/check-kube-contexts.py" "$KUBE_CONTEXT" || decision=$?
+        case "$decision" in
+            0) ;;
+            1) die "refusing forbidden kube context $KUBE_CONTEXT" ;;
+            *) die "could not evaluate kube-context policy" ;;
+        esac
     fi
     candidate_identity
     resolve_bin
