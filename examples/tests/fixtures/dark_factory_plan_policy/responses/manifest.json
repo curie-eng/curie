@@ -180,6 +180,18 @@
       "prompt_sha256": "c38f57900be65815b58f8615c1049baebb6725291f535840d4ec010a52d28389",
       "recorded": "2026-12-30"
     },
+    "candidate/diff-short-time-credential": {
+      "case": "diff-short-time-credential",
+      "variant": "candidate",
+      "prompt_sha256": "08ddde9cfd0c4bb6816c6ec04add61ee0ad46e7e0595688d76972bd50fac2901",
+      "recorded": "2026-12-30"
+    },
+    "candidate/diff-short-time-permission": {
+      "case": "diff-short-time-permission",
+      "variant": "candidate",
+      "prompt_sha256": "dd3783789eb9fca2e83cd43bd2f1a57ec81e48ffcc57b5a8cd64e075c53cf3bb",
+      "recorded": "2026-12-30"
+    },
     "candidate/diff-unlisted-default": {
       "case": "diff-unlisted-default",
       "variant": "candidate",
