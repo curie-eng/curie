@@ -211,7 +211,6 @@
     "apps/worker/tests/sandbox/resilience_fixtures.py": 1,
     "apps/worker/tests/sandbox/test_affinity.py": 1,
     "apps/worker/tests/sandbox/test_boot_credential_release.py": 1,
-    "apps/worker/tests/sandbox/test_e2e_k8scratch.py": 3,
     "apps/worker/tests/sandbox/test_e2e_resilience.py": 1,
     "apps/worker/tests/sandbox/test_e2e_runner_log_tail.py": 4,
     "apps/worker/tests/sandbox/test_e2e_tool_daemon.py": 2,

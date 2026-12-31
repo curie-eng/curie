@@ -1,7 +1,7 @@
 """Sandbox-substrate resilience E2E against a standing Curie cluster.
 
 The scenario drives the worker's ``SandboxSubstrate`` plus Valkey plus
-``kubectl`` directly, mirroring ``apps/worker/tests/sandbox/test_e2e_k8scratch.py``.
+``kubectl`` directly, mirroring ``apps/worker/tests/sandbox/test_e2e_cluster.py``.
 There is no REST thread or message API to drive: a turn is a ``kubectl
 port-forward`` to the sandbox pod followed by ``POST /v1/event`` (NDJSON frames
 ending in a ``final``).
@@ -69,7 +69,7 @@ Documented assumptions and gaps:
    human instead of auto-retrying, is the kernel's fourth rule in
    ``apps/worker/CLAUDE.md`` and already has a provoking integration test in
    ``apps/worker/tests/kernel``. This scenario drives the ``SandboxSubstrate``
-   seam directly, mirroring ``test_e2e_k8scratch.py``, and therefore asserts the
+   seam directly, mirroring ``test_e2e_cluster.py``, and therefore asserts the
    observable substrate-level proxy: after an unclean kill and re-claim, exactly
    one live ``SandboxClaim`` remains for the thread hash (no orphaned or
    duplicated claim). Re-driving turns through the kernel path (a Valkey
