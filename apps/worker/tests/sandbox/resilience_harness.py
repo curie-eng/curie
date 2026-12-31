@@ -37,7 +37,6 @@ from urllib.parse import urlparse
 
 import yaml
 
-
 # Shared installations that are never task-owned and must not be targeted by
 # the env-gated sandbox e2e.
 RESERVED_E2E_NAMESPACES = frozenset({"curie", "default", "observability", "curie-g1"})
@@ -105,6 +104,12 @@ def require_explicit_target() -> SandboxE2ETarget:
     path = Path(kubeconfig_value).resolve()
     if not path.is_file():
         raise AssertionError(f"private KUBECONFIG file is unavailable: {path}")
+    if path == (Path.home() / ".kube" / "config").resolve():
+        raise AssertionError(
+            "private KUBECONFIG must not use the default kubeconfig path"
+        )
+    if path.stat().st_mode & 0o077:
+        raise AssertionError("private KUBECONFIG must deny group/world access")
     try:
         configuration = yaml.safe_load(path.read_text())
     except (OSError, yaml.YAMLError) as exc:
@@ -326,13 +331,15 @@ def cleanup_sandbox_resources(
         delete_owned(errors)
         wait_known(errors)
 
+    # Final pass: delete and wait errors are diagnostic, but resources still
+    # present or whose absence cannot be verified fail cleanup.
     remaining: list[str] = []
     try:
         raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
         items = list(json.loads(raw).get("items", []))
         collect(items)
-        delete_owned(remaining)
-        wait_known(remaining)
+        delete_owned(errors)
+        wait_known(errors)
         raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
         for item in json.loads(raw).get("items", []):
             name = (item.get("metadata") or {}).get("name")

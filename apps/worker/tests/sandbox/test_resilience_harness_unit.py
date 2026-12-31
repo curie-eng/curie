@@ -560,6 +560,7 @@ def _single_context_kubeconfig(path: Path, context: str = "scratch-cluster") -> 
             }
         )
     )
+    path.chmod(0o600)
     return path
 
 
@@ -573,6 +574,37 @@ def test_require_explicit_target_requires_context_and_private_kubeconfig(
     monkeypatch.setenv("KUBECONFIG", str(_single_context_kubeconfig(tmp_path / "config")))
     with pytest.raises(AssertionError, match="CURIE_SANDBOX_E2E_CONTEXT"):
         _require_explicit_target()
+
+
+def test_require_explicit_target_refuses_default_kubeconfig_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    default_dir = tmp_path / ".kube"
+    default_dir.mkdir()
+    config = _single_context_kubeconfig(default_dir / "config")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_CONTEXT", "scratch-cluster")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_NAMESPACE", "test-owned-run")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_POOL", "test-owned-run-runner-pool")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_HISTORY_BASE", "http://history.test/run")
+    monkeypatch.setenv("KUBECONFIG", str(config))
+    with pytest.raises(AssertionError, match="default kubeconfig"):
+        _require_explicit_target()
+
+
+def test_require_explicit_target_refuses_group_or_world_readable_kubeconfig(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_CONTEXT", "scratch-cluster")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_NAMESPACE", "test-owned-run")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_POOL", "test-owned-run-runner-pool")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_HISTORY_BASE", "http://history.test/run")
+    for mode in (0o640, 0o604):
+        config = _single_context_kubeconfig(tmp_path / f"config-{mode:o}")
+        config.chmod(mode)
+        monkeypatch.setenv("KUBECONFIG", str(config))
+        with pytest.raises(AssertionError, match="group/world"):
+            _require_explicit_target()
 
 
 def test_require_explicit_target_refuses_shared_namespace_and_pool(

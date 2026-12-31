@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 from pathlib import Path
 
@@ -43,6 +44,7 @@ def _kubeconfig(path: Path, context: str) -> Path:
             }
         )
     )
+    path.chmod(0o600)
     return path
 
 
@@ -64,7 +66,7 @@ def _check_target() -> None:
         assert target.context == "kind-ci-fixture"
         assert target.run_id
         assert target.history_base == "http://history.test/agents/e2e/state/transcript"
-        assert getattr(harness, "kubectl_command")(target, "get", "pods") == [
+        assert harness.kubectl_command(target, "get", "pods") == [
             "kubectl",
             "--context",
             "kind-ci-fixture",
@@ -75,7 +77,7 @@ def _check_target() -> None:
             "get",
             "pods",
         ]
-        assert getattr(harness, "port_forward_command")(target, "sbx-1", 1808, 8080) == [
+        assert harness.port_forward_command(target, "sbx-1", 1808, 8080) == [
             "kubectl",
             "--context",
             "kind-ci-fixture",
@@ -97,7 +99,7 @@ def _check_target() -> None:
         sys.modules["kubernetes"] = types.SimpleNamespace(client=client, config=kube_config)
         sys.modules["kubernetes.client"] = client
         sys.modules["kubernetes.config"] = kube_config
-        configuration = getattr(harness, "explicit_client_configuration")(target)
+        configuration = harness.explicit_client_configuration(target)
         assert configuration.retries == 0
         assert calls["context"] == "kind-ci-fixture"
         assert calls["config_file"] == str(config.resolve())
@@ -330,42 +332,112 @@ def _check_pool_watch_transition(module: types.ModuleType) -> None:
     module._kubectl = lambda target, *args, timeout=60.0: json.dumps(
         {"status": {"readyReplicas": 0}}
     )
-    with tempfile.NamedTemporaryFile("w+", delete=False) as watch:
-        watch.write(json.dumps({"status": {"readyReplicas": 0}}, indent=2) + "\n")
-        watch.write(json.dumps({"status": {"readyReplicas": 2}}, indent=2) + "\n")
-        watch_name = watch.name
+    payload = (
+        json.dumps({"status": {"readyReplicas": 0}}, indent=2)
+        + "\n"
+        + json.dumps({"status": {"readyReplicas": 2}}, indent=2)
+        + "\n"
+    ).encode("utf-8")
+    assert len(payload) < 4096, "watch fixture must fit in one atomic pipe write"
+    read_fd, write_fd = os.pipe()
+    written = threading.Event()
+    release_writer = threading.Event()
+
+    def write_updates() -> None:
+        try:
+            os.write(write_fd, payload)
+            written.set()
+            release_writer.wait(30)
+        finally:
+            os.close(write_fd)
+
+    writer = threading.Thread(target=write_updates, daemon=True)
+    writer.start()
     opened: list[io.TextIOBase] = []
-
-    class _Process:
-        def __init__(self) -> None:
-            self.stdout = open(watch_name, encoding="utf-8")
-            self.stderr = io.StringIO("")
-            opened.append(self.stdout)
-
-        def terminate(self) -> None:
-            self.stdout.close()
-
-        def wait(self, timeout: float | None = None) -> int:
-            del timeout
-            return 0
-
-        def kill(self) -> None:
-            self.stdout.close()
-
-    original_subprocess = module.subprocess
-    module.subprocess = types.SimpleNamespace(
-        Popen=lambda *args, **kwargs: _Process(),
-        PIPE=original_subprocess.PIPE,
-        TimeoutExpired=original_subprocess.TimeoutExpired,
-    )
     try:
-        module._await_pool_ready(target, timeout=5)
+        assert written.wait(timeout=5), "watch writer did not send the ready update"
+
+        class _Process:
+            def __init__(self) -> None:
+                self.stdout = os.fdopen(read_fd, "r", encoding="utf-8")
+                self.stderr = io.StringIO("")
+                opened.append(self.stdout)
+
+            def terminate(self) -> None:
+                if not self.stdout.closed:
+                    self.stdout.close()
+
+            def wait(self, timeout: float | None = None) -> int:
+                del timeout
+                return 0
+
+            def kill(self) -> None:
+                if not self.stdout.closed:
+                    self.stdout.close()
+
+        original_subprocess = module.subprocess
+        module.subprocess = types.SimpleNamespace(
+            Popen=lambda *args, **kwargs: _Process(),
+            PIPE=original_subprocess.PIPE,
+            TimeoutExpired=original_subprocess.TimeoutExpired,
+        )
+        try:
+            module._await_pool_ready(target, timeout=5)
+        finally:
+            module.subprocess = original_subprocess
     finally:
-        module.subprocess = original_subprocess
-        for stream in opened:
-            if not stream.closed:
-                stream.close()
-        os.unlink(watch_name)
+        release_writer.set()
+        writer.join(timeout=5)
+        if opened:
+            for stream in opened:
+                if not stream.closed:
+                    stream.close()
+        else:
+            os.close(read_fd)
+
+
+def _check_private_kubeconfig_refusals() -> None:
+    require = getattr(harness, "require_explicit_target", None)
+    assert callable(require), "require_explicit_target is missing"
+    with tempfile.TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        os.environ.update(
+            {
+                "CURIE_SANDBOX_E2E_CONTEXT": "kind-ci-fixture",
+                "CURIE_SANDBOX_E2E_NAMESPACE": "test-owned-run",
+                "CURIE_SANDBOX_E2E_POOL": "test-owned-run-runner-pool",
+                "CURIE_SANDBOX_E2E_HISTORY_BASE": (
+                    "http://history.test/agents/e2e/state/transcript"
+                ),
+            }
+        )
+        default_config = tmp / ".kube" / "config"
+        default_config.parent.mkdir()
+        _kubeconfig(default_config, "kind-ci-fixture")
+        previous_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(tmp)
+        os.environ["KUBECONFIG"] = str(default_config)
+        try:
+            require()
+        except AssertionError as exc:
+            assert "default kubeconfig" in str(exc), exc
+        else:
+            raise AssertionError("default kubeconfig path was accepted")
+        finally:
+            if previous_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = previous_home
+        for mode in (0o640, 0o604):
+            config = _kubeconfig(tmp / f"config-{mode:o}", "kind-ci-fixture")
+            config.chmod(mode)
+            os.environ["KUBECONFIG"] = str(config)
+            try:
+                require()
+            except AssertionError as exc:
+                assert "group/world" in str(exc), exc
+            else:
+                raise AssertionError(f"kubeconfig mode {mode:o} was accepted")
 
 
 def _check_migrated_lifecycle_finally() -> None:
@@ -485,6 +557,8 @@ def main() -> int:
     module = _load_migrated_module()
     _check_pool_watch_transition(module)
     print("pool watch transition 0->2 passed")
+    _check_private_kubeconfig_refusals()
+    print("private kubeconfig refusal checks passed")
     _check_migrated_lifecycle_finally()
     print("worker e2e target checks passed")
     return 0

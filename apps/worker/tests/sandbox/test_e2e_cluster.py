@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import contextlib
 import json
 import os
@@ -243,6 +244,7 @@ def _await_pool_ready(target: SandboxE2ETarget, timeout: float = 180.0) -> None:
         text=True,
     )
     decoder = json.JSONDecoder()
+    utf8 = codecs.getincrementaldecoder("utf-8")()
     buffer = ""
     try:
         assert proc.stdout is not None
@@ -253,13 +255,10 @@ def _await_pool_ready(target: SandboxE2ETarget, timeout: float = 180.0) -> None:
             readable, _, _ = select.select([proc.stdout], [], [], remaining)
             if not readable:
                 raise AssertionError(f"warm pool {target.pool} never became ready")
-            line = proc.stdout.readline()
-            if not line:
-                stderr = proc.stderr.read().strip() if proc.stderr is not None else ""
-                raise AssertionError(
-                    f"warm pool {target.pool} watch ended before readiness: {stderr}"
-                )
-            buffer += line
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise AssertionError(f"warm pool {target.pool} watch ended before readiness")
+            buffer += utf8.decode(chunk)
             while True:
                 stripped = buffer.lstrip()
                 if not stripped:
