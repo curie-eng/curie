@@ -1384,6 +1384,7 @@ REFERENCE_BODY = (
     "**See it in the code**\n\n"
     "- [The reminder is sent only once](code:src/reminders.py#L40-L52)\n"
     "- [The check runs once](code:src/check.py#L12)\n"
+    "Bare code:src/raw.py#L7 stays as written.\n"
 )
 
 

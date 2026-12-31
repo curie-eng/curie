@@ -9,7 +9,7 @@ publication.
 from __future__ import annotations
 
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from urllib.parse import quote
 
 from curie_api.forges.types import GITHUB
@@ -18,13 +18,10 @@ from curie_api.repo_full_name import repo_url_path
 MAX_PUBLICATION_TEXT_LENGTH = 65_536
 
 _REFERENCE = re.compile(r"^code:(.*)#L([0-9]+)(?:-L([0-9]+))?$")
-_BARE_TOKEN = re.compile(r"code:(?P<token>[^\s()\[\]<>]+)")
 _AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*>|<[^\s<>@]+@[^\s<>@]+>")
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _QUOTE_MARKER = re.compile(r"^ {0,3}> ?")
-_LIST_MARKER = re.compile(r"^(?P<indent> *)(?P<marker>[-+*]|\d{1,9}[.)])(?P<space> *)(?P<rest>.*)$")
-_BARE_BOUNDARY = frozenset("_-/.")
-_TRAILING_PUNCTUATION = ".,;:!?"
+_LIST_MARKER = re.compile(r"^(?P<indent> *)(?P<marker>[-+*]|\d{1,9}[.)])(?P<space> *)")
 
 
 def repository_web_address(
@@ -151,6 +148,14 @@ def _code_block_ranges(text: str) -> list[tuple[int, int]]:
                 )
                 list_indent = new_indent
                 list_quote_depth = quote_depth
+                fence_match = _FENCE.match(candidate[list_match.end() :])
+                if fence_match is not None and list_match.group("space"):
+                    run = fence_match.group(1)
+                    fence_char = run[0]
+                    fence_length = len(run)
+                    fence_depth = quote_depth
+                    fence_list_indent = new_indent
+                    fence_start = offset
                 candidate = None
 
         if candidate is not None:
@@ -291,42 +296,69 @@ def _transform_segment(
                 plain_parts.append(unchanged)
                 index = end_index
                 continue
-        if char == "c" and _bare_reference_start(segment, index):
-            match = _BARE_TOKEN.match(segment, index)
-            if match is not None:
-                budget[0] -= match.end() - index
-                words = match.group("token")
-                trailing = ""
-                if words and words[-1] in _TRAILING_PUNCTUATION:
-                    candidate = words[:-1]
-                    if _REFERENCE.fullmatch(f"code:{candidate}") is not None:
-                        words = candidate
-                        trailing = match.group("token")[-1]
-                found = True
-                rendered = _render_reference(
-                    words,
-                    f"code:{words}",
-                    repository_url=repository_url,
-                    commit=commit,
-                )
-                linked_parts.append(rendered or words)
-                plain_parts.append(words)
-                index = match.end() - len(trailing)
-                if trailing:
-                    linked_parts.append(trailing)
-                    plain_parts.append(trailing)
-                    index += 1
-                continue
         linked_parts.append(char)
         plain_parts.append(char)
         index += 1
     return "".join(linked_parts), "".join(plain_parts), found
 
 
-def _bare_reference_start(segment: str, index: int) -> bool:
-    if index > 0 and (segment[index - 1].isalnum() or segment[index - 1] in _BARE_BOUNDARY):
-        return False
-    return segment.startswith("code:", index)
+def _quoted_title_ranges(segment: str) -> list[tuple[int, int]]:
+    """Spans of quoted titles in ordinary Markdown links, for fallback protection."""
+
+    ranges: list[tuple[int, int]] = []
+    length = len(segment)
+    target_start = -1
+    depth = 0
+    quote: str | None = None
+    quote_start = 0
+    in_angle = False
+    index = 0
+    while index < length:
+        if quote is not None:
+            char = segment[index]
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == quote:
+                ranges.append((quote_start, index + 1))
+                quote = None
+            index += 1
+            continue
+        if segment.startswith("](", index):
+            target_start = index + 2
+            depth = 1
+            in_angle = False
+            index += 2
+            continue
+        if target_start < 0:
+            index += 1
+            continue
+        char = segment[index]
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if in_angle:
+            if char == ">":
+                in_angle = False
+            index += 1
+            continue
+        if char in "\"'" and (index == target_start or segment[index - 1].isspace()):
+            quote = char
+            quote_start = index
+            index += 1
+            continue
+        if char == "<" and (index == target_start or segment[index - 1].isspace()):
+            in_angle = True
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                target_start = -1
+        index += 1
+    return ranges
 
 
 def _fallback_transform(
@@ -338,6 +370,9 @@ def _fallback_transform(
     after malformed Markdown, without rescanning quadratic amounts of text.
     """
 
+    title_ranges = _quoted_title_ranges(segment)
+    title_starts = [start for start, _ in title_ranges]
+    title_ends = [end for _, end in title_ranges]
     events: list[tuple[int, int, str, str]] = []
     opens = [index for index, char in enumerate(segment) if char == "["]
     closes = [index for index, char in enumerate(segment) if char == "]"]
@@ -366,6 +401,10 @@ def _fallback_transform(
         ):
             search = separator + 1
             continue
+        title_index = bisect_right(title_starts, start) - 1
+        if title_index >= 0 and start < title_ends[title_index]:
+            search = separator + 1
+            continue
         target_end = parens[paren_index]
         events.append(
             (
@@ -376,21 +415,6 @@ def _fallback_transform(
             )
         )
         search = target_end + 1
-
-    events.sort(key=lambda event: event[0])
-    interval_starts = [event[0] for event in events]
-    interval_ends = [event[1] for event in events]
-    for match in _BARE_TOKEN.finditer(segment):
-        start = match.start()
-        if not _bare_reference_start(segment, start):
-            continue
-        event_index = bisect_left(interval_starts, start)
-        if event_index < len(interval_starts) and start < interval_ends[event_index]:
-            continue
-        if event_index > 0 and start < interval_ends[event_index - 1]:
-            continue
-        words = match.group("token")
-        events.append((start, match.end(), words, f"code:{words}"))
 
     events.sort(key=lambda event: event[0])
     linked_parts: list[str] = []

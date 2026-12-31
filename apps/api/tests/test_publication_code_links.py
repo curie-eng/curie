@@ -223,19 +223,16 @@ def test_very_long_line_numbers_before_the_first_drop_the_target() -> None:
     )
 
 
-def test_standalone_one_line_reference_becomes_a_github_link() -> None:
-    text = "See code:src/a.py#L12 for the rule."
+def test_bare_one_line_reference_stays_unchanged() -> None:
+    text = "See code:src/a.py#L1 for the rule."
 
-    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == (
-        f"See [src/a.py#L12]({REPOSITORY_URL}/blob/{COMMIT}/src/a.py#L12) for the rule."
-    )
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == text
 
 
-def test_standalone_reference_as_the_whole_text() -> None:
-    assert (
-        convert_code_references("code:src/a.py#L12", repository_url=REPOSITORY_URL, commit=COMMIT)
-        == f"[src/a.py#L12]({REPOSITORY_URL}/blob/{COMMIT}/src/a.py#L12)"
-    )
+def test_bare_reference_as_the_whole_text_stays_unchanged() -> None:
+    text = "code:src/a.py#L12"
+
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == text
 
 
 def test_code_blocks_inside_blockquotes_stay_byte_for_byte() -> None:
@@ -281,59 +278,25 @@ def test_near_limit_malformed_markdown_is_bounded() -> None:
 
 
 @pytest.mark.parametrize(
-    ("repository_url", "reference", "expected_word"),
+    "reference",
     [
-        pytest.param(
-            None,
-            "code:src/a.py#L1",
-            "src/a.py#L1",
-            id="not_github",
-        ),
-        pytest.param(
-            REPOSITORY_URL,
-            "code:/src/a.py#L1",
-            "/src/a.py#L1",
-            id="absolute_path",
-        ),
-        pytest.param(
-            REPOSITORY_URL,
-            "code:src/../a.py#L1",
-            "src/../a.py#L1",
-            id="dotdot_part",
-        ),
-        pytest.param(
-            REPOSITORY_URL,
-            "code:src/a.py#L0",
-            "src/a.py#L0",
-            id="zero_line",
-        ),
-        pytest.param(
-            REPOSITORY_URL,
-            "code:src/a.py#L9-L2",
-            "src/a.py#L9-L2",
-            id="last_before_first",
-        ),
+        pytest.param("code:src/a.py#L1", id="one_line"),
+        pytest.param("code:/src/a.py#L1", id="absolute_path"),
+        pytest.param("code:src/../a.py#L1", id="dotdot_part"),
+        pytest.param("code:src/a.py#L0", id="zero_line"),
+        pytest.param("code:src/a.py#L9-L2", id="last_before_first"),
     ],
 )
-def test_unconvertible_standalone_reference_drops_target(
-    repository_url: str | None, reference: str, expected_word: str
-) -> None:
+def test_bare_reference_tokens_stay_unchanged(reference: str) -> None:
     text = f"Before {reference} after."
 
-    assert (
-        convert_code_references(text, repository_url=repository_url, commit=COMMIT)
-        == f"Before {expected_word} after."
-    )
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == text
 
 
-def test_malformed_standalone_range_is_not_partially_linked() -> None:
+def test_malformed_bare_range_stays_unchanged() -> None:
     text = "See code:src/a.py#L1-L2x and code:src/b.py#L3-L4."
-    linked = f"[src/b.py#L3-L4]({REPOSITORY_URL}/blob/{COMMIT}/src/b.py#L3-L4)"
 
-    assert (
-        convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT)
-        == f"See src/a.py#L1-L2x and {linked}."
-    )
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == text
 
 
 def test_ordinary_url_autolink_is_unchanged() -> None:
@@ -367,6 +330,44 @@ def test_fence_indented_under_a_list_item_stays_byte_for_byte() -> None:
         "    [inside](code:src/a.py#L1)\n"
         "    ```\n\n"
         f"After [the rule]({REPOSITORY_URL}/blob/{COMMIT}/src/b.py#L2)\n"
+    )
+
+
+def test_fence_text_without_list_space_does_not_hide_a_reference() -> None:
+    text = "-~~~\n[the rule](code:src/a.py#L1)\n"
+
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == (
+        f"-~~~\n[the rule]({REPOSITORY_URL}/blob/{COMMIT}/src/a.py#L1)\n"
+    )
+
+
+def test_quoted_link_title_stays_unchanged_after_budget_exhaustion() -> None:
+    malformed = "[a]( " * 400
+    quoted = 'Text [guide](https://example.com "title [ref](code:src/a.py#L1)") end.'
+    text = malformed + quoted
+
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == text
+
+
+def test_fence_opened_on_list_marker_line_stays_byte_for_byte() -> None:
+    text = (
+        "- ```python\n"
+        "  [inside](code:src/a.py#L1)\n"
+        "  ```\n\n"
+        "1. ~~~\n"
+        "   [inside too](code:src/b.py#L2)\n"
+        "   ~~~\n\n"
+        "After [the rule](code:src/c.py#L3-L4)\n"
+    )
+
+    assert convert_code_references(text, repository_url=REPOSITORY_URL, commit=COMMIT) == (
+        "- ```python\n"
+        "  [inside](code:src/a.py#L1)\n"
+        "  ```\n\n"
+        "1. ~~~\n"
+        "   [inside too](code:src/b.py#L2)\n"
+        "   ~~~\n\n"
+        f"After [the rule]({REPOSITORY_URL}/blob/{COMMIT}/src/c.py#L3-L4)\n"
     )
 
 
