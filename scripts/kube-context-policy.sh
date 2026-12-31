@@ -4,8 +4,9 @@
 # The repository's check-kube-contexts.py owns the list of deployment-specific
 # context names that must never be hardcoded or targeted by automation. This
 # helper applies that same policy to an explicit context value supplied at run
-# time. The live scratch naming convention (`*-scratch`) stays accepted; every
-# other forbidden deployment name is refused even when a caller passes --force.
+# time. Of the names that policy lists, only the live scratch cluster (the whole
+# name, ending in `-scratch`) stays accepted; every other one is refused even
+# when a caller passes --force.
 
 curie_context_policy_status() {
     local policy="$1" context="$2"
@@ -19,12 +20,14 @@ try:
         raise RuntimeError("policy module spec is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    pattern = module.FORBIDDEN_CONTEXT
-    forbidden = bool(pattern.search(sys.argv[2]))
+    pattern, context = module.FORBIDDEN_CONTEXT, sys.argv[2]
+    live_scratch = context.endswith("-scratch") and pattern.fullmatch(context) is not None
+    forbidden = pattern.search(context) is not None and not live_scratch
 except Exception as exc:
     print(f"cannot load kube-context policy: {exc}", file=sys.stderr)
     raise SystemExit(2)
-raise SystemExit(1 if forbidden else 0)
+# Not 1: a Python that fails to start or to run also exits with 1.
+raise SystemExit(3 if forbidden else 0)
 PY
 }
 
@@ -35,12 +38,7 @@ curie_context_decision() {
     curie_context_policy_status "$policy" "$context" || status=$?
     case "$status" in
         0) return 0 ;;
-        1)
-            if [[ "$context" == *-scratch ]]; then
-                return 0
-            fi
-            return 1
-            ;;
+        3) return 1 ;;
         *) return 2 ;;
     esac
 }
@@ -60,7 +58,7 @@ curie_context_guard_self_test() {
             failed=1
         fi
     done
-    for forbidden in "$critical" "$retired"; do
+    for forbidden in "$critical" "$retired" "kind-$critical-prod-scratch" "$retired-scratch"; do
         decision=0
         curie_context_decision "$policy" "$forbidden" || decision=$?
         if (( decision != 1 )); then
@@ -107,6 +105,15 @@ curie_context_guard_self_test() {
     rm -rf "$malformed_dir"
     if (( decision != 2 )); then
         echo "guard self-test: malformed matcher did not fail closed" >&2
+        failed=1
+    fi
+    decision=0
+    (
+        python3() { return 1; }
+        curie_context_decision "$policy" "$scratch"
+    ) || decision=$?
+    if (( decision != 2 )); then
+        echo "guard self-test: a failing python3 did not fail closed" >&2
         failed=1
     fi
     if (( failed != 0 )); then

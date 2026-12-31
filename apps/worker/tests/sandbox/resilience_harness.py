@@ -44,6 +44,20 @@ RESERVED_E2E_POOLS = frozenset({"curie-g1-runner-pool"})
 SANDBOX_CLAIM_LABEL = "curietech.ai/thread-hash"
 
 
+def forbidden_context(context: str) -> bool:
+    """Whether scripts/kube-context-policy.sh refuses this context, or can't tell."""
+
+    scripts = Path(__file__).resolve().parents[4] / "scripts"
+    decision = subprocess.run(
+        ["bash", "-c", 'source "$1" && curie_context_decision "$2" "$3"', "bash",
+         str(scripts / "kube-context-policy.sh"), str(scripts / "check-kube-contexts.py"), context],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    return decision.returncode != 0
+
+
 @dataclass(frozen=True)
 class SandboxE2ETarget:
     """One explicitly selected, task-owned cluster target for the sandbox e2e."""
@@ -71,6 +85,8 @@ def require_explicit_target() -> SandboxE2ETarget:
     history_base = os.environ.get("CURIE_SANDBOX_E2E_HISTORY_BASE", "").rstrip("/")
     if not context or any(character.isspace() for character in context) or context.startswith("-"):
         raise AssertionError("CURIE_SANDBOX_E2E_CONTEXT must select one run-owned context")
+    if forbidden_context(context):
+        raise AssertionError("CURIE_SANDBOX_E2E_CONTEXT names a cluster this test must not touch")
     if (
         not namespace
         or namespace in RESERVED_E2E_NAMESPACES

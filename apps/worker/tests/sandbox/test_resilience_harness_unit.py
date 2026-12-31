@@ -607,6 +607,21 @@ def test_require_explicit_target_refuses_group_or_world_readable_kubeconfig(
             _require_explicit_target()
 
 
+def test_require_explicit_target_refuses_a_context_the_policy_forbids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    critical = "k" + "8"
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_NAMESPACE", "test-owned-run")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_POOL", "test-owned-run-runner-pool")
+    monkeypatch.setenv("CURIE_SANDBOX_E2E_HISTORY_BASE", "http://history.test/run")
+    for context in (critical, critical + "scratch", f"kind-{critical}-prod-scratch"):
+        config = _single_context_kubeconfig(tmp_path / context, context)
+        monkeypatch.setenv("CURIE_SANDBOX_E2E_CONTEXT", context)
+        monkeypatch.setenv("KUBECONFIG", str(config))
+        with pytest.raises(AssertionError, match="must not touch"):
+            _require_explicit_target()
+
+
 def test_require_explicit_target_refuses_shared_namespace_and_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
