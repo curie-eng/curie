@@ -31,7 +31,8 @@ from curie_api.crud import publication_queries
 from curie_api.crud.errors import PublicationLineageConflict
 from curie_api.crud.lineages import advance_publication_lineage
 from curie_api.factory_rediscovery import issue_marker
-from curie_api.forges.errors import Ambiguous, NotFound, Unavailable
+from curie_api.forges.capabilities import Operation
+from curie_api.forges.errors import Ambiguous, NotFound, Unavailable, Unsupported
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import (
     Commit,
@@ -39,6 +40,7 @@ from curie_api.forges.types import (
     PullRequest,
     PullRequestRef,
     PullRequestState,
+    ReplyTarget,
     RepositoryRef,
 )
 from curie_api.models import (
@@ -122,6 +124,33 @@ def _linked_body(body: str, *, commit: str, repository: str = REPO) -> str:
     )
 
 
+class _MarkedComments:
+    def __init__(self, host: _CodeHost) -> None:
+        self._host = host
+
+    async def lookup_matches_writer(self, target: ReplyTarget) -> bool:
+        self._host.identity_lookup_calls.append(target)
+        return False
+
+    async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> Any:
+        key = (target, marker)
+        exists = key in self._host.comments
+        self._host.comment_calls.append((target, marker, body))
+        if self._host.comment_block is not None:
+            try:
+                async with asyncio.timeout(self._host.comment_outer_deadline):
+                    await self._host.comment_block.wait()
+            except TimeoutError:
+                self._host.comment_outer_timed_out = True
+                raise
+        if self._host.comment_fail is not None:
+            raise self._host.comment_fail
+        if not exists:
+            self._host.comment_creates += 1
+        self._host.comments[key] = body
+        return None
+
+
 class _CodeHost:
     def __init__(self) -> None:
         self.fail: Exception | None = None
@@ -154,6 +183,27 @@ class _CodeHost:
         self.updated: list[dict[str, Any]] = []
         self.update_fail: Exception | None = None
         self.on_update: Any = None
+        self.comments: dict[tuple[ReplyTarget, str], str] = {}
+        self.comment_calls: list[tuple[ReplyTarget, str, str]] = []
+        self.identity_lookup_calls: list[ReplyTarget] = []
+        self.comment_creates = 0
+        self.comment_fail: Exception | None = None
+        self.comment_block: asyncio.Event | None = None
+        self.comment_outer_deadline = 2.0
+        self.comment_outer_timed_out = False
+        self.pull_reads = 0
+        self.marked_comments_override: Any = None
+        self.marked_comments_requests = 0
+        self.marked_comments_fail: Exception | None = None
+
+    @property
+    def marked_comments(self) -> Any:
+        if self.marked_comments_override is not None:
+            return self.marked_comments_override
+        self.marked_comments_requests += 1
+        if self.marked_comments_fail is not None:
+            raise self.marked_comments_fail
+        return _MarkedComments(self)
 
     def _pull(self, repository: RepositoryRef, **overrides: Any) -> PullRequest:
         values: dict[str, Any] = {
@@ -173,6 +223,7 @@ class _CodeHost:
 
     async def read_pull_request(self, pull_request: PullRequestRef) -> PullRequest:
         self._maybe_fail()
+        self.pull_reads += 1
         return self._pull(
             pull_request.repository, state=self.read_state, title=self.title, body=self.body
         )
@@ -3188,3 +3239,291 @@ def test_mixed_case_repository_spelling_round_trips_through_metadata_and_adoptio
     assert recovered.status_code == 200, recovered.text
     assert recovered.json()["number"] == PR_NUMBER
     assert code_host.opened == []
+
+
+def _commit_body(note: str | None) -> str:
+    note_section = f"\n\n## This commit\n\n{note}" if note is not None else ""
+    return (
+        "## What changed\n\nSomething changed."
+        "\n\n<details>\n<summary>Technical details</summary>\n\n"
+        f"## Checks\n\nran tests{note_section}\n\n</details>\n"
+    )
+
+
+def _open_approved_pull_request(
+    client: TestClient, publication: dict[str, Any], code_host: _CodeHost
+) -> None:
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = publication["title"]
+    code_host.body = publication["body"]
+    code_host.existing = _matching_pull(publication, code_host)
+    adopted = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": True},
+        headers=WORKER_HEADERS,
+    )
+    assert adopted.status_code == 200, adopted.text
+    _open_pr(client, publication["id"])
+
+
+def _refresh_text(client: TestClient, publication: dict[str, Any], head_sha: str) -> Any:
+    return client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": head_sha},
+        headers=WORKER_HEADERS,
+    )
+
+
+def test_commit_note_posts_one_comment_per_later_commit_and_repeats_do_not_duplicate(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    reads_before = code_host.pull_reads
+    refreshed_second = _refresh_text(client, second, "2" * 40)
+    assert refreshed_second.status_code == 200, refreshed_second.text
+    assert code_host.pull_reads == reads_before + 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds only tests."),
+    )
+    code_host.pull_head_sha = "3" * 40
+    refreshed_third = _refresh_text(client, third, "3" * 40)
+    assert refreshed_third.status_code == 200, refreshed_third.text
+
+    assert second["id"] != third["id"]
+    assert len(code_host.comments) == 2
+    notes = {key[1]: body for key, body in code_host.comments.items()}
+    assert notes[f"curie-commit-note:{'2' * 40}"] == (
+        f"**What this commit changed**\n\nAdds the guard.\n\nCommit {'2' * 40}"
+    )
+    assert notes[f"curie-commit-note:{'3' * 40}"] == (
+        f"**What this commit changed**\n\nAdds only tests.\n\nCommit {'3' * 40}"
+    )
+    assert "\u200b" not in notes[f"curie-commit-note:{'2' * 40}"]
+    target = ReplyTarget(
+        "pull_request",
+        pull_request=PullRequestRef(
+            RepositoryRef("github", "github.com", "101", REPO), str(PR_NUMBER)
+        ),
+    )
+    assert all(key[0] == target for key in code_host.comments)
+
+    repeated = _refresh_text(client, third, "3" * 40)
+    assert repeated.status_code == 200, repeated.text
+    assert len(code_host.comments) == 2
+    assert len(code_host.comment_calls) == 3
+    assert code_host.comment_creates == 2
+    assert code_host.identity_lookup_calls == []
+
+
+def test_commit_note_uses_one_comment_for_the_same_commit_through_two_publications(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    recovered = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    assert recovered["id"] != second["id"]
+    response = _refresh_text(client, recovered, "2" * 40)
+    assert response.status_code == 200, response.text
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 2
+    assert code_host.comment_creates == 1
+    [key] = code_host.comments
+    assert key[1] == f"curie-commit-note:{'2' * 40}"
+
+
+def test_commit_note_skips_a_publication_without_a_note_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body(None),
+    )
+    code_host.pull_head_sha = "3" * 40
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+    assert _lineage_text_hashes(third) == (_digest(third["title"]), _digest(third["body"]))
+
+
+def test_commit_note_skips_a_closed_pull_request_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds tests."),
+    )
+    code_host.pull_head_sha = "3" * 40
+    code_host.read_state = PullRequestState.CLOSED
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "closed"
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+
+
+def test_commit_note_skips_a_pull_request_at_another_head_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds tests."),
+    )
+    code_host.pull_head_sha = "4" * 40
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert response.json()["head_sha"] == "4" * 40
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout", "no_marked_comments"])
+def test_commit_note_failure_leaves_the_refresh_answer_and_saved_text_unchanged(
+    failure: str,
+    approved: Seeded,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    if failure == "refused":
+        code_host.comment_fail = Unavailable("github_unavailable")
+    elif failure == "timeout":
+        code_host.comment_block = asyncio.Event()
+        monkeypatch.setattr(
+            publication_code_host, "COMMIT_NOTE_TIMEOUT_SECONDS", 0.05, raising=False
+        )
+    else:
+        code_host.marked_comments_fail = Unsupported(Operation.UPSERT_MARKED)
+
+    response = _refresh_text(client, second, "2" * 40)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert datetime.fromisoformat(payload.pop("updated_at")) == UPDATED_AT
+    assert payload == {
+        "number": PR_NUMBER,
+        "url": PR_URL,
+        "state": "open",
+        "head_sha": "2" * 40,
+        "head_ref": code_host.branch,
+    }
+    assert code_host.updated[-1] == {"title": second["title"], "body": second["body"]}
+    assert code_host.body == second["body"]
+    assert _lineage_text_hashes(second) == (_digest(second["title"]), _digest(second["body"]))
+    if failure == "no_marked_comments":
+        assert code_host.marked_comments_requests == 1
+        assert code_host.comment_calls == []
+    else:
+        assert len(code_host.comment_calls) == 1
+    if failure == "timeout":
+        assert code_host.comment_outer_timed_out is False
+    assert code_host.comments == {}

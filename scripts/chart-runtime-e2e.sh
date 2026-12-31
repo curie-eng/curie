@@ -37,12 +37,17 @@ set -euo pipefail
 # --------------------------------------------------------------------------
 # Config / flags
 # --------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+# shellcheck source=scripts/kube-context-policy.sh
+source "$REPO_ROOT/scripts/kube-context-policy.sh"
 KUBE_CONTEXT="${CURIE_E2E_KUBE_CONTEXT:-}"
 NAMESPACE="curie-e2eharness"
 RELEASE="e2eharness"
 CHART="charts/curie"
 KEEP=0
 FORCE=0
+SELF_TEST=0
 RUNNER_IMAGE="${CURIE_CHART_E2E_RUNNER_IMAGE:-}"
 EXPECT_VULNERABLE=0
 POD_NAME="e2e-bound-sandbox"
@@ -85,7 +90,9 @@ Options:
                          PASS means the credential IS exposed. Point at an unfixed
                          template to prove the harness discriminates.
   --keep                 Skip teardown (leave namespace + release for debugging).
-  --force                Allow a context outside the kind/k3d/minikube patterns.
+  --force                Allow a context outside the kind/k3d/minikube/scratch patterns.
+                         Deployment-specific contexts are still refused.
+  --self-test            Run the offline context-guard checks and exit.
   --help                 Show this help.
 
 Environment:
@@ -108,20 +115,30 @@ while [[ $# -gt 0 ]]; do
     --expect-vulnerable) EXPECT_VULNERABLE=1; shift ;;
     --keep) KEEP=1; shift ;;
     --force) FORCE=1; shift ;;
+    --self-test) SELF_TEST=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
+if (( SELF_TEST )); then
+  curie_context_guard_self_test "$REPO_ROOT/scripts/check-kube-contexts.py" || exit 1
+  exit 0
+fi
+
 [[ -n "$KUBE_CONTEXT" ]] || { echo "the context flag or CURIE_E2E_KUBE_CONTEXT is required" >&2; exit 2; }
+decision=0
+curie_context_decision "$REPO_ROOT/scripts/check-kube-contexts.py" "$KUBE_CONTEXT" || decision=$?
+case "$decision" in
+  0) ;;
+  1) echo "refusing forbidden kube context $KUBE_CONTEXT" >&2; exit 2 ;;
+  *) echo "could not evaluate kube-context policy" >&2; exit 2 ;;
+esac
 case "$KUBE_CONTEXT" in
-  kind-*|k3d-*|minikube|minikube-*) ;;
-  *) [[ "$FORCE" -eq 1 ]] || { echo "context is not a disposable kind/k3d/minikube context; use --force for another disposable cluster" >&2; exit 2; } ;;
+  kind-*|k3d-*|minikube|minikube-*|*-scratch) ;;
+  *) [[ "$FORCE" -eq 1 ]] || { echo "context is not a disposable kind/k3d/minikube/scratch context; use --force for another disposable cluster" >&2; exit 2; } ;;
 esac
 
-# Resolve repo root from this script's location so --chart is repo-relative.
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 case "$CHART" in
   /*) CHART_PATH="$CHART" ;;
   *) CHART_PATH="$REPO_ROOT/$CHART" ;;
