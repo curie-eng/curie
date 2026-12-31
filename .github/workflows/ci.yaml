@@ -820,6 +820,11 @@ jobs:
       # generator prints the one-line regenerate command.
       - name: CLI pytest file list
         run: uv run python tools/e2e-ci-selection/cli_pytest_files.py --check
+      # The shards also run this file, but a pull request defers them to the
+      # merge queue, so token-shaped text in a test was first refused there
+      # (#6563). It needs no services and takes seconds.
+      - name: Token and tenant name scan
+        run: uv run pytest -q -n 0 tools/factory-e2e/tests/test_recordings_hygiene.py
       - name: Alembic revision gate
         run: uv run python scripts/check-alembic-revisions.py
       - name: Alembic cross-train lineage
