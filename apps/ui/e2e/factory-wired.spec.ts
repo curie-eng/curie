@@ -262,6 +262,9 @@ async function openFactory(page: Page) {
   await page.goto("/?api=1");
   await openDetailedWork(page);
   await expect(page.getByRole("heading", { name: "Coworker", exact: true })).toBeVisible();
+  // The tab row renders once the default agent has settled; wait for it before
+  // clicking a tab so the sidebar's same-named page button is never selected.
+  await expect(tab(page, "Overview")).toBeVisible();
 }
 
 function cardFor(page: Page, repo: string, issue: number) {

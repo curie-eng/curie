@@ -47,6 +47,10 @@ CoworkerTeamRefusalCode = Literal[
     "team_in_use",
     "team_has_members",
     "repository_not_bound",
+    "intake_rule_not_found",
+    "intake_rule_invalid",
+    "pickup_picker_unavailable",
+    "workflow_not_observable",
 ]
 
 
@@ -108,6 +112,143 @@ class CoworkerTeamBackfillIn(_In):
     batch_size: Annotated[int, Field(ge=1, le=2000)] = 500
 
 
+class SignalConditionIn(_In):
+    field: Name
+    operator: Annotated[str, Field(min_length=1, max_length=40)]
+    value: object = None
+
+
+class SignalConditionOut(BaseModel):
+    field: str
+    operator: str
+    value: object | None = None
+
+
+class CoworkerIntakeRuleDraftIn(_In):
+    work_type_id: JsonUuid
+    agent_id: JsonUuid
+    signal_key: Name
+    provider_kind: IdentityText
+    source_host: IdentityText = ""
+    connection_name: IdentityText = ""
+    binding_name: IdentityText = ""
+    resource_kind: ScopeKind = "repository"
+    resource_native_id: IdentityText
+    resource_display_name: Description = ""
+    pickup_labels: list[Name] = Field(default_factory=list)
+    conditions: list[SignalConditionIn] = Field(default_factory=list)
+    notes: Description = ""
+    enabled: bool = True
+
+
+class CoworkerIntakeRuleIn(CoworkerIntakeRuleDraftIn):
+    expected_version: ExpectedVersion
+
+
+class CoworkerIntakeRuleOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    team_name: str
+    work_type_id: uuid.UUID
+    work_type_slug: str
+    work_type_name: str
+    agent_id: uuid.UUID | None
+    agent_name: str | None
+    signal_key: str
+    provider_kind: str
+    source_host: str
+    connection_name: str
+    binding_name: str
+    resource_kind: ScopeKind
+    resource_native_id: str
+    resource_display_name: str
+    pickup_labels: list[str]
+    conditions: list[SignalConditionOut]
+    notes: str
+    enabled: bool
+    match_summary: str
+    legacy_trigger_id: uuid.UUID | None
+    updated_by: FactoryAutonomyActorOut | None
+    updated_at: datetime | None
+
+
+class CoworkerIntakeRulePreviewIn(_In):
+    signal_key: Name
+    sample: dict[str, object] = Field(default_factory=dict)
+    labels: list[Name] = Field(default_factory=list)
+    rule: CoworkerIntakeRuleDraftIn | None = None
+    rule_id: JsonUuid | None = None
+
+
+class CoworkerIntakeRuleMatchOut(BaseModel):
+    rule_id: uuid.UUID | None
+    team_id: uuid.UUID
+    team_name: str
+    work_type_id: uuid.UUID
+    work_type_name: str
+    agent_id: uuid.UUID | None
+    agent_name: str | None
+    status: Literal["match", "disabled", "denied", "policy_off", "no_agent"]
+    reason: str
+    match_summary: str
+
+
+class CoworkerIntakeRulePreviewOut(BaseModel):
+    outcome: Literal["match", "no_match", "denied", "conflict"]
+    message: str
+    matches: list[CoworkerIntakeRuleMatchOut]
+
+
+class ProviderResourceOut(BaseModel):
+    connection_name: str
+    provider_kind: str
+    provider_name: str
+    source_host: str
+    binding_name: str
+    resource_kind: ScopeKind
+    resource_native_id: str
+    resource_path: str
+    display_name: str
+    team_scope: bool
+    configured: bool
+    observable: bool
+    limitation: str | None = None
+
+
+class ProviderOptionsOut(BaseModel):
+    signal_key: str
+    resources: list[ProviderResourceOut]
+    label_picker_available: bool
+    workflow_picker_available: bool
+    independent_pickup: bool
+    limitation: str | None = None
+
+
+class ProviderLabelOut(BaseModel):
+    name: str
+
+
+class ProviderLabelsOut(BaseModel):
+    labels: list[ProviderLabelOut]
+    observable: bool
+    limitation: str | None = None
+
+
+class ProviderWorkflowOut(BaseModel):
+    id: int
+    name: str
+    path: str
+    state: str
+    observable: bool
+    limitation: str | None = None
+
+
+class ProviderWorkflowsOut(BaseModel):
+    workflows: list[ProviderWorkflowOut]
+    observable: bool
+    limitation: str | None = None
+
+
 class CoworkerTeamOwnerOut(BaseModel):
     principal_id: uuid.UUID
     display_name: str | None
@@ -167,6 +308,7 @@ class CoworkerTeamOut(BaseModel):
     default_autonomy_level: Level
     default_question_policy: str
     work_types: list[CoworkerWorkTypeOut]
+    intake_rules: list[CoworkerIntakeRuleOut]
     levels: list[FactoryAutonomyLevelOut]
     always_ask: str
     answer_surfaces: list[Literal["github", "slack", "console"]]

@@ -267,6 +267,7 @@ def make_team_readback(**overrides: Any) -> TeamReadback:
         "default_autonomy_level": AutonomyLevel.GUIDED,
         "default_question_policy": "",
         "work_types": (),
+        "intake_rules": (),
         "seeded_selected_work_type_id": None,
         "seeded_ci_work_type_id": None,
         "version": 1,

@@ -15,6 +15,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from . import coworker_intake
 from .factory_autonomy import (
     INITIAL_FACTORY_LEVEL,
     AutonomyLevel,
@@ -31,6 +32,7 @@ from .models import (
     COWORKER_SLUG_REGEX,
     Agent,
     AgentChannel,
+    CoworkerIntakeRule,
     CoworkerTeam,
     CoworkerTeamMember,
     CoworkerTeamOwner,
@@ -118,6 +120,10 @@ class TeamHasMembers(ValueError):
 
 class RepositoryNotBound(ValueError):
     """No binding of this deployment's forges config lists the repository."""
+
+
+class IntakeRuleNotFound(LookupError):
+    """Unknown intake rule on the team."""
 
 
 def repository_bound(forges: ForgesConfig, repository: RepositoryRef) -> bool:
@@ -267,6 +273,7 @@ class TeamReadback:
     default_autonomy_level: AutonomyLevel
     default_question_policy: str
     work_types: tuple[WorkTypeReadback, ...]
+    intake_rules: tuple[coworker_intake.IntakeRuleReadback, ...]
     seeded_selected_work_type_id: uuid.UUID | None
     seeded_ci_work_type_id: uuid.UUID | None
     version: int
@@ -691,6 +698,7 @@ async def _hydrate_teams_in(
     for wt in wt_rows:
         wts_by_team[wt.team_id].append(wt)
 
+    rules_by_team = await coworker_intake.rules_for_team_in(session, team_ids)
     readbacks: list[TeamReadback] = []
     for team in sorted(teams, key=lambda item: (item.slug, item.id)):
         work_types = tuple(
@@ -734,6 +742,7 @@ async def _hydrate_teams_in(
                 default_autonomy_level=AutonomyLevel(team.default_autonomy_level),
                 default_question_policy=team.default_question_policy,
                 work_types=work_types,
+                intake_rules=rules_by_team.get(team.id, ()),
                 seeded_selected_work_type_id=team.seeded_selected_work_type_id,
                 seeded_ci_work_type_id=team.seeded_ci_work_type_id,
                 version=team.version,
@@ -1612,6 +1621,244 @@ async def delete_work_type_in(
     except IntegrityError as exc:
         _raise_mapped_integrity_error(exc, work_type_id_hint=work_type_id)
 
+    return TeamWritten(
+        team=await read_team_in(session, team_id, tenant_id=tenant_id), changed=True
+    )
+
+
+async def _validate_rule_scope_in(
+    session: AsyncSession,
+    *,
+    team_id: uuid.UUID,
+    work_type_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    spec: coworker_intake.IntakeRuleSpec,
+) -> None:
+    work_type = await session.scalar(
+        select(CoworkerWorkType.id).where(
+            CoworkerWorkType.team_id == team_id,
+            CoworkerWorkType.id == work_type_id,
+        )
+    )
+    if work_type is None:
+        raise WorkTypeNotFound(str(work_type_id))
+    member = await session.scalar(
+        select(CoworkerTeamMember.agent_id).where(
+            CoworkerTeamMember.team_id == team_id,
+            CoworkerTeamMember.agent_id == agent_id,
+        )
+    )
+    if member is None:
+        raise ValueError("assigned co-worker must be a member of this team")
+    scopes = (
+        await session.execute(
+            select(
+                CoworkerTeamScope.resource_kind,
+                CoworkerTeamScope.provider_kind,
+                CoworkerTeamScope.host,
+                CoworkerTeamScope.external_id,
+                CoworkerTeamScope.display_name,
+            ).where(CoworkerTeamScope.team_id == team_id)
+        )
+    ).all()
+    matching = any(
+        scope.provider_kind == spec.provider_kind
+        and (not scope.host or not spec.source_host or scope.host == spec.source_host)
+        and scope.resource_kind in (
+            ("tracker", "repository")
+            if spec.signal_key == "tracker.issue_selected"
+            else ("repository",)
+        )
+        and scope.external_id in {spec.resource_native_id, spec.resource_path}
+        for scope in scopes
+    )
+    if not matching:
+        raise coworker_intake.IntakeRuleError(
+            "resource_out_of_scope",
+            "The selected resource is outside this team's scope.",
+        )
+
+
+async def upsert_intake_rule_in(
+    session: AsyncSession,
+    team_id: uuid.UUID,
+    rule_id: uuid.UUID | None,
+    spec: coworker_intake.IntakeRuleSpec,
+    expected_version: int,
+    actor: Actor,
+    forges: ForgesConfig,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> TeamWritten | TeamConflict:
+    _validate_actor(actor)
+    validated = coworker_intake.validate_rule_spec(spec, forges=forges)
+    if validated.work_type_id is None or validated.agent_id is None:
+        raise ValueError("work type and co-worker are required")
+    team_stmt = select(CoworkerTeam.id, CoworkerTeam.tenant_id, CoworkerTeam.version).where(
+        CoworkerTeam.id == team_id
+    )
+    if tenant_id is not None:
+        team_stmt = team_stmt.where(CoworkerTeam.tenant_id == tenant_id)
+    team_row = (await session.execute(team_stmt.with_for_update())).one_or_none()
+    if team_row is None:
+        raise TeamNotFound(str(team_id))
+    if team_row.version != expected_version:
+        return TeamConflict(current=await read_team_in(session, team_id, tenant_id=tenant_id))
+    await _validate_rule_scope_in(
+        session,
+        team_id=team_id,
+        work_type_id=validated.work_type_id,
+        agent_id=validated.agent_id,
+        spec=validated,
+    )
+    labels = list(validated.pickup_labels)
+    conditions = [condition.as_dict() for condition in validated.conditions]
+    values: dict[str, Any] = {
+        "work_type_id": validated.work_type_id,
+        "agent_id": validated.agent_id,
+        "signal_key": validated.signal_key,
+        "provider_kind": validated.provider_kind,
+        "source_host": validated.source_host,
+        "connection_name": validated.connection_name,
+        "binding_name": validated.binding_name,
+        "resource_kind": validated.resource_kind,
+        "resource_native_id": validated.resource_native_id,
+        "resource_display_name": validated.resource_display_name,
+        "pickup_labels": labels,
+        "conditions": conditions,
+        "notes": validated.notes,
+        "enabled": validated.enabled,
+        "legacy_trigger_id": None,
+        "updated_by_id": actor.id,
+        "updated_by_login": actor.login,
+        "updated_at": func.now(),
+    }
+    existing: CoworkerIntakeRule | None = None
+    if rule_id is not None:
+        existing = (
+            await session.execute(
+                select(CoworkerIntakeRule)
+                .where(
+                    CoworkerIntakeRule.id == rule_id,
+                    CoworkerIntakeRule.team_id == team_id,
+                )
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if existing is None:
+            raise IntakeRuleNotFound(str(rule_id))
+        changed = any(
+            getattr(existing, key) != value
+            for key, value in {
+                "work_type_id": values["work_type_id"],
+                "agent_id": values["agent_id"],
+                "signal_key": values["signal_key"],
+                "provider_kind": values["provider_kind"],
+                "source_host": values["source_host"],
+                "connection_name": values["connection_name"],
+                "binding_name": values["binding_name"],
+                "resource_kind": values["resource_kind"],
+                "resource_native_id": values["resource_native_id"],
+                "resource_display_name": values["resource_display_name"],
+                "pickup_labels": labels,
+                "conditions": conditions,
+                "notes": values["notes"],
+                "enabled": values["enabled"],
+            }.items()
+        )
+        if not changed:
+            return TeamWritten(
+                team=await read_team_in(session, team_id, tenant_id=tenant_id), changed=False
+            )
+    try:
+        async with session.begin_nested():
+            if existing is None:
+                await session.execute(
+                    pg_insert(CoworkerIntakeRule).values(
+                        id=uuid.uuid4(),
+                        tenant_id=team_row.tenant_id,
+                        team_id=team_id,
+                        created_at=func.now(),
+                        **values,
+                    )
+                )
+            else:
+                await session.execute(
+                    update(CoworkerIntakeRule)
+                    .where(CoworkerIntakeRule.id == rule_id)
+                    .values(**values)
+                )
+            # Legacy triggers remain untouched: saving a typed rule is additive
+            # and must not silently change or retire an existing admission path.
+            await session.execute(
+                update(CoworkerTeam)
+                .where(CoworkerTeam.id == team_id)
+                .values(
+                    version=CoworkerTeam.version + 1,
+                    policy_version=CoworkerTeam.policy_version + 1,
+                    updated_by_id=actor.id,
+                    updated_by_login=actor.login,
+                    updated_at=func.now(),
+                )
+            )
+    except IntegrityError as exc:
+        _raise_mapped_integrity_error(exc)
+    return TeamWritten(
+        team=await read_team_in(session, team_id, tenant_id=tenant_id), changed=True
+    )
+
+
+async def delete_intake_rule_in(
+    session: AsyncSession,
+    team_id: uuid.UUID,
+    rule_id: uuid.UUID,
+    expected_version: int,
+    actor: Actor,
+    *,
+    tenant_id: uuid.UUID | None = None,
+) -> TeamWritten | TeamConflict:
+    _validate_actor(actor)
+    team_stmt = select(CoworkerTeam.id, CoworkerTeam.version).where(
+        CoworkerTeam.id == team_id
+    )
+    if tenant_id is not None:
+        team_stmt = team_stmt.where(CoworkerTeam.tenant_id == tenant_id)
+    team_row = (await session.execute(team_stmt.with_for_update())).one_or_none()
+    if team_row is None:
+        raise TeamNotFound(str(team_id))
+    if team_row.version != expected_version:
+        return TeamConflict(current=await read_team_in(session, team_id, tenant_id=tenant_id))
+    row = (
+        await session.execute(
+            select(CoworkerIntakeRule)
+            .where(
+                CoworkerIntakeRule.id == rule_id,
+                CoworkerIntakeRule.team_id == team_id,
+            )
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        raise IntakeRuleNotFound(str(rule_id))
+    try:
+        async with session.begin_nested():
+            await session.execute(
+                delete(CoworkerIntakeRule).where(CoworkerIntakeRule.id == rule_id)
+            )
+            # Deleting a rule does not touch existing legacy trigger settings.
+            await session.execute(
+                update(CoworkerTeam)
+                .where(CoworkerTeam.id == team_id)
+                .values(
+                    version=CoworkerTeam.version + 1,
+                    policy_version=CoworkerTeam.policy_version + 1,
+                    updated_by_id=actor.id,
+                    updated_by_login=actor.login,
+                    updated_at=func.now(),
+                )
+            )
+    except IntegrityError as exc:
+        _raise_mapped_integrity_error(exc)
     return TeamWritten(
         team=await read_team_in(session, team_id, tenant_id=tenant_id), changed=True
     )

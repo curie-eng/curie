@@ -133,7 +133,9 @@ logger = logging.getLogger(__name__)
 ISSUE_READ_SECONDS = 10.0
 # Admission refusals that mean the owner's enrollment changed after it was read.
 _ENROLLMENT_CODES = frozenset({"enrollment_inactive", "enrollment_generation_mismatch"})
-_ADMISSION_REFUSAL_CODES = frozenset({"policy_off", "admission_denied", "trigger_unmatched"})
+_ADMISSION_REFUSAL_CODES = frozenset(
+    {"policy_off", "admission_denied", "trigger_unmatched", "intake_conflict"}
+)
 _ORIGIN = "kickoff"
 # The agent surface kind that serves a GitHub repository's issues.
 _GITHUB_SURFACE = SURFACE_KIND[GITHUB]

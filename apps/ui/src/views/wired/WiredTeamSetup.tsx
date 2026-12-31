@@ -32,7 +32,7 @@ type Tab = "scope" | "work-types" | "triggers" | "policies";
 const TABS = [
   ["scope", "Scope"],
   ["work-types", "Work types"],
-  ["triggers", "Triggers"],
+  ["triggers", "Work intake"],
   ["policies", "Policies"],
 ] as const;
 
@@ -91,15 +91,24 @@ function ScopeFact({ label, value }: { label: string; value: string }) {
 
 export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers" | "autonomy" }) {
   const queryClient = useQueryClient();
+  const { state } = useStore();
   const selection = useOptionalTeam();
   const teams = useQuery({ queryKey: TEAMS_KEY, queryFn: () => listCoworkerTeams() });
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("scope");
+  const [tab, setTab] = useState<Tab>(() => (state.workIntakeFocus ? "triggers" : "scope"));
   const [banner, setBanner] = useState<string | null>(null);
 
   const list = teams.data ?? [];
   const activeId = selection?.selectedId ?? selectedId;
   const team = list.find((t) => t.id === activeId) ?? list[0] ?? null;
+  const intakeFocus =
+    state.workIntakeFocus && team && (!state.workIntakeFocus.teamId || state.workIntakeFocus.teamId === team.id)
+      ? state.workIntakeFocus.workTypeId
+      : undefined;
+
+  useEffect(() => {
+    if (intakeFocus) setTab("triggers");
+  }, [intakeFocus]);
 
   const replace = (next: CoworkerTeam) =>
     queryClient.setQueryData<CoworkerTeam[]>(TEAMS_KEY, (cur) => {
@@ -152,7 +161,7 @@ export function WiredTeamSetup({ mode = "setup" }: { mode?: "setup" | "coworkers
               {mode === "setup" && tab === "scope" ? (
                 <ScopeTab key={team.id} team={team} teams={list} onSaved={onSaved} onConflict={onConflict} />
               ) : null}
-              {mode === "setup" && tab !== "scope" ? <WiredTeamWorkSetup team={team} section={tab} onSaved={onSaved} onConflict={onConflict} /> : null}
+              {mode === "setup" && tab !== "scope" ? <WiredTeamWorkSetup team={team} section={tab} onSaved={onSaved} onConflict={onConflict} focusWorkTypeId={intakeFocus} /> : null}
               {mode === "autonomy" ? <WiredTeamWorkSetup team={team} section="autonomy" onSaved={onSaved} onConflict={onConflict} /> : null}
               {mode === "coworkers" ? <CoWorkersPage team={team} teams={list} /> : null}
             </>
@@ -580,7 +589,7 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
     finally { setBusy(false); }
   };
   return <div data-testid="team-routing" style={{ display: "grid", gap: 15 }}>
-    <p style={{ color: C.muted, fontSize: 12.5, lineHeight: 1.5, margin: 0 }}>Route version control and tracker sources to co-workers. Team repositories and trackers are listed in Scope; work type triggers are configured in Triggers.</p>
+    <p style={{ color: C.muted, fontSize: 12.5, lineHeight: 1.5, margin: 0 }}>Route version control and tracker sources to co-workers. Team repositories and trackers are listed in Scope; work type intake rules and compatibility triggers are configured in Work intake.</p>
     <Card><h2 style={{ color: C.text, fontSize: 15, fontWeight: 550, margin: "0 0 12px" }}>Routing</h2>
       <div style={{ overflowX: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse" }}><thead><tr>{["Source", "Address", "Co-worker", "Actions"].map((heading) => <th key={heading} style={{ ...ROUTE_CELL, textAlign: "left", color: C.muted, fontWeight: 500 }}>{heading}</th>)}</tr></thead><tbody>{routes.map((route, index) => <RouteRow key={`${route.agentId}:${route.binding.kind}:${route.binding.address}:${route.binding.adapter ?? ""}:${index}`} {...route} onChanged={refresh} />)}
         {!routes.length ? <tr><td colSpan={4} style={ROUTE_CELL}>No version control or tracker routes are configured.</td></tr> : null}</tbody></table></div>

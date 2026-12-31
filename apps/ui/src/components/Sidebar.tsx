@@ -9,6 +9,7 @@ import { useOptionalTeam } from "../state/team";
 const ITEMS: [Nav, string][] = [
   ["overview", "Overview"],
   ["work", "Work"],
+  ["signals", "Signals"],
   ["observability", "Approvals"],
   ["autonomy", "Autonomy"],
   ["co-workers", "Co-workers"],

@@ -32,7 +32,7 @@ export function TeamOverview() {
         {[
           { label: "Active co-workers", count: team.members.length, detail: team.members.map((member) => member.agent_name).join(", ") || "None assigned" },
           { label: "Work types", count: team.work_types.length, detail: "Shared four-status lifecycle" },
-          { label: "Triggers", count: triggerCount, detail: "Configured intake signals" },
+          { label: "Work intake", count: triggerCount, detail: "Configured intake signals" },
         ].map((metric) => <Card key={metric.label}>
           <div style={{ color: C.muted, fontSize: 12 }}>{metric.label}</div>
           <div style={{ color: C.text, fontSize: 26, margin: "6px 0" }}>{metric.count}</div>
@@ -52,7 +52,7 @@ export function TeamOverview() {
         </Card>
         <Card>
           <h2 style={{ color: C.text, fontSize: 15, margin: "0 0 12px" }}>How work moves</h2>
-          <p style={{ color: C.text2, fontSize: 13, lineHeight: 1.5, margin: "0 0 14px" }}>Triggers admit work into a type. Every item moves through the same four statuses; its activities and outcome are recorded on the item.</p>
+          <p style={{ color: C.text2, fontSize: 13, lineHeight: 1.5, margin: "0 0 14px" }}>Intake rules admit work into a type. Every item moves through the same four statuses; its activities and outcome are recorded on the item.</p>
           <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
             {["Queued", "Working", "Needs human input", "Completed"].map((status, index) => <span key={status} style={{ display: "inline-flex", alignItems: "center", gap: 7 }}><Chip color={index === 2 ? C.warn : index === 3 ? C.brand : C.text2}>{status}</Chip>{index < 3 ? <span style={{ color: C.muted }}>→</span> : null}</span>)}
           </div>

@@ -1370,6 +1370,15 @@ export type CoworkerWorkTypeTrigger = Schemas["CoworkerWorkTypeTriggerOut"];
 export type CoworkerTeamCreateIn = Schemas["CoworkerTeamCreateIn"];
 export type CoworkerTeamPatchIn = Schemas["CoworkerTeamPatchIn"];
 export type CoworkerWorkTypeIn = Schemas["CoworkerWorkTypeIn"];
+export type CoworkerIntakeRule = Schemas["CoworkerIntakeRuleOut"];
+export type CoworkerIntakeRuleIn = Schemas["CoworkerIntakeRuleIn"];
+export type CoworkerIntakeRuleDraftIn = Schemas["CoworkerIntakeRuleDraftIn"];
+export type CoworkerIntakeRulePreviewIn = Schemas["CoworkerIntakeRulePreviewIn"];
+export type CoworkerIntakeRulePreview = Schemas["CoworkerIntakeRulePreviewOut"];
+export type SignalCatalog = Schemas["SignalCatalog"];
+export type ProviderOptions = Schemas["ProviderOptionsOut"];
+export type ProviderLabels = Schemas["ProviderLabelsOut"];
+export type ProviderWorkflows = Schemas["ProviderWorkflowsOut"];
 export type CoworkerTeamConflict = Schemas["CoworkerTeamConflict"];
 export type CoworkerTeamRefusal = Schemas["CoworkerTeamRefusal"];
 export type CoworkerTeamRefusalCode = CoworkerTeamRefusal["detail"]["code"];
@@ -1487,6 +1496,88 @@ export async function deleteCoworkerWorkType(
     coworkerTeamPath(
       teamId,
       `/work-types/${encodeURIComponent(workTypeId)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
+    ),
+    { method: "DELETE" },
+  );
+  return coworkerTeamOrThrow(resp);
+}
+
+// ---- Signals and persisted intake rules (ADR 0312, #6381) ----
+
+export async function getSignalCatalog(): Promise<SignalCatalog> {
+  const resp = await request("/signals/catalog");
+  if (!resp.ok) throw new ApiError(resp.status, `Could not load signals (HTTP ${resp.status}).`);
+  return (await resp.json()) as SignalCatalog;
+}
+
+export async function listProviderOptions(
+  teamId: string,
+  signalKey: string,
+): Promise<ProviderOptions> {
+  const query = `?signal_key=${encodeURIComponent(signalKey)}`;
+  const resp = await request(coworkerTeamPath(teamId, `/provider-options${query}`));
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return (await resp.json()) as ProviderOptions;
+}
+
+export async function listProviderLabels(
+  teamId: string,
+  connectionName: string,
+  resourceNativeId: string,
+): Promise<ProviderLabels> {
+  const query = `?connection_name=${encodeURIComponent(connectionName)}&resource_native_id=${encodeURIComponent(resourceNativeId)}`;
+  const resp = await request(coworkerTeamPath(teamId, `/provider-options/labels${query}`));
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return (await resp.json()) as ProviderLabels;
+}
+
+export async function listProviderWorkflows(
+  teamId: string,
+  connectionName: string,
+  resourceNativeId: string,
+): Promise<ProviderWorkflows> {
+  const query = `?connection_name=${encodeURIComponent(connectionName)}&resource_native_id=${encodeURIComponent(resourceNativeId)}`;
+  const resp = await request(coworkerTeamPath(teamId, `/provider-options/workflows${query}`));
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return (await resp.json()) as ProviderWorkflows;
+}
+
+export async function previewIntakeRule(
+  teamId: string,
+  input: CoworkerIntakeRulePreviewIn,
+): Promise<CoworkerIntakeRulePreview> {
+  const resp = await request(
+    coworkerTeamPath(teamId, "/intake-rules/preview"),
+    jsonBody("POST", input),
+  );
+  if (!resp.ok) return coworkerTeamFailure(resp);
+  return (await resp.json()) as CoworkerIntakeRulePreview;
+}
+
+export async function upsertCoworkerIntakeRule(
+  teamId: string,
+  ruleId: string | null,
+  input: CoworkerIntakeRuleIn,
+): Promise<CoworkerTeam> {
+  const resp =
+    ruleId === null
+      ? await request(coworkerTeamPath(teamId, "/intake-rules"), jsonBody("POST", input))
+      : await request(
+          coworkerTeamPath(teamId, `/intake-rules/${encodeURIComponent(ruleId)}`),
+          jsonBody("PUT", input),
+        );
+  return coworkerTeamOrThrow(resp);
+}
+
+export async function deleteCoworkerIntakeRule(
+  teamId: string,
+  ruleId: string,
+  expectedVersion: number,
+): Promise<CoworkerTeam> {
+  const resp = await request(
+    coworkerTeamPath(
+      teamId,
+      `/intake-rules/${encodeURIComponent(ruleId)}?expected_version=${encodeURIComponent(String(expectedVersion))}`,
     ),
     { method: "DELETE" },
   );

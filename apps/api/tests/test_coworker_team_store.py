@@ -1549,3 +1549,145 @@ def test_delete_team_refuses_foreign_tenant(clean_db: None) -> None:
                 await read_team_in(session, team.id, tenant_id=DEFAULT_TENANT_ID)
 
     _run(body)
+
+
+def test_intake_rule_crud_cas_validation_and_legacy_replacement(clean_db: None) -> None:
+    from curie_api import coworker_intake, coworker_team_store
+    from curie_api.coworker_team_store import IntakeRuleNotFound
+
+    upsert_intake_rule_in = coworker_team_store.upsert_intake_rule_in
+    delete_intake_rule_in = coworker_team_store.delete_intake_rule_in
+
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id = await seed_agent(sessions, name="acme-rule-bot")
+        team = await seed_team(sessions, slug="rule-team", agent_ids=[agent_id])
+        work_type_id = await seed_work_type(
+            sessions,
+            team,
+            slug="selected-issue",
+            triggers=[TriggerSpec(trigger_kind="label")],
+        )
+        async with sessions.begin() as session:
+            session.add(
+                CoworkerTeamScope(
+                    id=uuid.uuid4(),
+                    tenant_id=DEFAULT_TENANT_ID,
+                    team_id=team.id,
+                    resource_kind="tracker",
+                    provider_kind="github",
+                    host="github.com",
+                    external_id=str(REPO_ID),
+                    display_name=REPO,
+                )
+            )
+
+        spec = coworker_intake.IntakeRuleSpec(
+            work_type_id=work_type_id,
+            agent_id=agent_id,
+            signal_key=coworker_intake.TRACKER_SIGNAL_KEY,
+            provider_kind="github",
+            source_host="github.com",
+            connection_name="github",
+            resource_kind="tracker",
+            resource_native_id=str(REPO_ID),
+            resource_display_name=REPO,
+            pickup_labels=("curie-factory", "bug"),
+            conditions=(
+                coworker_intake.IntakeCondition(field="label", operator="exists", value=None),
+            ),
+            notes="Descriptive only",
+        )
+        async with sessions.begin() as session:
+            created = await upsert_intake_rule_in(
+                session, team.id, None, spec, 1, ADA, FORGES
+            )
+        assert isinstance(created, TeamWritten)
+        assert created.changed is True
+        assert created.team.version == 2
+        assert len(created.team.intake_rules) == 1
+        rule = created.team.intake_rules[0]
+        assert rule.provider_kind == "github"
+        assert rule.connection_name == "github"
+        assert rule.binding_name == f"repo-{REPO_ID}"
+        assert rule.pickup_labels == ("curie-factory", "bug")
+        assert "any of curie-factory, bug" in rule.match_summary
+        assert "Descriptive only" not in rule.match_summary
+        assert rule.agent_id == agent_id
+
+        # A persisted rule explicitly replaces the legacy label trigger, and
+        # stale writes return the current readback.
+        async with sessions() as session:
+            trigger = await session.scalar(
+                select(CoworkerWorkTypeTrigger).where(
+                    CoworkerWorkTypeTrigger.work_type_id == work_type_id,
+                    CoworkerWorkTypeTrigger.trigger_kind == "label",
+                )
+            )
+            assert trigger is not None and trigger.enabled is True
+            stale = await upsert_intake_rule_in(
+                session, team.id, rule.id, spec, 1, GRACE, FORGES
+            )
+        assert isinstance(stale, TeamConflict)
+        assert stale.current.version == 2
+
+        # Invalid field, operator and out-of-scope resource are refused.
+        bad_field = coworker_intake.IntakeRuleSpec(
+            **{
+                **spec.__dict__,
+                "conditions": (
+                    coworker_intake.IntakeCondition(field="not_a_field", operator="eq", value="x"),
+                ),
+            }
+        )
+        bad_operator = coworker_intake.IntakeRuleSpec(
+            **{
+                **spec.__dict__,
+                "conditions": (
+                    coworker_intake.IntakeCondition(
+                        field="label", operator="starts_with", value="x"
+                    ),
+                ),
+            }
+        )
+        bad_resource = coworker_intake.IntakeRuleSpec(
+            **{**spec.__dict__, "resource_native_id": "999999"}
+        )
+        for invalid in (bad_field, bad_operator, bad_resource):
+            async with sessions.begin() as session:
+                with pytest.raises(coworker_intake.IntakeRuleError):
+                    await upsert_intake_rule_in(
+                        session, team.id, None, invalid, 2, ADA, FORGES
+                    )
+
+        # Updating and deleting an enabled rule preserves the team CAS and
+        # never re-enables the replaced legacy trigger.
+        changed_spec = coworker_intake.IntakeRuleSpec(
+            **{**spec.__dict__, "pickup_labels": ("bug",), "enabled": False}
+        )
+        async with sessions.begin() as session:
+            updated = await upsert_intake_rule_in(
+                session, team.id, rule.id, changed_spec, 2, GRACE, FORGES
+            )
+        assert isinstance(updated, TeamWritten)
+        assert updated.team.version == 3
+        assert updated.team.intake_rules[0].pickup_labels == ("bug",)
+        assert updated.team.intake_rules[0].enabled is False
+        async with sessions.begin() as session:
+            deleted = await delete_intake_rule_in(
+                session, team.id, rule.id, 3, ADA
+            )
+        assert isinstance(deleted, TeamWritten)
+        assert deleted.team.version == 4
+        assert deleted.team.intake_rules == ()
+        async with sessions() as session:
+            trigger = await session.scalar(
+                select(CoworkerWorkTypeTrigger).where(
+                    CoworkerWorkTypeTrigger.work_type_id == work_type_id,
+                    CoworkerWorkTypeTrigger.trigger_kind == "label",
+                )
+            )
+            assert trigger is not None and trigger.enabled is True
+            with pytest.raises(IntakeRuleNotFound):
+                await delete_intake_rule_in(session, team.id, rule.id, 4, ADA)
+
+    _run(body)

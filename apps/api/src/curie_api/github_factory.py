@@ -32,6 +32,7 @@ from curie_api.workitems.lifecycle import (
 )
 
 from . import (
+    coworker_intake,
     factory_decision_github,
     factory_intake_notices,
     factory_questions,
@@ -80,6 +81,7 @@ from .github_review_audit import claim_review_delivery, comment_refusal, settle_
 from .github_review_events import FeedbackIgnored, FeedbackUnavailable, label_actor
 from .models import (
     AgentChannel,
+    CoworkerIntakeRule,
     ExecutionRequest,
     FactoryAnswerReceipt,
     FactoryPollCursor,
@@ -94,15 +96,24 @@ from .personal_execution import (
     OwnerContext,
     existing_work_item_refusal,
 )
-from .signal_occurrences import record_tracker_selection
+from .signal_occurrences import (
+    record_tracker_selection,
+    tracker_issue_logical_work_key,
+    tracker_selection_envelope,
+)
 from .workitem_dispatch import Admission, DispatchConflict
 from .workspace_policy import repository_is_allowed
 
 logger = logging.getLogger(__name__)
 
-_ADMISSION_REFUSAL_CODES = frozenset({"policy_off", "admission_denied", "trigger_unmatched"})
+_ADMISSION_REFUSAL_CODES = frozenset(
+    {"policy_off", "admission_denied", "trigger_unmatched", "intake_conflict"}
+)
+
+INTAKE_CONFLICT_MARKER = "<!-- curie-intake-conflict -->"
 
 IGNORED = {
+    "intake_conflict",
     "unsupported_action",
     "unsupported_event",
     "ordinary_comment",
@@ -204,6 +215,9 @@ class Selection:
     comment_id: int | None = None
     principal: uuid.UUID | None = None
     owner: OwnerContext | None = None
+    work_type_id: uuid.UUID | None = None
+    intake_rule_id: uuid.UUID | None = None
+    rule_routed: bool = False
 
 
 def selection_of(notice: FactoryNotice) -> Selection:
@@ -350,11 +364,23 @@ def _facts(selection: Selection, binding: AgentChannel, registry: ForgeRegistry)
         requester=selection.requester,
         request_id=selection.request_id,
         trigger_label=(
-            effective_trigger_label(binding, registry) if selection.disposition == "admit" else None
+            (
+                selection.label
+                if selection.rule_routed and selection.label
+                else effective_trigger_label(binding, registry)
+            )
+            if selection.disposition == "admit"
+            else None
         ),
         model_auth_mode=get_settings().factory_model_auth_mode,
         admission_signal=(
-            AdmissionSignal("label") if selection.disposition == "admit" else None
+            AdmissionSignal(
+                "label",
+                work_type_id=selection.work_type_id,
+                intake_rule_id=selection.intake_rule_id,
+            )
+            if selection.disposition == "admit"
+            else None
         ),
         hold_on_low_credit=selection.disposition == "admit",
     )
@@ -643,7 +669,7 @@ async def admit_selection(
 
     registry = forges_registry(settings)
     served: frozenset[str] = frozenset()
-    if selection.disposition == "admit":
+    if selection.disposition == "admit" and not selection.rule_routed:
         served = await _refuse_label_admission(
             session, registry, selection, verified, existing, binding
         )
@@ -758,6 +784,79 @@ async def admit_selection(
     return Selected(outcome, result=result)
 
 
+async def rule_pickup_labels(session: AsyncSession, repo: str, repository_id: int) -> set[str]:
+    """Non-legacy pickup labels configured for this repository's tracker rules."""
+
+    rows = (
+        await session.execute(
+            select(CoworkerIntakeRule.pickup_labels).where(
+                CoworkerIntakeRule.signal_key == coworker_intake.TRACKER_SIGNAL_KEY,
+                CoworkerIntakeRule.resource_native_id == str(repository_id),
+                CoworkerIntakeRule.legacy_trigger_id.is_(None),
+                CoworkerIntakeRule.enabled.is_(True),
+            )
+        )
+    ).all()
+    labels: set[str] = set()
+    for (values,) in rows:
+        for value in values or []:
+            if isinstance(value, str) and value:
+                labels.add(value)
+    return labels
+
+
+async def _rules_exist_for_repository(
+    session: AsyncSession, repository_id: int
+) -> bool:
+    return (
+        await session.scalar(
+            select(CoworkerIntakeRule.id)
+            .where(
+                CoworkerIntakeRule.signal_key == coworker_intake.TRACKER_SIGNAL_KEY,
+                CoworkerIntakeRule.resource_native_id == str(repository_id),
+                CoworkerIntakeRule.legacy_trigger_id.is_(None),
+            )
+            .limit(1)
+        )
+    ) is not None
+
+
+async def _comment_intake_conflict(tracker: GitHubTracker, number: int, message: str) -> None:
+    try:
+        await tracker.marked_comments.upsert_marked(
+            ReplyTarget.on_issue(tracker.issue(number)),
+            INTAKE_CONFLICT_MARKER,
+            f"Curie did not start this issue: {message}\n\n{INTAKE_CONFLICT_MARKER}\n",
+        )
+    except ForgeError:
+        raise FeedbackUnavailable("intake_conflict_unavailable") from None
+
+
+def _tracker_occurrence(
+    notice: FactoryNotice, issue: TrackerIssueRef, label: str
+) -> dict[str, Any]:
+    key = tracker_issue_logical_work_key(issue)
+    envelope = tracker_selection_envelope(
+        source_system_kind=issue.kind,
+        source_host=issue.host,
+        resource_native_id=issue.scope_id,
+        subject_native_id=issue.issue_id,
+        provider_event_id=str(notice.label_event_id),
+        occurred_at=notice.label_event_at,
+        label=label,
+        logical_key=key,
+        actor_id=str(notice.sender_id) if notice.sender_id > 0 else None,
+        actor_login=notice.sender_login or None,
+    )
+    envelope["connection_provenance"] = {
+        "tracker_kind": issue.kind,
+        "tracker_host": issue.host,
+        "repository_id": notice.repository_id,
+        "repository_path": notice.repo_full_name,
+    }
+    return envelope
+
+
 async def _record_github_selection(
     session: AsyncSession,
     notice: FactoryNotice,
@@ -833,14 +932,20 @@ async def admit_notice(
                     session, notice, verified, settings, client=client
                 )
             return WebhookResult(status="factory_duplicate")
-        # Preserve the legacy refusal precedence: a repository with no
-        # surface for this label refuses binding_missing before any provider
-        # permission read or occurrence write.
+        # Preserve the legacy refusal precedence when no typed rule exists for
+        # this repository: a repository with no surface for this label refuses
+        # binding_missing before any provider permission read or occurrence
+        # write. A configured rule may select a label outside the legacy
+        # binding route, so authority is checked before rule matching.
         grouped = await bound_labels(session, registry, GITHUB_CHANNEL_KIND, notice.repo_full_name)
         matches = grouped.get(notice.label or "", [])
-        if not matches:
+        typed_rules = await _rules_exist_for_repository(session, notice.repository_id)
+        if not matches and not typed_rules:
             raise FactoryRefused("binding_missing")
         agent_id = matches[0].agent_id if len(matches) == 1 else None
+        rule_binding: AgentChannel | None = None
+        rule_work_type_id: uuid.UUID | None = None
+        rule_id: uuid.UUID | None = None
         reason = notice.actor_refusal
         if reason is None:
             reason = await verified.tracker.label_permission(notice)
@@ -850,6 +955,53 @@ async def admit_notice(
             # remaining routing/admission decisions, without suppressing this
             # admission path.
             await _record_github_selection(session, notice, issue, tracker=verified.tracker)
+        if reason is None and typed_rules:
+            evaluation = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_occurrence(notice, issue, notice.label or ""),
+                labels=tuple(sorted(verified.labels)),
+                existing=existing,
+            )
+            if evaluation.outcome == "conflict":
+                await _comment_intake_conflict(
+                    verified.tracker, notice.issue_number, evaluation.message
+                )
+                return ignored("intake_conflict")
+            if evaluation.outcome == "denied":
+                denial_reason = (
+                    "admission_denied"
+                    if any(match.status == "denied" for match in evaluation.matches)
+                    else "policy_off"
+                )
+                logger.info(
+                    "factory label rule admission refused reason=%s repo=%s issue=%d",
+                    denial_reason,
+                    notice.repo_full_name,
+                    notice.issue_number,
+                )
+                return ignored(denial_reason)
+            if evaluation.outcome == "match" and evaluation.selected is not None:
+                selected_rule = evaluation.selected
+                assert selected_rule.agent_id is not None
+                found_binding = await agent_binding(
+                    session,
+                    selected_rule.agent_id,
+                    GITHUB_CHANNEL_KIND,
+                    notice.repo_full_name,
+                )
+                if found_binding is None:
+                    await _comment_intake_conflict(
+                        verified.tracker,
+                        notice.issue_number,
+                        "the selected co-worker has no GitHub route for this repository.",
+                    )
+                    return ignored("intake_conflict")
+                rule_binding = found_binding
+                agent_id = selected_rule.agent_id
+                rule_work_type_id = selected_rule.work_type_id
+                rule_id = selected_rule.rule.id
+            elif not matches:
+                raise FactoryRefused("binding_missing")
         can_resume = (
             existing is not None
             and existing.model_auth_mode == "personal"
@@ -889,7 +1041,7 @@ async def admit_notice(
             # A resolved principal with no active enrollment can connect a plan.
             # An unresolved actor still needs a link.
             reason = "enrollment_inactive" if principal is not None else "personal_owner_required"
-        if reason is None and len(matches) > 1:
+        if reason is None and len(matches) > 1 and rule_binding is None:
             reason = "binding_ambiguous"
         if reason is not None:
             await factory_intake_notices.record_notice(
@@ -913,10 +1065,21 @@ async def admit_notice(
             raise FactoryRefused("binding_missing")
         binding = found
     else:
-        binding = await resolve_binding(session, registry, notice)
+        binding = (
+            rule_binding
+            if rule_binding is not None
+            else await resolve_binding(session, registry, notice)
+        )
     selected = await admit_selection(
         session,
-        replace(selection_of(notice), principal=principal, owner=owner),
+        replace(
+            selection_of(notice),
+            principal=principal,
+            owner=owner,
+            work_type_id=rule_work_type_id,
+            intake_rule_id=rule_id,
+            rule_routed=rule_binding is not None,
+        ),
         settings,
         verified,
         existing,
@@ -1487,11 +1650,19 @@ async def handle_factory_delivery(
             repository, settings.github_repo_allowlist
         ):
             raise FactoryRefused("repository_not_allowed")
-        labels = (
-            frozenset()
-            if repository is None
-            else frozenset(await bound_labels(session, registry, GITHUB_CHANNEL_KIND, repository))
-        )
+        labels: frozenset[str]
+        if repository is None:
+            labels = frozenset()
+        else:
+            labels = frozenset(
+                await bound_labels(session, registry, GITHUB_CHANNEL_KIND, repository)
+            )
+            repo_payload = payload.get("repository")
+            repo_id = repo_payload.get("id") if isinstance(repo_payload, dict) else None
+            if type(repo_id) is int and repo_id > 0:
+                labels = labels | frozenset(
+                    await rule_pickup_labels(session, repository, repo_id)
+                )
         notice = parse_factory_event(
             event,
             payload,

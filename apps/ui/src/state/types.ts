@@ -6,6 +6,7 @@ export type Nav =
   | "work-items"
   | "factory"
   | "work"
+  | "signals"
   | "autonomy"
   | "co-workers"
   | "cost"
@@ -39,6 +40,7 @@ export interface AppState {
   env: Env;
   obsTab: ObsTab;
   factoryTab: FactoryTab;
+  workIntakeFocus: { teamId?: string; workTypeId: string } | null;
   modal: ModalKind | null;
   toast: string | null;
   confetti: boolean;
@@ -63,6 +65,8 @@ export type Action =
   | { type: "setEnv"; env: Env }
   | { type: "setObsTab"; tab: ObsTab }
   | { type: "setFactoryTab"; tab: FactoryTab }
+  | { type: "openWorkIntake"; workTypeId: string; teamId?: string }
+  | { type: "clearWorkIntakeFocus" }
   | { type: "openAgentDetail"; id: string }
   | { type: "closeAgentDetail" }
   | { type: "deployStart" }

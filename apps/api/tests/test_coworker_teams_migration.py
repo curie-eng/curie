@@ -41,6 +41,7 @@ from curie_api.models import (
     CoworkerWorkTypeTrigger,
     WorkItem,
 )
+from curie_api.schema_compat import current_revision
 from sqlalchemy import make_url, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -1346,3 +1347,73 @@ def test_orm_models_round_trip_against_migrated_schema(
             await engine.dispose()
 
     asyncio.run(exercise())
+
+
+def test_upgrade_0221_to_0222_backfills_compatibility_rules_and_keeps_legacy_triggers(
+    isolated_migration_db: IsolatedMigrationDb,
+) -> None:
+    isolated_migration_db.at("0221")
+    tenant_id = _tenant("acme-rule-tenant")
+    agent_id = _agent(tenant_id, "acme-rule-bot")
+    team_id = _team(tenant_id, slug="acme-rule-team")
+    sql_rows(
+        "INSERT INTO curie.coworker_team_members (team_id, tenant_id, agent_id) "
+        "VALUES (:team, :tenant, :agent)",
+        {"team": team_id, "tenant": tenant_id, "agent": agent_id},
+    )
+    sql_rows(
+        "INSERT INTO curie.coworker_team_scopes "
+        "(id, tenant_id, team_id, resource_kind, provider_kind, host, external_id, display_name) "
+        "VALUES (:id, :tenant, :team, 'tracker', 'github', 'github.com', '4401', 'acme/widgets')",
+        {"id": uuid.uuid4(), "tenant": tenant_id, "team": team_id},
+    )
+    historical_item = _work_item(agent_id, tenant_id=tenant_id, issue_num=42)
+    label_wt = _work_type(tenant_id, team_id, slug="selected-issue", name="Selected issue")
+    label_trigger = _trigger(tenant_id, team_id, label_wt, trigger_kind="label")
+    ci_wt = _work_type(tenant_id, team_id, slug="scheduled-ci-repair", name="Scheduled CI repair")
+    ci_trigger = _trigger(
+        tenant_id,
+        team_id,
+        ci_wt,
+        trigger_kind="ci_workflow",
+        repo_kind="github",
+        repo_host="github.com",
+        repo_project_id="4401",
+        repo_path="acme/widgets",
+        workflow_id=4242,
+    )
+
+    command.upgrade(alembic_config(), "head")
+
+    assert current_revision() == "0222"
+    assert sql_rows(
+        "SELECT id, tracker_issue_id FROM curie.work_items WHERE id = :id",
+        {"id": historical_item},
+    ) == [(historical_item, "42")]
+    rules = sql_dicts(
+        "SELECT signal_key, provider_kind, source_host, resource_native_id, "
+        "pickup_labels, conditions, legacy_trigger_id, enabled, agent_id "
+        "FROM curie.coworker_intake_rules ORDER BY signal_key"
+    )
+    assert len(rules) == 2
+    label_rule = next(row for row in rules if row["signal_key"] == "tracker.issue_selected")
+    assert label_rule["provider_kind"] == "github"
+    assert label_rule["resource_native_id"] == "4401"
+    assert label_rule["pickup_labels"] == []
+    assert label_rule["legacy_trigger_id"] == label_trigger
+    assert label_rule["enabled"] is True
+    assert label_rule["agent_id"] == agent_id
+    ci_rule = next(row for row in rules if row["signal_key"] == "ci.scheduled_test_failure")
+    assert ci_rule["provider_kind"] == "github"
+    assert ci_rule["resource_native_id"] == "4401"
+    assert ci_rule["conditions"] == [
+        {"field": "wrapper_workflow_id", "operator": "eq", "value": 4242}
+    ]
+    assert ci_rule["legacy_trigger_id"] == ci_trigger
+    assert {
+        row[0]
+        for row in sql_rows(
+            "SELECT id FROM curie.coworker_work_type_triggers "
+            "WHERE enabled IS TRUE AND trigger_kind IN ('label', 'ci_workflow')"
+        )
+    } == {label_trigger, ci_trigger}

@@ -8831,6 +8831,560 @@
         "title": "CostReport",
         "type": "object"
       },
+      "CoworkerIntakeRuleDraftIn": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "binding_name": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Binding Name",
+            "type": "string"
+          },
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/SignalConditionIn"
+            },
+            "title": "Conditions",
+            "type": "array"
+          },
+          "connection_name": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Connection Name",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "notes": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Notes",
+            "type": "string"
+          },
+          "pickup_labels": {
+            "items": {
+              "maxLength": 120,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Pickup Labels",
+            "type": "array"
+          },
+          "provider_kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "resource_display_name": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Resource Display Name",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind",
+            "default": "repository"
+          },
+          "resource_native_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Resource Native Id",
+            "type": "string"
+          },
+          "signal_key": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Signal Key",
+            "type": "string"
+          },
+          "source_host": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Source Host",
+            "type": "string"
+          },
+          "work_type_id": {
+            "format": "uuid",
+            "title": "Work Type Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "work_type_id",
+          "agent_id",
+          "signal_key",
+          "provider_kind",
+          "resource_native_id"
+        ],
+        "title": "CoworkerIntakeRuleDraftIn",
+        "type": "object"
+      },
+      "CoworkerIntakeRuleIn": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_id": {
+            "format": "uuid",
+            "title": "Agent Id",
+            "type": "string"
+          },
+          "binding_name": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Binding Name",
+            "type": "string"
+          },
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/SignalConditionIn"
+            },
+            "title": "Conditions",
+            "type": "array"
+          },
+          "connection_name": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Connection Name",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "expected_version": {
+            "maximum": 2147483647.0,
+            "minimum": 1.0,
+            "title": "Expected Version",
+            "type": "integer"
+          },
+          "notes": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Notes",
+            "type": "string"
+          },
+          "pickup_labels": {
+            "items": {
+              "maxLength": 120,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Pickup Labels",
+            "type": "array"
+          },
+          "provider_kind": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "resource_display_name": {
+            "default": "",
+            "maxLength": 1000,
+            "title": "Resource Display Name",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind",
+            "default": "repository"
+          },
+          "resource_native_id": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Resource Native Id",
+            "type": "string"
+          },
+          "signal_key": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Signal Key",
+            "type": "string"
+          },
+          "source_host": {
+            "default": "",
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Source Host",
+            "type": "string"
+          },
+          "work_type_id": {
+            "format": "uuid",
+            "title": "Work Type Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "work_type_id",
+          "agent_id",
+          "signal_key",
+          "provider_kind",
+          "resource_native_id",
+          "expected_version"
+        ],
+        "title": "CoworkerIntakeRuleIn",
+        "type": "object"
+      },
+      "CoworkerIntakeRuleMatchOut": {
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "agent_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Name"
+          },
+          "match_summary": {
+            "title": "Match Summary",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "rule_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Id"
+          },
+          "status": {
+            "enum": [
+              "match",
+              "disabled",
+              "denied",
+              "policy_off",
+              "no_agent"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "team_id": {
+            "format": "uuid",
+            "title": "Team Id",
+            "type": "string"
+          },
+          "team_name": {
+            "title": "Team Name",
+            "type": "string"
+          },
+          "work_type_id": {
+            "format": "uuid",
+            "title": "Work Type Id",
+            "type": "string"
+          },
+          "work_type_name": {
+            "title": "Work Type Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "rule_id",
+          "team_id",
+          "team_name",
+          "work_type_id",
+          "work_type_name",
+          "agent_id",
+          "agent_name",
+          "status",
+          "reason",
+          "match_summary"
+        ],
+        "title": "CoworkerIntakeRuleMatchOut",
+        "type": "object"
+      },
+      "CoworkerIntakeRuleOut": {
+        "properties": {
+          "agent_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Id"
+          },
+          "agent_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Name"
+          },
+          "binding_name": {
+            "title": "Binding Name",
+            "type": "string"
+          },
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/SignalConditionOut"
+            },
+            "title": "Conditions",
+            "type": "array"
+          },
+          "connection_name": {
+            "title": "Connection Name",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "legacy_trigger_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Legacy Trigger Id"
+          },
+          "match_summary": {
+            "title": "Match Summary",
+            "type": "string"
+          },
+          "notes": {
+            "title": "Notes",
+            "type": "string"
+          },
+          "pickup_labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Pickup Labels",
+            "type": "array"
+          },
+          "provider_kind": {
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "resource_display_name": {
+            "title": "Resource Display Name",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind"
+          },
+          "resource_native_id": {
+            "title": "Resource Native Id",
+            "type": "string"
+          },
+          "signal_key": {
+            "title": "Signal Key",
+            "type": "string"
+          },
+          "source_host": {
+            "title": "Source Host",
+            "type": "string"
+          },
+          "team_id": {
+            "format": "uuid",
+            "title": "Team Id",
+            "type": "string"
+          },
+          "team_name": {
+            "title": "Team Name",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "updated_by": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/FactoryAutonomyActorOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "work_type_id": {
+            "format": "uuid",
+            "title": "Work Type Id",
+            "type": "string"
+          },
+          "work_type_name": {
+            "title": "Work Type Name",
+            "type": "string"
+          },
+          "work_type_slug": {
+            "title": "Work Type Slug",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "team_id",
+          "team_name",
+          "work_type_id",
+          "work_type_slug",
+          "work_type_name",
+          "agent_id",
+          "agent_name",
+          "signal_key",
+          "provider_kind",
+          "source_host",
+          "connection_name",
+          "binding_name",
+          "resource_kind",
+          "resource_native_id",
+          "resource_display_name",
+          "pickup_labels",
+          "conditions",
+          "notes",
+          "enabled",
+          "match_summary",
+          "legacy_trigger_id",
+          "updated_by",
+          "updated_at"
+        ],
+        "title": "CoworkerIntakeRuleOut",
+        "type": "object"
+      },
+      "CoworkerIntakeRulePreviewIn": {
+        "additionalProperties": false,
+        "properties": {
+          "labels": {
+            "items": {
+              "maxLength": 120,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CoworkerIntakeRuleDraftIn"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rule_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rule Id"
+          },
+          "sample": {
+            "additionalProperties": true,
+            "title": "Sample",
+            "type": "object"
+          },
+          "signal_key": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Signal Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "signal_key"
+        ],
+        "title": "CoworkerIntakeRulePreviewIn",
+        "type": "object"
+      },
+      "CoworkerIntakeRulePreviewOut": {
+        "properties": {
+          "matches": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerIntakeRuleMatchOut"
+            },
+            "title": "Matches",
+            "type": "array"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "outcome": {
+            "enum": [
+              "match",
+              "no_match",
+              "denied",
+              "conflict"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "message",
+          "matches"
+        ],
+        "title": "CoworkerIntakeRulePreviewOut",
+        "type": "object"
+      },
       "CoworkerTeamBackfillIn": {
         "additionalProperties": false,
         "properties": {
@@ -9077,6 +9631,13 @@
             "title": "Id",
             "type": "string"
           },
+          "intake_rules": {
+            "items": {
+              "$ref": "#/components/schemas/CoworkerIntakeRuleOut"
+            },
+            "title": "Intake Rules",
+            "type": "array"
+          },
           "levels": {
             "items": {
               "$ref": "#/components/schemas/FactoryAutonomyLevelOut"
@@ -9173,6 +9734,7 @@
           "default_autonomy_level",
           "default_question_policy",
           "work_types",
+          "intake_rules",
           "levels",
           "always_ask",
           "answer_surfaces",
@@ -9360,7 +9922,11 @@
               "work_type_in_use",
               "team_in_use",
               "team_has_members",
-              "repository_not_bound"
+              "repository_not_bound",
+              "intake_rule_not_found",
+              "intake_rule_invalid",
+              "pickup_picker_unavailable",
+              "workflow_not_observable"
             ],
             "title": "Code",
             "type": "string"
@@ -17105,6 +17671,98 @@
         "title": "ProviderInstallationUpdate",
         "type": "object"
       },
+      "ProviderLabelOut": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "title": "ProviderLabelOut",
+        "type": "object"
+      },
+      "ProviderLabelsOut": {
+        "properties": {
+          "labels": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderLabelOut"
+            },
+            "title": "Labels",
+            "type": "array"
+          },
+          "limitation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limitation"
+          },
+          "observable": {
+            "title": "Observable",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "labels",
+          "observable"
+        ],
+        "title": "ProviderLabelsOut",
+        "type": "object"
+      },
+      "ProviderOptionsOut": {
+        "properties": {
+          "independent_pickup": {
+            "title": "Independent Pickup",
+            "type": "boolean"
+          },
+          "label_picker_available": {
+            "title": "Label Picker Available",
+            "type": "boolean"
+          },
+          "limitation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limitation"
+          },
+          "resources": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderResourceOut"
+            },
+            "title": "Resources",
+            "type": "array"
+          },
+          "signal_key": {
+            "title": "Signal Key",
+            "type": "string"
+          },
+          "workflow_picker_available": {
+            "title": "Workflow Picker Available",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "signal_key",
+          "resources",
+          "label_picker_available",
+          "workflow_picker_available",
+          "independent_pickup"
+        ],
+        "title": "ProviderOptionsOut",
+        "type": "object"
+      },
       "ProviderPair": {
         "additionalProperties": false,
         "properties": {
@@ -17148,6 +17806,160 @@
           "adapter"
         ],
         "title": "ProviderPair",
+        "type": "object"
+      },
+      "ProviderResourceOut": {
+        "properties": {
+          "binding_name": {
+            "title": "Binding Name",
+            "type": "string"
+          },
+          "configured": {
+            "title": "Configured",
+            "type": "boolean"
+          },
+          "connection_name": {
+            "title": "Connection Name",
+            "type": "string"
+          },
+          "display_name": {
+            "title": "Display Name",
+            "type": "string"
+          },
+          "limitation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limitation"
+          },
+          "observable": {
+            "title": "Observable",
+            "type": "boolean"
+          },
+          "provider_kind": {
+            "title": "Provider Kind",
+            "type": "string"
+          },
+          "provider_name": {
+            "title": "Provider Name",
+            "type": "string"
+          },
+          "resource_kind": {
+            "$ref": "#/components/schemas/ScopeKind"
+          },
+          "resource_native_id": {
+            "title": "Resource Native Id",
+            "type": "string"
+          },
+          "resource_path": {
+            "title": "Resource Path",
+            "type": "string"
+          },
+          "source_host": {
+            "title": "Source Host",
+            "type": "string"
+          },
+          "team_scope": {
+            "title": "Team Scope",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "connection_name",
+          "provider_kind",
+          "provider_name",
+          "source_host",
+          "binding_name",
+          "resource_kind",
+          "resource_native_id",
+          "resource_path",
+          "display_name",
+          "team_scope",
+          "configured",
+          "observable"
+        ],
+        "title": "ProviderResourceOut",
+        "type": "object"
+      },
+      "ProviderWorkflowOut": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "integer"
+          },
+          "limitation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limitation"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "observable": {
+            "title": "Observable",
+            "type": "boolean"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "state": {
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "path",
+          "state",
+          "observable"
+        ],
+        "title": "ProviderWorkflowOut",
+        "type": "object"
+      },
+      "ProviderWorkflowsOut": {
+        "properties": {
+          "limitation": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Limitation"
+          },
+          "observable": {
+            "title": "Observable",
+            "type": "boolean"
+          },
+          "workflows": {
+            "items": {
+              "$ref": "#/components/schemas/ProviderWorkflowOut"
+            },
+            "title": "Workflows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "workflows",
+          "observable"
+        ],
+        "title": "ProviderWorkflowsOut",
         "type": "object"
       },
       "PublicationBranchHeadOut": {
@@ -22078,6 +22890,59 @@
           "provider_pairs"
         ],
         "title": "SignalCatalog",
+        "type": "object"
+      },
+      "SignalConditionIn": {
+        "additionalProperties": false,
+        "properties": {
+          "field": {
+            "maxLength": 120,
+            "minLength": 1,
+            "title": "Field",
+            "type": "string"
+          },
+          "operator": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Operator",
+            "type": "string"
+          },
+          "value": {
+            "title": "Value"
+          }
+        },
+        "required": [
+          "field",
+          "operator"
+        ],
+        "title": "SignalConditionIn",
+        "type": "object"
+      },
+      "SignalConditionOut": {
+        "properties": {
+          "field": {
+            "title": "Field",
+            "type": "string"
+          },
+          "operator": {
+            "title": "Operator",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {},
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          }
+        },
+        "required": [
+          "field",
+          "operator"
+        ],
+        "title": "SignalConditionOut",
         "type": "object"
       },
       "SignalDefinition": {
@@ -38187,6 +39052,612 @@
           }
         },
         "summary": "Patch Coworker Team",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/intake-rules": {
+      "post": {
+        "operationId": "create_intake_rule_coworker_teams__team_id__intake_rules_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerIntakeRuleIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Refused; nothing was written"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation error or `repository_not_bound`"
+          }
+        },
+        "summary": "Create Intake Rule",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/intake-rules/preview": {
+      "post": {
+        "operationId": "preview_intake_rule_coworker_teams__team_id__intake_rules_preview_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerIntakeRulePreviewIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerIntakeRulePreviewOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Intake Rule",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/intake-rules/{rule_id}": {
+      "delete": {
+        "operationId": "delete_intake_rule_coworker_teams__team_id__intake_rules__rule_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Rule Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expected_version",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expected Version",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Delete Intake Rule Coworker Teams  Team Id  Intake Rules  Rule Id  Delete"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Intake Rule",
+        "tags": [
+          "coworker-teams"
+        ]
+      },
+      "put": {
+        "operationId": "update_intake_rule_coworker_teams__team_id__intake_rules__rule_id__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "rule_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Rule Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoworkerIntakeRuleIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                }
+              }
+            },
+            "description": "Not found for this credential"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamConflict"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ],
+                  "title": "Response 409 Update Intake Rule Coworker Teams  Team Id  Intake Rules  Rule Id  Put"
+                }
+              }
+            },
+            "description": "`team_version_conflict` or a coded refusal"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "anyOf": [
+                    {
+                      "$ref": "#/components/schemas/HTTPValidationError"
+                    },
+                    {
+                      "$ref": "#/components/schemas/CoworkerTeamRefusal"
+                    }
+                  ]
+                }
+              }
+            },
+            "description": "Validation error or `repository_not_bound`"
+          }
+        },
+        "summary": "Update Intake Rule",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/provider-options": {
+      "get": {
+        "operationId": "get_provider_options_coworker_teams__team_id__provider_options_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "signal_key",
+            "required": true,
+            "schema": {
+              "title": "Signal Key",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderOptionsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Provider Options",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/provider-options/labels": {
+      "get": {
+        "operationId": "get_provider_labels_coworker_teams__team_id__provider_options_labels_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "connection_name",
+            "required": true,
+            "schema": {
+              "title": "Connection Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource_native_id",
+            "required": true,
+            "schema": {
+              "title": "Resource Native Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderLabelsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Provider Labels",
+        "tags": [
+          "coworker-teams"
+        ]
+      }
+    },
+    "/coworker-teams/{team_id}/provider-options/workflows": {
+      "get": {
+        "operationId": "get_provider_workflows_coworker_teams__team_id__provider_options_workflows_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "team_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Team Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "connection_name",
+            "required": true,
+            "schema": {
+              "title": "Connection Name",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "resource_native_id",
+            "required": true,
+            "schema": {
+              "title": "Resource Native Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProviderWorkflowsOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Provider Workflows",
         "tags": [
           "coworker-teams"
         ]

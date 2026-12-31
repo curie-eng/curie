@@ -20,6 +20,7 @@ const SHARED_NAV = new Set<string>([
   "work-items",
   "factory",
   "work",
+  "signals",
   "autonomy",
   "co-workers",
   "cost",
@@ -60,6 +61,7 @@ export function initialState(): AppState {
     env: "prod",
     obsTab: "approvals",
     factoryTab: rawNav === "work-items" ? "work-items" : "overview",
+    workIntakeFocus: null,
     modal: null,
     toast: null,
     confetti: false,
@@ -77,7 +79,21 @@ export function reducer(s: AppState, a: Action): AppState {
       if (a.nav === "work-items") {
         return { ...s, nav: "factory", factoryTab: "work-items", agentDetail: null };
       }
-      return { ...s, nav: a.nav, agentDetail: null };
+      return {
+        ...s,
+        nav: a.nav,
+        agentDetail: null,
+        workIntakeFocus: a.nav === "team" ? s.workIntakeFocus : null,
+      };
+    case "openWorkIntake":
+      return {
+        ...s,
+        nav: "team",
+        agentDetail: null,
+        workIntakeFocus: { teamId: a.teamId, workTypeId: a.workTypeId },
+      };
+    case "clearWorkIntakeFocus":
+      return { ...s, workIntakeFocus: null };
     case "settingsSection":
       return {
         ...s,
@@ -95,6 +111,7 @@ export function reducer(s: AppState, a: Action): AppState {
         factoryTab: located === "work-items" ? "work-items" : s.factoryTab,
         settingsSection: route.settingsSection,
         agentDetail: null,
+        workIntakeFocus: null,
       };
     }
     case "openModal":
@@ -169,6 +186,7 @@ function hasCoreChanged(prev: AppState, next: AppState): boolean {
     next.env !== prev.env ||
     next.obsTab !== prev.obsTab ||
     next.factoryTab !== prev.factoryTab ||
+    next.workIntakeFocus !== prev.workIntakeFocus ||
     next.confettiDone !== prev.confettiDone ||
     next.deploying !== prev.deploying ||
     next.agentDetail !== prev.agentDetail ||

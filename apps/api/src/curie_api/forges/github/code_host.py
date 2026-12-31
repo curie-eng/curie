@@ -750,6 +750,67 @@ class GitHubCodeHost:
 
     # Repository and credential ---------------------------------------------
 
+    async def list_repository_labels(
+        self, repository: RepositoryRef
+    ) -> tuple[str, ...]:
+        """The repository's actual labels, read-only for the team rule picker.
+
+        https://docs.github.com/en/rest/issues/labels#list-labels-for-a-repository
+        """
+
+        if repository.kind != self.kind or repository.host != self.host:
+            raise NotFound("repository")
+        path = f"{self._repo(repository.path)}/labels"
+        token = await self._token(repository.path)
+        items = await self._pages(path, token=token)
+        labels: list[str] = []
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+                raise Unavailable("malformed_response")
+            labels.append(item["name"])
+        return tuple(sorted(dict.fromkeys(labels)))
+
+    async def list_repository_workflows(
+        self, repository: RepositoryRef
+    ) -> tuple[dict[str, object], ...]:
+        """The repository's actual Actions workflows, read-only for the picker.
+
+        https://docs.github.com/en/rest/actions/workflows#list-repository-workflows
+        """
+
+        if repository.kind != self.kind or repository.host != self.host:
+            raise NotFound("repository")
+        path = f"{self._repo(repository.path)}/actions/workflows"
+        token = await self._token(repository.path)
+        payload = await self._json(
+            "GET", path, token=token, operation="list_repository_workflows"
+        )
+        if not isinstance(payload, dict) or not isinstance(payload.get("workflows"), list):
+            raise Unavailable("malformed_response")
+        workflows: list[dict[str, object]] = []
+        for item in payload["workflows"]:
+            if not isinstance(item, dict):
+                raise Unavailable("malformed_response")
+            workflow_id = item.get("id")
+            name = item.get("name")
+            workflow_path = item.get("path")
+            state = item.get("state")
+            if (
+                type(workflow_id) is not int
+                or workflow_id <= 0
+                or not isinstance(name, str)
+                or not name
+                or not isinstance(workflow_path, str)
+                or not workflow_path
+                or not isinstance(state, str)
+                or not state
+            ):
+                raise Unavailable("malformed_response")
+            workflows.append(
+                {"id": workflow_id, "name": name, "path": workflow_path, "state": state}
+            )
+        return tuple(sorted(workflows, key=lambda row: (int(row["id"]), str(row["name"]))))
+
     async def resolve_repository(self, project_id: str) -> RepositoryRef:
         if project_id.startswith(PATH_ID_PREFIX):
             hint = project_id[len(PATH_ID_PREFIX) :]

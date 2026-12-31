@@ -2711,6 +2711,109 @@ export interface paths {
         patch: operations["patch_coworker_team_coworker_teams__team_id__patch"];
         trace?: never;
     };
+    "/coworker-teams/{team_id}/intake-rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create Intake Rule */
+        post: operations["create_intake_rule_coworker_teams__team_id__intake_rules_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/intake-rules/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Preview Intake Rule */
+        post: operations["preview_intake_rule_coworker_teams__team_id__intake_rules_preview_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/intake-rules/{rule_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Update Intake Rule */
+        put: operations["update_intake_rule_coworker_teams__team_id__intake_rules__rule_id__put"];
+        post?: never;
+        /** Delete Intake Rule */
+        delete: operations["delete_intake_rule_coworker_teams__team_id__intake_rules__rule_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/provider-options": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Provider Options */
+        get: operations["get_provider_options_coworker_teams__team_id__provider_options_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/provider-options/labels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Provider Labels */
+        get: operations["get_provider_labels_coworker_teams__team_id__provider_options_labels_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/coworker-teams/{team_id}/provider-options/workflows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Provider Workflows */
+        get: operations["get_provider_workflows_coworker_teams__team_id__provider_options_workflows_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/coworker-teams/{team_id}/work-types": {
         parameters: {
             query?: never;
@@ -9753,6 +9856,234 @@ export interface components {
             /** Total Usd */
             total_usd: number;
         };
+        /** CoworkerIntakeRuleDraftIn */
+        CoworkerIntakeRuleDraftIn: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /**
+             * Binding Name
+             * @default
+             */
+            binding_name?: string;
+            /** Conditions */
+            conditions?: components["schemas"]["SignalConditionIn"][];
+            /**
+             * Connection Name
+             * @default
+             */
+            connection_name?: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled?: boolean;
+            /**
+             * Notes
+             * @default
+             */
+            notes?: string;
+            /** Pickup Labels */
+            pickup_labels?: string[];
+            /** Provider Kind */
+            provider_kind: string;
+            /**
+             * Resource Display Name
+             * @default
+             */
+            resource_display_name?: string;
+            /** @default repository */
+            resource_kind?: components["schemas"]["ScopeKind"];
+            /** Resource Native Id */
+            resource_native_id: string;
+            /** Signal Key */
+            signal_key: string;
+            /**
+             * Source Host
+             * @default
+             */
+            source_host?: string;
+            /**
+             * Work Type Id
+             * Format: uuid
+             */
+            work_type_id: string;
+        };
+        /** CoworkerIntakeRuleIn */
+        CoworkerIntakeRuleIn: {
+            /**
+             * Agent Id
+             * Format: uuid
+             */
+            agent_id: string;
+            /**
+             * Binding Name
+             * @default
+             */
+            binding_name?: string;
+            /** Conditions */
+            conditions?: components["schemas"]["SignalConditionIn"][];
+            /**
+             * Connection Name
+             * @default
+             */
+            connection_name?: string;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled?: boolean;
+            /** Expected Version */
+            expected_version: number;
+            /**
+             * Notes
+             * @default
+             */
+            notes?: string;
+            /** Pickup Labels */
+            pickup_labels?: string[];
+            /** Provider Kind */
+            provider_kind: string;
+            /**
+             * Resource Display Name
+             * @default
+             */
+            resource_display_name?: string;
+            /** @default repository */
+            resource_kind?: components["schemas"]["ScopeKind"];
+            /** Resource Native Id */
+            resource_native_id: string;
+            /** Signal Key */
+            signal_key: string;
+            /**
+             * Source Host
+             * @default
+             */
+            source_host?: string;
+            /**
+             * Work Type Id
+             * Format: uuid
+             */
+            work_type_id: string;
+        };
+        /** CoworkerIntakeRuleMatchOut */
+        CoworkerIntakeRuleMatchOut: {
+            /** Agent Id */
+            agent_id: string | null;
+            /** Agent Name */
+            agent_name: string | null;
+            /** Match Summary */
+            match_summary: string;
+            /** Reason */
+            reason: string;
+            /** Rule Id */
+            rule_id: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "match" | "disabled" | "denied" | "policy_off" | "no_agent";
+            /**
+             * Team Id
+             * Format: uuid
+             */
+            team_id: string;
+            /** Team Name */
+            team_name: string;
+            /**
+             * Work Type Id
+             * Format: uuid
+             */
+            work_type_id: string;
+            /** Work Type Name */
+            work_type_name: string;
+        };
+        /** CoworkerIntakeRuleOut */
+        CoworkerIntakeRuleOut: {
+            /** Agent Id */
+            agent_id: string | null;
+            /** Agent Name */
+            agent_name: string | null;
+            /** Binding Name */
+            binding_name: string;
+            /** Conditions */
+            conditions: components["schemas"]["SignalConditionOut"][];
+            /** Connection Name */
+            connection_name: string;
+            /** Enabled */
+            enabled: boolean;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Legacy Trigger Id */
+            legacy_trigger_id: string | null;
+            /** Match Summary */
+            match_summary: string;
+            /** Notes */
+            notes: string;
+            /** Pickup Labels */
+            pickup_labels: string[];
+            /** Provider Kind */
+            provider_kind: string;
+            /** Resource Display Name */
+            resource_display_name: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+            /** Resource Native Id */
+            resource_native_id: string;
+            /** Signal Key */
+            signal_key: string;
+            /** Source Host */
+            source_host: string;
+            /**
+             * Team Id
+             * Format: uuid
+             */
+            team_id: string;
+            /** Team Name */
+            team_name: string;
+            /** Updated At */
+            updated_at: string | null;
+            updated_by: components["schemas"]["FactoryAutonomyActorOut"] | null;
+            /**
+             * Work Type Id
+             * Format: uuid
+             */
+            work_type_id: string;
+            /** Work Type Name */
+            work_type_name: string;
+            /** Work Type Slug */
+            work_type_slug: string;
+        };
+        /** CoworkerIntakeRulePreviewIn */
+        CoworkerIntakeRulePreviewIn: {
+            /** Labels */
+            labels?: string[];
+            rule?: components["schemas"]["CoworkerIntakeRuleDraftIn"] | null;
+            /** Rule Id */
+            rule_id?: string | null;
+            /** Sample */
+            sample?: {
+                [key: string]: unknown;
+            };
+            /** Signal Key */
+            signal_key: string;
+        };
+        /** CoworkerIntakeRulePreviewOut */
+        CoworkerIntakeRulePreviewOut: {
+            /** Matches */
+            matches: components["schemas"]["CoworkerIntakeRuleMatchOut"][];
+            /** Message */
+            message: string;
+            /**
+             * Outcome
+             * @enum {string}
+             */
+            outcome: "match" | "no_match" | "denied" | "conflict";
+        };
         /** CoworkerTeamBackfillIn */
         CoworkerTeamBackfillIn: {
             /**
@@ -9865,6 +10196,8 @@ export interface components {
              * Format: uuid
              */
             id: string;
+            /** Intake Rules */
+            intake_rules: components["schemas"]["CoworkerIntakeRuleOut"][];
             /** Levels */
             levels: components["schemas"]["FactoryAutonomyLevelOut"][];
             /** Members */
@@ -9935,7 +10268,7 @@ export interface components {
              * Code
              * @enum {string}
              */
-            code: "coworker_team_not_found" | "work_type_not_found" | "agent_not_found" | "principal_not_found" | "team_slug_exists" | "work_type_slug_exists" | "agent_already_assigned" | "trigger_conflict" | "work_type_in_use" | "team_in_use" | "team_has_members" | "repository_not_bound";
+            code: "coworker_team_not_found" | "work_type_not_found" | "agent_not_found" | "principal_not_found" | "team_slug_exists" | "work_type_slug_exists" | "agent_already_assigned" | "trigger_conflict" | "work_type_in_use" | "team_in_use" | "team_has_members" | "repository_not_bound" | "intake_rule_not_found" | "intake_rule_invalid" | "pickup_picker_unavailable" | "workflow_not_observable";
             /** Message */
             message: string;
         };
@@ -13163,6 +13496,35 @@ export interface components {
             /** Status */
             status?: ("connected" | "disconnected") | null;
         };
+        /** ProviderLabelOut */
+        ProviderLabelOut: {
+            /** Name */
+            name: string;
+        };
+        /** ProviderLabelsOut */
+        ProviderLabelsOut: {
+            /** Labels */
+            labels: components["schemas"]["ProviderLabelOut"][];
+            /** Limitation */
+            limitation?: string | null;
+            /** Observable */
+            observable: boolean;
+        };
+        /** ProviderOptionsOut */
+        ProviderOptionsOut: {
+            /** Independent Pickup */
+            independent_pickup: boolean;
+            /** Label Picker Available */
+            label_picker_available: boolean;
+            /** Limitation */
+            limitation?: string | null;
+            /** Resources */
+            resources: components["schemas"]["ProviderResourceOut"][];
+            /** Signal Key */
+            signal_key: string;
+            /** Workflow Picker Available */
+            workflow_picker_available: boolean;
+        };
         /** ProviderPair */
         ProviderPair: {
             /** Adapter */
@@ -13186,6 +13548,58 @@ export interface components {
              * @constant
              */
             status?: "implemented";
+        };
+        /** ProviderResourceOut */
+        ProviderResourceOut: {
+            /** Binding Name */
+            binding_name: string;
+            /** Configured */
+            configured: boolean;
+            /** Connection Name */
+            connection_name: string;
+            /** Display Name */
+            display_name: string;
+            /** Limitation */
+            limitation?: string | null;
+            /** Observable */
+            observable: boolean;
+            /** Provider Kind */
+            provider_kind: string;
+            /** Provider Name */
+            provider_name: string;
+            resource_kind: components["schemas"]["ScopeKind"];
+            /** Resource Native Id */
+            resource_native_id: string;
+            /** Resource Path */
+            resource_path: string;
+            /** Source Host */
+            source_host: string;
+            /** Team Scope */
+            team_scope: boolean;
+        };
+        /** ProviderWorkflowOut */
+        ProviderWorkflowOut: {
+            /** Id */
+            id: number;
+            /** Limitation */
+            limitation?: string | null;
+            /** Name */
+            name: string;
+            /** Observable */
+            observable: boolean;
+            /** Path */
+            path: string;
+            /** State */
+            state: string;
+        };
+        /** ProviderWorkflowsOut */
+        ProviderWorkflowsOut: {
+            /** Limitation */
+            limitation?: string | null;
+            /** Observable */
+            observable: boolean;
+            /** Workflows */
+            workflows: components["schemas"]["ProviderWorkflowOut"][];
         };
         /**
          * PublicationBranchHeadOut
@@ -15371,6 +15785,24 @@ export interface components {
              * @default 1
              */
             schema_version?: string;
+        };
+        /** SignalConditionIn */
+        SignalConditionIn: {
+            /** Field */
+            field: string;
+            /** Operator */
+            operator: string;
+            /** Value */
+            value?: unknown;
+        };
+        /** SignalConditionOut */
+        SignalConditionOut: {
+            /** Field */
+            field: string;
+            /** Operator */
+            operator: string;
+            /** Value */
+            value?: unknown | null;
         };
         /** SignalDefinition */
         SignalDefinition: {
@@ -23282,6 +23714,315 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_intake_rule_coworker_teams__team_id__intake_rules_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerIntakeRuleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Refused; nothing was written */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    preview_intake_rule_coworker_teams__team_id__intake_rules_preview_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerIntakeRulePreviewIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerIntakeRulePreviewOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_intake_rule_coworker_teams__team_id__intake_rules__rule_id__put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CoworkerIntakeRuleIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation error or `repository_not_bound` */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+        };
+    };
+    delete_intake_rule_coworker_teams__team_id__intake_rules__rule_id__delete: {
+        parameters: {
+            query: {
+                expected_version: number;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamOut"];
+                };
+            };
+            /** @description Not found for this credential */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description `team_version_conflict` or a coded refusal */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CoworkerTeamConflict"] | components["schemas"]["CoworkerTeamRefusal"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_provider_options_coworker_teams__team_id__provider_options_get: {
+        parameters: {
+            query: {
+                signal_key: string;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderOptionsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_provider_labels_coworker_teams__team_id__provider_options_labels_get: {
+        parameters: {
+            query: {
+                connection_name: string;
+                resource_native_id: string;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderLabelsOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_provider_workflows_coworker_teams__team_id__provider_options_workflows_get: {
+        parameters: {
+            query: {
+                connection_name: string;
+                resource_native_id: string;
+            };
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                team_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderWorkflowsOut"];
                 };
             };
             /** @description Validation Error */
