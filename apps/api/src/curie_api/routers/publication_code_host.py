@@ -35,6 +35,10 @@ from curie_api.forges.types import (
     PullRequestState,
     RepositoryRef,
 )
+from curie_api.publication_code_links import (
+    convert_code_references,
+    repository_web_address,
+)
 from curie_api.publication_precheck_token import metadata_digest
 from curie_api.publication_pulls import (
     PullRequestContract,
@@ -126,6 +130,24 @@ def _out(pull: PullRequest) -> PublicationPullRequestOut:
         head_sha=pull.head_sha,
         head_ref=pull.head_ref,
         updated_at=pull.updated_at,
+    )
+
+
+def _linked_body(*, repository_kind: str, repo_full_name: str, body: str, commit: str) -> str:
+    """The publication text with its code references linked to ``commit``.
+
+    Every call site uses the lineage's stored repository spelling so the text
+    compared with GitHub and the text sent to it are built from the same base.
+    """
+
+    return convert_code_references(
+        body,
+        repository_url=repository_web_address(
+            repository_kind=repository_kind,
+            github_html_base=get_settings().github_html_base,
+            repo_full_name=repo_full_name,
+        ),
+        commit=commit,
     )
 
 
@@ -429,7 +451,12 @@ async def recover_publication_pull_request(
             branch=lineage.branch,
             base=base_branch,
             title=publication.title,
-            body=publication.body,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=data.expected_head_sha,
+            ),
             draft=publication.open_as_draft,
         )
         pull = await adopt_or_open(
@@ -506,7 +533,12 @@ async def update_publication_pull_request_metadata(
             branch=lineage.branch,
             base=await publication_base_ref(session, code_host, publication, resolved),
             title=publication.title,
-            body=publication.body,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=publication.base_sha,
+            ),
             draft=publication.open_as_draft,
         )
         pull = await update_metadata(
@@ -576,7 +608,12 @@ async def refresh_publication_pull_request_text(
             branch=lineage.branch,
             base=await publication_base_ref(session, code_host, publication, resolved),
             title=publication.title,
-            body=publication.body,
+            body=_linked_body(
+                repository_kind=repository.kind,
+                repo_full_name=lineage.repo_full_name,
+                body=publication.body,
+                commit=data.expected_head_sha,
+            ),
             draft=publication.open_as_draft,
         )
         refreshed = await refresh_text(

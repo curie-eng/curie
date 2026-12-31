@@ -16,6 +16,12 @@ Adapted from Sentry's `pr-writer` skill (https://github.com/getsentry/skills, Ap
    - Small change (one or two parts): two or three sentences on what caused the problem and how the code solves it now.
    - Bigger change (three or more parts; tests are not a part): the pictures, then a table `Part | Role | Change` with at most 6 rows. Then, when the record supports it, one line each: why this design, its cost, and what to check in review.
    - When a stored table, an API or a setting changed: a table `Name | Before | After | Who is affected`.
+   End `How it was built` with a bold line `See it in the code` and a list of 1 to 8 references. Each says in plain words what the code does, and points to the few lines that do it: `[The reminder is sent only once](code:src/reminders.py#L40-L52)`. The platform turns them into links.
+
+   - Cover every box or claim that a reviewer would want to confirm, in the order of the text or the picture. Add `(not changed)` when the lines were there before.
+   - Write them after the last code change. Take the line numbers from the finished files, not from the diff, and open every reference once to see that those lines do what the words say.
+   - Use only this form. Never write a full link to code yourself: the commit does not exist yet.
+   - When you rewrite the text later, write all references again. Do not copy old links.
 6. `## What was tested`. A table `What we tried | What should happen | Result` with at most 8 rows, the most important first. One row for each behavior, not for each command. No code words, commands or test names.
    - The result is `Passed`, `Failed` or `Not run`. Use `Passed` only when a check of exactly this ran on this code and passed. A check left to CI is `Not run`, with a few words of reason.
    - Under the table, one line that starts with `Real use:` and says if anyone tried it on a real, running system. Automatic tests with stand-ins are not real use.
@@ -113,7 +119,7 @@ into the closed section, on its own line with the exact wording, for example
 still ends with the issue reference.
 
 Do not link to the diff: the pull request has no number yet when you write the
-text. Name the file instead.
+text. Use the references under `See it in the code`.
 
 ## Later rounds
 
@@ -209,6 +215,12 @@ What to check in review: whether everyone on the team may have the email address
 | Name | Before | After | Who is affected |
 |---|---|---|---|
 | `GET /questions/export` | Did not exist | Returns the filtered list as a file | Team members |
+
+**See it in the code**
+
+- [The button sends the filters the person already set](code:web/src/DownloadButton.tsx#L12-L20)
+- [The export address checks the person before reading the list](code:api/routes/questions.py#L30-L42)
+- [The file writer marks text that a spreadsheet would run as a formula](code:api/export.py#L18-L26)
 
 ## What was tested
 
