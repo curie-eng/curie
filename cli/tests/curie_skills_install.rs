@@ -13,6 +13,7 @@ const SKILLS: [EmbeddedSkill; 4] = [
         ("SKILL.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/SKILL.md")),
         ("references/specification.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/specification.md")),
         ("references/ticket-text.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-text.md")),
+        ("references/ticket-picture.md", include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md")),
     ]),
     ("review-pr", &[
         ("SKILL.md", include_bytes!("../../examples/dark-factory/review/skills/review-pr/SKILL.md")),
@@ -210,7 +211,10 @@ fn seed_previous_install(f: &Fixture) -> PathBuf {
                 Ok(bytes) => bytes,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::NotFound
-                        && *name == "references/ticket-text.md" =>
+                        && matches!(
+                            *name,
+                            "references/ticket-text.md" | "references/ticket-picture.md"
+                        ) =>
                 {
                     continue;
                 }
@@ -286,6 +290,39 @@ fn released_prepare_skills_upgrade_and_install_ticket_text() {
         assert_eq!(receipt["status"], "upgraded", "{fixture_name}");
         installed(&f.project, ".agents/skills");
     }
+}
+
+#[test]
+fn released_v0_18_9_prepare_skill_upgrades_and_installs_ticket_picture() {
+    let f = Fixture::new();
+    let root = f.project.join(".agents/skills");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/released-v0.18.9/prepare-factory-ticket");
+    for name in [
+        "SKILL.md",
+        "references/specification.md",
+        "references/ticket-text.md",
+    ] {
+        let bytes = fs::read(fixture.join(name)).unwrap();
+        let path = root.join("prepare-factory-ticket").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+    }
+    let result = success(&f.run(&["--agent", "codex"]));
+    let receipt = result["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|receipt| receipt["skill"] == "prepare-factory-ticket")
+        .unwrap();
+    assert_eq!(receipt["status"], "upgraded");
+    installed(&f.project, ".agents/skills");
+    let picture =
+        fs::read(root.join("prepare-factory-ticket/references/ticket-picture.md")).unwrap();
+    assert_eq!(
+        picture,
+        include_bytes!("../../examples/dark-factory/preparation/skills/prepare-factory-ticket/references/ticket-picture.md")
+    );
 }
 
 #[test]
@@ -398,7 +435,10 @@ fn every_shipped_skill_upgrades_from_its_v0_16_3_release() {
                 Ok(bytes) => bytes,
                 Err(error)
                     if error.kind() == std::io::ErrorKind::NotFound
-                        && *name == "references/ticket-text.md" =>
+                        && matches!(
+                            *name,
+                            "references/ticket-text.md" | "references/ticket-picture.md"
+                        ) =>
                 {
                     continue;
                 }

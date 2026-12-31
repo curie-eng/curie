@@ -192,6 +192,9 @@ sections: `## Problem`, `## Base`, `## Blocked by`, `## Decisions`,
 required sections visible. `What to build` is an extra section and does not
 replace a required one.
 
+After the ticket text is finished, decide whether to add a picture using
+[references/ticket-picture.md](references/ticket-picture.md).
+
 Keep the rules below on order, bold one-line summaries, `Verified by:` and
 `Runs in:`.
 
