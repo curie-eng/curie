@@ -64,7 +64,7 @@ from .side_effects import ARGUMENTS_WITHHELD_TOOLS, SideEffectClassifier
 
 # Longest raw tool reply this will parse into a recordable ``result``. The reply
 # travels the wire and lands in a durable record, so an unbounded connector
-# response would be an unbounded row; the existing analogue is the approval
+# response would be an unbounded row; the existing analog is the approval
 # summary's 300-char input rendering, which is far tighter because a human reads
 # it. A prior-state snapshot of a Kubernetes object is tens of kilobytes, so this
 # is set to clear a realistic snapshot and refuse a blob.
@@ -123,7 +123,9 @@ def map_error_classification(raw: str | None) -> str:
 # own OpenRouter spend limit answers HTTP 403 "Key limit exceeded", which the SDK
 # reports as ``authentication_failed`` (#4104). An OpenRouter workspace daily
 # budget HTTP 403 is reported by the SDK as ``authentication_failed``
-# (#5163). Terminal and not retryable: more attempts cannot add credits.
+# (#5163). Terminal and not retryable: more attempts cannot add credits. The one
+# 402 that waiting can fix is retried below the CLI, in ``credit_retry``, and
+# only reaches this table when those retries are used up.
 CREDIT_EXHAUSTED_CLASSIFICATION = "model-credit-exhausted"
 _BILLING_SDK_CODE = "billing_error"
 _CREDIT_EXHAUSTED_TEXT = re.compile(

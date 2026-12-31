@@ -1045,7 +1045,7 @@ class Consumer(StreamConsumer):
                             ):
                                 return
                         await self._ack(entry_id)
-                        # Terminal acknowledgement: remove the delivery state as well
+                        # Terminal acknowledgment: remove the delivery state as well
                         # as the lease (the base's release drops only the lease). The
                         # state's one-day retention is the backstop for a crash
                         # between the ack and here, not the normal way it goes away --
@@ -1120,7 +1120,7 @@ class Consumer(StreamConsumer):
         Silent where another path owns the person's answer: an approval
         reminder; a capacity-parked turn, whose wait reconcile sends its own
         terminal notice; and an approval resume, which may be a factory turn
-        this replica cannot recognise, or a duplicate of a resume still running.
+        this replica cannot recognize, or a duplicate of a resume still running.
         """
         if APPROVAL_REMINDER_FIELD in fields or WAIT_GENERATION_FIELD in fields:
             return

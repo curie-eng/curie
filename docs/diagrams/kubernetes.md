@@ -152,7 +152,7 @@ the same runner image as a local Docker container — a full backend on a laptop
 no cluster. Everything above that seam (routing, budgets, kill switch, resume)
 is identical. That substrate-agnosticism is the load-bearing design property;
 see [`ARCHITECTURE.md` §3](../../ARCHITECTURE.md). It is one of the seams
-catalogued in [the interface catalog](../interfaces.md) and drawn together in
+cataloged in [the interface catalog](../interfaces.md) and drawn together in
 [the seam overlay](seams.md).
 
 ## Where this lives in the code

@@ -144,6 +144,12 @@ def _admit(client: Any, github: Any, sink: Any, number: int) -> uuid.UUID:
     return _request(number)["id"]
 
 
+def _card_text(client: Any, request_id: uuid.UUID) -> str:
+    card = client.get(f"/v1/factory/cards/{_notices(request_id)[0]['card_token']}.svg")
+    assert card.status_code == 200, card.text
+    return str(card.text)
+
+
 def _execute(statement: str, params: dict[str, Any]) -> None:
     async def go() -> None:
         engine = create_async_engine(get_settings().database_url)
@@ -2395,6 +2401,14 @@ def test_lineage_state_refreshes_failed_comment_and_label_idempotently(
     assert f"Pull request: https://github.com/{REPO}/pull/77 ({suffix})" in comment["body"]
     assert "Cause: runner_escalated" in comment["body"]
     assert "The fixture cannot be repaired." in comment["body"]
+    first_line = comment["body"].splitlines()[0]
+    pill = "MERGED" if state == "merged" else "NEEDS HUMAN"
+    if state == "merged":
+        assert first_line == f"Curie · PR merged: https://github.com/{REPO}/pull/77"
+    else:
+        assert first_line.startswith("Curie · stopped: Could not complete:")
+    assert f"Status: {pill}" in comment["body"]
+    assert pill in _card_text(client, request_id)
     assert _notices(request_id)[0]["comment_id"] == before["comment_id"]
     assert len(_patches(sink)) == (0 if state == "open" else 1)
     assert _posts(sink) == []
@@ -2513,7 +2527,11 @@ def test_lineage_state_preserves_cancellation_and_expiry(
 
     after = _marked(sink, request_id)[0]["body"]
     assert f"Cause: {cause}" in after
-    assert before.splitlines()[0] == after.splitlines()[0]
+    if terminal == "cancelled":
+        assert before.splitlines()[0] == after.splitlines()[0]
+        assert "MERGED" not in _card_text(client, request_id)
+    else:
+        assert after.splitlines()[0] == f"Curie · PR merged: https://github.com/{REPO}/pull/77"
     assert f"Pull request: https://github.com/{REPO}/pull/77 (merged)" in after
     assert _curie_labels(sink, 55832) == set()
     assert len(_patches(sink)) == 1
@@ -2688,12 +2706,16 @@ def test_merged_lineage_state_refreshes_previously_finalized_comments_idempotent
 
     (updated,) = _marked(sink, request_id)
     assert updated["id"] == comment["id"]
+    assert updated["body"].splitlines()[0] == (
+        f"Curie · PR merged: https://github.com/{REPO}/pull/77"
+    )
+    assert "Status: MERGED" in updated["body"]
+    assert "MERGED" in _card_text(client, request_id)
     if terminal == "completed":
         merged_line = f"Pull request merged: https://github.com/{REPO}/pull/77"
         # The successful run (#5832) opens with its outcome lead: what was
         # delivered, the recorded publication and CI state, and the unknowns
         # named, before the recorded result and its merge line.
-        assert updated["body"].startswith("Curie · ready for review: ")
         assert "## Run outcome\n" in updated["body"].split("<details>", 1)[1]
         assert "- **Delivered:** a new pull request — " in updated["body"]
         assert "- **Publication:** recorded as succeeded by the platform" in updated["body"]

@@ -1,7 +1,7 @@
 {
   "candidate": {
-    "schema_head": "0217",
-    "schema_min": "0217"
+    "schema_head": "0220",
+    "schema_min": "0220"
   },
   "revisions": [
     "0001",
@@ -192,7 +192,9 @@
     "0214",
     "0215",
     "0216",
-    "0217"
+    "0217",
+    "0219",
+    "0220"
   ],
   "windows": {
     "0.10.0": {
@@ -410,6 +412,18 @@
     "0.18.6": {
       "schema_head": "0215",
       "schema_min": "0215"
+    },
+    "0.18.7": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
+    "0.18.8": {
+      "schema_head": "0215",
+      "schema_min": "0215"
+    },
+    "0.18.9": {
+      "schema_head": "0219",
+      "schema_min": "0219"
     },
     "0.8.0": {
       "schema_head": "0036",

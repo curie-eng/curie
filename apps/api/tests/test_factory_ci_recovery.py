@@ -46,6 +46,7 @@ from test_factory_ci_wait import (
     _stream_turns,
     _terminal,
 )
+from test_factory_status_comment import _card_text, _observe_lineage_state
 
 pytestmark = pytest.mark.usefixtures("clean_db")
 
@@ -172,6 +173,11 @@ def test_later_green_records_item_completion_without_changing_failed_request(
     assert _ci_turns(request_id) == [] and sink.reruns == []
     body = _body(sink, request_id)
     assert "Could not complete" in body and "after the run ended" in body
+    assert body.splitlines()[0] == (
+        f"Curie · ready for review: {published['pr_url']} (checks passed after the run ended)"
+    )
+    assert f"Cause: {cause}" in body and "Status: SUCCEEDED" in body
+    assert "SUCCEEDED" in _card_text(client, request_id)
     assert HEAD_A in body and "Checks are still being watched" not in body
     assert sink.issue_labels[number] == {LABEL, "curie-factory:pr-open"} or (
         sink.issue_labels[number] == {"curie-factory:pr-open"}
@@ -181,6 +187,40 @@ def test_later_green_records_item_completion_without_changing_failed_request(
     assert _snapshot(request_id) == before
     assert _body(sink, request_id) == body
     assert [r for r in sink.requests[len(writes) :] if r[0] != "GET"] == []
+
+    _observe_lineage_state(client, published["work_item_id"], "merged")
+    _later(3820)
+    merged = _body(sink, request_id)
+    assert merged.splitlines()[0] == f"Curie · PR merged: {published['pr_url']}"
+    assert "Could not complete" in merged and f"Cause: {cause}" in merged
+    assert "Status: MERGED" in merged
+    assert "MERGED" in _card_text(client, request_id)
+    assert _snapshot(request_id) == before
+
+
+def test_green_checks_of_an_older_head_do_not_make_the_ticket_ready(admitted: Any) -> None:
+    client, _github, sink = admitted
+    published = _failed(admitted, 9830)
+    sink.ci_script = [ci_green()]
+    _later()
+    assert _observation(published["id"])["status"] == "completed"
+    assert "SUCCEEDED" in _card_text(client, published["id"])
+
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET head_sha = :head, version = version + 1 "
+        "WHERE id = (SELECT publication_lineage_id FROM curie.work_items WHERE id = :id)",
+        {"head": HEAD_B, "id": published["work_item_id"]},
+    )
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET finalized_at = NULL "
+        "WHERE execution_request_id = :id",
+        {"id": published["id"]},
+    )
+    _later(3760)
+    body = _body(sink, published["id"])
+    assert body.startswith("Curie · stopped: Could not complete:")
+    assert "Status: NEEDS HUMAN" in body
+    assert "NEEDS HUMAN" in _card_text(client, published["id"])
 
 
 def test_expiry_is_finite_and_restart_cannot_extend_or_recover_it(admitted: Any) -> None:

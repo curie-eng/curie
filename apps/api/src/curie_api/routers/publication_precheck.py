@@ -13,6 +13,7 @@ from curie_api.schemas.publications import PublicationPrecheck, PublicationPrech
 
 from ..config import get_settings
 from ..deps import SessionDep
+from ..publication_code_links import convert_code_references, repository_web_address
 from ..publication_precheck_token import (
     PublicationPrecheckClaims,
     metadata_digest,
@@ -160,10 +161,19 @@ async def compare_publication_metadata(
         raise precheck_error(
             409, "stale_context", "pull request metadata changed after this turn was prepared"
         )
+    proposed_body = convert_code_references(
+        data.proposed_body,
+        repository_url=repository_web_address(
+            repository_kind=authority.repository.kind,
+            github_html_base=settings.github_html_base,
+            repo_full_name=authority.repo_full_name,
+        ),
+        commit=authority.expected_head,
+    )
     return PublicationPrecheckResult(
         result=(
             "unchanged"
-            if data.proposed_title == metadata.title and data.proposed_body == metadata.body
+            if data.proposed_title == metadata.title and proposed_body == metadata.body
             else "metadata_changed"
         )
     )

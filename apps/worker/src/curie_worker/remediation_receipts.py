@@ -141,7 +141,7 @@ _HEADLINES: Final = {
 
 
 class RemediationReceiptError(RuntimeError):
-    """A receipt lease or acknowledgement lost its compare and set."""
+    """A receipt lease or acknowledgment lost its compare and set."""
 
 
 def _escaped(value: str) -> str:

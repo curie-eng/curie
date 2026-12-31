@@ -194,7 +194,7 @@ Sibling append sites are declared separately: API `EvalQueue.enqueue` in
 progress, and graveyard destinations retain their own payload and retention rules.
 Three protected diagnostic writers are also declared in `wire_sites.json`:
 `apps/worker/src/curie_worker/protected_dispatch.py` publishes the original
-delivery diagnostic before fenced acknowledgement;
+delivery diagnostic before fenced acknowledgment;
 `apps/worker/src/curie_worker/protected_lane.py` publishes a transport refusal
 after exact-row and ownership checks; and
 `apps/worker/src/curie_worker/protected_markers.py` publishes a completion

@@ -141,7 +141,7 @@ def test_connect_plan_private_kickoff_settles_placeholder(
     assert post.params["user"] == user and post.token == stack.factory_token
     assert post.params["thread_ts"] == attempt.delivery.message_ts
     assert f"Code: {code}" not in post.text
-    assert "Connect your Claude plan" in post.haystack if oidc else "operator" in post.text
+    assert "Connect your Claude plan" in post.haystack if oidc else "administrator" in post.text
     blocks = post.params.get("blocks", [])
     if isinstance(blocks, str):
         blocks = json.loads(blocks)
@@ -161,7 +161,9 @@ def test_connect_plan_private_kickoff_settles_placeholder(
     if oidc:
         assert buttons[0]["text"]["text"] == "Connect your Claude plan"
         assert buttons[0]["url"] == attempt.answer["plan_url" if linked else "connect_url"]
-    public = "Not started. I sent you a private message about what to do next."
+    public = (
+        "This run didn't start. Please see the private message in this thread for the next step."
+    )
     assert [c.text for c in attempt.edits] == [public]
     assert attempt.posts == []
     assert all(code not in c.haystack for c in attempt.edits)
@@ -1397,3 +1399,109 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
     assert answer["pull_request_url"] not in reply.text
     origin, _ = _card_decide(monkeypatch, answer, placeholder=_CARD_PLACEHOLDER, steer=True)
     assert origin is not None and answer["pull_request_url"] in origin.text
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "admitted"),
+    [
+        (
+            {"outcome": "answer_received"},
+            "Thank you for your answer. The work is starting again.",
+            True,
+        ),
+        (
+            {"outcome": "answer_received", "replayed": True},
+            "This answer was already received, so there's nothing more you need to do.",
+            True,
+        ),
+        (
+            {
+                "outcome": "answer_refused",
+                "reason": "code_host_identity_missing",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "Your Slack account isn't linked to a GitHub account, so this answer wasn't used.\n"
+            "Please answer on the ticket, or ask your Curie administrator to link your GitHub "
+            "account:\nhttps://github.com/acme/widgets/issues/7",
+            False,
+        ),
+        (
+            {"outcome": "restart_started"},
+            "The work is starting again from the beginning. This is a new run, so it has its own "
+            "cost.",
+            True,
+        ),
+        (
+            {"outcome": "restart_started", "replayed": True},
+            "This message already restarted the run, so nothing more was started.",
+            True,
+        ),
+        (
+            {
+                "outcome": "restart_refused",
+                "reason": "running",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "This run is still working, so nothing new was started.\n"
+            "There's nothing you need to do right now.",
+            False,
+        ),
+        (
+            {
+                "outcome": "restart_refused",
+                "reason": "some_new_reason",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "This run couldn't be restarted here.\n"
+            "Please see the ticket for its current state:\n"
+            "https://github.com/acme/widgets/issues/7",
+            False,
+        ),
+        (
+            # A reason this worker does not know yet still says where to answer.
+            {"outcome": "answer_refused", "reason": "some_new_reason"},
+            "This answer couldn't be used here.\nPlease answer on the ticket.",
+            False,
+        ),
+    ],
+    ids=[
+        "received",
+        "replayed",
+        "refused",
+        "restarted",
+        "restart_replayed",
+        "restart_refused",
+        "restart_unknown_reason",
+        "unknown_reason",
+    ],
+)
+def test_an_answer_or_restart_reply_is_a_plain_notice(
+    monkeypatch: pytest.MonkeyPatch, answer: dict[str, Any], expected: str, admitted: bool
+) -> None:
+    reply, _sent = _card_decide(monkeypatch, answer, placeholder=_CARD_PLACEHOLDER, steer=True)
+    assert reply is not None
+    assert (reply.text, reply.admitted) == (expected, admitted)
+
+
+@pytest.mark.parametrize("public", [False, True])
+def test_an_unlinked_answer_names_the_ticket_only_outside_a_public_thread(
+    monkeypatch: pytest.MonkeyPatch, public: bool
+) -> None:
+    url = "https://github.com/acme/widgets/issues/7"
+    link = "https://console.example.com/api/identity/connect/EXAMPLE"
+    reply, _sent = _card_decide(
+        monkeypatch,
+        {
+            "outcome": "answer_refused",
+            "reason": "sender_unverified",
+            "ticket_url": url,
+            "account_link": {"state": "offered", "url": link},
+        },
+        placeholder=_CARD_PLACEHOLDER,
+        steer=True,
+        public=public,
+    )
+    assert reply is not None and reply.decision and not reply.admitted
+    assert "Nothing was copied to the ticket." in reply.text
+    assert (url in reply.text) == (not public)
+    assert link not in reply.text

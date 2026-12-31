@@ -220,7 +220,7 @@ def _blockers(conn: Connection, own_pid: int | None) -> str:
 
     Read up front rather than after the failure on purpose: the lock timeout
     aborts the fence's own transaction, so nothing can be queried on it
-    afterwards. A holder that is already parked on the table when the fence
+    afterward. A holder that is already parked on the table when the fence
     starts is the one that will time it out, and naming it is far better than a
     bare "lock timeout" -- the operator needs to know WHICH writer to look at.
     """
@@ -265,7 +265,7 @@ def fence_identity_tables(conn: Connection, *, lock_timeout_ms: int | None = Non
 
     Issues `SET LOCAL lock_timeout` then one `LOCK TABLE` over both identity
     tables in a fixed order. PostgreSQL holds the lock until Alembic commits or
-    rolls back the revision, so everything the revision does afterwards is one
+    rolls back the revision, so everything the revision does afterward is one
     unit behind it.
 
     Raises `RuntimeError` -- before the caller has mutated anything -- when the

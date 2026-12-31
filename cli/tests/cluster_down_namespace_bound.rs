@@ -12,8 +12,12 @@ use crate::support::executable as test_executable;
 
 use std::ffi::OsString;
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::sync::{Arc, Mutex};
 
 use curie::exit::{classify, ExitClass};
 use curie::ops::{down, down_commands, ClusterDownOutput, CommonOpts, DownOpts};
@@ -603,7 +607,7 @@ impl Drop for CapturedStderr {
     }
 }
 
-fn process_gone(pid: u32) -> bool {
+fn process_absent(pid: u32) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let output = std::process::Command::new("ps")
@@ -612,6 +616,50 @@ fn process_gone(pid: u32) -> bool {
             .expect("inspect stalled child");
         if !output.status.success() {
             return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn process_gone(pid: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let output = std::process::Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .expect("inspect stalled child");
+        if !output.status.success() {
+            return true;
+        }
+        // A terminal kernel state is stopped; reaping a reparented child
+        // belongs to its new parent, which container PID 1 may not do.
+        let state = String::from_utf8_lossy(&output.stdout)
+            .trim_start()
+            .chars()
+            .next()
+            .unwrap_or('\0');
+        if matches!(state, 'Z' | 'X') {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// Requires confirmed absence of `/proc/<pid>`, not merely an unparsable stat
+/// line or a zombie.
+#[cfg(target_os = "linux")]
+fn process_reaped(pid: u32) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match fs::symlink_metadata(format!("/proc/{pid}")) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+            _ => {}
         }
         if std::time::Instant::now() >= deadline {
             return false;
@@ -650,10 +698,179 @@ fn proc_fields(pid: u32) -> Option<ProcFields> {
 }
 
 #[cfg(target_os = "linux")]
-fn holds_stdout_pipe(pid: u32) -> bool {
-    fs::read_link(format!("/proc/{pid}/fd/1"))
-        .map(|target| target.to_string_lossy().starts_with("pipe:"))
-        .unwrap_or(false)
+fn complete_pipe_target(target: &str) -> bool {
+    let Some(inode) = target
+        .strip_prefix("pipe:[")
+        .and_then(|rest| rest.strip_suffix(']'))
+    else {
+        return false;
+    };
+    !inode.is_empty() && inode.chars().all(|character| character.is_ascii_digit())
+}
+
+/// Validates the fixture holder's recorded identity: its own pid followed by
+/// the target of the stdout pipe it inherited from the leader.
+#[cfg(target_os = "linux")]
+fn recorded_stdout_pipe_for_child(child: u32, record_path: &Path) -> Option<String> {
+    let text = fs::read_to_string(record_path).ok()?;
+    let mut lines = text.lines();
+    let recorded_pid = lines.next()?.trim().parse::<u32>().ok()?;
+    let pipe_target = lines.next()?.trim();
+    if recorded_pid != child || lines.next().is_some() || !complete_pipe_target(pipe_target) {
+        return None;
+    }
+    Some(pipe_target.to_string())
+}
+
+/// The holder owns the stdout pipe the leader started with. When `/proc/<pid>/fd`
+/// is readable, the live target must equal the fixture record. Under
+/// `NoNewPrivs` the kernel denies that read for child processes, so the
+/// fixture-written record tied to this exact child pid is the proof.
+#[cfg(target_os = "linux")]
+fn holder_owns_original_stdout_pipe(child: u32, record_path: &Path) -> bool {
+    let Some(recorded) = recorded_stdout_pipe_for_child(child, record_path) else {
+        return false;
+    };
+    match fs::read_link(format!("/proc/{child}/fd/1")) {
+        Ok(target) => target.to_string_lossy() == recorded,
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => true,
+        Err(_) => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd_io(pid: u32) -> Result<OwnedFd, std::io::Error> {
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(raw as RawFd) })
+}
+
+#[cfg(target_os = "linux")]
+fn open_pidfd(pid: u32) -> Result<OwnedFd, String> {
+    open_pidfd_io(pid).map_err(|error| format!("pidfd_open for pipe holder {pid} failed: {error}"))
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_reports_exit(pidfd: &OwnedFd, pid: u32) -> Result<bool, String> {
+    let mut pollfd = libc::pollfd {
+        fd: pidfd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pollfd, 1, 0) };
+    if ready < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(format!(
+            "polling pidfd for pipe holder {pid} failed: {error}"
+        ));
+    }
+    if ready == 0 {
+        return Ok(false);
+    }
+    if pollfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+        return Err(format!(
+            "pidfd for pipe holder {pid} reported poll error events {:?}",
+            pollfd.revents
+        ));
+    }
+    if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        return Ok(true);
+    }
+    Err(format!(
+        "pidfd for pipe holder {pid} reported unexpected events {:?}",
+        pollfd.revents
+    ))
+}
+
+/// Waits for the pidfd of the original pipe holder to report exit before the
+/// absolute deadline. Readiness after the deadline and poll errors are failures.
+#[cfg(target_os = "linux")]
+fn wait_for_pidfd_exit_with_deadline(
+    pidfd: &OwnedFd,
+    pid: u32,
+    deadline: std::time::Instant,
+) -> Result<(), String> {
+    loop {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(format!(
+                "pidfd for pipe holder {pid} did not report exit before the six-second deadline"
+            ));
+        }
+        let remaining = deadline - now;
+        let timeout_ms = remaining.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32;
+        let mut pollfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        if ready < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!(
+                "polling pidfd for pipe holder {pid} failed: {error}"
+            ));
+        }
+        if ready == 0 {
+            return Err(format!(
+                "pidfd for pipe holder {pid} did not report exit before the six-second deadline"
+            ));
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "pidfd for pipe holder {pid} reported exit after the six-second deadline"
+            ));
+        }
+        if pollfd.revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+            return Err(format!(
+                "pidfd for pipe holder {pid} reported poll error events {:?}",
+                pollfd.revents
+            ));
+        }
+        if pollfd.revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            return Ok(());
+        }
+        return Err(format!(
+            "pidfd for pipe holder {pid} reported unexpected events {:?}",
+            pollfd.revents
+        ));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn qualifying_pipe_holder(
+    parent_path: &Path,
+    child_path: &Path,
+    pipe_record: &Path,
+) -> Result<(u32, u32), String> {
+    let parent = read_pid(parent_path);
+    let child = read_pid(child_path);
+    if parent <= 1 || child <= 1 || parent == child {
+        return Err(format!("no sample parent={parent} child={child}"));
+    }
+    let leader = proc_fields(parent);
+    let holder = proc_fields(child);
+    let last = format!("parent={parent} child={child} leader={leader:?} holder={holder:?}");
+    match (&leader, &holder) {
+        (Some(leader), Some(holder))
+            if leader.state == 'Z'
+                && holder.state != 'Z'
+                && holder.pgrp == parent
+                && leader.pgrp == parent
+                && holder_owns_original_stdout_pipe(child, pipe_record) =>
+        {
+            Ok((parent, child))
+        }
+        _ => Err(last),
+    }
 }
 
 /// The leader has exited. Its children are reparented at exit, so the pipe
@@ -661,40 +878,82 @@ fn holds_stdout_pipe(pid: u32) -> bool {
 /// stays unreaped while the live holder keeps the stdout pipe and the group.
 /// `wait_with_output` reaps the leader as soon as it exits, so this window
 /// does not last. A descendant that is only an orphan zombie is not accepted.
+/// The pidfd is acquired when the qualifying window starts, revalidated right
+/// after opening, and retained through the 400 ms observation and for teardown
+/// so the handle names the exact original holder.
 #[cfg(target_os = "linux")]
 fn leader_stayed_unreaped_while_child_held_the_pipe(
     parent_path: &Path,
     child_path: &Path,
+    pipe_record: &Path,
+    holder_pidfd: &Mutex<Option<OwnedFd>>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     let mut held_since: Option<std::time::Instant> = None;
     let mut last = String::from("no sample");
     while started.elapsed() < std::time::Duration::from_secs(5) {
-        let parent = read_pid(parent_path);
-        let child = read_pid(child_path);
-        if parent > 1 && child > 1 && parent != child {
-            let leader = proc_fields(parent);
-            let holder = proc_fields(child);
-            last = format!("parent={parent} child={child} leader={leader:?} holder={holder:?}");
-            match (&leader, &holder) {
-                (Some(leader), Some(holder))
-                    if leader.state == 'Z'
-                        && holder.state != 'Z'
-                        && holder.pgrp == parent
-                        && leader.pgrp == parent
-                        && holds_stdout_pipe(child) =>
-                {
-                    let since = held_since.get_or_insert_with(std::time::Instant::now);
-                    if since.elapsed() >= std::time::Duration::from_millis(400) {
-                        return Ok(());
+        match qualifying_pipe_holder(parent_path, child_path, pipe_record) {
+            Ok((_, child)) => {
+                let exited = {
+                    let guard = holder_pidfd
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match guard.as_ref() {
+                        Some(pidfd) => Some(pidfd_reports_exit(pidfd, child)?),
+                        None => None,
+                    }
+                };
+                match exited {
+                    Some(true) => {
+                        *holder_pidfd
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                        held_since = None;
+                    }
+                    Some(false) => {
+                        let since = held_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= std::time::Duration::from_millis(400) {
+                            let still_qualifying =
+                                qualifying_pipe_holder(parent_path, child_path, pipe_record)
+                                    .is_ok();
+                            let exited = {
+                                let guard = holder_pidfd
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                match guard.as_ref() {
+                                    Some(pidfd) => Some(pidfd_reports_exit(pidfd, child)?),
+                                    None => None,
+                                }
+                            };
+                            if still_qualifying && exited == Some(false) {
+                                return Ok(());
+                            }
+                            if exited == Some(true) {
+                                *holder_pidfd
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+                            }
+                            held_since = None;
+                        }
+                    }
+                    None => {
+                        let pidfd = open_pidfd(child)?;
+                        let still_qualifying =
+                            qualifying_pipe_holder(parent_path, child_path, pipe_record).is_ok();
+                        if still_qualifying && !pidfd_reports_exit(&pidfd, child)? {
+                            *holder_pidfd
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(pidfd);
+                            held_since = Some(std::time::Instant::now());
+                        }
                     }
                 }
-                (None, Some(holder)) if holder.state != 'Z' && holder.pgrp == parent => {
-                    return Err(format!(
-                        "leader was reaped while the descendant was still alive: {last}"
-                    ));
-                }
-                _ => held_since = None,
+            }
+            Err(sample) => {
+                last = sample;
+                held_since = None;
+                // Keep any verified holder handle for teardown even if this
+                // observation failed after acquiring it.
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -705,20 +964,48 @@ fn leader_stayed_unreaped_while_child_held_the_pipe(
 }
 
 /// Stops a live pipe holder in the fixture's group after a failed assertion.
+/// Only the verified pidfd retained by the watcher is used; a numeric pid is
+/// never signaled, so pid and process-group reuse cannot hit another process.
 #[cfg(target_os = "linux")]
-fn stop_leaked_sleep(parent_path: &Path, child_path: &Path) {
-    let parent = read_pid(parent_path);
+fn stop_leaked_sleep(child_path: &Path, pidfd: Option<&OwnedFd>) -> bool {
     let child = read_pid(child_path);
-    if parent <= 1 || child <= 1 || parent == child {
-        return;
+    if child <= 1 {
+        return pidfd.is_none();
     }
-    if proc_fields(child)
-        .is_some_and(|fields| !matches!(fields.state, 'Z' | 'X') && fields.pgrp == parent)
-        && holds_stdout_pipe(child)
-    {
-        let comm = fs::read_to_string(format!("/proc/{child}/comm")).unwrap_or_default();
-        if comm.trim() == "sleep" {
-            unsafe { libc::kill(child as i32, libc::SIGKILL) };
+    let Some(holder_pidfd) = pidfd else {
+        eprintln!("cleanup has no verified pidfd for pipe holder {child}");
+        return false;
+    };
+    match pidfd_reports_exit(holder_pidfd, child) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("cleanup could not poll pidfd for pipe holder {child}: {error}");
+            return false;
+        }
+    }
+    let sent = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            holder_pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
+    if sent < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            eprintln!("cleanup could not signal pipe holder {child}: {error}");
+            return false;
+        }
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    match wait_for_pidfd_exit_with_deadline(holder_pidfd, child, deadline) {
+        Ok(()) => true,
+        Err(error) => {
+            eprintln!("cleanup could not confirm pipe holder {child} exited: {error}");
+            false
         }
     }
 }
@@ -759,17 +1046,6 @@ where
         }
         std::thread::sleep(poll_interval);
     }
-}
-
-#[cfg(target_os = "linux")]
-fn wait_for_process_stopped_in_group(pid: u32, expected_pgrp: u32) -> Result<(), String> {
-    wait_for_process_stopped_in_group_with(
-        pid,
-        expected_pgrp,
-        std::time::Duration::from_secs(2),
-        std::time::Duration::from_millis(20),
-        proc_fields,
-    )
 }
 
 #[tokio::test]
@@ -952,7 +1228,7 @@ async fn cluster_down_extension_kills_a_stalled_child() {
     assert!(parent > 0, "the stalled kubectl must record its pid");
     assert!(child > 0, "the stalled kubectl must record its grandchild");
     assert!(
-        process_gone(parent),
+        process_absent(parent),
         "stalled kubectl {parent} is still running"
     );
     assert!(
@@ -1045,22 +1321,25 @@ async fn cluster_down_extension_failed_list_keeps_the_last_namespaces() {
 }
 
 /// The leader exits while a descendant still holds the output pipe and stays
-/// in the leader's process group. `$$` inside that subshell is the leader, so
-/// the fixture records `$!` instead. The read has to leave the leader unreaped
-/// while that child holds the pipe, then stop the child itself. Reaping the
-/// leader the way `wait_with_output` does fails the unreaped observation even
-/// when a later signal happens to reach the group.
+/// in the leader's process group. `$$` inside the holder is the holder's own
+/// pid because it comes from the `sh -c` invocation that `exec sleep` keeps.
+/// The read has to leave the leader unreaped while that child holds the pipe,
+/// then stop the child itself. Reaping the leader the way `wait_with_output`
+/// does fails the unreaped observation even when a later signal happens to
+/// reach the group.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
     let _env = RestoredProcessEnv::locked(40, 3_000).await;
     let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(6);
     let dir = tempfile::tempdir().expect("tempdir");
     let parent_pid = dir.path().join("parent.pid");
     let child_pid = dir.path().join("child.pid");
     let parent_pgid = dir.path().join("parent.pgid");
     let child_pgid = dir.path().join("child.pgid");
     let child_ready = dir.path().join("child.ready");
+    let child_pipe = dir.path().join("child.pipe");
     let argv_log = install_stubs(
         dir.path(),
         true,
@@ -1070,11 +1349,16 @@ async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
         &format!(
             r#"echo $$ > '{parent_pid}'
   sed -n 's/.*) [^ ]* [^ ]* \([0-9][0-9]*\).*/\1/p' /proc/$$/stat > '{parent_pgid}'
-  (
-    trap '' HUP TERM
-    echo ready > '{child_ready}'
+  sh -c '
+    exec 3>&1
+    trap "" HUP TERM
+    printf "%s\n" "$$" > "$1"
+    readlink /proc/self/fd/3 >> "$1"
+    exec 3>&-
+    # fd 1 remains the original stdout pipe across exec sleep.
+    echo ready > "$2"
     exec sleep 30
-  ) &
+  ' holder '{child_pipe}' '{child_ready}' &
   echo $! > '{child_pid}'
   while [ ! -s '{child_ready}' ]; do
     :
@@ -1086,37 +1370,60 @@ async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
             parent_pgid = parent_pgid.display(),
             child_pgid = child_pgid.display(),
             child_ready = child_ready.display(),
+            child_pipe = child_pipe.display(),
         ),
         "",
     );
     prepend_path(dir.path());
     let parent_watch = parent_pid.clone();
     let child_watch = child_pid.clone();
+    let pipe_watch = child_pipe.clone();
+    let holder_pidfd: Arc<Mutex<Option<OwnedFd>>> = Arc::new(Mutex::new(None));
+    let holder_pidfd_watch = Arc::clone(&holder_pidfd);
     let watcher = std::thread::spawn(move || {
-        leader_stayed_unreaped_while_child_held_the_pipe(&parent_watch, &child_watch)
+        leader_stayed_unreaped_while_child_held_the_pipe(
+            &parent_watch,
+            &child_watch,
+            &pipe_watch,
+            &holder_pidfd_watch,
+        )
     });
     // Runs on the way out, including after a failed assertion. It does not
     // run before the process checks, so it cannot hide a descendant the sweep
     // left behind.
     struct StopLeakedSleep<'a> {
-        parent: &'a Path,
         child: &'a Path,
+        holder_pidfd: Arc<Mutex<Option<OwnedFd>>>,
     }
     impl Drop for StopLeakedSleep<'_> {
         fn drop(&mut self) {
-            stop_leaked_sleep(self.parent, self.child);
+            let slot = self
+                .holder_pidfd
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let stopped = stop_leaked_sleep(self.child, slot.as_ref());
+            if !stopped {
+                if std::thread::panicking() {
+                    eprintln!("failed to confirm leaked pipe holder exited during teardown");
+                } else {
+                    panic!("failed to confirm leaked pipe holder exited during teardown");
+                }
+            }
         }
     }
-    let _stop_leaked_sleep = StopLeakedSleep {
-        parent: &parent_pid,
+    let _stop_leaked_sleep_guard = StopLeakedSleep {
         child: &child_pid,
+        holder_pidfd: Arc::clone(&holder_pidfd),
     };
 
     let err = down(down_opts())
         .await
         .expect_err("a pipe held by a descendant must not outlive the deadline");
     let elapsed = started.elapsed();
-    let held = watcher.join().expect("pipe-holder watcher");
+    watcher
+        .join()
+        .expect("pipe-holder watcher")
+        .expect("the exited leader must stay unreaped while the descendant holds the pipe");
     assert!(
         elapsed < std::time::Duration::from_secs(6),
         "the pipe holder must be stopped inside the deadline, not by its own 30s sleep: {elapsed:?}"
@@ -1143,14 +1450,18 @@ async fn cluster_down_extension_stops_a_pipe_holder_after_the_leader_exits() {
         child_group, parent,
         "the pipe holder must stay in the leader's group so a group signal can stop it"
     );
-    held.expect("the exited leader must stay unreaped while the descendant holds the pipe");
-    // The descendant was reparented when the leader exited. Reaping the
-    // descendant belongs to its new parent, so wait until it finishes exiting
-    // (past `exit_files()` into `Z`, `X`, or disappearance from the group).
-    wait_for_process_stopped_in_group(child, parent)
-        .expect("pipe holder must stop after the leader exited");
+    {
+        let slot = holder_pidfd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let holder_pidfd = slot
+            .as_ref()
+            .expect("pidfd held for the original pipe holder");
+        wait_for_pidfd_exit_with_deadline(holder_pidfd, child, deadline)
+            .expect("pipe holder must stop after the leader exited");
+    }
     assert!(
-        process_gone(parent),
+        process_reaped(parent),
         "leader {parent} was not reaped after the group was stopped"
     );
     let logged = fs::read_to_string(&argv_log).expect("read kubectl argv log");

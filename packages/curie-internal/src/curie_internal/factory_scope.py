@@ -514,7 +514,7 @@ def combine(derived: Scope, model: Scope) -> Scope:
     requirement that is not a level 0..4 count as unknown. The result is
     always consistent: architecture and unknown carry None, and a None
     requirement never carries an admissible category. Evidence is the union,
-    labelled by provenance.
+    labeled by provenance.
     """
     categories = (_known_category(derived.category), _known_category(model.category))
     category = max(categories, key=lambda name: _RANK[name])

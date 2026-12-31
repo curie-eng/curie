@@ -682,7 +682,7 @@ def test_the_asking_request_ends_questions_asked_with_the_decision_status_line(
     assert f"Decision {reference} needed" in body.split("<details>", 1)[0]
     assert f"Decision {reference} needed before this run continues." in body
     assert f"`allow once {reference} level 4` or `always allow {reference} level 4`" in body
-    assert "Answer in a plain comment" not in body
+    assert "answer in a plain comment" not in body
     assert "shared_contract" not in body and "approval_principal" not in body
     assert "Status: WAITING ON ANSWERS" in body
     assert _state_labels(sink, 7320) == {QUESTIONS_LABEL}

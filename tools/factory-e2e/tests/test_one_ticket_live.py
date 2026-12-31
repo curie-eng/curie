@@ -1486,7 +1486,8 @@ class _World:
             first.append(
                 _paragraph(
                     _text(
-                        "Questions asked (round 1 of 3). Answer in a plain comment on this ticket."
+                        "Questions asked (round 1 of 3). Please answer in a plain comment on "
+                        "this ticket."
                     )
                 )
             )

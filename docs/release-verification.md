@@ -146,7 +146,7 @@ The authorizer prints which path it used and the proof commit, for example
 `checked via version-only ancestor <sha> ...`. A merge that is not tree-identical
 to its head, because `main` moved after the branch was last updated, still waits
 for its own required checks on `main`. Contrary required evidence on the tagged
-commit itself, such as a failed, cancelled, or skipped required check, still
+commit itself, such as a failed, canceled, or skipped required check, still
 refuses in both cases.
 
 [Draft ADR 0196](adr/0196-combined-preparation-pr-checks.md) remains a Draft and

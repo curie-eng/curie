@@ -12,7 +12,7 @@ whole life, across revisions. Its ``origin`` says how the root came to be:
    agent without a destination or whose destination has no single bound
    identity. The thread stays in the channel its root was posted to for as
    long as the agent has any destination: changing the destination moves only
-   WorkItems discovered afterwards, and clearing it stops every configured
+   WorkItems discovered afterward, and clearing it stops every configured
    thread.
 2. ``kickoff``: the API's Slack kickoff route inserts the thread already
    rooted at the message that started the run, so no root post is ever owed
@@ -64,10 +64,13 @@ existing records, with no lifecycle hook:
    kickoff sender, or for a configured thread the WorkItem owner's (else
    requester's) one active Slack link in the posting identity's workspace,
    and no one when there is none. A request a pre-card ``terminal`` or
-   ``pull_request`` post already announced owes neither;
+   ``pull_request`` post already announced owes neither. The public role's
+   ``needs_person`` payload is empty: at delivery it names the last reported
+   step and the recorded cause, and links the ticket and an open pull request
+   only when the API verifies that the repository is shareable;
 4. one reply per eligible maintenance outcome, in recorded order. A CI settlement
    recorded while maintenance repair is enabled names the checked head and
-   distinguishes verified green from permitted no CI.
+   distinguishes verified green from permitted no CI;
 
 5. one ``decision`` reply per offer of a factory work-item decision (ADR
    0299) asked at or after ``first_sequence`` while it is outstanding (keyed
@@ -78,7 +81,17 @@ existing records, with no lifecycle hook:
    decision row: the run id, the decision reference, the proposed level's
    name and what it permits, the reply forms, and after resolution the
    outcome. Never the repository, URLs, evidence or paths; the origin role
-   may add the category. No one is mentioned.
+   may add the category. No one is mentioned;
+6. one ``help_over`` reply for a thread's latest ``needs_person`` or
+   ``needs_answer`` reply that went out, once a person has nothing left to do:
+   a new request is live, the question is answered, the checks passed after the
+   run ended, or the pull request or the ticket is closed. The state is read
+   again at delivery, and a reply whose state no longer holds is never sent. It
+   covers only a change of the last hour, so a first start does not announce
+   old ones. It is a ``maintenance`` row keyed ``help_over:<request id>``: like
+   maintenance it says what happened after a run ended, and the kinds a stored
+   row may have do not change. A ``needs_person`` reply still unsent when the
+   next request is live is dropped, and then owes no ``help_over``.
 
 ``phase``, ``pull_request`` and ``terminal`` rows from before the card are
 never delivered and never hold a later post back. A worker from before the
@@ -100,6 +113,20 @@ reassigned, disabled or disconnected link sends nothing and logs
 is still empty the notice waits, then sends the sentence without a title so
 the line stays grammatical.
 
+A public thread's root is posted with the repository, the issue number and the
+link, and no provider is asked first. ``title_roots`` then edits the issue
+title into a root this worker just posted, once, when the API verified that the
+repository is publicly readable. It runs beside the passes, never inside one,
+so a slow check holds back no post. The title is not owed: it is tried a few
+times from memory, and a root without one keeps its first text. A thread
+rooted at a person's own message has no root post and gets no title.
+
+A public ``needs_answer`` reply works the same way (ADR 0323): it is
+posted with the link only, and ``show_questions`` then edits the questions into
+it, in a lane of its own. The API reads them back from the ticket, because no
+question text is stored. The reply keeps its first text for a repository that
+is not verified as public, and when the round no longer waits for an answer.
+
 Delivery of a WorkItem is ordered by (sequence, rank, ordinal): the root first,
 then the card, every other post only once the root has a ts, and never a post
 before an earlier unposted one of the same WorkItem. A rejected send stays
@@ -113,10 +140,13 @@ hold structured fields only; text is rendered at delivery with Slack's ``&``,
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
+import time
 import uuid
+from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -133,21 +163,29 @@ from channel_protocol.reply import (
 )
 from curie_channel_gateway.reply_errors import InvalidReplyTargetError, reply_error_response
 from curie_internal.factory_cause import PERSONAL_RESUME_STEPS
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from .factory_slack_card import (
+    HELP_OVER_CHECKS_PASSED,
+    PUBLIC_STARTING_TEXT,
     CardRender,
     CardRequest,
     CardSubject,
     card_reports,
+    help_over_text,
+    inert_title,
     mention,
     needs_person_text,
+    public_stop_text,
+    question_text,
     ready_text,
     render_card,
     render_public_card,
     starting_text,
+    with_questions,
 )
 from .reply_sink import ReplySink, TargetRoute
 
@@ -165,7 +203,7 @@ _STEERING_AT_SOURCE: Final = """
 
 
 class FactorySlackProgressError(RuntimeError):
-    """A post lease or acknowledgement lost its compare and set."""
+    """A post lease or acknowledgment lost its compare and set."""
 
 
 def _escaped(value: object) -> str:
@@ -178,22 +216,24 @@ def _escaped(value: object) -> str:
 
 _REFUSAL_SENTENCES: Final[dict[str, str]] = {
     "actor_bot": (
-        "the label was applied by a bot account. A person with write access applies it again."
+        "The factory label was added by a bot account. Please ask a person with write access to "
+        "add it again"
     ),
     "actor_own_app": (
-        "the label was applied through Curie's own GitHub App. Apply it directly or through "
-        "another tool."
+        "The factory label was added through Curie's own GitHub App. Please add it on GitHub, or "
+        "through another tool"
     ),
     "actor_unverifiable": (
-        "Curie could not verify who applied the label. A person with write access applies it again."
+        "It couldn't be confirmed who added the factory label. Please ask a person with write "
+        "access to add it again"
     ),
     "publication_completed": (
-        "a factory pull request for this issue already completed. Remove the label and apply it "
-        "again to rerun."
+        "This ticket already has a completed factory pull request. To run it again, please remove "
+        "the factory label and add it back"
     ),
     "installation_changed": (
-        "earlier factory work on this issue was recorded under a previous installation of the "
-        "GitHub App. The operator recovers or closes it, then the label is applied again."
+        "Earlier work on this ticket belongs to a previous installation of the GitHub App. Please "
+        "ask your Curie administrator to recover or close it, then add the factory label again"
     ),
 }
 _REFUSAL_REASONS: Final[tuple[str, ...]] = (
@@ -241,8 +281,20 @@ _ROOT_PAYLOAD_SQL = """
 # The kinds this lane delivers. Rows of the pre-card kinds stay in the table
 # and neither deliver nor hold a later post back.
 _DELIVERED_KINDS_SQL = "'root', 'card', 'needs_person', 'needs_answer', 'ready', 'maintenance'"
+# The post key prefix of a `help_over_text` reply.
+_HELP_OVER_KEY: Final = "help_over:"
+# ``moment`` came after the call for help ``h`` went out, and within the last hour.
+_AFTER_HELP_SQL = "({moment} > h.posted_at AND {moment} > now() - interval '1 hour')"
+# A restart removes the factory label and adds it back; only a longer absence is an end.
+_HELP_OVER_RELABEL: Final = "interval '3 minutes'"
 _LIVE_SQL = "'queued', 'waiting', 'running', 'cancellation_requested'"
 _CARD_SEND_TIMEOUT: Final = 30.0
+# A public root's title is tried this often in all, this far apart.
+_TITLE_ATTEMPTS: Final = 3
+_TITLE_RETRY_SECONDS: Final = 30.0
+# Roots waiting for a title, at most. More than this in an outage go without one.
+# The same limits hold for replies waiting for their questions.
+_TITLE_BACKLOG: Final = 100
 # The latest implementation request at or after the thread's first sequence,
 # the one the card shows. Alias t is the thread.
 _SHOWN_SQL = """
@@ -300,7 +352,8 @@ def _with_url(line: str, url: object) -> str:
 
 
 def _root_line(payload: dict[str, Any]) -> str:
-    line = f"Factory run: {_escaped(payload.get('repository_path') or '')} {_issue_label(payload)}"
+    repository = _escaped(payload.get("repository_path") or "")
+    line = f"Factory run: {repository} issue ticket {_issue_label(payload)}"
     title = payload.get("title")
     if title:
         line += f" {_escaped(title)}"
@@ -310,18 +363,21 @@ def _root_line(payload: dict[str, Any]) -> str:
 def _refusal_sentence(reason: str, login: object) -> str:
     if reason == "actor_no_permission":
         who = str(login) if login else "the account"
-        return f"{who} does not have write access. Ask a maintainer to apply it."
+        return (
+            f"{who} doesn't have write access to the repository. Please ask someone who does to "
+            "add the factory label"
+        )
     if reason == "personal_owner_required":
         who = str(login) if login else "the account"
         return (
-            f"{who} is not linked to a personal model account. The operator links them, "
-            "or a linked person applies the label."
+            f"{who} isn't linked to a personal model account. Please ask your Curie administrator "
+            "to link it, or ask someone who is linked to add the factory label"
         )
     if reason == "enrollment_inactive":
         who = str(login) if login else "the account"
         return (
-            f"{who} has no connected personal Claude plan. They connect it, "
-            "then apply the label again."
+            f"{who} has no connected personal Claude plan. Please connect it, then add the factory "
+            "label again"
         )
     sentence = _REFUSAL_SENTENCES.get(reason)
     if sentence is None:
@@ -329,44 +385,83 @@ def _refusal_sentence(reason: str, login: object) -> str:
     return sentence
 
 
+# Why no automatic repair was started. Only a reason a person can act on asks for something.
+_LOOK_AT_PULL_REQUEST: Final = "Please take a look at the pull request."
 _MAINTENANCE_REFUSALS = {
-    "repair_disabled": "Automatic repair is disabled.",
-    "reason_unavailable": "This kind of automatic repair is unavailable.",
-    "work_item_cancelled": "The work item was cancelled.",
-    "pr_closed": "The pull request is closed.",
-    "identity_unverified": "Curie could not verify the pull request identity.",
-    "owner_changed": "The work item owner changed.",
-    "enrollment_fenced": "The owner's model enrollment changed.",
-    "superseded": "A newer request supersedes this repair.",
-    "snapshot_changed": "The work item or pull request changed during verification.",
-    "foreign_head": "Repair paused because the pull request head differs from the factory head.",
-    "conflict_authority_mismatch": "The merge conflict repair no longer matches its admission.",
-    "base_changed": "The base branch changed.",
-    "window_expired": "The automatic repair window expired.",
-    "budget_exhausted": "The automatic repair allowance has been spent.",
-    "source_not_completed": "The source request has no successful completion.",
-    "prior_green_missing": "The source request has no verified green CI result.",
-    "evidence_unavailable": "Curie could not verify the current repair evidence.",
-    "failure_not_attributable": "Curie could not attribute a failing check to the pull request.",
-    "no_current_conflict": "The merge conflict could not be confirmed.",
-    "retarget_pending": "The pull request is waiting for a base branch change.",
+    "repair_disabled": f"automatic fixes are turned off. {_LOOK_AT_PULL_REQUEST}",
+    "reason_unavailable": (
+        f"this kind of problem can't be fixed automatically. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "work_item_cancelled": "the run was canceled. There's nothing you need to do.",
+    "pr_closed": "the pull request is closed. There's nothing you need to do.",
+    "identity_unverified": f"the pull request couldn't be confirmed. {_LOOK_AT_PULL_REQUEST}",
+    "owner_changed": f"the owner of this run changed. {_LOOK_AT_PULL_REQUEST}",
+    "enrollment_fenced": (
+        "the owner's personal plan changed. Please check that plan, then take a look at the pull "
+        "request."
+    ),
+    "superseded": "a newer request takes its place. There's nothing you need to do.",
+    "snapshot_changed": (
+        "the ticket or the pull request changed during the check. There's nothing you need to do "
+        "right now."
+    ),
+    "foreign_head": f"someone else pushed to the pull request. {_LOOK_AT_PULL_REQUEST}",
+    "conflict_authority_mismatch": (
+        f"the merge conflict changed after the fix was planned. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "base_changed": f"the base branch changed. {_LOOK_AT_PULL_REQUEST}",
+    "window_expired": (
+        f"the time for automatic fixes on this pull request is over. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "budget_exhausted": (
+        f"this pull request has used all of its automatic fixes. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "source_not_completed": f"the run before it didn't complete. {_LOOK_AT_PULL_REQUEST}",
+    "prior_green_missing": (
+        f"the checks had not passed before on this pull request. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "evidence_unavailable": (
+        f"the current state of the checks couldn't be confirmed. {_LOOK_AT_PULL_REQUEST}"
+    ),
+    "failure_not_attributable": (
+        "it isn't clear that this pull request caused the failing check. "
+        f"{_LOOK_AT_PULL_REQUEST}"
+    ),
+    "no_current_conflict": (
+        "the merge conflict couldn't be confirmed. There's nothing you need to do right now."
+    ),
+    "retarget_pending": (
+        "the pull request is waiting for its base branch to change. There's nothing you need to "
+        "do right now."
+    ),
 }
 
 
 def _maintenance_text(payload: dict[str, Any]) -> str:
     outcome = str(payload.get("outcome"))
     if outcome in {"green", "no_ci"}:
-        head = str(payload.get("head_sha"))
-        if not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head):
+        # A public thread's payload names no commit.
+        head = str(payload.get("head_sha") or "")
+        if head and not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head):
             return "The recorded CI result has no valid commit identifier."
+        on = f" on {head[:7]}" if head else ""
         if outcome == "green":
-            return f"CI verified green on {head}."
-        return f"No CI checks applied to {head}. Policy permits completion."
+            return f"The checks passed{on}."
+        return f"There are no checks to wait for{on}."
     if outcome == "admitted":
         if payload.get("reason") == "base_conflict":
-            return "Curie queued a repair for the merge conflict."
-        return "Curie queued a repair for failing CI."
-    return _MAINTENANCE_REFUSALS.get(outcome, "See the work item for the repair outcome.")
+            return (
+                "The pull request conflicts with its base branch. An automatic fix is starting, "
+                "and there's nothing you need to do right now."
+            )
+        return (
+            "Some checks failed. An automatic fix is starting, and there's nothing you need to do "
+            "right now."
+        )
+    reason = _MAINTENANCE_REFUSALS.get(outcome)
+    if reason is None:
+        return "Please see the ticket for the result of the automatic fix."
+    return f"No automatic fix was started, because {reason}"
 
 
 def render_post(kind: str, payload: dict[str, Any]) -> str:
@@ -377,7 +472,11 @@ def render_post(kind: str, payload: dict[str, Any]) -> str:
     if kind == "card":
         return starting_text(_subject(payload))
     if kind == "needs_person":
-        return needs_person_text(_user(payload), _str(payload.get("cause")))
+        return needs_person_text(
+            _user(payload),
+            _str(payload.get("cause")),
+            restart_here=payload.get("restart_here") is True,
+        )
     if kind == "ready":
         return ready_text(_user(payload), str(payload.get("url") or ""))
     if kind == "maintenance":
@@ -447,7 +546,6 @@ def _level_words(level: int | None) -> str:
 
 
 def render_decision(
-    run_id: uuid.UUID,
     reference: str,
     required_level: int | None,
     offered_always: bool,
@@ -464,13 +562,13 @@ def render_decision(
         scope = "of unknown scope"
     else:
         level = str(required_level)
-        scope = f"at {DECISION_LEVELS[required_level][0]}"
+        scope = f"at the {DECISION_LEVELS[required_level][0]} level"
     lines = [
-        f"Factory run {run_id} needs one call ({_escaped(reference)}): allow this repair {scope}?"
+        f"This run needs your decision ({_escaped(reference)}): may it make this fix {scope}?"
     ]
     if category:
         lines.append(f"Category: {_escaped(category)}")
-    lines.append("To decide, reply in this thread mentioning this app with:")
+    lines.append("Please mention this app in a reply in this thread, with one of these lines:")
     lines.append(f"allow once {_escaped(reference)} level {level}")
     if offered_always and level != "unknown":
         lines.append(f"always allow {_escaped(reference)} level {level}")
@@ -478,7 +576,7 @@ def render_decision(
 
 
 def render_decision_resolved(
-    run_id: uuid.UUID, reference: str, choice: str | None, required_level: int | None
+    reference: str, choice: str | None, required_level: int | None
 ) -> str:
     """The reply naming how one decision was answered, from its allowlisted fields only."""
 
@@ -488,18 +586,22 @@ def render_decision_resolved(
         outcome = f"allowed once at {_level_words(required_level)}"
     else:
         outcome = "closed"
-    return f"Decision {_escaped(reference)} for factory run {run_id}: {outcome}."
+    return f"Decision {_escaped(reference)}: {outcome}. There's nothing more you need to do."
 
 
 def render_refusal(payload: dict[str, Any]) -> str:
-    """The channel text of one refused trigger label, from its payload only."""
+    """The channel text of one refused trigger label, from its payload only.
+
+    Its sentence has no final punctuation, because the ticket's link follows it.
+    """
 
     sentence = _refusal_sentence(str(payload.get("reason") or ""), payload.get("actor_login"))
     line = (
-        f"Refused: {_escaped(payload.get('repository_path') or '')} "
-        f"#{_escaped(payload.get('issue_id') or '')} · {_escaped(sentence)}"
+        f"This run didn't start: {_escaped(payload.get('repository_path') or '')} "
+        f"issue ticket #{_escaped(payload.get('issue_id') or '')}\n{_escaped(sentence)}"
     )
-    return _with_url(line, payload.get("issue_url"))
+    url = payload.get("issue_url")
+    return _with_url(f"{line}:", url) if url else f"{line}."
 
 
 def delivery_id_for(work_item_id: uuid.UUID, post_key: str) -> str:
@@ -560,6 +662,49 @@ def grant_notice_delivery_id(principal_id: uuid.UUID, generation: int) -> str:
             f"curie-slack://factory/grant-notice/{principal_id}/{generation}",
         )
     )
+
+
+@dataclass(frozen=True)
+class PublicIssueReference:
+    """The GitHub issue facts a public run root names from stored identity.
+
+    ``title`` is set only when the API verified the repository as public.
+    """
+
+    repository_path: str
+    issue_id: str
+    url: str
+    title: str = ""
+
+
+def _public_root_text(reference: PublicIssueReference) -> str:
+    """A public root: the repository, the issue number, any title, and the link."""
+
+    line = (
+        f"Factory run: {_escaped(reference.repository_path)} "
+        f"issue ticket #{_escaped(reference.issue_id)}"
+    )
+    title = inert_title(reference.title)
+    return _with_url(f"{line} {title}" if title else line, reference.url)
+
+
+@dataclass(frozen=True)
+class PublicQuestions:
+    """The questions a run waits on, on a repository the API verified as public."""
+
+    issue_url: str
+    questions: tuple[str, ...]
+
+
+@dataclass
+class _LaterEdit:
+    """A public post of this worker, ``text`` at ``ts``, waiting for more from its ticket."""
+
+    work: FactorySlackWork
+    ts: str
+    text: str
+    attempts: int = 0
+    not_before: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -650,6 +795,8 @@ def _render(row: RowMapping, reports: Sequence[RowMapping]) -> CardRender:
         plan_still_connected=row["plan_still_connected"] is True,
         personal=row["personal"] is True,
         work_item_cancelled=row["work_item_cancelled"] is True,
+        answer_here=row["answer_here"] is True,
+        restart_here=row["restart_here"] is True,
     )
     return render_card(subject, request, now=row["now"])
 
@@ -670,7 +817,18 @@ class PostgresFactorySlackStore:
         console_origin: str = "",
         public_role: bool = False,
         publication: Callable[[uuid.UUID], Awaitable[str]] | None = None,
+        issue_reference: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]]
+        | None = None,
+        stop_links: Callable[[uuid.UUID], Awaitable[tuple[str, str]]] | None = None,
+        titled_issue: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]] | None = None,
+        asked_questions: Callable[[uuid.UUID, uuid.UUID], Awaitable[PublicQuestions | None]]
+        | None = None,
+        answers_in_thread: bool = False,
     ) -> None:
+        """``answers_in_thread`` is whether this installation can hand a thread
+        reply to the API at all; `_answer_here` and `_restart_here` add the run's
+        own conditions."""
+
         if not _SAFE_SCHEMA.fullmatch(schema):
             raise ValueError("factory Slack progress database schema is invalid")
         if not lease_owner:
@@ -693,6 +851,11 @@ class PostgresFactorySlackStore:
         self._maintenance_events = f'"{schema}".factory_maintenance_events'
         self.public_role = public_role
         self.publication = publication
+        self.issue_reference = issue_reference
+        self.stop_links = stop_links
+        # Answers None when the title may not be shown, and raises when that is not known.
+        self.titled_issue = titled_issue
+        self.asked_questions = asked_questions
         self._reserve_public_root = f'"{schema}".reserve_factory_slack_public_root'
         self._origin_posts = f'"{schema}".factory_slack_posts'
         self._public_threads = f'"{schema}".factory_slack_public_threads'
@@ -700,6 +863,34 @@ class PostgresFactorySlackStore:
         self._ledger = f'"{schema}".factory_steering_ledger'
         self._decisions = f'"{schema}".factory_work_item_decisions'
         self._question_rounds = f'"{schema}".factory_question_rounds'
+        # Whether a reply in the thread of WorkItem ``w`` answers its questions, as
+        # `curie_api.factory_question_slack` decides it: a GitHub ticket on the
+        # repository's own host, in a tenant whose Slack turns carry a mention
+        # receipt (turns selected through the HTTP receiver never do).
+        self._answer_here = (
+            f"""(
+                w.tracker_kind = 'github' AND w.code_host_kind = 'github'
+                AND w.tracker_host = w.code_host_host
+                AND w.tracker_scope_id = w.repository_project_id
+                AND NOT EXISTS (
+                    SELECT 1 FROM {self._agents} h
+                      JOIN "{schema}".tenant_identity_providers i ON i.tenant_id = h.tenant_id
+                     WHERE h.id = w.agent_id AND i.http_selection IS NOT NULL
+                )
+            )"""
+            if answers_in_thread
+            else "false"
+        )
+        # Whether "restart" there can start it again once it stopped, as
+        # `curie_api.factory_slack_restart` decides it: the same, and no pull request,
+        # linked to the WorkItem or not (`publication_truth.conversation_pr_lineage_id`).
+        self._restart_here = f"""(
+            {self._answer_here} AND w.cancelled_at IS NULL AND NOT EXISTS (
+                SELECT 1 FROM {self._lineages} o
+                 WHERE o.agent_id = w.agent_id AND o.conversation_id = w.conversation_id
+                   AND lower(o.repo_full_name) = lower(w.repository_path)
+                   AND o.pr_number IS NOT NULL)
+        )"""
         self._question_surface = "slack_public" if public_role else "slack_origin"
         self._question_reply_due = f"""
             EXISTS (
@@ -710,9 +901,59 @@ class PostgresFactorySlackStore:
                    AND r.addressed_surface = '{self._question_surface}'
             )
         """
+        # What ended the need for help that request ``q`` of WorkItem ``w`` announced
+        # at ``h.posted_at``, as a `help_over_text` state, or NULL while a person is
+        # still needed. A merge is its lineage's last write
+        # (`mark_publication_lineage_terminal`). An answer given in Slack already got
+        # its own reply there.
+        self._help_over_state = f"""
+            (SELECT CASE
+                WHEN l.status = 'merged' AND {_AFTER_HELP_SQL.format(moment="l.updated_at")}
+                    THEN 'merged'
+                WHEN {_AFTER_HELP_SQL.format(moment="w.cancelled_at")}
+                     AND w.cancelled_at < now() - {_HELP_OVER_RELABEL}
+                     AND w.readmit_request_id IS NULL
+                    THEN 'cancelled'
+                WHEN w.cancelled_at IS NULL AND EXISTS (
+                    SELECT 1 FROM {self._requests} s
+                     WHERE s.work_item_id = w.id AND s.sequence > q.sequence
+                       AND s.status IN ({_LIVE_SQL})
+                       AND {_AFTER_HELP_SQL.format(moment="s.created_at")}
+                       AND (h.kind = 'needs_person' OR NOT EXISTS (
+                           SELECT 1 FROM "{schema}".factory_answer_receipts r
+                            WHERE r.work_item_id = w.id AND r.comment_key LIKE 'slack:%'
+                              AND r.created_at >= h.posted_at))
+                ) THEN CASE h.kind WHEN 'needs_person' THEN 'working'
+                                   ELSE 'answered' END
+                WHEN l.status = 'closed' AND {_AFTER_HELP_SQL.format(moment="l.updated_at")}
+                    THEN 'closed'
+                WHEN h.kind = 'needs_person' AND w.cancelled_at IS NULL
+                     AND l.status = 'open' AND EXISTS (
+                    SELECT 1 FROM "{schema}".factory_ci_observations o
+                     WHERE o.request_id = q.id AND o.status = 'completed'
+                       AND o.lineage_id = l.id AND o.head_sha = l.head_sha
+                       AND {_AFTER_HELP_SQL.format(moment="o.observed_at")}
+                ) THEN 'checks_passed'
+            END
+              FROM (SELECT 1) one
+              LEFT JOIN {self._lineages} l ON l.id = w.publication_lineage_id)
+        """
         self._threads = self._public_threads if public_role else self._origin_threads
         post_table = "factory_slack_public_posts" if public_role else "factory_slack_posts"
         self._posts = f'"{schema}".{post_table}'
+        # The state behind a ``help_over`` row ``p``, from its own help reply ``h``.
+        self._help_over_now = f"""
+            (SELECT {self._help_over_state}
+               FROM {self._posts} h
+               JOIN {self._requests} q
+                 ON q.work_item_id = h.work_item_id
+                AND h.post_key = h.kind || ':' || q.id
+               JOIN {self._work_items} w ON w.id = h.work_item_id
+              WHERE h.work_item_id = p.work_item_id
+                AND h.kind IN ('needs_person', 'needs_answer')
+                AND h.posted_at IS NOT NULL
+                AND p.post_key = '{_HELP_OVER_KEY}' || q.id)
+        """
         self._role_eligible = (
             "true"
             if public_role
@@ -980,6 +1221,8 @@ class PostgresFactorySlackStore:
                      WHERE p.id = :post AND p.lease_owner = :owner AND p.failed_at IS NULL
                        AND p.posted_at IS NULL AND {self._role_eligible}
                        AND (p.kind <> 'needs_answer' OR {self._question_reply_due})
+                       AND (NOT starts_with(p.post_key, '{_HELP_OVER_KEY}')
+                            OR {self._help_over_now} IS NOT NULL)
                        AND {self._bound_thread} AND {self._post_delivery_enabled})
             """),
                 {"post": work.post_id, "owner": self._lease_owner},
@@ -988,6 +1231,69 @@ class PostgresFactorySlackStore:
 
     async def _publication_text(self, work_item_id: uuid.UUID) -> str:
         return await self.publication(work_item_id) if self.publication is not None else ""
+
+    async def _public_links(self, work_item_id: uuid.UUID) -> tuple[str, str]:
+        """The ticket's and the open pull request's URLs a public message may show."""
+
+        if self.stop_links is None:
+            return "", ""
+        return await self.stop_links(work_item_id)
+
+    async def _public_stop_text(self, work: FactorySlackWork) -> str:
+        """A public stop reply, from the stopped request's recorded cause and last step."""
+
+        async with self._engine.connect() as connection:
+            result = await connection.execute(
+                text(f"""
+                    SELECT q.terminal_cause, r.phase, r.loop_round,
+                           {self._restart_here} AS restart_here
+                      FROM {self._requests} q
+                      JOIN {self._work_items} w ON w.id = q.work_item_id
+                      LEFT JOIN LATERAL (
+                          SELECT p.phase, p.loop_round FROM {self._reports} p
+                           WHERE p.execution_request_id = q.id ORDER BY p.id DESC LIMIT 1
+                      ) r ON true
+                     WHERE q.work_item_id = :item AND q.id = :request
+                """),
+                {"item": work.work_item_id, "request": uuid.UUID(work.post_key.split(":", 1)[1])},
+            )
+            stopped = result.mappings().one()
+        issue_url, pull_url = await self._public_links(work.work_item_id)
+        return public_stop_text(
+            stopped["phase"],
+            stopped["loop_round"],
+            stopped["terminal_cause"],
+            issue_url=issue_url,
+            pull_url=pull_url,
+            restart_here=stopped["restart_here"] is True,
+        )
+
+    async def _help_over_text(self, work: FactorySlackWork) -> str:
+        """Why nobody has to help any more, read when the reply is sent."""
+
+        async with self._engine.connect() as connection:
+            row = (
+                await connection.execute(
+                    text(f"""
+                    SELECT {self._help_over_now} AS state, l.pr_url
+                      FROM {self._posts} p
+                      JOIN {self._work_items} w ON w.id = p.work_item_id
+                      LEFT JOIN {self._lineages} l ON l.id = w.publication_lineage_id
+                     WHERE p.id = :post
+                """),
+                    {"post": work.post_id},
+                )
+            ).one()
+        if row.state is None:
+            raise FactorySlackProgressError("the state behind a help over reply changed")
+        pull_url = row.pr_url or ""
+        if self.public_role:
+            pull_url = (
+                (await self._public_links(work.work_item_id))[1]
+                if row.state == HELP_OVER_CHECKS_PASSED
+                else ""
+            )
+        return help_over_text(row.state, pull_url)
 
     async def _render_public_card(
         self, card: FactorySlackCard
@@ -999,6 +1305,7 @@ class PostgresFactorySlackStore:
                         text(f"""
                 SELECT q.status, q.terminal_cause, clock_timestamp() AS now,
                        w.cancelled_at IS NOT NULL AS work_item_cancelled,
+                       {self._answer_here} AS answer_here,
                        (SELECT r.phase FROM {self._reports} r
                          WHERE r.execution_request_id = q.id ORDER BY r.id DESC LIMIT 1) AS phase,
                        EXISTS (SELECT 1 FROM {self._publications} b
@@ -1018,12 +1325,12 @@ class PostgresFactorySlackStore:
             return None
         publication = await self._publication_text(card.work_item_id) if facts["published"] else ""
         render = render_public_card(
-            str(card.work_item_id),
             facts["status"],
             facts["phase"],
             publication,
             terminal_cause=facts["terminal_cause"],
             work_item_cancelled=facts["work_item_cancelled"],
+            answer_here=facts["answer_here"] is True,
         )
         return render, facts["now"]
 
@@ -1051,21 +1358,22 @@ class PostgresFactorySlackStore:
                 .first()
             )
         if row is None:
-            return f"A decision for factory run {work.work_item_id} is no longer open."
+            return "A decision in this thread is no longer open. There's nothing you need to do."
         if row["state"] == "binding_removed":
             reference = decision_reference(decision_id, int(row["question_version"]))
-            return f"Decision {reference} closed because its repository binding was removed."
+            return (
+                f"Decision {reference} was closed, because the repository is no longer connected. "
+                "There's nothing you need to do."
+            )
         if work.kind == "decision":
             version = int(key[2].removeprefix("v"))
             return render_decision(
-                work.work_item_id,
                 decision_reference(decision_id, version),
                 row["required_level"],
                 bool(row["offered_always"]),
                 category=None if self.public_role else _str(row["category"]),
             )
         return render_decision_resolved(
-            work.work_item_id,
             decision_reference(decision_id, int(row["question_version"])),
             _str(row["choice"]),
             row["required_level"],
@@ -1076,7 +1384,7 @@ class PostgresFactorySlackStore:
             return await self._decision_text(work)
         if work.kind.startswith("steering_"):
             if work.kind == "steering_queued":
-                return "Guidance queued for the next eligible execution."
+                return "A message is saved. The run will use it in its next part."
             async with self._engine.connect() as connection:
                 detail = (
                     await connection.execute(
@@ -1093,7 +1401,7 @@ class PostgresFactorySlackStore:
                     )
                 ).one()
             if work.kind == "steering_applied":
-                return f"Guidance applied to execution {detail.applied_request_id}."
+                return "The run is now using the saved message."
             if detail.at_source and (
                 not self.public_role
                 or detail.refusal_code
@@ -1113,14 +1421,24 @@ class PostgresFactorySlackStore:
                     "pull_request_branch_mismatch",
                 }
             ):
-                return f"Guidance closed without being applied ({_escaped(detail.refusal_code)})."
-            return "Guidance closed without being applied."
-        if self.public_role and work.kind in {"root", "card"}:
-            return (
-                f"Factory run {work.work_item_id}"
-                if work.kind == "root"
-                else "Factory run starting."
+                return (
+                    "A saved message wasn't used. Please send it again if it's still needed.\n"
+                    f"Outcome: {_escaped(detail.refusal_code)}"
+                )
+            return "A saved message wasn't used. Please send it again if it's still needed."
+        if work.post_key.startswith(_HELP_OVER_KEY):
+            return await self._help_over_text(work)
+        if self.public_role and work.kind == "root":
+            reference = (
+                await self.issue_reference(work.work_item_id)
+                if self.issue_reference is not None
+                else None
             )
+            if reference is None:
+                return "Factory run"
+            return _public_root_text(reference)
+        if self.public_role and work.kind == "card":
+            return PUBLIC_STARTING_TEXT
         if self.public_role and work.kind == "maintenance":
             async with self._engine.connect() as connection:
                 result = await connection.execute(
@@ -1131,14 +1449,7 @@ class PostgresFactorySlackStore:
                     {"item": work.work_item_id, "event": int(work.post_key.split(":", 1)[1])},
                 )
                 event = result.mappings().one()
-            if event["outcome"] == "green":
-                return "CI checks passed."
-            if event["outcome"] == "no_ci":
-                return "No CI checks applied. Policy permits completion."
             return _maintenance_text(dict(event))
-        publication = ""
-        if self.public_role and work.kind == "ready":
-            publication = await self._publication_text(work.work_item_id)
         payload = dict(work.payload)
         if work.kind in {"ready", "needs_person", "needs_answer"}:
             async with self._engine.connect() as connection:
@@ -1152,21 +1463,69 @@ class PostgresFactorySlackStore:
                     {"id": work.work_item_id},
                 )
         if work.kind == "needs_answer":
-            who = mention(_user(payload))
-            sentence = (
-                "Curie has questions on this ticket and is waiting on your answer. "
-                "Answer in a plain comment on the ticket."
-            )
-            return f"{who} {sentence}" if who else sentence
+            issue_url = (await self._public_links(work.work_item_id))[0] if self.public_role else ""
+            async with self._engine.connect() as connection:
+                answer_here = await connection.scalar(
+                    text(f"""
+                    SELECT {self._answer_here} FROM {self._work_items} w WHERE w.id = :id
+                """),
+                    {"id": work.work_item_id},
+                )
+            return question_text(_user(payload), issue_url, answer_here=answer_here is True)
         if not self.public_role:
+            if work.kind == "needs_person":
+                async with self._engine.connect() as connection:
+                    payload["restart_here"] = await connection.scalar(
+                        text(f"""
+                        SELECT {self._restart_here} FROM {self._work_items} w WHERE w.id = :id
+                    """),
+                        {"id": work.work_item_id},
+                    )
             return render_post(work.kind, payload)
+        if work.kind == "ready":
+            return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
         who = mention(_user(payload))
-        sentence = (
-            "The change is ready for review."
-            if work.kind == "ready"
-            else "This run needs a person."
-        )
-        return " ".join(part for part in (who, sentence, publication) if part)
+        notice = await self._public_stop_text(work)
+        return f"{who} {notice}" if who else notice
+
+    async def question_editable(self, work: FactorySlackWork, ts: str) -> bool:
+        """Whether the reply at ``ts`` still asks: its round waits for an answer,
+        in a live thread whose binding the app holds.
+
+        An API from before the question rounds cancels a WorkItem and leaves its
+        round, so the cancellation is read too.
+        """
+
+        async with self._engine.connect() as connection:
+            waits = await connection.scalar(
+                text(f"""
+                SELECT EXISTS (
+                    SELECT 1 FROM {self._posts} p
+                      JOIN {self._threads} t USING (work_item_id)
+                      JOIN {self._agents} a ON a.id = t.agent_id
+                      JOIN {self._work_items} w ON w.id = t.work_item_id
+                     WHERE p.id = :post AND p.posted_ref = :ts AND {self._question_reply_due}
+                       AND w.cancelled_at IS NULL
+                       AND {self._live_thread} AND {self._bound_thread})
+            """),
+                {"post": work.post_id, "ts": ts},
+            )
+        return bool(waits)
+
+    async def root_editable(self, work: FactorySlackWork, root_ts: str) -> bool:
+        """Whether ``root_ts`` still roots a live thread whose binding the app holds."""
+
+        async with self._engine.connect() as connection:
+            live = await connection.scalar(
+                text(f"""
+                SELECT EXISTS (
+                    SELECT 1 FROM {self._threads} t JOIN {self._agents} a ON a.id = t.agent_id
+                     WHERE t.work_item_id = :item AND t.root_ts = :root
+                       AND {self._live_thread} AND {self._bound_thread})
+            """),
+                {"item": work.work_item_id, "root": root_ts},
+            )
+        return bool(live)
 
     async def materialize(self) -> None:
         """Record every post now owed, once; repeated passes add nothing new."""
@@ -1399,9 +1758,64 @@ class PostgresFactorySlackStore:
                AND NOT {self._question_reply_due}
             """
         )
+        # A help reply still unsent when the next request is live would ask for help
+        # that nobody needs. A leased send is left to finish.
+        discard_stale_help = text(
+            f"""
+            UPDATE {self._posts} p
+               SET failed_at = now(), last_error = 'superseded_by_new_request'
+              FROM {self._requests} q
+             WHERE p.kind = 'needs_person'
+               AND q.work_item_id = p.work_item_id
+               AND p.post_key = 'needs_person:' || q.id
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND EXISTS (
+                   SELECT 1 FROM {self._requests} s
+                    WHERE s.work_item_id = q.work_item_id AND s.sequence > q.sequence
+                      AND s.status IN ({_LIVE_SQL})
+               )
+            """
+        )
+        # One reply once nobody has to help any more, for the thread's latest call
+        # for help only, and only when that one went out.
+        help_over = text(
+            f"""
+            INSERT INTO {self._posts} AS p
+                   (work_item_id, post_key, kind, sequence, rank, ordinal, payload)
+            SELECT t.work_item_id, '{_HELP_OVER_KEY}' || q.id, 'maintenance',
+                   q.sequence, 6, 0, '{{}}'::jsonb
+              FROM ({live_threads}) t
+              JOIN {self._work_items} w ON w.id = t.work_item_id
+              JOIN LATERAL (
+                  SELECT x.*
+                    FROM {self._posts} x
+                   WHERE x.work_item_id = t.work_item_id
+                     AND x.kind IN ('needs_person', 'needs_answer')
+                     AND x.failed_at IS NULL
+                   ORDER BY x.sequence DESC, x.id DESC
+                   LIMIT 1
+              ) h ON h.posted_at IS NOT NULL
+              JOIN {self._requests} q
+                ON q.work_item_id = t.work_item_id AND h.post_key = h.kind || ':' || q.id
+             WHERE {self._help_over_state} IS NOT NULL
+            ON CONFLICT (work_item_id, post_key) DO NOTHING
+            """
+        )
+        discard_stale_help_over = text(
+            f"""
+            UPDATE {self._posts} p
+               SET failed_at = now(), last_error = 'help_needed_again'
+             WHERE starts_with(p.post_key, '{_HELP_OVER_KEY}')
+               AND p.posted_at IS NULL AND p.failed_at IS NULL
+               AND (p.lease_expires_at IS NULL OR p.lease_expires_at < now())
+               AND {self._help_over_now} IS NULL
+            """
+        )
         # One ready reply per implementation request whose own publication
         # succeeded on the WorkItem's pull request while it is still open; a
-        # merged or closed one is not ready for review. A pre-card
+        # merged or closed one is not ready for review, and neither is a draft
+        # that review did not approve (ADR 0321). A pre-card
         # pull_request post covers every request up to its sequence.
         ready = text(
             f"""
@@ -1423,6 +1837,7 @@ class PostgresFactorySlackStore:
                     WHERE b.execution_request_id = q.id
                       AND b.lineage_id = l.id
                       AND b.status = 'succeeded'
+                      AND NOT starts_with(b.body, :unapproved_draft_line)
                )
                AND NOT EXISTS (
                    SELECT 1
@@ -1537,7 +1952,10 @@ class PostgresFactorySlackStore:
             await connection.execute(needs_person)
             await connection.execute(needs_answer)
             await connection.execute(discard_stale_questions)
-            await connection.execute(ready)
+            await connection.execute(discard_stale_help)
+            await connection.execute(discard_stale_help_over)
+            await connection.execute(help_over)
+            await connection.execute(ready, {"unapproved_draft_line": UNAPPROVED_DRAFT_LINE})
             await connection.execute(maintenance)
             await connection.execute(decisions)
             await connection.execute(superseded)
@@ -1682,7 +2100,7 @@ class PostgresFactorySlackStore:
         self,
         excluded: Sequence[uuid.UUID],
     ) -> AsyncIterator[tuple[FactorySlackCard, AsyncConnection] | None]:
-        """Claim one due card and hold its row lock through the send and acknowledgement."""
+        """Claim one due card and hold its row lock through the send and acknowledgment."""
 
         due = text(
             f"""
@@ -1809,6 +2227,8 @@ class PostgresFactorySlackStore:
                    {self._issue_url} AS ticket_url,
                    q.id AS request_id, q.sequence, q.status, q.terminal_cause,
                    (w.cancelled_at IS NOT NULL) AS work_item_cancelled,
+                   {self._answer_here} AS answer_here,
+                   {self._restart_here} AS restart_here,
                    (w.model_auth_mode = 'personal') AS personal,
                    EXISTS (
                        SELECT 1
@@ -1851,6 +2271,9 @@ class PostgresFactorySlackStore:
                    WHERE b.execution_request_id = q.id
                      AND b.lineage_id = l.id
                      AND b.status = 'succeeded'
+                     -- An unapproved draft is never "finished" while its run settles.
+                     AND (q.terminal_at IS NOT NULL
+                          OR NOT starts_with(b.body, :unapproved_draft_line))
                    ORDER BY b.terminal_at NULLS LAST, b.id
                    LIMIT 1
               ) pub ON true
@@ -1867,7 +2290,13 @@ class PostgresFactorySlackStore:
         )
         async with self._engine.connect() as connection:
             row = (
-                (await connection.execute(facts, {"work_item_id": card.work_item_id}))
+                (await connection.execute(
+                        facts,
+                        {
+                            "work_item_id": card.work_item_id,
+                            "unapproved_draft_line": UNAPPROVED_DRAFT_LINE,
+                        },
+                    ))
                 .mappings()
                 .first()
             )
@@ -2389,6 +2818,8 @@ class FactorySlackProgressLoop:
         self._replies = replies
         self._interval = interval_seconds
         self._batch_limit = batch_limit
+        self._untitled: deque[_LaterEdit] = deque(maxlen=_TITLE_BACKLOG)
+        self._unshown: deque[_LaterEdit] = deque(maxlen=_TITLE_BACKLOG)
         self._public_loop = (
             FactorySlackProgressLoop(store=public_store, replies=replies, batch_limit=batch_limit)
             if public_store is not None
@@ -2457,8 +2888,9 @@ class FactorySlackProgressLoop:
 
     async def _deliver_work(self, work: FactorySlackWork) -> bool:
         try:
+            text_value = await self._store.post_text(work)
             ref = await self._emit(
-                text_value=await self._store.post_text(work),
+                text_value=text_value,
                 delivery_id=delivery_id_for(
                     work.work_item_id,
                     f"public/{work.post_key}" if self._store.public_role else work.post_key,
@@ -2489,7 +2921,117 @@ class FactorySlackProgressLoop:
             return False
         await self._store.mark_posted(work, ref)
         logger.info("factory Slack post %s for work item %s", work.post_key, work.work_item_id)
+        if work.kind == "root" and ref and self._store.titled_issue is not None:
+            self._untitled.append(_LaterEdit(work, ref, text_value))
+        if work.kind == "needs_answer" and ref and self._store.asked_questions is not None:
+            self._unshown.append(_LaterEdit(work, ref, text_value))
         return True
+
+    async def title_roots(self) -> int:
+        """Edit the issue title into each public root due for one; returns edits sent."""
+
+        if self._public_loop is not None:
+            return await self._public_loop.title_roots()
+        return await self._later_edits(self._untitled, self._title_root, "title")
+
+    async def show_questions(self) -> int:
+        """Edit the questions into each public reply due for them; returns edits sent."""
+
+        if self._public_loop is not None:
+            return await self._public_loop.show_questions()
+        return await self._later_edits(self._unshown, self._show_question, "questions")
+
+    async def _later_edits(
+        self,
+        waiting: deque[_LaterEdit],
+        edit: Callable[[_LaterEdit], Awaitable[bool]],
+        what: str,
+    ) -> int:
+        """Try each due edit once; one that fails is tried again a few times."""
+
+        edited = 0
+        for _ in range(len(waiting)):
+            post = waiting.popleft()
+            if post.not_before > time.monotonic():
+                waiting.append(post)
+                continue
+            try:
+                edited += await edit(post)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - broad catch kept at a failure boundary
+                post.attempts += 1
+                again = post.attempts < _TITLE_ATTEMPTS
+                if again:
+                    post.not_before = time.monotonic() + _TITLE_RETRY_SECONDS
+                    waiting.append(post)
+                logger.warning(
+                    "factory Slack %s for work item %s not added (%s); %s",
+                    what,
+                    post.work.work_item_id,
+                    type(exc).__name__,
+                    "retrying" if again else "the message keeps its first text",
+                )
+        return edited
+
+    async def _title_root(self, post: _LaterEdit) -> bool:
+        """Edit one root when its title may be shown; False when it stays as posted."""
+
+        work = post.work
+        if self._store.titled_issue is None:
+            return False
+        reference = await self._store.titled_issue(work.work_item_id)
+        if reference is None or not inert_title(reference.title):
+            return False
+        if not await self._store.root_editable(work, post.ts):
+            return False
+        await self._replace_public(
+            work, post.ts, _public_root_text(reference), root_ts=post.ts, key="root/title"
+        )
+        logger.info("factory Slack root title added for work item %s", work.work_item_id)
+        return True
+
+    async def _show_question(self, post: _LaterEdit) -> bool:
+        """Edit one reply when its questions may be shown; False when it stays as posted."""
+
+        work = post.work
+        if self._store.asked_questions is None or work.root_ts is None:
+            return False
+        request_id = uuid.UUID(work.post_key.split(":", 1)[1])
+        asked = await self._store.asked_questions(work.work_item_id, request_id)
+        if asked is None:
+            return False
+        # Read last: a question answered during the read above is not shown.
+        if not await self._store.question_editable(work, post.ts):
+            return False
+        shown = with_questions(post.text, asked.issue_url, asked.questions)
+        await self._replace_public(work, post.ts, shown, root_ts=work.root_ts, key=work.post_key)
+        logger.info("factory Slack questions added for work item %s", work.work_item_id)
+        return True
+
+    async def _replace_public(
+        self, work: FactorySlackWork, ts: str, shown: str, *, root_ts: str, key: str
+    ) -> None:
+        """Replace the text of the public message at ``ts``."""
+
+        digest = hashlib.sha256(shown.encode()).hexdigest()
+        await self._replies.emit(
+            ReplyUpdate(
+                version=SCOPED_REPLY_WIRE_VERSION,
+                event="reply.update",
+                target=ReplyTarget(
+                    kind=_SLACK_KIND,
+                    address=work.channel,
+                    conversation_id=root_ts,
+                    reply_ref=ts,
+                ),
+                delivery_id=delivery_id_for(work.work_item_id, f"public/{key}/{digest}"),
+                message=OutboundMessage(version=MESSAGE_VERSION, text=shown),
+                message_mode="replace",
+            ),
+            route=TargetRoute(adapter=work.channel_identity, factory_public=True),
+            best_effort_unreachable=False,
+        )
 
     async def _deliver_grant(self, work: FactoryGrantNotice) -> bool:
         if not work.channel_identity:
@@ -2691,15 +3233,35 @@ class FactorySlackProgressLoop:
         return delivered
 
     async def run_forever(self, shutdown: asyncio.Event) -> None:
-        """Run a pass each interval until ``shutdown`` is set."""
+        """Run a pass each interval until ``shutdown`` is set, and the later edits beside it.
+
+        A title or a question's text is not owed, so the passes ending ends a
+        check in flight.
+        """
+
+        beside = [
+            asyncio.create_task(self._repeat(self.title_roots, "title pass", shutdown)),
+            asyncio.create_task(self._repeat(self.show_questions, "question pass", shutdown)),
+        ]
+        try:
+            await self._repeat(self.run_pass, "pass", shutdown)
+        finally:
+            for task in beside:
+                task.cancel()
+            await asyncio.gather(*beside, return_exceptions=True)
+
+    async def _repeat(
+        self, step: Callable[[], Awaitable[int]], name: str, shutdown: asyncio.Event
+    ) -> None:
+        """Run ``step`` each interval until ``shutdown`` is set; a failure ends only that turn."""
 
         while not shutdown.is_set():
             try:
-                await self.run_pass()
+                await step()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - broad catch kept at a failure boundary
-                logger.exception("factory Slack progress pass failed")
+                logger.exception("factory Slack progress %s failed", name)
             try:
                 await asyncio.wait_for(shutdown.wait(), timeout=self._interval)
             except TimeoutError:
@@ -2717,6 +3279,7 @@ __all__ = [
     "GRANT_NOTICE_NO_RECIPIENT",
     "GRANT_NOTICE_TITLE_PENDING",
     "PostgresFactorySlackStore",
+    "PublicQuestions",
     "delivery_id_for",
     "grant_notice_delivery_id",
     "reconnect_url_for",

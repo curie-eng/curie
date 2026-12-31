@@ -173,7 +173,7 @@ ordinary turns on the same install are untouched.
   stored earlier compares the decoded models, each read tolerantly, never the
   raw JSON, so a turn stored before `tool_access` existed still matches the
   same turn decoded after it. The comparison covers only the fields the
-  comparing consumer models, so a field that grants authority must be modelled
+  comparing consumer models, so a field that grants authority must be modeled
   by that consumer before any worker acts on it.
 
 ### Per-turn memory credential (MEMORY-TOKEN)

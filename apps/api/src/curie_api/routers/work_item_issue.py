@@ -256,6 +256,7 @@ async def read_work_item_issue(
         ticket=ticket,
         execution_deadline=current.execution_deadline,
         execution_seconds=int((current.execution_deadline - current.started_at).total_seconds()),
+        draft_publication=not current.pull_request_opened,
     )
 
 

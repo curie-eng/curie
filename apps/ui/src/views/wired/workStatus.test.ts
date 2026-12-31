@@ -85,7 +85,7 @@ describe("work status map", () => {
   it("shows cancelled as Completed with the outcome Cancelled, dimmed", () => {
     const cancelled = item({ state: "cancelled" });
     expect(workStatus(cancelled)).toBe("completed");
-    expect(workOutcome(cancelled)).toBe("Cancelled");
+    expect(workOutcome(cancelled)).toBe("Canceled");
     expect(isDimmed(cancelled)).toBe(true);
     expect(isDimmed(item({ state: "failed" }))).toBe(false);
   });

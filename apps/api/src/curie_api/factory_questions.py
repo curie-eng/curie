@@ -16,7 +16,7 @@ round record stores identities, a count, a digest and a fence, never question
 or answer text (ADR 0187, ADR 0199).
 
 It also owns answer admission (#5786): `admit_answer` is the one rule every
-tracker's intake hands a recognised, authorized ticket comment to. It decides
+tracker's intake hands a recognized, authorized ticket comment to. It decides
 whether the comment answers the current round, folds several answers into one
 attempt, queues one follow-up behind a live run, and keeps one receipt per
 comment so a redelivery returns its first outcome. It never reads the
@@ -86,7 +86,7 @@ QUESTIONS_LABEL: Final = "curie-factory:questions"
 MARKER_PREFIX: Final = "curie-factory-questions:"
 _GITHUB_REQUESTER = re.compile(r"github:[0-9]+:([A-Za-z0-9][A-Za-z0-9-]{0,38})")
 ANSWER_LINE: Final = (
-    "Answer in a plain comment on this ticket. Anyone who could have started this "
+    "Please answer in a plain comment on this ticket. Anyone who could have started this "
     "ticket can answer; no mention or relabel is needed."
 )
 
@@ -253,6 +253,36 @@ def _inline_line(line: str) -> str:
     return line
 
 
+def _shown_line(line: str) -> str:
+    """One posted question line without the backslash `_inline_line` added."""
+
+    line = line.strip()
+    bare = line.removeprefix("\\")
+    if _BLOCK_OPENER.match(bare) or _RULE_LINE.fullmatch(bare):
+        return bare
+    return re.sub(r"^(\d{1,9})\\(?=[.)](?:[ \t]|$))", r"\1", line)
+
+
+def asked_questions(comment: str, *, request_id: uuid.UUID, digest: str) -> list[str]:
+    """The questions in ``request_id``'s posted comment, as the ticket shows them.
+
+    Reads what `compose_body` wrote. Empty when ``comment`` is no longer exactly
+    what the platform posted (``digest``): an edited comment can hold words that
+    neither the run nor the platform wrote.
+    """
+
+    body, _, added = comment.partition(f"\n\n<!-- {marker_for(request_id)} -->")
+    if added.strip() or body_sha256(body) != digest:
+        return []
+    # No question holds a blank line, so the list is the block before the answer line.
+    numbered = body.split("\n\n")[-2]
+    questions = []
+    for entry in re.split(r"\n(?=\d)", numbered):
+        lines = entry.partition(". ")[2].split("\n")
+        questions.append("\n".join(map(_shown_line, lines)).replace("&lt;!--", "<!--"))
+    return questions
+
+
 def body_sha256(body: str) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
@@ -368,7 +398,7 @@ async def slack_mention_user(
         .where(WorkItem.id == thread.work_item_id)
         .having(func.count() == 1)
     )
-    return cast(str | None, user)
+    return user
 
 
 async def _choose_address(
@@ -956,7 +986,7 @@ async def rows_an_older_replica_settled(
 # status comment says so, since the round takes no answer (#5787).
 QUESTIONS_UNRECORDED_LINE: Final = (
     "This run's questions could not be recorded, so a reply to them does not "
-    "restart this ticket. Add the label again to start a new run.\n"
+    "restart this ticket. Please add the label again to start a new run.\n"
 )
 
 
@@ -1035,10 +1065,10 @@ _NOT_STARTED: Final = frozenset({"queued", "waiting"})
 
 @dataclass(frozen=True)
 class AnswerFacts:
-    """A recognised answer comment, as the tracker's intake hands it over.
+    """A recognized answer comment, as the tracker's intake hands it over.
 
     The intake has already checked the author's start authority, that the
-    author is a human and not the factory, and that the ticket is labelled and
+    author is a human and not the factory, and that the ticket is labeled and
     open. ``created_at`` is the tracker's own creation time of the comment;
     ``requester`` is the author in the ``<tracker kind>:<actor id>:<login>``
     form the mention paths write. The comment's text is never carried.
@@ -1149,6 +1179,45 @@ def _log_answer(
         else "factory answer %s work_item=%s comment=%s request=%s"
     )
     logger.info(message, outcome, work_item_id, comment_id, request_id)
+
+
+async def _not_started(session: AsyncSession, pending: uuid.UUID | None) -> bool:
+    """Whether the request an answer created can still start, so it reads every
+    answer made until it does.
+
+    A waiting request past its wait deadline can no longer be claimed; the
+    expiry sweep (on the same clock) ends it, so an answer never coalesces into
+    it.
+    """
+
+    from .workitems.lifecycle import database_now
+
+    if pending is None:
+        return False
+    found = await session.scalar(
+        select(ExecutionRequest.id).where(
+            ExecutionRequest.id == pending,
+            ExecutionRequest.status.in_(_NOT_STARTED),
+            or_(
+                ExecutionRequest.wait_deadline.is_(None),
+                ExecutionRequest.wait_deadline > await database_now(session),
+            ),
+        )
+    )
+    return found is not None
+
+
+async def takes_answer(session: AsyncSession, row: FactoryQuestionRound) -> bool:
+    """Whether the run's Slack thread still answers this round, read with no lock.
+
+    The round is ``outstanding``, or its answer's attempt has not started and
+    reads a further answer too (ADR 0286 decision 7). A later message in the
+    thread is guidance for the attempt that runs, not an answer.
+    """
+
+    if row.state == OUTSTANDING:
+        return True
+    return row.state == ANSWERED and await _not_started(session, row.pending_request_id)
 
 
 async def admit_answer(session: AsyncSession, facts: AnswerFacts) -> AnswerOutcome:
@@ -1265,26 +1334,7 @@ async def _decide(session: AsyncSession, work_item: WorkItem, facts: AnswerFacts
     seen_version, seen_state, seen_pending = row.version, row.state, row.pending_request_id
     asking_request_id = row.asking_request_id
     pending = seen_pending
-    # A waiting request past its wait deadline can no longer be claimed; the
-    # expiry sweep (on the same clock) ends it, so an answer never coalesces
-    # into it.
-    from .workitems.lifecycle import database_now
-
-    startable = (
-        await session.scalar(
-            select(ExecutionRequest.id).where(
-                ExecutionRequest.id == pending,
-                ExecutionRequest.status.in_(_NOT_STARTED),
-                or_(
-                    ExecutionRequest.wait_deadline.is_(None),
-                    ExecutionRequest.wait_deadline > await database_now(session),
-                ),
-            )
-        )
-        if pending is not None
-        else None
-    )
-    if startable is not None:
+    if await _not_started(session, pending):
         result = AnswerOutcome(COALESCED, None, False)
     else:
         pending = answer_request_id(work_item.tracker_issue, facts.comment_id)

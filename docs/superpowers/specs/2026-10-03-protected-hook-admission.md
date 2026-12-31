@@ -307,7 +307,7 @@ never uses XADD *, trusts caller time, or removes another intent's quota member.
 A successful append followed by failed commit does not permit model dispatch.
 The future worker parks that private entry under LANE-4 until exact immutable commit key
 State agrees; it cannot XACK, charge a delivery retry or start a model while
-preparing. A failed transition permits terminal acknowledgement without model
+preparing. A failed transition permits terminal acknowledgment without model
 execution. This foundation includes no worker consumer or reconciliation loop.
 
 ## Scoped permission subsets and measured boundary

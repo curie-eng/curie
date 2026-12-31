@@ -1,4 +1,4 @@
-"""Short, source-labelled run facts shared by the SVG and tracker text."""
+"""Short, source-labeled run facts shared by the SVG and tracker text."""
 
 from __future__ import annotations
 

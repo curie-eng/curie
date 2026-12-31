@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 from aci_protocol.turn import DEFAULT_IDENTITY, SLACK_KIND, route_identity
+from curie_internal.factory_draft import is_unapproved_draft
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -743,6 +744,16 @@ async def create_publication(
             "the publication branch does not carry the operator branch prefix",
         )
 
+    # ADR 0321: work that review did not approve opens a draft, and only a draft. It
+    # never becomes a revision, because the open pull request may be ready to merge.
+    unapproved = is_unapproved_draft(data.body)
+    if unapproved and lineage.pr_number is not None:
+        raise PublicationLineageConflict(
+            "publication.unapproved_revision",
+            "a change that review did not approve can open a draft pull request, but it cannot "
+            "revise an open pull request",
+        )
+
     expected_prior_head = conflict.head_sha if conflict else lineage.head_sha or lineage.base_sha
     expires_at = None
     if data.expires_in_seconds is not None:
@@ -800,7 +811,7 @@ async def create_publication(
         adoptable_revision_ids=adoptable,
         repo_full_name=thread_workspace.repo_full_name,
         status="approved" if auto else "pending",
-        open_as_draft=bool(auto and agent.publication_draft),
+        open_as_draft=unapproved or bool(auto and agent.publication_draft),
         branch_prefix=publication_row_prefix(
             lineage.branch,
             operator_prefix=agent.publication_branch_prefix,

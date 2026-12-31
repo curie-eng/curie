@@ -109,7 +109,9 @@ CONTRACT = "0041"
 # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
 # The Linear tracker kind and text status comment ids require 0216.
 # Hosted connector state token generation (ADR 0311) requires 0217.
-APP_SCHEMA_MIN = "0217"
+# Publication pull request text digests require 0219.
+# The 0220 merge revision joins both chains, so it is the floor.
+APP_SCHEMA_MIN = "0220"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -142,7 +144,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0217"
+    assert HEAD == "0220"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -177,6 +179,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     assert kinds["0188"] == KIND_CONTRACT
     assert kinds["0189"] == KIND_EXPAND
     assert kinds["0191"] == KIND_EXPAND
+    assert kinds["0219"] == KIND_EXPAND
     assert kinds[PREV] == KIND_EXPAND
     assert kinds["0016"] == KIND_IRREVERSIBLE
 
@@ -304,6 +307,8 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0215",
             "0216",
             "0217",
+            "0219",
+            "0220",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -402,8 +407,10 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0215",
             "0216",
             "0217",
+            "0219",
+            "0220",
         }
-    assert current_revision() == "0217"
+    assert current_revision() == "0220"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -433,6 +440,8 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
         ("publication_ui_evidence_images", "sha256"),
         ("publication_lineage_ui_evidence", "ref_commit_sha"),
         ("publication_lineage_ui_evidence", "comment_revision"),
+        ("thread_publication_lineages", "published_title_sha256"),
+        ("thread_publication_lineages", "published_body_sha256"),
     } <= columns
 
 
@@ -546,7 +555,9 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
     # The Linear tracker kind and text status comment ids require 0216.
     # Hosted connector state token generation (ADR 0311) requires 0217.
-    for revision in sorted(known - {"0217"}):
+    # Publication pull request text digests require 0219.
+    # The 0220 merge revision joins both chains, so it is the floor.
+    for revision in sorted(known - {"0220"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -616,7 +627,9 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0214", window, known) is False
     assert can_serve("0215", window, known) is False
     assert can_serve("0216", window, known) is False
-    assert can_serve("0217", window, known) is True
+    assert can_serve("0217", window, known) is False
+    assert can_serve("0219", window, known) is False
+    assert can_serve("0220", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

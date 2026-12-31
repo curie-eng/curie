@@ -81,7 +81,7 @@ A body carrying ``progress`` carries
 shapes before that rule. ``turn.status`` and ``turn.completed`` have no 1.1 field and are
 1.0 only. A body that breaks either rule is refused at validation, so no
 producer can put a 1.1 version on a body a 1.0 adapter could otherwise have
-read, or a 1.1 field on a body labelled 1.0.
+read, or a 1.1 field on a body labeled 1.0.
 
 A progress body is never an answer (ADR-0130 section 5). A ``reply.update``
 carrying ``progress`` carries no ``text``, ``message``, ``settled`` or ``nav``,

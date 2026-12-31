@@ -74,7 +74,8 @@ def test_proxy_maps_upstream_trace_404_to_not_ready() -> None:
 def test_proxy_does_not_hide_upstream_trace_5xx() -> None:
     with _client(503) as client:
         response = client.get(f"/langfuse/traces/{_TRACE_ID}", headers=_api_key_headers())
-    assert response.status_code == 500
+    assert response.status_code == 502
+    assert response.json()["detail"] == "langfuse read failed: upstream 503"
     assert response.status_code != 404
 
 

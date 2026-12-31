@@ -186,8 +186,8 @@ def _split(
         return [{**totals, "role": IMPLEMENTER}]
     if not implementer_seen and model != primary_model:
         return [{**totals, "role": REVIEWER}]
-    reviewer = {"model": model, "role": REVIEWER}
-    implementer = {"model": model, "role": IMPLEMENTER}
+    reviewer: dict[str, Any] = {"model": model, "role": REVIEWER}
+    implementer: dict[str, Any] = {"model": model, "role": IMPLEMENTER}
     for key in _WIRE_KEYS:
         total = totals[key]
         part = min(_count(reviewer_seen.get(key)), total)

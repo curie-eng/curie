@@ -146,7 +146,7 @@ function LiveOverview({
           ) : traces.error ? (
             <Notice>Could not load traces: {traces.error}</Notice>
           ) : recent.length === 0 ? (
-            <Notice>No runs yet. Mention a co-worker in Slack to generate the first trace.</Notice>
+            <Notice>No runs in the last 7 days. Mention a co-worker in Slack to start one.</Notice>
           ) : (
             recent.slice(0, 5).map((t, i) => (
               <div

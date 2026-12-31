@@ -41,7 +41,7 @@ export const STATE_ROWS: Record<WorkItemState, StateRow> = {
   published: { status: "completed", outcome: publishedOutcome },
   failed: { status: "completed", outcome: () => "Failed" },
   expired: { status: "completed", outcome: () => "Expired" },
-  cancelled: { status: "completed", outcome: () => "Cancelled", dimmed: true },
+  cancelled: { status: "completed", outcome: () => "Canceled", dimmed: true },
 };
 
 // The API clears waiting_on_people for cancelled, failed and expired items and
@@ -67,7 +67,7 @@ export type TriggerId = WorkItemOutcome["origin"];
 
 const TRIGGER_LABELS: Record<TriggerId, string> = {
   ci_signal: "CI signal",
-  selected: "Labelled",
+  selected: "Labeled",
   unknown: "Not recorded",
 };
 

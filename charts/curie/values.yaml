@@ -1341,9 +1341,11 @@ codeHostTrust:
 # "Personal Claude enrollment".
 personalClaude:
   grantNamespace: ""
-# Console origin for the rejected Claude plan direct message (#5720). Empty
-# omits the reconnect button. Set it to the console's absolute http(s) origin;
-# the button goes to <origin>/settings/claude-plan.
+# The console's absolute origin, as a person's browser opens it, for example
+# https://console.example.com. The rejected Claude plan direct message links to
+# <origin>/settings/claude-plan (#5720); empty omits its button. Account linking
+# in service mode (factory.accountLinking) needs an https origin here, unless
+# CURIE_OIDC_REDIRECT_URI is set: then it uses that address.
 console:
   origin: ""
 # ---------------------------------------------------------------------------
@@ -1357,6 +1359,12 @@ factory:
   githubAppClientId: ""
   githubAppClientSecretExistingSecret: ""
   githubAppClientSecretExistingSecretKey: clientSecret
+  # Service mode: a person whose Slack message the factory refuses, because no
+  # GitHub account is linked to them, gets a private link and links both accounts
+  # by signing in with GitHub (ADR 0322). Needs githubAppClientId, the client
+  # secret above and an https console.origin; until they are set the message names
+  # what is missing. false stops new links and keeps existing ones.
+  accountLinking: true
   intake: poll  # or webhook
   # Model auth mode for the whole installation (ADR 0268): service (the
   # default) admits new WorkItems on the installation's model credential;

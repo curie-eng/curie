@@ -288,7 +288,7 @@ class SlackThreadContext:
     def _write_cache(self, key: str, value: _CachedRoot) -> None:
         try:
             self._redis.set(key, value.model_dump_json(), ex=self._ttl)
-        except Exception as error:  # noqa: BLE001 - the cache is an optimisation
+        except Exception as error:  # noqa: BLE001 - the cache is an optimization
             self._log.warning("thread root cache write failed (%s)", _failure_name(error))
 
     def _fetch(

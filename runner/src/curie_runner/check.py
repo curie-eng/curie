@@ -311,7 +311,7 @@ def _cred_vars(server: Any) -> list[str]:
                 for var in _HEADER_VAR_RE.findall(value):
                     if var not in found:
                         found.append(var)
-    # A remote server often carries no headers at all and instead parameterises
+    # A remote server often carries no headers at all and instead parameterizes
     # the endpoint itself -- `"url": "${GRAFANA_MCP_URL}"`. That var is what the
     # operator must forward, so name it rather than falling back to a generic
     # placeholder. Strips any `:-default` shell-style suffix.

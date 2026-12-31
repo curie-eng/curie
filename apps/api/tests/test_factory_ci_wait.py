@@ -56,6 +56,7 @@ from curie_api.models import ExecutionRequest, ThreadPublicationLineage, WorkIte
 from curie_api.workitem_dispatch import Admission, admit_revision
 from curie_api.workitem_reconciler import WorkItemReconciler
 from curie_api.workitems.lifecycle import WorkItemOutcome
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from curie_test_support.valkey import VALKEY_HOST, VALKEY_PORT, VALKEY_PW
 from forge_fakes import factory_wake
 from forge_fakes.github import (
@@ -3883,3 +3884,116 @@ def test_required_python_aggregate_waiting_on_shards_times_out(
     assert "for example a label" not in body
     assert "never started" not in body
     assert "Completed:" not in body
+
+
+# --- A draft that review did not approve (ADR 0321) --------------------------------
+
+
+UNAPPROVED_BODY = f"{UNAPPROVED_DRAFT_LINE}\n\nOpen findings:\n\n> - AC1\n\n---\n\nChange add."
+
+
+def _unapproved_draft(client: Any, github: Any, sink: _CommentServer, number: int) -> Any:
+    published = _published(client, github, sink, number)
+    _execute(
+        "UPDATE curie.publications SET open_as_draft = true, body = :body "
+        "WHERE execution_request_id = :id",
+        {"id": published["id"], "body": UNAPPROVED_BODY},
+    )
+    return published
+
+
+@pytest.mark.parametrize("checks", [ci_green, ci_failing, ci_pending])
+def test_an_unapproved_draft_ends_needing_a_person_without_reading_ci(
+    admitted: Any, checks: Any
+) -> None:
+    client, github, sink = admitted
+    number = 9790
+    sink.ci_script = [checks()]
+    published = _unapproved_draft(client, github, sink, number)
+
+    _reconcile()
+
+    assert _terminal(number) == ("failed", "review_not_approved")
+    # Neither a green nor a red check changes the ending, and none starts a fix round.
+    assert sink.ci_observations == []
+    assert _ci_turns(published["id"]) == []
+    body = _body(sink, published["id"])
+    assert body.startswith(
+        "Curie · stopped: Review did not approve this change, so it was opened as a draft "
+        f"pull request: {published['pr_url']}\n"
+    )
+    assert "ready for review" not in body
+    result = _recorded_result(body)
+    assert "Please fix them there, ask for the fix in a comment on the pull request, or" in result
+    assert "Cause: review_not_approved" in result
+    assert _notices(published["id"])[0]["applied_label"] == "curie-factory:needs-human"
+    # The 24 hour CI watch of a finished run never turns it into a ready pull request.
+    _reconcile_later(600)
+    assert _terminal(number) == ("failed", "review_not_approved")
+    assert sink.ci_observations == []
+
+
+def test_an_unapproved_draft_settles_after_the_execution_deadline(admitted: Any) -> None:
+    client, github, sink = admitted
+    number = 9791
+    published = _unapproved_draft(client, github, sink, number)
+
+    with _clock_offset(86_400):
+        _reconcile()
+
+    assert _terminal(number) == ("failed", "review_not_approved")
+    assert published["pr_url"] in _body(sink, published["id"])
+
+
+def test_an_approved_revision_of_an_unapproved_draft_completes_and_asks_to_mark_it_ready(
+    admitted: Any,
+) -> None:
+    client, github, sink = admitted
+    number = 9792
+    sink.ci_scripts = {HEAD_A: [ci_failing()], HEAD_B: [ci_green()]}
+    published = _unapproved_draft(client, github, sink, number)
+    _reconcile()
+    assert _terminal(number) == ("failed", "review_not_approved")
+    revision_id = uuid.uuid4()
+
+    async def revise() -> None:
+        async with client.app.state.sessionmaker() as session:
+            item = await session.get(WorkItem, published["work_item_id"])
+            first = await session.get(ExecutionRequest, published["id"])
+            assert item and first and first.reply_kind and first.reply_address
+            assert first.reply_conversation_id
+            result = await admit_revision(
+                session,
+                Admission(
+                    agent_id=item.agent_id,
+                    kind=first.reply_kind,
+                    address=first.reply_address,
+                    reply_conversation_id=first.reply_conversation_id,
+                    issue=item.tracker_issue,
+                    repository=item.repository,
+                    code_host_installation_id=item.code_host_installation_id,
+                    objective="Fix the open findings on the draft.",
+                    requester="github:123:acme-maintainer",
+                    request_id=revision_id,
+                ),
+            )
+            assert isinstance(result, WorkItemOutcome), result
+
+    client.portal.call(revise)
+    _start_running(client, revision_id)
+    _attach_fix(
+        published["work_item_id"],
+        revision_id,
+        revision=2,
+        head_sha=HEAD_B,
+        title="Fix the findings",
+        paths=["src/widget.txt"],
+    )
+
+    _reconcile()
+
+    revision = _all(number)[-1]
+    assert (revision["id"], revision["status"]) == (revision_id, "completed")
+    body = _body(sink, revision_id)
+    assert body.startswith(f"Curie · ready for review: {published['pr_url']}\n")
+    assert "If the pull request is still a draft, please mark it as ready for review." in body

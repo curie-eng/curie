@@ -134,7 +134,7 @@ class CampaignSupervisor:
         """Register one SDK or runner session before it runs; refused once stopping.
 
         No await separates the check from the registration, so the session is
-        cancellable and joined by the supervisor from its first step.
+        cancelable and joined by the supervisor from its first step.
         """
         if self._stopping:
             work.close()

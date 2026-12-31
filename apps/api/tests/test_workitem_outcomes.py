@@ -1663,6 +1663,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
         admitted_at: datetime | None = None,
         observed_at: datetime | None = None,
         closed_at: datetime | None = None,
+        linked: bool = True,
     ) -> workitem_outcomes.WorkItemOutcomeOut:
         when_closed = now if closed_at is None else closed_at
         item = WorkItem(
@@ -1717,6 +1718,7 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
             head_sha="a" * 40,
             updated_at=observed_at,
         )
+        item.publication_lineage_id = lineage.id if linked else None
         return derive_outcome(
             item,
             [request],
@@ -1739,12 +1741,12 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
     closed = outcome("completed", "completed", "closed", cancelled=True)
     assert closed.state == "cancelled"
     assert closed.actionable_cause == (
-        "cancelled: the issue label was removed or the issue was closed; "
+        "canceled: the issue label was removed or the issue was closed; "
         f"pull request #{PR_NUMBER} is retained"
     )
     later = outcome("cancelled", "issue_cancelled", "merged", cancelled=True)
     assert later.state == "cancelled"
-    assert later.actionable_cause.startswith("cancelled:")
+    assert later.actionable_cause.startswith("canceled:")
     assert "completed:" not in later.actionable_cause
     asked = outcome("completed", "questions_asked", "merged", cancelled=True, observed_at=now)
     assert asked.state == "cancelled"
@@ -1884,6 +1886,248 @@ def test_a_merged_factory_pull_request_that_closed_the_issue_reads_completed() -
     assert closed_late_on_naive_clock.state == "cancelled"
     assert not closed_late_on_naive_clock.actionable_cause.startswith("completed:")
 
+    completed_merged = f"completed: pull request #{PR_NUMBER} merged"
+    completed_merged_closed = (
+        f"completed: pull request #{PR_NUMBER} merged and closed the issue"
+    )
+    failures: list[str] = []
+
+    def check(
+        name: str,
+        result: workitem_outcomes.WorkItemOutcomeOut,
+        *,
+        state: str,
+        request_status: str | None = None,
+        terminal_cause: str | None = None,
+        actionable_cause: str | None = None,
+        cause_prefix: str | None = None,
+        cause_must_not_start: str | None = None,
+    ) -> None:
+        if result.state != state:
+            failures.append(f"{name}: state {result.state!r} != {state!r}")
+        if actionable_cause is not None and result.actionable_cause != actionable_cause:
+            failures.append(
+                f"{name}: actionable_cause {result.actionable_cause!r} != "
+                f"{actionable_cause!r}"
+            )
+        if cause_prefix is not None and not result.actionable_cause.startswith(cause_prefix):
+            failures.append(
+                f"{name}: actionable_cause {result.actionable_cause!r} does not start "
+                f"with {cause_prefix!r}"
+            )
+        if cause_must_not_start is not None and result.actionable_cause.startswith(
+            cause_must_not_start
+        ):
+            failures.append(
+                f"{name}: actionable_cause {result.actionable_cause!r} unexpectedly starts "
+                f"with {cause_must_not_start!r}"
+            )
+        if request_status is not None:
+            actual_status = result.requests[0].status if result.requests else None
+            if actual_status != request_status:
+                failures.append(
+                    f"{name}: request status {actual_status!r} != {request_status!r}"
+                )
+        if terminal_cause is not None:
+            actual_cause = result.requests[0].terminal_cause if result.requests else None
+            if actual_cause != terminal_cause:
+                failures.append(
+                    f"{name}: terminal_cause {actual_cause!r} != {terminal_cause!r}"
+                )
+
+    earlier = now - timedelta(hours=1)
+
+    # AC1: a failed request with a merged PR reads completed, open or closed.
+    failed_open = outcome(
+        "failed",
+        "deadline_halted",
+        "merged",
+        cancelled=False,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed merged open",
+        failed_open,
+        state="published",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        actionable_cause=completed_merged,
+    )
+    failed_merged_closed = outcome(
+        "failed",
+        "deadline_halted",
+        "merged",
+        cancelled=True,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed merged closed",
+        failed_merged_closed,
+        state="published",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        actionable_cause=completed_merged_closed,
+    )
+
+    # AC2: the same holds for an expired request.
+    expired_open = outcome(
+        "expired",
+        "capacity_wait_expired",
+        "merged",
+        cancelled=False,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "expired merged open",
+        expired_open,
+        state="published",
+        request_status="expired",
+        terminal_cause="capacity_wait_expired",
+        actionable_cause=completed_merged,
+    )
+    expired_merged_closed = outcome(
+        "expired",
+        "capacity_wait_expired",
+        "merged",
+        cancelled=True,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "expired merged closed",
+        expired_merged_closed,
+        state="published",
+        request_status="expired",
+        terminal_cause="capacity_wait_expired",
+        actionable_cause=completed_merged_closed,
+    )
+
+    # AC4: an open ungreen PR or a closed unmerged PR still reads failed.
+    failed_open_pr = outcome(
+        "failed",
+        "deadline_halted",
+        "open",
+        cancelled=False,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed open PR",
+        failed_open_pr,
+        state="failed",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        cause_prefix="failed:",
+    )
+    failed_closed_unmerged = outcome(
+        "failed",
+        "deadline_halted",
+        "closed",
+        cancelled=False,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed closed unmerged PR",
+        failed_closed_unmerged,
+        state="failed",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        cause_prefix="failed:",
+    )
+
+    # AC5: a failed request admitted after the observed merge keeps its own state.
+    failed_after_merge = outcome(
+        "failed",
+        "deadline_halted",
+        "merged",
+        cancelled=True,
+        admitted_at=now,
+        observed_at=now - timedelta(seconds=1),
+    )
+    check(
+        "failed admitted after merge",
+        failed_after_merge,
+        state="failed",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        cause_prefix="failed:",
+    )
+    failed_unlinked = outcome(
+        "failed",
+        "deadline_halted",
+        "merged",
+        cancelled=False,
+        linked=False,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed unlinked merged",
+        failed_unlinked,
+        state="failed",
+        request_status="failed",
+        terminal_cause="deadline_halted",
+        cause_prefix="failed:",
+    )
+
+    # AC6: a cancelled request stays cancelled, also with a merged PR.
+    cancelled_merged = outcome(
+        "cancelled",
+        "issue_cancelled",
+        "merged",
+        cancelled=True,
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "cancelled merged",
+        cancelled_merged,
+        state="cancelled",
+        request_status="cancelled",
+        terminal_cause="issue_cancelled",
+        cause_prefix="canceled:",
+        cause_must_not_start="completed:",
+    )
+
+    # AC7: an issue closed outside the ten-minute tolerance still reads cancelled.
+    failed_closed_outside = outcome(
+        "failed",
+        "deadline_halted",
+        "merged",
+        cancelled=True,
+        closed_at=now - timedelta(minutes=30),
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "failed merged closed outside tolerance",
+        failed_closed_outside,
+        state="cancelled",
+        cause_prefix="canceled:",
+        cause_must_not_start="completed:",
+    )
+    expired_closed_outside = outcome(
+        "expired",
+        "capacity_wait_expired",
+        "merged",
+        cancelled=True,
+        closed_at=now - timedelta(minutes=30),
+        admitted_at=earlier,
+        observed_at=now,
+    )
+    check(
+        "expired merged closed outside tolerance",
+        expired_closed_outside,
+        state="cancelled",
+        cause_prefix="canceled:",
+        cause_must_not_start="completed:",
+    )
+    assert not failures, "\n".join(failures)
+
 
 def _published_open_pull_request(
     stack: TestClient, auth_headers: dict[str, str]
@@ -1964,6 +2208,34 @@ def test_an_observed_merge_before_the_close_reads_published(
     _close_through_issue_handler(stack, seeded.work_item_id)
 
     _assert_merged_close(_detail(stack, auth_headers, seeded.work_item_id))
+
+
+def test_a_failed_request_with_a_merged_pull_request_reads_published(
+    stack: TestClient, auth_headers: dict[str, str]
+) -> None:
+    """A failed request whose own PR merged reads published through the API."""
+
+    agent = _agent(stack, auth_headers)
+    seeded = _completed(stack, agent)
+    publication = _publish(
+        stack,
+        agent["deployment_id"],
+        work_item_request_id=str(seeded.request_id),
+        work_item_runtime_epoch=seeded.runtime_epoch,
+    )
+    _resolve(stack, auth_headers, publication["approval_id"])
+    _open_pr(stack, publication["id"])
+    assert _bound_lineage(seeded.work_item_id) == uuid.UUID(publication["lineage_id"])
+    _finish(seeded.request_id, seeded.runtime_epoch, "failed", "deadline_halted")
+    _observe_merge(stack, str(publication["lineage_id"]))
+
+    body = _detail(stack, auth_headers, seeded.work_item_id)
+
+    assert body["state"] == "published"
+    assert body["actionable_cause"] == f"completed: pull request #{PR_NUMBER} merged"
+    assert body["pr"] == {"number": PR_NUMBER, "url": PR_URL, "status": "merged"}
+    assert body["requests"][-1]["status"] == "failed"
+    assert body["requests"][-1]["terminal_cause"] == "deadline_halted"
 
 
 def test_only_closed_lineage_request_names_the_cancellation_cause() -> None:

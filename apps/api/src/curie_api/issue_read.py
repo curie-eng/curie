@@ -6,7 +6,7 @@ tracker's `Tracker.read_ticket`, for every tracker kind: a GitHub issue with
 an App installation token minted fresh on every read, only for the
 installation the WorkItem recorded, so a run longer than the token's one hour
 lifetime keeps reading; a Jira issue with the tracker's own credential.
-Nothing is parsed, modelled or stored: the ticket is returned as the
+Nothing is parsed, modeled or stored: the ticket is returned as the
 tracker's markdown.
 """
 
@@ -27,7 +27,12 @@ from .forges.registry import forges_registry
 from .forges.trackers import tracker_for_work_item
 from .forges.types import GITHUB, RepositoryRef, TrackerIssueRef
 from .github_app import GitHubAppError
-from .models import MAX_EXECUTION_DEADLINE_SECONDS, ExecutionRequest, WorkItem
+from .models import (
+    MAX_EXECUTION_DEADLINE_SECONDS,
+    ExecutionRequest,
+    ThreadPublicationLineage,
+    WorkItem,
+)
 
 ISSUE_READ_TIMEOUT_SECONDS = 20.0
 _PROVIDER_TIMEOUT_SECONDS = 5.0
@@ -56,6 +61,8 @@ class IssueReadAuthority:
     code_host_installation_id: int | None
     started_at: datetime | None
     execution_deadline: datetime | None
+    # Whether the WorkItem already opened its pull request.
+    pull_request_opened: bool
 
 
 async def read_issue_authority(
@@ -70,16 +77,25 @@ async def read_issue_authority(
     """
 
     result = await session.execute(
-        select(WorkItem, ExecutionRequest, func.clock_timestamp())
+        select(
+            WorkItem,
+            ExecutionRequest,
+            func.clock_timestamp(),
+            ThreadPublicationLineage.pr_number,
+        )
         .select_from(ExecutionRequest)
         .join(WorkItem, WorkItem.id == ExecutionRequest.work_item_id)
+        .outerjoin(
+            ThreadPublicationLineage,
+            ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
+        )
         .where(ExecutionRequest.id == execution_request_id)
         .execution_options(populate_existing=True)
     )
     row = result.one_or_none()
     if row is None:
         raise IssueReadRefused
-    item, execution, now = row
+    item, execution, now, pr_number = row
     # A GitHub issue is read only with a token for its recorded installation.
     if item.cancelled_at is not None or (
         item.tracker_kind == GITHUB and item.code_host_installation_id is None
@@ -107,6 +123,7 @@ async def read_issue_authority(
         code_host_installation_id=item.code_host_installation_id,
         started_at=execution.started_at,
         execution_deadline=execution.execution_deadline,
+        pull_request_opened=pr_number is not None,
     )
 
 

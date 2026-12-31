@@ -21,7 +21,7 @@ For each piece of work, decide which of three things it is.
 | **Calculation** | mapping a value into a template, formatting a report, parsing a request | **The sandbox.** A skill and the code it calls |
 
 The first two are what a connector exists for. The third is not, and putting it
-in one is using a security mechanism as a code-organisation mechanism.
+in one is using a security mechanism as a code-organization mechanism.
 
 **It costs more than it looks.** A connector is a separate image: a build, a
 pushed artifact, a pinned digest ([ADR-0113](../adr/0113-bundles-declare-connector-build-inputs-and-tiers-deliver-pinned-images.md)),
@@ -89,7 +89,7 @@ does not exist yet. RBAC therefore cannot say "create only this Job".
 it is why the connector reads the configured CronJob template and posts only
 that template rather than forwarding a caller-supplied Job body.
 
-**The shape generalises.** Object stores and document platforms commonly grant
+**The shape generalizes.** Object stores and document platforms commonly grant
 per-bucket or per-site, not per-prefix or per-folder. If two locations that must
 be treated differently live under one grant, no credential distinguishes them and
 the connector's own path check is the only thing that does.
@@ -104,7 +104,7 @@ the connector's own path check is the only thing that does.
    should let it, and a success means your code is the only thing there is and the
    evidence should say so plainly.
 2. **Keep the code layer regardless.** Two layers beat one. If the grant turns out
-   to enforce the boundary too, the code check becomes defence in depth rather
+   to enforce the boundary too, the code check becomes defense in depth rather
    than dead weight, and it is what survives a credential being widened by someone
    who did not read this page.
 

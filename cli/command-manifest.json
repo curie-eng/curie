@@ -3411,7 +3411,7 @@
           "name": "observability",
           "subcommands": [
             {
-              "about": "List recent runs, newest first",
+              "about": "List runs from the last 7 days, newest first.",
               "args": [
                 {
                   "default_values": [
@@ -6249,7 +6249,7 @@
           "name": "observability",
           "subcommands": [
             {
-              "about": "List recent runs, newest first",
+              "about": "List runs from the last 7 days, newest first.",
               "args": [
                 {
                   "default_values": [
@@ -8652,6 +8652,86 @@
           ],
           "hidden": false,
           "name": "role-filter"
+        },
+        {
+          "about": "Show the accounts people linked to themselves (Slack, GitHub), or remove one link",
+          "args": [
+            {
+              "default_values": [
+                "00000000-0000-0000-0000-000000000001"
+              ],
+              "global": false,
+              "help": "Tenant whose links to show. The default is the installation's own",
+              "id": "tenant",
+              "long": "tenant",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Remove this link. The list shows the id of each link",
+              "id": "unlink",
+              "long": "unlink",
+              "positional": false,
+              "required": false
+            },
+            {
+              "env": "CURIE_API_URL",
+              "global": false,
+              "help": "Platform API base URL. Omit to self-plumb a loopback tunnel to the release API",
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false,
+              "required": false
+            },
+            {
+              "env": "CURIE_API_KEY",
+              "global": false,
+              "help": "Platform API key. Omit to read the release's `api.apiKey` from its Secret",
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false,
+              "required": false
+            },
+            {
+              "default_values": [
+                "curie"
+              ],
+              "env": "CURIE_NAMESPACE",
+              "global": false,
+              "help": "Kubernetes namespace of the release. Default: curie",
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false,
+              "required": false
+            },
+            {
+              "default_values": [
+                "curie"
+              ],
+              "global": false,
+              "help": "Helm release name. Default: curie",
+              "id": "release",
+              "long": "release",
+              "positional": false,
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "Print what would be done and exit without making a request",
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            }
+          ],
+          "hidden": false,
+          "long_about": "Show the accounts people linked to themselves (Slack, GitHub), or remove one link.\n\nA person links their own accounts from the private message a factory thread sends them (ADR 0322). A removed link stops counting at the next message, and the person can link that account again.",
+          "name": "account-links"
         },
         {
           "about": "Inspect tenant identities or apply IdP configuration, namespace or team JSON. Writes use the API's expected-version contract; links and people are read-only",

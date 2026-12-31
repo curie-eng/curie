@@ -360,6 +360,85 @@ fn runs_default_to_twenty_preserve_order_and_truncate_a_skewed_server() {
 }
 
 #[test]
+fn empty_runs_print_the_seven_day_window_message() {
+    let server = serve(|request| {
+        if request.method == "GET" && request.path.starts_with("/langfuse/traces?") {
+            Response::json(200, "[]")
+        } else {
+            Response::json(500, r#"{"detail":"unexpected test request"}"#)
+        }
+    });
+
+    for tier in ["local", "cluster"] {
+        let output = query(tier, &["runs"], &server, false, false);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{tier} observability runs with an empty list must exit 0\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim() == "No runs in the last 7 days."),
+            "{tier} observability runs must print the 7-day window message: {stdout}"
+        );
+        assert!(
+            !stdout.contains("No runs found."),
+            "{tier} observability runs must not claim no runs exist: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn empty_runs_json_keeps_limit_count_and_runs_fields() {
+    let server = serve(|request| {
+        if request.method == "GET" && request.path.starts_with("/langfuse/traces?") {
+            Response::json(200, "[]")
+        } else {
+            Response::json(500, r#"{"detail":"unexpected test request"}"#)
+        }
+    });
+
+    for tier in ["local", "cluster"] {
+        let output = query(tier, &["runs"], &server, true, false);
+        let value = assert_success(&output, &format!("{tier} observability runs --json"));
+        assert_schema("observability-runs.schema.json", &value);
+        assert_eq!(value["limit"], 20, "default bound is explicit: {value}");
+        assert_eq!(value["count"], 0, "empty result count is zero: {value}");
+        assert_eq!(value["runs"], json!([]), "empty run list: {value}");
+        let keys: BTreeSet<String> = value
+            .as_object()
+            .expect("runs payload is an object")
+            .keys()
+            .cloned()
+            .collect();
+        assert_eq!(
+            keys,
+            BTreeSet::from(["limit".to_string(), "count".to_string(), "runs".to_string()]),
+            "{tier} runs --json must keep the limit/count/runs shape: {value}"
+        );
+    }
+}
+
+#[test]
+fn runs_help_names_the_seven_day_window() {
+    let expected = "List runs from the last 7 days, newest first.";
+    for tier in ["local", "cluster"] {
+        let help = leaf_help(tier, "runs");
+        assert!(
+            help.contains(expected),
+            "{tier} observability runs --help must name the 7-day window: {help}"
+        );
+        assert!(
+            !help.contains("List recent runs, newest first"),
+            "{tier} observability runs --help must not use the old description: {help}"
+        );
+    }
+}
+
+#[test]
 fn runs_accept_limit_boundaries_and_reject_zero_and_101_before_http() {
     let server = serve(|request| {
         if request.method == "GET" && request.path.starts_with("/langfuse/traces?") {

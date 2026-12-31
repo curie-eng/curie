@@ -39,7 +39,7 @@ Accepted). None has a Claude Code counterpart, so none is lenient:
 all three parse under `extra="forbid"` (`packages/plugin-format/src/plugin_format/connectors.py::ConnectorSpec`,
 `packages/plugin-format/src/plugin_format/connector_lock.py::ConnectorLockEntry`,
 `packages/plugin-format/src/plugin_format/deploy_targets.py::DeployTarget`), because there is no
-external producer that could legitimately carry a key the models do not know, so an unrecognised key
+external producer that could legitimately carry a key the models do not know, so an unrecognized key
 is a typo rather than a future Claude Code field. The lock is the one root file no human authors --
 `curie build` writes it, `curie example dark-factory render` writes a `runner:` entry into it from a
 published tag, and the bundle carries it -- but it is part of the format all the same,

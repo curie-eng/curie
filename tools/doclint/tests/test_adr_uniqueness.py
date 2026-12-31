@@ -42,6 +42,9 @@ Test cases:
 14. ``test_train_repair_renumber_is_warning_not_error`` -- renumbering away
     from a main/next collision leaves a warning for the old number so the
     repair can merge.
+15. ``test_missing_gh_is_a_scan_failure_not_a_crash`` -- without the ``gh``
+    program, a candidate with no ADR claim gets a warning and a candidate with
+    one still fails closed, exactly like any other scan failure.
 """
 
 from __future__ import annotations
@@ -171,6 +174,33 @@ def test_check_adr_uniqueness_fails_closed_when_remote_scan_breaks(
     assert findings[0].severity == "error"
     assert "cannot verify open PRs to determine a new unique ADR number" in findings[0].reason
     assert "network unreachable" in findings[0].reason
+
+
+@pytest.mark.parametrize(
+    ("claimed", "severity"), [(set(), "warning"), ({"0042-new.md"}, "error")]
+)
+def test_missing_gh_is_a_scan_failure_not_a_crash(
+    clean_repo: Path, claimed: set[str], severity: str
+) -> None:
+    """A machine without ``gh`` reports a scan failure instead of a traceback."""
+
+    def no_gh(cmd: list[str] | tuple[str, ...], cwd: Path) -> subprocess.CompletedProcess[str]:
+        args = list(cmd)
+        if args[0] == "gh":
+            raise FileNotFoundError(2, "No such file or directory", "gh")
+        if args[:3] == ["git", "ls-remote", "--heads"]:
+            return subprocess.CompletedProcess(args, 0, stdout="abc\trefs/heads/main\n", stderr="")
+        if args[:3] == ["git", "remote", "get-url"]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout="git@github.com:curie-eng/curie.git\n", stderr=""
+            )
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    findings = check_adr_uniqueness(
+        clean_repo, require_remote=True, runner=no_gh, candidate_adr_filenames=claimed
+    )
+    assert [finding.severity for finding in findings] == [severity]
+    assert "gh" in findings[0].reason
 
 
 def test_check_adr_uniqueness_remote_union_detects_cross_ref(

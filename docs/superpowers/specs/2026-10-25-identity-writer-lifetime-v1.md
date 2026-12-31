@@ -45,7 +45,7 @@ class IdentityWriterUnavailable(RuntimeError):
 
 `mutation` yields the real bound AsyncSession that owns protected handler writes. Callers must use that session; an independently created factory session is not made safe by being lexically inside the context. Existing callers that ignore the yield and perform no SQL remain valid. The private owner is not exported or returned. `request_owned_session` is the narrow public lookup used by other API modules: absent marker returns None; live marker returns the bound session; present closed/poisoned/quarantined/unrecognized marker raises IdentityWriterUnavailable. It performs no SQL, connection checkout or transaction mutation. Only identity_fence accesses the private owner/marker; other modules must not import or reach through underscored owner attributes.
 
-`IdentityWriterUnavailable` has exactly the fixed str and single args value `identity_writer_unavailable`; repr contains only its class and that fixed code. Use it for an unavailable/closed/poisoned owner, a nested owner on the same request, guard refusal or a nonexceptional unsuccessful pending/publication acknowledgement. Do not include SQL, identifiers, values or connection details. Unexpected database/client exceptions retain their original exception type; this is not a promise that all storage errors become one domain code. No new HTTP status mapping is introduced.
+`IdentityWriterUnavailable` has exactly the fixed str and single args value `identity_writer_unavailable`; repr contains only its class and that fixed code. Use it for an unavailable/closed/poisoned owner, a nested owner on the same request, guard refusal or a nonexceptional unsuccessful pending/publication acknowledgment. Do not include SQL, identifiers, values or connection details. Unexpected database/client exceptions retain their original exception type; this is not a promise that all storage errors become one domain code. No new HTTP status mapping is introduced.
 
 In `curie_api.deps` add:
 
@@ -83,13 +83,13 @@ After confirmed disposition, remove every per-owner listener during final cleanu
 ## 5. Pending, settlement and stable publication
 
 <!-- @spec IDENTITY-WRITER-LIFETIME-V1-5 -->
-The order is: connection/guards; exclusive lock; settle lock-acquisition transaction; bind session; SET a fresh `pending:<unique>` value and require a successful acknowledgement; attach owner/yield; complete child lifetime; stop further borrowing; settle session work; compare-publish fresh `stable:<unique>`; unlock/discard; close connection/remove listeners after confirmed disposition, or retain terminal quarantine if unconfirmed; leave an unavailable marker.
+The order is: connection/guards; exclusive lock; settle lock-acquisition transaction; bind session; SET a fresh `pending:<unique>` value and require a successful acknowledgment; attach owner/yield; complete child lifetime; stop further borrowing; settle session work; compare-publish fresh `stable:<unique>`; unlock/discard; close connection/remove listeners after confirmed disposition, or retain terminal quarantine if unconfirmed; leave an unavailable marker.
 
-For the existing Redis client, pending SET must return True; compare-publication must return the script’s successful `OK` string/bytes. A false/None or other unsuccessful result is not acknowledgement. No handler executes before pending acknowledgement. A failed/lost pending acknowledgement starts no handler writes and never triggers a speculative stable publication. Previously sent SET may still execute: do not claim absence from a lost acknowledgement.
+For the existing Redis client, pending SET must return True; compare-publication must return the script’s successful `OK` string/bytes. A false/None or other unsuccessful result is not acknowledgment. No handler executes before pending acknowledgment. A failed/lost pending acknowledgment starts no handler writes and never triggers a speculative stable publication. Previously sent SET may still execute: do not claim absence from a lost acknowledgment.
 
 Settlement closes/rolls back unfinished handler transaction work without committing it. Already acknowledged handler commits remain durable. An ordinary handler refusal/error on a healthy owner can publish stable after settlement, preserving existing invalidation behavior. A poisoned connection or unknown SQL settlement must not publish stable. If a handler catches a guard failure and returns normally, the latched poison still prevents publication and successful owner completion.
 
-Stable publication retains the existing compare-and-set script: only this request's exact pending value may become its new stable value. A changed/missing token is not overwritten. A false result refuses with IdentityWriterUnavailable. A client exception propagates under criterion 6. A failed acknowledgement may follow a successful server-side publication; it does not prove the key remains pending. Never reset an old token or retry by overwriting a successor.
+Stable publication retains the existing compare-and-set script: only this request's exact pending value may become its new stable value. A changed/missing token is not overwritten. A false result refuses with IdentityWriterUnavailable. A client exception propagates under criterion 6. A failed acknowledgment may follow a successful server-side publication; it does not prove the key remains pending. Never reset an old token or retry by overwriting a successor.
 
 ## 6. Bounded cleanup and truthful error behavior
 
@@ -100,7 +100,7 @@ On normal healthy completion, require successful explicit `pg_advisory_unlock(22
 
 A delayed original checkin remains guarded: invalidate only the exact still-owned original entry synchronously during that callback, before reassignment. Never later invalidate a remembered entry. Unrelated/reassigned entries remain usable. Quarantine remains a terminal failure state for this request, even if a delayed return is safely discarded; no background recovery service, public recovery API, retry loop or successful request resumption is added. This is private failed-resource retention, not another authority store.
 
-If child execution already raised, preserve that primary exception/cancellation; record a secondary cleanup failure using fixed phase/code text, without payloads or raw exception values. Without a primary error, propagate the original unexpected cleanup exception, or IdentityWriterUnavailable for owner/acknowledgement/deadline failure. Cleanup never rolls back an earlier committed handler transaction.
+If child execution already raised, preserve that primary exception/cancellation; record a secondary cleanup failure using fixed phase/code text, without payloads or raw exception values. Without a primary error, propagate the original unexpected cleanup exception, or IdentityWriterUnavailable for owner/acknowledgment/deadline failure. Cleanup never rolls back an earlier committed handler transaction.
 
 Do not promise to rewrite a response already started. Background/dependency/finalization failure can occur after HTTP 200 was sent; preserve that observed response fact, keep fence state nonauthorizing when settlement is uncertain, and surface the failure to the ASGI caller/logging path. Before response start, normal framework error handling remains responsible; this change adds no success response or new public failure schema.
 
@@ -134,7 +134,7 @@ These observations justify the chosen mechanisms, not claims about complete prod
 ## 10. Independent regression and acceptance evidence
 
 <!-- @spec IDENTITY-WRITER-LIFETIME-V1-10 -->
-Use actual disposable PostgreSQL and Valkey with synthetic records. Fault seams are client-local acknowledgement loss, controlled awaited barriers, and closing/invalidation of the test's exactly observed owned client session/connection. No backend/PID termination, ACL changes, server-wide fault injection or mocked datastore/lock substitutes.
+Use actual disposable PostgreSQL and Valkey with synthetic records. Fault seams are client-local acknowledgment loss, controlled awaited barriers, and closing/invalidation of the test's exactly observed owned client session/connection. No backend/PID termination, ACL changes, server-wide fault injection or mocked datastore/lock substitutes.
 
 The API test harness must partition fence authority consistently with its
 independent pytest SQL authorities. Allocate one test key per run/worker at
@@ -160,7 +160,7 @@ same-authority serialization. Also prove ordinary fixture discovery, paired
 reader/writer restoration, default unmodified imports and actual parent/child
 agreement. Verify an affected multi-file selection with CI's four-worker
 loadgroup shape before corrected-head CI; serial passes alone do not qualify
-that topology. No strict acknowledgement check is relaxed for test isolation.
+that topology. No strict acknowledgment check is relaxed for test isolation.
 
 The primary fix regression uses the existing real API app, actual get_session path and existing protected PATCH-agent handler. Observe its lock connection through real engine events; pause W1 before its handler write, invalidate only that owned connection, let W2 mutate a different agent and publish its stable value, then resume W1. The authoritative assertion is W1's persisted field remains unchanged while W2's change persists; W1 must not append a late write underneath W2's token. Reversing only product changes must fail that data-state assertion on old source, not a missing-new-symbol import. Do not replace the datastore or handler SQL with a fake. Test helpers may pause/wrap the existing service call while delegating its real operation.
 

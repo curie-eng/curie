@@ -116,7 +116,7 @@ def derive_attachments(event: dict[str, Any]) -> list[Attachment]:
     Reads ``files`` and nothing else. A missing, ``None``, or wrongly typed
     ``files`` (a string, a bare dict -- Slack sends an array) yields the empty
     list, and an entry this adapter cannot read is skipped while its well-formed
-    neighbours are kept. Never raises on a malformed payload; the empty list is
+    neighbors are kept. Never raises on a malformed payload; the empty list is
     the honest answer for "this delivery reported no files I can reference".
     """
     files = event.get("files")

@@ -39,6 +39,7 @@ from typing import Any
 
 import httpx
 from curie_internal.factory_cause import cause_text as cause_text
+from curie_internal.factory_draft import REVIEW_NOT_APPROVED, UNAPPROVED_DRAFT_LINE
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -56,6 +57,7 @@ from .factory_comment_text import (
 )
 from .factory_progress import (
     VERIFICATION_PREFLIGHT_PHASE,
+    PullRequestOutcome,
     pill_for,
     read_verification_observations,
 )
@@ -512,7 +514,9 @@ def result_section(
                 "so an answer starts nothing.\n"
             )
         elif waiting_on_answers:
-            text = f"Questions asked{of_rounds}. Answer in a plain comment on this ticket.\n"
+            text = (
+                f"Questions asked{of_rounds}. Please answer in a plain comment on this ticket.\n"
+            )
         else:
             text = f"Questions asked{of_rounds}.\n"
     elif cause == "issue_cancelled" and superseded:
@@ -521,9 +525,17 @@ def result_section(
         )
     elif cause == "issue_cancelled":
         text = (
-            "Stopped: this run was cancelled because the factory label was removed "
-            "or the issue was closed. Add the label again to start a new run.\n"
+            "Stopped: this run was canceled because the factory label was removed "
+            "or the issue was closed. Please add the label again to start a new run.\n"
             # tools/factory-e2e reads the cause from this line.
+            f"Cause: {cause}\n"
+        )
+    elif cause == REVIEW_NOT_APPROVED and isinstance(pr_url, str) and pr_url.strip():
+        text = (
+            "Review did not approve this change, so it was opened as a draft pull request: "
+            f"{pr_url.strip()}\n"
+            "The open findings are at the top of its description. Please fix them there, ask for "
+            "the fix in a comment on the pull request, or close it.\n"
             f"Cause: {cause}\n"
         )
     elif cause == "lineage_closed":
@@ -822,6 +834,8 @@ def status_body(
     lead_line: str | None = None,
     context_line: str | None = None,
     answer_text: str | None = None,
+    pr_outcome: PullRequestOutcome | None = None,
+    opened_unapproved: bool = False,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -831,13 +845,25 @@ def status_body(
     and waiting placeholder are left out; without one the checklist is the
     fallback (#3125). A ``progress_line`` replaces both the card and the checklist.
     A ``lead_line`` opens a non-final body, before the card, checklist or
-    waiting placeholder; a final body carries none.
+    waiting placeholder; a final body carries none. A ``pr_outcome`` puts the
+    state of ``pr_url`` on the first line; the run's own result stays in the
+    details. ``opened_unapproved`` says that an earlier run opened ``pr_url`` as a
+    draft that review did not approve; only a person marks it ready (ADR 0321).
     """
 
     displayed_result = result
     visible: list[str] = []
-    if final and pr_url:
+    if final and pr_url and pr_outcome == "merged":
+        first_line = f"Curie · PR merged: {pr_url}"
+    elif final and pr_url:
         first_line = f"Curie · ready for review: {pr_url}"
+        if pr_outcome == "checks_passed":
+            first_line += " (checks passed after the run ended)"
+        if opened_unapproved:
+            visible.append(
+                "Review approved this revision. If the pull request is still a draft, please "
+                "mark it as ready for review."
+            )
     elif final:
         before, separator, recorded = (result or "").partition("\n### Recorded result\n")
         text = recorded if separator else before
@@ -1119,6 +1145,72 @@ def _admitted_before_merge_sql() -> Any:
     """
 
     return ExecutionRequest.created_at <= ThreadPublicationLineage.updated_at
+
+
+async def pull_request_outcome(
+    session: AsyncSession, request_id: uuid.UUID
+) -> PullRequestOutcome | None:
+    """What the WorkItem's own pull request says about a finished run.
+
+    ``merged`` and ``checks_passed`` take over the first line and the pill;
+    None keeps the run's own ending. A merge never speaks for a run admitted
+    after it, nor for one that ended before this WorkItem had published to the
+    pull request. A person closing the ticket later does not undo a merge here.
+    """
+
+    # With no succeeded publication on record, only the newest run is linked.
+    sibling = aliased(ExecutionRequest)
+    newest = (
+        select(func.max(sibling.sequence))
+        .where(sibling.work_item_id == WorkItem.id)
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
+    publisher = aliased(ExecutionRequest)
+    first_published = (
+        select(func.min(publisher.sequence))
+        .join(Publication, Publication.execution_request_id == publisher.id)
+        .where(
+            publisher.work_item_id == WorkItem.id,
+            Publication.lineage_id == WorkItem.publication_lineage_id,
+            Publication.status == "succeeded",
+        )
+        .correlate(WorkItem)
+        .scalar_subquery()
+    )
+    stopped = ExecutionRequest.status.in_(("failed", "expired"))
+    merged = and_(
+        ThreadPublicationLineage.status == "merged",
+        _admitted_before_merge_sql(),
+        func.coalesce(first_published, newest) <= ExecutionRequest.sequence,
+        or_(
+            stopped,
+            and_(
+                ExecutionRequest.status == "completed",
+                ExecutionRequest.terminal_cause == "completed",
+            ),
+        ),
+    )
+    outcome: PullRequestOutcome | None = await session.scalar(
+        select(
+            case(
+                (merged, literal("merged")),
+                (and_(stopped, completed_proof()), literal("checks_passed")),
+            )
+        )
+        .select_from(ExecutionRequest)
+        .join(WorkItem, WorkItem.id == ExecutionRequest.work_item_id)
+        .join(
+            ThreadPublicationLineage,
+            ThreadPublicationLineage.id == WorkItem.publication_lineage_id,
+        )
+        # Without a link the first line has nothing to point at.
+        .where(
+            ExecutionRequest.id == request_id,
+            ThreadPublicationLineage.pr_url.regexp_match(r"\S"),
+        )
+    )
+    return outcome
 
 
 def _desired_label_sql() -> Any:
@@ -1876,6 +1968,7 @@ async def _render(
     """The status comment body."""
 
     cause = row.terminal_cause or request.terminal_cause
+    linked_pr_url = pr_url
     result: str | None = None
     retrying = False
     unchanged = False
@@ -2070,6 +2163,7 @@ async def _render(
         work_item.cancelled_at,
         round_outstanding=round_outstanding,
     )
+    pr_outcome = await pull_request_outcome(session, request.id) if result is not None else None
     pill_label, _color, _live = pill_for(
         request.status,
         publishing,
@@ -2077,6 +2171,7 @@ async def _render(
         answered=answered,
         waiting_on_answers=waiting_on_answers,
         questions_asked=questions_asked_completion(request.status, cause),
+        pr_outcome=pr_outcome,
     )
     pending_count = await session.scalar(
         select(func.count(ExecutionRequest.id)).where(
@@ -2275,6 +2370,26 @@ async def _render(
                 pr_url=None,
                 question_round=await asked_round(session, work_item.id, request.id),
             )
+    first_line_pr_url = None
+    if pr_outcome is not None:
+        first_line_pr_url = linked_pr_url
+    elif cause == "completed" and request.status == "completed" and not unchanged:
+        first_line_pr_url = pr_url
+    opened_unapproved = (
+        success
+        and not unchanged
+        and pr_state == "open"
+        and await session.scalar(
+            select(Publication.id)
+            .where(
+                Publication.lineage_id == work_item.publication_lineage_id,
+                Publication.status == "succeeded",
+                Publication.body.startswith(UNAPPROVED_DRAFT_LINE, autoescape=True),
+            )
+            .limit(1)
+        )
+        is not None
+    )
     body = status_body(
         request_id=row.execution_request_id,
         card_url=card_url,
@@ -2283,10 +2398,7 @@ async def _render(
         result=result,
         final=result is not None
         and (cause != QUESTIONS_ASKED or work_item.cancelled_at is not None),
-        pr_url=(
-            pr_url if cause == "completed" and request.status == "completed" and not unchanged
-            else None
-        ),
+        pr_url=first_line_pr_url,
         awaiting_answer=awaiting_answer,
         paused_for_upgrade=paused_for_upgrade,
         waiting_line=waiting_line,
@@ -2296,6 +2408,8 @@ async def _render(
         lead_line=lead_line,
         context_line="\n\n".join(context_lines) or None,
         answer_text=answer_text,
+        pr_outcome=pr_outcome,
+        opened_unapproved=opened_unapproved,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
