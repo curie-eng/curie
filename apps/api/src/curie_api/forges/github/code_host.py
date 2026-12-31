@@ -607,14 +607,18 @@ class GitHubCodeHost:
     def marked_comments_for(self, repository: RepositoryRef) -> MarkedComments:
         """Marked comments on ``repository``'s pull requests: the configured
         ones, else ones minted with this code host's own credential. Only the
-        configured App's comments are ours, so without an App id this refuses
-        with `Unsupported` rather than post one comment per write."""
+        configured App's comments are ours, so without both an App id and its
+        private key this refuses with `Unsupported` rather than write under a
+        different identity that the next lookup could not find."""
 
         if self._marked_comments is not None:
             return self._marked_comments
         auth = getattr(self._credentials, "auth", None)
         app_id = str(getattr(auth, "app_id", "") or "").strip()
-        if not app_id:
+        can_write_as_app = getattr(self._credentials, "app_configured", None)
+        if can_write_as_app is None:
+            can_write_as_app = bool(app_id and str(getattr(auth, "private_key", "") or "").strip())
+        if not app_id or not can_write_as_app:
             raise Unsupported(Operation.UPSERT_MARKED)
         if repository.kind != self.kind or not repository.project_id.isdigit():
             raise NotFound("repository_id_invalid")

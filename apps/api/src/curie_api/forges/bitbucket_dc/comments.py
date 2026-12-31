@@ -90,6 +90,16 @@ class BitbucketDcMarkedComments:
         found = await self._find(target, marker)
         return None if found is None else MarkedComment(found.id, target, found.text)
 
+    async def lookup_matches_writer(self, target: ReplyTarget) -> bool:
+        """Whether the server names the token's user and it opened the pull request."""
+
+        pull_request = self._pull_request(target)
+        own = await self._code_host.own_user_id()
+        if own is None:
+            return False
+        read = await self._code_host.read_pull(pull_request)
+        return read.author_id == str(own)
+
     async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> UpsertResult:
         code_host = self._code_host
         await code_host.ensure_version(Operation.UPSERT_MARKED)
