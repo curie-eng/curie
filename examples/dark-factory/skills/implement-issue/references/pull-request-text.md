@@ -127,6 +127,14 @@ A CI repair or a revision keeps this format. The visible part always describes
 everything built so far, not only the last commit. Update the pictures too when
 the code behind them changed.
 
+When the pull request already exists and you publish new code, add `## This commit` as the last section inside the closed section, after `## Checks`. Write one paragraph of 1 to 3 sentences, at most 60 words, in everyday words:
+
+- What is different now, compared with the commit before it. Not what the whole pull request does.
+- Why: a reviewer asked for it, a check failed, or something else you can name.
+- If it changes only tests or documents, say so.
+
+Compare the finished files with the last commit of the pull request, new files included, and check every sentence against that difference. Do not write it from memory. Use no code words, lists, links or headings. The platform posts it as a comment on the pull request. Leave this section out of the first pull request.
+
 ## Full example
 
 Everything in it is made up. Copy the layout, not the content. Its

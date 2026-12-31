@@ -13,6 +13,7 @@ No response ever carries a provider payload or a credential.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
@@ -33,11 +34,17 @@ from curie_api.forges.types import (
     PullRequest,
     PullRequestRef,
     PullRequestState,
+    ReplyTarget,
     RepositoryRef,
 )
 from curie_api.publication_code_links import (
     convert_code_references,
     repository_web_address,
+)
+from curie_api.publication_commit_note import (
+    COMMIT_NOTE_TIMEOUT_SECONDS,
+    extract_commit_note,
+    render_commit_note,
 )
 from curie_api.publication_precheck_token import metadata_digest
 from curie_api.publication_pulls import (
@@ -602,8 +609,10 @@ async def refresh_publication_pull_request_text(
     expected_title_sha256 = lineage.published_title_sha256
     expected_body_sha256 = lineage.published_body_sha256
     code_host, repository = await _code_host(request, session, lineage)
+    stored_body = publication.body
     try:
         resolved = await resolve_stored(code_host, repository)
+        pull_request = PullRequestRef(resolved, str(lineage.pr_number))
         contract = PullRequestContract(
             branch=lineage.branch,
             base=await publication_base_ref(session, code_host, publication, resolved),
@@ -611,14 +620,14 @@ async def refresh_publication_pull_request_text(
             body=_linked_body(
                 repository_kind=repository.kind,
                 repo_full_name=lineage.repo_full_name,
-                body=publication.body,
+                body=stored_body,
                 commit=data.expected_head_sha,
             ),
             draft=publication.open_as_draft,
         )
         refreshed = await refresh_text(
             code_host,
-            PullRequestRef(resolved, str(lineage.pr_number)),
+            pull_request,
             contract,
             expected_head_sha=data.expected_head_sha,
             published_title_sha256=lineage.published_title_sha256,
@@ -635,4 +644,59 @@ async def refresh_publication_pull_request_text(
         title_sha256=refreshed.published_title_sha256,
         body_sha256=refreshed.published_body_sha256,
     )
+    await _post_commit_note(
+        code_host,
+        pull_request,
+        publication_id=publication_id,
+        body=stored_body,
+        expected_head_sha=data.expected_head_sha,
+        pull=refreshed.pull,
+    )
     return _out(refreshed.pull)
+
+
+async def _post_commit_note(
+    code_host: CodeHost,
+    pull_request: PullRequestRef,
+    *,
+    publication_id: uuid.UUID,
+    body: str,
+    expected_head_sha: str,
+    pull: PullRequest,
+) -> None:
+    """Post the later commit's note once; no note or a failed post never raises.
+
+    Only an open pull request at ``expected_head_sha``, as answered by the text
+    refresh, gets a comment. The marker is per commit on that pull request, so
+    calling the route again after the first call finished lets the adapter find
+    and update the same comment instead of adding another. This is one
+    best-effort `upsert_marked` call: an identical comment may be left untouched,
+    and a repeat can create a duplicate when the adapter cannot find the prior
+    comment. Overlap, a crash, a lost answer or a changed comment writer account
+    are accepted exceptions. The body and pull request reference come from
+    before the text-digest write, whose rollback can expire the stored rows.
+    """
+
+    if pull.state is not PullRequestState.OPEN or pull.head_sha != expected_head_sha:
+        return
+    try:
+        note = extract_commit_note(body)
+        if note is None:
+            return
+        rendered = render_commit_note(note, commit_sha=expected_head_sha)
+        if rendered is None:
+            return
+        scoped = getattr(code_host, "marked_comments_for", None)
+        comments = (
+            scoped(pull_request.repository) if callable(scoped) else code_host.marked_comments
+        )
+        target = ReplyTarget("pull_request", pull_request=pull_request)
+        marker = f"curie-commit-note:{expected_head_sha}"
+        async with asyncio.timeout(COMMIT_NOTE_TIMEOUT_SECONDS):
+            await comments.upsert_marked(target, marker, rendered)
+    except Exception as exc:  # noqa: BLE001 - a note must never stop a commit
+        logger.warning(
+            "Publication commit note failed publication_id=%s error=%s",
+            publication_id,
+            type(exc).__name__,
+        )
