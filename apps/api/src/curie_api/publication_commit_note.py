@@ -59,19 +59,14 @@ def _plain_note(note: str) -> str:
     return _BULLET_MARKER.sub(r"\1\\-", escaped)
 
 
-def _unlinked_commit(commit_sha: str) -> str:
-    """All 40 characters, with a zero-width break so GitHub links none of it."""
-
-    return f"{commit_sha[:1]}\u200b{commit_sha[1:]}"
-
-
 def render_commit_note(note: str, *, commit_sha: str) -> str | None:
     """The whole plain-text comment, or None when there is nothing to post.
 
     The model-written note goes through `publishable_model_text` and then
     `escape_markdown`, with the remaining active Markdown punctuation escaped.
-    The commit line is built afterwards from a full 40-character commit id;
-    any other length or non-hex value posts no comment.
+    The commit line is built afterwards from a full 40-character commit id so
+    the code host can link it; any other length or non-hex value posts no
+    comment.
     """
 
     if not _COMMIT_SHA.fullmatch(commit_sha):
@@ -79,4 +74,4 @@ def render_commit_note(note: str, *, commit_sha: str) -> str | None:
     paragraph = _plain_note(note).strip()
     if not paragraph:
         return None
-    return f"**What this commit changed**\n\n{paragraph}\n\nCommit {_unlinked_commit(commit_sha)}"
+    return f"**What this commit changed**\n\n{paragraph}\n\nCommit {commit_sha}"

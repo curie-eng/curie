@@ -20,7 +20,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
@@ -31,10 +31,8 @@ from curie_api.crud import publication_queries
 from curie_api.crud.errors import PublicationLineageConflict
 from curie_api.crud.lineages import advance_publication_lineage
 from curie_api.factory_rediscovery import issue_marker
-from curie_api.forges.bitbucket_cloud.comments import BitbucketCloudMarkedComments
 from curie_api.forges.capabilities import Operation
 from curie_api.forges.errors import Ambiguous, NotFound, Unavailable, Unsupported
-from curie_api.forges.github.code_host import GitHubCodeHost
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import (
     Commit,
@@ -45,7 +43,6 @@ from curie_api.forges.types import (
     ReplyTarget,
     RepositoryRef,
 )
-from curie_api.github_app import GitHubAuth, GitHubCredentials
 from curie_api.models import (
     Approval,
     ApprovalStatus,
@@ -131,12 +128,21 @@ class _MarkedComments:
     def __init__(self, host: _CodeHost) -> None:
         self._host = host
 
+    async def lookup_matches_writer(self, target: ReplyTarget) -> bool:
+        self._host.identity_lookup_calls.append(target)
+        return False
+
     async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> Any:
         key = (target, marker)
         exists = key in self._host.comments
         self._host.comment_calls.append((target, marker, body))
-        if self._host.comment_delay:
-            await asyncio.sleep(self._host.comment_delay)
+        if self._host.comment_block is not None:
+            try:
+                async with asyncio.timeout(self._host.comment_outer_deadline):
+                    await self._host.comment_block.wait()
+            except TimeoutError:
+                self._host.comment_outer_timed_out = True
+                raise
         if self._host.comment_fail is not None:
             raise self._host.comment_fail
         if not exists:
@@ -179,9 +185,13 @@ class _CodeHost:
         self.on_update: Any = None
         self.comments: dict[tuple[ReplyTarget, str], str] = {}
         self.comment_calls: list[tuple[ReplyTarget, str, str]] = []
+        self.identity_lookup_calls: list[ReplyTarget] = []
         self.comment_creates = 0
         self.comment_fail: Exception | None = None
-        self.comment_delay = 0.0
+        self.comment_block: asyncio.Event | None = None
+        self.comment_outer_deadline = 2.0
+        self.comment_outer_timed_out = False
+        self.pull_reads = 0
         self.marked_comments_override: Any = None
         self.marked_comments_requests = 0
         self.marked_comments_fail: Exception | None = None
@@ -213,6 +223,7 @@ class _CodeHost:
 
     async def read_pull_request(self, pull_request: PullRequestRef) -> PullRequest:
         self._maybe_fail()
+        self.pull_reads += 1
         return self._pull(
             pull_request.repository, state=self.read_state, title=self.title, body=self.body
         )
@@ -3230,10 +3241,6 @@ def test_mixed_case_repository_spelling_round_trips_through_metadata_and_adoptio
     assert code_host.opened == []
 
 
-def _unlinked_sha(sha: str) -> str:
-    return f"{sha[:1]}\u200b{sha[1:]}"
-
-
 def _commit_body(note: str | None) -> str:
     note_section = f"\n\n## This commit\n\n{note}" if note is not None else ""
     return (
@@ -3282,8 +3289,10 @@ def test_commit_note_posts_one_comment_per_later_commit_and_repeats_do_not_dupli
         body=_commit_body("Adds the guard."),
     )
     code_host.pull_head_sha = "2" * 40
+    reads_before = code_host.pull_reads
     refreshed_second = _refresh_text(client, second, "2" * 40)
     assert refreshed_second.status_code == 200, refreshed_second.text
+    assert code_host.pull_reads == reads_before + 1
     _advance_lineage_head(second, "2" * 40)
 
     third = _next_publication(
@@ -3302,11 +3311,12 @@ def test_commit_note_posts_one_comment_per_later_commit_and_repeats_do_not_dupli
     assert len(code_host.comments) == 2
     notes = {key[1]: body for key, body in code_host.comments.items()}
     assert notes[f"curie-commit-note:{'2' * 40}"] == (
-        f"**What this commit changed**\n\nAdds the guard.\n\nCommit {_unlinked_sha('2' * 40)}"
+        f"**What this commit changed**\n\nAdds the guard.\n\nCommit {'2' * 40}"
     )
     assert notes[f"curie-commit-note:{'3' * 40}"] == (
-        f"**What this commit changed**\n\nAdds only tests.\n\nCommit {_unlinked_sha('3' * 40)}"
+        f"**What this commit changed**\n\nAdds only tests.\n\nCommit {'3' * 40}"
     )
+    assert "\u200b" not in notes[f"curie-commit-note:{'2' * 40}"]
     target = ReplyTarget(
         "pull_request",
         pull_request=PullRequestRef(
@@ -3320,44 +3330,7 @@ def test_commit_note_posts_one_comment_per_later_commit_and_repeats_do_not_dupli
     assert len(code_host.comments) == 2
     assert len(code_host.comment_calls) == 3
     assert code_host.comment_creates == 2
-
-
-def test_commit_note_serializes_overlapping_posts_for_one_commit(approved: Seeded) -> None:
-    client, first, code_host = approved
-    repository = RepositoryRef("github", "github.com", "101", REPO)
-    pull = code_host._pull(
-        repository,
-        head_sha="2" * 40,
-        head_ref="curie/publication-commit-note",
-        state=PullRequestState.OPEN,
-    )
-    code_host.comment_delay = 0.05
-
-    async def post_twice() -> None:
-        await asyncio.gather(
-            publication_code_host._post_commit_note(
-                code_host,
-                PullRequestRef(repository, str(PR_NUMBER)),
-                publication_id=uuid.uuid4(),
-                body=_commit_body("Adds the guard."),
-                expected_head_sha="2" * 40,
-                pull=pull,
-            ),
-            publication_code_host._post_commit_note(
-                code_host,
-                PullRequestRef(repository, str(PR_NUMBER)),
-                publication_id=uuid.uuid4(),
-                body=_commit_body("Adds the guard."),
-                expected_head_sha="2" * 40,
-                pull=pull,
-            ),
-        )
-
-    asyncio.run(post_twice())
-
-    assert code_host.comment_creates == 1
-    assert len(code_host.comments) == 1
-    assert len(code_host.comment_calls) == 2
+    assert code_host.identity_lookup_calls == []
 
 
 def test_commit_note_uses_one_comment_for_the_same_commit_through_two_publications(
@@ -3395,89 +3368,6 @@ def test_commit_note_uses_one_comment_for_the_same_commit_through_two_publicatio
     assert code_host.comment_creates == 1
     [key] = code_host.comments
     assert key[1] == f"curie-commit-note:{'2' * 40}"
-
-
-def test_commit_note_refuses_bitbucket_cloud_when_identity_is_unverified(
-    approved: Seeded,
-    auth_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, first, code_host = approved
-    _open_approved_pull_request(client, first, code_host)
-
-    second = _next_publication(
-        client,
-        auth_headers,
-        first,
-        base_sha=HEAD_SHA,
-        title="Second title",
-        body=_commit_body("Adds the guard."),
-    )
-    code_host.pull_head_sha = "2" * 40
-    comments = BitbucketCloudMarkedComments(cast(Any, object()))
-    repository = RepositoryRef("bitbucket_cloud", "bitbucket.org", "uuid-1", "team/repo")
-    target = ReplyTarget("pull_request", pull_request=PullRequestRef(repository, str(PR_NUMBER)))
-    assert asyncio.run(comments.lookup_matches_writer(target)) is False
-    calls: list[tuple[ReplyTarget, str, str]] = []
-
-    async def upsert_marked(target: ReplyTarget, marker: str, body: str) -> Any:
-        calls.append((target, marker, body))
-        raise AssertionError("commit note must not reach Bitbucket write")
-
-    monkeypatch.setattr(comments, "upsert_marked", upsert_marked)
-    code_host.marked_comments_override = comments
-
-    response = _refresh_text(client, second, "2" * 40)
-    assert response.status_code == 200, response.text
-    assert calls == []
-    assert code_host.comment_calls == []
-    assert code_host.body == second["body"]
-    assert _lineage_text_hashes(second) == (_digest(second["title"]), _digest(second["body"]))
-
-
-def test_commit_note_refuses_half_configured_github_app_and_leaves_refresh_unchanged(
-    approved: Seeded, auth_headers: dict[str, str]
-) -> None:
-    client, first, code_host = approved
-    _open_approved_pull_request(client, first, code_host)
-
-    second = _next_publication(
-        client,
-        auth_headers,
-        first,
-        base_sha=HEAD_SHA,
-        title="Second title",
-        body=_commit_body("Adds the guard."),
-    )
-    code_host.pull_head_sha = "2" * 40
-    settings = get_settings()
-    auth = GitHubAuth(
-        app_id="12345",
-        private_key="",
-        token="ghp_operator",
-        api_url=settings.github_api_url,
-        timeout_s=settings.github_app_timeout_seconds,
-        ca_bundle="",
-    )
-    real_github = GitHubCodeHost(
-        cast(Any, object()),
-        api_url=auth.api_url,
-        html_base=settings.github_html_base,
-        timeout_s=auth.timeout_s,
-        credentials=GitHubCredentials(auth=auth),
-    )
-    repository = RepositoryRef("github", "github.com", "101", REPO)
-    with pytest.raises(Unsupported):
-        real_github.marked_comments_for(repository)
-    code_host.marked_comments_for = real_github.marked_comments_for
-
-    response = _refresh_text(client, second, "2" * 40)
-    assert response.status_code == 200, response.text
-    assert code_host.comment_calls == []
-    assert code_host.comments == {}
-    assert code_host.updated[-1] == {"title": second["title"], "body": second["body"]}
-    assert code_host.body == second["body"]
-    assert _lineage_text_hashes(second) == (_digest(second["title"]), _digest(second["body"]))
 
 
 def test_commit_note_skips_a_publication_without_a_note_after_an_eligible_comment(
@@ -3608,7 +3498,7 @@ def test_commit_note_failure_leaves_the_refresh_answer_and_saved_text_unchanged(
     if failure == "refused":
         code_host.comment_fail = Unavailable("github_unavailable")
     elif failure == "timeout":
-        code_host.comment_delay = 1.0
+        code_host.comment_block = asyncio.Event()
         monkeypatch.setattr(
             publication_code_host, "COMMIT_NOTE_TIMEOUT_SECONDS", 0.05, raising=False
         )
@@ -3634,4 +3524,6 @@ def test_commit_note_failure_leaves_the_refresh_answer_and_saved_text_unchanged(
         assert code_host.comment_calls == []
     else:
         assert len(code_host.comment_calls) == 1
+    if failure == "timeout":
+        assert code_host.comment_outer_timed_out is False
     assert code_host.comments == {}

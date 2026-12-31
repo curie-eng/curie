@@ -16,8 +16,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import Awaitable, Callable, Sequence
 from typing import NoReturn, Protocol, cast
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -87,31 +86,6 @@ logger = logging.getLogger(__name__)
 
 _ACTIVE = frozenset({"approved", "launching", "running"})
 _PUBLICATION_LABELS_TTL_S = 30 * 24 * 60 * 60
-
-# Overlapping refreshes for one commit (a reclaimed publication while the first
-# refresh is in flight) share this process lock, so only one lookup-then-create
-# runs at a time. Entries disappear when their last waiter leaves.
-_COMMIT_NOTE_LOCKS: dict[tuple[str, ...], asyncio.Lock] = {}
-_COMMIT_NOTE_LOCK_USERS: dict[tuple[str, ...], int] = {}
-
-
-@asynccontextmanager
-async def _commit_note_lock(key: tuple[str, ...]) -> AsyncIterator[None]:
-    lock = _COMMIT_NOTE_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _COMMIT_NOTE_LOCKS[key] = lock
-    _COMMIT_NOTE_LOCK_USERS[key] = _COMMIT_NOTE_LOCK_USERS.get(key, 0) + 1
-    try:
-        async with lock:
-            yield
-    finally:
-        remaining = _COMMIT_NOTE_LOCK_USERS[key] - 1
-        if remaining:
-            _COMMIT_NOTE_LOCK_USERS[key] = remaining
-        else:
-            _COMMIT_NOTE_LOCK_USERS.pop(key, None)
-            _COMMIT_NOTE_LOCKS.pop(key, None)
 
 
 class _PullRequestLabels(Protocol):
@@ -692,11 +666,15 @@ async def _post_commit_note(
 ) -> None:
     """Post the later commit's note once; no note or a failed post never raises.
 
-    Only an open pull request at ``expected_head_sha`` gets a comment. The
-    marker is per commit on that pull request, so a repeated call or a recovered
-    publication for the same commit updates the same comment instead of adding
-    another one. The body and pull request reference come from before the
-    text-digest write, whose rollback can expire the stored rows.
+    Only an open pull request at ``expected_head_sha``, as answered by the text
+    refresh, gets a comment. The marker is per commit on that pull request, so
+    calling the route again after the first call finished lets the adapter find
+    and update the same comment instead of adding another. This is one
+    best-effort `upsert_marked` call: an identical comment may be left untouched,
+    and a repeat can create a duplicate when the adapter cannot find the prior
+    comment. Overlap, a crash, a lost answer or a changed comment writer account
+    are accepted exceptions. The body and pull request reference come from
+    before the text-digest write, whose rollback can expire the stored rows.
     """
 
     if pull.state is not PullRequestState.OPEN or pull.head_sha != expected_head_sha:
@@ -714,23 +692,7 @@ async def _post_commit_note(
         )
         target = ReplyTarget("pull_request", pull_request=pull_request)
         marker = f"curie-commit-note:{expected_head_sha}"
-        lock_key = (
-            pull_request.repository.kind,
-            pull_request.repository.host,
-            pull_request.repository.project_id,
-            pull_request.repository.path,
-            pull_request.number,
-            marker,
-        )
-        async with _commit_note_lock(lock_key), asyncio.timeout(COMMIT_NOTE_TIMEOUT_SECONDS):
-            matches = getattr(comments, "lookup_matches_writer", None)
-            if callable(matches) and not await matches(target):
-                logger.warning(
-                    "Publication commit note skipped publication_id=%s "
-                    "reason=lookup_identity_unverified",
-                    publication_id,
-                )
-                return
+        async with asyncio.timeout(COMMIT_NOTE_TIMEOUT_SECONDS):
             await comments.upsert_marked(target, marker, rendered)
     except Exception as exc:  # noqa: BLE001 - a note must never stop a commit
         logger.warning(

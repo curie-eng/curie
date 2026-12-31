@@ -93,16 +93,6 @@ class BitbucketCloudMarkedComments:
         found = await self._find(target, marker)
         return None if found is None else MarkedComment(found.id, target, found.raw)
 
-    async def lookup_matches_writer(self, target: ReplyTarget) -> bool:
-        """Whether lookup and write identities are provably the same.
-
-        Bitbucket Cloud's access token cannot name its own account, so the pull
-        request author that lookup uses may not be the current writer after a
-        token replacement. Commit notes refuse rather than risk a duplicate.
-        """
-
-        return False
-
     async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> UpsertResult:
         code_host = self._code_host
         pull_request = self._pull_request(target)

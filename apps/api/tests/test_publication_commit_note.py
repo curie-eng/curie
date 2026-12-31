@@ -10,7 +10,6 @@ from curie_api.publication_commit_note import (
 )
 
 SHA = "abd95c6" + "0" * 33
-UNLINKED_SHA = f"{SHA[:1]}\u200b{SHA[1:]}"
 
 
 @pytest.mark.parametrize(
@@ -62,22 +61,21 @@ def test_extract_commit_note_returns_nothing_for_missing_duplicate_or_empty_note
 
 
 def test_extract_commit_note_accepts_exactly_its_limit_and_never_cuts_longer_text() -> None:
-    at_limit = "a" * COMMIT_NOTE_MAX_CHARS
-    too_long = "a" * (COMMIT_NOTE_MAX_CHARS + 1)
+    assert COMMIT_NOTE_MAX_CHARS == 600
+    at_limit = "a" * 600
+    too_long = "a" * 601
     assert extract_commit_note(f"## This commit\n\n{at_limit}\n") == at_limit
     assert extract_commit_note(f"## This commit\n\n{too_long}\n") is None
 
 
 def test_render_commit_note_builds_the_whole_plain_comment_without_a_platform_url() -> None:
     rendered = render_commit_note("It adds a guard.", commit_sha=SHA)
-    assert rendered == (
-        f"**What this commit changed**\n\nIt adds a guard.\n\nCommit {UNLINKED_SHA}"
-    )
+    assert rendered == (f"**What this commit changed**\n\nIt adds a guard.\n\nCommit {SHA}")
     assert "http" not in rendered
     assert "github.com" not in rendered
     assert f"]({SHA})" not in rendered
-    assert SHA not in rendered
-    assert rendered.replace("\u200b", "").endswith(f"\n\nCommit {SHA}")
+    assert "\u200b" not in rendered
+    assert rendered.endswith(f"\n\nCommit {SHA}")
 
 
 def test_render_commit_note_keeps_secrets_mentions_html_links_and_images_as_plain_text() -> None:
@@ -99,7 +97,7 @@ def test_render_commit_note_keeps_secrets_mentions_html_links_and_images_as_plai
     assert "!\\[shot\\]\\(https\\://example.com/a.png\\)" in rendered
     assert "\\~gone\\~" in rendered
     assert "\\&lt;b\\&gt;" in rendered
-    assert rendered.endswith(f"\n\nCommit {UNLINKED_SHA}")
+    assert rendered.endswith(f"\n\nCommit {SHA}")
 
 
 def test_render_commit_note_neutralizes_bare_autolinks() -> None:
@@ -115,7 +113,7 @@ def test_render_commit_note_neutralizes_bare_autolinks() -> None:
     assert "https\\://example.com/a" in paragraph
     assert "www\\.example.org" in paragraph
     assert "ftp\\://example.com/file" in paragraph
-    assert rendered.endswith(f"\n\nCommit {UNLINKED_SHA}")
+    assert rendered.endswith(f"\n\nCommit {SHA}")
 
 
 @pytest.mark.parametrize(
