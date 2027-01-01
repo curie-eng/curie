@@ -661,7 +661,8 @@ def build_options(
     the provider at Curie's durable state URL or assumes surviving local state.
 
     The three ACI budget fields map to distinct SDK controls: ``max_budget_usd``
-    is the daily USD cap enforced natively; ``task_budget_hint`` becomes the SDK
+    is the per run USD cap enforced natively: the SDK's own cost estimate for this
+    one process, which starts at zero on every start; ``task_budget_hint`` becomes the SDK
     ``task_budget`` so the model self-paces (ACI section 6b, a soft hint, not a
     ceiling); and the hard per-run output-token ceiling is enforced by the runner
     itself (see budget.py).

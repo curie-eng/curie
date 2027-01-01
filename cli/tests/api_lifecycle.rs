@@ -500,7 +500,13 @@ async fn budget_dry_run_refuses_a_limit_the_real_command_refuses() {
 async fn budget_requires_a_selected_positive_limit_before_any_http() {
     let server = serve(|req| panic!("budget must not request, got {} {}", req.method, req.path));
     for dry_run in [false, true] {
-        for (limit, output_tokens) in [(None, None), (None, Some(0)), (Some(5.0), Some(0))] {
+        for (limit, output_tokens) in [
+            (None, None),
+            (None, Some(0)),
+            (Some(5.0), Some(0)),
+            // One more than the platform stores.
+            (None, Some(2_147_483_648)),
+        ] {
             let err = commands::budget(
                 opts(&server.base_url, "deal-desk", dry_run),
                 limit,

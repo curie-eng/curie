@@ -16,7 +16,7 @@ locally in Docker.
   `text_delta` | `tool_note` | `final` | `error` | `side_effect_flag`) with
   protocol-version enforcement.
 - Enforces `CURIE_BUDGET.max_output_tokens_per_run` (halts a run with a
-  classified-failure final) and hands the daily USD cap to the SDK natively.
+  classified-failure final) and hands the per run USD cap to the SDK natively.
 - Emits `side_effect_flag` when a non-idempotent tool executes (read-only
   allowlist, deny-by-default; see `side_effects.py`).
 - Loads and validates the mounted plugin bundle via `plugin_format.validate_bundle`.

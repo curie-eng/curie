@@ -81,6 +81,12 @@ test("Cost view renders total, chart, and budget from the API", async ({ page })
   const budget = page.getByTestId("budget-display");
   await expect(budget).toContainText("$25");
   await expect(budget).toContainText("4096");
+  await expect(budget).toContainText("Max $ per run (estimate)");
+  await expect(page.getByTestId("budget-hint")).toHaveText(
+    "A run is one start: a new ticket, a CI fix or a follow-up message. Each one counts from zero.",
+  );
+  // No total per day exists, so nothing may say so.
+  await expect(page.locator("body")).not.toContainText("/day");
 });
 
 test("a co-worker's Cost tab uses that agent's cost and budget endpoints", async ({ page }) => {
@@ -111,12 +117,6 @@ test("unpriced usage is not shown as zero cost", async ({ page }) => {
   await expect(page.getByTestId("cost-total")).toHaveCount(0);
 });
 
-test("cost can request a wider period and refresh from the API", async ({ page }) => {
-  const requests: string[] = [];
-  page.on("request", (request) => {
-    if (/\/api\/agents\/a1\/cost(?:\?|$)/.test(request.url())) requests.push(request.url());
-  });
-  await stubL1(page);
 test("a total that misses an unpriced model is a lower bound", async ({ page }) => {
   const points = [{ ts: "2026-07-05", value: 1.5 }];
   const state = await stubL1(page, { cost: { start: "s", end: "e", total_usd: 1.5, unpriced_models: ["acme-large"], points } });
@@ -130,6 +130,12 @@ test("a total that misses an unpriced model is a lower bound", async ({ page }) 
   await expect(page.getByTestId("cost-unpriced")).toHaveCount(0);
 });
 
+test("cost can request a wider period and refresh from the API", async ({ page }) => {
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (/\/api\/agents\/a1\/cost(?:\?|$)/.test(request.url())) requests.push(request.url());
+  });
+  await stubL1(page);
   await openCost(page);
   await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
   await page.getByLabel("Cost period").selectOption("30");
@@ -177,6 +183,18 @@ test("budget rejects a non-positive value client-side", async ({ page }) => {
   await expect(page.getByTestId("budget-error")).toContainText(/positive/i);
   // still editing (no round-trip happened)
   await expect(page.getByTestId("budget-form")).toBeVisible();
+});
+
+test("budget rejects a token limit the API cannot store", async ({ page }) => {
+  await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByTestId("budget-tokens").fill("2147483648");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-error")).toContainText("at most 2,147,483,647");
+  await page.getByTestId("budget-tokens").fill("2147483647");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("2147483647");
 });
 
 test("budget rejects a malformed amount instead of truncating it", async ({ page }) => {

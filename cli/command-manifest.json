@@ -4217,7 +4217,7 @@
             },
             {
               "global": false,
-              "help": "Daily spend cap in USD. Must be > 0",
+              "help": "Most USD one run may spend, by the agent SDK's own estimate. Every start counts from zero: a new ticket, a CI fix or a follow-up message. There is no daily total. Must be > 0",
               "id": "limit",
               "long": "limit",
               "positional": false,
@@ -4225,7 +4225,7 @@
             },
             {
               "global": false,
-              "help": "Output token cap for each run. Must be > 0",
+              "help": "Most output tokens one run may produce. Must be > 0 and at most 2147483647",
               "id": "output_tokens",
               "long": "output-tokens",
               "positional": false,
@@ -8900,7 +8900,7 @@
             },
             {
               "global": false,
-              "help": "Daily spend cap in USD (BudgetConfig.max_usd_per_day). Must be > 0",
+              "help": "Most USD one run may spend, by the agent SDK's own estimate. Every start counts from zero: a new ticket, a CI fix or a follow-up message. There is no daily total. Must be > 0",
               "id": "limit",
               "long": "limit",
               "positional": false,
@@ -8908,7 +8908,7 @@
             },
             {
               "global": false,
-              "help": "Output token cap for each run (BudgetConfig.max_output_tokens_per_run). Must be > 0",
+              "help": "Most output tokens one run may produce. Must be > 0 and at most 2147483647",
               "id": "output_tokens",
               "long": "output-tokens",
               "positional": false,

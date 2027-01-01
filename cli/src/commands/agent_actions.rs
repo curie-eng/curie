@@ -291,18 +291,21 @@ impl crate::ui::CliOutput for BudgetOutput {
                 max_output_tokens_per_run,
             } => {
                 let usd = max_usd_per_day
-                    .map(|v| format!("${v}/day"))
+                    .map(|v| format!("${v}"))
                     .unwrap_or_else(|| "platform default".to_string());
                 let tokens = max_output_tokens_per_run
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "platform default".to_string());
                 ui.payload(&format!(
-                    "budget for {agent} set: max output tokens/run {tokens}, max $/day {usd}"
+                    "budget for {agent} set: max $ per run (estimate) {usd}, max output tokens per run {tokens}"
                 ));
             }
         }
     }
 }
+
+/// The largest output token limit the platform stores (a four byte integer).
+const MAX_OUTPUT_TOKENS_PER_RUN: u64 = i32::MAX as u64;
 
 /// Update the agent budget through `GET /agents/{id}/budget` followed by
 /// `PUT /agents/{id}/budget`. `--limit` sets `max_usd_per_day` and
@@ -330,10 +333,12 @@ pub async fn budget(
             )));
         }
     }
-    if output_tokens == Some(0) {
-        return Err(crate::exit::usage(
-            "--output-tokens must be greater than 0 (got 0)",
-        ));
+    if let Some(tokens) = output_tokens {
+        if tokens == 0 || tokens > MAX_OUTPUT_TOKENS_PER_RUN {
+            return Err(crate::exit::usage(format!(
+                "--output-tokens must be from 1 to {MAX_OUTPUT_TOKENS_PER_RUN} (got {tokens})"
+            )));
+        }
     }
     if opts.dry_run {
         let mut selected = serde_json::Map::new();

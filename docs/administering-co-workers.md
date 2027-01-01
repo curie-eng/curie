@@ -114,10 +114,11 @@ a live thread retains its boot configuration. See
 [the factory installation bounds](operations.md#the-default-factory-agent) for
 execution deadlines and worker/runner limits.
 
-Despite the CLI's daily USD wording and `max_usd_per_day` field name, the current
-USD limit is passed to the SDK as a **session ceiling**, not a daily total across
-runs. SDK cost may be an estimate rather than provider billing, and enforcement
-can overshoot by one API call. The output token ceiling is per run, checked when
+Both budget limits are **per run**, and a run is one start: a new ticket, a CI
+fix or a follow-up message each count from zero. There is no daily total, despite
+the `max_usd_per_day` field name in the API. The SDK enforces the USD limit with
+its own price table. SDK cost may be an estimate rather than provider billing, and enforcement
+can overshoot by one API call. The output token limit is checked when
 the SDK reports usage rather than mid-token. Neither limit is a guaranteed bill.
 See [the canonical budget caveats](../examples/dark-factory/README.md#deploy-it-as-the-factory-agent)
 and [runner accounting](../runner/src/curie_runner/budget.py). Check provider
