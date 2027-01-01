@@ -688,6 +688,22 @@ export async function getBudget(agentId: string): Promise<BudgetConfig> {
   return jsonOrThrow<BudgetConfig>(resp);
 }
 
+// Save only the limits that changed, so two people who each change one do not undo
+// each other. Null is the platform default. An API from before PATCH answers 405
+// and gets the whole budget, read again just before.
+export async function changeBudget(agentId: string, before: BudgetConfig, after: BudgetConfig): Promise<BudgetConfig> {
+  const changed = Object.fromEntries(
+    Object.entries(after).filter(([name, value]) => value !== (before[name as keyof BudgetConfig] ?? null)),
+  );
+  const resp = await request(`/agents/${agentId}/budget`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changed),
+  });
+  if (resp.status !== 405) return jsonOrThrow<BudgetConfig>(resp);
+  return putBudget(agentId, { ...(await getBudget(agentId)), ...changed });
+}
+
 // PUT the budget. A non-positive value 422s server-side (Field(gt=0)); the
 // ApiError message carries the field-level reason for inline display.
 export async function putBudget(agentId: string, budget: BudgetConfig): Promise<BudgetConfig> {

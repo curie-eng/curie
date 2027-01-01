@@ -2223,6 +2223,16 @@ pub struct BudgetConfig {
     pub max_usd_per_day: Option<f64>,
 }
 
+/// The limits one `PATCH /agents/{id}/budget` changes. An unset field is left
+/// out of the body, and the API leaves that limit alone.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct BudgetChange {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens_per_run: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_usd_per_day: Option<f64>,
+}
+
 /// Artifacts prepared before deployment activation.
 pub struct PreparedDeployOutcome {
     pub(crate) agent: Agent,
@@ -4728,6 +4738,33 @@ impl ApiClient {
             .await?
             .json()
             .await
+            .context("decoding budget")
+    }
+
+    /// Change only the given limits: `PATCH /agents/{id}/budget`. `None` when the
+    /// API is from before this route, which answers 405 and changes nothing.
+    pub async fn change_budget(
+        &self,
+        agent_id: &str,
+        change: &BudgetChange,
+    ) -> Result<Option<BudgetConfig>> {
+        let resp = self
+            .send_request(
+                self.http
+                    .patch(format!("{}/agents/{agent_id}/budget", self.base_url))
+                    .header("X-API-Key", &self.api_key)
+                    .json::<BudgetChange>(change),
+                "PATCH /agents/{id}/budget",
+            )
+            .await?;
+        if resp.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+            return Ok(None);
+        }
+        Self::expect_ok(resp, "updating the budget")
+            .await?
+            .json()
+            .await
+            .map(Some)
             .context("decoding budget")
     }
 

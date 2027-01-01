@@ -735,6 +735,7 @@ def test_control_deployments_bundles_memory_and_schedules_writes_are_tenant_scop
                 ("POST", "/kill", None),
                 ("POST", "/resume", None),
                 ("PUT", "/budget", {"max_usd_per_day": 5.0}),
+                ("PATCH", "/budget", {"max_usd_per_day": 5.0}),
                 ("PUT", "/behavior-packs", {"tips": {"enabled": True}}),
             ):
                 kwargs = {"json": body} if body is not None else {}

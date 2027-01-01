@@ -19,6 +19,8 @@ interface StubState {
   budget: { max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
   killed: boolean;
   budgetPutStatus: number; // 200 or 422
+  budgetPatch: boolean;
+  budgetWrites: { method: string; sent: unknown }[];
 }
 
 function json(status: number, body: unknown) {
@@ -40,19 +42,27 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
     budget: { max_usd_per_day: 25, max_output_tokens_per_run: 4096 },
     killed: false,
     budgetPutStatus: 200,
+    budgetPatch: true,
+    budgetWrites: [],
     ...override,
   };
 
   await page.route(/\/api\/agents(\?.*)?$/, (route) => route.fulfill(json(200, [AGENT])));
   await page.route("**/api/agents/*/cost*", (route) => route.fulfill(json(200, state.cost)));
   await page.route("**/api/agents/*/budget", async (route) => {
-    if (route.request().method() === "PUT") {
+    const method = route.request().method();
+    // An API from before PATCH has only the whole replacement.
+    if (method === "PATCH" && !state.budgetPatch) return route.fulfill(json(405, { detail: "Method Not Allowed" }));
+    if (method === "PUT" || method === "PATCH") {
       if (state.budgetPutStatus === 422) {
         return route.fulfill(
           json(422, { detail: [{ loc: ["body", "max_usd_per_day"], msg: "Input should be greater than 0", type: "greater_than" }] }),
         );
       }
-      state.budget = JSON.parse(route.request().postData() ?? "{}");
+      const sent = JSON.parse(route.request().postData() ?? "{}");
+      state.budgetWrites.push({ method, sent });
+      const unset = { max_usd_per_day: null, max_output_tokens_per_run: null };
+      state.budget = { ...(method === "PATCH" ? state.budget : unset), ...sent };
       return route.fulfill(json(200, state.budget));
     }
     return route.fulfill(json(200, state.budget));
@@ -172,6 +182,41 @@ test("budget edit round-trips to the API", async ({ page }) => {
   const budget = page.getByTestId("budget-display");
   await expect(budget).toContainText("$50");
   await expect(budget).toContainText("8192");
+});
+
+test("saving one limit keeps what another person just saved in the other", async ({ page }) => {
+  const state = await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  // Meanwhile another person changes the USD limit.
+  state.budget = { ...state.budget, max_usd_per_day: 40 };
+  await page.getByTestId("budget-tokens").fill("8192");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("8192");
+  await expect(page.getByTestId("budget-display")).toContainText("$40");
+  expect(state.budgetWrites).toEqual([{ method: "PATCH", sent: { max_output_tokens_per_run: 8192 } }]);
+});
+
+test("clearing a limit sets the platform default", async ({ page }) => {
+  const state = await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByTestId("budget-usd").fill("");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("platform default");
+  expect(state.budgetWrites).toEqual([{ method: "PATCH", sent: { max_usd_per_day: null } }]);
+});
+
+test("an API before PATCH gets the whole budget, so no limit is cleared", async ({ page }) => {
+  const state = await stubL1(page, { budgetPatch: false });
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  state.budget = { ...state.budget, max_usd_per_day: 40 };
+  await page.getByTestId("budget-tokens").fill("8192");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("8192");
+  await expect(page.getByTestId("budget-display")).toContainText("$40");
+  expect(state.budgetWrites).toEqual([{ method: "PUT", sent: { max_usd_per_day: 40, max_output_tokens_per_run: 8192 } }]);
 });
 
 test("budget rejects a non-positive value client-side", async ({ page }) => {

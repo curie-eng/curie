@@ -396,7 +396,7 @@ fn platform(req: &Request, state: &std::sync::Mutex<Value>) -> Response {
         ("POST", "/deployments") => {
             json!({"id":"deployment-fixture","agent_id":"agent-fixture","version_id":"version-fixture","environment":"prod","workspace_enabled":false,"status":"active","deployed_at":"2026-10-04T00:00:00Z"})
         }
-        ("GET", "/agents/agent-fixture/budget") | ("PUT", "/agents/agent-fixture/budget") => {
+        ("GET" | "PATCH" | "PUT", "/agents/agent-fixture/budget") => {
             json!({"max_output_tokens_per_run":null,"max_usd_per_day":5.0})
         }
         _ => return Response::json(500, &format!("unexpected {} {}", req.method, req.path)),
@@ -1584,7 +1584,7 @@ fn both_default_passes_stay_within_the_line_budget_against_a_fake_cluster() {
             json!("auto"),
         ),
         (
-            "PUT",
+            "PATCH",
             "/agents/agent-fixture/budget",
             "max_usd_per_day",
             json!(5.0),
@@ -3232,7 +3232,7 @@ fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
         .platform
         .recorded()
         .iter()
-        .filter(|req| req.method == "PUT" && req.path == "/agents/agent-fixture/budget")
+        .filter(|req| req.method == "PATCH" && req.path == "/agents/agent-fixture/budget")
         .map(|req| serde_json::from_slice(&req.body).unwrap())
         .collect();
     assert_eq!(puts.len(), 1, "{puts:?}");

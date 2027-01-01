@@ -380,6 +380,34 @@ def test_a_refused_budget_says_why_and_changes_nothing(
     assert client.get(url, headers=auth_headers).json() == budget
 
 
+def test_a_change_of_one_limit_leaves_the_other_person_s_change(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
+
+    def change(**limits: Any) -> Any:
+        response = client.patch(url, json=limits, headers=auth_headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    client.put(
+        url, json={"max_usd_per_day": 5, "max_output_tokens_per_run": 1000}, headers=auth_headers
+    )
+    # Both people read 5 and 1000, then each saves the one limit they changed.
+    change(max_usd_per_day=9)
+    assert change(max_output_tokens_per_run=2000) == {
+        "max_usd_per_day": 9.0,
+        "max_output_tokens_per_run": 2000,
+    }
+    # Null is the platform default. A limit that is not named never changes.
+    assert change(max_usd_per_day=None)["max_usd_per_day"] is None
+    assert change() == {"max_usd_per_day": None, "max_output_tokens_per_run": 2000}
+
+    refused = client.patch(url, json={"max_usd_per_week": 9}, headers=auth_headers)
+    assert refused.status_code == 422
+    assert client.get(url, headers=auth_headers).json()["max_output_tokens_per_run"] == 2000
+
+
 def test_a_budget_stored_before_infinity_was_refused_can_be_replaced(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:

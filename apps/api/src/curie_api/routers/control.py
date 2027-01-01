@@ -177,6 +177,26 @@ async def put_budget(
     return BudgetConfig.of(updated)
 
 
+@router.patch("/budget", response_model=BudgetConfig)
+async def patch_budget(
+    agent_id: uuid.UUID,
+    config: BudgetConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+) -> BudgetConfig:
+    """Change only the limits the body names. Null sets one to the platform default.
+
+    Two people who each change one limit do not undo each other. PUT replaces
+    both limits and stays for clients from before this route.
+    """
+
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
+    updated = await crud_agents.change_budget(
+        session, agent, config.model_dump(include=config.model_fields_set)
+    )
+    return BudgetConfig.of(updated)
+
+
 @router.get("/behavior-packs", response_model=BehaviorPacksConfig)
 async def get_behavior_packs(
     agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep

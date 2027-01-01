@@ -5,7 +5,7 @@ import { Card, Button, AreaChart, Chip, Notice } from "../../primitives";
 import { useAgents, useCost } from "../../api/hooks";
 import {
   getBudget,
-  putBudget,
+  changeBudget,
   getKillState,
   killAgent,
   resumeAgent,
@@ -154,7 +154,7 @@ function BudgetPanel({ agentId }: { agentId: string }) {
     setFormError(null);
     setSaving(true);
     try {
-      const saved = await putBudget(agentId, { max_usd_per_day: u, max_output_tokens_per_run: tk });
+      const saved = await changeBudget(agentId, config ?? {}, { max_usd_per_day: u, max_output_tokens_per_run: tk });
       setConfig(saved);
       setEditing(false);
     } catch (e) {

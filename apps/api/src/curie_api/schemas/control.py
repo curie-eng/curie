@@ -20,8 +20,9 @@ class BudgetConfig(BaseModel):
     worker passes them straight through; null means platform defaults.
 
     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
-    message each count from zero. A PUT replaces both limits, so an unknown field
-    is refused: ignoring a misspelled one would clear the limit it meant to set."""
+    message each count from zero. A PUT replaces both limits and a PATCH changes
+    the ones it names, so an unknown field is refused: ignoring a misspelled one
+    would clear the limit it meant to set, or change nothing without a word."""
 
     model_config = ConfigDict(extra="forbid")
 

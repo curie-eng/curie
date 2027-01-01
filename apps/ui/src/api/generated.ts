@@ -479,7 +479,14 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Patch Budget
+         * @description Change only the limits the body names. Null sets one to the platform default.
+         *
+         *     Two people who each change one limit do not undo each other. PUT replaces
+         *     both limits and stays for clients from before this route.
+         */
+        patch: operations["patch_budget_agents__agent_id__budget_patch"];
         trace?: never;
     };
     "/agents/{agent_id}/channels": {
@@ -8062,8 +8069,9 @@ export interface components {
          *     worker passes them straight through; null means platform defaults.
          *
          *     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
-         *     message each count from zero. A PUT replaces both limits, so an unknown field
-         *     is refused: ignoring a misspelled one would clear the limit it meant to set.
+         *     message each count from zero. A PUT replaces both limits and a PATCH changes
+         *     the ones it names, so an unknown field is refused: ignoring a misspelled one
+         *     would clear the limit it meant to set, or change nothing without a word.
          */
         BudgetConfig: {
             /**
@@ -16551,6 +16559,11 @@ export interface components {
             /** Requests */
             requests: components["schemas"]["WorkItemUsageRequest"][];
             /**
+             * Requests With Partial Usage
+             * @default 0
+             */
+            requests_with_partial_usage?: number;
+            /**
              * Requests Without Usage
              * @default 0
              */
@@ -16558,11 +16571,6 @@ export interface components {
             /** Roles */
             roles: {
                 [key: string]: components["schemas"]["WorkItemUsageRole"];
-            /**
-             * Requests With Partial Usage
-             * @default 0
-             */
-            requests_with_partial_usage?: number;
             };
             /** Total Tokens */
             total_tokens: number;
@@ -17579,6 +17587,43 @@ export interface operations {
         };
     };
     put_budget_agents__agent_id__budget_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_budget_agents__agent_id__budget_patch: {
         parameters: {
             query?: never;
             header?: {

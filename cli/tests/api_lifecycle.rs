@@ -353,7 +353,51 @@ async fn kill_handler_resolves_by_name_then_kills() {
 }
 
 #[tokio::test]
-async fn budget_handler_reads_then_merges_the_selected_fields() {
+async fn budget_sends_only_the_limits_a_person_gave() {
+    for (limit, output_tokens, sent) in [
+        (Some(9.0), None, serde_json::json!({"max_usd_per_day": 9.0})),
+        (
+            None,
+            Some(96000),
+            serde_json::json!({"max_output_tokens_per_run": 96000}),
+        ),
+        (
+            Some(9.0),
+            Some(96000),
+            serde_json::json!({"max_usd_per_day": 9.0, "max_output_tokens_per_run": 96000}),
+        ),
+    ] {
+        let server = serve(|req| match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/agents") => agent_list(),
+            ("PATCH", p) if *p == format!("/agents/{AGENT_ID}/budget") => Response::json(
+                200,
+                r#"{"max_usd_per_day": 9.0, "max_output_tokens_per_run": 96000}"#,
+            ),
+            other => panic!("unexpected request: {other:?}"),
+        });
+        let saved = commands::budget(
+            opts(&server.base_url, "deal-desk", false),
+            limit,
+            output_tokens,
+        )
+        .await
+        .unwrap();
+
+        let rec = server.recorded();
+        assert_eq!(rec.len(), 2, "no read whose answer could be out of date");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&rec[1].body).unwrap(),
+            sent
+        );
+        assert_eq!(
+            curie::ui::CliOutput::to_json(&saved)["max_usd_per_day"],
+            9.0
+        );
+    }
+}
+
+#[tokio::test]
+async fn on_an_api_before_patch_the_budget_is_read_and_sent_whole() {
     for (current, limit, output_tokens, expected) in [
         (
             serde_json::json!({"max_output_tokens_per_run": 32000, "max_usd_per_day": 5.0}),
@@ -390,6 +434,9 @@ async fn budget_handler_reads_then_merges_the_selected_fields() {
         let expected_body = expected.to_string();
         let server = serve(move |req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/agents") => agent_list(),
+            ("PATCH", p) if *p == format!("/agents/{AGENT_ID}/budget") => {
+                Response::json(405, r#"{"detail":"Method Not Allowed"}"#)
+            }
             ("GET", p) if *p == format!("/agents/{AGENT_ID}/budget") => {
                 Response::json(200, &current_body)
             }
@@ -407,15 +454,15 @@ async fn budget_handler_reads_then_merges_the_selected_fields() {
         .unwrap();
 
         let rec = server.recorded();
-        assert_eq!(rec.len(), 3, "{current} -> {expected}");
+        assert_eq!(rec.len(), 4, "{current} -> {expected}");
         assert_eq!(rec[0].method, "GET");
         assert_eq!(rec[0].path, "/agents");
-        assert_eq!(rec[1].method, "GET");
-        assert_eq!(rec[1].path, format!("/agents/{AGENT_ID}/budget"));
-        assert_eq!(rec[2].method, "PUT");
-        assert_eq!(rec[2].path, format!("/agents/{AGENT_ID}/budget"));
+        assert_eq!(rec[1].method, "PATCH");
+        assert_eq!(rec[2].method, "GET");
+        assert_eq!(rec[3].method, "PUT");
+        assert_eq!(rec[3].path, format!("/agents/{AGENT_ID}/budget"));
         assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&rec[2].body).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&rec[3].body).unwrap(),
             expected,
             "preserve the unselected field, including an explicit null"
         );
@@ -434,6 +481,9 @@ async fn budget_handler_reads_then_merges_the_selected_fields() {
 async fn budget_handler_does_not_put_after_the_current_budget_read_fails() {
     let server = serve(|req| match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/agents") => agent_list(),
+        ("PATCH", p) if *p == format!("/agents/{AGENT_ID}/budget") => {
+            Response::json(405, r#"{"detail":"Method Not Allowed"}"#)
+        }
         ("GET", p) if *p == format!("/agents/{AGENT_ID}/budget") => {
             Response::json(503, r#"{"detail":"budget unavailable"}"#)
         }
@@ -446,8 +496,8 @@ async fn budget_handler_does_not_put_after_the_current_budget_read_fails() {
 
     assert!(err.to_string().contains("503"), "{err}");
     let rec = server.recorded();
-    assert_eq!(rec.len(), 2);
-    assert!(rec.iter().all(|request| request.method == "GET"));
+    assert_eq!(rec.len(), 3);
+    assert!(rec.iter().all(|request| request.method != "PUT"));
 }
 
 #[tokio::test]
@@ -525,7 +575,7 @@ async fn budget_requires_a_selected_positive_limit_before_any_http() {
 }
 
 #[tokio::test]
-async fn budget_dry_run_plans_to_read_and_preserve_before_the_selected_updates() {
+async fn budget_dry_run_plans_to_change_only_the_selected_limits() {
     let server = serve(|req| panic!("dry-run must not request, got {} {}", req.method, req.path));
     let base = &server.base_url;
     for (limit, output_tokens) in [
@@ -538,18 +588,14 @@ async fn budget_dry_run_plans_to_read_and_preserve_before_the_selected_updates()
             .unwrap();
         match out {
             commands::BudgetOutput::DryRun(plan) => {
-                assert_eq!(plan.lines.len(), 2, "{plan:?}");
-                assert!(plan.lines[0].contains(&format!("GET {base}/agents/<id>/budget")));
-                assert!(plan.lines[0].to_lowercase().contains("preserv"));
-                assert!(plan.lines[1].contains(&format!("PUT {base}/agents/<id>/budget")));
-                if limit.is_some() {
-                    assert!(plan.lines[1].contains("max_usd_per_day"));
-                    assert!(plan.lines[1].contains('5'));
-                }
-                if output_tokens.is_some() {
-                    assert!(plan.lines[1].contains("max_output_tokens_per_run"));
-                    assert!(plan.lines[1].contains("64000"));
-                }
+                assert_eq!(plan.lines.len(), 1, "{plan:?}");
+                let line = &plan.lines[0];
+                assert!(line.contains(&format!("PATCH {base}/agents/<id>/budget")));
+                assert_eq!(line.contains("\"max_usd_per_day\":5.0"), limit.is_some());
+                assert_eq!(
+                    line.contains("\"max_output_tokens_per_run\":64000"),
+                    output_tokens.is_some()
+                );
             }
             other => panic!("expected dry run plan, got {other:?}"),
         }

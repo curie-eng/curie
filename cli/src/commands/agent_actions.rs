@@ -1,6 +1,7 @@
 //! Agent actions shared by `local` and `cluster`: hooks, kill, resume, budget, reset-thread, delete, versions, and memory.
 
 use super::*;
+use crate::api::{BudgetChange, BudgetConfig};
 
 /// Shared flags for the agent-lifecycle verbs (`cluster kill|resume|budget|delete`).
 /// Like `deploy`, these speak the committed platform-API contract through the
@@ -304,13 +305,33 @@ impl crate::ui::CliOutput for BudgetOutput {
     }
 }
 
+/// Save `change`, or the whole budget with it on an API from before PATCH.
+async fn save_budget(
+    client: &ApiClient,
+    agent_id: &str,
+    change: &BudgetChange,
+) -> Result<BudgetConfig> {
+    if let Some(saved) = client.change_budget(agent_id, change).await? {
+        return Ok(saved);
+    }
+    let current = client.get_budget(agent_id).await?;
+    let whole = BudgetConfig {
+        max_output_tokens_per_run: change
+            .max_output_tokens_per_run
+            .or(current.max_output_tokens_per_run),
+        max_usd_per_day: change.max_usd_per_day.or(current.max_usd_per_day),
+    };
+    client.set_budget(agent_id, &whole).await
+}
+
 /// The largest output token limit the platform stores (a four byte integer).
 const MAX_OUTPUT_TOKENS_PER_RUN: u64 = i32::MAX as u64;
 
-/// Update the agent budget through `GET /agents/{id}/budget` followed by
-/// `PUT /agents/{id}/budget`. `--limit` sets `max_usd_per_day` and
-/// `--output-tokens` sets `max_output_tokens_per_run`. At least one is required;
-/// the current value of each unspecified field is preserved.
+/// Update the agent budget through `PATCH /agents/{id}/budget`. `--limit` sets
+/// `max_usd_per_day` and `--output-tokens` sets `max_output_tokens_per_run`. At
+/// least one is required, and a limit that is not given is not sent, so a change
+/// another person makes to it at the same time stays. An API from before PATCH
+/// gets the whole budget instead, read first.
 /// `--dry-run` returns the plan and makes no request.
 pub async fn budget(
     opts: AgentActionOpts,
@@ -340,43 +361,27 @@ pub async fn budget(
             )));
         }
     }
+    let change = BudgetChange {
+        max_output_tokens_per_run: output_tokens,
+        max_usd_per_day: limit,
+    };
     if opts.dry_run {
-        let mut selected = serde_json::Map::new();
-        if let Some(limit) = limit {
-            selected.insert("max_usd_per_day".to_string(), serde_json::json!(limit));
-        }
-        if let Some(output_tokens) = output_tokens {
-            selected.insert(
-                "max_output_tokens_per_run".to_string(),
-                serde_json::json!(output_tokens),
-            );
-        }
         return Ok(BudgetOutput::DryRun(crate::ui::DryRunPlan {
             lines: vec![
                 format!(
-                    "GET {}/agents/<id>/budget  (would resolve agent {:?} first; read current fields to preserve unspecified limits)",
-                    opts.api_url, opts.agent
-                ),
-                format!(
-                    "PUT {}/agents/<id>/budget  {}  (update selected fields and preserve all unspecified current values, including platform defaults)",
+                    "PATCH {}/agents/<id>/budget  {}  (would resolve agent {:?} first; changes only these limits. An older API gets a GET and a PUT of the whole budget)",
                     opts.api_url,
-                    serde_json::Value::Object(selected)
+                    serde_json::json!(change),
+                    opts.agent
                 ),
             ],
         }));
     }
     let client = ApiClient::new(&opts.api_url, &opts.api_key)?;
     let agent = client.find_agent(&opts.agent).await?;
-    let mut cfg = client.get_budget(&agent.id).await?;
-    if let Some(limit) = limit {
-        cfg.max_usd_per_day = Some(limit);
-    }
-    if let Some(output_tokens) = output_tokens {
-        cfg.max_output_tokens_per_run = Some(output_tokens);
-    }
     let cl = ui.checklist();
     let step = cl.step(&format!("setting budget for {}", agent.name));
-    let saved = match client.set_budget(&agent.id, &cfg).await {
+    let saved = match save_budget(&client, &agent.id, &change).await {
         Ok(saved) => {
             step.done("updated");
             saved
