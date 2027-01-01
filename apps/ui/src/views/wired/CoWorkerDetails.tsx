@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { servedDeployment } from "../../state/env";
 import { Button, Card, Notice, SectionTitle, Tabs } from "../../primitives";
 import { useWired } from "../../state/wired";
 import { useAgentVersions, useVersionFiles } from "../../api/hooks";
@@ -153,10 +154,13 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
   const files = bundle.files ?? EMPTY_FILES;
   const version = versions.find((row) => row.id === activeVersionId);
   const deployment = deployments.find((row) => row.status === "active" && row.version_id === activeVersionId);
+  // "prod", "dev" or "prod and dev": every environment serving this version now.
+  const deployedTo = (["prod", "dev"] as const).filter((env) => activeVersionId !== null && servedDeployment(deployments, env)?.version_id === activeVersionId).join(" and ");
   const manifest = useMemo(() => bundleManifest(files), [files]);
   const subagents = useMemo(() => files.filter((file) => isSubagentPath(file.path)), [files]);
   const skills = useMemo(() => files.filter((file) => isSkillPath(file.path)), [files]);
   const mcp = useMemo(() => mcpNames(files), [files]);
+  const noMcp = bundle.loading ? "Loading…" : bundle.files === null ? "Not available" : files.some((file) => file.path === ".mcp.json") ? "The .mcp.json could not be read" : "No .mcp.json in the active bundle";
   const evalSuites = useMemo(() => evalSuitesFromBundle(files), [files]);
   const suite = evalSuites.find((item) => item.path === selectedSuitePath) ?? evalSuites[0];
   const sourceStatus = loading || bundle.loading ? "Loading deployed definition…" : error || bundle.error ? `Could not read deployed definition: ${error ?? bundle.error}` : !deployment ? "No active deployment found" : bundle.noBundle ? "Active version has no stored bundle" : null;
@@ -185,18 +189,18 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
 
   if (bundleView) return <div data-testid="coworker-bundle">
     <button type="button" onClick={() => { setBundleView(null); setBundleEditing(false); }} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>{bundleView.from === "evals" ? "← Evals" : "← Agent logic"}</button>
-    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the files stored with the active co-worker version."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={`${member?.agent_name ?? agent?.name ?? "Co-worker"} · deployed bundle`} sub={bundleEditing ? "Edit a skill and deploy it as a new version." : "Browse the manifest, skills, subagents, evals and .mcp.json of the active version. Its other files, such as scripts and hooks, are stored but not listed."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
     {bundleEditing ? <><BundleLink onClick={() => setBundleEditing(false)}>← Browse files</BundleLink><WiredAgentDetail agentIdOverride={agentId} variant="bundle" /></> : <><div style={{ marginBottom: 12 }}><BundleLink onClick={() => setBundleEditing(true)}>Edit skills and deploy new version →</BundleLink></div><WiredFactoryAgent key={`${bundleView.path ?? "all"}:${bundleView.caseId ?? ""}`} agentId={agentId} initialPath={bundleView.path} initialCaseId={bundleView.caseId} showSummary={false} /></>}
   </div>;
 
   return <div data-testid="coworker-detail">
     <button type="button" onClick={onBack} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>← All co-workers</button>
-    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}${deployedTo ? ` to ${deployedTo}` : ""}` : "No active deployment"}</DetailBadge>} />
     <Tabs tabs={DETAIL_TABS} active={tab} onSelect={(next) => { setTab(next); setBundleView(null); setBehaviorOpen(false); }} />
     {sourceStatus ? <Notice>{sourceStatus}</Notice> : null}
     {tab === "overview" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
       <DetailCard title="Current deployment">
-        <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? "Active" : "No active deployment"}</DetailBadge>} />
+        <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Active${deployedTo ? ` in ${deployedTo}` : ""}` : "No active deployment"}</DetailBadge>} />
         <Fact label="Deployed version" value={deployment ? version?.version_label ?? "Version label unavailable" : "Not deployed"} />
         <Fact label="Team" value={member && team ? team.name : "Not assigned to a team"} />
         <Fact label="Co-worker ID" value={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><code style={{ fontFamily: C.mono, fontSize: 11 }}>{agentId}</code><button type="button" aria-label="Copy co-worker ID" title="Copy co-worker ID" onClick={() => { void navigator.clipboard.writeText(agentId).then(() => { setIdCopied(true); window.setTimeout(() => setIdCopied(false), 2000); }); }} style={{ border: 0, background: "none", color: C.link, cursor: "pointer", fontSize: 15, padding: 2 }}>⧉</button>{idCopied ? <span style={{ color: C.muted, fontSize: 11 }}>Copied</span> : null}</span>} />
@@ -207,7 +211,7 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
       </DetailCard>
       <DetailCard title="Responsibilities">
         <p style={{ color: C.text2, fontSize: 13, lineHeight: 1.5, margin: 0 }}>{manifest?.description ?? "Purpose is not available from the stored bundle manifest."}</p>
-        <p style={{ color: C.muted, fontSize: 12, lineHeight: 1.5, margin: "12px 0 0" }}>Read from the active version’s bundle. Open Agent logic for the complete stored definition.</p>
+        <p style={{ color: C.muted, fontSize: 12, lineHeight: 1.5, margin: "12px 0 0" }}>Read from the active version’s bundle. Open Agent logic for its stored definition.</p>
         <button type="button" onClick={() => setTab("evals")} style={{ display: "block", border: 0, background: "none", padding: "4px 0", marginTop: 13, color: C.link, fontSize: 12, cursor: "pointer" }}>Inspect evals →</button>
         <BundleLink onClick={() => setTab("memory")}>Inspect memory →</BundleLink>
       </DetailCard>
@@ -219,13 +223,13 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
           <Fact label="Primary agent" value={<BundleLink onClick={() => openBundle(files.some((file) => file.path === ".claude-plugin/plugin.json") ? ".claude-plugin/plugin.json" : null)}>{manifest?.name ?? agent?.name ?? "Not declared in stored manifest"} →</BundleLink>} />
           <ModelSettings agent={agent} defaultModel={defaultModel} onSaved={(updated) => { setSavedAgent(updated); refetch(); }} />
           {subagents.length ? subagents.map((file) => { const meta = readFrontMatter(file.content); const name = meta?.name ?? file.path.split("/").pop()?.replace(/\.md$/, "") ?? file.path; return <Fact key={file.path} label={<BundleLink onClick={() => openBundle(file.path)}>{name} →</BundleLink>} value={<>{meta?.description ?? "Description not declared"}{meta?.model ? <span style={{ display: "block", color: C.muted, fontSize: 11, marginTop: 3 }}>Model: {meta.model}</span> : null}</>} />; }) : <Fact label="Subagents" value={bundle.loading ? "Loading…" : "None declared in the active bundle"} />}
-          <div style={{ marginTop: 14 }}><BundleLink onClick={() => openBundle()}>View full deployed bundle →</BundleLink></div>
+          <div style={{ marginTop: 14 }}><BundleLink onClick={() => openBundle()}>View deployed bundle files →</BundleLink></div>
           <div><BundleLink onClick={() => setBehaviorOpen(true)}>Configure behavior packs →</BundleLink></div>
         </DetailCard>
         <DetailCard title="Skills and tools">
           <p style={{ color: C.text2, fontSize: 12, lineHeight: 1.55, margin: "0 0 13px" }}>Skills and MCP servers are declared in the deployed definition. Open a declaration to inspect its source file.</p>
           {skills.length ? skills.map((file) => { const meta = readFrontMatter(file.content); return <Fact key={file.path} label={<BundleLink onClick={() => openBundle(file.path)}>{meta?.name ?? file.path.split("/").at(-2) ?? file.path} →</BundleLink>} value={meta?.description ?? "Description not declared"} />; }) : <Fact label="Skills" value={bundle.loading ? "Loading…" : "None declared in the active bundle"} />}
-          <Fact label="MCP servers" value={mcp === null ? "No readable .mcp.json declaration" : mcp.length ? <BundleLink onClick={() => openBundle(".mcp.json")}>{mcp.join(", ")} →</BundleLink> : "None declared"} />
+          <Fact label="MCP servers" value={mcp === null ? noMcp : mcp.length ? <BundleLink onClick={() => openBundle(".mcp.json")}>{mcp.join(", ")} →</BundleLink> : "None declared"} />
           <p style={{ color: C.muted, fontSize: 12, lineHeight: 1.5, margin: "12px 0 0" }}>Runtime tool availability is not reported by the bundle API.</p>
         </DetailCard>
       </div>

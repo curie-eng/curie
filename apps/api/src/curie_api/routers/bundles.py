@@ -2,24 +2,31 @@
 
 Upload validates the archive via the frozen plugin_format validator, then stores
 the original bytes immutably (write-once per version). Fetch returns those exact
-bytes so a runner can pull a bundle by version.
+bytes so a runner can pull a bundle by version. An edit builds a new version from
+the deployed one's stored bytes, so the console never repacks a bundle it can only
+partly read.
 """
 
+import functools
 import uuid
+from collections.abc import Callable, Coroutine
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from curie_api.crud import agents as crud_agents
 from curie_api.crud import deployments as crud_deployments
 from curie_api.crud import versions as crud_versions
-from curie_api.schemas.versions import BundleOut
+from curie_api.schemas.versions import BundleEdits, BundleOut, VersionOut
 
 from .. import approver_tickets, bundles, deploy
 from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep, StoreDep
 from ..models import AgentVersion
+from ..wirebody import read_bounded_body
 
 # Chunk size for the bounded read below; arbitrary, just small enough that a
 # rejected oversized upload never holds more than one chunk's worth of the
@@ -100,6 +107,20 @@ async def _read_bounded_upload(file: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+async def _validate_or_refuse(data: bytes) -> tuple[str, str]:
+    """Validate an archive, answering 400 or 422 when it is not a valid bundle."""
+
+    try:
+        return await run_in_threadpool(deploy.validate_archive, data)
+    except bundles.UnsupportedArchive as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    except deploy.BundleInvalid as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            {"detail": "bundle failed validation", "errors": exc.errors},
+        ) from exc
+
+
 @router.put("", response_model=BundleOut, status_code=status.HTTP_201_CREATED)
 async def upload_bundle(
     agent_id: uuid.UUID,
@@ -120,15 +141,7 @@ async def upload_bundle(
             "bundle already stored for this version (bundles are immutable)",
         )
 
-    try:
-        extension, content_type = await run_in_threadpool(deploy.validate_archive, data)
-    except bundles.UnsupportedArchive as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
-    except deploy.BundleInvalid as exc:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            {"detail": "bundle failed validation", "errors": exc.errors},
-        ) from exc
+    extension, content_type = await _validate_or_refuse(data)
 
     agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
     if agent is None:  # pragma: no cover -- the version lookup above proves it
@@ -168,6 +181,99 @@ async def upload_bundle(
     return await deploy.store_bundle(
         store, session, agent_id, version, data, extension, content_type
     )
+
+
+class _BoundedEditRoute(APIRoute):
+    """Bounds the edit body at the upload cap before it is buffered or parsed."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def bounded(request: Request) -> Response:
+            # Starlette's cached Request forwards these bytes to the body parser.
+            request._body = await read_bounded_body(
+                request, get_settings().bundle_upload_max_bytes, subject="bundle edit"
+            )
+            return await handler(request)
+
+        return bounded
+
+
+async def create_version_from_edits(
+    agent_id: uuid.UUID,
+    version_id: uuid.UUID,
+    edits: BundleEdits,
+    session: SessionDep,
+    store: StoreDep,
+    tenant_id: CallerTenantDep,
+) -> VersionOut:
+    """Create a version from this one with some of its skill docs replaced.
+
+    Every other file is carried over byte for byte. This version must be the one
+    deployed in the edit's environment, and the result must pass upload validation;
+    otherwise nothing is created. The caller deploys the new version like any other,
+    naming this one as the expected version so that the answer still holds then.
+    """
+
+    base = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
+    if base.bundle_ref is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND, "no bundle stored for this version"
+        )
+    deployed = await crud_deployments.get_deployed_version_id(
+        session, agent_id, edits.environment
+    )
+    # An agent that runs nothing has no newer version to lose.
+    if deployed not in (None, version_id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"version {base.version_label!r} is no longer the deployed version in "
+            f"{edits.environment}; apply the edit to the deployed one",
+        )
+    settings = get_settings()
+    apply = functools.partial(
+        bundles.apply_skill_edits,
+        max_uncompressed_bytes=settings.bundle_max_uncompressed_bytes,
+        max_compression_ratio=settings.bundle_max_compression_ratio,
+        max_members=settings.bundle_max_members,
+    )
+    try:
+        data = await run_in_threadpool(apply, await store.get(base.bundle_ref), edits.files)
+    except bundles.BundleEditRefused as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    except bundles.UnsupportedArchive as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
+    if len(data) > settings.bundle_upload_max_bytes:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            "the edited bundle exceeds the maximum size",
+        )
+    extension, content_type = await _validate_or_refuse(data)
+
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
+    if agent is None:  # pragma: no cover -- the version lookup above proves it
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
+    version = await deploy.create_bundled_version(
+        store,
+        session,
+        agent,
+        data,
+        extension,
+        content_type,
+        version_label=edits.version_label,
+        created_by=edits.created_by,
+    )
+    return VersionOut.model_validate(version)
+
+
+router.add_api_route(
+    "/edits",
+    create_version_from_edits,
+    methods=["POST"],
+    response_model=VersionOut,
+    status_code=status.HTTP_201_CREATED,
+    route_class_override=_BoundedEditRoute,
+)
 
 
 @router.get("")

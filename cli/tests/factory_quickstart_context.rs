@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use curie::exit::{classify, ExitClass};
 use curie::factory_quickstart::{
-    describe, quickstart_plan, PlanInput, ReleaseRead, DEFAULT_AGENT, DEFAULT_BUDGET_USD,
+    describe, quickstart_budget, quickstart_plan, PlanInput, ReleaseRead, DEFAULT_AGENT,
     DEFAULT_DEADLINE_SECONDS, DEFAULT_KIND_NAME, DEFAULT_MODEL, DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 
@@ -38,8 +38,9 @@ fn plan_input() -> PlanInput {
         model: DEFAULT_MODEL.into(),
         org: None,
         execution_deadline_seconds: DEFAULT_DEADLINE_SECONDS,
-        budget_usd: DEFAULT_BUDGET_USD,
+        budget_usd: quickstart_budget(None, DEFAULT_MODEL),
         output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+        limit_flags: Vec::new(),
         chart: "charts/curie".into(),
         credential_in_env: false,
         release_has_real_model: false,

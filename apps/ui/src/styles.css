@@ -71,6 +71,22 @@ textarea {
   .app-main {
     padding: 20px 16px !important;
   }
+  /* Author and Route stay in the approval's own dialog. */
+  .approvals-table > * {
+    grid-template-columns: minmax(0, 1fr) 92px 64px !important;
+  }
+  .approvals-table > * > :nth-child(2),
+  .approvals-table > * > :nth-child(3) {
+    display: none;
+  }
+  /* The PROD and DEV pills name the environment; its column goes, and Created by. */
+  .versions-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) minmax(0, 1.1fr) auto !important;
+  }
+  .versions-grid > :nth-child(2),
+  .versions-grid > :nth-child(5) {
+    display: none;
+  }
   .coworker-desktop-table {
     display: none;
   }

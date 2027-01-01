@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from curie_internal import sandbox_token
+from curie_internal.factory_cause import stop_cause
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, phase_view
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from fastapi.responses import JSONResponse
@@ -267,7 +268,11 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
                 request.status,
                 request.terminal_cause,
             ),
-            cause_text=(cause_text(terminal) if terminal and terminal != "completed" else None),
+            cause_text=(
+                cause_text(str(stop_cause(terminal, row.detail)))
+                if terminal and terminal != "completed"
+                else None
+            ),
         )
     )
     return Response(

@@ -21,6 +21,7 @@ from claude_agent_sdk import (
     TextBlock,
 )
 from curie_runner import RunTracer, SideEffectClassifier
+from curie_runner.approval import ApprovalGate
 from curie_runner.session import SessionRunner
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
@@ -126,6 +127,7 @@ def _runner(
     tracer: RunTracer | None = None,
     *,
     ceiling: int = 0,
+    gate: ApprovalGate | None = None,
 ) -> SessionRunner:
     return SessionRunner(
         max_usd_per_day=None,
@@ -135,6 +137,7 @@ def _runner(
         tracer=tracer or RunTracer(None),
         classifier=SideEffectClassifier(),
         trace_name="t",
+        approval_gate=gate,
     )
 
 
@@ -177,6 +180,53 @@ def test_result_while_a_background_task_is_live_waits_for_the_next_result() -> N
     assert finals[0].text == "reply B"
     assert finals[0].status is SessionStatus.DONE
     assert len(session.queries) == 1
+
+
+def test_a_turn_ends_for_the_cost_only_after_its_background_work() -> None:
+    """Usage after the first result would be lost unseen if that result ended the turn."""
+
+    session = _ScriptedBackgroundSession(
+        [
+            _reply("reply A"),
+            _backgrounded("b1"),
+            _result("reply A"),
+            _notification("b1"),
+            _tasks_changed([]),
+            _reply("reply B"),
+            _result("reply B"),
+        ]
+    )
+    calls: list[str] = []
+
+    class Sink:
+        async def begin(self) -> None:
+            calls.append("begin")
+
+        def observe(self, message: Any) -> None: ...
+
+        async def report(self, message: Any, primary_model: str | None) -> None:
+            calls.append(f"report {message.result}")
+
+        async def end(self) -> None:
+            calls.append("end")
+
+        async def report_unfinished(self, primary_model: str | None) -> None: ...
+
+        def absorb(self, message: Any) -> None: ...
+
+    runner = _runner(session)
+    runner._usage_reporter = Sink()
+
+    async def go() -> None:
+        await runner.start()
+        try:
+            with anyio.fail_after(5):
+                await _finals(runner, "go")
+        finally:
+            await runner.close()
+
+    anyio.run(go)
+    assert calls == ["begin", "report reply A", "report reply B", "end"]
 
 
 def test_turn_without_background_tasks_is_unchanged() -> None:
@@ -254,6 +304,30 @@ def test_output_ceiling_with_a_live_background_task_interrupts() -> None:
     finals = anyio.run(go)
     assert len(finals) == 1
     assert finals[0].status is SessionStatus.CLASSIFIED_FAILURE
+    assert session.interrupts == 1
+
+
+def test_posted_questions_survive_the_ceiling_while_a_background_task_is_live() -> None:
+    gate = ApprovalGate(required=frozenset())
+
+    class _Asking(_ScriptedBackgroundSession):
+        async def query(self, text: str) -> None:
+            await super().query(text)
+            gate.questions_posted = True
+
+    session = _Asking([_backgrounded("b1"), _result("asked", usage={"output_tokens": 50})])
+    runner = _runner(session, ceiling=1, gate=gate)
+
+    async def go() -> list[Final]:
+        await runner.start()
+        try:
+            with anyio.fail_after(5):
+                return await _finals(runner, "go")
+        finally:
+            await runner.close()
+
+    (final,) = anyio.run(go)
+    assert final.status is SessionStatus.DONE
     assert session.interrupts == 1
 
 

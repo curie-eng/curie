@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { errorText, observabilityErrorText } from "../lib/errors";
 import {
   listTraces,
   getMetricsSummary,
@@ -38,8 +39,8 @@ const EMPTY_DEPLOYMENTS: DeploymentOut[] = [];
 // Distinguish initial load (`loading`, when no cached data is present yet) from
 // background refreshes (`refreshing`, when cached data is already shown) so
 // stale refetches do not tear down mounted views with a "Loading…" flash.
-// Errors keep the exact `String(e)` stringification the old catch handlers
-// used, and data defaults to null (never undefined).
+// Errors become text for people (never "ApiError: ..."), and data defaults to
+// null (never undefined). An observability read passes its own `describe`.
 function queryLoadingState(
   gate: boolean,
   query: { data: unknown; isPending: boolean; isFetching: boolean },
@@ -54,13 +55,14 @@ function queryLoadingState(
 function asyncFrom<T>(
   gate: boolean,
   query: { data: T | undefined; error: unknown; isPending: boolean; isFetching: boolean },
+  describe: (e: unknown) => string = errorText,
 ): Async<T> {
   const { loading, refreshing } = queryLoadingState(gate, query);
   return {
     data: query.data ?? null,
     loading,
     refreshing,
-    error: query.error ? String(query.error) : null,
+    error: query.error ? describe(query.error) : null,
   };
 }
 
@@ -72,7 +74,7 @@ export function useTraces(enabled: boolean, agentId?: string | null): Async<RawT
     enabled,
     queryFn: () => listTraces(20, agentId ?? undefined),
   });
-  return asyncFrom(enabled, query);
+  return asyncFrom(enabled, query, (e) => observabilityErrorText(e, "run history"));
 }
 
 // Fetch the metrics summary (scalar stat row) for the filter.
@@ -116,7 +118,7 @@ export function useEvalMatrix(suite: string, versions = 5): Async<EvalMatrix> {
     enabled: gate,
     queryFn: () => getEvalMatrix(suite, versions),
   });
-  return asyncFrom(gate, query);
+  return asyncFrom(gate, query, (e) => observabilityErrorText(e, "eval results"));
 }
 
 // Fetch the per-agent cost report (total + daily points).
@@ -126,7 +128,7 @@ export function useCost(agentId: string | null, range: { start?: string; end?: s
     enabled: !!agentId,
     queryFn: () => getCost(agentId!, range),
   });
-  return { ...asyncFrom(!!agentId, query), refetch: query.refetch };
+  return { ...asyncFrom(!!agentId, query, (e) => observabilityErrorText(e, "cost history")), refetch: query.refetch };
 }
 
 // ---- FX2: agent detail — versions + active version + bundle files ----
@@ -185,7 +187,7 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
     activeVersionId,
     loading,
     refreshing,
-    error: query.error ? String(query.error) : null,
+    error: query.error ? errorText(query.error) : null,
     reload: () => {
       void query.refetch();
     },
@@ -224,7 +226,7 @@ export function useVersionFiles(agentId: string | null, versionId: string | null
     files: query.data?.files ?? null,
     loading,
     refreshing,
-    error: query.error ? String(query.error) : null,
+    error: query.error ? errorText(query.error) : null,
     noBundle: query.data?.noBundle ?? false,
   };
 }

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { C } from "../../tokens";
+import { parseInstant } from "../../lib/time";
 import { Button, Card, Chip, CliHint, Notice, SectionTitle } from "../../primitives";
 import { cliCommand } from "../../primitives/cliCommand";
 import { useAgents } from "../../api/hooks";
@@ -59,8 +60,8 @@ export function pullRequestNumberOf(sourceUrl: string | null): string | null {
 // `2026-11-18T10:31:07Z` -> `on 2026-11-18 10:31 UTC`, so the text never depends
 // on the viewer's clock or time zone.
 export function utcWhen(iso: string | null): string {
-  const t = iso ? new Date(iso) : null;
-  if (!t || Number.isNaN(t.getTime())) return "at an unknown time";
+  const t = parseInstant(iso);
+  if (!t) return "at an unknown time";
   return `on ${t.toISOString().slice(0, 16).replace("T", " ")} UTC`;
 }
 

@@ -40,6 +40,7 @@ export type VersionOut = Schemas["VersionOut"];
 export type VersionCreate = Schemas["VersionCreate"];
 
 export type BundleOut = Schemas["BundleOut"];
+export type BundleEdits = Schemas["BundleEdits"];
 
 // One issue from the frozen plugin_format validator, surfaced on a 422.
 export interface BundleIssue {
@@ -223,7 +224,31 @@ export async function uploadBundle(
     method: "PUT",
     body: form,
   }, identity);
-  if (resp.ok) return (await resp.json()) as BundleOut;
+  return bundleJsonOrThrow<BundleOut>(resp);
+}
+
+/**
+ * Create a version from a deployed one by replacing some of its SKILL.md files.
+ * Send only the edited files: the server carries every other file of the base
+ * version over unchanged. Validator issues throw as in uploadBundle; a base that
+ * is no longer deployed is an ApiError with status 409.
+ */
+export async function createVersionFromEdits(
+  agentId: string,
+  baseVersionId: string,
+  edits: BundleEdits,
+  identity?: string | null,
+): Promise<VersionOut> {
+  const resp = await request(`/agents/${agentId}/versions/${baseVersionId}/bundle/edits`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(edits),
+  }, identity);
+  return bundleJsonOrThrow<VersionOut>(resp);
+}
+
+async function bundleJsonOrThrow<T>(resp: Response): Promise<T> {
+  if (resp.ok) return (await resp.json()) as T;
   const body = await resp.json().catch(() => null);
   const issues = extractIssues(body);
   if (resp.status === 422 && issues) throw new BundleValidationError(issues);
@@ -694,6 +719,22 @@ export async function getCost(agentId: string, range: { start?: string; end?: st
 export async function getBudget(agentId: string): Promise<BudgetConfig> {
   const resp = await request(`/agents/${agentId}/budget`);
   return jsonOrThrow<BudgetConfig>(resp);
+}
+
+// Save only the limits that changed, so two people who each change one do not undo
+// each other. Null is the platform default. An API from before PATCH answers 405
+// and gets the whole budget, read again just before.
+export async function changeBudget(agentId: string, before: BudgetConfig, after: BudgetConfig): Promise<BudgetConfig> {
+  const changed = Object.fromEntries(
+    Object.entries(after).filter(([name, value]) => value !== (before[name as keyof BudgetConfig] ?? null)),
+  );
+  const resp = await request(`/agents/${agentId}/budget`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changed),
+  });
+  if (resp.status !== 405) return jsonOrThrow<BudgetConfig>(resp);
+  return putBudget(agentId, { ...(await getBudget(agentId)), ...changed });
 }
 
 // PUT the budget. A non-positive value 422s server-side (Field(gt=0)); the

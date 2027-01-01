@@ -17,6 +17,7 @@ from apps.api.tests.test_factory_slack_runtime import (
     HEAD,
     REPO,
     SteeringStack,
+    _end_on_budget,
     _rows,
     steering,  # noqa: F401
 )
@@ -223,3 +224,37 @@ def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
         f"https://github.com/{REPO}/issues/{ticket['number']}"
     )
     assert all(marker not in c.haystack for c in stack.slack.calls)
+
+
+def test_a_public_budget_stop_asks_for_the_rest_on_the_open_pull_request(
+    steering: SteeringStack,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack = steering
+    enabled = configure_public(stack, monkeypatch, CHANNEL)
+    assert enabled.is_success, enabled.text
+    request, item = label_run(stack, "private source text")
+    epoch = stack.start(request)
+    stack.report(request, "implement", "private source text")
+    pr = next(_PULLS)
+    _, branch = stack.own_pull_request(item, pr)
+    stack.github.open_pull(pr, branch)
+    stack.github.public_repository = True
+    _end_on_budget(stack, request, epoch, "USD budget exceeded (max_usd_per_run=6.5)")
+    drain_public(stack)
+
+    (root,) = stack.slack.roots(stack.factory_token)
+    (stop,) = [
+        c.text
+        for c in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
+        if "It stopped" in c.text
+    ]
+    assert stop == (
+        "This run needs your help to continue.\n"
+        "It stopped while writing the change. "
+        "It reached the cost limit for one run before it finished.\n"
+        "Please ask an administrator to raise the limit, then ask for the rest in a comment on "
+        f"the pull request:\nhttps://github.com/{REPO}/pull/{pr}"
+    )
+    # Which limit it was is public; its amount is not.
+    assert all("6.5" not in c.haystack for c in stack.slack.calls)

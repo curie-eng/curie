@@ -3,8 +3,9 @@ import { useQuery } from "@tanstack/react-query";
 import { useWired } from "../../state/wired";
 import { listWorkItems, type AgentOut, type WorkItemOutcome } from "../../api/client";
 import { REFETCH_MS } from "./factoryParts";
+import { instantMs } from "../../lib/time";
 
-const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
+const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => instantMs(b.updated_at) - instantMs(a.updated_at);
 
 // Which agent a factory page shows: the agent of the newest work item, else the
 // first by name, fixed once the unfiltered list first settles so a later refresh

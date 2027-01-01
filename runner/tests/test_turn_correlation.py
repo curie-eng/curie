@@ -6,12 +6,14 @@ request is sent.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import anyio
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 from curie_internal.turn_correlation import TURN_ID_HEADER
+from curie_runner.budget import ModelCallUsage
 from curie_runner.mcp_header_channel import HostedHeaderRelay
 from curie_runner.turn_correlation import TurnCorrelation
 from mcp.shared.message import SessionMessage
@@ -33,6 +35,44 @@ def _request(method: str, request_id: int) -> SessionMessage:
     elif method == "tools/call":
         body["params"] = {"name": "lookup", "arguments": {}}
     return SessionMessage(JSONRPCRequest.model_validate(body))
+
+
+def test_a_turn_without_a_result_keeps_the_final_counts_of_each_call() -> None:
+    holder = TurnCorrelation()
+    holder.open({TURN_ID_HEADER: _FIRST})
+    for usage in ({"input_tokens": 9, "output_tokens": 1}, {"output_tokens": 300}, {}):
+        holder.observe(ModelCallUsage("msg_1", "model-PLACEHOLDER", usage, subagent=False))
+    holder.close()
+    assert holder.take_usage() == {
+        "input_tokens": 9,
+        "cached_input_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 300,
+        "model_id": "model-PLACEHOLDER",
+    }
+
+
+def test_an_abandoned_turns_counts_are_not_charged_to_the_next_turn() -> None:
+    def result(output: int) -> SimpleNamespace:
+        return SimpleNamespace(model_usage={"model-PLACEHOLDER": {"outputTokens": output}})
+
+    async def go() -> list[int]:
+        holder = TurnCorrelation()
+        holder.open({TURN_ID_HEADER: _FIRST})
+        holder.observe(
+            ModelCallUsage("msg_1", "model-PLACEHOLDER", {"output_tokens": 1200}, subagent=False)
+        )
+        holder.close()
+        first = holder.take_usage()
+        holder.open({TURN_ID_HEADER: _SECOND})
+        holder.absorb(result(1200))
+        await holder.report(result(1400), "model-PLACEHOLDER")
+        holder.close()
+        second = holder.take_usage()
+        assert first is not None and second is not None
+        return [first["output_tokens"], second["output_tokens"]]
+
+    assert anyio.run(go) == [1200, 200]
 
 
 def test_hosted_connector_calls_carry_the_open_turn_id() -> None:

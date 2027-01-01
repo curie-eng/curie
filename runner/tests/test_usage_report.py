@@ -137,6 +137,8 @@ class _Recorder:
     def __init__(self, statuses: list[int] | None = None) -> None:
         self.statuses = list(statuses or [])
         self.received: list[tuple[dict[str, Any], str | None]] = []
+        # The posts that only open or close a turn, kept apart from its usage.
+        self.turns: list[str] = []
 
     def app(self) -> web.Application:
         from aiohttp import web
@@ -144,7 +146,12 @@ class _Recorder:
 
         async def usage(request: web.Request) -> web.Response:
             from aiohttp import web
-            self.received.append((await request.json(), request.headers.get("X-API-Key")))
+            body = await request.json()
+            if body["turn_id"].startswith(("open:", "closed:")):
+                assert body["models"] == []
+                self.turns.append(body["turn_id"])
+                return web.json_response({"recorded": True}, status=201)
+            self.received.append((body, request.headers.get("X-API-Key")))
             status = self.statuses.pop(0) if self.statuses else 201
             return web.json_response({"recorded": status == 201}, status=status)
 
@@ -230,6 +237,10 @@ def test_the_report_is_awaited_before_the_final_event_is_yielded() -> None:
     class _Reporter:
         async def report(self, got: Any, primary_model: str | None) -> None:
             calls.append((got, primary_model, len(lines)))
+
+        async def begin(self) -> None: ...
+
+        async def end(self) -> None: ...
 
         async def report_unfinished(self, primary_model: str | None) -> None: ...
 
@@ -703,6 +714,10 @@ def test_the_session_runner_observes_every_assistant_message_before_the_report()
 
         async def report(self, got: Any, primary_model: str | None) -> None:
             calls.append(("report", got))
+
+        async def begin(self) -> None: ...
+
+        async def end(self) -> None: ...
 
         async def report_unfinished(self, primary_model: str | None) -> None: ...
 
@@ -1351,6 +1366,46 @@ async def _abandon_at_tool_line(runner: SessionRunner, text: str) -> None:
                     break
 
 
+@pytest.mark.parametrize("finished", [False, True])
+def test_a_calls_final_counts_replace_its_opening_ones(finished: bool) -> None:
+    """Both roles on one model: only the final counts tell their shares apart."""
+
+    from aiohttp.test_utils import TestServer
+    from curie_runner.budget import ModelCallUsage
+    from curie_runner.usage_report import UsageReporter
+    recorder = _Recorder()
+
+    async def go() -> None:
+        async with TestServer(recorder.app()) as server:
+            reporter = UsageReporter(str(server.make_url(USAGE_PATH_EXAMPLE)), TOKEN)
+            for message_id, parent, final in (("m1", None, 20), ("r1", "toolu_example", 500)):
+                opening = _assistant(
+                    SHARED, _sdk_usage(100, 1), parent=parent, message_id=message_id
+                )
+                reporter.observe(opening)
+                reporter.observe(
+                    ModelCallUsage(
+                        message_id=message_id,
+                        model=SHARED,
+                        usage=_sdk_usage(100, final),
+                        subagent=parent is not None,
+                    )
+                )
+                reporter.observe(opening)
+            if finished:
+                await reporter.report(
+                    _result(model_usage={SHARED: _model_usage(200, 520)}, uuid="t"), SHARED
+                )
+            else:
+                await reporter.report_unfinished(SHARED)
+
+    anyio.run(go)
+    (body, _key), = recorder.received
+    models = _by_role_model(body)
+    assert _wire_of(models[("implementer", SHARED)]) == _wire(100, 20)
+    assert _wire_of(models[("reviewer", SHARED)]) == _wire(100, 500)
+
+
 def test_report_unfinished_posts_observed_counts_once_per_role_and_model() -> None:
     from aiohttp.test_utils import TestServer
     from curie_runner.usage_report import UsageReporter
@@ -1477,8 +1532,68 @@ def test_a_turn_that_reaches_its_result_posts_no_unfinished_body() -> None:
 
     anyio.run(go)
     assert [body["turn_id"] for body, _ in recorder.received] == ["turn-finished"]
+    opened, closed = recorder.turns
+    assert opened.startswith("open:")
+    assert closed == opened.replace("open:", "closed:")
     models = _by_role_model(recorder.received[0][0])
     assert _wire_of(models[("implementer", PRIMARY)]) == _wire(100, 20)
+
+
+def test_a_turn_stays_open_until_its_usage_is_accepted() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
+    recorder = _Recorder([503, 503])
+
+    async def go() -> None:
+        async with TestServer(recorder.app()) as server:
+            reporter = UsageReporter(str(server.make_url(USAGE_PATH_EXAMPLE)), TOKEN)
+            await reporter.begin()
+            await reporter.report(_result(model_usage=TWO_MODELS, uuid="lost"), PRIMARY)
+            await reporter.end()
+            assert [turn.partition(":")[0] for turn in recorder.turns] == ["open"]
+
+            # The next turn replays the lost body, so both turns are complete.
+            await reporter.begin()
+            await reporter.report(_result(uuid="next"), PRIMARY)
+            await reporter.end()
+
+    anyio.run(go)
+    first, second, *closed = recorder.turns
+    assert closed == [turn.replace("open:", "closed:") for turn in (first, second)]
+
+
+def test_a_turn_with_no_model_call_is_closed_too() -> None:
+    from aiohttp.test_utils import TestServer
+    from curie_runner.usage_report import UsageReporter
+    recorder = _Recorder()
+
+    async def go() -> None:
+        async with TestServer(recorder.app()) as server:
+            reporter = UsageReporter(str(server.make_url(USAGE_PATH_EXAMPLE)), TOKEN)
+            await reporter.begin()
+            await reporter.report_unfinished(PRIMARY)
+
+    anyio.run(go)
+    assert recorder.received == []
+    assert [turn.partition(":")[0] for turn in recorder.turns] == ["open", "closed"]
+
+
+def test_an_api_that_does_not_answer_delays_a_turn_only_briefly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_runner import usage_report
+    monkeypatch.setattr(usage_report, "_BEGIN_SECONDS", 0.05)
+    monkeypatch.setattr(usage_report, "_END_SECONDS", 0.05)
+
+    async def go() -> None:
+        async with await anyio.create_tcp_listener(local_host="127.0.0.1") as silent:
+            port = silent.extra(anyio.abc.SocketAttribute.local_port)
+            with anyio.fail_after(5):
+                reporter = usage_report.UsageReporter(f"http://127.0.0.1:{port}/", TOKEN)
+                await reporter.begin()
+                await reporter.end()
+
+    anyio.run(go)
 
 
 def test_a_hung_unfinished_report_is_bounded_and_the_next_turn_starts(
@@ -1492,6 +1607,10 @@ def test_a_hung_unfinished_report_is_bounded_and_the_next_turn_starts(
         def observe(self, message: Any) -> None: ...
 
         async def report(self, got: Any, primary_model: str | None) -> None: ...
+
+        async def begin(self) -> None: ...
+
+        async def end(self) -> None: ...
 
         async def report_unfinished(self, primary_model: str | None) -> None:
             unfinished_calls.append(primary_model)

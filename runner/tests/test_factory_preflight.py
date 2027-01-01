@@ -265,6 +265,9 @@ async def _booted(
 
     async def record_usage(request: web.Request) -> web.Response:
         body = await request.json()
+        if body["turn_id"].startswith(("open:", "closed:")):
+            # Opens or closes the turn and carries no usage.
+            return web.json_response({"recorded": True}, status=201)
         result.usage.append((body, request.headers.get("X-API-Key")))
         result.events.append("usage_posted")
         return web.json_response({"recorded": True}, status=201)

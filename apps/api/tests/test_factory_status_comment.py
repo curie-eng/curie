@@ -1613,15 +1613,15 @@ def test_an_expired_run_shows_needs_human_status(admitted: Any) -> None:  # noqa
         (
             9916,
             "output token budget exceeded (max_output_tokens_per_run=64000)",
-            "max_output_tokens_per_run",
-            "64000",
+            "output tokens per run",
+            "64,000",
             "curie cluster budget <agent> --output-tokens <tokens>",
         ),
         (
             9917,
-            "USD budget exceeded (max_usd_per_day=6.5)",
-            "max_usd_per_day",
-            "6.5",
+            "USD budget exceeded (max_usd_per_run=6.5)",
+            "cost limit",
+            "$6.50 per run",
             "curie cluster budget <agent> --limit <usd>",
         ),
         (9923, "run failed", None, None, None),
@@ -1663,7 +1663,7 @@ def test_budget_failure_comment_identifies_the_limit_or_admits_it_is_unknown(
         visible = body.split("<details>", 1)[0]
         assert f"`{remedy}`" in visible
         assert body.count(f"`{remedy}`") == 1
-        other_remedy = "--limit" if field == "max_output_tokens_per_run" else "--output-tokens"
+        other_remedy = "--limit" if field == "output tokens per run" else "--output-tokens"
         assert other_remedy not in body
     assert f"Details: {detail}" in body
     assert "Provider message" not in body

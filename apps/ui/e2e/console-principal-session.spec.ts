@@ -81,14 +81,14 @@ test.describe("principal_session", () => {
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
   });
 
-  test("an operator session does not gain principal chrome", async ({ page }) => {
+  test("an operator session shows its subject and no principal chrome", async ({ page }) => {
     await stubConsole(page, { session: "operator", oidc: false });
     await page.goto("/?api=1");
     await expect(page.getByRole("navigation")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Welcome to Curie" })).toBeVisible();
     await expect(page.getByTestId("console-principal")).toHaveCount(0);
     await expect(page.getByTestId("console-principal-notice")).toHaveCount(0);
-    await expect(page.getByTestId("console-sign-out")).toHaveCount(0);
+    await expect(page.getByTestId("console-operator")).toHaveText("operator@example.com");
     await expect(page.getByTestId("console-login")).toHaveCount(0);
   });
 
@@ -117,13 +117,17 @@ test.describe("principal_session", () => {
     await expect(page.getByTestId("console-oidc-sign-in")).toHaveCount(0);
   });
 
-  test("sign-out returns to the login screen", async ({ page }) => {
-    await stubConsole(page, { session: "principal", oidc: false });
-    await page.goto("/?api=1");
-    await page.getByTestId("console-sign-out").click();
-    await expect(page.getByTestId("console-login")).toBeVisible();
-    await expect(page.getByTestId("console-principal")).toHaveCount(0);
-  });
+  for (const session of ["principal", "operator"] as const) {
+    test(`sign-out ends a ${session} session and returns to the login screen`, async ({ page }) => {
+      await stubConsole(page, { session, oidc: false });
+      await page.goto("/?api=1");
+      const logout = page.waitForRequest((r) => r.url().endsWith("/api/console/logout") && r.method() === "POST");
+      await page.getByTestId("console-sign-out").click();
+      await logout;
+      await expect(page.getByTestId("console-login")).toBeVisible();
+      await expect(page.getByTestId(`console-${session}`)).toHaveCount(0);
+    });
+  }
 
   test("only /settings/claude-plan opens settings", async ({ page }) => {
     await stubConsole(page, { session: "principal", oidc: false });

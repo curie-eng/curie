@@ -1,4 +1,4 @@
-"""#4939: the runner enforces the factory agent's 250000 output-token allowance.
+"""#4939: the runner enforces the factory agent's 500000 output-token allowance.
 
 CURIE_BUDGET is built the way the worker writes it: ``BindingResolver.budget_for``
 (apps/worker/src/curie_worker/binding.py) returns an ``aci_protocol.Budget``,
@@ -31,13 +31,13 @@ def _tracker(max_output_tokens_per_run: int) -> BudgetTracker:
     return BudgetTracker(ceiling=config.ceiling)
 
 
-def test_factory_budget_allows_up_to_250000_output_tokens() -> None:
-    tracker = _tracker(250000)
-    tracker.set_total({"output_tokens": 249999})
+def test_factory_budget_allows_up_to_500000_output_tokens() -> None:
+    tracker = _tracker(500000)
+    tracker.set_total({"output_tokens": 499999})
     assert not tracker.exceeded
-    tracker.set_total({"output_tokens": 250000})
+    tracker.set_total({"output_tokens": 500000})
     assert not tracker.exceeded
-    tracker.set_total({"output_tokens": 250001})
+    tracker.set_total({"output_tokens": 500001})
     assert tracker.exceeded
 
 

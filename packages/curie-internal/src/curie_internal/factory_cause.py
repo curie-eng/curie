@@ -6,6 +6,7 @@ The API status comment and the worker Slack progress lane both import
 
 from __future__ import annotations
 
+from .budget_stop import budget_stop
 from .factory_draft import REVIEW_NOT_APPROVED
 
 PERSONAL_RESUME_RUNTIME_LIVE = "Curie is still stopping the previous run. Try again shortly."
@@ -14,6 +15,14 @@ PERSONAL_RESUME_STEPS = (
     "To resume, the owner can remove and reapply the issue's trigger label, or mention the app "
     "in the run's Slack thread if the run has an open pull request."
 )
+
+# What ``stop_cause`` narrows ``budget_exceeded`` to. They only select a sentence:
+# the recorded cause, and every comparison with it, stays ``budget_exceeded``.
+COST_LIMIT_REACHED = "budget_exceeded:cost"
+OUTPUT_TOKEN_LIMIT_REACHED = "budget_exceeded:output_tokens"
+# True with and without a pull request: the label starts the run over, or continues
+# an open pull request (ADR 0208).
+_LABEL_AGAIN = "then remove the factory label and add it again."
 
 # The operator-facing sentence for each terminus cause (#3073). The raw code
 # still appears on the comment, but never as its headline.
@@ -42,7 +51,18 @@ _CAUSE_TEXT = {
         "the model provider could not be reached. Please check the runner's network path "
         "to the model endpoint, then retry."
     ),
-    "budget_exceeded": "the run reached a budget limit before it finished.",
+    "budget_exceeded": (
+        "the run reached a budget limit before it finished. Please raise the agent's budget, "
+        f"{_LABEL_AGAIN}"
+    ),
+    COST_LIMIT_REACHED: (
+        "the run reached its cost limit before it finished. Please raise the limit with "
+        f"curie cluster budget <agent> --limit <usd>, {_LABEL_AGAIN}"
+    ),
+    OUTPUT_TOKEN_LIMIT_REACHED: (
+        "the run reached its output token limit before it finished. Please raise the limit with "
+        f"curie cluster budget <agent> --output-tokens <tokens>, {_LABEL_AGAIN}"
+    ),
     "runner_timeout": "the run took longer than its time limit.",
     "sandbox_terminated": (
         "the sandbox terminated before the run finished. Please check the Kubernetes "
@@ -199,6 +219,21 @@ _CAUSE_TEXT = {
 }
 
 
+def stop_cause(cause: str | None, detail: str | None) -> str | None:
+    """``cause``, narrowed to the limit ``detail`` names when a budget ended the run.
+
+    Only for choosing a sentence below. Never store it or compare it with a
+    recorded cause.
+    """
+
+    if cause != "budget_exceeded":
+        return cause
+    stop = budget_stop(detail)
+    if stop is None:
+        return cause
+    return COST_LIMIT_REACHED if stop.limit == "cost" else OUTPUT_TOKEN_LIMIT_REACHED
+
+
 def cause_text(cause: str) -> str:
     """A plain sentence for a terminus cause; unknown codes get a generic one."""
 
@@ -217,7 +252,11 @@ _NOTICE_TEXT = {
     "runner_failed": "An internal error ended the run before it had a result.",
     "runner_timeout": "It reached the time limit before it finished.",
     "execution_deadline": "It reached the time limit before it finished.",
-    "budget_exceeded": "It reached its budget before it finished.",
+    "budget_exceeded": "It reached its budget for one run before it finished.",
+    COST_LIMIT_REACHED: "It reached the cost limit for one run before it finished.",
+    OUTPUT_TOKEN_LIMIT_REACHED: (
+        "It reached the output token limit for one run before it finished."
+    ),
     "ci_failed": "The pull request is open, but some checks still fail after 3 rounds of fixes.",
     "ci_timeout": "The pull request is open, but its checks did not finish in time.",
     "ci_unverified": "The pull request is open, but its checks could not be confirmed.",
@@ -246,11 +285,18 @@ _RESTART = (
     "To restart, please remove the factory label from the ticket and add it back. The run will "
     "start from the beginning"
 )
+_RAISE_AND_LABEL = (
+    "Please ask an administrator to raise the limit, then remove the factory label from the "
+    "ticket and add it back"
+)
 # What to do on the ticket, and what to do on the pull request, without the final
 # punctuation: a link follows when the message may show one.
 NOTICE_TICKET_ASKS = {
     "model_credit_exhausted": _RESTART,
     "model_rate_limited": _RESTART,
+    "budget_exceeded": _RAISE_AND_LABEL,
+    COST_LIMIT_REACHED: _RAISE_AND_LABEL,
+    OUTPUT_TOKEN_LIMIT_REACHED: _RAISE_AND_LABEL,
     "question_rounds_exhausted": (
         "Please add the missing details to the ticket, then add the factory label again"
     ),
@@ -260,7 +306,15 @@ NOTICE_TICKET_ASKS = {
 # them too. Not ``pull_request_not_adopted``: a run with a pull request is never
 # started over.
 RESTART_CAUSES = frozenset({*NOTICE_TICKET_ASKS, "model_usage_limited"})
+_RAISE_AND_COMMENT = (
+    "Please ask an administrator to raise the limit, then ask for the rest in a comment on the "
+    "pull request"
+)
 NOTICE_PULL_REQUEST_ASKS = {
+    # These are also ticket asks: a budget can end a run before or after its pull request.
+    "budget_exceeded": _RAISE_AND_COMMENT,
+    COST_LIMIT_REACHED: _RAISE_AND_COMMENT,
+    OUTPUT_TOKEN_LIMIT_REACHED: _RAISE_AND_COMMENT,
     "ci_failed": "Please take a look at the pull request",
     "ci_timeout": "Please take a look at the pull request",
     "ci_unverified": "Please check them before you merge the pull request",

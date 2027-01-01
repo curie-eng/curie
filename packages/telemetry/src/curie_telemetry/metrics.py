@@ -407,6 +407,7 @@ _HTTP_OPERATIONS = [
     "/agents/{agent_id}/hooks/{name}/runs/{run_id}",
     "/agents/{agent_id}/versions",
     "/agents/{agent_id}/versions/{version_id}/bundle",
+    "/agents/{agent_id}/versions/{version_id}/bundle/edits",
     "/agents/{agent_id}/versions/{version_id}/connectors",
     "/agents/{agent_id}/versions/{version_id}/files",
     "/agents/{agent_id}/work-items/{work_item_id}/decision",

@@ -20,12 +20,13 @@ use crate::factory_intake::{
 use crate::factory_quickstart::instance::{self, Credential, ObjectWrite, Observation};
 use crate::factory_quickstart::{
     agent_settings, bundle_dir, bundle_line, check_credit, check_prerequisites, cluster_agent,
-    confirm_existing_context, credential_line, deployed_release_snapshot, ensure_factory_agent,
-    ensure_k3s_kubeconfig_in_env, forge_egress_line, initial_agent_line, install_plan_lines,
-    keep_surface_plan_line, kept_surface_line, native, read_token, resolve_cluster_provider,
-    run_self, surface_to_keep, unconfirmed_existing_context, validate_agent_flags, ClusterProvider,
-    CredentialDecision, HostClusterEnv, InstallSteps, QuickstartOpts, QuickstartOutput,
-    DEFAULT_AGENT,
+    confirm_existing_context, credential_line, deploy_budget, deploy_output_tokens,
+    deployed_release_snapshot, ensure_factory_agent, ensure_k3s_kubeconfig_in_env,
+    forge_egress_line, initial_agent_line, install_plan_lines, keep_surface_plan_line,
+    kept_limits_line, kept_surface_line, limit_flags, native, quickstart_budget, read_token,
+    resolve_cluster_provider, run_self, surface_to_keep, unconfirmed_existing_context,
+    validate_agent_flags, ClusterProvider, CredentialDecision, HostClusterEnv, InstallSteps,
+    QuickstartOpts, QuickstartOutput, DEFAULT_AGENT, DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use crate::ops::CommonOpts;
 use crate::ui::DryRunPlan;
@@ -72,6 +73,7 @@ struct GitlabPlan {
     deadline_seconds: u32,
     budget_usd: f64,
     output_tokens: u64,
+    limit_flags: Vec<String>,
 }
 
 /// `--app-id`, `--private-key-file` and `--org` configure a GitHub App, which
@@ -165,15 +167,19 @@ fn bundle_path(plan: &GitlabPlan) -> PathBuf {
     }
 }
 
-fn settings(plan: &GitlabPlan) -> Vec<(Vec<String>, &'static str)> {
+fn settings(
+    plan: &GitlabPlan,
+    budget_usd: f64,
+    output_tokens: u64,
+) -> Vec<(Vec<String>, &'static str)> {
     agent_settings(
         &plan.agent,
         &plan.install.context,
         &plan.namespace,
         &plan.release,
         plan.deadline_seconds,
-        plan.budget_usd,
-        plan.output_tokens,
+        budget_usd,
+        output_tokens,
     )
 }
 
@@ -299,9 +305,10 @@ fn describe(plan: &GitlabPlan) -> Vec<String> {
             plan.label.as_deref(),
         ),
     ));
-    for (args, _) in settings(plan) {
+    for (args, _) in settings(plan, plan.budget_usd, plan.output_tokens) {
         lines.push(format!("curie {}", args.join(" ")));
     }
+    lines.extend(kept_limits_line(&plan.limit_flags));
     for args in deploy_argvs(plan, &bundle_path(plan)) {
         lines.push(format!("curie {}", args.join(" ")));
     }
@@ -499,6 +506,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
     }
 
     let release_has_real_model = planned.release_has_real_model;
+    let budget_usd = quickstart_budget(opts.budget_usd, &planned.model);
     let plan = GitlabPlan {
         install: planned.install,
         credential: planned.credential,
@@ -523,8 +531,9 @@ pub(in crate::factory_quickstart) async fn quickstart(
         runner_image,
         deploy_chart: opts.chart_explicit.then(|| opts.chart.clone()),
         deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: opts.budget_usd,
-        output_tokens: opts.output_tokens,
+        budget_usd,
+        output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
+        limit_flags: limit_flags(opts.budget_usd, opts.output_tokens),
     };
     if opts.dry_run {
         let mut lines = describe(&plan);
@@ -542,7 +551,7 @@ async fn execute_gitlab(
     opts: &QuickstartOpts,
     release_has_real_model: bool,
 ) -> Result<QuickstartOutput> {
-    let release_has_real_model = native::run_install(
+    let (release_has_real_model, prompted_model) = native::run_install(
         &plan.install,
         &plan.credential,
         release_has_real_model,
@@ -550,6 +559,9 @@ async fn execute_gitlab(
         &mut plan.observation,
     )
     .await?;
+    if let Some(model) = &prompted_model {
+        plan.budget_usd = quickstart_budget(opts.budget_usd, model);
+    }
     let common = CommonOpts {
         namespace: plan.namespace.clone(),
         release: plan.release.clone(),
@@ -611,8 +623,15 @@ async fn execute_gitlab(
     )
     .await?;
     // A label-less rerun keeps the surface the agent already holds (#4620).
-    let kept = surface_to_keep(&held, "gitlab", &plan.facts.path, plan.label.as_deref());
-    for (args, step) in settings(plan) {
+    let kept = surface_to_keep(
+        &held.agent,
+        "gitlab",
+        &plan.facts.path,
+        plan.label.as_deref(),
+    );
+    let budget_usd = deploy_budget(opts.budget_usd, plan.budget_usd, &held);
+    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    for (args, step) in settings(plan, budget_usd, output_tokens) {
         run_self(&args, step, None, None).await?;
     }
     for (index, args) in deploy_argvs(plan, &dir).into_iter().enumerate() {
@@ -642,8 +661,8 @@ async fn execute_gitlab(
         },
         runner_image: image,
         deadline_seconds: plan.deadline_seconds,
-        budget_usd: plan.budget_usd,
-        output_tokens: plan.output_tokens,
+        budget_usd,
+        output_tokens,
         credit_remaining_usd,
     })
 }

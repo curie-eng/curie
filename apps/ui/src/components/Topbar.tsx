@@ -5,8 +5,9 @@ import { useWired } from "../state/wired";
 import type { Nav } from "../state/types";
 import type { ConsoleSession } from "../api/client";
 
-function principalLabel(session: ConsoleSession): string | null {
-  if (session.kind !== "principal") return null;
+// Who is signed in: a person's name, or the subject a login code was minted for.
+function sessionLabel(session: ConsoleSession): string {
+  if (session.kind !== "principal") return session.subject?.trim() || "operator";
   return session.principal?.display_name?.trim() || session.principal?.email?.trim() || "your account";
 }
 
@@ -36,7 +37,7 @@ export function Topbar() {
   const isProd = state.env === "prod" && !envDev;
   const session = useOptionalConsoleSession();
   const signOut = useConsoleSignOut();
-  const who = session ? principalLabel(session) : null;
+  const who = session ? sessionLabel(session) : null;
 
   const pill = (label: string, active: boolean, activeBg: string, activeColor: string, onClick: () => void) => (
     <button
@@ -81,7 +82,10 @@ export function Topbar() {
       <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 12 }}>
         {who ? (
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <span data-testid="console-principal" style={{ fontSize: 13, color: C.text }}>
+            <span
+              data-testid={session?.kind === "principal" ? "console-principal" : "console-operator"}
+              style={{ fontSize: 13, color: C.text, overflowWrap: "anywhere" }}
+            >
               {who}
             </span>
             <button

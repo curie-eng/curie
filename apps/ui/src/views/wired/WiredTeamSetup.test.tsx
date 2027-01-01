@@ -490,7 +490,7 @@ describe("Co-workers page", () => {
     serve([team()]);
     vi.mocked(getAgents).mockRejectedValue(new Error("Agent service unavailable"));
     renderPage("coworkers");
-    expect(await screen.findByText(/Could not load co-workers: Error: Agent service unavailable/)).toBeInTheDocument();
+    expect(await screen.findByText(/Could not load co-workers: Agent service unavailable/)).toBeInTheDocument();
     expect(screen.queryByTestId("unassigned-coworkers")).toBeNull();
   });
 
@@ -525,7 +525,7 @@ describe("Co-workers page", () => {
     renderPage("coworkers");
     await user.click(await screen.findByRole("button", { name: "Open builder" }));
     await user.click(screen.getByRole("button", { name: "Agent logic" }));
-    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    await user.click(screen.getByRole("button", { name: "View deployed bundle files →" }));
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("files only");
     await user.click(screen.getByRole("button", { name: "Edit skills and deploy new version →" }));
     expect(screen.getByTestId("bundle-editor-stub")).toHaveTextContent("ag-1 bundle");
@@ -613,7 +613,7 @@ describe("Co-workers page", () => {
     expect(screen.queryByTestId("factory-agent-stub")).toBeNull();
     expect(screen.queryByText(/These files describe available roles/)).toBeNull();
     expect(screen.queryByText(/Production view:/)).toBeNull();
-    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    await user.click(screen.getByRole("button", { name: "View deployed bundle files →" }));
     expect(screen.getByTestId("coworker-bundle")).toHaveTextContent("deployed bundle");
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 all files");
     await user.click(screen.getByRole("button", { name: "← Agent logic" }));
@@ -622,6 +622,22 @@ describe("Co-workers page", () => {
     expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Not exposed by the current deployment API");
     await user.click(screen.getByRole("button", { name: /All co-workers/ }));
     expect(screen.getByTestId("team-coworkers")).toBeInTheDocument();
+  });
+
+  it.each([
+    [[{ path: ".mcp.json", content: '{"mcpServers":{"notes":{"command":"python3"}}}' }], "notes →"],
+    [[{ path: ".mcp.json", content: "{" }], "The .mcp.json could not be read"],
+    [[{ path: "evals/cases.json", content: "{}" }], "No .mcp.json in the active bundle"],
+  ])("says what the active bundle declares in .mcp.json", async (files, shown) => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(listVersions).mockResolvedValue([{ id: "v1", version_label: "1.0", created_at: "2026-12-01T00:00:00Z" }] as never);
+    vi.mocked(listDeployments).mockResolvedValue([{ id: "d1", version_id: "v1", status: "active" }] as never);
+    vi.mocked(getVersionFiles).mockResolvedValue({ files } as never);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Agent logic" }));
+    expect(await screen.findByText(shown)).toBeInTheDocument();
   });
 
   it("lists deployed eval suites and opens definitions and cases in the bundle", async () => {
@@ -647,5 +663,20 @@ describe("Co-workers page", () => {
     await user.click(screen.getByRole("button", { name: "← Evals" }));
     await user.click(screen.getByRole("button", { name: "evals/investigation-cases.json →" }));
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 evals/investigation-cases.json");
+  });
+
+  it("names the environment a co-worker is deployed to", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(listVersions).mockResolvedValue([{ id: "v1", version_label: "1.0", created_at: "2026-12-01T00:00:00Z" }] as never);
+    vi.mocked(listDeployments).mockResolvedValue([{ id: "d1", version_id: "v1", environment: "dev", status: "active", deployed_at: "2026-12-02T00:00:00Z" },
+      // prod moved on from this version, but its row stays active.
+      { id: "d2", version_id: "v1", environment: "prod", status: "active", deployed_at: "2026-12-01T00:00:00Z" },
+      { id: "d3", version_id: "v0", environment: "prod", status: "active", deployed_at: "2026-12-03T00:00:00Z" },
+    ] as never);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    expect(await screen.findByText("Deployed 1.0 to dev")).toBeInTheDocument();
+    expect(screen.getByText("Active in dev")).toBeInTheDocument();
   });
 });

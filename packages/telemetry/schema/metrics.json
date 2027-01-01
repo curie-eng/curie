@@ -1454,6 +1454,7 @@
           "/agents/{agent_id}/hooks/{name}/runs/{run_id}",
           "/agents/{agent_id}/versions",
           "/agents/{agent_id}/versions/{version_id}/bundle",
+          "/agents/{agent_id}/versions/{version_id}/bundle/edits",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
           "/agents/{agent_id}/work-items/{work_item_id}/decision",
@@ -1705,7 +1706,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11960
+      "cardinality_bound": 12000
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1787,6 +1788,7 @@
           "/agents/{agent_id}/hooks/{name}/runs/{run_id}",
           "/agents/{agent_id}/versions",
           "/agents/{agent_id}/versions/{version_id}/bundle",
+          "/agents/{agent_id}/versions/{version_id}/bundle/edits",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
           "/agents/{agent_id}/work-items/{work_item_id}/decision",
@@ -2038,7 +2040,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11960
+      "cardinality_bound": 12000
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2120,6 +2122,7 @@
           "/agents/{agent_id}/hooks/{name}/runs/{run_id}",
           "/agents/{agent_id}/versions",
           "/agents/{agent_id}/versions/{version_id}/bundle",
+          "/agents/{agent_id}/versions/{version_id}/bundle/edits",
           "/agents/{agent_id}/versions/{version_id}/connectors",
           "/agents/{agent_id}/versions/{version_id}/files",
           "/agents/{agent_id}/work-items/{work_item_id}/decision",
@@ -2364,7 +2367,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2392
+      "cardinality_bound": 2400
     },
     "curie.background.loop": {
       "type": "counter",

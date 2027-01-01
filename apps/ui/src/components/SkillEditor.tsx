@@ -41,12 +41,14 @@ export function SkillEditor({
   onChange,
   testId = "skill-editor",
   height,
+  readOnly = false,
 }: {
   path: string;
   value: string;
   onChange: (next: string) => void;
   testId?: string;
   height?: number;
+  readOnly?: boolean;
 }) {
   const lineCount = useMemo(() => countLines(value), [value]);
   return (
@@ -83,6 +85,7 @@ export function SkillEditor({
           data-testid={testId}
           value={value}
           onChange={(e) => onChange(e.target.value)}
+          readOnly={readOnly}
           spellCheck={false}
           style={{
             margin: 0,

@@ -25,14 +25,18 @@ from test_factory_usage import (  # noqa: F401 (fixtures)
     _usage,
     priced,
 )
+from test_github_factory_review import _own_pull_request
 
-USD_DETAIL = "USD budget exceeded (max_usd_per_day=50.0)"
+USD_DETAIL = "USD budget exceeded (max_usd_per_run=50.0)"
+# What a runner from before the rename writes.
+OLD_USD_DETAIL = "USD budget exceeded (max_usd_per_day=50.0)"
 USD_HEADLINE = (
-    "Could not complete: the run reached its USD cap (max_usd_per_day=50.0) "
-    "before it finished. To raise the USD cap, run "
-    "`curie cluster budget <agent> --limit <usd>`, then retry."
+    "Could not complete: the run reached its cost limit of $50 per run before it finished."
 )
-USD_REMEDY = "To raise the USD cap, run `curie cluster budget <agent> --limit <usd>`, then retry."
+USD_REMEDY = (
+    "To raise the cost limit, run `curie cluster budget <agent> --limit <usd>`. Then remove the "
+    "factory label and add it again; the new run starts from the beginning."
+)
 
 
 def _recorded_result(body: str) -> str:
@@ -74,7 +78,7 @@ def test_usd_stop_below_cap_names_recorded_spend(priced: Any) -> None:  # noqa: 
     response = _usage(
         client,
         request_id,
-        [_entry(REVIEWER, 830_000, 0), _entry(UNPRICED, 1, 0)],
+        [_entry(REVIEWER, 830_000, 0)],
         turn_id="turn-2",
     )
     assert response.status_code == 201, response.text
@@ -82,18 +86,93 @@ def test_usd_stop_below_cap_names_recorded_spend(priced: Any) -> None:  # noqa: 
     body = _finish_body(client, sink, request_id, epoch)
 
     assert _recorded_result(body).splitlines()[0].strip() == (
-        "Could not complete: the run stopped on the agent SDK's own USD estimate, "
-        "which reached the cap (max_usd_per_day=50.0), while Curie's recorded "
-        "estimate for this run is $1.33. The SDK prices this model above its "
-        "provider price, so raising the cap only delays the stop."
+        f"{USD_HEADLINE} The limit counts the agent SDK's own estimate, which prices the models "
+        "of this run above their provider's price: Curie's recorded estimate for this run is "
+        "$1.33."
     )
-    remedy = "To raise it anyway, run `curie cluster budget <agent> --limit <usd>`, then retry."
-    assert remedy in body.split("<details>", 1)[0]
-    assert body.count(remedy) == 1
+    assert USD_REMEDY in body.split("<details>", 1)[0]
+    assert body.count(USD_REMEDY) == 1
     assert f"Details: {USD_DETAIL}\n" in body
     assert "Failure class: budget-exceeded\n" in body
-    assert "total at least $1.33" in body
+    assert "total $1.33" in body
     assert "Last progress note:" not in body
+
+
+def test_an_incomplete_record_does_not_blame_the_sdk_price(priced: Any) -> None:  # noqa: F811
+    client, github, sink, _book = priced
+    request_id = _admit(client, github, sink, 46990)
+    epoch = _start_running(client, request_id)
+    response = _usage(
+        client, request_id, [_entry(IMPLEMENTER, 1_330_000, 0), _entry(UNPRICED, 1, 0)]
+    )
+    assert response.status_code == 201, response.text
+
+    body = _finish_body(client, sink, request_id, epoch)
+
+    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE
+    assert "SDK" not in body
+    assert "total at least $1.33" in body
+    assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
+
+
+@pytest.mark.parametrize("detail", [USD_DETAIL, OLD_USD_DETAIL])
+def test_the_notice_reads_every_runner_and_never_says_day(detail: str) -> None:
+    body = result_section("budget_exceeded", pr_url=None, detail=detail)
+
+    assert body.splitlines()[0] == f"{USD_HEADLINE} {USD_REMEDY}"
+    assert f"Details: {USD_DETAIL}\n" in body
+    assert "day" not in body
+
+
+@pytest.mark.parametrize(
+    "where",
+    [
+        {"pr_url": "https://github.com/acme-corp/acme-fixture/pull/7", "pr_state": "open"},
+        {
+            "pr_url": None,
+            "feedback_url": "https://github.com/acme-corp/acme-fixture/pull/7#issuecomment-1",
+        },
+    ],
+)
+@pytest.mark.parametrize(
+    "detail", [USD_DETAIL, "output token budget exceeded (max_output_tokens_per_run=64000)", None]
+)
+def test_an_open_pull_request_is_continued_there(where: dict[str, Any], detail: str | None) -> None:
+    body = result_section("budget_exceeded", detail=detail, **where)
+
+    assert "Then ask for the rest in a comment on the pull request." in body
+    assert "factory label" not in body
+
+    # Neither a comment nor the label publishes on a pull request that is over.
+    body = result_section("budget_exceeded", detail=detail, **{**where, "pr_state": "closed"})
+
+    assert "Then open a new ticket for the rest" in body
+    assert "comment" not in body.splitlines()[0]
+    assert "factory label" not in body
+
+
+@pytest.mark.parametrize(
+    ("state", "said"),
+    [
+        ("open", "Then ask for the rest in a comment on the pull request."),
+        ("closed", "Then open a new ticket for the rest"),
+    ],
+)
+def test_the_comment_follows_the_state_of_the_pull_request(
+    admitted: Any,  # noqa: F811
+    state: str,
+    said: str,
+) -> None:
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 46989)
+    epoch = _start_running(client, request_id)
+    (row,) = _requests(46989)
+    _own_pull_request(row["work_item_id"], 46988, lineage_status=state)
+
+    body = _finish_body(client, sink, request_id, epoch)
+
+    assert said in body.split("<details>", 1)[0]
+    assert "factory label" not in body
 
 
 @pytest.mark.parametrize("input_tokens", [50_000_000, 50_010_000])
@@ -109,9 +188,7 @@ def test_usd_stop_at_or_above_cap_keeps_current_sentence(
 
     body = _finish_body(client, sink, request_id, epoch)
 
-    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
-        " " + USD_REMEDY
-    )
+    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE
     assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
     assert "SDK" not in body
 
@@ -130,9 +207,7 @@ def test_usd_stop_without_recorded_cost_keeps_current_sentence(
 
     body = _finish_body(client, sink, request_id, epoch)
 
-    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
-        " " + USD_REMEDY
-    )
+    assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE
     assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
     assert "SDK" not in body
     expected_usage = "total cost unknown" if unpriced_usage else "Usage: not reported for 1 run"
@@ -180,9 +255,7 @@ def test_a_retry_compares_only_its_own_usage_and_progress(
         assert "Curie's recorded estimate for this run is $1.33." in body
         expected_usage = "total $1.33"
     else:
-        assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE.removesuffix(
-            " " + USD_REMEDY
-        )
+        assert _recorded_result(body).splitlines()[0].strip() == USD_HEADLINE
         assert body.split("<details>", 1)[0].count(USD_REMEDY) == 1
         expected_usage = (
             "Usage: not reported for 1 run" if current_tokens is None else "total $50.00"
@@ -365,6 +438,8 @@ def test_progress_notes_stay_off_running_and_other_terminal_comments(
     "detail",
     [
         None,
+        "USD budget exceeded (max_usd_per_week=50.0)",
+        "USD budget exceeded (max_usd_per_run=0)",
         "USD budget exceeded (max_usd_per_day=50.0) extra",
         "USD budget exceeded (max_usd_per_day=0)",
         "USD budget exceeded (max_usd_per_day=-5)",
@@ -374,7 +449,13 @@ def test_progress_notes_stay_off_running_and_other_terminal_comments(
     ],
 )
 def test_unknown_budget_detail_does_not_guess_an_sdk_price_difference(detail: str | None) -> None:
-    body = result_section("budget_exceeded", pr_url=None, detail=detail, run_cost_usd=Decimal("0"))
+    body = result_section(
+        "budget_exceeded",
+        pr_url=None,
+        detail=detail,
+        run_cost_usd=Decimal("0"),
+        run_cost_complete=True,
+    )
 
     assert "cannot identify which limit" in body
     assert "SDK" not in body
@@ -384,35 +465,40 @@ def test_unknown_budget_detail_does_not_guess_an_sdk_price_difference(detail: st
 def test_output_token_budget_keeps_its_sentence_with_recorded_cost() -> None:
     detail = "output token budget exceeded (max_output_tokens_per_run=64000)"
     body = result_section(
-        "budget_exceeded", pr_url=None, detail=detail, run_cost_usd=Decimal("1.33")
+        "budget_exceeded",
+        pr_url=None,
+        detail=detail,
+        run_cost_usd=Decimal("1.33"),
+        run_cost_complete=True,
     )
 
     assert body.splitlines()[0] == (
-        "Could not complete: the run reached its output token limit per run "
-        "(max_output_tokens_per_run=64000) before it finished. To raise the "
-        "output token limit, run "
-        "`curie cluster budget <agent> --output-tokens <tokens>`, then retry."
+        "Could not complete: the run reached its limit of 64,000 output tokens per run before it "
+        "finished. To raise the output token limit, run "
+        "`curie cluster budget <agent> --output-tokens <tokens>`. Then remove the factory label "
+        "and add it again; the new run starts from the beginning."
     )
     assert "SDK" not in body
     assert "--limit" not in body
 
 
 @pytest.mark.parametrize(
-    ("cap", "cost", "expected_total"),
+    ("cap", "shown", "cost", "expected_total"),
     [
-        ("5e1", "1.335", "$1.34"),
-        ("0.10000000000000000001", "0.1", "$0.10"),
+        ("5e1", "$50", "1.335", "$1.34"),
+        ("0.10000000000000000001", "$0.10000000000000000001", "0.1", "$0.10"),
     ],
 )
 def test_usd_comparison_preserves_decimal_precision_and_usage_rounding(
-    cap: str, cost: str, expected_total: str
+    cap: str, shown: str, cost: str, expected_total: str
 ) -> None:
     body = result_section(
         "budget_exceeded",
         pr_url=None,
-        detail=f"USD budget exceeded (max_usd_per_day={cap})",
+        detail=f"USD budget exceeded (max_usd_per_run={cap})",
         run_cost_usd=Decimal(cost),
+        run_cost_complete=True,
     )
 
-    assert f"cap (max_usd_per_day={cap})" in body
+    assert f"cost limit of {shown} per run" in body
     assert f"Curie's recorded estimate for this run is {expected_total}." in body

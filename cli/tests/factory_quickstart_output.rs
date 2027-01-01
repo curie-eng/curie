@@ -396,9 +396,6 @@ fn platform(req: &Request, state: &std::sync::Mutex<Value>) -> Response {
         ("POST", "/deployments") => {
             json!({"id":"deployment-fixture","agent_id":"agent-fixture","version_id":"version-fixture","environment":"prod","workspace_enabled":false,"status":"active","deployed_at":"2026-10-04T00:00:00Z"})
         }
-        ("GET", "/agents/agent-fixture/budget") | ("PUT", "/agents/agent-fixture/budget") => {
-            json!({"max_output_tokens_per_run":null,"max_usd_per_day":5.0})
-        }
         _ => return Response::json(500, &format!("unexpected {} {}", req.method, req.path)),
     };
     Response::json(200, &result.to_string())
@@ -449,10 +446,16 @@ impl Fixture {
     }
 
     fn with_bot_lookup(account_left: f64, bot_status: u16, bot_body: &'static str) -> Self {
-        Self::open(account_left, bot_status, bot_body)
+        let budget = json!({"max_output_tokens_per_run":null,"max_usd_per_day":5.0});
+        Self::open(account_left, bot_status, bot_body, budget)
     }
 
-    fn open(account_left: f64, bot_status: u16, bot_body: &'static str) -> Self {
+    /// A platform whose agent already has `budget`.
+    fn with_held_budget(budget: Value) -> Self {
+        Self::open(AMPLE_ACCOUNT_LEFT, 200, r#"{"id":123}"#, budget)
+    }
+
+    fn open(account_left: f64, bot_status: u16, bot_body: &'static str, budget: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("bin")).unwrap();
         for tool in ["helm", "kubectl", "kind", "docker"] {
@@ -558,7 +561,12 @@ impl Fixture {
         Self {
             dir,
             github,
-            platform: serve(move |request| platform(request, &agent_state)),
+            platform: serve(move |request| {
+                if request.path == "/agents/agent-fixture/budget" {
+                    return Response::json(200, &budget.to_string());
+                }
+                platform(request, &agent_state)
+            }),
             registry,
             openrouter: openrouter(account_left),
         }
@@ -1612,10 +1620,10 @@ fn both_default_passes_stay_within_the_line_budget_against_a_fake_cluster() {
             json!("auto"),
         ),
         (
-            "PUT",
+            "PATCH",
             "/agents/agent-fixture/budget",
             "max_usd_per_day",
-            json!(5.0),
+            json!(1000.0),
         ),
     ] {
         assert!(
@@ -2857,6 +2865,11 @@ fn factory_quickstart_direct_anthropic_credentials_select_native_sonnet_and_skip
         let ready: Value = serde_json::from_slice(&output.stdout).expect("one ready JSON object");
         assert_eq!(ready["phase"], "ready");
         assert_eq!(ready["credit_remaining_usd"], Value::Null);
+        assert_eq!(
+            ready["budget_usd"],
+            json!(25.0),
+            "the agent's 5 USD is the old default and makes way for the new one"
+        );
         // The settled display value remains the OpenRouter reviewer id.
         assert_eq!(ready["reviewer_model"], "openai/gpt-6.2-sol");
         let values: Value =
@@ -3088,6 +3101,11 @@ fn factory_quickstart_rerun_preserves_the_recorded_native_model_without_a_local_
         2,
         "the merged intake and runner env upgrades preserve the recorded model: {upgrades:?}"
     );
+    assert_eq!(
+        ready["budget_usd"],
+        json!(25.0),
+        "the ceiling must fit the recorded model, not the missing credential"
+    );
     for upgrade in &upgrades {
         assert!(
             upgrade.iter().any(|arg| arg == "--reuse-values"),
@@ -3203,14 +3221,14 @@ fn default_plan_sets_factory_output_allowance() {
     // Pins the default to the product constant the plan prints.
     assert_eq!(
         curie::factory_quickstart::DEFAULT_OUTPUT_TOKENS_PER_RUN,
-        250_000,
-        "the factory quickstart default per-run output allowance is 250000 tokens (#4939)"
+        500_000,
+        "the factory quickstart default per-run output allowance is 500000 tokens"
     );
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &[]);
     assert!(
-        line.ends_with(" --limit 5 --output-tokens 250000"),
-        "the default factory budget step must set both the dollar limit and the 250000 token output allowance: {line}"
+        line.ends_with(" --limit 1000 --output-tokens 500000"),
+        "the default factory budget step must set both the dollar limit and the 500000 token output allowance: {line}"
     );
 }
 
@@ -3219,10 +3237,10 @@ fn operator_output_tokens_reaches_budget_step() {
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &["--output-tokens", "400000"]);
     assert!(
-        line.ends_with(" --limit 5 --output-tokens 400000"),
+        line.ends_with(" --limit 1000 --output-tokens 400000"),
         "{line}"
     );
-    assert!(!line.contains("250000"), "{line}");
+    assert!(!line.contains("500000"), "{line}");
 }
 
 #[test]
@@ -3231,7 +3249,7 @@ fn output_tokens_one_is_accepted() {
     // parses and reaches the budget step.
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &["--output-tokens", "1"]);
-    assert!(line.ends_with(" --limit 5 --output-tokens 1"), "{line}");
+    assert!(line.ends_with(" --limit 1000 --output-tokens 1"), "{line}");
 }
 
 #[test]
@@ -3257,6 +3275,26 @@ fn output_tokens_zero_is_refused() {
 }
 
 #[test]
+fn an_explicit_budget_wins_over_the_default_for_the_model() {
+    for key in ["sk-or-PLACEHOLDER", "sk-ant-api03-PLACEHOLDER"] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command(true, &["--json", "--budget", "20"])
+            .env("CURIE_CREDENTIALS", key)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+        assert_eq!(body["budget_usd"], json!(20.0), "{body}");
+    }
+}
+
+#[test]
 fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
     let fixture = Fixture::new();
     let output = fixture.command(true, &["--json"]).output().unwrap();
@@ -3268,18 +3306,86 @@ fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
     );
     let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(body["phase"], "ready", "{body}");
-    assert_eq!(body["budget_usd"], json!(5.0), "{body}");
-    assert_eq!(body["output_tokens_per_run"], json!(250000), "{body}");
+    // The fixture has an OpenRouter key, so the model is not Claude.
+    assert_eq!(body["budget_usd"], json!(1000.0), "{body}");
+    assert_eq!(body["output_tokens_per_run"], json!(500000), "{body}");
     let puts: Vec<Value> = fixture
         .platform
         .recorded()
         .iter()
-        .filter(|req| req.method == "PUT" && req.path == "/agents/agent-fixture/budget")
+        .filter(|req| req.method == "PATCH" && req.path == "/agents/agent-fixture/budget")
         .map(|req| serde_json::from_slice(&req.body).unwrap())
         .collect();
     assert_eq!(puts.len(), 1, "{puts:?}");
     assert_eq!(
         puts[0],
-        json!({"max_output_tokens_per_run": 250000, "max_usd_per_day": 5.0})
+        json!({"max_output_tokens_per_run": 500000, "max_usd_per_day": 1000.0})
     );
+}
+
+/// The budget a quickstart on an Anthropic key writes over `held`.
+fn budget_written_over(held: Value, extra: &[&str]) -> Value {
+    let fixture = Fixture::with_held_budget(held);
+    let output = fixture
+        .command(true, &[&["--json"], extra].concat())
+        .env("CURIE_CREDENTIALS", "sk-ant-api03-PLACEHOLDER")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = fixture.platform.recorded();
+    let put = requests
+        .iter()
+        .find(|req| req.method == "PATCH" && req.path == "/agents/agent-fixture/budget")
+        .expect("the quickstart writes the budget");
+    serde_json::from_slice(&put.body).unwrap()
+}
+
+#[test]
+fn a_rerun_moves_the_old_default_limits_and_keeps_every_other_one() {
+    let budget = |usd: f64, tokens: u64| json!({"max_output_tokens_per_run": tokens, "max_usd_per_day": usd});
+    for (held, flags, written) in [
+        (budget(5.0, 250_000), &[][..], budget(25.0, 500_000)),
+        (budget(7.0, 250_000), &[][..], budget(7.0, 500_000)),
+        (budget(5.0, 400_000), &[][..], budget(25.0, 400_000)),
+        (
+            budget(5.0, 250_000),
+            &["--budget", "5", "--output-tokens", "250000"][..],
+            budget(5.0, 250_000),
+        ),
+    ] {
+        assert_eq!(budget_written_over(held.clone(), flags), written, "{held}");
+    }
+}
+
+#[test]
+fn a_dry_run_says_which_limits_an_existing_agent_keeps() {
+    let plan = |flags: &[&str]| {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command(true, &[&["--dry-run", "--json"], flags].concat())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(output.status.success(), "{shown}");
+        shown
+    };
+    let neither = plan(&[]);
+    assert!(
+        neither
+            .contains("without --budget and --output-tokens, an agent that already exists keeps"),
+        "{neither}"
+    );
+    let tokens = plan(&["--output-tokens", "500000"]);
+    assert!(
+        tokens.contains("without --budget, an agent that already exists keeps its USD limit"),
+        "{tokens}"
+    );
+    let both = plan(&["--output-tokens", "500000", "--budget", "25"]);
+    assert!(!both.contains("already exists keeps"), "{both}");
 }

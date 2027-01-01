@@ -241,7 +241,8 @@ class Subject:
                 'detail', (SELECT n.detail FROM curie.factory_terminal_notices n
                            JOIN q ON q.id=n.execution_request_id ORDER BY q.sequence DESC LIMIT 1),
                 'turns', (SELECT count(DISTINCT turn_id) FROM curie.execution_request_model_usage
-                          WHERE execution_request_id IN (SELECT id FROM q)))
+                          WHERE execution_request_id IN (SELECT id FROM q)
+                            AND turn_id !~ '^(open|closed):'))
             """)
 
     def published(self, count: int) -> dict[str, Any]:
