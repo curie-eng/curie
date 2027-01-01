@@ -357,7 +357,7 @@ function ScopeTab(props: TabProps & { teams: CoworkerTeam[] }) {
 
   return (
     <div data-testid="team-scope" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 15 }}>
         <Card><h2 style={{ color: C.text, fontSize: 15, fontWeight: 550, margin: "0 0 13px" }}>Team scope</h2>
           <ScopeFact label="Trackers" value={trackerNames(team.scopes).join(", ") || "None selected"} />
           <ScopeFact label="Repositories" value={team.scopes.filter((scope) => scope.resource_kind === "repository").map((scope) => scope.display_name).join(", ") || "None selected"} />
@@ -579,7 +579,7 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
     finally { setBusy(false); }
   };
-  return <div data-testid="team-routing" style={{ display: "grid", gap: 15 }}>
+  return <div data-testid="team-routing" style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr)", gap: 15 }}>
     <p style={{ color: C.muted, fontSize: 12.5, lineHeight: 1.5, margin: 0 }}>Route version control and tracker sources to co-workers. Team repositories and trackers are listed in Scope; work type triggers are configured in Triggers.</p>
     <Card><h2 style={{ color: C.text, fontSize: 15, fontWeight: 550, margin: "0 0 12px" }}>Routing</h2>
       <div style={{ overflowX: "auto" }}><table style={{ width: "100%", borderCollapse: "collapse" }}><thead><tr>{["Source", "Address", "Co-worker", "Actions"].map((heading) => <th key={heading} style={{ ...ROUTE_CELL, textAlign: "left", color: C.muted, fontWeight: 500 }}>{heading}</th>)}</tr></thead><tbody>{routes.map((route, index) => <RouteRow key={`${route.agentId}:${route.binding.kind}:${route.binding.address}:${route.binding.adapter ?? ""}:${index}`} {...route} onChanged={refresh} />)}

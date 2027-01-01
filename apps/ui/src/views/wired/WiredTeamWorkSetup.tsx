@@ -751,7 +751,7 @@ function WorkSetup({ team, onSaved, onConflict, section = "all" }: WiredTeamWork
   if (section === "autonomy") return <AutonomyPanel team={team} onSaved={onSaved} onConflict={onConflict} />;
 
   if (section === "policies") return <div data-testid="team-work-setup" style={{ display: "grid", gap: 15 }}>
-    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
+    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 320px), 1fr))", gap: 15 }}>
       <Card><h2 style={{ color: C.text, fontSize: 15, fontWeight: 550, margin: "0 0 12px" }}>Decision and question policy</h2>
         <p style={{ color: C.text2, fontSize: 12, lineHeight: 1.55, margin: "0 0 13px" }}>The team question policy applies unless a work type has its own policy. The autonomy dial controls which decision layers require a person.</p>
         <DefaultsCard team={team} busy={busy} run={run} section="policies" />{errorFor("defaults")}
@@ -877,7 +877,7 @@ function levelTooltip(level: Level, off: number, scope: DialScope): string {
 
 function AutonomyDial({ team, value, onChange, inherit = false, label, disabled, scope = "scheduled" }: { team: CoworkerTeam; value: Override; onChange: (value: Override) => void; inherit?: boolean; label: string; disabled: boolean; scope?: DialScope }) {
   const off = lowestLevel(team);
-  return <div role="group" aria-label={label} style={{ display: "inline-flex", maxWidth: "100%", overflow: "hidden", border: "1px solid " + C.borderStrong, borderRadius: 8, background: C.input }}>
+  return <div role="group" aria-label={label} style={{ display: "inline-flex", flexWrap: "wrap", maxWidth: "100%", overflow: "hidden", border: "1px solid " + C.borderStrong, borderRadius: 8, background: C.input }}>
     {inherit ? <button type="button" disabled={disabled} aria-pressed={value === "inherit"} onClick={() => onChange("inherit")} style={dialStyle(value === "inherit", true, false, true)}>Default</button> : null}
     {sortedLevels(team).map((level, index) => <button key={level.level} type="button" disabled={disabled} aria-label={`${label}: ${level.name}`} aria-pressed={value === level.level} title={levelTooltip(level, off, scope)} onClick={() => onChange(level.level)} style={dialStyle(value === level.level, !inherit && index === 0, level.level === off)}>{level.level === off ? "Off" : level.level}</button>)}
   </div>;
@@ -992,10 +992,10 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
             const override = overrides[workType.id] ?? workType.autonomy_override;
             const effective = override === "inherit" ? draftDefault : override;
             const dialScope: DialScope = !hasEnabledCiTrigger(workType) ? "limited" : hasEnabledNonCiTrigger(workType) ? "mixed" : "scheduled";
-            return <div key={workType.id} style={{ display: "grid", gridTemplateColumns: "minmax(120px, 1fr) auto minmax(120px, 1.1fr)", gap: 12, alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? C.hover : "transparent", borderRadius: selectedId === workType.id ? 7 : 0, overflowX: "auto" }}>
-              <div><button type="button" onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
+            return <div key={workType.id} style={{ display: "flex", flexWrap: "wrap", gap: "10px 12px", alignItems: "center", padding: "14px 10px", borderTop: "1px solid " + C.border, background: selectedId === workType.id ? C.hover : "transparent", borderRadius: selectedId === workType.id ? 7 : 0 }}>
+              <div style={{ flex: "1 1 150px", minWidth: 0 }}><button type="button" onClick={() => setSelectedId(workType.id)} style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 13, fontWeight: 600, textAlign: "left", cursor: "pointer" }}>{workType.name} →</button><div style={{ marginTop: 4, color: C.muted, fontSize: 12 }}>{`${override === "inherit" ? "Uses team default" : "Override"} · ${levelName(team, effective)}`}</div></div>
               <AutonomyDial team={team} value={override} onChange={(value) => { setSelectedId(workType.id); setOverride(workType.id, value); }} inherit label={`${workType.name} autonomy`} disabled={busy} scope={dialScope} />
-              <div style={{ color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{workTypeDecisionSummary(team, workType, effective)}</div>
+              <div style={{ flex: "1 1 100%", color: C.text2, fontSize: 12, lineHeight: 1.4 }}>{workTypeDecisionSummary(team, workType, effective)}</div>
             </div>;
           })}</div>
         </Card>
@@ -1008,7 +1008,7 @@ function AutonomyPanel({ team, onSaved, onConflict }: { team: CoworkerTeam; onSa
             {selectedMixed || teamDefaultOnly ? <div data-testid="team-autonomy-limit" style={{ marginBottom: 10, padding: "11px 13px", border: "1px solid " + C.warn, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{selectedMixed ? MIXED_LIMIT_TEXT : "Levels 1–4 apply only to scheduled CI work."}</div> : null}
             <div data-testid="team-autonomy-decision-table" style={{ display: "grid", gap: 5 }}>{DECISION_LAYERS.map((layer, index) => {
               const asks = index < 5 - previewLevel;
-              return <div key={layer.name} style={{ border: "1px solid " + (asks ? C.warn : C.brand), borderRadius: 8, padding: 12, display: "grid", gridTemplateColumns: "minmax(110px, 150px) minmax(0, 1fr) auto", gap: 12, alignItems: "center", background: asks ? C.card : C.darkest, fontSize: 13 }}><strong style={{ color: C.text }}>{layer.name}</strong><span style={{ color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
+              return <div key={layer.name} style={{ border: "1px solid " + (asks ? C.warn : C.brand), borderRadius: 8, padding: 12, display: "flex", flexWrap: "wrap", gap: "4px 12px", alignItems: "center", background: asks ? C.card : C.darkest, fontSize: 13 }}><strong style={{ flex: "0 0 150px", color: C.text }}>{layer.name}</strong><span style={{ flex: "1 1 160px", color: C.muted, fontSize: 12 }}>{layer.detail}</span><span style={{ marginLeft: "auto", color: asks ? C.warn : C.brand, fontSize: 12, whiteSpace: "nowrap" }}>{asks ? "Ask a person" : "Co-worker decides"}</span></div>;
             })}</div>
             <div style={{ marginTop: 14, padding: "11px 13px", border: "1px solid " + C.borderStrong, background: C.card, borderRadius: 9, color: C.text2, fontSize: 13, lineHeight: 1.5 }}>{previewText}</div>
           </>}

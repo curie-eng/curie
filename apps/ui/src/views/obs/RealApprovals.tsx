@@ -411,7 +411,8 @@ export function RealApprovals() {
             </Notice>
           ) : (
             <Table
-              columns="minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) auto auto"
+              className="approvals-table"
+              columns="minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) 104px 72px"
               headers={["Summary", "Author", "Route", "Status", "Age"]}
               rows={approvals.map((a) => ({
                 key: a.id,
