@@ -94,4 +94,7 @@ class CostReport(BaseModel):
     # (a missing model price row, not free usage) -- see MetricsSummary.cost_known
     # (#547). Additive, defaults True; total_usd stays a non-nullable float.
     cost_known: bool = True
+    # The models that used tokens in the window with no price, so total_usd is
+    # only a lower bound while this is not empty.
+    unpriced_models: list[str] = []
     points: list[MetricPoint]

@@ -8698,6 +8698,14 @@
           "total_usd": {
             "title": "Total Usd",
             "type": "number"
+          },
+          "unpriced_models": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Unpriced Models",
+            "type": "array"
           }
         },
         "required": [

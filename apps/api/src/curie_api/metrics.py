@@ -338,6 +338,40 @@ async def cost_known(
     return _cost_known(tokens, cost)
 
 
+# A model name is free text in Langfuse; the list is for a person to read.
+_UNPRICED_MODELS_MAX = 20
+_MODEL_NAME_MAX = 120
+
+
+async def unpriced_models(
+    lf: LangfuseClient,
+    start: str,
+    end: str,
+    environment: str | None,
+    agent: str | None,
+) -> list[str]:
+    """The models that used tokens in the window and were priced at zero.
+
+    The same missing price row ``_cost_known`` looks for, asked per model: one
+    priced model otherwise hides that another one is missing from the sum.
+    ``providedModelName`` is the Metrics API's model dimension
+    (https://langfuse.com/docs/metrics/features/metrics-api).
+    """
+
+    query = _scalar_query("cost_usd", start, end, environment, agent)
+    query["metrics"] = [
+        {"measure": _SPEC[metric][1], "aggregation": _SPEC[metric][2]}
+        for metric in ("tokens", "cost_usd")
+    ]
+    query["dimensions"] = [{"field": "providedModelName"}]
+    missing = {
+        str(row.get("providedModelName") or "unknown model")[:_MODEL_NAME_MAX]
+        for row in await lf.query_metrics(query)
+        if not _cost_known(_num(row, _SPEC["tokens"][3]), _num(row, _SPEC["cost_usd"][3]))
+    }
+    return sorted(missing)[:_UNPRICED_MODELS_MAX]
+
+
 async def series(
     lf: LangfuseClient,
     metric: str,

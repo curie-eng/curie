@@ -9584,6 +9584,11 @@ export interface components {
             start: string;
             /** Total Usd */
             total_usd: number;
+            /**
+             * Unpriced Models
+             * @default []
+             */
+            unpriced_models?: string[];
         };
         /** CoworkerTeamBackfillIn */
         CoworkerTeamBackfillIn: {

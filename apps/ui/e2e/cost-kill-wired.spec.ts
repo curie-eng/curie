@@ -15,7 +15,7 @@ test.beforeEach(async ({ page }) => {
 const AGENT = { id: "a1", name: "deal-desk", channels: [{ kind: "slack", address: "#revenue-ops" }], created_at: "2026-07-01T00:00:00Z" };
 
 interface StubState {
-  cost: { start: string; end: string; total_usd: number; cost_known?: boolean; points: { ts: string; value: number }[] };
+  cost: { start: string; end: string; total_usd: number; cost_known?: boolean; unpriced_models?: string[]; points: { ts: string; value: number }[] };
   budget: { max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
   killed: boolean;
   budgetPutStatus: number; // 200 or 422
@@ -117,6 +117,19 @@ test("cost can request a wider period and refresh from the API", async ({ page }
     if (/\/api\/agents\/a1\/cost(?:\?|$)/.test(request.url())) requests.push(request.url());
   });
   await stubL1(page);
+test("a total that misses an unpriced model is a lower bound", async ({ page }) => {
+  const points = [{ ts: "2026-07-05", value: 1.5 }];
+  const state = await stubL1(page, { cost: { start: "s", end: "e", total_usd: 1.5, unpriced_models: ["acme-large"], points } });
+  await openCost(page);
+  await expect(page.getByTestId("cost-total")).toHaveText("At least $1.50");
+  await expect(page.getByTestId("cost-unpriced")).toHaveText("The total leaves out acme-large, because there is no price for it.");
+
+  state.cost = { ...state.cost, unpriced_models: [] };
+  await page.getByRole("button", { name: "Refresh cost" }).click();
+  await expect(page.getByTestId("cost-total")).toHaveText("$1.50");
+  await expect(page.getByTestId("cost-unpriced")).toHaveCount(0);
+});
+
   await openCost(page);
   await expect(page.getByTestId("cost-total")).toHaveText("$12.34");
   await page.getByLabel("Cost period").selectOption("30");

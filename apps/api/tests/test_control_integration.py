@@ -426,6 +426,47 @@ def test_cost_filters_langfuse_by_the_agent_trace_token(
     ), f"agent trace-token filter missing from {filters}"
 
 
+def test_cost_names_the_models_it_has_no_price_for(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """One priced model must not make a total look complete (the sum skips the other)."""
+
+    from curie_api.deps import get_langfuse
+
+    agent_id = _make_agent(client, auth_headers)
+    usage = [
+        {"providedModelName": "acme-small", "sum_totalTokens": "900", "sum_totalCost": 1.5},
+        {"providedModelName": "acme-large", "sum_totalTokens": "4000", "sum_totalCost": 0},
+        {"providedModelName": None, "sum_totalTokens": 7, "sum_totalCost": None},
+        # A span that used nothing has no cost to miss.
+        {"providedModelName": "acme-idle", "sum_totalTokens": 0, "sum_totalCost": 0},
+    ]
+
+    class PerModelLangfuse:
+        async def query_metrics(self, query: dict[str, Any]) -> list[dict[str, Any]]:
+            assert f"agent-{agent_id}" in [f["value"] for f in query["filters"]]
+            if query.get("dimensions") == [{"field": "providedModelName"}]:
+                return usage
+            total = {"sum_totalTokens": 4907, "sum_totalCost": 1.5}
+            if "timeDimension" in query:
+                return [{"time_dimension": "2026-07-05", **total}]
+            return [total]
+
+    client.app.dependency_overrides[get_langfuse] = lambda: PerModelLangfuse()
+    try:
+        report = client.get(f"/agents/{agent_id}/cost", headers=auth_headers).json()
+        usage[1]["sum_totalCost"] = 2
+        usage[2]["sum_totalTokens"] = 0
+        complete = client.get(f"/agents/{agent_id}/cost", headers=auth_headers).json()
+    finally:
+        client.app.dependency_overrides.pop(get_langfuse, None)
+
+    assert report["total_usd"] == 1.5
+    assert report["cost_known"] is True
+    assert report["unpriced_models"] == ["acme-large", "unknown model"]
+    assert complete["unpriced_models"] == []
+
+
 def test_control_endpoints_require_api_key(client: Any) -> None:
     missing = "00000000-0000-0000-0000-000000000000"
     assert client.get(f"/agents/{missing}/kill").status_code == 401

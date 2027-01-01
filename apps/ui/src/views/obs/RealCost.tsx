@@ -38,6 +38,8 @@ function CostPanel({ agentId }: { agentId: string }) {
         <div style={{ fontSize: 14, fontWeight: 500, marginRight: "auto" }}>Cost</div>
         <label style={{ color: C.muted, fontSize: 12 }}>Period{" "}
           <select aria-label="Cost period" value={days} onChange={(event) => chooseDays(Number(event.target.value))} style={{ background: C.input, border: "1px solid " + C.border, borderRadius: 6, color: C.text, padding: "5px 7px" }}>
+  // Models whose usage has no price. An API from before the field sends none.
+  const unpriced = data?.unpriced_models ?? [];
             <option value={7}>Last 7 days</option>
             <option value={30}>Last 30 days</option>
             <option value={90}>Last 90 days</option>
@@ -65,9 +67,9 @@ function CostPanel({ agentId }: { agentId: string }) {
         </div>
       ) : (
         <div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 10 }}>
+          <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
             <span style={{ fontFamily: C.mono, fontSize: 28, color: C.text }} data-testid="cost-total">
-              ${data.total_usd.toFixed(2)}
+              {unpriced.length > 0 ? "At least " : ""}${data.total_usd.toFixed(2)}
             </span>
             <span style={{ fontSize: 12.5, color: C.muted }}>total · {data.points.length} days</span>
           </div>
@@ -77,6 +79,11 @@ function CostPanel({ agentId }: { agentId: string }) {
           <div style={{ fontSize: 11.5, color: C.muted, marginTop: 8 }} data-testid="cost-window">{data.start} → {data.end}</div>
         </div>
       )}
+          {unpriced.length > 0 ? (
+            <div style={{ fontSize: 12.5, color: C.warn, marginBottom: 10, overflowWrap: "anywhere" }} data-testid="cost-unpriced">
+              The total leaves out {unpriced.join(", ")}, because there is no price for {unpriced.length === 1 ? "it" : "them"}.
+            </div>
+          ) : null}
     </Card>
   );
 }

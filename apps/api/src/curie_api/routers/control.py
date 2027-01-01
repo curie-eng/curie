@@ -229,10 +229,12 @@ async def get_cost(
     # A total of 0 over a window with token usage is a missing Langfuse price row,
     # not a free agent -- flag it so the Cost view renders "unknown" not $0.00 (#547).
     known = await metrics_service.cost_known(lf, start_iso, end_iso, None, agent_filter)
+    unpriced = await metrics_service.unpriced_models(lf, start_iso, end_iso, None, agent_filter)
     return CostReport(
         start=start_iso,
         end=end_iso,
         total_usd=sum(point.value for point in series.points),
         cost_known=known,
+        unpriced_models=unpriced,
         points=series.points,
     )
