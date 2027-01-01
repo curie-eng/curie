@@ -267,7 +267,11 @@ fn previously_shipped_skills_upgrade_through_offline_cli() {
 
 #[test]
 fn released_prepare_skills_upgrade_and_install_ticket_text() {
-    for fixture_name in ["released-v0.17.0-0.17.11", "released-v0.18.6"] {
+    for fixture_name in [
+        "released-v0.15.0-0.15.4",
+        "released-v0.17.0-0.17.11",
+        "released-v0.18.6",
+    ] {
         let f = Fixture::new();
         let root = f.project.join(".agents/skills");
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -290,6 +294,28 @@ fn released_prepare_skills_upgrade_and_install_ticket_text() {
         assert_eq!(receipt["status"], "upgraded", "{fixture_name}");
         installed(&f.project, ".agents/skills");
     }
+}
+
+#[test]
+fn released_v0_17_0_review_skill_upgrades() {
+    let f = Fixture::new();
+    let root = f.project.join(".agents/skills/review-pr");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/released-v0.17.0/review-pr");
+    for (name, bytes) in files_under(&fixture) {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let result = success(&f.run(&["--agent", "codex"]));
+    let receipt = result["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|receipt| receipt["skill"] == "review-pr")
+        .unwrap();
+    assert_eq!(receipt["status"], "upgraded");
+    installed(&f.project, ".agents/skills");
 }
 
 #[test]
