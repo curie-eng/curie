@@ -86,7 +86,10 @@ def test_candidate_requires_deploy_notices_after_ledger_schema(resource: str) ->
     # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
     # The Linear tracker kind and text status comment ids require 0216.
     # Hosted connector state token generation and withdrawal trigger (ADR 0311) require 0217.
-    assert window == {"schema_min": "0217", "schema_head": "0217"}
+    # Publication pull request text digests require 0219.
+    # The 0220 merge revision joins both chains.
+    # Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
+    assert window == {"schema_min": "0221", "schema_head": "0221"}
 
 
 @pytest.mark.parametrize("field", ["cargo", "chart", "app"])
@@ -117,7 +120,7 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
     assert data["windows"].get("0.14.2") == {"schema_min": "0123", "schema_head": "0123"}
     assert data["windows"].get("0.14.3") == {"schema_min": "0140", "schema_head": "0140"}
     assert data["windows"].get("0.14.4") == {"schema_min": "0140", "schema_head": "0140"}
-    assert data["revisions"][-91:] == [
+    assert data["revisions"][-94:] == [
         "0098",
         "0099",
         "0100",
@@ -209,6 +212,9 @@ def test_new_candidate_has_its_own_window_and_append_only_revision() -> None:
         "0215",
         "0216",
         "0217",
+        "0219",
+        "0220",
+        "0221",
     ]
     kinds = json.loads((ROOT / "apps/api/src/curie_api/revision_kinds.json").read_text())
     assert kinds["0102"] == "expand"
@@ -331,7 +337,7 @@ def test_released_0076_startup_refuses_without_migrating_then_candidate_starts(
                 pass
         assert current_revision() == "0100"
         command.upgrade(alembic_config(), load_window().schema_head)
-        assert current_revision() == "0217"
+        assert current_revision() == "0221"
         with TestClient(create_app()) as client:
             response = client.get("/health")
             assert response.status_code == 200
@@ -341,7 +347,21 @@ def test_released_0076_startup_refuses_without_migrating_then_candidate_starts(
 
 
 @pytest.mark.parametrize(
-    "source", ["0105", "0107", "0106", "0123", "0130", "0131", "0140", "0144", "0146", "0147"]
+    "source",
+    [
+        "0105",
+        "0107",
+        "0106",
+        "0123",
+        "0130",
+        "0131",
+        "0140",
+        "0144",
+        "0146",
+        "0147",
+        "0217",
+        "0219",
+    ],
 )
 def test_both_train_heads_upgrade_without_losing_existing_rows(
     source: str, isolated_migration_db: IsolatedMigrationDb
@@ -372,7 +392,7 @@ def test_both_train_heads_upgrade_without_losing_existing_rows(
 
     command.upgrade(alembic_config(), "head")
 
-    assert current_revision() == "0217"
+    assert current_revision() == "0221"
     assert sql_dicts("SELECT name FROM curie.agents WHERE id = :id", {"id": agent_id}) == [
         {"name": "acme-retained"}
     ]

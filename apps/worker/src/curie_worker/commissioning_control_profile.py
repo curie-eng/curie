@@ -53,7 +53,7 @@ GUARD_PATH = "/validate"
 GUARD_PORT = 443
 GUARD_TARGET_PORT = 9443
 # The API server sets this label from the namespace name and refuses changes,
-# so a selector on it cannot be escaped by relabelling the namespace.
+# so a selector on it cannot be escaped by relabeling the namespace.
 NAMESPACE_NAME_LABEL = "kubernetes.io/metadata.name"
 GUARD_SERVER_LABEL = "curietech.ai/protected-guard"
 _MAX_BYTES = 16384

@@ -20,12 +20,28 @@ the implementer and the diff reviewer. Check:
 
 - Every acceptance criterion is covered by a named edit and a row in the
   plan's verification table.
-- The criteria are a faithful reading of the issue. Flag any criterion that is
-  guessed, ambiguous, or missing a fact only a maintainer can supply.
+- The criteria are a faithful reading of the issue.
   Repository facts the implementer can look up (file locations, test
   commands, existing APIs) are implementation work, not open questions. Ask
   only for missing product or authority facts, and do not re-ask what the
   prompt already answers.
+- A choice the issue leaves open is the implementer's to make when a wrong pick
+  is easy to undo in the pull request, for example a format, a name, a default
+  or a limit without a number. It is never a finding that the issue didn't
+  settle such a choice.
+- Some choices belong to a person. When the issue thread doesn't settle one of
+  them, a pick by the implementer is a blocking finding that says to ask on the
+  ticket. It blocks also when the plan openly calls it a choice, gives a good
+  reason or offers to change it later. They are a choice that deletes,
+  overwrites or migrates stored data, including which data and how old; changes
+  who can see or do something, or anything else about security; costs a lot of
+  money; changes something users see or rely on that the issue doesn't mention
+  at all; overturns a recorded decision; or drops one of two statements of the
+  issue that can't both be true. Users noticing the number, wording or look of
+  something the issue asks for is not a reason by itself: when it wants an
+  upload limit and names no number, the implementer picks the number. The
+  numbered criteria are the implementer's own words, so look in the issue itself
+  for what it settles.
 - The files named exist and are the right place for the change; the test fits
   the repository's existing test layout and command.
 - No scope beyond the criteria (refactors, renames, dependency changes).

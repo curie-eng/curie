@@ -291,7 +291,7 @@ def _apply_approval_override(final: Final, state: TurnState) -> Final:
     - halt marker, no classified error  -> the abort is ours; pause for approval
       (the #1852 case, where the alternative is losing the approval record);
     - halt marker AND a classified error -> the model/transport failed on its
-      own; report the failure. Relabelling a provider outage as
+      own; report the failure. Relabeling a provider outage as
       awaiting-approval would hide it behind a human decision that cannot fix
       it, and approving it would resume straight back into the same failure.
 
@@ -1490,7 +1490,7 @@ class SessionRunner:
         assert self._session is not None
         try:
             await self._session.interrupt()
-            # A delayed SDK acknowledgement can return after this turn has
+            # A delayed SDK acknowledgment can return after this turn has
             # released ownership and a later turn has installed fresh timeout
             # state. Only the turn that still owns this completion event may
             # suppress its abandonment safety-net interrupt.

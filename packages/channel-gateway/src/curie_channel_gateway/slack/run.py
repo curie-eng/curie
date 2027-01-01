@@ -106,9 +106,9 @@ def build_identity_connections(
 ) -> tuple[IdentityConnection, ...]:
     """One connection per identity, all feeding the one stream ``redis_client`` writes.
 
-    Whether a connection is labelled comes from ``declared_count``: how many
+    Whether a connection is labeled comes from ``declared_count``: how many
     Slack identities were resolved before preflight (an identity with a blank
-    token already excluded), the same count preflight's own labelling uses --
+    token already excluded), the same count preflight's own labeling uses --
     never how many of ``identities`` preflight admitted. It defaults to
     ``len(identities)``, for a caller whose ``identities`` are that resolved
     set. A count of one is built exactly as the single app always was: no

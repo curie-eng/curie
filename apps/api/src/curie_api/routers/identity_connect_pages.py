@@ -86,9 +86,19 @@ PERSONAL_WARNING = (
 )
 
 
+PAIR_WARNING = (
+    "Confirm only if both accounts are yours. Anyone who uses this Slack account will be able "
+    "to act in the Software Factory with the permissions of this GitHub account."
+)
+PAIR_REQUEST_NOTE = (
+    "Your Slack message will not be sent again. After linking, please send it again in the "
+    "same thread."
+)
+
+
 @dataclass(frozen=True)
 class SlackLabels:
-    """Display labels captured for a personal-mode Slack account."""
+    """Display labels captured for a Slack account when its link was issued."""
 
     display_name: str | None
     handle: str | None
@@ -124,8 +134,9 @@ REFUSALS: dict[int, tuple[str, tuple[str, ...]]] = {
     401: (
         "Sign in required",
         (
-            "Your organization sign-in did not carry over to this step.",
-            "Open the link from Slack again and sign in.",
+            "Your sign-in did not carry over to this step, or the link expired.",
+            "Open the link from Slack again and sign in. If it no longer works, send your "
+            "request again in Slack to get a new link.",
         ),
     ),
     403: (
@@ -133,6 +144,14 @@ REFUSALS: dict[int, tuple[str, tuple[str, ...]]] = {
         (
             "Confirm only from the page the link opened, not from another site.",
             "Open the link from Slack again.",
+        ),
+    ),
+    409: (
+        "Account already linked",
+        (
+            "This Slack account or this GitHub account already has a different link on this "
+            "server.",
+            "Please ask the operator to remove the old link, then request a new one in Slack.",
         ),
     ),
 }
@@ -151,7 +170,9 @@ def _document(title: str, body: str) -> str:
     )
 
 
-def _slack_account(user_id: str, workspace_id: str, labels: SlackLabels) -> str:
+def _slack_account(
+    user_id: str, workspace_id: str, labels: SlackLabels, github: str | None = None
+) -> str:
     names = " ".join(
         f"<bdi>{escape(label)}</bdi>"
         for label in (labels.display_name, f"@{labels.handle}" if labels.handle else None)
@@ -168,7 +189,8 @@ def _slack_account(user_id: str, workspace_id: str, labels: SlackLabels) -> str:
         f'<dt>User ID</dt><dd><code dir="ltr">{escape(user_id)}</code></dd>'
         f"<dt>Workspace</dt><dd>{workspace}</dd>"
         f'<dt>Workspace ID</dt><dd><code dir="ltr">{escape(workspace_id)}</code></dd>'
-        "</dl>"
+        + (f"<dt>GitHub</dt><dd><bdi>@{escape(github)}</bdi></dd>" if github else "")
+        + "</dl>"
     )
 
 
@@ -209,6 +231,44 @@ def render_connect_page(
     )
 
 
+def render_pair_page(
+    *, user_id: str, workspace_id: str, slack: SlackLabels, action: SignIn | ConfirmForm
+) -> str:
+    """The service-mode page: sign in with GitHub, then confirm both accounts (ADR 0322)."""
+    if isinstance(action, SignIn):
+        github = None
+        step = (
+            "<p>Please sign in with GitHub to continue. Only the name and id of the GitHub "
+            "account are read, and no GitHub access is kept.</p>"
+            f'<p class="actions"><a href="{escape(action.login_path, quote=True)}">'
+            "Sign in with GitHub</a></p>"
+        )
+    else:
+        github = action.who
+        target = escape(action.target, quote=True)
+        step = (
+            f'<form method="post" action="{target}/confirm">'
+            f'<input type="hidden" name="csrf" value="{escape(action.csrf, quote=True)}">'
+            '<button type="submit">Link these accounts</button></form>'
+            f'<p class="note"><a href="{target}/github">Use a different GitHub account</a></p>'
+        )
+    return _document(
+        "Link accounts",
+        "<h1>Link your Slack and GitHub accounts</h1>"
+        f"{_slack_account(user_id, workspace_id, slack, github)}"
+        f'<p class="warning">{PAIR_WARNING}</p>{step}'
+        f'<p class="note">{PAIR_REQUEST_NOTE}</p>',
+    )
+
+
+def render_pair_connected_page() -> str:
+    return _document(
+        "Accounts linked",
+        "<h1>Accounts linked</h1><p>The Slack account and the GitHub account are linked. "
+        "Please return to the Slack thread and send the message again.</p>",
+    )
+
+
 def render_connected_page() -> str:
     """The confirmation result outside personal mode (personal mode redirects)."""
     return _document(
@@ -218,7 +278,7 @@ def render_connected_page() -> str:
 
 
 def render_refusal_page(status: int) -> str:
-    """The refusal page for a 400, 401 or 403; KeyError for any other status."""
+    """The refusal page for a status in `REFUSALS`; KeyError for any other status."""
     title, lines = REFUSALS[status]
     body = "".join(f"<p>{escape(line, quote=False)}</p>" for line in lines)
     return _document(title, f"<h1>{escape(title, quote=False)}</h1>{body}")

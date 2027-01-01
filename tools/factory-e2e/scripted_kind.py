@@ -778,6 +778,8 @@ class ScriptedRun:
                 if isinstance(raw, bytes):
                     raw = raw.decode("utf-8", errors="replace")
                 self.capture_install_failure_evidence(argv, raw, "timeout")
+            else:
+                self._print_timeout_output(operation, exc)
             raise
         print(
             f"factory-e2e [{self.run_id}]: finished {operation} "
@@ -819,6 +821,33 @@ class ScriptedRun:
                 file=sys.stderr,
                 flush=True,
             )
+
+    def _print_timeout_output(
+        self, operation: str, exc: subprocess.TimeoutExpired
+    ) -> None:
+        """Print the captured tail of a timed-out command before it is lost.
+
+        A build that runs past its bound otherwise leaves only the bound in
+        the log, never the step it was still on. kind create keeps its own
+        progress lines above, so it is not printed twice.
+        """
+
+        if operation == "kind create":
+            return
+        raw = exc.stderr or exc.stdout or ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", errors="replace")
+        if not raw.strip():
+            return
+        redacted, _ = fe.redact_agent_text(raw, self.secrets)
+        if not redacted or not redacted.strip():
+            return
+        print(
+            f"factory-e2e [{self.run_id}]: {operation} output before timeout:\n"
+            f"{redacted[-2000:]}",
+            file=sys.stderr,
+            flush=True,
+        )
 
     def _is_helm_install(self, argv: tuple[str, ...]) -> bool:
         return Path(argv[0]).name == "helm" and "install" in argv[1:]
@@ -2108,6 +2137,10 @@ class ScriptedRun:
         layer_bytes = kind_images.runner_layer_budget(self.command, self.runner_source)
         self.check_disk("building the runner layer", required_bytes=layer_bytes)
         runner_base = f"{registry_ref}/curie-runner:latest"
+        # A build, like the image builds in prerequisites, so it carries
+        # their 1800s bound rather than the 900s command default. Healthy
+        # legs finish in about 130 to 190s; the scenario deadline in
+        # command() still caps the total.
         self.command(
             self.curie,
             "build",
@@ -2119,7 +2152,7 @@ class ScriptedRun:
             runner_base,
             "--platform",
             "linux/amd64",
-            timeout=900,
+            timeout=1800,
         )
         self.check_disk("built runner layer", required_bytes=layer_bytes)
         common = ["--namespace", self.namespace, "--release", self.release, "--api-url", api_url]

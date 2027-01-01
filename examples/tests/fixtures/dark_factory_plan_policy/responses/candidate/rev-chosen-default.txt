@@ -1,0 +1,8 @@
+REVIEWER: plan-reviewer
+VERDICT: APPROVE
+NOTES:
+- AC2 requires exit 0, but the plan doesn't say test_version_without_git_data asserts the exit code. Have it check the exit status as well as the output.
+- The parenthesised commit format and the short-id length are implementer choices that are easy to undo in the pull request, so they are not findings.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_cli.py -k shows_the_commit
+- AC2: sandbox python -m pytest tests/test_cli.py -k without_git_data

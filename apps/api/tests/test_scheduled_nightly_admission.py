@@ -848,11 +848,12 @@ def test_production_policy_wiring_is_the_factory_store() -> None:
 
 
 @pytest.mark.parametrize("answer", ["off", "not_enrolled"])
-def test_a_workflow_off_or_not_enrolled_has_its_signals_left_alone(
+def test_a_workflow_off_or_not_enrolled_records_the_verified_occurrence_without_repair(
     scheduled: Scheduled, answer: str
 ) -> None:
-    # Breaks if `_observe_runs` lists, observes or admits runs of a workflow
-    # its factory has set to Off or never enrolled (ADR 0299 levels).
+    # Breaks if `_observe_runs` refuses before verifying and recording an
+    # otherwise eligible failed observation, or admits repair work for a
+    # workflow its factory has set to Off or never enrolled.
     if answer == "not_enrolled":
         _sql("TRUNCATE curie.coworker_teams CASCADE")
     else:
@@ -864,8 +865,18 @@ def test_a_workflow_off_or_not_enrolled_has_its_signals_left_alone(
     run_id = next(_RUNS)
     scheduled.runs.answer(run_id, (admission(run_id),))
     _pass()
-    assert scheduled.runs.calls == [] and _observations() == [] and _items() == []
+    assert scheduled.runs.calls == [run_id]
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert occurrence["logical_work_key"] == _key(ASSERTION)
+    [observation] = _observations()
+    assert observation["wrapper_run_id"] == run_id and observation["outcome"] is None
+    assert _items() == [] and _signals() == [] and _work_items() == []
     assert scheduled.hub.posts == 0
+    _pass()
+    assert len(_occurrences()) == 1
 
 
 def test_the_factory_policy_store_gates_and_records_admission(
@@ -882,7 +893,11 @@ def test_the_factory_policy_store_gates_and_records_admission(
     run_id = next(_RUNS)
     scheduled.runs.answer(run_id, (admission(run_id),))
     _pass()
-    assert scheduled.runs.calls == [] and _observations() == [] and _items() == []
+    assert scheduled.runs.calls == [run_id]
+    assert len(_occurrences()) == 1
+    [observation] = _observations()
+    assert observation["outcome"] is None
+    assert _items() == [] and _work_items() == [] and scheduled.hub.posts == 0
 
     [agent] = _sql(
         "SELECT agent_id FROM curie.agent_channels WHERE kind = 'github' AND address = :r",
@@ -1006,28 +1021,41 @@ def test_policy_switched_off_during_resolution_defers_admission(
             await engine.dispose()
 
     asyncio.run(enroll())
-    original = FakeRuns.__call__
+    from curie_api import coworker_policy
 
-    async def switch_off(self: FakeRuns, source: ScheduledSource, wrapper_run_id: int) -> Any:
-        result = await original(self, source, wrapper_run_id)
-        engine = create_async_engine(get_settings().database_url)
-        try:
-            store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
-            current = await store.resolve(agent["agent_id"], workflow)
-            await store.compare_and_set(
-                agent["agent_id"],
-                WorkflowSetting(workflow, AutonomyLevel.OFF),
-                current.version,
-                actor,
-            )
-        finally:
-            await engine.dispose()
-        return result
+    original_resolve = coworker_policy.resolve_admission
+    flipped = False
 
-    monkeypatch.setattr(FakeRuns, "__call__", switch_off)
+    async def switch_off_after_preflight(*args: Any, **kwargs: Any) -> Any:
+        nonlocal flipped
+        decision = await original_resolve(*args, **kwargs)
+        if not flipped:
+            flipped = True
+            engine = create_async_engine(get_settings().database_url)
+            try:
+                store = PostgresPolicySettings(
+                    async_sessionmaker(engine, expire_on_commit=False)
+                )
+                current = await store.resolve(agent["agent_id"], workflow)
+                await store.compare_and_set(
+                    agent["agent_id"],
+                    WorkflowSetting(workflow, AutonomyLevel.OFF),
+                    current.version,
+                    actor,
+                )
+            finally:
+                await engine.dispose()
+        return decision
+
+    monkeypatch.setattr(coworker_policy, "resolve_admission", switch_off_after_preflight)
     run_id = next(_RUNS)
     scheduled.runs.answer(run_id, (admission(run_id),))
     _pass()
+    assert flipped
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
     assert _items() == [] and _signals() == [] and _work_items() == []
     assert scheduled.hub.posts == 0
     assert all(row["outcome"] is None for row in _observations())
@@ -1049,10 +1077,8 @@ def test_policy_switched_off_during_resolution_defers_admission(
 
     expected = asyncio.run(resume_policy())
 
-    async def switch_to_trusted(
-        self: FakeRuns, source: ScheduledSource, wrapper_run_id: int
-    ) -> Any:
-        result = await original(self, source, wrapper_run_id)
+    async def switch_to_trusted_after_preflight(*args: Any, **kwargs: Any) -> Any:
+        decision = await original_resolve(*args, **kwargs)
         engine = create_async_engine(get_settings().database_url)
         try:
             store = PostgresPolicySettings(async_sessionmaker(engine, expire_on_commit=False))
@@ -1064,9 +1090,9 @@ def test_policy_switched_off_during_resolution_defers_admission(
             )
         finally:
             await engine.dispose()
-        return result
+        return decision
 
-    monkeypatch.setattr(FakeRuns, "__call__", switch_to_trusted)
+    monkeypatch.setattr(coworker_policy, "resolve_admission", switch_to_trusted_after_preflight)
     _pass()
     [item] = _items()
     assert (item["policy_level"], item["policy_version"], item["policy_source"]) == (
@@ -1075,6 +1101,7 @@ def test_policy_switched_off_during_resolution_defers_admission(
         "override",
     )
     assert item["work_item_id"] is not None
+    assert len(_occurrences()) == 1
 
 
 @pytest.mark.parametrize("path", ["freshness", "refusal"])
@@ -2647,3 +2674,317 @@ def test_personal_auth_after_the_issue_ends_the_item_with_a_comment(
         if c["issue_url"].endswith(f"/{item['issue_number']}")
     ]
     assert any("no person to own" in c["body"] for c in issue_comments)
+
+
+# --- normalized scheduled failures (ADR 0312, #6380) ------------------------------------
+
+
+def _occurrences() -> list[dict[str, Any]]:
+    return _sql(
+        "SELECT * FROM curie.signal_occurrences "
+        "WHERE signal_key = 'ci.scheduled_test_failure' AND source_system_kind = 'github' "
+        "ORDER BY created_at, id"
+    )
+
+
+def test_one_admission_emits_one_scheduled_failure_occurrence(scheduled: Scheduled) -> None:
+    item, _work_item = _admitted_once(scheduled)
+
+    [occurrence] = _occurrences()
+    assert occurrence["signal_family"] == "ci"
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "failed"
+    assert occurrence["source_system_kind"] == "github"
+    assert occurrence["source_host"] == "github.com"
+    assert occurrence["resource_native_id"] == str(REPO_ID)
+    assert occurrence["subject_native_id"] == item["work_item_key"]
+    assert occurrence["logical_work_key"] == item["work_item_key"]
+    assert occurrence["provider_event_id"] == str(item["wrapper_run_id"])
+    assert occurrence["sub_result_key"].startswith("sha256:")
+    assert len(occurrence["sub_result_key"]) <= 80
+    assert occurrence["envelope"]["job"] == JOB
+    assert occurrence["envelope"]["assertion"] == ASSERTION
+    assert occurrence["connection_provenance"]["code_host_installation_id"] is not None
+
+    _pass()
+    _pass()
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1
+
+
+def test_two_failures_in_one_wrapper_emit_two_distinct_occurrences(
+    scheduled: Scheduled,
+) -> None:
+    run_id = next(_RUNS)
+    other = "src/other.test.ts > Other > renders"
+    scheduled.runs.answer(run_id, (admission(run_id), admission(run_id, assertion=other)))
+
+    _pass()
+    _pass()
+
+    occurrences = _occurrences()
+    assert len(occurrences) == 2
+    assert {row["provider_event_id"] for row in occurrences} == {str(run_id)}
+    assert len({row["sub_result_key"] for row in occurrences}) == 2
+    assert {row["logical_work_key"] for row in occurrences} == {
+        _key(ASSERTION),
+        _key(other),
+    }
+    assert len(_signals()) == 2
+    assert len(_items()) == 2
+
+
+def test_excluded_observation_emits_no_scheduled_failure_occurrence(
+    scheduled: Scheduled,
+) -> None:
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, ScheduledExclusion(_repository(), run_id, "wrapper_rerun"))
+
+    _pass()
+
+    assert _occurrences() == []
+    assert _items() == []
+
+
+def test_already_fixed_exclusion_records_no_occurrence_and_admits_nothing(
+    scheduled: Scheduled,
+) -> None:
+    # A source-level already-fixed exclusion is resolved before the qualifying
+    # failure tuple exists; it emits no occurrence and admits no repair.
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, ScheduledExclusion(_repository(), run_id, "already_fixed"))
+
+    _pass()
+    _pass()
+
+    assert _occurrences() == []
+    [observation] = _observations()
+    assert observation["outcome"] == "already_fixed"
+    assert _items() == [] and _signals() == [] and _work_items() == []
+    assert scheduled.hub.posts == 0
+
+
+def test_autonomy_off_records_verified_occurrence_without_repair_work(
+    scheduled: Scheduled,
+) -> None:
+    _sql(
+        "UPDATE curie.coworker_work_types SET autonomy_override = :lvl"
+        " WHERE slug = 'scheduled-ci-repair'",
+        {"lvl": int(AutonomyLevel.OFF)},
+    )
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+
+    _pass()
+
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert occurrence["logical_work_key"] == _key(ASSERTION)
+    [observation] = _observations()
+    assert observation["wrapper_run_id"] == run_id and observation["outcome"] is None
+    assert _items() == [] and _signals() == [] and _work_items() == []
+    assert scheduled.hub.posts == 0
+
+    _sql(
+        "UPDATE curie.coworker_work_types SET autonomy_override = :lvl"
+        " WHERE slug = 'scheduled-ci-repair'",
+        {"lvl": int(AutonomyLevel.TRUSTED)},
+    )
+    _pass()
+    [item] = _items()
+    assert item["work_item_id"] is not None
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1 and len(_work_items()) == 1
+
+
+def test_admission_denied_records_verified_occurrence_without_repair_work(
+    scheduled: Scheduled,
+) -> None:
+    _sql(
+        "UPDATE curie.coworker_work_types SET admission_mode = 'deny'"
+        " WHERE slug = 'scheduled-ci-repair'"
+    )
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+
+    _pass()
+
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert occurrence["logical_work_key"] == _key(ASSERTION)
+    [observation] = _observations()
+    assert observation["wrapper_run_id"] == run_id and observation["outcome"] is None
+    assert _items() == [] and _signals() == [] and _work_items() == []
+    assert scheduled.hub.posts == 0
+    _pass()
+    assert len(_occurrences()) == 1
+
+    _sql(
+        "UPDATE curie.coworker_work_types SET admission_mode = 'allow'"
+        " WHERE slug = 'scheduled-ci-repair'"
+    )
+    _pass()
+    [item] = _items()
+    assert item["work_item_id"] is not None
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1 and len(_work_items()) == 1
+
+
+def test_scheduled_occurrence_is_durable_before_policy_and_survives_rollback(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api.factory_autonomy_store import PostgresPolicySettings
+
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+    visible_at_policy: list[list[str]] = []
+    original_resolve = PostgresPolicySettings.resolve
+
+    async def probe_resolve(self: Any, factory: Any, workflow: Any) -> Any:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            maker = async_sessionmaker(engine, expire_on_commit=False)
+            async with maker() as session:
+                rows = await session.scalars(
+                    text(
+                        "SELECT provider_event_id FROM curie.signal_occurrences"
+                        " WHERE signal_key = 'ci.scheduled_test_failure'"
+                    )
+                )
+                visible_at_policy.append([str(row) for row in rows])
+        finally:
+            await engine.dispose()
+        return await original_resolve(self, factory, workflow)
+
+    monkeypatch.setattr(PostgresPolicySettings, "resolve", probe_resolve)
+    original_settle = factory_scheduled_intake._settle_in
+
+    async def rollback_settlement(*args: Any, **kwargs: Any) -> bool:
+        return False
+
+    monkeypatch.setattr(factory_scheduled_intake, "_settle_in", rollback_settlement)
+
+    _pass()
+
+    assert visible_at_policy == [[str(run_id)]]
+    occurrences = _occurrences()
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert _items() == [] and _signals() == [] and _work_items() == []
+    [observation] = _observations()
+    assert observation["outcome"] is None
+
+    monkeypatch.setattr(factory_scheduled_intake, "_settle_in", original_settle)
+    _pass()
+    [item] = _items()
+    assert item["work_item_id"] is not None
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1 and len(_items()) == 1 and len(_work_items()) == 1
+    [settled] = _observations()
+    assert settled["outcome"] == "admitted"
+
+
+def test_retry_and_repeated_observation_emit_one_occurrence(
+    scheduled: Scheduled,
+) -> None:
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, ScheduledRunUnavailable("503"), (admission(run_id),))
+
+    _pass()
+    assert _occurrences() == []
+    [pending] = _observations()
+    assert pending["outcome"] is None
+
+    _pass()
+    [occurrence] = _occurrences()
+    assert occurrence["provider_event_id"] == str(run_id)
+    assert len(_signals()) == 1
+
+    _pass()
+    assert [row["id"] for row in _occurrences()] == [occurrence["id"]]
+    assert len(_signals()) == 1 and len(_items()) == 1 and len(_work_items()) == 1
+
+
+def test_later_generation_keeps_its_own_occurrence_identity(scheduled: Scheduled) -> None:
+    first, cancelled_at = _settle_by_closing(scheduled)
+    later = next(_RUNS)
+    scheduled.runs.answer(later, (admission(later, head=LATER_HEAD),))
+    scheduled.runs.created[later] = cancelled_at + timedelta(minutes=1)
+
+    _pass()
+    _pass()
+
+    occurrences = _occurrences()
+    assert {row["provider_event_id"] for row in occurrences} == {
+        str(first["wrapper_run_id"]),
+        str(later),
+    }
+    assert {row["logical_work_key"] for row in occurrences} == {_key(ASSERTION)}
+    assert len(occurrences) == 2
+
+
+def test_concurrent_replay_of_one_observation_emits_one_occurrence_and_receipt(
+    scheduled: Scheduled, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api.forges.hosts import factory_tracker
+    from curie_api.forges.registry import forges_registry
+    from forge_fakes.github import INSTALLATION_ID
+
+    async def noop_items(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    monkeypatch.setattr(factory_scheduled_intake, "_drive_items", noop_items)
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id),))
+    settings = get_settings()
+    api = factory_tracker(forges_registry(settings)).config.api_url.rstrip("/")
+
+    async def go() -> None:
+        engine = create_async_engine(get_settings().database_url, pool_size=12)
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+
+        async def observe() -> None:
+            async with httpx.AsyncClient() as http:
+                await factory_scheduled_intake.poll_scheduled(
+                    maker,
+                    settings,
+                    http,
+                    repo=REPO,
+                    api=api,
+                    token="installation-token",
+                    installation_id=INSTALLATION_ID,
+                    repository={"id": REPO_ID, "full_name": REPO, "default_branch": "main"},
+                )
+
+        try:
+            await asyncio.gather(*(observe() for _ in range(6)))
+        finally:
+            await engine.dispose()
+
+    asyncio.run(go())
+
+    assert len(_occurrences()) == 1
+    assert len(_items()) == 1
+    assert [row["wrapper_run_id"] for row in _signals()].count(run_id) == 1
+    [observation] = _observations()
+    assert observation["outcome"] == "admitted"
+
+
+def test_long_annotation_keeps_a_bounded_occurrence_key_and_admits(scheduled: Scheduled) -> None:
+    long_assertion = "suite > renders " + "x" * 5000
+    run_id = next(_RUNS)
+    scheduled.runs.answer(run_id, (admission(run_id, assertion=long_assertion),))
+
+    _pass()
+
+    [occurrence] = _occurrences()
+    assert occurrence["sub_result_key"].startswith("sha256:")
+    assert len(occurrence["sub_result_key"]) <= 80
+    assert occurrence["envelope"]["assertion"] == long_assertion
+    assert len(_signals()) == 1
+    assert len(_items()) == 1

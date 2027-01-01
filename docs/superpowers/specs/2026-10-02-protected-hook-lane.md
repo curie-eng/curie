@@ -489,7 +489,7 @@ When an actual stream entry exists but its intent is still preparing, the
 protected consumer parks it privately without model execution, XACK,
 dead-letter/terminalization or a delivery retry-budget charge. Recheck the
 binding before dispatch; a committed transition resumes that same entry,
-while a failed transition permits terminal acknowledgement without execution.
+while a failed transition permits terminal acknowledgment without execution.
 API admission reconciliation owns preparing intents even if the caller never
 retries. Each intent records broker-time creation, a 300-second deadline and
 a maximum of ten reconciliation attempts. Run reconciliation every five

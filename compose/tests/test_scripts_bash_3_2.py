@@ -1518,6 +1518,186 @@ def test_cluster_drivers_refuse_missing_context_before_cluster_commands(
 
 
 @pytest.mark.parametrize(
+    ("relative_path", "args"),
+    [
+        ("scripts/chart-runtime-e2e.sh", []),
+        ("charts/curie/ci/runtime/connector-readiness-runtime.sh", ["--namespace", "test-guard"]),
+        ("cli/scripts/recovery-drill.sh", ["--surface", "cluster"]),
+    ],
+)
+def test_cluster_drivers_refuse_forbidden_contexts_even_with_force(
+    relative_path: str, args: list[str], tmp_path: Path
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command_log = tmp_path / "cluster-commands"
+    for tool in ("kubectl", "helm", "kind", "curie", "docker", "uv"):
+        _write_executable(
+            bin_dir / tool,
+            '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$CLUSTER_COMMAND_LOG"\nexit 97\n',
+        )
+    forbidden = "k" + "8" + "scratch"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURIE_BIN": str(bin_dir / "curie"),
+        "CURIE_E2E_NAMESPACE": "test-forbidden-context",
+        "CURIE_E2E_RELEASE": "test-forbidden-context",
+        "CLUSTER_COMMAND_LOG": str(command_log),
+    }
+    for key in ("CURIE_E2E_KUBE_CONTEXT", "CONNECTOR_READINESS_CONTEXT", "CURIE_2428_CONTEXT"):
+        env.pop(key, None)
+    result = subprocess.run(
+        ["bash", str(REPO_ROOT / relative_path), *args, "--context", forbidden, "--force"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "forbidden kube context" in result.stderr, result.stdout + result.stderr
+    assert not command_log.exists(), command_log.read_text() if command_log.exists() else ""
+
+
+def test_chart_runtime_accepts_a_permitted_context_and_forwards_it(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command_log = tmp_path / "kubectl-argv"
+    for tool in ("kubectl", "helm"):
+        _write_executable(
+            bin_dir / tool,
+            '#!/bin/sh\nprintf "%s %s\\n" "$0" "$*" >> "$CLUSTER_COMMAND_LOG"\nexit 97\n',
+        )
+    context = "run" + "-scratch"
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "KUBECONFIG": str(tmp_path / "isolated-kubeconfig"),
+        "CLUSTER_COMMAND_LOG": str(command_log),
+    }
+    env.pop("CURIE_E2E_KUBE_CONTEXT", None)
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "scripts" / "chart-runtime-e2e.sh"),
+            "--context",
+            context,
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert "forbidden kube context" not in result.stderr, result.stdout + result.stderr
+    assert command_log.exists(), result.stdout + result.stderr
+    lines = command_log.read_text().splitlines()
+    assert lines[0].split()[0].endswith("kubectl"), lines
+    assert f"--context {context}" in lines[0], lines
+
+
+def test_recovery_drill_permitted_context_reaches_no_helm_install_stop(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command_log = tmp_path / "cluster-commands"
+    for tool in ("kubectl", "helm", "kind", "docker", "uv"):
+        _write_executable(
+            bin_dir / tool,
+            '#!/bin/sh\nprintf "%s\\n" "$0 $*" >> "$CLUSTER_COMMAND_LOG"\nexit 97\n',
+        )
+    _write_executable(bin_dir / "curie", "#!/bin/sh\nexit 97\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CURIE_BIN": str(bin_dir / "curie"),
+        "CURIE_E2E_NAMESPACE": "test-permitted-context",
+        "CURIE_E2E_RELEASE": "test-permitted-context",
+        "CLUSTER_COMMAND_LOG": str(command_log),
+    }
+    env.pop("CURIE_E2E_KUBE_CONTEXT", None)
+    result = subprocess.run(
+        [
+            "bash",
+            str(REPO_ROOT / "cli" / "scripts" / "recovery-drill.sh"),
+            "--surface",
+            "cluster",
+            "--context",
+            "scratch-cluster",
+            "--force",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "cluster surface is wired to refuse soak ownership" in result.stderr, (
+        result.stdout + result.stderr
+    )
+    assert not command_log.exists(), command_log.read_text() if command_log.exists() else ""
+
+
+def test_connector_readiness_keeps_retained_refusals_and_forwards_permitted_context(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    command_log = tmp_path / "kubectl-argv"
+    _write_executable(
+        bin_dir / "kubectl",
+        '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CLUSTER_COMMAND_LOG"\nexit 97\n',
+    )
+    _write_executable(bin_dir / "uv", "#!/bin/sh\nexit 97\n")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "CLUSTER_COMMAND_LOG": str(command_log),
+    }
+    env.pop("CONNECTOR_READINESS_CONTEXT", None)
+    script = str(
+        REPO_ROOT / "charts" / "curie" / "ci" / "runtime" / "connector-readiness-runtime.sh"
+    )
+    for context, namespace, expected in (
+        ("xProdCurietechAi", "test-guard", "refusing context"),
+        ("xStagingCurietechAi", "test-guard", "refusing context"),
+        ("kind-ci-fixture", "curie", "refusing namespace"),
+    ):
+        if command_log.exists():
+            command_log.unlink()
+        result = subprocess.run(
+            ["bash", script, "--context", context, "--namespace", namespace, "--force"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode != 0, result.stdout + result.stderr
+        assert expected in result.stderr, result.stdout + result.stderr
+        assert not command_log.exists(), command_log.read_text() if command_log.exists() else ""
+    result = subprocess.run(
+        [
+            "bash",
+            script,
+            "--context",
+            "kind-ci-fixture",
+            "--namespace",
+            "test-guard",
+            "--force",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert "refusing" not in result.stderr, result.stdout + result.stderr
+    assert command_log.exists(), result.stdout + result.stderr
+    assert command_log.read_text().startswith("--context kind-ci-fixture ")
+
+
+@pytest.mark.parametrize(
     ("filename", "class_name", "context_env", "image_env", "namespace"),
     [
         (

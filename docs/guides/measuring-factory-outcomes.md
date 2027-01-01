@@ -37,7 +37,7 @@ and aggregation/pricing in
 [`factory_usage.py`](../../apps/api/src/curie_api/factory_usage.py).
 `requests` sum retries and CI repair requests on the work item. Deduplicate by
 work item and request IDs; do not sum both the work item total and its request
-breakdown. Reconcile relabelled attempts by issue so one issue is counted once
+breakdown. Reconcile relabeled attempts by issue so one issue is counted once
 in your outcome denominator.
 
 ## Define the cohort before the run
@@ -71,7 +71,7 @@ Use these definitions consistently:
   all delegated issues. Report failures, cancellations, and pending separately.
 - **Model cost per accepted or merged outcome:** cost of every attempt for
   the cohort / accepted or merged outcomes, respectively. Include failed,
-  cancelled, retried, and CI repair work. If the denominator is zero, the
+  canceled, retried, and CI repair work. If the denominator is zero, the
   metric is undefined, not zero.
 - **Human effort per outcome:** all measured cohort preparation, supervision,
   review, and rework minutes / accepted or merged outcomes. Track one-time
@@ -114,7 +114,7 @@ usage in this example.
 | Accepted and merged PR | 6 | 24 USD | 150 |
 | Open PR, not accepted | 2 | 8 USD | 50 |
 | Failed without PR | 1 | 5 USD | 20 |
-| Cancelled without PR | 1 | 3 USD | 10 |
+| Canceled without PR | 1 | 3 USD | 10 |
 | **Total** | **10** | **40 USD** | **230** |
 
 Of the 40 USD estimate, 28 USD is implementer usage and 12 USD reviewer usage.

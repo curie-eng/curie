@@ -209,14 +209,23 @@ provide the equivalent provider-specific steps.
    invoke
    `$review-pr <pr-url>`. The [PR review guide](guides/factory-pr-review.md)
    covers component details, coverage, manual tests and approved feedback.
-5. **Answer questions or request a revision.** When the factory needs
-   something it cannot find, it investigates first, then posts its numbered
+5. **Answer questions or request a revision.** The factory decides small open
+   choices itself, such as a format or a default, and lists them under "Decided
+   without asking" near the top of the pull request; a comment there changes
+   them. It asks when a choice is hard to undo: it deletes or migrates data,
+   changes permissions or security, costs a lot of money, changes something
+   users see that the ticket doesn't mention, or overturns a recorded decision.
+   It also asks when the ticket contradicts itself or lacks a fact that only its
+   people have. It investigates first, then posts at most three numbered
    questions as one comment on the ticket and stops; the ticket carries
-   `curie-factory:questions`. Answer with a plain comment on the ticket, from
+   `curie-factory:questions`. Each question has 2 to 4 options with the
+   recommended one first, so `1A` is a full answer. Answer with a plain comment on the ticket, from
    someone who could have started it (on Jira, someone the binding allows to
    start work). No mention and no relabel: the factory reads the whole thread
    and starts again. It asks at most three rounds per ticket. Edits, bot
-   comments and comments older than the question never answer it. On the pull
+   comments and comments older than the question never answer it. For a GitHub
+   ticket, a reply that mentions the app in the run's Slack thread answers too;
+   see [Follow a run's progress in Slack](#follow-a-runs-progress-in-slack). On the pull
    request, an authorized reviewer's plain
    comment starts a revision on GitHub, with no mention. So does a submitted
    Comment or Request changes review, and one submitted review is one revision
@@ -247,11 +256,14 @@ provide the equivalent provider-specific steps.
 6. **Stop or retry deliberately.** Remove the factory label or close the issue
    to cancel. Running work remains cancellation requested until termination
    is observed; an existing PR remains open and linked. After resolving a
-   failure, re-add the label or send an authorized mention. To answer the
+   failure, re-add the label or send an authorized mention. For a GitHub ticket,
+   mentioning the app with only the word `restart` in the run's Slack thread
+   starts a stopped run again too; see
+   [Follow a run's progress in Slack](#follow-a-runs-progress-in-slack). To answer the
    factory's questions, comment on the ticket and leave the label in place;
-   removing it cancels the question. Relabelling replaces the current run;
+   removing it cancels the question. Relabeling replaces the current run;
    inspect existing work first.
-   After a reinstall or lost factory storage, a still-labelled issue whose
+   After a reinstall or lost factory storage, a still-labeled issue whose
    factory pull request is open is not run again; its status comment links
    that pull request, and several open ones are refused until one remains. A
    closed or merged one stops the old label from running again, while a label
@@ -275,14 +287,27 @@ release/pod health inspection in the quickstart. See
 The default bundle has an implementer, a plan reviewer, and a diff reviewer.
 It requires a plan verdict before source edits and a diff approval before a
 publication request. The plan review runs once and is advisory: its findings
-carry into the failing test and the implementation. The diff review loop has
-at most five completed rounds, and a review call that returns no verdict does
-not count as one. Blocking findings request changes; nonblocking notes can
-accompany approval. The bundle's review gate also stops new work late in the
+carry into the failing test and the implementation. The diff review loop
+stops at the fifth request for changes; an approval, or a review call that
+returns no verdict, does not count as one. Blocking findings request changes;
+nonblocking notes can accompany approval. From the third round on, a rare edge
+case becomes a note, and the pull request lists it as a known limit. A gap in
+text, such as an incomplete pull request body, becomes a note too, and the
+implementer is told to correct the body before publication; a false or unproven
+claim that could mislead the person who merges still blocks. Real defects, such as a
+wrong result on a real input, an unmet criterion, lost data or a security
+problem, block in every round. When the last review of the run
+still asks for changes, the work is not lost: it opens as a **draft** pull
+request that says on top that review did not approve it, with the open
+findings. The run then ends as needing a person. Please fix the findings there,
+ask for the fix in a comment on the pull request, or close it. Only a person
+marks the draft ready for review. The bundle's review gate also stops new work late in the
 execution: no new implementation round near the deadline, and only an
-approved change may still be published at the end. Ambiguous requirements,
-exhausted review rounds, unavailable reviewer calls, and a run out of time
-end with `Could not complete:` rather than an invented result.
+approved change, or the draft above, may still be published at the end. Ambiguous requirements,
+unavailable reviewer calls, and a run out of time
+end with `Could not complete:` rather than an invented result. So does the last
+review when showing the change would do harm by itself, for example because the
+patch holds a real credential.
 
 These gates belong to the installed bundle. The platform does not claim that
 all bundles ran tests or that a model's approval proves correctness. The
@@ -304,6 +329,16 @@ request. Split such work out or implement it outside the factory. Toolchain
 changes, required services, dependency routes, execution deadlines, and build
 resources also constrain which tickets can finish.
 
+A ticket can also be too big for one run, because it needs several new
+mechanisms at once. When one part is useful on its own and the rest builds on
+it, the factory builds that part, and the pull request says what is left out.
+Merging it may close the ticket, so open a new ticket for the rest. Otherwise
+the factory asks one question that proposes how to split the ticket. When a part
+keeps drawing review findings and the main part works without it, the factory
+takes that part out after the third review and names it as a follow-up in the
+pull request. What it publishes still needs the diff reviewer's approval. A comment
+that says which part to build, or to build all of it, settles that.
+
 ## CI is part of the result
 
 After publication, the platform waits for checks within the execution deadline.
@@ -316,11 +351,15 @@ delegated proof policy, the gate applies the binding's deep label (`ci:deep`
 for this repository) once per head before it reads any check result. The
 label starts the repository's scoped delegated-test workflow on that head;
 the pull request itself is never closed or reopened, so its own CI is not
-cancelled. Proof is every configured job passing in one native run on the
+canceled. Proof is every configured job passing in one native run on the
 head, never a check that passed while its tests were skipped or deferred.
 A job failure returns the run to implementation. If the jobs never run, the
 run stops unverified and the notice says to add the label or push with it
-present.
+present. If the delegated names do not match the binding's configured jobs,
+the label cannot help: the run stops unverified and the notice lists the
+names that were not accepted and the accepted ones. The branch may predate a
+change to that setting, so update it from its base branch and ask the factory
+to run again.
 
 GitLab uses pipeline status on the merge-request head; GitHub Actions log and
 rerun behavior does not apply to it. Jira Cloud with GitHub uses GitHub CI.
@@ -342,7 +381,13 @@ is authoritative for base-branch failures, required Python checks, and timeouts.
 
 A factory agent can name one Slack channel for run progress. Set it with `curie cluster factory-progress <agent> --slack-channel C0EXAMPLE1`, clear it with `--no-slack-channel`, and inspect it by passing neither flag; `curie local factory-progress` does the same on the local stack. The Console agent page has the same setting as the field "Slack progress channel". The agent must already have exactly one Slack channel binding for that channel, and that binding's app identity posts. If it is not, `factory-progress` fails and names the command that fits. A missing binding is fixed with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1`, or, when another agent already holds the default Slack identity on that channel, with `curie cluster surfaces <agent> --add slack=C0EXAMPLE1 --adapter <identity>` under a free declared identity. A channel bound under more than one Slack identity is fixed by listing the bindings with `curie cluster surfaces <agent>` and removing the extra with `curie cluster surfaces <agent> --remove slack=C0EXAMPLE1 --adapter <identity>`. Run each fix, and then `factory-progress` again, against the same target as the failed command. As API reference, the command sends `PATCH /agents/{agent_id}` with `{"factory_slack_channel": "C0EXAMPLE1"}` (`null` clears it), and the API answers 409 `factory_slack_channel_unbound` when the agent does not have exactly one such binding. Runs that are live at or after that moment get one Slack root message per WorkItem, kept across revisions, whose first reply is a progress card edited in place as the run moves through its steps, with one reply mentioning the requester when the pull request is ready or the run needs a person. A WorkItem keeps its thread when the channel changes: later revisions still post in the channel its root went to, and only WorkItems that start afterwards root in the new channel. Clearing the channel stops every thread the progress lane rooted for it: no new WorkItem roots there, and the existing configured threads get no further replies and no further card edits either. A thread started by a Slack kickoff keeps its own progress either way (see [Factory Slack kickoff](operations.md#factory-slack-kickoff) and [Factory Slack progress](operations.md#factory-slack-progress)). Tracker status comments are unchanged. Delivery is at least once, and a rejected post stays owed and retries.
 
-A person steers by explicitly mentioning the app in that run thread, which asks for a revision of the same pull request on its existing branch. Plain thread replies do not steer. The API resolves the Slack sender in the receiving app's workspace, requires one active operator-managed GitHub account link for that person on the pull request's host, reads the account's current login and the pull request (open, on the run's branch), applies the existing pull request write authority, and admits the revision through the existing revision queue; a running request queues it behind. The full reply is kept as JSON in the revision objective, and no approval is added. Only the owner can steer a personal WorkItem. If the owner's enrollment generation has advanced, their mention revalidates the active enrollment after the worker confirms teardown. The revision runs as the owner. On an installation in personal mode a service WorkItem cannot be steered. Every other case is refused and the refusal code is posted in the thread. Nothing in a mapped root starts ordinary chat. GitHub is the only code host with account links today, so other hosts refuse. Worker settings are in the [operations reference](operations.md#factory-slack-progress), and account links in [factory Slack steering](operations.md#factory-slack-steering).
+In a public thread of a public repository, the reply that asks also shows the questions; for a private repository it only says that there is a question. While the factory's questions wait for an answer, a person can answer them in that thread: mention the app in a reply, with the answer in the same message. The answer is copied to the ticket as a comment that names the person's GitHub account, and the run starts again, exactly as if the person had answered there. So anyone who can read the ticket can read the answer. Who may answer is the ticket's own rule: the person needs a linked GitHub account with write access, the ticket must be open and still carry its label. A reply that cannot be used is told why and starts nothing, and the ticket always takes the answer instead. This works for GitHub tickets; for tickets on another tracker, answer on the ticket.
+
+When a run stopped without a pull request and needs a person, for example because the model account ran out of credit, mention the app in that thread with only the word `restart` (or `start again`). It starts a new run from the beginning, which has its own cost, exactly as removing the factory label and adding it back does. The same people may do it, and the reply says why when nothing was started. A run that has a pull request is not started over; while it is open, mention the app and describe the change instead. See [restarting a stopped run in Slack](operations.md#restarting-a-stopped-run-in-slack).
+
+At any other time, a person steers by explicitly mentioning the app in that run thread, which asks for a revision of the same pull request on its existing branch. Plain thread replies do not steer. The API resolves the Slack sender in the receiving app's workspace, requires one active GitHub account link for that person on the pull request's host, reads the account's current login and the pull request (open, on the run's branch), applies the existing pull request write authority, and admits the revision through the existing revision queue; a running request queues it behind. The full reply is kept as JSON in the revision objective, and no approval is added. Only the owner can steer a personal WorkItem. If the owner's enrollment generation has advanced, their mention revalidates the active enrollment after the worker confirms teardown. The revision runs as the owner. On an installation in personal mode a service WorkItem cannot be steered. Every other case is refused and the refusal code is posted in the thread. Nothing in a mapped root starts ordinary chat. GitHub is the only code host with account links today, so other hosts refuse. Worker settings are in the [operations reference](operations.md#factory-slack-progress), and account links in [factory Slack steering](operations.md#factory-slack-steering).
+
+A person whose reply is refused because they have no account link, for an answer or a restart as for steering, also gets a private message with a link to connect their own Slack and GitHub accounts, when the operator has [set it up](operations.md#account-linking-in-service-mode). Then they send the reply again.
 
 Developers enroll and start a personal run from the [personal subscription guide](guides/personal-subscription.md).
 

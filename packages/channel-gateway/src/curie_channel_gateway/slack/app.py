@@ -191,7 +191,7 @@ def _stop_session_runner(client: Any) -> None:
 
     - ``close()`` stops the app monitor, the message processor and the worker
       pool, but ``client.current_session_runner.is_alive()`` is still True
-      afterwards, so each connection built leaves one thread behind.
+      afterward, so each connection built leaves one thread behind.
     - With a session installed (a socketpair standing in for the websocket),
       ``close()`` then setting the runner's event and joining it for 3 s
       leaves it alive: the pass in ``run_until_completion`` loops while its
@@ -614,7 +614,7 @@ class SocketModeConnection(Connection):
 
     def run(self) -> None:
         # The supervisor never reuses a connection, so a close that landed
-        # before run is final: honour it rather than clearing it.
+        # before run is final: honor it rather than clearing it.
         if self._closed.is_set():
             return
         presence = self._presence

@@ -58,6 +58,7 @@ from curie_api.schemas.channels import ChannelBindingWrite
 from curie_api.schemas.publications import PublicationCreate
 from curie_api.sweeper import sweep_expired_approvals
 from curie_internal import sandbox_token
+from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from curie_telemetry import record_metric
 from curie_test_support.valkey import connect_or_skip
 from fastapi import Response
@@ -9451,3 +9452,71 @@ def test_concurrent_auto_policy_deliveries_of_one_dedupe_key_are_arbitrated(
     assert sorted(response.status_code for response in responses) == [201, 409], [
         (response.status_code, response.text[:200]) for response in responses
     ]
+
+
+UNAPPROVED_BODY = f"{UNAPPROVED_DRAFT_LINE}\n\nOpen findings:\n\n> - AC1\n\n---\n\nChange add."
+
+
+@pytest.mark.parametrize("policy", ["approve", "auto"])
+def test_a_body_that_says_review_did_not_approve_opens_a_draft(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+    policy: str,
+) -> None:
+    """ADR 0321: the declaration alone makes it a draft, whatever the operator set."""
+
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    if policy == "auto":
+        _set_publication_policy(
+            client, auth_headers, deployment["agent_id"], {"publication_policy": "auto"}
+        )
+
+    payload = _publication_payload(deployment["id"])
+    _, draft = _create_publication(client, {**payload, "body": UNAPPROVED_BODY})
+    ordinary = _publication_payload(deployment["id"])
+    quoted = f"Change add.\n\n{UNAPPROVED_DRAFT_LINE}"
+    _, normal = _create_publication(client, {**ordinary, "body": quoted})
+
+    assert draft["open_as_draft"] is True
+    assert draft["status"] == ("approved" if policy == "auto" else "pending")
+    assert normal["open_as_draft"] is False
+
+
+def test_unapproved_work_never_revises_an_open_pull_request(
+    publication_stack: tuple[TestClient, str],
+    auth_headers: dict[str, str],
+    clean_db: None,
+) -> None:
+    client, _ = publication_stack
+    deployment = _create_deployment(client, auth_headers)
+    first = _publication_payload(deployment["id"])
+    _, opened = _create_publication(client, first)
+    _execute(
+        "UPDATE curie.publications SET status = 'succeeded', terminal_at = now(), "
+        "patch_bytes = NULL, outcome_history_ready_at = now() WHERE id = :id",
+        {"id": uuid.UUID(opened["id"])},
+    )
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET pr_number = 7, "
+        "pr_url = 'https://github.com/acme-corp/bot/pull/7', head_sha = :head "
+        "WHERE id = (SELECT lineage_id FROM curie.publications WHERE id = :id)",
+        {"id": uuid.UUID(opened["id"]), "head": "b" * 40},
+    )
+    revision = _publication_payload(
+        deployment["id"], conversation_id=first["conversation_id"], base_sha="b" * 40
+    )
+
+    refused = client.post(
+        "/v1/internal/publications",
+        json={**revision, "body": UNAPPROVED_BODY},
+        headers=WORKER_HEADERS,
+    )
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "publication.unapproved_revision"
+
+    # The same revision without the declaration is an approved one, and goes through.
+    status, revised = _create_publication(client, {**revision, "body": "Change add."})
+    assert status == 201
+    assert revised["open_as_draft"] is False

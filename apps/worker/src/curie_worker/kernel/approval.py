@@ -308,7 +308,7 @@ def _approval_card_message(
             cancel=Action(label="Reject", value=approval_id),
             # ADR 0297: display only. The revision a flagged preparation names,
             # read from the stored arguments; the API judges every
-            # acknowledgement against its own creation snapshot.
+            # acknowledgment against its own creation snapshot.
             source_revision=displayed_source_revision(granted_arguments),
             # An approval decision may carry a reason (#1053). This says
             # only that, semantically; each adapter decides how to
@@ -558,7 +558,7 @@ async def _settle_if_decided_before_registration(
     The record precedes every delivery, so an operator can resolve it, or
     the sweeper expire it, while the card post is still in flight. Its
     resume then finds no card ref and finishes, and nothing else would
-    settle the card this pause registers afterwards. So once the card is
+    settle the card this pause registers afterward. So once the card is
     registered, the pause reads its record back: a decided record settles
     the card now, and a pending one leaves it to the resume.
 
@@ -1417,7 +1417,7 @@ async def _pause_for_approval(
             # A V1 receipt (an ordinary row, which a source signer route
             # creates) echoes no arguments, so the card reads the revision
             # from the arguments this turn sent. Display only: the API judges
-            # an acknowledgement against its own creation snapshot.
+            # an acknowledgment against its own creation snapshot.
             granted_arguments=(
                 created.granted_arguments
                 if created.granted_arguments is not None

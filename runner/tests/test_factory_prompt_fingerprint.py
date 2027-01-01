@@ -295,6 +295,27 @@ def test_ci_fix_round_needs_no_initial_fingerprint(capture_run: CaptureRun) -> N
     assert c.state()["fingerprint"] is None
 
 
+def test_an_edit_after_a_late_diff_approval_can_be_reviewed_and_published(
+    capture_run: CaptureRun,
+) -> None:
+    """An approval spends no diff round, so a late edit gets a new review (#6483)."""
+    c = capture_run
+    c.prompt()
+    c.run.read_issue()
+    c.run.review(c.helpers.PLAN, "APPROVE")
+    for n in range(4):
+        c.run.review(c.helpers.DIFF, "CHANGES")
+        c.helpers.rework(c.session, n)
+    assert "round 5: APPROVED" in c.run.review(c.helpers.DIFF, "APPROVE")
+    c.helpers.rework(c.session, 4)
+
+    assert "round 5: APPROVED" in c.run.review(c.helpers.DIFF, "APPROVE")
+
+    published = c.run.pre(c.helpers.PUBLISH, {})
+    assert published is not None
+    assert published["hookSpecificOutput"]["permissionDecision"] == "allow"
+
+
 def test_initial_fingerprint_tolerates_slow_contended_checkout_within_hook_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

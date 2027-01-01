@@ -136,8 +136,8 @@ def test_public_steering_orders_with_maintenance(
     drain_public(stack)
     drain_public(stack)
     replies = stack.slack.thread_posts(stack.factory_token, root)
-    assert [post.text for post in replies if "Guidance applied" in post.text] == [
-        f"Guidance applied to execution {revision_id}."
+    assert [post.text for post in replies if "using the saved message" in post.text] == [
+        "The run is now using the saved message."
     ]
     _promote(item_id)
     assert [r["id"] for r in stack.requests()] == (

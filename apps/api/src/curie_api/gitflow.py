@@ -1010,7 +1010,7 @@ def resolve_target_agent(
     Returns None when the push should be ignored -- a branch with no matching
     target, exactly as an unmatched branch is ignored today. Raises
     ``TargetUnresolved`` when it should be REJECTED, which is a different thing:
-    the author declared a target and it cannot be honoured, so silence would
+    the author declared a target and it cannot be honored, so silence would
     look like a deploy that worked.
 
     ``named_elsewhere`` is the agent the target names IF it exists but is bound

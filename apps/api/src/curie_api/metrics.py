@@ -233,7 +233,7 @@ async def _gather_ordered(*coros: Coroutine[Any, Any, Any]) -> list[Any]:
     level row preempt them. ``cost_known`` awaited BOTH of its queries before
     either conversion, so there a later query's failure legitimately beat an
     earlier response's conversion failure; both of its units are "query only"
-    and it converts afterwards.
+    and it converts afterward.
 
     There is no type parameter, because the units are heterogeneous even within
     one ``summary`` call: four floats and one list of rows. The elements are

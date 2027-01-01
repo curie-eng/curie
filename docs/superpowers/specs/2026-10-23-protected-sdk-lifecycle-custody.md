@@ -38,7 +38,7 @@ performs useful I/O in construction, this profile is unavailable.
 ## Projection and guarded launch context
 
 Introduce a distinct kubernetes-custodied-pod-v1 projection and protected-sdk-custody-v1 SDK
-profile. Old v1 observations cannot be relabelled. Keep the existing static Skill projection
+profile. Old v1 observations cannot be relabeled. Keep the existing static Skill projection
 semantics and the original three Secret-slot purposes. Add explicit public delivery slots,
 never unknown fields inside an existing Secret:
 
@@ -190,7 +190,7 @@ challenged case abort. The host registers the two exact fresh session intents in
 exclusive custody and fsyncs file+directory. It then creates the named immutable trial
 context, containing the two intent UUIDs and binding request_id/request_digest in addition
 to the trial shape above (these are explicit required trial members). That original context
-CREATE is the post-fsync acknowledgement. No RPC or control-writable marker stands in for
+CREATE is the post-fsync acknowledgment. No RPC or control-writable marker stands in for
 it.
 
 The mediator only GETs that predeclared exact context name, within the precommitted
@@ -507,7 +507,7 @@ noncontroller principals are distinct, valid authenticated Kubernetes usernames 
 controller/system identities. This is a separate closed record type/decoder contract, not
 permission to mutate ControlProfile v1 or add unknown map members. These are Kubernetes
 principals, not additions to B2 broker credential issuances; no existing mediator
-CredentialReference is silently duplicated/relabelled. G2 retains its exact grammar and
+CredentialReference is silently duplicated/relabeled. G2 retains its exact grammar and
 binds the actual new admission/RBAC/profile artifacts through their existing digests. The
 realizing contract PR includes full exact schema/negative vectors and explicit version
 selection before dependent admission/projection consumers.

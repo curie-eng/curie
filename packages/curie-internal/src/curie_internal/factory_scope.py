@@ -145,6 +145,7 @@ PUBLIC_API_SOURCES: tuple[str, ...] = (
     "apps/api/src/curie_api/identity/slack.py",
     "apps/api/src/curie_api/memory_rules_context.py",
     "apps/api/src/curie_api/requester_instruction_context.py",
+    "apps/api/src/curie_api/signal_catalog.py",
     "apps/api/src/curie_api/turn_progress.py",
     "apps/api/src/curie_api/workitem_dispatch.py",
     "packages/aci-protocol/src/aci_protocol/events.py",
@@ -514,7 +515,7 @@ def combine(derived: Scope, model: Scope) -> Scope:
     requirement that is not a level 0..4 count as unknown. The result is
     always consistent: architecture and unknown carry None, and a None
     requirement never carries an admissible category. Evidence is the union,
-    labelled by provenance.
+    labeled by provenance.
     """
     categories = (_known_category(derived.category), _known_category(model.category))
     category = max(categories, key=lambda name: _RANK[name])

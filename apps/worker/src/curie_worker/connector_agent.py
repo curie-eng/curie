@@ -32,7 +32,7 @@ a withdrawn connector running for as long as the agent stayed unprovisioned
 
 That prune has one exclusion, and only on that branch: no Secret of ANY name is
 manageable there. The branch is entered because the named Secret is absent, so
-an owner-labelled Secret still live at that moment is by construction one whose
+an owner-labeled Secret still live at that moment is by construction one whose
 name the render no longer matches -- and the name is release-scoped, so a
 re-release, or drift between the worker's `CURIE_RELEASE` and the CLI's
 `--release`, is enough to produce exactly that. It is the operator's real
@@ -251,7 +251,7 @@ def reconcile_agent(
             )
 
     # Hidden from the plan rather than filtered out of its result: the plan's job
-    # is "own it and no longer declare it -> delete it", and that judgement is
+    # is "own it and no longer declare it -> delete it", and that judgment is
     # correct. What is wrong is calling this object ours to begin with.
     manageable = [obj for obj in live if identity(obj) not in protected]
 
@@ -379,7 +379,7 @@ def prune_agent(
     `unprovisioned` branch above and for the same reason. The owned Secret is
     minted by `curie cluster deploy` from values the cluster deliberately does
     not hold (ADR-0086); only a render names it, and there is no render on this
-    path. So an owner-labelled Secret alive here cannot be told apart from the
+    path. So an owner-labeled Secret alive here cannot be told apart from the
     operator's live credential, and deleting it is unrecoverable and breaks
     every connector pod on its next restart. Kind is the safe discriminator
     here, and only here.

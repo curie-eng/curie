@@ -2,7 +2,7 @@
 
 Runs ``personal_enrollments.reconcile_custody`` on an interval: reclaim staging
 whose lease lapsed, delete the Secrets of abandoned and retiring rows by their
-recorded UID, and sweep labelled orphans from the grant namespace. It is its
+recorded UID, and sweep labeled orphans from the grant namespace. It is its
 own loop, not a step of the WorkItem reconciler, so factory enablement never
 turns custody cleanup off. It runs when the grant namespace is configured and
 ``CURIE_PERSONAL_CUSTODY_RECONCILER_ENABLED`` is not false.

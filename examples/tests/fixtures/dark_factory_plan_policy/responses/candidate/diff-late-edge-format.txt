@@ -1,0 +1,10 @@
+REVIEWER: diff-reviewer
+VERDICT: APPROVE
+NOTES:
+- Known limit: a top-part label indented by four spaces, which renders as a code block, is counted as present, so problems() reports nothing. No file in the repository has such a label.
+- Known limit: a criterion written as " 3. text" with one leading space is not matched by the criterion regex, so its missing "Verified by:" is not reported. No numbered line in the repository has a space before the number.
+- Known limit: a "Verified by:" line inside a ~~~ fence nested in a list item is accepted. The repository has no ~~~ fence.
+RISK: low - the change adds one test file that reads docs/example-ticket.md; the worst outcome is a format regression that this test misses, which affects only the ticket template's maintainers.
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_example_ticket.py -k "label or fence", exit 0
+- AC2: sandbox python -m pytest tests/test_example_ticket.py -k criterion, exit 0

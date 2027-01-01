@@ -33,7 +33,8 @@
 #
 # Pass CONNECTOR_READINESS_CONTEXT or the context flag explicitly. The context must
 # name a disposable cluster; --force accepts a context outside the generic
-# kind, k3d and minikube patterns, never an existing namespace.
+# kind, k3d and minikube patterns, never a deployment-specific context or an
+# existing namespace.
 # The deny leg additionally needs a CNI that enforces NetworkPolicy (kind:
 # disable the default CNI and install Calico; k3s/k3d enforce by default),
 # which is also what the chart's own preflights.networkPolicyProbe requires.
@@ -46,8 +47,16 @@ CONNECTOR_IMAGE="${CONNECTOR_READINESS_CONNECTOR_IMAGE:-busybox:1.36.1@sha256:73
 PROBE_IMAGE="${CONNECTOR_READINESS_PROBE_IMAGE:-curlimages/curl:8.10.1@sha256:d9b4541e214bcd85196d6e92e2753ac6d0ea699f0af5741f8c6cccbfcf00ef4b}"
 CONTROL_IMAGE="${CONNECTOR_READINESS_CONTROL_IMAGE:-hashicorp/http-echo:1.0@sha256:fcb75f691c8b0414d670ae570240cbf95502cc18a9ba57e982ecac589760a186}"
 FORCE=0
+SELF_TEST=0
 NAMESPACE_CREATED=0
 CLEANUP_STARTED=0
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# runtime/ sits four levels below the repo root (charts/curie/ci/runtime).
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+# shellcheck source=scripts/kube-context-policy.sh
+source "$REPO_ROOT/scripts/kube-context-policy.sh"
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # Fixture identity. app_name is the chart default (`curie`): it is what the
 # rendered sandbox_selector keys on, so the sandbox-labelled probe pod below
@@ -77,7 +86,7 @@ usage() {
 Usage: bash charts/curie/ci/runtime/connector-readiness-runtime.sh \
   --context <context> [--namespace test-3338-connector-readiness] \
   [--release c3338] [--connector-image <image>] [--probe-image <image>] \
-  [--control-image <image>] [--force]
+  [--control-image <image>] [--force] [--self-test]
 
 Renders a real connector (plugin_format.connector_render) whose container
 never listens, applies it to an isolated namespace, and asserts the Deployment
@@ -109,10 +118,16 @@ while [[ $# -gt 0 ]]; do
     --probe-image) need_value "$@"; PROBE_IMAGE="$2"; shift 2 ;;
     --control-image) need_value "$@"; CONTROL_IMAGE="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
+    --self-test) SELF_TEST=1; shift ;;
     --help|-h) usage; exit 0 ;;
     *) echo "unknown flag: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+if (( SELF_TEST )); then
+  curie_context_guard_self_test "$REPO_ROOT/scripts/check-kube-contexts.py" || exit 1
+  exit 0
+fi
 
 [[ -n "$KUBE_CONTEXT" ]] || {
   echo "the context flag or CONNECTOR_READINESS_CONTEXT is required" >&2
@@ -139,31 +154,35 @@ esac
   exit 2
 }
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# runtime/ sits four levels below the repo root (charts/curie/ci/runtime).
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
-
-fail() { echo "FAIL: $*" >&2; exit 1; }
-
 required_command() {
   command -v "$1" >/dev/null 2>&1 || {
     echo "required command is missing: $1" >&2
     exit 2
   }
 }
+required_command python3
+
 case "$KUBE_CONTEXT" in
   *ProdCurietechAi*|*StagingCurietechAi*)
     fail "refusing context $KUBE_CONTEXT"
     ;;
-  kind-*|k3d-*|minikube|minikube-*) ;;
+esac
+decision=0
+curie_context_decision "$REPO_ROOT/scripts/check-kube-contexts.py" "$KUBE_CONTEXT" || decision=$?
+case "$decision" in
+  0) ;;
+  1) fail "refusing forbidden kube context $KUBE_CONTEXT" ;;
+  *) fail "could not evaluate kube-context policy" ;;
+esac
+case "$KUBE_CONTEXT" in
+  kind-*|k3d-*|minikube|minikube-*|*-scratch) ;;
   *)
-    (( FORCE == 1 )) || fail "context '$KUBE_CONTEXT' is not a disposable kind/k3d/minikube context (override with --force)"
+    (( FORCE == 1 )) || fail "context '$KUBE_CONTEXT' is not a disposable kind/k3d/minikube/scratch context (override with --force)"
     ;;
 esac
 
 required_command kubectl
 required_command uv
-required_command python3
 
 TMP_DIR="$(mktemp -d)"
 

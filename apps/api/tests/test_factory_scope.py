@@ -892,14 +892,19 @@ def test_repo_every_served_model_module_is_a_public_api_source() -> None:
 
 
 HOOK_SCHEMAS_PATH = "apps/api/src/curie_api/hook_source_policy_schemas.py"
+SIGNAL_CATALOG_PATH = "apps/api/src/curie_api/signal_catalog.py"
 
 
-def test_repo_served_model_outside_schemas_is_architecture(repo_catalog: BoundaryCatalog) -> None:
-    assert (REPO_ROOT / HOOK_SCHEMAS_PATH).is_file()
-    result = classify(repo_catalog, _bytes(modify(HOOK_SCHEMAS_PATH)))
+@pytest.mark.parametrize("path", [HOOK_SCHEMAS_PATH, SIGNAL_CATALOG_PATH])
+def test_repo_served_model_outside_schemas_is_architecture(
+    repo_catalog: BoundaryCatalog, path: str
+) -> None:
+    assert (REPO_ROOT / path).is_file()
+    assert is_public_api_source(path)
+    result = classify(repo_catalog, _bytes(modify(path)))
     assert result == ScopeClassification(
         category="architecture",
-        evidence=(f"architecture: public API source changed: {HOOK_SCHEMAS_PATH}",),
+        evidence=(f"architecture: public API source changed: {path}",),
         required_level="unknown",
     )
 

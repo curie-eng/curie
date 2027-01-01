@@ -119,7 +119,7 @@ class PageFaults:
 class WriteFaults:
     """Injectable write failures, one shot each, keyed by `Operation`.
 
-    `InMemoryMarkedComments` honours them for `Operation.UPSERT_MARKED`; a
+    `InMemoryMarkedComments` honors them for `Operation.UPSERT_MARKED`; a
     tracker's marked comments share the one object the tracker was built with
     (``InMemoryTracker.write_faults``).
     """
@@ -302,7 +302,7 @@ class InMemoryMarkedComments(_Declared):
         return UpsertResult(MarkedComment(comment_id, target, encoded), written=True)
 
     async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> UpsertResult:
-        """Honours ``write_faults`` for `Operation.UPSERT_MARKED`."""
+        """Honors ``write_faults`` for `Operation.UPSERT_MARKED`."""
 
         self._gate(Operation.UPSERT_MARKED)
         self.write_faults.before(Operation.UPSERT_MARKED)
@@ -652,7 +652,7 @@ class InMemoryTracker(_Declared):
         if notice.disposition is Disposition.MENTION:
             return any(event.event_id == notice.event_id for event in self._timeline)
         if notice.disposition is Disposition.ANSWER:
-            # Open and labelled now, and the comment still stands (#5789 decision 3).
+            # Open and labeled now, and the comment still stands (#5789 decision 3).
             comment = self._comments._find(ReplyTarget.on_issue(notice.issue), notice.event_id)
             return (
                 self.label in issue.labels

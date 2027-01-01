@@ -269,20 +269,11 @@ networking:
 nodes:
   - role: control-plane
 YAML
-  python3 - "$temp_root/calico.yaml" <<'PY'
-import hashlib
-import pathlib
-import sys
-import urllib.request
-
-url = "https://raw.githubusercontent.com/projectcalico/calico/v3.28.2/manifests/calico.yaml"
-with urllib.request.urlopen(url, timeout=30) as response:
-    manifest = response.read()
-expected = "be59408bf990e96276f631d2f9285c2a0f9802194c0ad1cecdb6d9c52623a1c8"
-if hashlib.sha256(manifest).hexdigest() != expected:
-    raise SystemExit("Fix pin Calico manifest digest mismatch")
-pathlib.Path(sys.argv[1]).write_bytes(manifest)
-PY
+  calico_src="$repo_root/.github/scripts/calico.yaml"
+  [[ -f "$calico_src" ]] || fail "vendored Calico manifest is missing"
+  cp "$calico_src" "$temp_root/calico.yaml"
+  echo "be59408bf990e96276f631d2f9285c2a0f9802194c0ad1cecdb6d9c52623a1c8  $temp_root/calico.yaml" \
+    | sha256sum --check --strict || fail "Fix pin Calico manifest digest mismatch"
   # Register ownership before creation, including a partial kind startup.
   provision_cluster_owned=1
   trap 'exit 130' INT

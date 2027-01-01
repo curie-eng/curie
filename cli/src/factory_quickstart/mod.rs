@@ -364,7 +364,7 @@ pub(super) fn creates_local_cluster(actions: &[Action]) -> bool {
     actions.iter().any(is_local_cluster_create_action)
 }
 pub const DEFAULT_MODEL: &str = "z-ai/glm-5.3-flash";
-pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-5";
+pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
 pub const DEFAULT_BUDGET_USD: f64 = 5.0;
 /// Per-run output token allowance for factory agents (#4939). The generic
@@ -375,7 +375,7 @@ pub const GVISOR_OFF_SET: &str = "security.gvisor.mode=off";
 pub const POLL_INTAKE: &str = "poll";
 /// Display model matching the dark-factory bundle's `progress/phases.json`.
 /// The runner resolves the reviewers' `opus` alias from the credential and override.
-pub const REVIEWER_MODEL: &str = "openai/gpt-6.1-sol";
+pub const REVIEWER_MODEL: &str = "openai/gpt-6.2-sol";
 /// The OpenRouter credit one factory run should have available (#3935).
 pub const RUN_CREDIT_USD: f64 = 5.0;
 

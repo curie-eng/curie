@@ -410,7 +410,7 @@ async def notify_turn_not_started(
     except Exception:  # noqa: BLE001 - broad catch kept at a failure boundary
         # FAIL CLOSED. The two errors are not symmetric: a notice skipped for
         # a turn that did fail costs the person the seconds until the
-        # lease-expiry reclaim redelivers, which is the behaviour before this
+        # lease-expiry reclaim redelivers, which is the behavior before this
         # change; a notice sent for a turn that succeeded costs them the
         # answer permanently.
         logger.warning(
@@ -653,7 +653,7 @@ async def notify_delivery_exhausted(self: Kernel, qevent: QueuedTurn) -> None:
 async def interrupt_thread(
     self: Kernel, thread_key: str, reason: str, *, expected: SandboxHandle | None = None
 ) -> bool:
-    """Hard-stop the thread's live turn. True if a live runner was signalled.
+    """Hard-stop the thread's live turn. True if a live runner was signaled.
 
     ``expected`` fences the signal to one checked route (ADR 0270 decision 3):
     the route is read again, and unless it still equals ``expected`` in every
@@ -772,7 +772,7 @@ async def release_thread(self: Kernel, thread_key: str) -> bool:
     a hang in the K8s control plane rather than the runner would otherwise
     stall this `asyncio.to_thread` -- and therefore the whole maintenance
     tick behind it -- indefinitely too, since `to_thread` is not
-    cancellable. A timed-out release is NOT swallowed here; it propagates
+    cancelable. A timed-out release is NOT swallowed here; it propagates
     like any other release failure, which the drain loop's per-request
     handler already logs and isolates from the rest of the batch.
 
@@ -870,10 +870,10 @@ async def release_thread(self: Kernel, thread_key: str) -> bool:
 
 async def interrupt_agent(self: Kernel, agent_id: uuid.UUID) -> int:
     """Interrupt every live turn belonging to an agent (kill switch). Returns
-    the number of turns signalled. The kill flag stays set (the API owns it),
+    the number of turns signaled. The kill flag stays set (the API owns it),
     so new runs are refused by the is_killed check until resume.
 
-    Threads are signalled concurrently, and each interrupt is individually
+    Threads are signaled concurrently, and each interrupt is individually
     bounded to `_KILL_INTERRUPT_TIMEOUT_S` (#742): a wedged runner on one
     thread must not delay -- let alone block -- the interrupt reaching the
     agent's other live threads. A timed-out or otherwise failed interrupt is

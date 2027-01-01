@@ -344,8 +344,8 @@ def displayed_source_revision(arguments: object) -> str | None:
     """The flagged revision an UNTRUSTED stored ticket names, for display only.
 
     Reads ``arguments["approval_ticket"]`` without any signature or freshness
-    check. A card may show it beside the acknowledgement control; the API
-    compares every acknowledgement with the revision it snapshotted from the
+    check. A card may show it beside the acknowledgment control; the API
+    compares every acknowledgment with the revision it snapshotted from the
     verified ticket at creation, never with this value.
     """
     if not isinstance(arguments, dict):

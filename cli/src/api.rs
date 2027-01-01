@@ -2865,7 +2865,7 @@ fn work_item_retry_refusal(status: reqwest::StatusCode, body: &str) -> crate::ex
             "no retry authority remains; readmit through the tracker if policy allows"
         }
         "not_found" => "run `curie cluster work-items` without an id to list the known work items",
-        "work_item_cancelled" => "a cancelled work item cannot be rerun; readmit it through the tracker",
+        "work_item_cancelled" => "a canceled work item cannot be rerun; readmit it through the tracker",
         "readmit_pending" => "a readmission is already pending; wait for it to be admitted",
         "no_failed_request" => {
             "only a work item whose newest request failed can be rerun; reread it with `curie cluster work-items ID`"
@@ -3295,6 +3295,29 @@ impl ApiClient {
             .json()
             .await
             .context("decoding directory administration response")
+    }
+
+    /// End one identity link (`POST /identity/admin/{tenant}/links/{id}/revoke`).
+    pub async fn revoke_identity_link(
+        &self,
+        tenant_id: uuid::Uuid,
+        link_id: uuid::Uuid,
+    ) -> Result<serde_json::Value> {
+        let response = self
+            .http
+            .post(format!(
+                "{}/identity/admin/{tenant_id}/links/{link_id}/revoke",
+                self.base_url
+            ))
+            .header("X-API-Key", &self.api_key)
+            .send()
+            .await
+            .context("account link removal request")?;
+        Self::expect_ok(response, "account link removal")
+            .await?
+            .json()
+            .await
+            .context("decoding account link removal response")
     }
 
     pub async fn put_directory_config(

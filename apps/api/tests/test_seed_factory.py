@@ -72,7 +72,7 @@ def test_factory_seed_exposes_console_facts(isolated_migration_db: Any, capsys: 
         assert published["pr"]["number"] == 5001
         assert published["pr"]["status"] == "open"
         assert items[ids["failed_work_item_id"]]["actionable_cause"].startswith("failed:")
-        assert items[ids["cancelled_work_item_id"]]["actionable_cause"].startswith("cancelled:")
+        assert items[ids["cancelled_work_item_id"]]["actionable_cause"].startswith("canceled:")
         questions = items[ids["questions_work_item_id"]]
         assert [r["terminal_cause"] for r in questions["requests"]] == ["questions_asked"]
         assert questions["pr"] is None

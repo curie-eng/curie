@@ -150,7 +150,7 @@ class UiEvidenceCapture:
 
 
 def _bindable(state: str, *, base_sha: str, manifest: dict[str, Any]) -> bool:
-    """Decision 2: whether an image of ``state`` may be labelled for this publication.
+    """Decision 2: whether an image of ``state`` may be labeled for this publication.
 
     ``before`` binds only to the publication base. ``after`` binds only to the
     candidate tree, named directly or, for a checkout declared exactly clean,

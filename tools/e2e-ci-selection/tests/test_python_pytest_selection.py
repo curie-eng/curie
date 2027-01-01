@@ -117,6 +117,8 @@ RESOURCE_RETRY_FILE = "tools/factory-e2e/tests/test_factory_resource_retry.py"
 RETRY_LIVE_FILE = "tools/factory-e2e/tests/test_factory_retry_live.py"
 SHARD_NEIGHBOR = "tools/factory-e2e/tests/test_c4_reinstall_publication.py"
 PRIVATE_IMPORT_STEP = "API private import boundaries"
+TOKEN_SCAN_STEP = "Token and tenant name scan"
+TOKEN_SCAN_FILE = "tools/factory-e2e/tests/test_recordings_hygiene.py"
 ALWAYS_RUN_PYTHON_STEPS = (
     "Explicit kube-context policy",
     "Alembic revision gate",
@@ -591,6 +593,25 @@ def test_python_static_gates_stay_unconditional() -> None:
     )
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_token_scan_runs_on_every_pull_request_and_fails_the_static_job(
+    tmp_path: Path, exit_code: int
+) -> None:
+    """#6563: the scan reaches a pull request that defers the pytest shards."""
+    job = _python_job(STATIC_JOB)
+    assert "if" not in job
+    assert "continue-on-error" not in job
+    step = _named_steps(STATIC_JOB)[TOKEN_SCAN_STEP]
+    assert "if" not in step
+    assert "continue-on-error" not in step
+    assert (REPO_ROOT / TOKEN_SCAN_FILE).is_file()
+
+    result, arguments = _record_uv_step(tmp_path, step, environment={}, exit_code=exit_code)
+
+    assert arguments == ["run", "pytest", "-q", "-n", "0", TOKEN_SCAN_FILE]
+    assert result.returncode == exit_code
+
+
 def test_static_job_holds_exactly_the_moved_gates_in_order() -> None:
     """The static gates preserve order, with private imports immediately after sync."""
     static_names = [
@@ -607,6 +628,8 @@ def test_static_job_holds_exactly_the_moved_gates_in_order() -> None:
         PRIVATE_IMPORT_STEP,
         "Explicit kube-context policy",
         "CLI pytest file list",
+        # #6563 added this scan after the move.
+        TOKEN_SCAN_STEP,
         *MOVED_STATIC_STEPS[1:4],
         # ADR 0232 (#4610) added this gate after the move.
         "Contract migration timing gate",

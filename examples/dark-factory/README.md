@@ -24,11 +24,14 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    decision shows that the behaviour was chosen and the ticket does not
    acknowledge that, or if no change here can fix the cause, it asks before it
    builds anything. Then it continues, or calls `mcp__curie__ask_questions`
-   with a short summary of its findings (about 600 characters) and 1 to 10
+   with a short summary of its findings (at most 600 characters) and 1 to 3
    numbered questions. Once the questions are posted the platform ends the
    session: no further tool call runs, and the run is not prompted to continue.
-3. `pin_criteria`: pin the acceptance criteria, or ask on the ticket when the
-   request is ambiguous.
+   See "Decide or ask" below for what it asks.
+3. `pin_criteria`: pin the acceptance criteria, with a value for each small
+   choice the ticket left open. When the ticket is too big for one run, build the part
+   that the rest builds on and name the rest in the pull request, or, when
+   there is no such part, ask one question that proposes two or three tickets.
 4. `plan`: read the repository's own guidance, find its test commands, and
    write a plan.
 5. `plan_review`: [`agents/plan-reviewer.md`](agents/plan-reviewer.md)
@@ -41,7 +44,7 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    the rendered candidate patch, the net change from the run's base commit
    exactly as it will be published (committed, staged, unstaged and untracked
    changes together), against every criterion, and approves it or sends it back
-   to `implement` (never to `plan`), for at most 5 completed rounds. The
+   to `implement` (never to `plan`), for at most 5 `CHANGES`. The
    candidate is built without running clean or process filter programs, so a
    change to a path with a `filter` attribute is refused with a reason naming
    that path. The gate records the patch file's sha256 when the review starts
@@ -52,7 +55,20 @@ reviewer subagents check it on a stronger model. The skill walks ten phases:
    catches a missing or persistently changed patch at verdict time but does
    not defeat a transient replace and restore, or forged gate state.
 9. `publish`: publish one pull request, or end with `Could not complete:` and
-   the reason.
+   the reason. The body follows
+   [`references/pull-request-text.md`](skills/implement-issue/references/pull-request-text.md):
+   a short summary in everyday words, what changed, how it was built with
+   pictures that fit the kind of change, what was tested and what to know before
+   the merge. The full record sits in a closed `Technical details` section below.
+   The diff reviewer compares the draft text and pictures with the code first.
+   The reviewer also grades the risk as `low`, `medium` or `high`, with the
+   reason. The grade is in the visible text, and the exact line is under
+   `## Merge risk`. It is advice for the person who merges and gates nothing.
+   When the change is visible on a web page the repository can serve in the
+   sandbox, the run also leaves screenshots from before and after it, and the
+   platform posts them in one comment on the pull request (GitHub only). See
+   [`references/ui-evidence.md`](skills/implement-issue/references/ui-evidence.md).
+   A missing screenshot never holds up the pull request.
 10. `wait_ci`: the pull request's checks run and the platform waits on them
    and reports this phase.
    A failure sends a new message in the same run with the failing checks, and
@@ -146,16 +162,22 @@ Carry every finding into implementation, resolve each blocking finding before
 the diff review, and include each finding and its resolution in that review prompt.
 
 The diff loop (`implement` and
-`review_diff`) runs at most 5 completed rounds, and `wait_ci` back to
-`implement` at most 3. A round counts only when the reviewer returns a
-verdict. When the diff reviewer still asks for changes on round 5, a reviewer
-stays unavailable, or the review gate stops the run, the run publishes
-nothing. Its final reply starts with `Could not complete:` and stays under
-1,500 characters, with at most three numbered maintainer questions under
-`Decisions needed:` and three reusable facts under `Settled:`. Unresolved
-blockers appear only as independent maintainer decisions; omitted blockers
-are counted explicitly. Settled facts cover completed work, verified results
-or run metadata. The platform's status comment on the issue carries that handoff.
+`review_diff`) stops at the fifth `CHANGES`, and `wait_ci` goes back to
+`implement` at most 3 times. The round is the number of `CHANGES` so far plus
+one. An approval spends no round, so when the checkout changes after an
+approval, the next review shows the same round again. At most 7 diff reviews
+complete in one loop, whatever their verdicts; only the hook keeps that count.
+An approval from the seventh can still be published.
+When the diff reviewer still asks for changes in the last review, or too late
+for another round, the finished work opens as a draft pull request (see "A draft
+after the last review"). When a reviewer stays unavailable or the review gate
+stops the run for another reason, the run publishes nothing. Its final reply
+starts with `Could not complete:` and stays under 1,500 characters, with at most
+three numbered maintainer questions under `Decisions needed:` and three reusable
+facts under `Settled:`. Unresolved blockers appear only as independent
+maintainer decisions; omitted blockers are counted explicitly. Settled facts
+cover completed work, verified results or run metadata. The platform's status
+comment on the issue carries that handoff.
 
 A reviewer tags every finding `blocking` (the change would be incorrect or
 unverifiable, or misses a criterion) or `note` (an improvement that does not
@@ -165,23 +187,118 @@ agent carries plan-review notes into `implement`, and lists diff-review notes
 in the pull request body instead of editing code the diff reviewer already
 approved. Notes never start another review round.
 
+From round 3 on, a rare edge case is a note too. The hook adds that rule to the
+diff reviewer's prompt, with the round number; the prompts of rounds 1 and 2
+don't change. A rare edge case needs an input that nobody can point to in the
+issue, the repository or ordinary use, and its harm is small and easy to undo.
+The reviewer writes it as a `Known limit:` note, and the pull request lists it.
+Wrong results on real inputs, unmet criteria, failing checks, tests that pass
+without the change, lost data and security problems block in every round.
+
+A gap in text is a note from round 3 on too: missing, unclear or badly
+formatted words in the pull request body, a commit message, a code comment or
+the format of the verification table. For the body, such as a red-on-base
+procedure without its cleanup step, the reviewer writes `Fix before publishing:`
+and the approval message tells the agent to correct it first. The contract still
+requires that text; the hook does not check the correction. A false or unproven
+claim that could mislead the person who merges, such as a check reported as
+passed that did not run, still blocks. The plain text at the top of the body, from
+`## In short` to `## Before you merge`, is the exception in every round: the
+reviewer writes a `TEXT:` note and the agent corrects it before it publishes. The
+hook refuses a second review of an unchanged checkout, so sending back only that
+text would stop the run.
+
+### Narrow a change that keeps growing
+
+When the third review, or the fourth, still asks for changes, the hook tells the
+agent to look at where the findings are. A part of the ticket with its own
+mechanism, which the main part works without and which drew findings in at least
+two rounds, is taken out completely. The pull request names it as a follow-up.
+Findings about the main part are fixed as usual. A permission check, the safety
+of data, a wrong result and a missing test are never left out, and neither is
+anything when the ticket wants all of it together.
+
+From round 4 on the diff reviewer gets the matching rule. A part that was taken
+out this way is not an unmet criterion, but the reviewer sends the change back
+when it no longer does the main thing the ticket asks for, is less safe, or
+still holds pieces of the part. What ships needs an approval as before. A run on
+an open pull request never leaves a part out, because it may be published there.
+
+### Decide or ask
+
+When the ticket leaves a choice open and a wrong pick is easy to undo in the
+pull request, such as a format, a name, a default or a limit without a number,
+the agent takes the option it would recommend. The pull request lists the
+choice with its reason near the top, under `## Decided without asking`, and in
+its Decisions section. A purely technical choice is in the Decisions section
+alone.
+
+It asks only when the choice deletes, overwrites or migrates stored data,
+changes permissions or security, costs a lot of money, changes something users
+see that the ticket doesn't mention, or overturns a recorded decision, when two
+statements of the ticket can't both be true, or when only the ticket's people
+have a fact that it needs. Both reviewers apply the same list: they accept a
+small choice that the agent made, and send back a guess at one from the list.
+
+A question is in everyday words and has 2 to 4 options, each with what it means
+for the people concerned. The recommended option comes first and is marked, so
+`1A` is a full answer. The agent never asks a person to run a command or to
+check something by hand; the pull request says what was not checked.
+
+### A draft after the last review
+
+The last review of a run is the one whose `CHANGES` would be the fifth, or the
+seventh completed review. A review whose `CHANGES` comes at or after the round
+cutoff (`execution_deadline - execution_seconds/6`) is the last one too, because no
+new round may start then. For the last review the hook adds one question to the
+diff reviewer's prompt: may the patch be shown as a draft? The reviewer answers
+`DRAFT: no` only when showing the patch does harm by itself: it holds a
+credential that may be real, or personal or customer data, or a check that runs
+it could damage something. A security hole or a data loss bug is a `yes`: it
+harms nobody while nothing is merged, and a person has to see it to fix it.
+
+A review can take many minutes, and its reviewer can't be asked afterwards. So
+every review that starts 30 minutes or less before the round cutoff, or after it,
+gets the question. In a run shorter than 90 minutes, it is a third of the run's time
+instead of 30 minutes. When the verdict still comes before the cutoff and a review is
+left, the next round opens as usual and the answer is not used.
+
+After `VERDICT: CHANGES` with `DRAFT: yes` in the last review, the hook tells
+the agent to publish that exact checkout. It refuses any other checkout, and it
+writes the top of the body itself: a notice that review did not approve the
+change and that the run has no review or no time left, then the open findings.
+The platform opens every body with that notice as a draft and ends the run as
+needing a person, without waiting for CI
+([ADR 0321](../../docs/adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
+
+The run publishes nothing, as before, when the answer is `no` or missing, when
+the reviewer was not asked, in a follow-up or a CI fix round on an open pull
+request, and on a platform whose issue read does not offer `draft_publication`.
+It also publishes nothing when the time ends before a review of the current
+checkout, even if an earlier checkout got a `yes`, and after the deadline. The
+hook logs `draft_offered`, `draft_requested` or `draft_withheld` with its cause.
+
+A comment on the draft starts a new run with its own reviews. When that run is
+approved, its revision is an ordinary one. A person marks the pull request ready
+for review.
+
 [`hooks/review_gate.py`](hooks/review_gate.py) enforces this, because the main
 model does not follow the protocol reliably. It routes every sub-agent call to
 the right reviewer and refuses any other named `subagent_type`, strips
 `isolation` and `model`, forces `run_in_background: false`, and refuses
-reviews out of order. It counts a round only when a reviewer call completes
+reviews out of order. It counts a review only when a reviewer call completes
 with a verdict, so a refused admission, a call the runner refuses, or a reply
 without a verdict costs nothing; a reply without a verdict is reported as
 incomplete and may be retried. It refuses a second plan review, a diff review
 of a checkout the diff reviewer already approved, and a diff review of the
 exact checkout that last got `CHANGES` (no progress, so no round is spent),
-and it stops the run when the diff loop reaches its cap. A completed edit
+and it stops the run when either cap leaves no review to continue with. A completed edit
 inside the checkout after a diff approval clears that approval; an edit outside
 the checkout keeps it. It refuses `publish_changes` until
-the diff reviewer approves the current checkout. It writes the `plan_review`
+the diff reviewer approves the current checkout, except for the draft above. It writes the `plan_review`
 and `review_diff` phase lines, with the round, to the pod log, along with
 `curie_gate` lines such as `review_refused` (its causes include `round_cap`,
-written when the diff loop reaches its cap), `review_incomplete`,
+written when either cap stops the run), `review_incomplete`,
 `timing_recorded` and `timing_refused`. `report_progress` cannot record
 `implement` rounds 4 and 5 until #5203 is fixed, because the runner takes the
 `implement` cap from the `wait_ci` loop; the hook's own `review_diff` phase
@@ -205,12 +322,12 @@ review runs, and every earlier Bash timeout is cut to the time left before
 then. That timeout bounds only how long the agent waits in the foreground: a
 command still running at its timeout keeps running in the background until the
 execution deadline ends the sandbox. A command whose exit status was not
-observed is unfinished, so its check is never reported as passed, it supports
-no verification claim, and nothing is published on it. A checkout
-the diff reviewer approved may still be published until the deadline. Every
-stop or refusal carries the unresolved reviewer findings the hook retained, so
-the final reply can summarize the decisions and settled facts; those findings
-never reach the pod log.
+observed is unfinished, so its check is never reported as passed, it supports no
+verification claim, and nothing is published on it. A checkout the diff reviewer
+approved, or one that may open as a draft, may still be published until the
+deadline. Every stop or refusal carries the unresolved reviewer findings the
+hook retained, so the final reply can summarize the decisions and settled facts;
+those findings never reach the pod log.
 
 A run continues across prompts. Its state is keyed by `CURIE_SESSION_ID`
 (else the hook's own session id) plus the workspace, the root of the checkout
@@ -256,7 +373,7 @@ under `.curie/factory-investigation`, which the hook lists in the repository's
 fingerprint.
 
 Both reviewers declare the `opus` alias. The runner resolves it to
-`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.1-sol` for
+`claude-opus-5-5` for a direct Anthropic credential, `openai/gpt-6.2-sol` for
 an OpenRouter credential, or, for any other credential, the agent's own model
 when one is set and `claude-opus-5-5` otherwise, using the same credential as
 the main loop. Pin a reviewer model with
@@ -278,7 +395,10 @@ per-subagent ceiling, so the cap applies to the factory model's requests too.
 Plan on 5 USD of OpenRouter credit per run. Both the account balance and the
 key's own limit count, and the smaller one is what a run can spend. When
 OpenRouter refuses a reviewer call for credit (HTTP 402), the run ends with the
-out-of-credits cause and the review is not retried.
+out-of-credits cause and the review is not retried. One HTTP 402 is different:
+when only other running requests hold the credit, the runner waits about a
+minute and sends the same request again, up to three times. This covers the
+factory model and both reviewers.
 
 ## What the bundle can reach
 
@@ -296,7 +416,7 @@ out-of-credits cause and the review is not retried.
   its comments, its link, the execution's absolute UTC `execution_deadline`
   and total duration in seconds as `execution_seconds`. It stores nothing.
   The sandbox holds no tracker credential at all.
-  A failed or capped review produces the short `Could not complete:` handoff,
+  A failed review produces the short `Could not complete:` handoff,
   and the platform's factory status comment on the issue carries that result.
 - **Publication.** The built-in `mcp__curie__publish_changes` tool. The platform
   captures the patch and publishes it from a separate trusted job. The agent

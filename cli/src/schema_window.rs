@@ -810,8 +810,11 @@ print(json.dumps(graph))
         // Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
         // The Linear tracker kind requires 0216.
         // Hosted connector state token generation (ADR 0311) requires 0217.
-        assert_eq!(candidate.schema_min, "0217");
-        assert_eq!(candidate.schema_head, "0217");
+        // Publication pull request text digests require 0219.
+        // The 0220 merge revision joins both chains.
+        // Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
+        assert_eq!(candidate.schema_min, "0221");
+        assert_eq!(candidate.schema_head, "0221");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -910,7 +913,10 @@ print(json.dumps(graph))
         assert!(!live_in_window("0214", &current));
         assert!(!live_in_window("0215", &current));
         assert!(!live_in_window("0216", &current));
-        assert!(live_in_window("0217", &current));
+        assert!(!live_in_window("0217", &current));
+        assert!(!live_in_window("0219", &current));
+        assert!(!live_in_window("0220", &current));
+        assert!(live_in_window("0221", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

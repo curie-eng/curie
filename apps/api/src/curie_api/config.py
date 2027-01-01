@@ -217,7 +217,7 @@ class Settings(BaseSettings):
     db_pool_ready_starved_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
     db_pool_restart_starved_seconds: float = Field(default=120.0, ge=0, allow_inf_nan=False)
     # One deadline over the identity fence's advisory lock wait and its Valkey
-    # acknowledgement; expiry answers identity_writer_unavailable.
+    # acknowledgment; expiry answers identity_writer_unavailable.
     identity_fence_acquire_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
     # Single shared API key. Dev-only default; override in any shared deployment.
@@ -509,6 +509,12 @@ class Settings(BaseSettings):
     factory_model_auth_mode: Literal["service", "personal"] = "service"
     factory_github_app_client_id: str = ""
     factory_github_app_client_secret: SecretStr = SecretStr("")
+    # Service mode: people link their own Slack and GitHub accounts (ADR 0322).
+    # On by default; it offers nothing until the App client id and secret and an
+    # https Console origin are set. False stops new links and keeps existing ones.
+    factory_account_linking_enabled: bool = True
+    # The Console's absolute https origin (chart value console.origin).
+    console_origin: str = Field(default="", validation_alias="CURIE_CONSOLE_ORIGIN")
     # ADR 0278 (#5592): the worker and runner deliver, validate and acknowledge
     # the pinned document, so admission selects it by default.
     requester_coding_instructions_apply: bool = Field(

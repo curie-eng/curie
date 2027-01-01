@@ -2033,7 +2033,7 @@ class KubernetesSandboxClient:
     def reap_claim_templates(self, *, keep: set[str], created_before: datetime) -> list[str]:
         """Delete per-claim templates whose claim is gone; return their names.
 
-        Only templates this substrate labelled for a claim are candidates, never
+        Only templates this substrate labeled for a claim are candidates, never
         the chart's. A template whose claim is in ``keep``, that is not older
         than ``created_before``, or whose age is unreadable is spared, the same
         fail-safe direction as claim reaping. Deleting one removes its token

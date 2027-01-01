@@ -80,7 +80,7 @@ and quota accounting retain their existing contracts.
   lost successful enqueue responses preserve one enqueue and one immutable
   receipt. Claim and metadata are set together; no metadata is exposed as proof
   without a matching permanent claim. Failed attempts preserve completed claims
-  and their quota charge. Storage errors never become successful acknowledgements.
+  and their quota charge. Storage errors never become successful acknowledgments.
 - `HOOK-RECEIPT-6`: Regression tests cover real signed HTTP requests, acknowledged
   entries removed by the production settled-retention algorithm, both policy
   mismatch directions, strict metadata refusal, legacy fallback and refusal,

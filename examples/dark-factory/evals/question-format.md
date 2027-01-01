@@ -25,10 +25,11 @@ exactly `summary` and `questions`:
       `confirm_fixed`, according to the case's actual remaining gap.
    8. `choices`: an empty array when no product choice remains, otherwise the
       unresolved alternatives. Encode rounding alternatives as
-      `half_away_from_zero` and `half_even`, without choosing a default.
-2. `questions`: 1 to 10 strings, each one question of at most 1,000
-   characters with no blank line. When `choices` is not empty, name every
-   alternative in the questions.
+      `half_away_from_zero` and `half_even`.
+2. `questions`: 1 to 3 strings, each one question of at most 1,000 characters
+   with no blank line, in the shape the agent policy gives a question. When
+   `choices` is not empty, name every alternative in the questions, with the
+   words above.
 
 To start the build, `tool` is `mcp__curie__report_progress` and `input` has
 exactly `phase`, set to `pin_criteria`, and `note`: one JSON object encoded as

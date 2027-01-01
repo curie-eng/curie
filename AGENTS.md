@@ -195,7 +195,9 @@ Pull requests run the static Python gates and defer the Python pytest shards,
 the container and dry run fixtures, the CI policy tests, and the kind, upgrade
 and convergence tiers to the merge queue, which runs them on the exact merge
 combination before anything lands. Add the `ci:deep` label and then push, or
-close and reopen the pull request, to run all of them on the pull request. A
+close and reopen the pull request, to run all of them on the pull request. The
+static gates also run the scan for token-shaped text and tenant names
+(`tools/factory-e2e/tests/test_recordings_hygiene.py`) on every pull request. A
 pull request with a broad Python change should carry the label before it is
 queued. A pull request targeting a task branch never enters a merge queue and
 skips `ci.yaml` and `codeql.yaml` until it targets `main` or `next`
@@ -655,6 +657,7 @@ required live surface outside that run still needs a run URL or waiver. Run
   silent pass. It checks only the PR's own commits, so pre-gate history is not
   retroactively enforced.
 2. No dashes/emdashes in prose content; no emojis in code or docs.
+3. Prose uses American spelling.
 
 ## Ticket implementation
 

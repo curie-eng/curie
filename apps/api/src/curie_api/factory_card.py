@@ -18,7 +18,7 @@ from typing import Any
 
 from curie_internal.factory_phase_view import PhaseView, StageSlot
 
-from .factory_progress import pill_for
+from .factory_progress import PullRequestOutcome, pill_for
 from .factory_tracker_attention import live_lines
 
 WIDTH, HEIGHT = 878, 300
@@ -33,7 +33,7 @@ _STAGE_Y = 216
 _WRAPPED_STAGE_Y = 204
 _STAGE_LABEL_MAX = 20
 # Average advance of a 13 px semibold label character, and the clear space
-# kept between two neighbouring stage labels.
+# kept between two neighboring stage labels.
 _LABEL_CHAR_PX = 7.5
 _LABEL_GAP_PX = 8
 _LABEL_LINE_PX = 15
@@ -112,6 +112,7 @@ class CardInput:
     next_owner: str | None = None
     # A questions_asked completion that is not waiting on an outstanding round.
     questions_asked: bool = False
+    pr_outcome: PullRequestOutcome | None = None
 
 
 def _text(value: object, limit: int | None = None) -> str:
@@ -166,7 +167,7 @@ def _label_lines(label: str, count: int) -> list[str]:
     """A staged label on one line, or split at a word when it is too wide.
 
     The split falls at the word boundary that keeps the longer line shortest,
-    so neighbouring labels of a seven stage row do not run into each other.
+    so neighboring labels of a seven stage row do not run into each other.
     """
 
     width = _stage_step(count) - _LABEL_GAP_PX
@@ -255,6 +256,7 @@ def render_card(card: CardInput) -> str:
         retrying=card.retrying,
         waiting_on_answers=card.waiting_on_answers,
         questions_asked=card.questions_asked,
+        pr_outcome=card.pr_outcome,
     )
     subject = f"{card.repo} #{card.issue_number}"
     if card.revision_pr is not None:
@@ -292,6 +294,10 @@ def render_card(card: CardInput) -> str:
         state_line = "Waiting on answers"
     elif card.questions_asked:
         state_line = "Questions asked"
+    if card.pr_outcome == "merged":
+        state_line = "Pull request merged"
+    elif card.pr_outcome == "checks_passed":
+        state_line = "Pull request ready for review"
     if reviewer:
         review_text = f"reviewer {reviewer}"
     if cap is not None and card.phase_view.staged:
