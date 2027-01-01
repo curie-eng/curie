@@ -735,11 +735,14 @@ class BundleEditRefused(Exception):
 
 def _rewrite_zip(data: bytes, replaced: Mapping[str, bytes], out: io.BytesIO) -> None:
     with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
+        dst.comment = src.comment
         for old in src.infolist():
             new = zipfile.ZipInfo(old.filename, old.date_time)
             new.compress_type = old.compress_type
             new.create_system = old.create_system
             new.external_attr = old.external_attr
+            new.internal_attr = old.internal_attr
+            new.extra, new.comment = old.extra, old.comment
             edit = replaced.get(posixpath.normpath(old.filename))
             dst.writestr(new, src.read(old) if edit is None else edit)
 
@@ -749,12 +752,24 @@ def _rewrite_tar(
 ) -> None:
     with (
         tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as src,
-        tarfile.open(fileobj=out, mode="w:gz" if gzipped else "w:") as dst,
+        tarfile.open(
+            fileobj=out, mode="w:gz" if gzipped else "w:", pax_headers=src.pax_headers
+        ) as dst,
     ):
         for old in src:
             new = tarfile.TarInfo(old.name)
             new.type = tarfile.DIRTYPE if old.isdir() else tarfile.REGTYPE
             new.mode, new.mtime, new.size = old.mode, old.mtime, old.size
+            new.uid, new.gid, new.uname, new.gname = old.uid, old.gid, old.uname, old.gname
+            # The writer sets a size record when one is needed, a sparse file is
+            # written out in full, and the archive wide records are written once.
+            new.pax_headers = {
+                key: value
+                for key, value in old.pax_headers.items()
+                if key != "size"
+                and not key.startswith("GNU.sparse.")
+                and src.pax_headers.get(key) != value
+            }
             edit = replaced.get(posixpath.normpath(old.name))
             if edit is None:
                 dst.addfile(new, src.extractfile(old))

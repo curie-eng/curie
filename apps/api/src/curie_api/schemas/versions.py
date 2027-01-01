@@ -3,7 +3,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
-from ..models import GIT_FLOW_CREATED_BY
+from ..models import GIT_FLOW_CREATED_BY, Environment
 from .common import validate_optional_commit_sha
 
 
@@ -50,6 +50,8 @@ class BundleEdits(BaseModel):
 
     version_label: str
     created_by: str
+    # Where the new version will be deployed: the base must be what runs there.
+    environment: Environment
     # Path relative to the bundle root -> the file's whole new text.
     files: dict[str, str]
 

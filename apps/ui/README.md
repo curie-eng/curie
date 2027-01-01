@@ -102,8 +102,10 @@ honest `ComingSoon` stub (the Workspace section of Settings).
   bundle validator's 422 `errors[]` render inline under the editor.
 - Edit skills + Deploy new version: POSTs only the edited `SKILL.md` files to
   `/agents/{id}/versions/{vid}/bundle/edits`, where `{vid}` is the active
-  version, then activates a deployment of the version it returns. The API copies
-  every other file of the bundle unchanged. Never pack an archive from
+  version of the environment picked in the top bar, then activates a deployment
+  of the version it returns, naming `{vid}` as `expected_version_id`. The API
+  copies every other file of the bundle unchanged, and answers 409 when another
+  version was deployed there in the meantime. Never pack an archive from
   `/files`: it lists only part of the bundle.
 - Agent detail > Behavior packs: a settings-style panel over
   `GET/PUT /agents/{id}/behavior-packs` (#870). Toggles each opt-in pack (load

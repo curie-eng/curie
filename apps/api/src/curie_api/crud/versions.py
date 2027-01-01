@@ -77,6 +77,37 @@ async def create_version_row(
     return version
 
 
+async def create_version_with_bundle(
+    session: AsyncSession,
+    agent: Agent,
+    *,
+    version_id: uuid.UUID,
+    version_label: str,
+    created_by: str,
+    bundle_ref: str,
+    bundle_sha256: str,
+) -> AgentVersion:
+    """Insert a version whose bundle the server has already stored.
+
+    One commit, so the version is never visible without its bundle. ``bundle_ref``
+    is the server's own key, never a caller's (see ``BundleRefForbidden``).
+    """
+
+    version = AgentVersion(
+        id=version_id,
+        agent_id=agent.id,
+        tenant_id=agent.tenant_id,
+        version_label=version_label,
+        created_by=created_by,
+        bundle_ref=bundle_ref,
+        bundle_sha256=bundle_sha256,
+    )
+    session.add(version)
+    await session.commit()
+    await session.refresh(version)
+    return version
+
+
 async def create_version(
     session: AsyncSession,
     agent_id: uuid.UUID,

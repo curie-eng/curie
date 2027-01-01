@@ -10,7 +10,7 @@ import { WiredAgentFactoryProgress } from "./WiredAgentFactoryProgress";
 import { WiredFactoryAutonomy } from "./WiredFactoryAutonomy";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
-import { useAgentVersions, useVersionFiles } from "../../api/hooks";
+import { pickActiveVersion, useAgentVersions, useVersionFiles } from "../../api/hooks";
 import { channelIdentityKey, channelNamedIdentity } from "../../lib/format";
 import {
   createVersionFromEdits,
@@ -25,6 +25,7 @@ import {
   SLACK_ADDRESS_RE,
   type BundleIssue,
   type ChannelBinding,
+  type VersionOut,
 } from "../../api/client";
 import { nextVersionLabel } from "../../api/bundle";
 import { formatBundleFileText } from "./bundleFileText";
@@ -89,6 +90,16 @@ type ChannelRowState = {
   dirty: boolean;
 };
 
+// One agent's unsaved skill edits for one environment. They belong to the version
+// they were typed on, so that version stays open while a draft exists.
+type SkillDraft = {
+  baseId: string;
+  // Bundle path -> edited text.
+  files: Record<string, string>;
+  // Set once these exact edits are a version, so a retried deploy reuses it.
+  created?: VersionOut;
+};
+
 const TEAM_SCOPE_BINDING_KINDS = new Set(["github", "gitlab", "jira"]);
 
 // The wired agent-detail surface (FX2 headline). Opens from the Agents list:
@@ -104,10 +115,20 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
 
   const versions = useAgentVersions(agentId);
   const activeVersion = versions.versions.find((v) => v.id === versions.activeVersionId) ?? null;
-  const files = useVersionFiles(agentId, versions.activeVersionId);
+  const versionLabel = (id: string | null) => versions.versions.find((v) => v.id === id)?.version_label;
 
-  // Edited SKILL.md content keyed by bundle path, seeded from the loaded files.
-  const [edited, setEdited] = useState<Record<string, string>>({});
+  // An edit starts from what runs in the environment it will be deployed to. An
+  // environment that runs nothing yet starts from the version the agent serves.
+  // The API applies the same rule and refuses any other base.
+  const inEnv = versions.deployments.filter((d) => d.status === "active" && d.environment === state.env);
+  const deployedId = inEnv.length ? pickActiveVersion(versions.versions, inEnv) : versions.activeVersionId;
+  const draftKey = `${agentId}:${state.env}`;
+  const [drafts, setDrafts] = useState<Record<string, SkillDraft | undefined>>({});
+  const draft = drafts[draftKey];
+  // A draft without edits only bridges the time until the versions list is fresh.
+  const held = draft && (Object.keys(draft.files).length > 0 || draft.created || !versionLabel(draft.baseId));
+  const baseId = held ? draft.baseId : deployedId;
+  const files = useVersionFiles(agentId, baseId);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [deploying, setDeploying] = useState(false);
   const [deployError, setDeployError] = useState<string | null>(null);
@@ -195,10 +216,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
   }, [versions.deployments, versions.versions]);
 
   useEffect(() => {
-    // Reseed the editor whenever a new version's files arrive.
-    const map: Record<string, string> = {};
-    for (const f of files.files ?? []) map[f.path] = f.content;
-    setEdited(map);
+    // Reset the view whenever another version's files arrive; drafts stay.
     // Prefer a SKILL.md so the edit/deploy path is front and center, else the
     // first file in the tree.
     setSelectedPath(skillFiles[0]?.path ?? files.files?.[0]?.path ?? null);
@@ -328,32 +346,51 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
   // reducer lands on Overview, so navigate explicitly instead.
   const back = () => dispatch({ type: "go", nav: "agents" });
 
-  const edits = useMemo(() => {
-    const changed: Record<string, string> = {};
-    for (const f of skillFiles) {
-      const next = edited[f.path] ?? f.content;
-      if (next !== f.content) changed[f.path] = next;
-    }
-    return changed;
-  }, [skillFiles, edited]);
+  const edits = held ? draft.files : {};
   const dirty = Object.keys(edits).length > 0;
+  // Someone else's version took the base's place. The version made from this very
+  // draft is not someone else's: its deployment may have succeeded unanswered.
+  const outdated =
+    !!held && !deploying && (dirty || !!draft.created) && deployedId !== baseId && deployedId !== draft.created?.id &&
+    versions.deployments.some((d) => d.status === "active");
+
+  const editSkill = (path: string, next: string) => {
+    if (!baseId || deploying) return;
+    const changed = { ...edits, [path]: next };
+    if (next === skillFiles.find((f) => f.path === path)?.content) delete changed[path];
+    setDrafts((prev) => ({ ...prev, [draftKey]: { baseId, files: changed } }));
+    setDeployedLabel(null);
+    setDeployError(null);
+    setIssues([]);
+  };
 
   const deploy = async () => {
-    const baseVersionId = versions.activeVersionId;
-    if (!agentId || !baseVersionId || deploying || !files.files) return;
+    if (!agentId || !baseId || deploying || !files.files) return;
     const expectedPrincipal = getExpectedPrincipal();
     setDeploying(true);
     setDeployError(null);
     setIssues([]);
-    const label = nextVersionLabel(versions.versions.map((v) => v.version_label));
     try {
-      const version = await createVersionFromEdits(
-        agentId, baseVersionId, { version_label: label, created_by: "ui", files: edits }, expectedPrincipal,
+      let version = held ? draft.created : undefined;
+      if (!version) {
+        const label = nextVersionLabel(versions.versions.map((v) => v.version_label));
+        version = await createVersionFromEdits(
+          agentId,
+          baseId,
+          { version_label: label, created_by: "ui", environment: state.env, files: edits },
+          expectedPrincipal,
+        );
+        const created = version;
+        setDrafts((prev) => ({ ...prev, [draftKey]: { baseId, files: edits, created } }));
+      }
+      await createDeployment(
+        { agent_id: agentId, version_id: version.id, environment: state.env, expected_version_id: baseId },
+        expectedPrincipal,
       );
-      await createDeployment({ agent_id: agentId, version_id: version.id, environment: state.env }, expectedPrincipal);
-      setDeployedLabel(label);
-      dispatch({ type: "toast", message: `Deployed ${label}` });
-      versions.reload(); // refetch versions + deployments -> active version flips to the new one
+      const deployedVersionId = version.id;
+      setDrafts((prev) => ({ ...prev, [draftKey]: { baseId: deployedVersionId, files: {} } }));
+      setDeployedLabel(version.version_label);
+      dispatch({ type: "toast", message: `Deployed ${version.version_label}` });
     } catch (e) {
       if (e instanceof BundleValidationError) {
         setIssues(e.issues);
@@ -362,6 +399,9 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
       }
     } finally {
       setDeploying(false);
+      // Also after a failure: another version may be deployed by now, and a
+      // version made here takes its label.
+      versions.reload();
     }
   };
 
@@ -653,7 +693,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
       ) : files.noBundle ? (
         <Card>
           <div data-testid="agent-detail-nobundle" style={{ padding: "8px 4px", color: C.text2, fontSize: 13.5 }}>
-            <div style={{ fontWeight: 500, marginBottom: 4 }}>No bundle stored for {activeVersion?.version_label ?? "this version"}</div>
+            <div style={{ fontWeight: 500, marginBottom: 4 }}>No bundle stored for {versionLabel(baseId) ?? "this version"}</div>
             <div style={{ color: C.muted }}>This version has no plugin bundle yet, so there are no skills to edit.</div>
           </div>
         </Card>
@@ -708,15 +748,9 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
               <SkillEditor
                 key={selectedPath}
                 path={selectedPath}
-                value={edited[selectedPath] ?? ""}
-                onChange={(next) => {
-                  setEdited((prev) => ({ ...prev, [selectedPath]: next }));
-                  setDeployedLabel(null);
-                  if (deployError || issues.length) {
-                    setDeployError(null);
-                    setIssues([]);
-                  }
-                }}
+                value={edits[selectedPath] ?? skillFiles.find((f) => f.path === selectedPath)?.content ?? ""}
+                onChange={(next) => editSkill(selectedPath, next)}
+                readOnly={deploying}
                 testId="skill-editor"
                 height={360}
               />
@@ -765,6 +799,19 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
             ) : null}
           </div>
 
+          {outdated ? (
+            <div data-testid="draft-outdated" style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12, fontSize: 12.5, color: C.warn }}>
+              <span>
+                {`${versionLabel(deployedId) ?? "Another version"} is now deployed. Your edits start from ${versionLabel(baseId) ?? "an older version"}: copy them, then open the deployed version and apply them there.`}
+              </span>
+              <Button
+                label="Discard edits and open it"
+                variant="ghost"
+                size="sm"
+                onClick={() => setDrafts((prev) => ({ ...prev, [draftKey]: undefined }))}
+              />
+            </div>
+          ) : null}
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
             {deployedLabel ? (
               <span data-testid="deploy-success" style={{ fontSize: 12.5, color: C.brand, fontFamily: C.mono }}>
@@ -772,7 +819,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
               </span>
             ) : (
               <span style={{ fontSize: 12, color: C.muted, fontFamily: C.mono }}>
-                {dirty ? "unsaved edits" : "no changes"}
+                {`${versionLabel(baseId) ?? "version"} → ${state.env} · ${dirty ? "unsaved edits" : "no changes"}`}
               </span>
             )}
             <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 8 }}>

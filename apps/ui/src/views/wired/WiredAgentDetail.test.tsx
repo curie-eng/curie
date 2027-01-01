@@ -203,9 +203,9 @@ describe("Co-worker bundle editor", () => {
 
     expect(await screen.findByTestId("deploy-success")).toHaveTextContent("Deployed v0.2.1");
     expect(vi.mocked(createVersionFromEdits).mock.calls.map((call) => call.slice(0, 3))).toEqual([
-      ["a1", "v1", { version_label: "v0.2.1", created_by: "ui", files: { [FILES.files[0].path]: FILES.files[0].content + " more" } }],
+      ["a1", "v1", { version_label: "v0.2.1", created_by: "ui", environment: "prod", files: { [FILES.files[0].path]: FILES.files[0].content + " more" } }],
     ]);
-    expect(vi.mocked(createDeployment).mock.calls[0][0]).toMatchObject({ agent_id: "a1", version_id: "v3" });
+    expect(vi.mocked(createDeployment).mock.calls[0][0]).toEqual({ agent_id: "a1", version_id: "v3", environment: "prod", expected_version_id: "v1" });
     expect(uploadBundle).not.toHaveBeenCalled();
   });
 
@@ -219,6 +219,111 @@ describe("Co-worker bundle editor", () => {
     expect(await screen.findByTestId("deploy-error")).toHaveTextContent("no longer the deployed version");
     expect(screen.getByTestId("skill-editor")).toHaveValue(FILES.files[0].content + " more");
     expect(createDeployment).not.toHaveBeenCalled();
+  });
+
+  // Each version has its own text, and the topbar's pill is two plain buttons.
+  const skillOf = (id: string) => `${FILES.files[0].content} of ${id}`;
+  function EnvButtons() {
+    const { dispatch } = useStore();
+    return <>{(["prod", "dev"] as const).map((env) => <button key={env} type="button" onClick={() => dispatch({ type: "setEnv", env })}>{env}</button>)}</>;
+  }
+  function renderPerVersion() {
+    vi.mocked(getVersionFiles).mockImplementation(async (_agent, id) => ({ files: [{ path: FILES.files[0].path, content: skillOf(id) }] }));
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <StoreProvider><WiredProvider><EnvButtons /><WiredAgentDetail agentIdOverride={AGENT.id} variant="bundle" /></WiredProvider></StoreProvider>
+      </QueryClientProvider>,
+    );
+  }
+  const shows = (text: string) => waitFor(() => expect(screen.getByTestId("skill-editor")).toHaveValue(text));
+  const clickDeploy = () => userEvent.click(screen.getByRole("button", { name: "Deploy new version" }));
+
+  it("edits the version of the environment it deploys to and keeps each environment's draft", async () => {
+    vi.mocked(createVersionFromEdits).mockResolvedValue(version("v3", "v0.2.1"));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " prod edit");
+    await userEvent.click(screen.getByRole("button", { name: "dev" }));
+    await shows(skillOf("v2"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " dev edit");
+    await clickDeploy();
+
+    await screen.findByText(/Deployed v0\.2\.1/);
+    expect(vi.mocked(createVersionFromEdits).mock.calls[0].slice(1, 3)).toEqual([
+      "v2", { version_label: "v0.2.1", created_by: "ui", environment: "dev", files: { [FILES.files[0].path]: `${skillOf("v2")} dev edit` } },
+    ]);
+    expect(vi.mocked(createDeployment).mock.calls[0][0]).toMatchObject({ version_id: "v3", environment: "dev", expected_version_id: "v2" });
+    await userEvent.click(screen.getByRole("button", { name: "prod" }));
+    await shows(`${skillOf("v1")} prod edit`);
+  });
+
+  it("edits the served version when the target environment runs nothing yet", async () => {
+    vi.mocked(listDeployments).mockResolvedValue([DEPLOYMENTS[1]]);
+    renderPerVersion();
+    await shows(skillOf("v2"));
+  });
+
+  it("takes no typing while a deploy is running", async () => {
+    let finish = (_: VersionOut) => {};
+    vi.mocked(createVersionFromEdits).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    await clickDeploy();
+    await userEvent.type(screen.getByTestId("skill-editor"), " B");
+    expect(screen.getByTestId("skill-editor")).toHaveValue(`${skillOf("v1")} A`);
+    expect(screen.getByTestId("skill-editor")).toHaveAttribute("readonly");
+    finish(version("v3", "v0.2.1"));
+    await shows(skillOf("v3"));
+    expect(screen.getByTestId("skill-editor")).not.toHaveAttribute("readonly");
+  });
+
+  it("deploys the version it already made when a failed deployment is retried", async () => {
+    vi.mocked(createVersionFromEdits).mockResolvedValue(version("v3", "v0.2.1"));
+    vi.mocked(createDeployment).mockRejectedValueOnce(new ApiError(503, "try again"));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    await clickDeploy();
+    await screen.findByTestId("deploy-error");
+    vi.mocked(listVersions).mockResolvedValue([...VERSIONS, version("v3", "v0.2.1")]);
+    await clickDeploy();
+    await screen.findByText(/Deployed v0\.2\.1/);
+    expect(createVersionFromEdits).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(createDeployment).mock.calls.map(([body]) => body.version_id)).toEqual(["v3", "v3"]);
+  });
+
+  it("makes another version when the edits change after a failed deployment", async () => {
+    vi.mocked(createVersionFromEdits).mockResolvedValueOnce(version("v3", "v0.2.1")).mockResolvedValueOnce(version("v4", "v0.2.2"));
+    vi.mocked(createDeployment).mockRejectedValueOnce(new ApiError(503, "try again"));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    vi.mocked(listVersions).mockResolvedValue([...VERSIONS, version("v3", "v0.2.1")]);
+    await clickDeploy();
+    await screen.findByTestId("deploy-error");
+    await userEvent.type(screen.getByTestId("skill-editor"), "B");
+    await clickDeploy();
+    await screen.findByText(/Deployed v0\.2\.2/);
+    expect(vi.mocked(createVersionFromEdits).mock.calls[1].slice(1, 3)).toEqual([
+      "v1", { version_label: "v0.2.2", created_by: "ui", environment: "prod", files: { [FILES.files[0].path]: `${skillOf("v1")} AB` } },
+    ]);
+  });
+
+  it("keeps the text and offers the newer version when another one was deployed", async () => {
+    vi.mocked(createVersionFromEdits).mockRejectedValue(new ApiError(409, "no longer the deployed version"));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    vi.mocked(listVersions).mockResolvedValue([...VERSIONS, version("v9", "v0.9.0")]);
+    vi.mocked(listDeployments).mockResolvedValue([...DEPLOYMENTS, deployment("v9", "prod", "2026-07-09T00:00:00Z")]);
+    await clickDeploy();
+    expect(await screen.findByTestId("draft-outdated")).toHaveTextContent("v0.9.0 is now deployed");
+    expect(screen.getByTestId("skill-editor")).toHaveValue(`${skillOf("v1")} A`);
+    await userEvent.click(screen.getByRole("button", { name: "Discard edits and open it" }));
+    await shows(skillOf("v9"));
+    expect(screen.queryByTestId("draft-outdated")).toBeNull();
   });
 });
 

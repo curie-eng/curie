@@ -9,8 +9,11 @@ partly read.
 
 import functools
 import uuid
+from collections.abc import Callable, Coroutine
+from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Response, UploadFile, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, UploadFile, status
+from fastapi.routing import APIRoute
 from starlette.concurrency import run_in_threadpool
 
 from curie_api.crud import agents as crud_agents
@@ -23,6 +26,7 @@ from ..auth import CallerTenantDep, require_administrator
 from ..config import get_settings
 from ..deps import SessionDep, StoreDep
 from ..models import AgentVersion
+from ..wirebody import read_bounded_body
 
 # Chunk size for the bounded read below; arbitrary, just small enough that a
 # rejected oversized upload never holds more than one chunk's worth of the
@@ -179,7 +183,22 @@ async def upload_bundle(
     )
 
 
-@router.post("/edits", response_model=VersionOut, status_code=status.HTTP_201_CREATED)
+class _BoundedEditRoute(APIRoute):
+    """Bounds the edit body at the upload cap before it is buffered or parsed."""
+
+    def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+        handler = super().get_route_handler()
+
+        async def bounded(request: Request) -> Response:
+            # Starlette's cached Request forwards these bytes to the body parser.
+            request._body = await read_bounded_body(
+                request, get_settings().bundle_upload_max_bytes, subject="bundle edit"
+            )
+            return await handler(request)
+
+        return bounded
+
+
 async def create_version_from_edits(
     agent_id: uuid.UUID,
     version_id: uuid.UUID,
@@ -190,16 +209,26 @@ async def create_version_from_edits(
 ) -> VersionOut:
     """Create a version from this one with some of its skill docs replaced.
 
-    Every other file is carried over byte for byte. Nothing is created unless the
-    result passes upload validation and this version is still the one the agent
-    serves; an agent that serves nothing has no newer version to lose. The caller
-    deploys the new version like any other.
+    Every other file is carried over byte for byte. This version must be the one
+    deployed in the edit's environment, and the result must pass upload validation;
+    otherwise nothing is created. The caller deploys the new version like any other,
+    naming this one as the expected version so that the answer still holds then.
     """
 
     base = await _load_version(session, agent_id, version_id, tenant_id=tenant_id)
     if base.bundle_ref is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND, "no bundle stored for this version"
+        )
+    deployed = await crud_deployments.get_deployed_version_id(
+        session, agent_id, edits.environment
+    )
+    # An agent that runs nothing has no newer version to lose.
+    if deployed not in (None, version_id):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"version {base.version_label!r} is no longer the deployed version in "
+            f"{edits.environment}; apply the edit to the deployed one",
         )
     settings = get_settings()
     apply = functools.partial(
@@ -221,24 +250,30 @@ async def create_version_from_edits(
         )
     extension, content_type = await _validate_or_refuse(data)
 
-    serving = await crud_deployments.get_serving_version_id(session, agent_id)
-    if serving is not None and serving != version_id:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            f"version {base.version_label!r} is no longer the deployed version of this "
-            "agent; reload the deployed version and apply the edit to it",
-        )
-    version = await crud_versions.create_version_row(
+    agent = await crud_agents.get_agent(session, agent_id, tenant_id=tenant_id)
+    if agent is None:  # pragma: no cover -- the version lookup above proves it
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "agent not found")
+    version = await deploy.create_bundled_version(
+        store,
         session,
-        agent_id,
+        agent,
+        data,
+        extension,
+        content_type,
         version_label=edits.version_label,
         created_by=edits.created_by,
-        tenant_id=tenant_id,
-    )
-    await deploy.store_bundle(
-        store, session, agent_id, version, data, extension, content_type
     )
     return VersionOut.model_validate(version)
+
+
+router.add_api_route(
+    "/edits",
+    create_version_from_edits,
+    methods=["POST"],
+    response_model=VersionOut,
+    status_code=status.HTTP_201_CREATED,
+    route_class_override=_BoundedEditRoute,
+)
 
 
 @router.get("")

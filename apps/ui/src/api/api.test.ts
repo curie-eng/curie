@@ -172,7 +172,7 @@ describe("agent-detail client calls", () => {
   });
 
   it("posts only the edits to the base version and maps validator issues", async () => {
-    const edits = { version_label: "v0.1.1", created_by: "ui", files: { "skills/x/SKILL.md": "new" } };
+    const edits = { version_label: "v0.1.1", created_by: "ui", environment: "dev" as const, files: { "skills/x/SKILL.md": "new" } };
     const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(201, { id: "v2" }));
     vi.stubGlobal("fetch", fetchMock);
     await expect(createVersionFromEdits("a1", "v1", edits)).resolves.toEqual({ id: "v2" });

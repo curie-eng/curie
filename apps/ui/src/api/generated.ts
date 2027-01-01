@@ -1709,10 +1709,10 @@ export interface paths {
          * Create Version From Edits
          * @description Create a version from this one with some of its skill docs replaced.
          *
-         *     Every other file is carried over byte for byte. Nothing is created unless the
-         *     result passes upload validation and this version is still the one the agent
-         *     serves; an agent that serves nothing has no newer version to lose. The caller
-         *     deploys the new version like any other.
+         *     Every other file is carried over byte for byte. This version must be the one
+         *     deployed in the edit's environment, and the result must pass upload validation;
+         *     otherwise nothing is created. The caller deploys the new version like any other,
+         *     naming this one as the expected version so that the answer still holds then.
          */
         post: operations["create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post"];
         delete?: never;
@@ -8099,6 +8099,7 @@ export interface components {
         BundleEdits: {
             /** Created By */
             created_by: string;
+            environment: components["schemas"]["Environment"];
             /** Files */
             files: {
                 [key: string]: string;
@@ -10011,6 +10012,8 @@ export interface components {
             /** Commit Sha */
             commit_sha?: string | null;
             environment: components["schemas"]["Environment"];
+            /** Expected Version Id */
+            expected_version_id?: string | null;
             /**
              * Status
              * @default active

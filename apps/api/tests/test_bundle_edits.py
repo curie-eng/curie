@@ -3,15 +3,20 @@
 Runs against the real object store and Postgres from the compose stack.
 """
 
+import asyncio
 import io
 import stat
+import struct
 import tarfile
+import threading
 import uuid
 import zipfile
 from typing import Any
 
+import asyncpg
 import pytest
 from curie_api.config import get_settings
+from sqlalchemy import make_url
 
 SKILL = "---\nname: {name}\ndescription: does {name} things\n---\n\n# {name}\n"
 EDITED = SKILL.format(name="alpha") + "\nAn added rule.\n"
@@ -41,6 +46,8 @@ def _pack_tar(mode: str, top: str) -> bytes:
         for path, (body, unix_mode) in MEMBERS.items():
             info = tarfile.TarInfo(f"{top}{path}")
             info.size, info.mode, info.mtime = len(body), unix_mode, 1_700_000_000
+            info.uid, info.gid, info.uname, info.gname = 1000, 1001, "builder", "staff"
+            info.pax_headers = {"SCHILY.xattr.user.note": path}
             tf.addfile(info, io.BytesIO(body))
     return buf.getvalue()
 
@@ -48,10 +55,13 @@ def _pack_tar(mode: str, top: str) -> bytes:
 def _pack_zip() -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
+        zf.comment = b"built by acme"
         for path, (body, unix_mode) in MEMBERS.items():
             info = zipfile.ZipInfo(path, (2026, 1, 2, 3, 4, 6))
             info.external_attr = (stat.S_IFREG | unix_mode) << 16
             info.compress_type = zipfile.ZIP_DEFLATED
+            info.comment = path.encode()
+            info.extra = struct.pack("<HHBl", 0x5455, 5, 1, 1_700_000_000)
             zf.writestr(info, body)
     return buf.getvalue()
 
@@ -64,17 +74,25 @@ ARCHIVES = {
 
 
 def _unpack(data: bytes) -> dict[str, tuple[bytes, int, Any]]:
-    """Every member of the archive as name -> (bytes, unix mode, timestamp)."""
+    """Every member of the archive as name -> (bytes, unix mode, other metadata)."""
 
     if zipfile.is_zipfile(io.BytesIO(data)):
         with zipfile.ZipFile(io.BytesIO(data)) as zf:
             return {
-                i.filename: (zf.read(i), (i.external_attr >> 16) & 0o7777, i.date_time)
+                i.filename: (
+                    zf.read(i),
+                    (i.external_attr >> 16) & 0o7777,
+                    (i.date_time, i.comment, i.extra, zf.comment),
+                )
                 for i in zf.infolist()
             }
     with tarfile.open(fileobj=io.BytesIO(data)) as tf:
         return {
-            m.name: (body.read(), m.mode, m.mtime)
+            m.name: (
+                body.read(),
+                m.mode,
+                (m.mtime, m.uid, m.gid, m.uname, m.gname, m.pax_headers),
+            )
             for m in tf
             if (body := tf.extractfile(m)) is not None
         }
@@ -108,23 +126,39 @@ def _add_version(
     return version_id
 
 
+def _post_deployment(
+    client: Any, headers: dict[str, str], agent_id: str, version_id: str, env: str, **extra: Any
+) -> Any:
+    return client.post(
+        "/deployments",
+        json={"agent_id": agent_id, "version_id": version_id, "environment": env, **extra},
+        headers=headers,
+    )
+
+
 def _deploy(
     client: Any, headers: dict[str, str], agent_id: str, version_id: str, env: str = "dev"
 ) -> None:
-    resp = client.post(
-        "/deployments",
-        json={"agent_id": agent_id, "version_id": version_id, "environment": env},
-        headers=headers,
-    )
+    resp = _post_deployment(client, headers, agent_id, version_id, env)
     assert resp.status_code == 201, resp.text
 
 
 def _edit(
-    client: Any, headers: dict[str, str], agent_id: str, base: str, files: dict[str, str]
+    client: Any,
+    headers: dict[str, str],
+    agent_id: str,
+    base: str,
+    files: dict[str, str],
+    env: str = "dev",
 ) -> Any:
     return client.post(
         f"/agents/{agent_id}/versions/{base}/bundle/edits",
-        json={"version_label": "v0.1.1", "created_by": "ui", "files": files},
+        json={
+            "version_label": "v0.1.1",
+            "created_by": "ui",
+            "environment": env,
+            "files": files,
+        },
         headers=headers,
     )
 
@@ -238,7 +272,7 @@ def test_a_base_that_is_no_longer_deployed_is_a_conflict(
     assert _labels(client, auth_headers, agent_id) == ["v0.1.0", "v0.2.0"]
 
 
-def test_the_prod_deployment_is_the_deployed_one_over_a_newer_dev_one(
+def test_each_environment_is_edited_from_its_own_version(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:
     archive = _pack_zip()
@@ -248,8 +282,157 @@ def test_the_prod_deployment_is_the_deployed_one_over_a_newer_dev_one(
     _deploy(client, auth_headers, agent_id, dev)
 
     edits = {SKILL_PATH: EDITED}
-    assert _edit(client, auth_headers, agent_id, dev, edits).status_code == 409
-    assert _edit(client, auth_headers, agent_id, prod, edits).status_code == 201
+    for env, base, other in (("dev", dev, prod), ("prod", prod, dev)):
+        assert _edit(client, auth_headers, agent_id, other, edits, env).status_code == 409
+        made = _edit(client, auth_headers, agent_id, base, edits, env)
+        assert made.status_code == 201, made.text
+        new = made.json()["id"]
+        stale = _post_deployment(
+            client, auth_headers, agent_id, new, env, expected_version_id=other
+        )
+        assert stale.status_code == 409, stale.text
+        live = _post_deployment(client, auth_headers, agent_id, new, env, expected_version_id=base)
+        assert live.status_code == 201, live.text
+
+
+def test_an_environment_with_no_deployment_is_edited_from_the_served_version(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    archive = _pack_zip()
+    agent_id, old = _deployed(client, auth_headers, archive)
+    dev = _add_version(client, auth_headers, agent_id, archive, "v0.2.0")
+    _deploy(client, auth_headers, agent_id, dev)
+
+    assert _edit(client, auth_headers, agent_id, old, {}, "prod").status_code == 409
+    made = _edit(client, auth_headers, agent_id, dev, {SKILL_PATH: EDITED}, "prod")
+    assert made.status_code == 201, made.text
+    new = made.json()["id"]
+    for _ in range(2):  # the repeat is a retry after a lost response
+        resp = _post_deployment(
+            client, auth_headers, agent_id, new, "prod", expected_version_id=dev
+        )
+        assert resp.status_code == 201, resp.text
+
+
+def _active(client: Any, headers: dict[str, str], agent_id: str) -> list[str]:
+    rows = client.get("/deployments", params={"agent_id": agent_id}, headers=headers).json()
+    return [row["version_id"] for row in rows]
+
+
+def test_the_second_of_two_edits_of_one_version_cannot_be_deployed(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    agent_id, base = _deployed(client, auth_headers, _pack_zip())
+    first, second = (
+        _edit(client, auth_headers, agent_id, base, {path: text}).json()["id"]
+        for path, text in (
+            (SKILL_PATH, EDITED),
+            ("skills/beta/SKILL.md", SKILL.format(name="beta") + "\nBeta rule.\n"),
+        )
+    )
+    guard = {"expected_version_id": base}
+    assert (
+        _post_deployment(client, auth_headers, agent_id, first, "dev", **guard).status_code == 201
+    )
+    refused = _post_deployment(client, auth_headers, agent_id, second, "dev", **guard)
+    assert refused.status_code == 409, refused.text
+    assert "no longer the deployed version" in refused.json()["detail"]
+    assert _active(client, auth_headers, agent_id) == [base, first]
+    # A caller that names no expected version deploys as it always did.
+    _deploy(client, auth_headers, agent_id, second)
+
+
+def test_an_expected_version_waits_for_a_deployment_already_in_progress(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """Another writer that does not name an expected version is still seen."""
+
+    archive = _pack_zip()
+    agent_id, base = _deployed(client, auth_headers, archive)
+    other = _add_version(client, auth_headers, agent_id, archive, "v0.2.0")
+    edited = _edit(client, auth_headers, agent_id, base, {SKILL_PATH: EDITED}).json()["id"]
+    done: list[Any] = []
+
+    def deploy_edit() -> None:
+        done.append(
+            _post_deployment(
+                client, auth_headers, agent_id, edited, "dev", expected_version_id=base
+            )
+        )
+
+    async def run() -> None:
+        url = make_url(get_settings().database_url)
+        connect = {
+            "user": url.username,
+            "password": url.password,
+            "host": url.host,
+            "port": url.port,
+            "database": url.database,
+        }
+        conn, observer = await asyncpg.connect(**connect), await asyncpg.connect(**connect)
+        worker = threading.Thread(target=deploy_edit)
+        try:
+            async with conn.transaction():
+                await conn.execute(
+                    "INSERT INTO curie.deployments (id, agent_id, version_id, environment,"
+                    " workspace_enabled) VALUES ($1, $2, $3, 'dev', false)",
+                    uuid.uuid4(),
+                    uuid.UUID(agent_id),
+                    uuid.UUID(other),
+                )
+                holder = await conn.fetchval("SELECT pg_backend_pid()")
+                worker.start()
+                async with asyncio.timeout(10):
+                    while not done and not await observer.fetchval(
+                        "SELECT count(*) FROM pg_stat_activity"
+                        " WHERE $1 = ANY(pg_blocking_pids(pid))",
+                        holder,
+                    ):
+                        await asyncio.sleep(0)
+        finally:
+            await asyncio.to_thread(worker.join, 10)
+            await conn.close()
+            await observer.close()
+
+    asyncio.run(run())
+    assert done[0].status_code == 409, done[0].text
+    assert _active(client, auth_headers, agent_id) == [base, other]
+
+
+def test_a_failed_store_leaves_no_version(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_id, base = _deployed(client, auth_headers, _pack_zip())
+
+    async def refuse(*_: Any) -> None:
+        raise OSError("object store is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client.app.state.bundle_store, "put", refuse)
+        with pytest.raises(OSError, match="object store is down"):
+            _edit(client, auth_headers, agent_id, base, {SKILL_PATH: EDITED})
+    assert _labels(client, auth_headers, agent_id) == ["v0.1.0"]
+
+
+def test_an_oversized_request_is_refused_before_anything_is_built(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    agent_id, base = _deployed(client, auth_headers, _pack_zip())
+    monkeypatch.setattr(get_settings(), "bundle_upload_max_bytes", 1000)
+    built: list[Any] = []
+    monkeypatch.setattr(
+        "curie_api.bundles.apply_skill_edits", lambda *args, **_: built.append(args) or b""
+    )
+    resp = _edit(client, auth_headers, agent_id, base, {SKILL_PATH: EDITED + "x" * 2000})
+    assert resp.status_code == 413, resp.text
+    assert resp.json()["detail"] == "bundle edit exceeds the maximum size"
+    assert built == []
 
 
 def test_a_base_without_a_bundle_or_an_unknown_base_is_404(

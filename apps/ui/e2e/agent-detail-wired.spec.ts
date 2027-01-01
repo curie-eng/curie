@@ -22,6 +22,7 @@ interface Recorder {
   editedFrom: string | null;
   editedFiles: Record<string, string> | null;
   postedDeploymentVersion: string | null;
+  expectedVersion?: string;
 }
 
 async function stubAgentDetail(page: Page, rec: Recorder) {
@@ -79,6 +80,7 @@ async function stubAgentDetail(page: Page, rec: Recorder) {
     if (route.request().method() === "POST") {
       const body = JSON.parse(route.request().postData() ?? "{}");
       rec.postedDeploymentVersion = body.version_id;
+      rec.expectedVersion = body.expected_version_id;
       deployments.push({ id: "d2", agent_id: "a1", version_id: body.version_id, environment: "prod", commit_sha: null, status: "active", deployed_at: "2026-07-02T00:00:00Z" });
       return json(route, 201, deployments[deployments.length - 1]);
     }
@@ -115,6 +117,7 @@ test("open an agent, edit its skill, and deploy a new version", async ({ page })
   expect(rec.editedFrom).toBe("v1");
   expect(rec.editedFiles).toEqual({ "skills/deal-desk/SKILL.md": edited });
   expect(rec.postedDeploymentVersion).toBe("v2");
+  expect(rec.expectedVersion).toBe("v1");
 
   // After the refetch the newly deployed version is the active one.
   await expect(page.getByText("active v0.1.1")).toBeVisible();

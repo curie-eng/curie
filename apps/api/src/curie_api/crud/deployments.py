@@ -75,7 +75,26 @@ async def create_deployment_row(
     return deployment
 
 
+class DeployedVersionChanged(Exception):
+    """The version the caller started from is no longer the deployed one."""
+
+
 async def create_deployment(session: AsyncSession, data: DeploymentCreate) -> Deployment:
+    """Create the deployment, refusing one whose ``expected_version_id`` is stale.
+
+    The agent row is locked ``FOR UPDATE`` until the insert commits. Inserting any
+    deployment takes a key share lock on that row, so a writer that names no
+    expected version cannot slip in between the comparison and the insert either.
+    """
+
+    if data.expected_version_id is not None:
+        await session.execute(
+            select(Agent.id).where(Agent.id == data.agent_id).with_for_update()
+        )
+        current = await get_deployed_version_id(session, data.agent_id, data.environment)
+        # The requested version itself is a retry of a deployment that succeeded.
+        if current not in (None, data.expected_version_id, data.version_id):
+            raise DeployedVersionChanged
     return await create_deployment_row(
         session,
         agent_id=data.agent_id,
@@ -113,19 +132,21 @@ async def get_active_deployment(
     return result
 
 
-async def get_serving_version_id(
-    session: AsyncSession, agent_id: uuid.UUID
+async def get_deployed_version_id(
+    session: AsyncSession, agent_id: uuid.UUID, environment: Environment
 ) -> uuid.UUID | None:
-    """The version the agent serves now, in the worker resolver's order.
+    """The version that a change meant for ``environment`` starts from.
 
-    Prod outranks dev, then the most recent active row wins, as in
-    ``curie_worker.binding`` and the console's ``pickActiveVersion``.
+    The newest active one there. An environment that runs nothing starts from what
+    the agent serves now, in the order of ``curie_worker.binding``: prod, then the
+    most recent.
     """
 
     result: uuid.UUID | None = await session.scalar(
         select(Deployment.version_id)
         .where(Deployment.agent_id == agent_id, Deployment.status == "active")
         .order_by(
+            (Deployment.environment == environment).desc(),
             (Deployment.environment == Environment.prod).desc(),
             Deployment.deployed_at.desc(),
             Deployment.id.desc(),

@@ -4984,6 +4984,9 @@
             "title": "Created By",
             "type": "string"
           },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
           "files": {
             "additionalProperties": {
               "type": "string"
@@ -4999,6 +5002,7 @@
         "required": [
           "version_label",
           "created_by",
+          "environment",
           "files"
         ],
         "title": "BundleEdits",
@@ -9975,6 +9979,18 @@
           },
           "environment": {
             "$ref": "#/components/schemas/Environment"
+          },
+          "expected_version_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version Id"
           },
           "status": {
             "default": "active",
@@ -34029,7 +34045,7 @@
     },
     "/agents/{agent_id}/versions/{version_id}/bundle/edits": {
       "post": {
-        "description": "Create a version from this one with some of its skill docs replaced.\n\nEvery other file is carried over byte for byte. Nothing is created unless the\nresult passes upload validation and this version is still the one the agent\nserves; an agent that serves nothing has no newer version to lose. The caller\ndeploys the new version like any other.",
+        "description": "Create a version from this one with some of its skill docs replaced.\n\nEvery other file is carried over byte for byte. This version must be the one\ndeployed in the edit's environment, and the result must pass upload validation;\notherwise nothing is created. The caller deploys the new version like any other,\nnaming this one as the expected version so that the answer still holds then.",
         "operationId": "create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post",
         "parameters": [
           {
