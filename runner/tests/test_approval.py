@@ -275,23 +275,32 @@ def test_plain_turn_still_ends_done() -> None:
     anyio.run(go)
 
 
-def test_budget_halt_outranks_approval() -> None:
+@pytest.mark.parametrize("goes_on", [False, True])
+def test_budget_halt_outranks_approval_only_when_the_run_goes_on(goes_on: bool) -> None:
     async def go() -> None:
-        session = FakeModelSession(lambda: approval_turn("Anything"))
+        *asked, result = approval_turn("Anything")
+        crossing = AssistantMessage(
+            content=[TextBlock(text="")], model="fake-model", usage={"output_tokens": 8}
+        )
+        more = [AssistantMessage(content=[TextBlock(text="more")], model="fake-model")]
+        script = [*asked, crossing, *(more if goes_on else []), result]
+        ledger = PolicyApprovalLedger()
+        session = FakeModelSession(lambda: script, policy_approval_ledger=ledger)
         runner = SessionRunner(
             max_usd_per_day=None,
             held_secrets=frozenset(),
             session_factory=lambda: session,
-            ceiling=1,  # the approval turn reports 8 output tokens; the halt trips
+            ceiling=1,
             tracer=RunTracer(None),
             classifier=SideEffectClassifier(),
             trace_name="test",
             session_id="s-1",
+            policy_approval_ledger=ledger,
         )
         await runner.start()
         frames = await _drain(runner, "gate this")
-        final = frames[-1]
-        assert final["status"] == "classified-failure"
+        expected = "classified-failure" if goes_on else "awaiting-approval"
+        assert frames[-1]["status"] == expected
 
     anyio.run(go)
 
@@ -2857,8 +2866,11 @@ def test_resumed_policy_turn_that_halted_on_budget_does_not_warn() -> None:
 
     async def go() -> None:
         gate = ApprovalGate(required=frozenset({"Bash"}))
-        # ceiling=1 vs the text-only turn's 8 output tokens trips the halt.
-        frames = await _run_resumed_turn(gate, _text_only_turn(), ceiling=1)
+        # The first answer's 8 output tokens cross the ceiling and the run goes on.
+        crossing = AssistantMessage(
+            content=[TextBlock(text="thinking")], model="fake-model", usage={"output_tokens": 8}
+        )
+        frames = await _run_resumed_turn(gate, [crossing, *_text_only_turn()], ceiling=1)
 
         assert frames[-1]["status"] == "classified-failure", (
             "precondition: the budget ceiling must halt this turn non-cleanly"

@@ -232,6 +232,7 @@ def test_adapter_aclose_closes_the_inner_sdk_stream_on_the_driving_task() -> Non
     async def go() -> None:
         session = ClaudeAgentSession.__new__(ClaudeAgentSession)
         session._client = FinalizingSDKClient()  # type: ignore[attr-defined]
+        session._options = ClaudeAgentOptions()
         response: Any = session.receive_turn()
         driving_task_id = anyio.get_current_task().id
 
@@ -2841,6 +2842,7 @@ def test_budget_halt_root_carries_classification_and_output_ceiling() -> None:
             model="observed-model",
             usage={"input_tokens": 1, "output_tokens": ceiling + 10},
         ),
+        AssistantMessage(content=[TextBlock(text="and on")], model="observed-model"),
         _result(),
     ]
     events, finished = _export_failed_turn(

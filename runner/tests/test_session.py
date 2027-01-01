@@ -2199,40 +2199,46 @@ def test_rejected_rate_limit_without_result_ends_in_classified_failure() -> None
 
 
 @pytest.mark.parametrize("ceiling", [10, 64000])
-@pytest.mark.parametrize("terminal_usage_only", [False, True])
+@pytest.mark.parametrize("failed_at_the_end", [False, True])
 def test_output_token_budget_failure_names_the_configured_limit(
-    ceiling: int, terminal_usage_only: bool
+    ceiling: int, failed_at_the_end: bool
 ) -> None:
     output_tokens = ceiling + 1
-    script = [
-        AssistantMessage(
-            content=[TextBlock(text="working")],
-            model="fake",
-            usage=None if terminal_usage_only else {"output_tokens": output_tokens},
-        ),
-        ResultMessage(
-            subtype="success",
-            duration_ms=1,
-            duration_api_ms=1,
-            is_error=False,
-            num_turns=1,
-            session_id="s",
-            result="done",
-            usage={"output_tokens": output_tokens},
-        ),
-    ]
+    crossing = AssistantMessage(
+        content=[TextBlock(text="working")],
+        model="fake",
+        usage={"output_tokens": output_tokens},
+    )
+    script: list[object] = (
+        [
+            ResultMessage(
+                subtype="error_during_execution",
+                duration_ms=1,
+                duration_api_ms=1,
+                is_error=True,
+                num_turns=1,
+                session_id="s",
+                usage={"output_tokens": output_tokens},
+            )
+        ]
+        if failed_at_the_end
+        else [
+            crossing,
+            AssistantMessage(content=[TextBlock(text="still working")], model="fake"),
+        ]
+    )
     runner, fake = _runner(lambda: script, ceiling=ceiling)
 
     events = _drain(runner, Event(type="message", text="go", user="U", ts="1"))
 
     errors = [event for event in events if isinstance(event, ErrorEvent)]
-    assert len(errors) == 1
-    assert errors[0].classification == "budget-exceeded"
-    assert errors[0].message == (
+    assert errors
+    assert errors[-1].classification == "budget-exceeded"
+    assert errors[-1].message == (
         f"output token budget exceeded (max_output_tokens_per_run={ceiling})"
     )
     assert events[-1].status == SessionStatus.CLASSIFIED_FAILURE
-    assert fake.interrupts == (0 if terminal_usage_only else 1)
+    assert fake.interrupts == (0 if failed_at_the_end else 1)
 
 
 @pytest.mark.parametrize("max_usd_per_day", [6.5, 17.25])
@@ -2360,16 +2366,7 @@ def test_budget_halt_logged(caplog) -> None:
             model="fake",
             usage={"output_tokens": 500},
         ),
-        ResultMessage(
-            subtype="success",
-            duration_ms=1,
-            duration_api_ms=1,
-            is_error=False,
-            num_turns=1,
-            session_id="s",
-            result="done",
-            usage={"output_tokens": 500},
-        ),
+        AssistantMessage(content=[TextBlock(text="still going")], model="fake"),
     ]
     runner, _ = _runner(lambda: script, ceiling=10)
 
