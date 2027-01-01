@@ -4977,6 +4977,37 @@
         "title": "BudgetConfig",
         "type": "object"
       },
+      "BundleEdits": {
+        "description": "A new version made from a deployed one by replacing some of its skill docs.",
+        "properties": {
+          "created_by": {
+            "title": "Created By",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/Environment"
+          },
+          "files": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Files",
+            "type": "object"
+          },
+          "version_label": {
+            "title": "Version Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "version_label",
+          "created_by",
+          "environment",
+          "files"
+        ],
+        "title": "BundleEdits",
+        "type": "object"
+      },
       "BundleFile": {
         "description": "One text file inside a stored bundle (path relative to the bundle root).",
         "properties": {
@@ -4997,7 +5028,7 @@
         "type": "object"
       },
       "BundleFiles": {
-        "description": "The readable text surfaces of a version's stored bundle.",
+        "description": "The readable text surfaces of a version's stored bundle, not all its files.",
         "properties": {
           "files": {
             "items": {
@@ -9948,6 +9979,18 @@
           },
           "environment": {
             "$ref": "#/components/schemas/Environment"
+          },
+          "expected_version_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Version Id"
           },
           "status": {
             "default": "active",
@@ -33995,6 +34038,86 @@
           }
         },
         "summary": "Upload Bundle",
+        "tags": [
+          "bundles"
+        ]
+      }
+    },
+    "/agents/{agent_id}/versions/{version_id}/bundle/edits": {
+      "post": {
+        "description": "Create a version from this one with some of its skill docs replaced.\n\nEvery other file is carried over byte for byte. This version must be the one\ndeployed in the edit's environment, and the result must pass upload validation;\notherwise nothing is created. The caller deploys the new version like any other,\nnaming this one as the expected version so that the answer still holds then.",
+        "operationId": "create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "version_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Version Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BundleEdits"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Version From Edits",
         "tags": [
           "bundles"
         ]

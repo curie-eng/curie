@@ -1696,6 +1696,31 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/agents/{agent_id}/versions/{version_id}/bundle/edits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Version From Edits
+         * @description Create a version from this one with some of its skill docs replaced.
+         *
+         *     Every other file is carried over byte for byte. This version must be the one
+         *     deployed in the edit's environment, and the result must pass upload validation;
+         *     otherwise nothing is created. The caller deploys the new version like any other,
+         *     naming this one as the expected version so that the answer still holds then.
+         */
+        post: operations["create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/agents/{agent_id}/versions/{version_id}/connectors": {
         parameters: {
             query?: never;
@@ -8068,6 +8093,21 @@ export interface components {
             max_usd_per_day?: number | null;
         };
         /**
+         * BundleEdits
+         * @description A new version made from a deployed one by replacing some of its skill docs.
+         */
+        BundleEdits: {
+            /** Created By */
+            created_by: string;
+            environment: components["schemas"]["Environment"];
+            /** Files */
+            files: {
+                [key: string]: string;
+            };
+            /** Version Label */
+            version_label: string;
+        };
+        /**
          * BundleFile
          * @description One text file inside a stored bundle (path relative to the bundle root).
          */
@@ -8079,7 +8119,7 @@ export interface components {
         };
         /**
          * BundleFiles
-         * @description The readable text surfaces of a version's stored bundle.
+         * @description The readable text surfaces of a version's stored bundle, not all its files.
          */
         BundleFiles: {
             /** Files */
@@ -9972,6 +10012,8 @@ export interface components {
             /** Commit Sha */
             commit_sha?: string | null;
             environment: components["schemas"]["Environment"];
+            /** Expected Version Id */
+            expected_version_id?: string | null;
             /**
              * Status
              * @default active
@@ -20845,6 +20887,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BundleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BundleEdits"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionOut"];
                 };
             };
             /** @description Validation Error */

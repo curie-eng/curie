@@ -42,6 +42,10 @@ async def version_has_active_deployment(session: AsyncSession, version_id: uuid.
     return result is not None
 
 
+class DeployedVersionChanged(Exception):
+    """The version the caller started from is no longer the deployed one."""
+
+
 async def create_deployment_row(
     session: AsyncSession,
     agent_id: uuid.UUID,
@@ -50,10 +54,27 @@ async def create_deployment_row(
     commit_sha: str | None = None,
     status: str = "active",
     workspace_enabled: bool | object = _WORKSPACE_UNSET,
+    expected_version_id: uuid.UUID | None = None,
 ) -> Deployment:
+    """Insert a deployment, in an order that matches ``deployed_at``.
+
+    The agent row is locked until the commit and the time is read under that lock,
+    so the last deployment written is the newest one even when an earlier request
+    took longer. Under the same lock, a deployment whose ``expected_version_id`` is
+    no longer the deployed version is refused with ``DeployedVersionChanged``.
+    """
+
+    await session.execute(select(Agent.id).where(Agent.id == agent_id).with_for_update())
+    current = await get_active_deployment(session, agent_id, environment)
+    if expected_version_id is not None:
+        if current is not None and current.version_id == version_id:
+            return current  # a retry of a deployment that succeeded unanswered
+        deployed = await get_deployed_version_id(session, agent_id, environment)
+        # Deploying what another environment already serves replaces nothing.
+        if deployed not in (None, expected_version_id, version_id):
+            raise DeployedVersionChanged
     resolved_workspace_enabled: bool
     if workspace_enabled is _WORKSPACE_UNSET:
-        current = await get_active_deployment(session, agent_id, environment)
         resolved_workspace_enabled = current.workspace_enabled if current is not None else False
     else:
         assert isinstance(workspace_enabled, bool)
@@ -68,6 +89,8 @@ async def create_deployment_row(
         commit_sha=commit_sha,
         workspace_enabled=resolved_workspace_enabled,
         status=status,
+        # now() is when the transaction began, before the bundle was checked.
+        deployed_at=func.clock_timestamp(),
     )
     session.add(deployment)
     await session.commit()
@@ -88,6 +111,7 @@ async def create_deployment(session: AsyncSession, data: DeploymentCreate) -> De
             if "workspace_enabled" in data.model_fields_set
             else _WORKSPACE_UNSET
         ),
+        expected_version_id=data.expected_version_id,
     )
 
 
@@ -108,6 +132,30 @@ async def get_active_deployment(
             Deployment.status == "active",
         )
         .order_by(Deployment.deployed_at.desc())
+        .limit(1)
+    )
+    return result
+
+
+async def get_deployed_version_id(
+    session: AsyncSession, agent_id: uuid.UUID, environment: Environment
+) -> uuid.UUID | None:
+    """The version that a change meant for ``environment`` starts from.
+
+    The newest active one there. An environment that runs nothing starts from what
+    the agent serves now, in the order of ``curie_worker.binding``: prod, then the
+    most recent.
+    """
+
+    result: uuid.UUID | None = await session.scalar(
+        select(Deployment.version_id)
+        .where(Deployment.agent_id == agent_id, Deployment.status == "active")
+        .order_by(
+            (Deployment.environment == environment).desc(),
+            (Deployment.environment == Environment.prod).desc(),
+            Deployment.deployed_at.desc(),
+            Deployment.id.desc(),
+        )
         .limit(1)
     )
     return result
@@ -181,5 +229,9 @@ async def get_deployment(
 
 
 async def end_deployment(session: AsyncSession, deployment: Deployment) -> None:
+    # The same lock as create_deployment_row, whose expected version this can change.
+    await session.execute(
+        select(Agent.id).where(Agent.id == deployment.agent_id).with_for_update()
+    )
     deployment.status = "stopped"
     await session.commit()

@@ -24,7 +24,7 @@ from curie_api.schemas.versions import BundleOut
 
 from . import approver_tickets, bundles
 from .config import Settings, get_settings
-from .models import AgentVersion
+from .models import Agent, AgentVersion
 from .storage import ObjectStore
 
 
@@ -636,4 +636,36 @@ async def store_bundle(
         bundle_ref=key,
         bundle_sha256=digest,
         size_bytes=len(data),
+    )
+
+
+async def create_bundled_version(
+    store: ObjectStore,
+    session: AsyncSession,
+    agent: Agent,
+    data: bytes,
+    extension: str,
+    content_type: str,
+    *,
+    version_label: str,
+    created_by: str,
+) -> AgentVersion:
+    """Store validated bytes, then create the version that holds them.
+
+    The reverse of an upload's order: a failed store leaves no version, and no
+    version can be deployed before its bundle is there to be checked.
+    """
+
+    version_id = uuid.uuid4()
+    key = f"bundles/{agent.id}/{version_id}{extension}"
+    digest = await run_in_threadpool(_sha256_hex, data)
+    await store.put(key, data, content_type)
+    return await crud_versions.create_version_with_bundle(
+        session,
+        agent,
+        version_id=version_id,
+        version_label=version_label,
+        created_by=created_by,
+        bundle_ref=key,
+        bundle_sha256=digest,
     )

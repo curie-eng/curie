@@ -4,7 +4,7 @@ import { SESSION_EXPIRES_AT, stubConsoleSession } from "./support/consoleSession
 
 // FX2 headline: the wired agent-detail surface. Open an agent from the Agents
 // list, see its active version's SKILL.md, edit it, and ship a new version via
-// the create-path sequence (POST version + PUT bundle + activate deployment).
+// two requests: POST the edited files to the base version, then activate a deployment.
 // The backend is stubbed with real-shaped responses, so this runs stackless.
 
 // The console sits behind the login gate (#1047): sign this spec in.
@@ -19,8 +19,10 @@ const SKILL_V1 =
 
 interface Recorder {
   postedVersionLabel: string | null;
-  putBundle: boolean;
+  editedFrom: string | null;
+  editedFiles: Record<string, string> | null;
   postedDeploymentVersion: string | null;
+  expectedVersion?: string;
 }
 
 async function stubAgentDetail(page: Page, rec: Recorder) {
@@ -52,37 +54,33 @@ async function stubAgentDetail(page: Page, rec: Recorder) {
     return json(route, 200, { files: [{ path: "skills/deal-desk/SKILL.md", content }] });
   });
 
-  await page.route("**/api/agents/*/versions/*/bundle*", (route) => {
-    rec.putBundle = true;
-    return json(route, 201, { version_id: "v2", bundle_ref: "bundles/a1/v2.zip", bundle_sha256: "sha2", size_bytes: 512 });
+  await page.route("**/api/agents/*/versions/*/bundle/edits", (route) => {
+    const body = JSON.parse(route.request().postData() ?? "{}");
+    rec.postedVersionLabel = body.version_label;
+    rec.editedFrom = route.request().url().split("/versions/")[1].split("/")[0];
+    rec.editedFiles = body.files;
+    const v = {
+      id: "v2",
+      agent_id: "a1",
+      version_label: body.version_label,
+      bundle_ref: "bundles/a1/v2.zip",
+      bundle_sha256: "sha2",
+      commit_sha: null,
+      created_by: "ui",
+      created_at: "2026-07-02T00:00:00Z",
+    };
+    versions.push(v);
+    filesByVersion["v2"] = body.files["skills/deal-desk/SKILL.md"];
+    return json(route, 201, v);
   });
 
-  await page.route("**/api/agents/*/versions", (route) => {
-    if (route.request().method() === "POST") {
-      const body = JSON.parse(route.request().postData() ?? "{}");
-      rec.postedVersionLabel = body.version_label;
-      const v = {
-        id: "v2",
-        agent_id: "a1",
-        version_label: body.version_label,
-        bundle_ref: null,
-        bundle_sha256: null,
-        commit_sha: null,
-        created_by: "ui",
-        created_at: "2026-07-02T00:00:00Z",
-      };
-      versions.push(v);
-      // The new version's bundle becomes readable after the PUT above.
-      filesByVersion["v2"] = SKILL_V1 + "\n# Extra rule added in the UI.";
-      return json(route, 201, v);
-    }
-    return json(route, 200, versions);
-  });
+  await page.route("**/api/agents/*/versions", (route) => json(route, 200, versions));
 
   await page.route("**/api/deployments*", (route) => {
     if (route.request().method() === "POST") {
       const body = JSON.parse(route.request().postData() ?? "{}");
       rec.postedDeploymentVersion = body.version_id;
+      rec.expectedVersion = body.expected_version_id;
       deployments.push({ id: "d2", agent_id: "a1", version_id: body.version_id, environment: "prod", commit_sha: null, status: "active", deployed_at: "2026-07-02T00:00:00Z" });
       return json(route, 201, deployments[deployments.length - 1]);
     }
@@ -93,7 +91,7 @@ async function stubAgentDetail(page: Page, rec: Recorder) {
 }
 
 test("open an agent, edit its skill, and deploy a new version", async ({ page }) => {
-  const rec: Recorder = { postedVersionLabel: null, putBundle: false, postedDeploymentVersion: null };
+  const rec: Recorder = { postedVersionLabel: null, editedFrom: null, editedFiles: null, postedDeploymentVersion: null };
   await stubAgentDetail(page, rec);
 
   await page.goto("/?api=1");
@@ -109,14 +107,17 @@ test("open an agent, edit its skill, and deploy a new version", async ({ page })
   await expect(editor).toHaveValue(/Auto-approve up to 15%/);
 
   // Edit it and deploy a new version.
-  await editor.fill(SKILL_V1 + "\nAuto-approve up to 20%.");
+  const edited = SKILL_V1 + "\nAuto-approve up to 20%.";
+  await editor.fill(edited);
   await page.getByRole("button", { name: "Deploy new version" }).click();
 
   // Success: the bumped label is shown and the full sequence fired.
   await expect(page.getByTestId("deploy-success")).toContainText("Deployed v0.1.1");
   expect(rec.postedVersionLabel).toBe("v0.1.1");
-  expect(rec.putBundle).toBe(true);
+  expect(rec.editedFrom).toBe("v1");
+  expect(rec.editedFiles).toEqual({ "skills/deal-desk/SKILL.md": edited });
   expect(rec.postedDeploymentVersion).toBe("v2");
+  expect(rec.expectedVersion).toBe("v1");
 
   // After the refetch the newly deployed version is the active one.
   await expect(page.getByText("active v0.1.1")).toBeVisible();
@@ -133,14 +134,14 @@ test("a deploy keeps its starting principal after the console adopts another ses
   const expectedHeader = (id: string) => encodeURIComponent(`principal:principal:${id}`);
   const header = "x-curie-expected-principal";
   let session = alice;
-  const rec: Recorder = { postedVersionLabel: null, putBundle: false, postedDeploymentVersion: null };
+  const rec: Recorder = { postedVersionLabel: null, editedFrom: null, editedFiles: null, postedDeploymentVersion: null };
   await stubAgentDetail(page, rec);
   await page.route("**/api/console/session", (route) =>
     route.fulfill({
       json: { kind: "principal", subject: `principal:${session.id}`, principal: session, expires_at: SESSION_EXPIRES_AT },
     }),
   );
-  await page.route("**/api/agents/a1/versions/v2/bundle", async (route) => {
+  await page.route("**/api/agents/a1/versions/v1/bundle/edits", async (route) => {
     await expect(page.getByTestId("console-principal")).toHaveText(bob.display_name);
     await route.fallback();
   });
@@ -158,12 +159,10 @@ test("a deploy keeps its starting principal after the console adopts another ses
   await page.getByTestId("agent-card-name").click();
   await page.getByTestId("skill-editor").fill(SKILL_V1 + "\nAuto-approve up to 20%.");
 
-  const version = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/agents/a1/versions"));
-  const upload = page.waitForRequest((request) => request.method() === "PUT" && request.url().endsWith("/api/agents/a1/versions/v2/bundle"));
+  const version = page.waitForRequest((request) => request.method() === "POST" && request.url().endsWith("/api/agents/a1/versions/v1/bundle/edits"));
   const deployed = page.waitForResponse((response) => response.request().method() === "POST" && response.url().endsWith("/api/deployments"));
   await page.getByRole("button", { name: "Deploy new version" }).click();
   expect(await (await version).headerValue(header)).toBe(expectedHeader(alice.id));
-  expect(await (await upload).headerValue(header)).toBe(expectedHeader(alice.id));
 
   session = bob;
   await page.clock.setFixedTime(Date.now() + 60_000);
@@ -172,7 +171,7 @@ test("a deploy keeps its starting principal after the console adopts another ses
   expect(await response.request().headerValue(header)).toBe(expectedHeader(alice.id));
   expect(response.status()).toBe(409);
   expect(await response.json()).toEqual({ detail: "expected_principal_mismatch" });
-  expect(rec.putBundle).toBe(true);
+  expect(rec.editedFrom).toBe("v1");
   expect(rec.postedDeploymentVersion).toBeNull();
 });
 
