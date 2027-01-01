@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
+import { instantMs } from "../../lib/time";
 import { Card, Chip, Dot, EmptyState, Notice, TeamEyebrow } from "../../primitives";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
@@ -14,7 +15,7 @@ import { WORK_STATUSES, isDimmed, sourceText, triggerLabel, workOutcome, workSta
 // strings come from the API through the map in workStatus.ts and are rendered as
 // the API reports them; the console only groups them.
 
-const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
+const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => instantMs(b.updated_at) - instantMs(a.updated_at);
 const FILTER_STYLE = { background: C.input, border: "1px solid " + C.border, borderRadius: 7, color: C.text, padding: "7px 10px", fontSize: 12.5, cursor: "pointer" } as const;
 const ALL = "all";
 

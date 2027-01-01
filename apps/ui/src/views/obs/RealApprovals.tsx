@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { C } from "../../tokens";
+import { formatWhen, relativeAge } from "../../lib/time";
 import { Button, Card, Chip, Dot, Modal, Notice, Table } from "../../primitives";
 import { actionLabel, approvalSummary } from "../../primitives/actionWording";
 import { useStore } from "../../state/store";
@@ -58,33 +59,6 @@ function StatusChip({ status }: { status: string }) {
       {status}
     </Chip>
   );
-}
-
-function formatWhen(iso: string | null): string {
-  if (!iso) return "—";
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
-
-// Compact relative age, e.g. "3m ago", "2h ago", "5d ago"; "just now" under a
-// minute, and a friendly future form for an expiry that has not passed yet.
-function relativeAge(iso: string | null): string {
-  if (!iso) return "—";
-  const then = new Date(iso).getTime();
-  if (Number.isNaN(then)) return iso;
-  const deltaMs = Date.now() - then;
-  const future = deltaMs < 0;
-  const secs = Math.abs(deltaMs) / 1000;
-  const label =
-    secs < 60
-      ? "just now"
-      : secs < 3600
-        ? `${Math.floor(secs / 60)}m`
-        : secs < 86400
-          ? `${Math.floor(secs / 3600)}h`
-          : `${Math.floor(secs / 86400)}d`;
-  if (label === "just now") return label;
-  return future ? `in ${label}` : `${label} ago`;
 }
 
 function ApprovalFacts({ approval }: { approval: ApprovalOut }) {

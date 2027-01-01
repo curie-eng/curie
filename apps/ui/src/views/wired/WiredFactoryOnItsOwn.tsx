@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { formatWhen, instantMs } from "../../lib/time";
 import { Button, Card, Notice } from "../../primitives";
 import {
   ApiError,
@@ -47,7 +48,7 @@ export function reasonText(reason: string): string {
 }
 
 function ago(now: number, iso: string): string {
-  const mins = Math.max(0, Math.floor((now - Date.parse(iso)) / 60_000));
+  const mins = Math.max(0, Math.floor((now - instantMs(iso)) / 60_000));
   if (mins < 60) return `${mins}m ago`;
   if (mins < 48 * 60) return `${Math.floor(mins / 60)}h ago`;
   return `${Math.floor(mins / (24 * 60))}d ago`;
@@ -248,7 +249,7 @@ function Routines({ agentId }: { agentId: string }) {
                   <td style={{ ...TD, whiteSpace: "nowrap" }}>
                     {h.last_fire_at ? (
                       <>
-                        <time dateTime={h.last_fire_at}>{h.last_fire_at}</time>
+                        <time dateTime={h.last_fire_at}>{formatWhen(h.last_fire_at)}</time>
                         <span style={{ color: C.muted }}>{` · ${ago(now, h.last_fire_at)}`}</span>
                       </>
                     ) : (

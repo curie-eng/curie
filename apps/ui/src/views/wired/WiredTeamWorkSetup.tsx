@@ -1,5 +1,6 @@
 import { useId, useState } from "react";
 import { C } from "../../tokens";
+import { formatWhen, parseInstant } from "../../lib/time";
 import { Button, Card, Chip } from "../../primitives";
 import { useStore } from "../../state/store";
 import {
@@ -100,8 +101,7 @@ function levelOptionLabel(team: CoworkerTeam, level: number): string {
 
 function changedText(by: { login: string } | null, at: string | null): string {
   if (!by) return "Not changed yet";
-  const when = at ? new Date(at) : null;
-  const stamp = when && !Number.isNaN(when.getTime()) ? `, ${when.toLocaleString()}` : "";
+  const stamp = parseInstant(at) ? `, ${formatWhen(at)}` : "";
   return `Changed by ${by.login}${stamp}`;
 }
 

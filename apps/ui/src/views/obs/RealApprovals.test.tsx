@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -305,5 +305,28 @@ describe("plain approval display", () => {
     await userEvent.click(await screen.findByText("Approve file attachment. File name: example.pdf"));
     expect(screen.getByTestId("approval-detail")).toHaveTextContent("file attachment");
     expect(screen.getByTestId("approval-detail")).not.toHaveTextContent("mcp__acme__file_attachment");
+  });
+});
+
+describe("RealApprovals times", () => {
+  const zone = process.env.TZ;
+  beforeEach(() => {
+    process.env.TZ = "America/Los_Angeles";
+  });
+  afterEach(() => {
+    if (zone === undefined) delete process.env.TZ;
+    else process.env.TZ = zone;
+  });
+
+  it("reads the API's offset-less times as UTC", async () => {
+    const user = userEvent.setup();
+    const created = new Date(Date.now() - 2 * 60_000 - 5_000);
+    vi.mocked(listApprovals).mockResolvedValue([
+      approval({ created_at: created.toISOString().replace("Z", ""), expires_at: null }),
+    ]);
+    renderView();
+    expect(await screen.findByText("2m ago")).toBeInTheDocument();
+    await user.click(screen.getByTestId("approval-summary"));
+    expect(await screen.findByText(created.toLocaleString())).toBeInTheDocument();
   });
 });

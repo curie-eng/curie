@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { C } from "../../tokens";
+import { formatWhen } from "../../lib/time";
 import { Button, Card, SectionTitle, Chip, CliHint, Dot, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useAgents, useAgentVersions } from "../../api/hooks";
@@ -180,7 +181,7 @@ export function VersionsTable({ agentId }: { agentId: string }) {
               </span>
             </div>
             <span style={{ color: C.muted, fontFamily: C.mono, fontSize: 12 }}>
-              {r.deployment ? new Date(r.deployment.deployed_at).toLocaleString() : "—"}
+              {formatWhen(r.deployment?.deployed_at)}
             </span>
             <span style={{ color: C.text2, fontFamily: C.mono, fontSize: 12 }}>{r.version.created_by}</span>
             <div style={{ display: "flex", justifyContent: "flex-end" }}>

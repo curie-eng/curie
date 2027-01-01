@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { formatWhen } from "../../lib/time";
 import { Button } from "../../primitives";
 import {
   WorkItemDecisionRefusal,
@@ -37,11 +38,6 @@ type Notice = { tone: "ok" | "warn" | "error"; text: string };
 
 function humanCategory(category: string): string {
   return category.replace(/_/g, " ");
-}
-
-function formatWhen(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
 function outcomeText(decision: WorkItemDecision): string | null {

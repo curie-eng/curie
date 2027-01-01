@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
+import { instantMs } from "../../lib/time";
 import { Card, Dot, EmptyState, Notice, Tabs, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
@@ -40,7 +41,7 @@ const TABS: [FactoryTab, string][] = [
 const SHIPPED_CAP = 10;
 const WEEK_MS = 7 * 24 * 3_600_000;
 
-const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => Date.parse(b.updated_at) - Date.parse(a.updated_at);
+const byNewest = (a: WorkItemOutcome, b: WorkItemOutcome) => instantMs(b.updated_at) - instantMs(a.updated_at);
 
 // Needs-you states in the order the KPI breakdown lists them.
 const NEEDS_YOU_STATES: State[] = ["failed", "expired", "awaiting_approval", "completed_unpublished"];
@@ -230,7 +231,7 @@ function Board({
 }) {
   const { lanes, cancelled } = useMemo(() => byLane(items), [items]);
   // "Shipped, 7d" is measured from when this list was fetched, so the render stays pure.
-  const shipped7d = lanes.shipped.filter((i) => fetchedAt - Date.parse(i.updated_at) <= WEEK_MS).length;
+  const shipped7d = lanes.shipped.filter((i) => fetchedAt - instantMs(i.updated_at) <= WEEK_MS).length;
   const running = lanes.running.length;
   const queued = lanes.queued.length;
   const needsYou = lanes["needs-you"];
