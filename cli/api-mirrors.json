@@ -896,6 +896,10 @@
         {
           "field": "status",
           "why": "A CLI deploy always creates an active deployment, which is the server default; ending one is DELETE /deployments/{id}, not a status write."
+        },
+        {
+          "field": "expected_version_id",
+          "why": "A CLI deploy replaces the whole bundle from a directory, so it starts from no deployed version; only the console's skill edit does."
         }
       ]
     },
