@@ -18,7 +18,7 @@ from types import SimpleNamespace
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[1]
 CHECK_PATH = REPO_ROOT / "tools" / "tiny-factory-check" / "check.py"
 
 
@@ -62,7 +62,7 @@ def _fake_pytest_main(code: int) -> tuple[Callable[..., int], list[list[str]]]:
     return run_pytest, calls
 
 
-def test_parse_changed_files_keeps_spaces_and_globs_whole(tmp_path: Path) -> None:
+def test_parse_changed_files_keeps_spaces_and_globs_whole() -> None:
     raw = "\n".join(
         [
             "apps/api/tests/test_file with spaces.py",
@@ -103,8 +103,9 @@ def test_deleted_and_missing_paths_are_skipped_with_a_message(
     assert "check: skipping deleted/missing: apps/api/tests/test_deleted.py" in out
     assert "check: skipping deleted/missing: gone.py" in out
     spaced = "apps/api/tests/test_file with spaces.py"
-    assert runner_calls[0] == ["ruff", "check", spaced]
-    assert pytest_calls[0][-1] == spaced
+    assert runner_calls[0] == ["ruff", "check", "--force-exclude", "--", spaced]
+    assert pytest_calls[0][-2] == "--"
+    assert pytest_calls[0][-1].endswith(spaced)
 
 
 def test_empty_changed_files_exits_zero_without_running_anything(
@@ -123,9 +124,7 @@ def test_empty_changed_files_exits_zero_without_running_anything(
         pytest_main=forbidden_pytest,
     )
     assert code == 0
-    assert "check: no matching offline Python tests (ruff/mypy only)" in (
-        capsys.readouterr().out
-    )
+    assert "check: no matching offline Python tests (ruff/mypy only)" in (capsys.readouterr().out)
 
 
 def test_openapi_change_selects_the_drift_test(tmp_path: Path) -> None:
@@ -260,8 +259,7 @@ def test_nested_pytest_run_prints_not_run_and_keeps_offline_sibling(
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert (
-        "check: NOT RUN (needs Postgres/Valkey): "
-        "tests/test_sample.py::test_needs_db"
+        "check: NOT RUN (needs Postgres/Valkey): tests/test_sample.py::test_needs_db"
     ) in completed.stdout
     assert "1 passed" in completed.stdout
 
@@ -274,9 +272,7 @@ def test_ruff_failure_exits_nonzero_before_mypy_and_pytest(tmp_path: Path) -> No
     code = check.main(
         root=tmp_path,
         env={
-            "TF_CHANGED_FILES": (
-                "apps/api/src/curie_api/models.py\napps/api/tests/test_models.py"
-            )
+            "TF_CHANGED_FILES": ("apps/api/src/curie_api/models.py\napps/api/tests/test_models.py")
         },
         runner=runner,
         pytest_main=pytest_main,
@@ -294,16 +290,14 @@ def test_mypy_failure_exits_nonzero_before_pytest(tmp_path: Path) -> None:
     code = check.main(
         root=tmp_path,
         env={
-            "TF_CHANGED_FILES": (
-                "apps/api/src/curie_api/models.py\napps/api/tests/test_models.py"
-            )
+            "TF_CHANGED_FILES": ("apps/api/src/curie_api/models.py\napps/api/tests/test_models.py")
         },
         runner=runner,
         pytest_main=pytest_main,
     )
     assert code == 1
     assert [call[0] for call in runner_calls] == ["ruff", "mypy"]
-    assert runner_calls[1] == ["mypy", "apps/api/src/curie_api/models.py"]
+    assert runner_calls[1] == ["mypy", "--", "apps/api/src/curie_api/models.py"]
     assert pytest_calls == []
 
 
@@ -319,5 +313,140 @@ def test_offline_pytest_failure_exits_nonzero(tmp_path: Path) -> None:
     )
     assert code == 1
     assert pytest_calls == [
-        ["-q", "-p", "no:cacheprovider", "apps/api/tests/test_models.py"]
+        [
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--",
+            str(tmp_path / "apps/api/tests/test_models.py"),
+        ]
     ]
+
+
+def test_partition_rejects_absolute_parent_and_escaping_symlink(tmp_path: Path) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("value = 1\n", encoding="utf-8")
+    (root / "ok.py").write_text("value = 1\n", encoding="utf-8")
+    (root / "escape.py").symlink_to(outside)
+    existing, missing = check.partition_existing(
+        root, [str(outside), "../outside.py", "escape.py", "ok.py"]
+    )
+    assert existing == ["ok.py"]
+    assert missing == [str(outside), "../outside.py", "escape.py"]
+
+
+def test_main_defaults_to_repository_root_from_any_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner, runner_calls = _fake_runner({})
+    pytest_main, pytest_calls = _fake_pytest_main(0)
+    code = check.main(
+        env={"TF_CHANGED_FILES": "tools/tiny-factory-check/check.py"},
+        runner=runner,
+        pytest_main=pytest_main,
+    )
+    assert code == 0
+    assert runner_calls == [
+        ["ruff", "check", "--force-exclude", "--", "tools/tiny-factory-check/check.py"]
+    ]
+    assert "skipping deleted/missing" not in capsys.readouterr().out
+    assert pytest_calls == []
+
+
+def _run_nested(tmp_path: Path, test_file: str) -> subprocess.CompletedProcess[str]:
+    driver = tmp_path / "driver.py"
+    driver.write_text(
+        textwrap.dedent(
+            f"""
+            import importlib.util
+            import os
+            import sys
+            from pathlib import Path
+
+            spec = importlib.util.spec_from_file_location(
+                "tiny_factory_check", {str(CHECK_PATH)!r}
+            )
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            root = Path({str(tmp_path)!r})
+            os.chdir(root)
+            sys.exit(module.run_offline_tests(root, [{test_file!r}])[0])
+            """
+        ),
+        encoding="utf-8",
+    )
+    return subprocess.run(
+        [sys.executable, str(driver)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_nested_run_where_every_test_needs_db_exits_zero(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+
+            @pytest.fixture
+            def _disposable_db():
+                return object()
+
+
+            @pytest.fixture
+            def clean_db(_disposable_db):
+                return _disposable_db
+            """
+        ),
+        encoding="utf-8",
+    )
+    _touch(tmp_path, "tests/test_all_db.py")
+    (tmp_path / "tests" / "test_all_db.py").write_text(
+        "def test_needs_db(clean_db):\n    assert clean_db is not None\n",
+        encoding="utf-8",
+    )
+    completed = _run_nested(tmp_path, "tests/test_all_db.py")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (
+        "check: NOT RUN (needs Postgres/Valkey): tests/test_all_db.py::test_needs_db"
+    ) in completed.stdout
+    assert "all collected tests needed Postgres/Valkey" in completed.stdout
+
+
+def test_nested_run_prints_not_run_for_connect_or_skip_skips(tmp_path: Path) -> None:
+    (tmp_path / "conftest.py").write_text(
+        textwrap.dedent(
+            """
+            import pytest
+
+
+            @pytest.fixture
+            def guarded_valkey():
+                pytest.skip("Valkey not reachable at localhost:26379: Error 111")
+            """
+        ),
+        encoding="utf-8",
+    )
+    _touch(tmp_path, "tests/test_skips.py")
+    (tmp_path / "tests" / "test_skips.py").write_text(
+        "def test_needs_valkey(guarded_valkey):\n"
+        "    assert guarded_valkey is not None\n"
+        "\n"
+        "\n"
+        "def test_offline():\n"
+        "    assert 1 == 1\n",
+        encoding="utf-8",
+    )
+    completed = _run_nested(tmp_path, "tests/test_skips.py")
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert (
+        "check: NOT RUN (needs Postgres/Valkey): tests/test_skips.py::test_needs_valkey"
+    ) in completed.stdout
+    assert "1 passed" in completed.stdout
+    assert "1 skipped" in completed.stdout

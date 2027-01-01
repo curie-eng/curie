@@ -16,16 +16,25 @@ API ``client`` and ``clean_db`` fixtures, the worker ``names`` fixture,
 and the kernel ``make_harness`` factory are covered through the root
 fixture they depend on and must not be listed again.
 
-Adding a database fixture: ``ROOT_DB_FIXTURES`` lists only the fixtures
-that directly open Postgres or Valkey today. A new fixture that opens
-either service is not in the list, so tests using it are not deselected.
-Offline they fail with the real connection error and this check exits
-nonzero, naming the failing test and error, rather than silently not
-running them. Add a new fixture name to the list, with its conftest
+Adding a database fixture: ``ROOT_DB_FIXTURES`` lists the ``conftest.py``
+root fixtures that directly open Postgres or Valkey today. Test-local
+fixtures defined in a test module rather than in ``conftest.py`` are NOT
+listed, whatever they open. Examples that are not listed include
+``markers``, ``migrated_database_url``, ``observer_database``,
+``worker_db``, ``required_guarded_delivery_valkey``, ``valkey_client``,
+``publication_store``, and ``fresh_database``. So an unlisted
+hard-connecting fixture is not deselected: offline it fails and this
+check exits nonzero, naming that fixture and the real connection error,
+rather than silently not running the test. The one exception is a skip
+raised by ``connect_or_skip`` or ``pg_connect_or_skip`` when the service
+is unreachable: the plugin recognizes those exact skip messages and
+prints the test as NOT RUN instead of leaving it as a silent pytest
+skip. Add a new ``conftest.py`` fixture name to the list, with its
 location, only when the fixture itself directly opens Postgres or
-Valkey. A factory fixture counts when the callable it returns is the
-thing that opens the connection, and only when some test reaches the
-database through it without also reaching a listed root fixture.
+Valkey. A factory fixture in ``conftest.py`` counts when the callable it
+returns is the thing that opens the connection, and only when some test
+reaches the database through it without also reaching a listed root
+fixture.
 """
 
 from __future__ import annotations
@@ -87,6 +96,12 @@ ROOT_DB_FIXTURES = frozenset(
 
 OPENAPI_DRIFT_TEST = "apps/api/tests/test_openapi_drift.py"
 
+# Exact skip message prefixes raised by the shared test-support helpers
+# when Postgres or Valkey is unreachable and CI does not require them:
+# curie_test_support.valkey.connect_or_skip and
+# curie_test_support.postgres.pg_connect_or_skip.
+DB_SKIP_MARKERS = ("Valkey not reachable at ", "Postgres not reachable at ")
+
 Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 
@@ -100,14 +115,29 @@ def parse_changed_files(raw: str) -> list[str]:
     return [line.strip() for line in raw.splitlines() if line.strip()]
 
 
-def partition_existing(
-    root: Path, changed: Sequence[str]
-) -> tuple[list[str], list[str]]:
-    """Split changed paths into existing files and deleted or missing ones."""
+def partition_existing(root: Path, changed: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Split changed paths into existing files and deleted or missing ones.
+
+    Absolute paths, paths containing ``..``, and paths whose resolved
+    location escapes ``root`` through a symlink are rejected into the
+    missing list, so a changed-files list can never make the check read
+    or run anything outside the checkout.
+    """
+    resolved_root = root.resolve()
     existing: list[str] = []
     missing: list[str] = []
     for relative in changed:
-        if (root / relative).is_file():
+        path = Path(relative)
+        if path.is_absolute() or ".." in path.parts:
+            missing.append(relative)
+            continue
+        candidate = resolved_root / path
+        try:
+            candidate.resolve().relative_to(resolved_root)
+        except ValueError:
+            missing.append(relative)
+            continue
+        if candidate.is_file():
             existing.append(relative)
         else:
             missing.append(relative)
@@ -175,9 +205,7 @@ def collect_test_files(root: Path, existing: Sequence[str]) -> list[str]:
         if not tests_dir.is_dir():
             continue
         for candidate in tests_dir.glob("test_*.py"):
-            if candidate.name in {f"test_{stem}.py"} or candidate.name.startswith(
-                f"test_{stem}_"
-            ):
+            if candidate.name in {f"test_{stem}.py"} or candidate.name.startswith(f"test_{stem}_"):
                 collected.add(candidate.relative_to(root).as_posix())
     return sorted(collected)
 
@@ -199,6 +227,22 @@ class OfflineSelectionPlugin:
 
     def __init__(self) -> None:
         self.deselected: list[str] = []
+        self.skipped_db: list[str] = []
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        """Record skips raised because Postgres or Valkey is unreachable.
+
+        ``connect_or_skip`` and ``pg_connect_or_skip`` skip with a fixed
+        message prefix when the service cannot be reached. Those tests
+        did not run offline, so the caller prints them as NOT RUN too
+        instead of letting them pass silently as plain pytest skips.
+        """
+        if not report.skipped:
+            return
+        longrepr = report.longrepr
+        reason = longrepr[-1] if isinstance(longrepr, tuple) else str(longrepr)
+        if any(marker in str(reason) for marker in DB_SKIP_MARKERS):
+            self.skipped_db.append(report.nodeid)
 
     def pytest_collection_modifyitems(self, items: list[pytest.Item]) -> None:
         kept: list[pytest.Item] = []
@@ -214,9 +258,7 @@ def _default_runner(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[s
     return subprocess.run(argv, cwd=cwd, check=False)
 
 
-def _run_step(
-    label: str, argv: list[str], root: Path, runner: Runner | None
-) -> int:
+def _run_step(label: str, argv: list[str], root: Path, runner: Runner | None) -> int:
     print(f"check: {label}: {' '.join(argv)}")
     try:
         completed = (runner or _default_runner)(argv, cwd=root)
@@ -238,10 +280,22 @@ def run_offline_tests(
     """
     plugin = OfflineSelectionPlugin()
     main = pytest_main or pytest.main
-    code = main(["-q", "-p", "no:cacheprovider", *test_files], plugins=[plugin])
+    args = [
+        "-q",
+        "-p",
+        "no:cacheprovider",
+        "--",
+        *[str(f) if Path(f).is_absolute() else str(root / f) for f in test_files],
+    ]
+    code = int(main(args, plugins=[plugin]))
     for nodeid in plugin.deselected:
         print(f"check: NOT RUN (needs Postgres/Valkey): {nodeid}")
-    return int(code), plugin.deselected
+    for nodeid in plugin.skipped_db:
+        print(f"check: NOT RUN (needs Postgres/Valkey): {nodeid}")
+    if code == int(pytest.ExitCode.NO_TESTS_COLLECTED) and plugin.deselected:
+        print("check: all collected tests needed Postgres/Valkey; none ran offline")
+        code = 0
+    return code, plugin.deselected
 
 
 def main(
@@ -253,7 +307,8 @@ def main(
     pytest_main: Callable[..., object] | None = None,
 ) -> int:
     del argv
-    root = Path.cwd() if root is None else root
+    if root is None:
+        root = Path(__file__).resolve().parents[2]
     environ = os.environ if env is None else env
     changed = parse_changed_files(environ.get("TF_CHANGED_FILES", ""))
     existing, missing = partition_existing(root, changed)
@@ -262,13 +317,15 @@ def main(
 
     python_files = [relative for relative in existing if relative.endswith(".py")]
     if python_files:
-        code = _run_step("ruff", ["ruff", "check", *python_files], root, runner)
+        code = _run_step(
+            "ruff", ["ruff", "check", "--force-exclude", "--", *python_files], root, runner
+        )
         if code != 0:
             return code
 
     mypy_targets = [relative for relative in python_files if is_mypy_file(relative)]
     if mypy_targets:
-        code = _run_step("mypy", ["mypy", *mypy_targets], root, runner)
+        code = _run_step("mypy", ["mypy", "--", *mypy_targets], root, runner)
         if code != 0:
             return code
 
@@ -282,4 +339,3 @@ def main(
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
