@@ -399,7 +399,10 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         answer = _no_change_answer(request.detail)
         settled = ":white_check_mark: *Settled.* Nothing needs to change."
         if answer:
-            settled += f" The answer: {escaped(answer)}."
+            rendered_answer = escaped(answer)
+            settled += f" The answer: {rendered_answer}"
+            if not rendered_answer.endswith((".", "!", "?")):
+                settled += "."
         settled += " Please close the ticket if that's right."
         body.extend(["", settled])
         url = _http(subject.issue_url)

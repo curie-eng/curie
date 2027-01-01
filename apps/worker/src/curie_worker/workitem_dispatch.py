@@ -184,6 +184,9 @@ class WorkItemRequestView:
     # Whether the API recorded this request's question round as posted (ADR
     # 0286, #5785). None when the answer did not say: an older API omits it.
     questions_posted: bool | None = None
+    # Whether an authorized answer comment started this request (#6456).
+    # None when the answer did not say: an older API omits it.
+    answer_started: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -757,6 +760,11 @@ class WorkItemDispatchClient:
                 questions_posted=(
                     body["questions_posted"]
                     if isinstance(body.get("questions_posted"), bool)
+                    else None
+                ),
+                answer_started=(
+                    body["answer_started"]
+                    if isinstance(body.get("answer_started"), bool)
                     else None
                 ),
             )

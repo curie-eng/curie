@@ -38,6 +38,7 @@ from test_factory_question_ending import (
     _state_labels,
     _status_body,
     _take_over,
+    _view,
 )
 from test_factory_terminus import _finish_unpublished, _reconcile
 
@@ -59,6 +60,7 @@ def test_an_answer_settled_no_change_completes_with_its_own_outcome(
 ) -> None:
     _client, _github, sink = admitted
     answer = _answer_job(admitted, monkeypatch, 9601)
+    assert _view(answer)["answer_started"] is True
 
     finished = _finish_unpublished(
         answer.client,
@@ -105,6 +107,7 @@ def test_an_answer_settled_no_change_completes_with_its_own_outcome(
     assert rendered["state"] == "completed_unpublished"
     assert rendered["actionable_cause"].startswith("settled: nothing needs to change")
     assert "the report was already settled" in rendered["actionable_cause"]
+    assert "already settled.." not in rendered["actionable_cause"]
     assert "close the ticket" in rendered["actionable_cause"].lower()
     assert rendered["requests"][-1]["terminal_cause"] == SETTLED_NO_CHANGE
 
@@ -115,6 +118,7 @@ def test_a_self_decided_no_change_still_ends_no_pull_request(
     client, _github, sink = admitted
     # A first run has no answer to the current question round.
     job = _running(admitted, monkeypatch, 9602)
+    assert _view(job)["answer_started"] is False
     finished = _finish_unpublished(
         client, job.request_id, cause="no_pull_request", detail=NO_CHANGE_DETAIL
     )
@@ -136,8 +140,8 @@ def test_a_revision_without_an_authorized_answer_stays_no_pull_request(
 ) -> None:
     _client, _github, sink = admitted
     job = _asked(admitted, monkeypatch, 9603)
-    tr._finish(job, "failed", "no_pull_request")
     revision_id = _queue_revision(job)
+    tr._finish(job, "failed", "no_pull_request")
     revision = _take_over(job, revision_id)
 
     finished = _finish_unpublished(
@@ -154,6 +158,44 @@ def test_a_revision_without_an_authorized_answer_stays_no_pull_request(
     }
     _reconcile()
     assert _state_labels(sink, 9603) == {"curie-factory:needs-human"}
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "The report was already settled.\n\nNo changes needed: already settled.",
+        "> No changes needed: already settled.",
+        "**No changes needed:** already settled.",
+        "Could not complete: the report could not be reproduced.\n"
+        "No changes needed: already settled.",
+        "No changes needed:",
+        "No changes needed:   ",
+        "   \n",
+    ],
+)
+def test_a_non_opening_or_empty_no_change_reply_stays_no_pull_request(
+    admitted: Any, monkeypatch: pytest.MonkeyPatch, detail: str
+) -> None:
+    _client, _github, sink = admitted
+    answer = _answer_job(admitted, monkeypatch, 9605)
+
+    finished = _finish_unpublished(
+        answer.client,
+        answer.request_id,
+        cause="no_pull_request",
+        detail=detail,
+    )
+
+    assert finished.status_code == 200, finished.text
+    assert _request(answer.request_id) == {
+        "status": "failed",
+        "terminal_cause": "no_pull_request",
+    }
+    _reconcile()
+    assert _state_labels(sink, 9605) == {"curie-factory:needs-human"}
+    assert _status_body(sink, answer.request_id).startswith(
+        "Curie · stopped: Could not complete:"
+    )
 
 
 @pytest.mark.parametrize(

@@ -389,7 +389,9 @@ def _cause(
         sentence = "nothing needs to change"
         if answer:
             sentence += f": {answer}"
-        return f"settled: {sentence}. Please close the ticket if that is right."
+        if not sentence.endswith((".", "!", "?")):
+            sentence += "."
+        return f"settled: {sentence} Please close the ticket if that is right."
     if publication is None:
         return "execution completed without a publication"
     return f"execution completed; publication {publication.status}, no pull request"
@@ -915,6 +917,15 @@ async def _views(
         )
         lineage = chosen[item.id]
         chosen_pub = latest_pub.get(lineage.id) if lineage is not None else None
+        current_comment = next(
+            (
+                comment
+                for comment in comments.get(item.id, ())
+                if current_request is not None
+                and comment.execution_request_id == current_request.id
+            ),
+            None,
+        )
         view = derive_outcome(
             item,
             item_requests,
@@ -928,7 +939,7 @@ async def _views(
             memory_rule_numbers=pinned_rules.get(item.id, ()),
             question_round_outstanding=item.id in outstanding_rounds,
             terminal_detail=(
-                latest_comment[item.id].detail if item.id in latest_comment else None
+                current_comment.detail if current_comment is not None else None
             ),
         )
         origin = scheduled.get(item.id)

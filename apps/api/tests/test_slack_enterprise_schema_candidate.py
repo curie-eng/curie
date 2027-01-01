@@ -13,7 +13,7 @@ from alembic.script import ScriptDirectory
 
 ROOT = Path(__file__).resolve().parents[3]
 MIGRATION = ROOT / "apps/api/alembic/versions/0139_slack_enterprise_namespaces.py"
-CANDIDATE = {"schema_min": "0220", "schema_head": "0220"}
+CANDIDATE = {"schema_min": "0222", "schema_head": "0222"}
 
 
 def load(relative: str) -> Any:
@@ -31,7 +31,7 @@ def script() -> ScriptDirectory:
 def test_migration_0139_keeps_parent_0138_below_factory_base_head() -> None:
     """@spec HTTP-INVOCATION-EXECUTION-21: additive revision after approval provenance."""
     graph = script()
-    assert graph.get_heads() == ["0220"]
+    assert graph.get_heads() == ["0222"]
     revision = graph.get_revision("0139")
     assert revision is not None and revision.down_revision == "0138"
     assert Path(revision.path).resolve() == MIGRATION.resolve()
@@ -134,7 +134,7 @@ def test_catalog_kind_parent_and_chart_digest_name_the_exact_migration() -> None
         "0214",
         "0215",
         "0219",
-        "0220",
+        "0222",
     ]
     kinds = load("apps/api/src/curie_api/revision_kinds.json")
     assert kinds["0139"] == "expand"

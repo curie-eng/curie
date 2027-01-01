@@ -95,8 +95,8 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Channel turn records require 0212.
     # Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-    # The settled no-change ending requires 0220, the floor.
-    candidate = {"schema_min": "0220", "schema_head": "0220"}
+    # The settled no-change ending requires 0222, the floor.
+    candidate = {"schema_min": "0222", "schema_head": "0222"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -198,7 +198,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0214",
         "0215",
         "0219",
-        "0220",
+        "0222",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

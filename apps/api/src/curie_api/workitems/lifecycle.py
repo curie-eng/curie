@@ -33,7 +33,7 @@ from .. import (
     transcripts,
 )
 from ..config import get_settings
-from ..factory_no_change import no_change_marker_line
+from ..factory_no_change import no_change_marker_line, no_change_reason
 from ..factory_reply_target import is_issue_follow_up, is_relabel_objective
 from ..factory_retry_policy import Disposition, DispositionKind, RetryFacts, RetrySafety
 from ..factory_slack_public import reserve_public_root
@@ -1300,11 +1300,11 @@ async def _lineage_closed_for(
 
 
 def _has_no_change_marker(detail: str | None) -> bool:
-    """Whether any line starts with the no-change marker.
+    """Whether the reply opens with the declared no-change marker.
 
-    Leading whitespace on the line, then one leading run of blockquote (`>`)
-    and emphasis (`*` and `_`) markers, is ignored. A marker later in the
-    line does not count, and "No changes needed because" does not count.
+    Only the opening counts: a later line, blockquote, or emphasis does not
+    qualify. A reply opening with ``Could not complete:`` never qualifies, and
+    "No changes needed because" does not count.
     """
 
     return no_change_marker_line(detail) is not None
@@ -1323,7 +1323,7 @@ async def _answer_settled_no_change(
     A self-decided no-change or a run without an answer never qualifies.
     """
 
-    if request.reply_target_kind != "issue" or not _has_no_change_marker(detail):
+    if request.reply_target_kind != "issue" or no_change_reason(detail) is None:
         return False
     return await factory_questions.answer_settled_current_round(
         session, work_item.id, request.id
@@ -2230,6 +2230,17 @@ async def terminalize_execution(
         if not is_maintenance and await _unchanged_follow_up(session, work_item, request, detail):
             status = "completed"
             cause = "completed"
+        elif not is_maintenance and (
+            await factory_questions.question_ending(session, work_item.id, request.id)
+            == factory_questions.QUESTIONS_ASKED
+        ):
+            # The question ending (#5785): a request whose posted questions
+            # are this WorkItem's current round settles completed, so it never
+            # spends an automatic failure successor and is never needs-human.
+            # An ADR 0299 decision ask is also questions_asked and must win
+            # over the answer-settled no-change outcome (#6456).
+            status = "completed"
+            cause = factory_questions.QUESTIONS_ASKED
         elif not is_maintenance and await _answer_settled_no_change(
             session, work_item, request, detail
         ):
@@ -2238,15 +2249,6 @@ async def terminalize_execution(
             # never a failure and never needs-human.
             status = "completed"
             cause = SETTLED_NO_CHANGE
-        elif not is_maintenance and (
-            await factory_questions.question_ending(session, work_item.id, request.id)
-            == factory_questions.QUESTIONS_ASKED
-        ):
-            # The question ending (#5785): a request whose posted questions
-            # are this WorkItem's current round settles completed, so it never
-            # spends an automatic failure successor and is never needs-human.
-            status = "completed"
-            cause = factory_questions.QUESTIONS_ASKED
     if status == "failed" and cause.strip() == "approval_create_failed":
         pending = await session.scalar(
             select(Publication.id)

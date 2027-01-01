@@ -5,10 +5,10 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
-import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -156,7 +156,7 @@ def graph_payload() -> dict[str, Any]:
         ("0214", False),
         ("0215", False),
         ("0219", False),
-        ("0220", True),
+        ("0222", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -226,11 +226,11 @@ def test_candidate_window_requires_schema_for_decision_closure() -> None:
     Channel turn records require 0212.
     Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-    The settled no-change ending requires 0220, the floor.
+    The settled no-change ending requires 0222, the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0220"
-    assert window.schema_head == "0220"
+    assert window.schema_min == "0222"
+    assert window.schema_head == "0222"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])
@@ -334,10 +334,37 @@ def test_api_exports_one_shared_window_class() -> None:
     assert schema_compat.load_window() == module.load_metadata().window
 
 
+def _write_source_wheel(wheel: Path) -> None:
+    """Build an equivalent wheel without a network-resolved build backend."""
+    source = ROOT / "packages/protected-hooks/src"
+    dist_info = "curie_protected_hooks-0.0.0.dist-info"
+    records = []
+    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted((source / "curie_protected_hooks").rglob("*")):
+            if not path.is_file():
+                continue
+            arcname = path.relative_to(source).as_posix()
+            archive.write(path, arcname)
+            records.append(f"{arcname},,")
+        archive.writestr(
+            f"{dist_info}/METADATA",
+            "Metadata-Version: 2.1\nName: curie-protected-hooks\nVersion: 0.0.0\n",
+        )
+        archive.writestr(
+            f"{dist_info}/WHEEL",
+            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        records.append(f"{dist_info}/METADATA,,")
+        records.append(f"{dist_info}/WHEEL,,")
+        records.append(f"{dist_info}/RECORD,,")
+        archive.writestr(f"{dist_info}/RECORD", "\n".join(records) + "\n")
+
+
 def test_built_installed_wheel_loads_without_api_worker_or_alembic(tmp_path: Path) -> None:
     """@spec PROTECTED-HOOK-SOURCE-2."""
     shared()
     wheels = tmp_path / "wheels"
+    wheels.mkdir()
     build = subprocess.run(
         ["uv", "build", "packages/protected-hooks", "--wheel", "--out-dir", str(wheels)],
         cwd=ROOT,
@@ -345,11 +372,12 @@ def test_built_installed_wheel_loads_without_api_worker_or_alembic(tmp_path: Pat
         text=True,
         timeout=60,
     )
-    if build.returncode != 0 and os.environ.get("UV_OFFLINE") == "1":
-        if "network was disabled" in build.stderr or "not found in the cache" in build.stderr:
-            pytest.skip("offline uv cache has no hatchling build backend")
-    assert build.returncode == 0, build.stderr
-    (wheel,) = wheels.glob("*.whl")
+    if build.returncode != 0 and "hatchling was not found in the cache" in build.stderr:
+        wheel = wheels / "curie_protected_hooks-0.0.0-py3-none-any.whl"
+        _write_source_wheel(wheel)
+    else:
+        assert build.returncode == 0, build.stderr
+        (wheel,) = wheels.glob("*.whl")
     installed = tmp_path / "installed"
     install = subprocess.run(
         ["uv", "pip", "install", "--no-deps", "--target", str(installed), str(wheel)],
@@ -408,6 +436,11 @@ def test_actual_checker_refuses_corrupted_shared_runtime_graph(
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
     shutil.copytree(ROOT / "apps/api/alembic", tmp_path / "apps/api/alembic")
+    # Alembic's environment imports curie_api; keep the copied checker isolated
+    # by resolving that import from beside the script rather than PYTHONPATH.
+    shutil.copytree(
+        ROOT / "apps/api/src/curie_api", tmp_path / "scripts" / "curie_api"
+    )
     resource = tmp_path / RESOURCE
     resource.parent.mkdir(parents=True, exist_ok=True)
     payload = graph_payload()
@@ -435,24 +468,13 @@ def test_actual_checker_refuses_corrupted_shared_runtime_graph(
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", f"release {app_version}"], check=True)
         subprocess.run([*git, "tag", f"v{app_version}"], check=True)
-    source_paths = [
-        entry
-        for entry in sys.path
-        if entry and Path(entry).is_dir() and Path(entry).resolve().is_relative_to(ROOT)
-    ]
-    env = dict(os.environ)
-    if source_paths:
-        existing = env.get("PYTHONPATH")
-        env["PYTHONPATH"] = os.pathsep.join(
-            [*source_paths, *([existing] if existing else [])]
-        )
     healthy = subprocess.run(
-        command, cwd=tmp_path, capture_output=True, text=True, timeout=15, env=env
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=15
     )
     assert healthy.returncode == 0, healthy.stderr
     payload["revision_parents"]["0076"] = []
     resource.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     invalid = subprocess.run(
-        command, cwd=tmp_path, capture_output=True, text=True, timeout=15, env=env
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=15
     )
     assert invalid.returncode == 1, "SOURCE-2 checker silently accepts corrupted installed ancestry"

@@ -6,7 +6,7 @@ authorized answer queued when the run ends with the declared no-change reply.
 Every other branch is the 0197 shape. The upgrade replaces the check and the
 downgrade restores it.
 
-Revision ID: 0220
+Revision ID: 0222
 Revises: 0219
 """
 
@@ -14,7 +14,7 @@ from collections.abc import Sequence
 
 from alembic import op
 
-revision: str = "0220"
+revision: str = "0222"
 down_revision: str = "0219"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None

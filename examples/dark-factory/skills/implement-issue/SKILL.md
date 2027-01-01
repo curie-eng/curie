@@ -383,10 +383,12 @@ bug does not reproduce, or already works on this checkout, and the evidence
 does not point outside the repository, the thread alone gives nothing to build:
 ask for the input that shows the failure, or whether the ticket is already
 settled, and include the reproduction result. When a person's answer on the
-ticket already settled it and nothing needs to change, do not ask again: finish
-with `No changes needed:` naming that answer and why no code change is needed,
-and do not close the ticket. When you conclude on your own that nothing needs
-to change and no person's answer settled it, ask on the ticket first.
+ticket already settled it and nothing needs to change, on the run that
+authorized answer started (not a relabel or mention run), do not ask again:
+finish with `No changes needed:` naming that answer and why no code change is
+needed, and do not close the ticket. When you conclude on your own that nothing
+needs to change, or this run was started by a relabel or mention rather than
+that authorized answer, ask on the ticket first.
 When a missing service, credential or tool keeps the reported behaviour from
 being exercised at all, the ticket's people cannot supply it inside this
 session: that is a run reason, so stop with `Could not complete:` and name the

@@ -110,8 +110,12 @@ def test_no_change_answer_is_bounded_and_ignores_following_lines() -> None:
         "_No changes needed: existing tests cover this.",
     ],
 )
-def test_no_change_answer_uses_the_completion_marker_rules(marker: str) -> None:
-    assert agent_no_change_answer(f"Earlier context.\n\n{marker}") == (
+def test_no_change_answer_requires_the_reply_to_open_with_the_marker(marker: str) -> None:
+    assert agent_no_change_answer(f"Earlier context.\n\n{marker}") is None
+
+
+def test_no_change_answer_accepts_an_opening_marker() -> None:
+    assert agent_no_change_answer("No changes needed: existing tests cover this.") == (
         r"existing tests cover this\."
     )
 

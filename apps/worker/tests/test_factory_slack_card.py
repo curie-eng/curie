@@ -348,6 +348,7 @@ def test_a_settled_no_change_card_is_neutral_and_names_the_answer() -> None:
     assert "Settled." in text
     assert "Nothing needs to change." in text
     assert "The answer: Nothing needs to change here; the report was already settled." in text
+    assert "already settled.." not in text
     assert "Please close the ticket if that's right." in text
     assert "needs a person" not in text.lower()
     assert "Needs a person" not in text

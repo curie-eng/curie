@@ -437,6 +437,11 @@ async def get_work_item_request(
     view["questions_posted"] = await factory_questions.round_posted(
         session, row.work_item_id, row.id
     )
+    # #6456: an authorized answer that started this request lets the worker
+    # keep a read-only settled no-change reply instead of re-prompting it.
+    view["answer_started"] = await factory_questions.answer_started(
+        session, row.work_item_id, row.id
+    )
     return view
 
 

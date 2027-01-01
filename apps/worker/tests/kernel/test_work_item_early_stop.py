@@ -171,6 +171,7 @@ class _WorkItems(AbsentRequesterContext):
         *,
         deadline_s: float = 3600.0,
         request_reads: list[str | float | BaseException] | None = None,
+        answer_started: bool | None = False,
     ) -> None:
         self.deadline_s = deadline_s
         self.calls: list[str] = []
@@ -180,6 +181,7 @@ class _WorkItems(AbsentRequesterContext):
         self.terminal_outcomes: dict[uuid.UUID, str] = {}
         self.deadline_holds: set[uuid.UUID] = set()
         self.after_finish: Callable[[], Awaitable[None]] | None = None
+        self.answer_started = answer_started
         # What each ``get_request`` answers, in order: a status, or an error to
         # raise, or a number of seconds to hang before reading as ``running``.
         # Once exhausted, reads return the recorded request state.
@@ -323,6 +325,7 @@ class _WorkItems(AbsentRequesterContext):
             runtime_epoch=started.runtime_epoch if started is not None else 0,
             runtime_claim_name=None,
             runtime_sandbox_name=None,
+            answer_started=self.answer_started,
         )
 
     def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
@@ -510,6 +513,8 @@ def test_early_stop_and_unpublished_turns_get_different_continuation_prompts(
         assert early[1] != worked[1]
         assert "No changes needed:" in early[1]
         assert "No changes needed:" in worked[1]
+        assert "authorized answer" in early[1]
+        assert "authorized answer" in worked[1]
 
     asyncio.run(exercise())
 
@@ -764,6 +769,27 @@ def test_a_missing_lineage_or_no_change_outcome_still_gets_a_continuation(
         assert "publish_changes" in opened[1]
         assert items.finishes[0]["detail"] == "Continue the requested work."
         assert terminal
+
+    asyncio.run(exercise())
+
+
+def test_an_answer_settled_no_change_without_a_pr_skips_the_continuation(make_harness) -> None:
+    """An authorized answer that settled a ticket keeps its no-PR reply (#6456)."""
+
+    async def exercise() -> None:
+        reply = "No changes needed: the report was already settled."
+        opened, items, terminal = await _run_execute(
+            make_harness,
+            [[_tool("Read"), _done(reply)], [_done("Continue the requested work.")]],
+            work_items=_WorkItems(answer_started=True),
+        )
+
+        assert opened == [ISSUE_PROMPT]
+        assert terminal
+        assert len(items.finishes) == 1
+        assert items.finishes[0]["outcome"] == "failed"
+        assert items.finishes[0]["cause"] == "no_pull_request"
+        assert items.finishes[0]["detail"] == reply
 
     asyncio.run(exercise())
 
