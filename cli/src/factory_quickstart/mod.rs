@@ -322,20 +322,12 @@ pub fn resolve_cluster_provider(
     }
 }
 
-/// Append `/etc/rancher/k3s/k3s.yaml` to `KUBECONFIG` if not already present
-/// so subsequent `curie cluster` and `helm`/`kubectl` calls find k3s's
-/// `default` context without overwriting the user's `~/.kube/config`.
+/// Isolate `KUBECONFIG` to `/etc/rancher/k3s/k3s.yaml` so subsequent
+/// `curie cluster`, `helm`, and `kubectl` calls target k3s's `default` context
+/// and never pick up a `default` context defined in an ambient `KUBECONFIG`
+/// or `~/.kube/config`.
 pub(super) fn ensure_k3s_kubeconfig_in_env() {
-    let k3s_path = PathBuf::from(K3S_KUBECONFIG_PATH);
-    let existing = std::env::var_os("KUBECONFIG");
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    let mut paths = crate::kube_context::kubeconfig_paths(existing, home.as_deref());
-    if !paths.iter().any(|p| p == &k3s_path) {
-        paths.push(k3s_path);
-        if let Ok(joined) = std::env::join_paths(paths) {
-            std::env::set_var("KUBECONFIG", joined);
-        }
-    }
+    std::env::set_var("KUBECONFIG", K3S_KUBECONFIG_PATH);
 }
 
 fn is_local_cluster_create_action(action: &Action) -> bool {
@@ -4177,6 +4169,68 @@ mod tests {
         assert!(!text.contains("scale deployment/coredns"), "{text}");
         assert!(text.contains("--set security.gvisor.mode=off"), "{text}");
         assert!(text.contains("get.k3s.io"), "{text}");
+    }
+
+    #[test]
+    fn k3s_kubeconfig_env_isolates_k3s_from_existing_default_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let ambient = dir.path().join("kubeconfig");
+        std::fs::write(
+            &ambient,
+            "apiVersion: v1\nkind: Config\ncontexts:\n- name: default\n  context:\n    cluster: real-cluster\n",
+        )
+        .unwrap();
+        let k3s_doc = serde_json::json!({
+            "current-context": "default",
+            "contexts": [
+                {"name": "default", "context": {"cluster": "k3s-cluster"}}
+            ]
+        });
+        let ambient_doc: serde_json::Value =
+            serde_norway::from_str(&std::fs::read_to_string(&ambient).unwrap()).unwrap();
+
+        let prev_kubeconfig = std::env::var_os("KUBECONFIG");
+        let prev_home = std::env::var_os("HOME");
+        std::env::set_var("KUBECONFIG", &ambient);
+        std::env::set_var("HOME", dir.path());
+
+        ensure_k3s_kubeconfig_in_env();
+        let resulting = std::env::var_os("KUBECONFIG").unwrap_or_default();
+
+        match prev_kubeconfig {
+            Some(v) => std::env::set_var("KUBECONFIG", v),
+            None => std::env::remove_var("KUBECONFIG"),
+        }
+        match prev_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+
+        let paths: Vec<PathBuf> = std::env::split_paths(&resulting).collect();
+        let docs: Vec<serde_json::Value> = paths
+            .iter()
+            .map(|p| {
+                if p == Path::new(K3S_KUBECONFIG_PATH) {
+                    k3s_doc.clone()
+                } else {
+                    ambient_doc.clone()
+                }
+            })
+            .collect();
+        let merged = crate::kube_context::merge_kubeconfigs(&docs);
+        let target = crate::kube_context::select_target(&merged, Some(DEFAULT_K3S_CONTEXT))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            target.cluster, "k3s-cluster",
+            "k3s kubeconfig must resolve to k3s-cluster, not {}",
+            target.cluster
+        );
+        assert_eq!(
+            paths,
+            vec![PathBuf::from(K3S_KUBECONFIG_PATH)],
+            "k3s must isolate KUBECONFIG to {K3S_KUBECONFIG_PATH}, got {paths:?}"
+        );
     }
 
     #[test]
