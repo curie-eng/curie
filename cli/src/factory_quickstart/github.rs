@@ -435,6 +435,13 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         explicit_credential_absent,
     )
     .await?;
+    // An added agent runs the model the release records, whatever key is here.
+    let budget_model = snapshot
+        .as_ref()
+        .filter(|_| add_agent)
+        .and_then(|snapshot| recorded_model(&snapshot.values))
+        .unwrap_or(&model);
+    let budget_usd = quickstart_budget(opts.budget_usd, budget_model);
     // The add agent path authenticates as the recorded App. A Jira agent
     // needs it now, for the repository ids its binding records.
     if let (true, true, None, Some(recorded)) = (jira_tracker, add_agent, &jira, &recorded) {
@@ -501,8 +508,8 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         model,
         org: opts.org.clone(),
         execution_deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: opts.budget_usd,
-        output_tokens: opts.output_tokens,
+        budget_usd,
+        output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
         chart: opts.chart.clone(),
         credential_in_env,
         release_has_real_model,
@@ -871,7 +878,7 @@ async fn execute(
                 repos,
                 deadline_seconds,
                 budget_usd,
-                output_tokens,
+                output_tokens: _,
                 agent,
                 label,
                 bundle,
@@ -880,6 +887,11 @@ async fn execute(
                 jira_binding,
                 chart,
             } => {
+                // The plan's ceiling fits the model it knew. A key asked for
+                // during this run can select another one.
+                let budget_usd = prompted_model.as_ref().map_or(*budget_usd, |model| {
+                    quickstart_budget(opts.budget_usd, model)
+                });
                 let (dir, image) = match bundle {
                     Some(dir) => (dir.clone(), runner_image.clone()),
                     None => {
@@ -912,10 +924,13 @@ async fn execute(
                     repos.first().map(String::as_str),
                 )
                 .await?;
+                let budget_usd = deploy_budget(opts.budget_usd, budget_usd, &held);
+                let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
                 // A label-less Jira rerun keeps the surface the agent holds.
-                let kept_jira: Option<Option<String>> = jira_binding
-                    .as_deref()
-                    .and_then(|binding| surface_to_keep(&held, "jira", binding, label.as_deref()));
+                let kept_jira: Option<Option<String>> =
+                    jira_binding.as_deref().and_then(|binding| {
+                        surface_to_keep(&held.agent, "jira", binding, label.as_deref())
+                    });
                 // A new agent is `approve`. The bundle upload refuses a tracker
                 // result until publication policy is `auto`, so the settings
                 // land before that upload.
@@ -925,8 +940,8 @@ async fn execute(
                     namespace,
                     release,
                     *deadline_seconds,
-                    *budget_usd,
-                    *output_tokens,
+                    budget_usd,
+                    output_tokens,
                 ) {
                     run_self(&args, step, None, None).await?;
                 }
@@ -986,8 +1001,8 @@ async fn execute(
                         },
                         runner_image: image,
                         deadline_seconds: *deadline_seconds,
-                        budget_usd: *budget_usd,
-                        output_tokens: *output_tokens,
+                        budget_usd,
+                        output_tokens,
                         credit_remaining_usd,
                     });
                 }
@@ -1024,8 +1039,8 @@ async fn execute(
                     agent: agent.clone(),
                     trigger_label: label.clone(),
                     deadline_seconds: *deadline_seconds,
-                    budget_usd: *budget_usd,
-                    output_tokens: *output_tokens,
+                    budget_usd,
+                    output_tokens,
                     credit_remaining_usd,
                 });
             }

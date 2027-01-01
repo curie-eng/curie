@@ -33,11 +33,12 @@ use super::jira_cloud::{self, preflight_site, JiraPlan, JiraSite};
 use super::native::{self, NativeInstall};
 use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
-    check_prerequisites, cluster_agent, confirm_remote_context, credential_line,
-    deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
-    install_plan_lines, keep_surface_plan_line, kept_surface_line, read_token, resolve_host,
-    run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags, Action,
-    CodeHostKind, EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    check_prerequisites, cluster_agent, confirm_remote_context, credential_line, deploy_budget,
+    deploy_output_tokens, deployed_release_snapshot, ensure_factory_agent, forge_egress_line,
+    initial_agent_line, install_plan_lines, keep_surface_plan_line, kept_surface_line,
+    quickstart_budget, read_token, resolve_host, run_self, surface_to_keep,
+    unconfirmed_remote_context, validate_agent_flags, Action, CodeHostKind, EgressEntry,
+    ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT, DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use crate::exit::CliError;
 use crate::factory_intake::{
@@ -275,15 +276,15 @@ fn deploy_argvs(plan: &Plan, dir: &Path) -> Vec<Vec<String>> {
     ]
 }
 
-fn settings(plan: &Plan) -> Vec<(Vec<String>, &'static str)> {
+fn settings(plan: &Plan, budget_usd: f64, output_tokens: u64) -> Vec<(Vec<String>, &'static str)> {
     agent_settings(
         &plan.agent,
         &plan.native.install.context,
         &plan.namespace,
         &plan.release,
         plan.deadline_seconds,
-        plan.budget_usd,
-        plan.output_tokens,
+        budget_usd,
+        output_tokens,
     )
 }
 
@@ -398,7 +399,7 @@ fn describe(plan: &Plan) -> Vec<String> {
             plan.label.as_deref(),
         ),
     ));
-    for (args, _) in settings(plan) {
+    for (args, _) in settings(plan, plan.budget_usd, plan.output_tokens) {
         lines.push(format!("curie {}", args.join(" ")));
     }
     for args in deploy_argvs(plan, &bundle_path(plan)) {
@@ -653,6 +654,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         observation,
     } = checked;
 
+    let budget_usd = quickstart_budget(opts.budget_usd, &native.model);
     let plan = Plan {
         native,
         site,
@@ -675,8 +677,8 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         runner_image,
         deploy_chart: opts.chart_explicit.then(|| opts.chart.clone()),
         deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: opts.budget_usd,
-        output_tokens: opts.output_tokens,
+        budget_usd,
+        output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
     };
     if opts.dry_run {
         return Ok(QuickstartOutput::DryRun(DryRunPlan {
@@ -689,7 +691,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
 
 async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result<QuickstartOutput> {
     let install = &plan.native;
-    let release_has_real_model = native::run_install(
+    let (release_has_real_model, prompted_model) = native::run_install(
         &install.install,
         &install.credential,
         install.release_has_real_model,
@@ -697,6 +699,9 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
         &mut plan.observation,
     )
     .await?;
+    if let Some(model) = &prompted_model {
+        plan.budget_usd = quickstart_budget(opts.budget_usd, model);
+    }
     let common = CommonOpts {
         namespace: plan.namespace.clone(),
         release: plan.release.clone(),
@@ -762,12 +767,14 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
     .await?;
     // A label-less rerun keeps the surface the agent already holds (#4620).
     let kept = surface_to_keep(
-        &held,
+        &held.agent,
         "jira",
         &plan.jira.binding_name,
         plan.label.as_deref(),
     );
-    for (args, step) in settings(plan) {
+    let budget_usd = deploy_budget(opts.budget_usd, plan.budget_usd, &held);
+    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    for (args, step) in settings(plan, budget_usd, output_tokens) {
         run_self(&args, step, None, None).await?;
     }
     for (index, args) in deploy_argvs(plan, &dir).into_iter().enumerate() {
@@ -801,8 +808,8 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
         },
         runner_image: image,
         deadline_seconds: plan.deadline_seconds,
-        budget_usd: plan.budget_usd,
-        output_tokens: plan.output_tokens,
+        budget_usd,
+        output_tokens,
         credit_remaining_usd,
     })
 }
