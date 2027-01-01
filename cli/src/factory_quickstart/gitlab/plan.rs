@@ -20,11 +20,12 @@ use crate::factory_intake::{
 use crate::factory_quickstart::instance::{self, Credential, ObjectWrite, Observation};
 use crate::factory_quickstart::{
     agent_settings, bundle_dir, bundle_line, check_credit, check_prerequisites, cluster_agent,
-    confirm_remote_context, credential_line, deploy_budget, deployed_release_snapshot,
-    ensure_factory_agent, forge_egress_line, initial_agent_line, install_plan_lines,
-    keep_surface_plan_line, kept_surface_line, native, quickstart_budget, read_token, run_self,
-    surface_to_keep, unconfirmed_remote_context, validate_agent_flags, Action, CredentialDecision,
-    InstallSteps, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    confirm_remote_context, credential_line, deploy_budget, deploy_output_tokens,
+    deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
+    install_plan_lines, keep_surface_plan_line, kept_surface_line, native, quickstart_budget,
+    read_token, run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags,
+    Action, CredentialDecision, InstallSteps, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use crate::ops::CommonOpts;
 use crate::ui::DryRunPlan;
@@ -164,7 +165,11 @@ fn bundle_path(plan: &GitlabPlan) -> PathBuf {
     }
 }
 
-fn settings(plan: &GitlabPlan, budget_usd: f64) -> Vec<(Vec<String>, &'static str)> {
+fn settings(
+    plan: &GitlabPlan,
+    budget_usd: f64,
+    output_tokens: u64,
+) -> Vec<(Vec<String>, &'static str)> {
     agent_settings(
         &plan.agent,
         &plan.install.context,
@@ -172,7 +177,7 @@ fn settings(plan: &GitlabPlan, budget_usd: f64) -> Vec<(Vec<String>, &'static st
         &plan.release,
         plan.deadline_seconds,
         budget_usd,
-        plan.output_tokens,
+        output_tokens,
     )
 }
 
@@ -298,7 +303,7 @@ fn describe(plan: &GitlabPlan) -> Vec<String> {
             plan.label.as_deref(),
         ),
     ));
-    for (args, _) in settings(plan, plan.budget_usd) {
+    for (args, _) in settings(plan, plan.budget_usd, plan.output_tokens) {
         lines.push(format!("curie {}", args.join(" ")));
     }
     for args in deploy_argvs(plan, &bundle_path(plan)) {
@@ -517,7 +522,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
         deploy_chart: opts.chart_explicit.then(|| opts.chart.clone()),
         deadline_seconds: opts.execution_deadline_seconds,
         budget_usd,
-        output_tokens: opts.output_tokens,
+        output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
     };
     if opts.dry_run {
         let mut lines = describe(&plan);
@@ -614,7 +619,8 @@ async fn execute_gitlab(
         plan.label.as_deref(),
     );
     let budget_usd = deploy_budget(opts.budget_usd, plan.budget_usd, &held);
-    for (args, step) in settings(plan, budget_usd) {
+    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    for (args, step) in settings(plan, budget_usd, output_tokens) {
         run_self(&args, step, None, None).await?;
     }
     for (index, args) in deploy_argvs(plan, &dir).into_iter().enumerate() {
@@ -645,7 +651,7 @@ async fn execute_gitlab(
         runner_image: image,
         deadline_seconds: plan.deadline_seconds,
         budget_usd,
-        output_tokens: plan.output_tokens,
+        output_tokens,
         credit_remaining_usd,
     })
 }

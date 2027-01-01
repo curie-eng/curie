@@ -98,7 +98,9 @@ pub struct QuickstartOpts {
     pub execution_deadline_seconds: u32,
     /// `--budget`. None selects the ceiling from the model ([`quickstart_budget`]).
     pub budget_usd: Option<f64>,
-    pub output_tokens: u64,
+    /// `--output-tokens`. None keeps the agent's allowance, or sets
+    /// [`DEFAULT_OUTPUT_TOKENS_PER_RUN`] on a new one.
+    pub output_tokens: Option<u64>,
     /// The agent to deploy (`--agent`, default [`DEFAULT_AGENT`]).
     pub agent: String,
     /// The trigger label for this agent's GitHub bindings (`--label`).
@@ -978,12 +980,14 @@ pub fn quickstart_model(model: Option<&str>, credential: Option<&str>) -> String
 }
 
 /// Preserve an explicit `--budget`, otherwise select the session ceiling that
-/// fits `model`, the one the deployed agent runs.
+/// fits `model`, the one the deployed agent runs. An id with a `/` is an
+/// OpenRouter one, and there the reviewers run [`REVIEWER_MODEL`], which the
+/// SDK prices too high as well.
 pub fn quickstart_budget(budget: Option<f64>, model: &str) -> f64 {
     let claude = ["claude", "sonnet", "opus", "haiku", "fable"]
         .iter()
         .any(|name| model.to_ascii_lowercase().contains(name));
-    budget.unwrap_or(if claude {
+    budget.unwrap_or(if claude && !model.contains('/') {
         DEFAULT_BUDGET_USD
     } else {
         UNPRICED_MODEL_BUDGET_USD
@@ -1006,6 +1010,14 @@ fn deploy_budget(budget: Option<f64>, planned: f64, held: &HeldAgent) -> f64 {
             .as_deref()
             .map_or(planned, |model| quickstart_budget(None, model)),
     }
+}
+
+/// The output token allowance to write. Without `--output-tokens`, the one the
+/// agent already has stays.
+fn deploy_output_tokens(output_tokens: Option<u64>, held: &HeldAgent) -> u64 {
+    output_tokens
+        .or(held.max_output_tokens)
+        .unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN)
 }
 
 /// The model a release records, when it records one.
@@ -1311,6 +1323,12 @@ fn rerun_flags(input: &PlanInput) -> Vec<String> {
     }
     if input.budget_usd != quickstart_budget(None, &input.model) {
         flags.extend(["--budget".to_string(), budget_display(input.budget_usd)]);
+    }
+    if input.output_tokens != DEFAULT_OUTPUT_TOKENS_PER_RUN {
+        flags.extend([
+            "--output-tokens".to_string(),
+            input.output_tokens.to_string(),
+        ]);
     }
     flags
 }
@@ -1856,18 +1874,23 @@ async fn ensure_factory_agent(
         let agent = client
             .find_or_create_agent(agent, binding, repo_full_name)
             .await?;
-        let max_usd = client.get_budget(&agent.id).await?.max_usd_per_day;
-        Ok(HeldAgent { agent, max_usd })
+        let budget = client.get_budget(&agent.id).await?;
+        Ok(HeldAgent {
+            agent,
+            max_usd: budget.max_usd_per_day,
+            max_output_tokens: budget.max_output_tokens_per_run,
+        })
     }
     .await;
     drop(port_forward);
     result
 }
 
-/// The agent a quickstart deploys to, with the ceiling it has now.
+/// The agent a quickstart deploys to, with the limits it has now.
 struct HeldAgent {
     agent: crate::api::Agent,
     max_usd: Option<f64>,
+    max_output_tokens: Option<u64>,
 }
 
 /// The trigger label stored on the surface `agent` already holds on
@@ -3373,20 +3396,20 @@ mod tests {
     /// ceiling its estimate doesn't reach in an ordinary run.
     #[test]
     fn the_session_ceiling_follows_the_model_unless_it_is_passed() {
-        for model in [
-            ANTHROPIC_DEFAULT_MODEL,
-            "claude-opus-5-5",
-            "anthropic/claude-sonnet-5.6",
-            "sonnet",
-            "opus",
-        ] {
+        for model in [ANTHROPIC_DEFAULT_MODEL, "claude-opus-5-5", "sonnet", "opus"] {
             assert_eq!(
                 quickstart_budget(None, model),
                 DEFAULT_BUDGET_USD,
                 "{model}"
             );
         }
-        for model in [DEFAULT_MODEL, "deepseek/deepseek-v4.1-flash-1214"] {
+        // With an OpenRouter key the GPT reviewers are overpriced, even when a
+        // Claude model writes the code.
+        for model in [
+            DEFAULT_MODEL,
+            "deepseek/deepseek-v4.1-flash-1214",
+            "anthropic/claude-sonnet-5.6",
+        ] {
             assert_eq!(
                 quickstart_budget(None, model),
                 UNPRICED_MODEL_BUDGET_USD,
@@ -3398,13 +3421,29 @@ mod tests {
         }
     }
 
-    fn held(model: Option<&str>, max_usd: Option<f64>) -> HeldAgent {
+    fn held_agent_fixture(model: Option<&str>, max_usd: Option<f64>) -> HeldAgent {
         let agent = serde_json::from_value(serde_json::json!({
             "id": "agent-fixture", "name": "dark-factory", "channels": [],
             "memory": false, "model": model
         }))
         .unwrap();
-        HeldAgent { agent, max_usd }
+        HeldAgent {
+            agent,
+            max_usd,
+            max_output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn a_rerun_keeps_an_output_allowance_somebody_set() {
+        let mut held = held_agent_fixture(None, None);
+        assert_eq!(
+            deploy_output_tokens(None, &held),
+            DEFAULT_OUTPUT_TOKENS_PER_RUN
+        );
+        held.max_output_tokens = Some(500_000);
+        assert_eq!(deploy_output_tokens(None, &held), 500_000);
+        assert_eq!(deploy_output_tokens(Some(300_000), &held), 300_000);
     }
 
     #[test]
@@ -3412,15 +3451,25 @@ mod tests {
         let other = UNPRICED_MODEL_BUDGET_USD;
         // A new agent, or one that still has the 5 USD every quickstart wrote.
         for max_usd in [None, Some(DEFAULT_BUDGET_USD)] {
-            assert_eq!(deploy_budget(None, other, &held(None, max_usd)), other);
+            assert_eq!(
+                deploy_budget(None, other, &held_agent_fixture(None, max_usd)),
+                other
+            );
         }
-        assert_eq!(deploy_budget(None, other, &held(None, Some(10.0))), 10.0);
-        let claude = held(Some(ANTHROPIC_DEFAULT_MODEL), None);
+        assert_eq!(
+            deploy_budget(None, other, &held_agent_fixture(None, Some(10.0))),
+            10.0
+        );
+        let claude = held_agent_fixture(Some(ANTHROPIC_DEFAULT_MODEL), None);
         assert_eq!(deploy_budget(None, other, &claude), DEFAULT_BUDGET_USD);
-        let glm = held(Some(DEFAULT_MODEL), None);
+        let glm = held_agent_fixture(Some(DEFAULT_MODEL), None);
         assert_eq!(deploy_budget(None, DEFAULT_BUDGET_USD, &glm), other);
         assert_eq!(
-            deploy_budget(Some(20.0), other, &held(Some("sonnet"), Some(10.0))),
+            deploy_budget(
+                Some(20.0),
+                other,
+                &held_agent_fixture(Some("sonnet"), Some(10.0))
+            ),
             20.0
         );
     }

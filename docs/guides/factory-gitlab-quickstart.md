@@ -6,7 +6,7 @@ pipelines and review. No GitHub account or GitHub App is required.
 
 Use a small trial project first. Initial publication is automatic; Curie never
 merges the merge request. Quickstart configures a ceiling per model session, 5
-USD for a Claude model and 1000 USD for any other model, not an aggregate daily
+USD for a Claude model on an Anthropic key and 1000 USD otherwise, not an aggregate daily
 budget. Implementation and review both incur
 provider costs. See [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
 

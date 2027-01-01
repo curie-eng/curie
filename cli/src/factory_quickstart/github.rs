@@ -509,7 +509,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         org: opts.org.clone(),
         execution_deadline_seconds: opts.execution_deadline_seconds,
         budget_usd,
-        output_tokens: opts.output_tokens,
+        output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
         chart: opts.chart.clone(),
         credential_in_env,
         release_has_real_model,
@@ -878,7 +878,7 @@ async fn execute(
                 repos,
                 deadline_seconds,
                 budget_usd,
-                output_tokens,
+                output_tokens: _,
                 agent,
                 label,
                 bundle,
@@ -925,6 +925,7 @@ async fn execute(
                 )
                 .await?;
                 let budget_usd = deploy_budget(opts.budget_usd, budget_usd, &held);
+                let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
                 // A label-less Jira rerun keeps the surface the agent holds.
                 let kept_jira: Option<Option<String>> =
                     jira_binding.as_deref().and_then(|binding| {
@@ -940,7 +941,7 @@ async fn execute(
                     release,
                     *deadline_seconds,
                     budget_usd,
-                    *output_tokens,
+                    output_tokens,
                 ) {
                     run_self(&args, step, None, None).await?;
                 }
@@ -1001,7 +1002,7 @@ async fn execute(
                         runner_image: image,
                         deadline_seconds: *deadline_seconds,
                         budget_usd,
-                        output_tokens: *output_tokens,
+                        output_tokens,
                         credit_remaining_usd,
                     });
                 }
@@ -1039,7 +1040,7 @@ async fn execute(
                     trigger_label: label.clone(),
                     deadline_seconds: *deadline_seconds,
                     budget_usd,
-                    output_tokens: *output_tokens,
+                    output_tokens,
                     credit_remaining_usd,
                 });
             }
