@@ -18,4 +18,9 @@ router = APIRouter(tags=["config"])
 @router.get("/config", response_model=AppConfig)
 async def get_config() -> AppConfig:
     settings = get_settings()
-    return AppConfig(org_name=settings.org_name, default_model=settings.default_model or None)
+    return AppConfig(
+        org_name=settings.org_name,
+        default_model=settings.default_model or None,
+        default_max_usd_per_run=settings.default_max_usd_per_run,
+        default_max_output_tokens_per_run=settings.default_max_output_tokens_per_run,
+    )

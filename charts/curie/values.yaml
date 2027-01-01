@@ -3154,9 +3154,16 @@ agentSandbox:
     credentialsExistingSecret: ""
     credentialsExistingSecretKey: agentCredentials
     pluginDir: /unused
+    # What a run may use when its agent has no budget of its own (`curie cluster
+    # budget` sets one). The worker gives these to every run, and the Console and
+    # the CLI show them. A run is one start: a new ticket, a CI fix or a follow-up
+    # message each count from zero.
     budget:
       maxOutputTokensPerRun: 100000
-      maxUsdPerDay: 5.0
+      # USD, by the agent SDK's own estimate. Unset means 10.
+      # The old name, maxUsdPerDay, is still read when this is unset. Its former
+      # default of 5 never reached a run, so a stored 5 is read as unset.
+      maxUsdPerRun: null
     # Readiness probe on the runner's ACI /healthz. A tight cadence turns a
     # booted runner Ready fast, shaving the cold-create latency the worker's
     # claim() waits on; failureThreshold is generous so a genuinely slow boot is

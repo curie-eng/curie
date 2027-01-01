@@ -1355,7 +1355,7 @@ def build(
             stream=config.stream,
             interval_seconds=config.cron_tick_interval_s,
             claim_lease_s=config.effective_hook_claim_lease_s,
-            default_max_usd_per_day=config.default_max_usd_per_day,
+            default_max_usd_per_run=config.default_max_usd_per_run,
             default_max_output_tokens_per_run=config.default_max_output_tokens_per_run,
         ),
         publication_loop=publication_loop,

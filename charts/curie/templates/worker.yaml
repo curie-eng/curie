@@ -610,6 +610,8 @@ spec:
             # runner default.
             - name: CURIE_WORK_ITEM_MAX_TURNS
               value: {{ .Values.worker.workItemMaxTurns | quote }}
+            # The budget of a run whose agent has none of its own.
+            {{- include "curie.env.defaultBudget" (dict "root" . "workload" "worker") | nindent 12 }}
             # Turns this worker runs at once (#760); see worker.maxConcurrency.
             - name: CURIE_WORKER_MAX_CONCURRENCY
               value: {{ dig "maxConcurrency" 16 .Values.worker | quote }}

@@ -4588,6 +4588,40 @@ Use the protected-worker commissioning workflow to produce a new process file
 and provision the gateway; do not copy Slack tokens into the new worker's
 environment or edit the schema number alone.
 
+### The chart's default budget reaches every run (0.19.0)
+
+`agentSandbox.runner.budget` is the budget of a run whose agent has none of its
+own. Earlier charts only put it in idle sandboxes: every run got 10 USD and
+100000 output tokens, whatever the values said. Now the worker applies these
+values, and the Console and `curie <tier> budget` show them. A protected
+execution still takes its limits from its own profile.
+
+Check your values before you upgrade:
+
+| In your values | Limit of a run before | After |
+|---|---|---|
+| no USD value, or `maxUsdPerDay: 5` | 10 USD | 10 USD |
+| `maxUsdPerDay` with another number | 10 USD | **that number** |
+| `maxOutputTokensPerRun` other than 100000 | 100000 | **that number** |
+| `DEFAULT_MAX_USD_PER_DAY` or `DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN` in `worker.extraEnv` | that number | that number |
+
+A limit that gets lower can stop runs that finished before. A budget set on an
+agent with `curie <tier> budget` does not change.
+
+The new name of the USD value is `maxUsdPerRun`. `maxUsdPerDay` is still read
+when `maxUsdPerRun` is unset. The one exception is 5, the former chart default:
+it never reached a run and `--reuse-values` hands it back, so it counts as
+unset. For a limit of 5 USD, set `maxUsdPerRun: 5`.
+
+### `max_usd_per_day` is now `max_usd_per_run` (0.19.0)
+
+The limit was always per run. `GET` and `PUT /agents/{id}/budget` and the
+`--json` result of `curie <tier> budget` carry `max_usd_per_run`, and the old
+name beside it with the same value. The old name is deprecated. A `PUT` may send
+either name; it is refused when it sends both with different values, or any field
+the API does not know. An older CLI keeps working with this API, and this CLI
+with an older API: both the CLI and the Console still send the old name.
+
 ### Claude settings files are not applied in runner sessions (after 0.17.5)
 
 The runner starts the Claude CLI with no setting source

@@ -569,6 +569,10 @@ _NON_BOOT_ALLOWLIST: frozenset[str] = frozenset(
         # worker writes into a work-item claim under the BootEnv key
         # CURIE_MAX_TURNS. This name itself never enters a sandbox.
         "CURIE_WORK_ITEM_MAX_TURNS",
+        # The worker's default budget (WorkerConfig). A sandbox gets its values
+        # inside CURIE_BUDGET, never under these names.
+        "CURIE_DEFAULT_MAX_USD_PER_RUN",
+        "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN",
         "CURIE_RUNNER_TOTAL_TIMEOUT_S",
         "CURIE_DELIVERY_LEASE_TTL_S",
         "CURIE_DELIVERY_LEASE_HEARTBEAT_S",

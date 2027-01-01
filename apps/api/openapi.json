@@ -1983,6 +1983,28 @@
       "AppConfig": {
         "description": "Open app-level config the UI reads before auth.",
         "properties": {
+          "default_max_output_tokens_per_run": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Max Output Tokens Per Run"
+          },
+          "default_max_usd_per_run": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Default Max Usd Per Run"
+          },
           "default_model": {
             "anyOf": [
               {

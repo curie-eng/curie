@@ -6927,6 +6927,10 @@ export interface components {
          * @description Open app-level config the UI reads before auth.
          */
         AppConfig: {
+            /** Default Max Output Tokens Per Run */
+            default_max_output_tokens_per_run?: number | null;
+            /** Default Max Usd Per Run */
+            default_max_usd_per_run?: number | null;
             /** Default Model */
             default_model?: string | null;
             /** Org Name */

@@ -1330,7 +1330,7 @@ dependency preference, confounding the repository-precedence check. The
 task body is identical with and without a profile and contains no marker cue.
 
 Spend is capped as precondition 5 requires: at most 3 slots, a 5 USD cap per
-model session (`DEFAULT_MAX_USD_PER_DAY`), and at most one continuation per
+model session (`CURIE_DEFAULT_MAX_USD_PER_RUN`), and at most one continuation per
 slot. The image's launch gate holds every native start until the driver
 releases it, and the driver releases at most two per labeled slot; any other
 start fences the run. `CURIE_WORK_ITEM_MAX_TURNS=64` allows SDK tool calls

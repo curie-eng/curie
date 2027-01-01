@@ -535,9 +535,9 @@ def requester_proof_class(e: Any) -> type[Any]:  # noqa: C901 - one scenario, on
             env.update(
                 {
                     "CURIE_MODEL": self.live_inputs.model,
-                    "DEFAULT_MAX_USD_PER_DAY": str(ris.SESSION_USD),
+                    "CURIE_DEFAULT_MAX_USD_PER_RUN": str(ris.SESSION_USD),
                     "CURIE_WORK_ITEM_MAX_TURNS": "64",
-                    "DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "32000",
+                    "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "32000",
                     "CURIE_RUNNER_TOTAL_TIMEOUT_S": str(self.live_inputs.slot_seconds),
                     "CURIE_DELIVERY_BUDGET_S": str(self.live_inputs.slot_seconds),
                     "CURIE_RUNNER_IMAGE": self.image,
