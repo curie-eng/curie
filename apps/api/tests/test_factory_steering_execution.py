@@ -455,9 +455,10 @@ def test_scheduled_retries_preserve_the_sealed_input_and_first_consuming_executi
                 )
                 await store.mark_posted(post, ts)
             assert settlement == [
-                f"Guidance applied to execution {consumer}."
+                "The run is now using the saved message."
                 if consumer is not None
-                else "Guidance closed without being applied (execution_ended)."
+                else "A saved message wasn't used. Please send it again if it's still needed.\n"
+                "Outcome: execution_ended"
             ]
 
     _run(steps, runs_stream)

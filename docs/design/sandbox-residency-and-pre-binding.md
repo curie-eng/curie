@@ -305,7 +305,7 @@ What the recording does **not** show, and should not be read as showing:
 - A cold-path number under contention. Arm B is reported as never ready, because
   the crossing is the result and the tail is not interesting.
 - Pod count dropping to zero while a thread stays answerable. That is the arm
-  that would read as a product capability rather than an optimisation, and it
+  that would read as a product capability rather than an optimization, and it
   needs decision 2 first.
 
 ## Open questions
@@ -321,14 +321,14 @@ What the recording does **not** show, and should not be read as showing:
   the model call.
 - **What does the cold path cost when it is not quota-blocked?** The with-env arm
   of the pre-bind test failed on `curie-sandbox-quota` rather than completing, so
-  its wall clock is unmeasured; only its behaviour (create its own sandbox rather
+  its wall clock is unmeasured; only its behavior (create its own sandbox rather
   than bind a pool pod) is established.
 - **Can the platform manage the pool set?** Not prototyped. The shape is already
   in the repo: [ADR-0090](../adr/0090-a-reconciler-applies-connectors-so-agent-repos-need-no-cli.md)'s
   connector reconciler converges Kubernetes objects toward what the database says
   should exist, on an interval, and a pool-per-in-force-deployment reconciler is
   the same loop over a different object. Treated as low risk on that precedent
-  rather than measured, which is a judgement and should be read as one.
+  rather than measured, which is a judgment and should be read as one.
 
 - **Can a real in-cluster model reach a host-local Ollama?** No, by design, and
   this is worth recording because it looks like a configuration mistake. The

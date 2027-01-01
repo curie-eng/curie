@@ -9,6 +9,7 @@ code host is a fake, so these tests pin the routes' authority and contract.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
@@ -30,7 +31,8 @@ from curie_api.crud import publication_queries
 from curie_api.crud.errors import PublicationLineageConflict
 from curie_api.crud.lineages import advance_publication_lineage
 from curie_api.factory_rediscovery import issue_marker
-from curie_api.forges.errors import Ambiguous, NotFound, Unavailable
+from curie_api.forges.capabilities import Operation
+from curie_api.forges.errors import Ambiguous, NotFound, Unavailable, Unsupported
 from curie_api.forges.registry import forges_registry
 from curie_api.forges.types import (
     Commit,
@@ -38,6 +40,7 @@ from curie_api.forges.types import (
     PullRequest,
     PullRequestRef,
     PullRequestState,
+    ReplyTarget,
     RepositoryRef,
 )
 from curie_api.models import (
@@ -98,9 +101,54 @@ ROUTES = (
     ),
     ("POST", "pull-request", {"expected_head_sha": "b" * 40, "adopt_only": False}),
     ("POST", "pull-request/metadata", None),
+    ("POST", "pull-request/text", {"expected_head_sha": "b" * 40}),
 )
 UPDATED_AT = datetime(2026, 10, 5, 12, 0, tzinfo=UTC)
 _COMMIT_SHA = re.compile(r"[0-9a-f]{40,64}")
+REFERENCE_BODY = (
+    "The reminder is sent only once.\n\n"
+    "**See it in the code**\n\n"
+    "- [The reminder is sent only once](code:src/reminders.py#L40-L52)\n"
+    "- [The check runs once](code:src/check.py#L12)\n"
+    "Bare code:src/raw.py#L7 stays as written.\n"
+)
+
+
+def _linked_body(body: str, *, commit: str, repository: str = REPO) -> str:
+    return body.replace(
+        "code:src/reminders.py#L40-L52",
+        f"https://github.com/{repository}/blob/{commit}/src/reminders.py#L40-L52",
+    ).replace(
+        "code:src/check.py#L12",
+        f"https://github.com/{repository}/blob/{commit}/src/check.py#L12",
+    )
+
+
+class _MarkedComments:
+    def __init__(self, host: _CodeHost) -> None:
+        self._host = host
+
+    async def lookup_matches_writer(self, target: ReplyTarget) -> bool:
+        self._host.identity_lookup_calls.append(target)
+        return False
+
+    async def upsert_marked(self, target: ReplyTarget, marker: str, body: str) -> Any:
+        key = (target, marker)
+        exists = key in self._host.comments
+        self._host.comment_calls.append((target, marker, body))
+        if self._host.comment_block is not None:
+            try:
+                async with asyncio.timeout(self._host.comment_outer_deadline):
+                    await self._host.comment_block.wait()
+            except TimeoutError:
+                self._host.comment_outer_timed_out = True
+                raise
+        if self._host.comment_fail is not None:
+            raise self._host.comment_fail
+        if not exists:
+            self._host.comment_creates += 1
+        self._host.comments[key] = body
+        return None
 
 
 class _CodeHost:
@@ -108,6 +156,7 @@ class _CodeHost:
         self.fail: Exception | None = None
         self.branch: str | None = None
         self.head: str | None = HEAD_SHA
+        self.pull_head_sha = HEAD_SHA
         self.existing: PullRequest | None = None
         self.opened: list[dict[str, Any]] = []
         self.label_calls: list[tuple[PullRequestRef, list[str]]] = []
@@ -120,6 +169,8 @@ class _CodeHost:
         self.default_branch = "main"
         self.kind = "github"
         self.host = "github.com"
+        self.project_path = REPO
+        self.resolved_path = REPO
         self.reads: list[str] = []
         self.ancestry_calls: list[tuple[str, str]] = []
         self.ancestry_fail: Exception | None = None
@@ -130,11 +181,34 @@ class _CodeHost:
         self.title = "Old title"
         self.body = "Old body"
         self.updated: list[dict[str, Any]] = []
+        self.update_fail: Exception | None = None
+        self.on_update: Any = None
+        self.comments: dict[tuple[ReplyTarget, str], str] = {}
+        self.comment_calls: list[tuple[ReplyTarget, str, str]] = []
+        self.identity_lookup_calls: list[ReplyTarget] = []
+        self.comment_creates = 0
+        self.comment_fail: Exception | None = None
+        self.comment_block: asyncio.Event | None = None
+        self.comment_outer_deadline = 2.0
+        self.comment_outer_timed_out = False
+        self.pull_reads = 0
+        self.marked_comments_override: Any = None
+        self.marked_comments_requests = 0
+        self.marked_comments_fail: Exception | None = None
+
+    @property
+    def marked_comments(self) -> Any:
+        if self.marked_comments_override is not None:
+            return self.marked_comments_override
+        self.marked_comments_requests += 1
+        if self.marked_comments_fail is not None:
+            raise self.marked_comments_fail
+        return _MarkedComments(self)
 
     def _pull(self, repository: RepositoryRef, **overrides: Any) -> PullRequest:
         values: dict[str, Any] = {
             "ref": PullRequestRef(repository, str(PR_NUMBER)),
-            "head_sha": HEAD_SHA,
+            "head_sha": self.pull_head_sha,
             "head_ref": self.branch or "",
             "base_ref": "main",
             "state": PullRequestState.OPEN,
@@ -149,6 +223,7 @@ class _CodeHost:
 
     async def read_pull_request(self, pull_request: PullRequestRef) -> PullRequest:
         self._maybe_fail()
+        self.pull_reads += 1
         return self._pull(
             pull_request.repository, state=self.read_state, title=self.title, body=self.body
         )
@@ -156,6 +231,10 @@ class _CodeHost:
     async def update_pull_request(
         self, pull_request: PullRequestRef, *, title: str | None, body: str | None
     ) -> PullRequest:
+        if self.on_update is not None:
+            await self.on_update()
+        if self.update_fail is not None:
+            raise self.update_fail
         self.updated.append({"title": title, "body": body})
         self.title = title if title is not None else self.title
         self.body = body if body is not None else self.body
@@ -215,9 +294,9 @@ class _CodeHost:
         return False
 
     async def resolve_repository(self, project_id: str) -> RepositoryRef:
-        assert project_id == (f"path:{REPO}" if self.kind == "github" else "101")
+        assert project_id == (f"path:{self.project_path}" if self.kind == "github" else "101")
         return RepositoryRef(
-            self.kind, self.host, "101", REPO, default_branch=self.default_branch
+            self.kind, self.host, "101", self.resolved_path, default_branch=self.default_branch
         )
 
     async def find_pull_request(
@@ -259,10 +338,11 @@ def _seed(
     *,
     open_pr: bool,
     trigger_label: str | None = None,
+    body: str | None = None,
 ) -> Seeded:
     agent = _agent(client, auth_headers)
     _completed(client, agent, trigger_label=trigger_label)
-    publication = _publish(client, agent["deployment_id"])
+    publication = _publish(client, agent["deployment_id"], body=body)
     _resolve(client, auth_headers, publication["approval_id"])
     if open_pr:
         _open_pr(client, publication["id"])
@@ -305,6 +385,28 @@ def approved(
     """An approved publication whose pull request was never recorded: the recovery case."""
 
     return _seed(stack, auth_headers, monkeypatch, open_pr=False)
+
+
+@pytest.fixture
+def referenced_seeded(
+    stack: TestClient,  # noqa: F811
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Seeded:
+    """An open-pull-request publication whose stored body has code references."""
+
+    return _seed(stack, auth_headers, monkeypatch, open_pr=True, body=REFERENCE_BODY)
+
+
+@pytest.fixture
+def referenced_approved(
+    stack: TestClient,  # noqa: F811
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> Seeded:
+    """A recovery publication whose stored body has code references."""
+
+    return _seed(stack, auth_headers, monkeypatch, open_pr=False, body=REFERENCE_BODY)
 
 
 @pytest.fixture
@@ -374,9 +476,7 @@ Labelled = tuple[TestClient, dict[str, Any], _CodeHost, redis.Redis]
 
 
 @pytest.fixture
-def publication_labels(
-    approved: Seeded, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[Labelled]:
+def publication_labels(approved: Seeded, monkeypatch: pytest.MonkeyPatch) -> Iterator[Labelled]:
     client, publication, code_host = approved
     monkeypatch.setenv(
         "CURIE_FACTORY_PUBLICATION_LABELS", json.dumps({REPO.upper(): ["SMOKE", "ready"]})
@@ -1241,6 +1341,87 @@ def _metadata_only(
     return with_session(proposal)
 
 
+def _lineage_text_hashes(publication: dict[str, Any]) -> tuple[str | None, str | None]:
+    async def read(session: AsyncSession) -> tuple[str | None, str | None]:
+        row = (
+            await session.execute(
+                text(
+                    "SELECT published_title_sha256, published_body_sha256 "
+                    "FROM curie.thread_publication_lineages WHERE id = :id"
+                ),
+                {"id": uuid.UUID(publication["lineage_id"])},
+            )
+        ).one()
+        return row[0], row[1]
+
+    return with_session(read)
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _stored_publication_body(publication: dict[str, Any]) -> str:
+    async def read(session: AsyncSession) -> str:
+        return str(
+            (
+                await session.execute(
+                    text("SELECT body FROM curie.publications WHERE id = :id"),
+                    {"id": uuid.UUID(publication["id"])},
+                )
+            ).scalar_one()
+        )
+
+    return with_session(read)
+
+
+def _activate_patch_publication(publication: dict[str, Any]) -> None:
+    _execute(
+        "UPDATE curie.publications SET status = 'running', "
+        "patch_bytes = decode('00', 'hex'), terminal_at = NULL WHERE id = :id",
+        {"id": uuid.UUID(publication["id"])},
+    )
+
+
+def _complete_publication(publication: dict[str, Any]) -> None:
+    _execute(
+        "UPDATE curie.publications SET status = 'succeeded', patch_bytes = NULL, "
+        "terminal_at = now(), outcome_history_ready_at = now() WHERE id = :id",
+        {"id": uuid.UUID(publication["id"])},
+    )
+
+
+def _advance_lineage_head(publication: dict[str, Any], head_sha: str) -> None:
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET head_sha = :head, "
+        "version = version + 1 WHERE id = :id",
+        {"id": uuid.UUID(publication["lineage_id"]), "head": head_sha},
+    )
+
+
+def _next_publication(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    previous: dict[str, Any],
+    *,
+    base_sha: str,
+    title: str,
+    body: str,
+) -> dict[str, Any]:
+    _complete_publication(previous)
+    next_publication = _publish(
+        client,
+        previous["deployment_id"],
+        base_sha=base_sha,
+        title=title,
+        body=body,
+        patch_b64=base64.b64encode(b"diff --git a/README.md b/README.md\n+next\n").decode(),
+        changed_paths=["README.md"],
+    )
+    _resolve(client, auth_headers, next_publication["approval_id"])
+    return next_publication
+
+
 def test_a_publication_with_a_patch_is_pushed_not_applied_as_metadata(
     seeded: Seeded,
 ) -> None:
@@ -1298,6 +1479,296 @@ def test_a_merged_pull_request_is_answered_unchanged_for_the_worker_to_record(
 
     assert response.status_code == 200, response.text
     assert response.json()["state"] == "merged"
+    assert code_host.updated == []
+
+
+def test_text_refresh_follows_commits_and_respects_person_edits_and_failures(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = first["title"]
+    code_host.body = first["body"]
+    code_host.existing = _matching_pull(first, code_host)
+
+    adopted = client.post(
+        _url(first["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": True},
+        headers=WORKER_HEADERS,
+    )
+    assert adopted.status_code == 200, adopted.text
+    _open_pr(client, first["id"])
+
+    second_title, second_body = "Second title", "Second body"
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title=second_title,
+        body=second_body,
+    )
+    code_host.pull_head_sha = "2" * 40
+    refreshed = client.post(
+        _url(second["id"], "pull-request/text"),
+        json={"expected_head_sha": "2" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert code_host.updated[-1] == {"title": second_title, "body": second_body}
+    assert (code_host.title, code_host.body) == (second_title, second_body)
+    assert _lineage_text_hashes(second) == (_digest(second_title), _digest(second_body))
+    _advance_lineage_head(second, "2" * 40)
+
+    third_title, third_body = "Third title", "Third body"
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title=third_title,
+        body=third_body,
+    )
+    code_host.pull_head_sha = "3" * 40
+    code_host.update_fail = Unavailable("github_unavailable")
+    failed = client.post(
+        _url(third["id"], "pull-request/text"),
+        json={"expected_head_sha": "3" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert failed.status_code == 503, failed.text
+    assert (code_host.title, code_host.body) == (second_title, second_body)
+    assert _lineage_text_hashes(third) == (_digest(second_title), _digest(second_body))
+    code_host.update_fail = None
+    _advance_lineage_head(third, "3" * 40)
+
+    fourth_title, fourth_body = "Fourth title", "Fourth body"
+    fourth = _next_publication(
+        client,
+        auth_headers,
+        third,
+        base_sha="3" * 40,
+        title=fourth_title,
+        body=fourth_body,
+    )
+    code_host.pull_head_sha = "4" * 40
+    recovered = client.post(
+        _url(fourth["id"], "pull-request/text"),
+        json={"expected_head_sha": "4" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert recovered.status_code == 200, recovered.text
+    assert (code_host.title, code_host.body) == (fourth_title, fourth_body)
+    assert _lineage_text_hashes(fourth) == (_digest(fourth_title), _digest(fourth_body))
+    _advance_lineage_head(fourth, "4" * 40)
+
+    code_host.title = "Person title"
+    fifth_title, fifth_body = "Fifth title", "Fifth body"
+    fifth = _next_publication(
+        client,
+        auth_headers,
+        fourth,
+        base_sha="4" * 40,
+        title=fifth_title,
+        body=fifth_body,
+    )
+    code_host.pull_head_sha = "5" * 40
+    edited = client.post(
+        _url(fifth["id"], "pull-request/text"),
+        json={"expected_head_sha": "5" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert edited.status_code == 200, edited.text
+    assert code_host.updated[-1] == {"title": None, "body": fifth_body}
+    assert (code_host.title, code_host.body) == ("Person title", fifth_body)
+    assert _lineage_text_hashes(fifth) == (_digest(fourth_title), _digest(fifth_body))
+
+
+def test_metadata_update_remembers_its_text_for_the_next_commit(
+    seeded: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, publication, code_host = seeded
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = "Old title"
+    code_host.body = "Old body"
+    _metadata_only(publication, observed_title="Old title", observed_body="Old body")
+
+    updated = client.post(_url(publication["id"], "pull-request/metadata"), headers=WORKER_HEADERS)
+    assert updated.status_code == 200, updated.text
+
+    next_title, next_body = "Next title", "Next body"
+    next_publication = _next_publication(
+        client,
+        auth_headers,
+        publication,
+        base_sha=HEAD_SHA,
+        title=next_title,
+        body=next_body,
+    )
+    code_host.pull_head_sha = "2" * 40
+    refreshed = client.post(
+        _url(next_publication["id"], "pull-request/text"),
+        json={"expected_head_sha": "2" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert (code_host.title, code_host.body) == (next_title, next_body)
+    assert _lineage_text_hashes(next_publication) == (_digest(next_title), _digest(next_body))
+
+
+@pytest.mark.parametrize("mutation", ["version", "digest"])
+def test_text_refresh_does_not_overwrite_a_newer_lineage_baseline(
+    seeded: Seeded, auth_headers: dict[str, str], mutation: str
+) -> None:
+    client, publication, code_host = seeded
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = "Old title"
+    code_host.body = "Old body"
+    proposal = _metadata_only(publication, observed_title="Old title", observed_body="Old body")
+
+    updated = client.post(_url(publication["id"], "pull-request/metadata"), headers=WORKER_HEADERS)
+    assert updated.status_code == 200, updated.text
+    baseline_title, baseline_body = proposal["title"], proposal["body"]
+
+    next_publication = _next_publication(
+        client,
+        auth_headers,
+        publication,
+        base_sha=HEAD_SHA,
+        title="New title",
+        body="New body",
+    )
+
+    async def advance_lineage() -> None:
+        async with client.app.state.sessionmaker() as session:
+            if mutation == "version":
+                await session.execute(
+                    text(
+                        "UPDATE curie.thread_publication_lineages "
+                        "SET version = version + 1 WHERE id = :id"
+                    ),
+                    {"id": uuid.UUID(next_publication["lineage_id"])},
+                )
+            else:
+                await session.execute(
+                    text(
+                        "UPDATE curie.thread_publication_lineages "
+                        "SET published_title_sha256 = :title, "
+                        "published_body_sha256 = :body WHERE id = :id"
+                    ),
+                    {
+                        "id": uuid.UUID(next_publication["lineage_id"]),
+                        "title": _digest("Newer title"),
+                        "body": _digest("Newer body"),
+                    },
+                )
+            await session.commit()
+
+    code_host.on_update = advance_lineage
+    response = client.post(
+        _url(next_publication["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 200, response.text
+    assert code_host.updated[-1] == {"title": "New title", "body": "New body"}
+    if mutation == "version":
+        assert _lineage_text_hashes(next_publication) == (
+            _digest(baseline_title),
+            _digest(baseline_body),
+        )
+    else:
+        assert _lineage_text_hashes(next_publication) == (
+            _digest("Newer title"),
+            _digest("Newer body"),
+        )
+
+
+def test_text_refresh_refuses_a_publication_that_is_not_active(seeded: Seeded) -> None:
+    client, publication, code_host = seeded
+    code_host.read_state = PullRequestState.OPEN
+    _execute(
+        "UPDATE curie.publications SET status = 'succeeded' WHERE id = :id",
+        {"id": uuid.UUID(publication["id"])},
+    )
+
+    response = client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "publication.not_approved"
+    assert code_host.updated == []
+
+
+def test_text_refresh_refuses_a_metadata_only_publication(seeded: Seeded) -> None:
+    client, publication, code_host = seeded
+    code_host.read_state = PullRequestState.OPEN
+    _metadata_only(publication, observed_title="Old title", observed_body="Old body")
+
+    response = client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "publication.not_patch_publication"
+    assert code_host.updated == []
+
+
+def test_text_refresh_refuses_a_base_conflict_merge(
+    repair_revision: RepairRevision,
+) -> None:
+    client, _previous, repair, code_host = repair_revision
+    code_host.read_state = PullRequestState.OPEN
+
+    response = client.post(
+        _url(repair["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "publication.not_patch_publication"
+    assert code_host.updated == []
+
+
+def test_text_refresh_refuses_a_terminal_lineage(seeded: Seeded) -> None:
+    client, publication, code_host = seeded
+    _activate_patch_publication(publication)
+    code_host.read_state = PullRequestState.OPEN
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET status = 'merged' WHERE id = :id",
+        {"id": uuid.UUID(publication["lineage_id"])},
+    )
+
+    response = client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "publication.lineage_terminal"
+    assert code_host.updated == []
+
+
+def test_text_refresh_refuses_a_lineage_without_a_stored_pull_request(approved: Seeded) -> None:
+    client, publication, code_host = approved
+    code_host.read_state = PullRequestState.OPEN
+
+    response = client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": HEAD_SHA},
+        headers=WORKER_HEADERS,
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"]["code"] == "publication.pull_request_absent"
     assert code_host.updated == []
 
 
@@ -1374,6 +1845,28 @@ def _stored_state(publication: dict[str, Any]) -> dict[str, Any]:
         return dict(result.mappings().one())
 
     return with_session(read)
+
+
+def _assert_stored_state(
+    before: dict[str, Any],
+    after: dict[str, Any],
+    *,
+    opened: bool,
+    publication: dict[str, Any],
+) -> None:
+    if opened:
+        lineage = after["lineage"]
+        assert lineage["published_title_sha256"] == _digest(publication["title"])
+        assert lineage["published_body_sha256"] == _digest(publication["body"])
+        after = {
+            **after,
+            "lineage": {
+                **lineage,
+                "published_title_sha256": before["lineage"]["published_title_sha256"],
+                "published_body_sha256": before["lineage"]["published_body_sha256"],
+            },
+        }
+    assert after == before
 
 
 @pytest.mark.parametrize("branch", ["main", "next", "release/stable"])
@@ -1839,7 +2332,12 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
         assert code_host.opened == []
     else:
         assert len(code_host.opened) == 1
-    assert _stored_state(publication) == before
+    _assert_stored_state(
+        before,
+        _stored_state(publication),
+        opened=operation == "pull-request",
+        publication=publication,
+    )
 
     code_host.base_head = _graph_commit(code_host, _sha(21000), BASE_SHA)
     _published_parent(publication, code_host, code_host.base_head)
@@ -1855,7 +2353,12 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
         assert paced.json() == {"commit_sha": HEAD_SHA, "parent_sha": code_host.base_head}
     else:
         assert len(code_host.opened) == 1
-    assert _stored_state(publication) == before
+    _assert_stored_state(
+        before,
+        _stored_state(publication),
+        opened=operation == "pull-request",
+        publication=publication,
+    )
 
     code_host.base_head = cursor
     _published_parent(publication, code_host, parent)
@@ -1874,7 +2377,12 @@ def test_paced_ancestry_obeys_wallclock_limit_below_read_cap_and_same_graph_retr
     else:
         assert len(code_host.opened) == 1
         assert code_host.opened[0]["base_ref"] == "main"
-    assert _stored_state(publication) == before
+    _assert_stored_state(
+        before,
+        _stored_state(publication),
+        opened=operation == "pull-request",
+        publication=publication,
+    )
 
 
 def test_first_publication_ancestry_is_constant_forge_calls_when_the_base_is_100_commits_ahead(
@@ -1914,7 +2422,12 @@ def test_first_publication_ancestry_is_constant_forge_calls_when_the_base_is_100
         else:
             assert len(code_host.opened) == 1
             assert code_host.opened[0]["base_ref"] == "main"
-    assert _stored_state(publication) == before
+    _assert_stored_state(
+        before,
+        _stored_state(publication),
+        opened=True,
+        publication=publication,
+    )
 
 
 def test_provider_outage_does_not_settle_or_open_and_retry_is_live(approved: Seeded) -> None:
@@ -2475,9 +2988,7 @@ def test_repair_lineage_cas_requires_the_second_parent_bound_to_the_verified_sna
     )
 
     async def prove_before_rollback(session: AsyncSession) -> VerifiedPublicationCommit:
-        publication = await publication_queries.get_publication(
-            session, repair_id, tenant_id=None
-        )
+        publication = await publication_queries.get_publication(session, repair_id, tenant_id=None)
         assert publication is not None
         publication.expected_merge_sha = _REPAIRED_HEAD
         await session.flush()
@@ -2538,3 +3049,481 @@ def test_repair_lineage_cas_requires_the_second_parent_bound_to_the_verified_sna
     assert after["lease_owner"] is None and after["patch_bytes"] is None
     assert _stored_state(previous)["publication"] == history["publication"]
     assert not (code_host.opened or code_host.updated or code_host.label_calls)
+
+
+def test_recovery_opens_a_new_pull_request_with_linked_references_and_repeats_as_adoption(
+    referenced_approved: Seeded,
+) -> None:
+    client, publication, code_host = referenced_approved
+    expected_body = _linked_body(REFERENCE_BODY, commit=HEAD_SHA)
+
+    first = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": False},
+        headers=WORKER_HEADERS,
+    )
+
+    assert first.status_code == 200, first.text
+    assert first.json()["number"] == PR_NUMBER
+    [opened] = code_host.opened
+    assert opened["body"] == expected_body
+    assert _stored_publication_body(publication) == REFERENCE_BODY
+
+    captured = code_host._pull(
+        RepositoryRef("github", "github.com", "101", REPO),
+        title=opened["title"],
+        body=opened["body"],
+        head_ref=opened["head_ref"],
+        base_ref=opened["base_ref"],
+        draft=opened["draft"],
+    )
+    code_host.existing = captured
+    retry = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": False},
+        headers=WORKER_HEADERS,
+    )
+
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["number"] == PR_NUMBER
+    assert len(code_host.opened) == 1
+    assert _stored_publication_body(publication) == REFERENCE_BODY
+    assert _lineage_text_hashes(publication) == (
+        _digest(publication["title"]),
+        _digest(expected_body),
+    )
+
+
+def test_metadata_only_update_links_references_to_the_pull_request_head(
+    referenced_seeded: Seeded,
+) -> None:
+    client, publication, code_host = referenced_seeded
+    code_host.read_state = PullRequestState.OPEN
+    proposal = _metadata_only(publication, observed_title="Old title", observed_body="Old body")
+
+    response = client.post(_url(publication["id"], "pull-request/metadata"), headers=WORKER_HEADERS)
+
+    expected_body = _linked_body(REFERENCE_BODY, commit=HEAD_SHA)
+    assert response.status_code == 200, response.text
+    assert code_host.updated == [{"title": proposal["title"], "body": expected_body}]
+    assert _stored_publication_body(publication) == REFERENCE_BODY
+    assert _lineage_text_hashes(publication) == (
+        _digest(proposal["title"]),
+        _digest(expected_body),
+    )
+
+
+def test_text_refresh_links_commits_and_preserves_a_person_edited_body(
+    referenced_approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = referenced_approved
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = first["title"]
+    code_host.body = _linked_body(REFERENCE_BODY, commit=HEAD_SHA)
+    code_host.existing = code_host._pull(
+        RepositoryRef("github", "github.com", "101", REPO),
+        title=code_host.title,
+        body=code_host.body,
+        draft=first["open_as_draft"],
+    )
+    adopted = client.post(
+        _url(first["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": True},
+        headers=WORKER_HEADERS,
+    )
+    assert adopted.status_code == 200, adopted.text
+    _open_pr(client, first["id"])
+
+    second_title = "Second title"
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title=second_title,
+        body=REFERENCE_BODY,
+    )
+    code_host.pull_head_sha = "2" * 40
+    second_linked = _linked_body(REFERENCE_BODY, commit="2" * 40)
+    refreshed = client.post(
+        _url(second["id"], "pull-request/text"),
+        json={"expected_head_sha": "2" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert refreshed.status_code == 200, refreshed.text
+    assert code_host.updated[-1] == {"title": second_title, "body": second_linked}
+    assert _lineage_text_hashes(second) == (_digest(second_title), _digest(second_linked))
+    _advance_lineage_head(second, "2" * 40)
+
+    third_title = "Third title"
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title=third_title,
+        body=REFERENCE_BODY,
+    )
+    code_host.pull_head_sha = "3" * 40
+    third_linked = _linked_body(REFERENCE_BODY, commit="3" * 40)
+    refreshed_again = client.post(
+        _url(third["id"], "pull-request/text"),
+        json={"expected_head_sha": "3" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert refreshed_again.status_code == 200, refreshed_again.text
+    assert code_host.updated[-1] == {"title": third_title, "body": third_linked}
+    assert _lineage_text_hashes(third) == (_digest(third_title), _digest(third_linked))
+    _advance_lineage_head(third, "3" * 40)
+
+    person_body = (
+        "A person edited this text.\n\n"
+        f"[The reminder is sent only once]"
+        f"(https://github.com/{REPO}/blob/{'2' * 40}/src/reminders.py#L40-L52)\n"
+    )
+    code_host.body = person_body
+    updates_before = list(code_host.updated)
+    fourth = _next_publication(
+        client,
+        auth_headers,
+        third,
+        base_sha="3" * 40,
+        title=third_title,
+        body=REFERENCE_BODY,
+    )
+    code_host.pull_head_sha = "4" * 40
+    edited = client.post(
+        _url(fourth["id"], "pull-request/text"),
+        json={"expected_head_sha": "4" * 40},
+        headers=WORKER_HEADERS,
+    )
+    assert edited.status_code == 200, edited.text
+    assert code_host.updated == updates_before
+    assert code_host.body == person_body
+    assert _lineage_text_hashes(fourth) == (_digest(third_title), _digest(third_linked))
+
+
+def test_mixed_case_repository_spelling_round_trips_through_metadata_and_adoption(
+    referenced_seeded: Seeded,
+) -> None:
+    client, publication, code_host = referenced_seeded
+    mixed = "Acme-Corp/Acme-Bot"
+    _execute(
+        "UPDATE curie.thread_publication_lineages SET repo_full_name = :repo WHERE id = :id",
+        {"repo": mixed, "id": uuid.UUID(publication["lineage_id"])},
+    )
+    code_host.project_path = mixed
+    code_host.resolved_path = REPO
+    code_host.read_state = PullRequestState.OPEN
+    proposal = _metadata_only(publication, observed_title="Old title", observed_body="Old body")
+
+    response = client.post(_url(publication["id"], "pull-request/metadata"), headers=WORKER_HEADERS)
+
+    expected_body = _linked_body(REFERENCE_BODY, commit=HEAD_SHA, repository=mixed)
+    assert response.status_code == 200, response.text
+    assert code_host.updated == [{"title": proposal["title"], "body": expected_body}]
+    assert _stored_publication_body(publication) == REFERENCE_BODY
+
+    code_host.existing = code_host._pull(
+        RepositoryRef("github", "github.com", "101", mixed),
+        title=code_host.title,
+        body=code_host.body,
+        draft=publication["open_as_draft"],
+    )
+    recovered = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": True},
+        headers=WORKER_HEADERS,
+    )
+
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["number"] == PR_NUMBER
+    assert code_host.opened == []
+
+
+def _commit_body(note: str | None) -> str:
+    note_section = f"\n\n## This commit\n\n{note}" if note is not None else ""
+    return (
+        "## What changed\n\nSomething changed."
+        "\n\n<details>\n<summary>Technical details</summary>\n\n"
+        f"## Checks\n\nran tests{note_section}\n\n</details>\n"
+    )
+
+
+def _open_approved_pull_request(
+    client: TestClient, publication: dict[str, Any], code_host: _CodeHost
+) -> None:
+    code_host.read_state = PullRequestState.OPEN
+    code_host.title = publication["title"]
+    code_host.body = publication["body"]
+    code_host.existing = _matching_pull(publication, code_host)
+    adopted = client.post(
+        _url(publication["id"], "pull-request"),
+        json={"expected_head_sha": HEAD_SHA, "adopt_only": True},
+        headers=WORKER_HEADERS,
+    )
+    assert adopted.status_code == 200, adopted.text
+    _open_pr(client, publication["id"])
+
+
+def _refresh_text(client: TestClient, publication: dict[str, Any], head_sha: str) -> Any:
+    return client.post(
+        _url(publication["id"], "pull-request/text"),
+        json={"expected_head_sha": head_sha},
+        headers=WORKER_HEADERS,
+    )
+
+
+def test_commit_note_posts_one_comment_per_later_commit_and_repeats_do_not_duplicate(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    reads_before = code_host.pull_reads
+    refreshed_second = _refresh_text(client, second, "2" * 40)
+    assert refreshed_second.status_code == 200, refreshed_second.text
+    assert code_host.pull_reads == reads_before + 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds only tests."),
+    )
+    code_host.pull_head_sha = "3" * 40
+    refreshed_third = _refresh_text(client, third, "3" * 40)
+    assert refreshed_third.status_code == 200, refreshed_third.text
+
+    assert second["id"] != third["id"]
+    assert len(code_host.comments) == 2
+    notes = {key[1]: body for key, body in code_host.comments.items()}
+    assert notes[f"curie-commit-note:{'2' * 40}"] == (
+        f"**What this commit changed**\n\nAdds the guard.\n\nCommit {'2' * 40}"
+    )
+    assert notes[f"curie-commit-note:{'3' * 40}"] == (
+        f"**What this commit changed**\n\nAdds only tests.\n\nCommit {'3' * 40}"
+    )
+    assert "\u200b" not in notes[f"curie-commit-note:{'2' * 40}"]
+    target = ReplyTarget(
+        "pull_request",
+        pull_request=PullRequestRef(
+            RepositoryRef("github", "github.com", "101", REPO), str(PR_NUMBER)
+        ),
+    )
+    assert all(key[0] == target for key in code_host.comments)
+
+    repeated = _refresh_text(client, third, "3" * 40)
+    assert repeated.status_code == 200, repeated.text
+    assert len(code_host.comments) == 2
+    assert len(code_host.comment_calls) == 3
+    assert code_host.comment_creates == 2
+    assert code_host.identity_lookup_calls == []
+
+
+def test_commit_note_uses_one_comment_for_the_same_commit_through_two_publications(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    recovered = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    assert recovered["id"] != second["id"]
+    response = _refresh_text(client, recovered, "2" * 40)
+    assert response.status_code == 200, response.text
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 2
+    assert code_host.comment_creates == 1
+    [key] = code_host.comments
+    assert key[1] == f"curie-commit-note:{'2' * 40}"
+
+
+def test_commit_note_skips_a_publication_without_a_note_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body(None),
+    )
+    code_host.pull_head_sha = "3" * 40
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+    assert _lineage_text_hashes(third) == (_digest(third["title"]), _digest(third["body"]))
+
+
+def test_commit_note_skips_a_closed_pull_request_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds tests."),
+    )
+    code_host.pull_head_sha = "3" * 40
+    code_host.read_state = PullRequestState.CLOSED
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "closed"
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+
+
+def test_commit_note_skips_a_pull_request_at_another_head_after_an_eligible_comment(
+    approved: Seeded, auth_headers: dict[str, str]
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    assert _refresh_text(client, second, "2" * 40).status_code == 200
+    assert len(code_host.comments) == 1
+    _advance_lineage_head(second, "2" * 40)
+
+    third = _next_publication(
+        client,
+        auth_headers,
+        second,
+        base_sha="2" * 40,
+        title="Third title",
+        body=_commit_body("Adds tests."),
+    )
+    code_host.pull_head_sha = "4" * 40
+    response = _refresh_text(client, third, "3" * 40)
+    assert response.status_code == 200, response.text
+    assert response.json()["head_sha"] == "4" * 40
+    assert len(code_host.comments) == 1
+    assert len(code_host.comment_calls) == 1
+
+
+@pytest.mark.parametrize("failure", ["refused", "timeout", "no_marked_comments"])
+def test_commit_note_failure_leaves_the_refresh_answer_and_saved_text_unchanged(
+    failure: str,
+    approved: Seeded,
+    auth_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, first, code_host = approved
+    _open_approved_pull_request(client, first, code_host)
+
+    second = _next_publication(
+        client,
+        auth_headers,
+        first,
+        base_sha=HEAD_SHA,
+        title="Second title",
+        body=_commit_body("Adds the guard."),
+    )
+    code_host.pull_head_sha = "2" * 40
+    if failure == "refused":
+        code_host.comment_fail = Unavailable("github_unavailable")
+    elif failure == "timeout":
+        code_host.comment_block = asyncio.Event()
+        monkeypatch.setattr(
+            publication_code_host, "COMMIT_NOTE_TIMEOUT_SECONDS", 0.05, raising=False
+        )
+    else:
+        code_host.marked_comments_fail = Unsupported(Operation.UPSERT_MARKED)
+
+    response = _refresh_text(client, second, "2" * 40)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert datetime.fromisoformat(payload.pop("updated_at")) == UPDATED_AT
+    assert payload == {
+        "number": PR_NUMBER,
+        "url": PR_URL,
+        "state": "open",
+        "head_sha": "2" * 40,
+        "head_ref": code_host.branch,
+    }
+    assert code_host.updated[-1] == {"title": second["title"], "body": second["body"]}
+    assert code_host.body == second["body"]
+    assert _lineage_text_hashes(second) == (_digest(second["title"]), _digest(second["body"]))
+    if failure == "no_marked_comments":
+        assert code_host.marked_comments_requests == 1
+        assert code_host.comment_calls == []
+    else:
+        assert len(code_host.comment_calls) == 1
+    if failure == "timeout":
+        assert code_host.comment_outer_timed_out is False
+    assert code_host.comments == {}

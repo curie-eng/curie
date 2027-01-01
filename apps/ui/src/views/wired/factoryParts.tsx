@@ -92,6 +92,6 @@ export function ExtLink({ href, children, style }: { href: string; children: Rea
 // `unknown` shows nothing.
 export function OriginChip({ item }: { item: Pick<WorkItemOutcome, "origin" | "requester"> }) {
   if (item.origin === "ci_signal") return <Chip>CI</Chip>;
-  if (item.origin === "selected") return <Chip>{item.requester ? `labelled · ${item.requester}` : "labelled"}</Chip>;
+  if (item.origin === "selected") return <Chip>{item.requester ? `labeled · ${item.requester}` : "labeled"}</Chip>;
   return null;
 }

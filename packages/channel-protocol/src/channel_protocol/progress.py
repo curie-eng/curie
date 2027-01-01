@@ -171,7 +171,7 @@ _STATE_WORDS: dict[ProgressState, str] = {
     ProgressState.PUBLISHING: "Publishing",
     ProgressState.COMPLETE: "Complete",
     ProgressState.FAILED: "Failed",
-    ProgressState.CANCELLED: "Cancelled",
+    ProgressState.CANCELLED: "Canceled",
 }
 _MILESTONE_WORDS: dict[MilestoneClass, str] = {
     MilestoneClass.EVIDENCE: "Evidence acquired",

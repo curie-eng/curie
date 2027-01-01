@@ -44,6 +44,7 @@ _MANIFEST = _PACKAGE_ROOT / "schema" / "metrics.json"
 _COLLECTOR_IMAGE = "otel/opentelemetry-collector-contrib:0.119.0"
 _PROMETHEUS_HISTORY_METRIC = "curie_history_persistence_failure_total"
 _RECONCILER_STEPS = [
+    "release_lost_ci_turns",
     "settle_publications",
     "expire_waiting",
     "release_provider_gates",

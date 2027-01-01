@@ -112,7 +112,7 @@ def _button(label: str, action_id: str) -> dict[str, Any]:
 
 
 def _context_block(text: str) -> dict[str, Any]:
-    """A context block (small greyed line) rendering ``text`` as-authored mrkdwn.
+    """A context block (small grayed line) rendering ``text`` as-authored mrkdwn.
     Used for the leading ``status`` line and the trailing ``footer``."""
     return {"type": "context", "elements": [{"type": "mrkdwn", "text": text}]}
 
@@ -315,7 +315,7 @@ def approval_card(
     ``source_revision`` (ADR 0297) is the signed revision a flagged preparation
     names. The card then shows it with an initially unchecked "Verified against
     the source document" checkbox; an Approve click forwards that
-    acknowledgement only while it is checked.
+    acknowledgment only while it is checked.
 
     The button action ids are the dispatcher's click-to-resolve contract
     (``curie_channel_gateway.slack.approval_actions``); each button's ``value`` carries
@@ -387,7 +387,7 @@ def approval_card(
 
 
 def _source_ack_blocks(revision: str | None) -> list[dict[str, Any]]:
-    """The revision line and its unchecked acknowledgement control (ADR 0297)."""
+    """The revision line and its unchecked acknowledgment control (ADR 0297)."""
 
     if revision is None:
         return []

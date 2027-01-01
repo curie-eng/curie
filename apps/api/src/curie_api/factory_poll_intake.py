@@ -113,9 +113,15 @@ from .models import (
     FactoryPollCursor,
     FactoryQuestionRound,
     FactoryStatusComment,
+    SignalOccurrence,
     WorkItem,
 )
 from .repo_full_name import InvalidRepoFullName, normalize_repo_full_name, repo_url_path
+from .signal_occurrences import (
+    NO_SUB_RESULT,
+    TRACKER_ISSUE_SELECTED,
+    record_tracker_selection,
+)
 from .workspace_policy import repository_is_allowed
 
 logger = logging.getLogger(__name__)
@@ -265,6 +271,81 @@ async def _label_already_admitted(
             default_branch=repository.get("default_branch"),
             settings=settings,
         )
+
+
+class _PassPermissions:
+    """One repository label pass's shared provider actor-permission reads.
+
+    Every eligible already-answered issue in a pass may backfill its occurrence,
+    but the provider permission is a property of the actor and repository. The
+    first caller starts one task for the read and concurrent or later callers in
+    the same pass await that task, so they share its result or failure and a
+    provider outage does not retry serially inside the pass. Awaiting the task
+    is a dependency the simulated cadence clock already recognizes. Each result
+    is still only reused after the issue's own eligibility checks, and the next
+    pass builds a new cache and retries.
+    """
+
+    def __init__(self) -> None:
+        self._reads: dict[tuple[int, str], asyncio.Task[str | None]] = {}
+
+    async def check(self, tracker: GitHubTracker, notice: FactoryNotice) -> str | None:
+        key = (notice.sender_id, notice.sender_login)
+        read = self._reads.get(key)
+        if read is None:
+            read = asyncio.create_task(tracker.label_permission(notice))
+            self._reads[key] = read
+        return await read
+
+
+async def _selection_backfill_allowed(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    tracker: GitHubTracker,
+    notice: FactoryNotice,
+    issue: TrackerIssueRef,
+    permissions: _PassPermissions,
+) -> bool:
+    """Whether this unchanged canonical label event may backfill an occurrence.
+
+    Records of a refusal (posted or not yet posted) always win over backfill.
+    The WorkItem must carry the request admitted for this exact canonical
+    timeline event, and the provider must still confirm the actor's repository
+    write authority before the occurrence is inserted. A failed provider read
+    lets the caller keep the already-answered replay outcome.
+    """
+
+    assert notice.label_event_id is not None
+    async with sessionmaker() as session:
+        stored = await session.scalar(
+            select(SignalOccurrence.id).where(
+                SignalOccurrence.signal_key == TRACKER_ISSUE_SELECTED,
+                SignalOccurrence.source_system_kind == issue.kind,
+                SignalOccurrence.source_host == issue.host,
+                SignalOccurrence.resource_native_id == issue.scope_id,
+                SignalOccurrence.subject_native_id == issue.issue_id,
+                SignalOccurrence.provider_event_id == str(notice.label_event_id),
+                SignalOccurrence.sub_result_key == NO_SUB_RESULT,
+            )
+        )
+        if stored is not None:
+            # Already recorded: no provider read and no rewrite on refresh.
+            return False
+        if (
+            await session.scalar(
+                select(FactoryIntakeNotice.id).where(
+                    *factory_intake_notices.event_key(issue, notice.label_event_id)
+                )
+            )
+            is not None
+        ):
+            return False
+        item = await github_factory.work_item_for(session, issue)
+        request = await session.get(ExecutionRequest, notice.request_id)
+        if item is None or request is None or request.work_item_id != item.id:
+            return False
+    if notice.actor_refusal is not None:
+        return False
+    return await permissions.check(tracker, notice) is None
 
 
 async def poll_once(
@@ -694,6 +775,7 @@ async def _admit_labeled(
         agent_id = matches[0].agent_id if len(matches) == 1 else None
 
     held: set[int] = set()
+    permissions = _PassPermissions()
 
     async def admit(issue: Any) -> bool:
         if not isinstance(issue, dict) or "pull_request" in issue:
@@ -752,6 +834,55 @@ async def _admit_labeled(
                 settings=settings,
             )
             if unchanged and notice.actor_refusal is None:
+                # The event is already answered and its canonical timeline
+                # event id is unchanged. Backfill the normalized occurrence
+                # only after the terminal replay checks above, only when the
+                # WorkItem holds this event's own request and the provider
+                # confirms actor write authority. A backfill failure never
+                # turns the answered event into a retry or a new admission.
+                try:
+                    issue = tracker.issue(number)
+                    if await _selection_backfill_allowed(
+                        sessionmaker, tracker, notice, issue, permissions
+                    ):
+                        issue_url: str | None
+                        try:
+                            issue_url = tracker.issue_url(issue)
+                        except ForgeError:
+                            issue_url = None
+                        async with sessionmaker() as session:
+                            await record_tracker_selection(
+                                session,
+                                issue=issue,
+                                label=label,
+                                provider_event_id=str(notice.label_event_id),
+                                occurred_at=notice.label_event_at,
+                                actor_id=(
+                                    str(notice.sender_id) if notice.sender_id > 0 else None
+                                ),
+                                actor_login=notice.sender_login or None,
+                                issue_url=issue_url,
+                                connection_provenance={
+                                    "tracker_kind": tracker.kind,
+                                    "tracker_host": tracker.host,
+                                    "repository_id": repository_id,
+                                    "repository_path": repo,
+                                    "code_host_installation_id": installation_id,
+                                    "repository_head_default_branch": repository.get(
+                                        "default_branch"
+                                    ),
+                                },
+                            )
+                except Exception:  # noqa: BLE001 - keep the answered outcome, retry later
+                    logger.exception(
+                        "factory labeled issue poll for %s issue %s occurrence backfill failed",
+                        repo,
+                        number,
+                    )
+                    # Do not save this listing's ETag: the same unchanged issue
+                    # must be listed again so the missing occurrence can be
+                    # backfilled once the provider read succeeds.
+                    return False
                 return True
             if admitted:
                 # Reconcile an observed base edit on the existing work item.
@@ -799,9 +930,9 @@ async def _cancel_stale(
     defer: set[int] | None = None,
     only: set[int] | None = None,
 ) -> set[int]:
-    """Cancel each watched WorkItem whose issue a person closed or unlabelled.
+    """Cancel each watched WorkItem whose issue a person closed or unlabeled.
 
-    An issue in ``defer`` found closed or unlabelled is left for a later call
+    An issue in ``defer`` found closed or unlabeled is left for a later call
     and returned; ``only`` limits the pass to those issues. Its ETag is never
     kept, so the later call reads it in full.
     """

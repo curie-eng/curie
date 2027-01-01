@@ -974,7 +974,7 @@ class BindingResolver:
             row["http_identity_required"] = await self._requires_http_identity(row)
         if len({row["agent_id"] for row in mapped}) > 1:
             # Every candidate is classified: an HTTP-selected one is a definitive
-            # refusal; otherwise, as for trigger-labelled trackers, no HTTP binding.
+            # refusal; otherwise, as for trigger-labeled trackers, no HTTP binding.
             if any(row["http_identity_required"] for row in mapped):
                 refuse_several_agents(kind, address, mapped)
             return None

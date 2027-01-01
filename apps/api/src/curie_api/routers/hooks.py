@@ -288,7 +288,7 @@ async def _duplicate_receipt(
 ) -> HookAccepted:
     """Attest the first delivery's policy, never relabel it from a retry.
 
-    An ordinary pending retry retains the existing 202 acknowledgement, which
+    An ordinary pending retry retains the existing 202 acknowledgment, which
     attests no accepted turn. A restricted retry cannot use that unknown policy
     as evidence. Once enqueued, unavailable original data also cannot prove the
     policy, even when this retry asks for ordinary access.

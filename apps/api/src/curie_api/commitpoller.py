@@ -166,7 +166,7 @@ _SUSTAINED_THROTTLE_ROUNDS = 3
 class GitHubBranchTip:
     """Reads a branch tip from the GitHub API, using the platform credential.
 
-    Honours GitHub's throttling rather than re-asking every interval (#1269).
+    Honors GitHub's throttling rather than re-asking every interval (#1269).
     An unauthenticated caller gets 60 requests/hour, so a handful of
     repositories on a 60s interval exhausts the budget in minutes -- and the
     naive reaction, asking again next tick, is what turns a brief throttle into
@@ -366,7 +366,7 @@ _RETRY_MAX_DELAY_S = 3600.0
 # four times is 4,800s, already past the ceiling).
 _RETRY_MAX_DOUBLINGS = math.ceil(math.log2(_RETRY_MAX_DELAY_S / _RETRY_BASE_DELAY_S))
 # How many consecutive failures before this stops reading like a blip -- the
-# same judgement as _SUSTAINED_THROTTLE_ROUNDS above. By the third identical
+# same judgment as _SUSTAINED_THROTTLE_ROUNDS above. By the third identical
 # failure the deploy lane has stopped, and an operator needs to find it as that
 # rather than as one more per-pass INFO line (#1309).
 _RETRY_ERROR_ROUNDS = 3

@@ -336,6 +336,11 @@ class GitHubAPI:
 
     def __init__(self) -> None:
         self.issue_state = "open"
+        self.visibility = "private"
+        self.fail_repository_read = False
+        self.repository_reads: list[str] = []
+        # An issue's own title; None answers no title, as an unreadable answer would.
+        self.issue_title: str | None = None
         self.labels = [LABEL]
         self.permission = "write"
         self.permission_requests: list[httpx.Request] = []
@@ -383,9 +388,18 @@ class GitHubAPI:
         if path == f"/repos/{REPO}" or (
             request.method == "GET" and path == f"/repositories/{self.repository_id}"
         ):
+            self.repository_reads.append(path)
+            if self.fail_repository_read:
+                return httpx.Response(503, json={"message": "Service Unavailable"})
             return httpx.Response(
                 200,
-                json={"id": self.repository_id, "full_name": REPO, "default_branch": "main"},
+                json={
+                    "id": self.repository_id,
+                    "full_name": REPO,
+                    "default_branch": "main",
+                    "visibility": self.visibility,
+                    "private": self.visibility != "public",
+                },
             )
         if self.answer_listings and request.method == "GET" and path in _POLL_LISTINGS:
             return httpx.Response(200, json=[])
@@ -467,14 +481,14 @@ class GitHubAPI:
             planted = self.planted_issues.get(number)
             if planted is not None:
                 return self._planted_issue(number, planted)
-            return httpx.Response(
-                200,
-                json={
-                    "number": number,
-                    "state": self.issue_state,
-                    "labels": [{"name": name} for name in self.labels],
-                },
-            )
+            issue: dict[str, Any] = {
+                "number": number,
+                "state": self.issue_state,
+                "labels": [{"name": name} for name in self.labels],
+            }
+            if self.issue_title is not None:
+                issue["title"] = self.issue_title
+            return httpx.Response(200, json=issue)
         if path == f"/repos/{REPO}/collaborators/{SENDER}/permission":
             self.permission_requests.append(request)
             return httpx.Response(
@@ -551,6 +565,7 @@ class IssueCommentsAPI(GitHubAPI):
        legacy ``permission`` field folds ``maintain`` into ``write`` and
        ``triage`` into ``read``; ``role_name`` keeps the role:
        https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user
+       The same accounts answer a read by immutable id.
     5. ``store_then_fail``: the next comment create is stored, then answered
        with that status, as when GitHub's response is lost after the write.
     6. ``after_listing``: a step `handle_async` runs once, after the next
@@ -635,6 +650,15 @@ class IssueCommentsAPI(GitHubAPI):
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
+        by_id = f"/repositories/{self.repository_id}/issues/"
+        if path.startswith(by_id):
+            # The ticket read addresses the repository by its numeric id, which
+            # GitHub serves like the named path.
+            path = f"/repos/{REPO}/issues/{path.removeprefix(by_id)}"
+            answered = self.handle(httpx.Request("GET", request.url.copy_with(path=path)))
+            if path.endswith("/comments"):
+                return answered
+            return httpx.Response(200, json={"title": "Fixture issue", **answered.json()})
         root = re.escape(f"/repos/{REPO}")
         if path == f"/repos/{REPO}/issues/comments" and request.method == "GET":
             since = _since(request.url.params.get("since"))
@@ -670,6 +694,13 @@ class IssueCommentsAPI(GitHubAPI):
                     return httpx.Response(status, json={"message": "Server Error"})
                 return httpx.Response(201, json=created)
             return httpx.Response(200, json=_page_of(request, self.on_issue(number)))
+        account = re.fullmatch(r"/user/(\d+)", path)
+        if account is not None:
+            # https://docs.github.com/en/rest/users/users#get-a-user-using-their-id
+            for login, (user_id, _role) in self.collaborators.items():
+                if user_id == int(account.group(1)):
+                    return httpx.Response(200, json={"id": user_id, "login": login, "type": "User"})
+            return httpx.Response(404, json={"message": "Not Found"})
         permission = re.fullmatch(rf"{root}/collaborators/([^/]+)/permission", path)
         if permission is not None and unquote(permission.group(1)) in self.collaborators:
             login = unquote(permission.group(1))

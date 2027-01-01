@@ -1,0 +1,9 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1: `widgets/notices.py`, in `close_notices`: the new loop does `return` on `client.EditFailed`, so every notice after a failed edit keeps "queued". The input is in the repository: people delete notices in their channels, `client.edit` raises `EditFailed` for a deleted notice, and one job in nine had at least one deleted notice in the last month. Change it so a failed edit is logged and the loop continues with the next notice. A failed edit must not stop the remaining edits.
+- AC2: `tests/test_notices.py`, `test_a_failed_edit_keeps_the_job_result`: the test calls `client.fail_on("b")`, but `close_notices` never changes `job.result`, and the base code makes only the first edit, so it never reaches the failing notice. The test would pass on the base code, which makes it `invalid_test` and the row refused. Rewrite it so the failing edit happens on a notice that is reached before the rest, and assert that the later notices still get the final text and that `job.result` is unchanged. Then confirm it fails on the base code.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_notices.py -k two_notices
+- AC2: refused invalid_test

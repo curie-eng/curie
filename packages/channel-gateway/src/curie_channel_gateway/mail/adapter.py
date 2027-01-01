@@ -484,7 +484,7 @@ class MailAdapter:
 
         A provider owes a cause that is bounded and carries no credential and no
         mail content (ADR 0228 decision 2), and the built-in one reduces every
-        body it did not write itself to a status token. This pass is defence in
+        body it did not write itself to a status token. This pass is defense in
         depth against a provider that does not: it removes the adapter's own
         credentials and enforces the budget. The budget is a fixed constant
         rather than a config knob because the size of a log line must not be
@@ -1581,7 +1581,7 @@ class MailApprovalResolution:
         body: dict[str, Any] = {"decision": decision}
         if note:
             body["note"] = note
-        # Email answers carry no source acknowledgement today, so a request a
+        # Email answers carry no source acknowledgment today, so a request a
         # connector flagged as transcribed is refused until answered elsewhere.
         if source_revision_sha256 is not None:
             body["source_revision_sha256"] = source_revision_sha256

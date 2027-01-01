@@ -332,6 +332,11 @@ read verbatim from its `Status:` line. **Do not hand-edit it.** Run
 | 0312 | [Code-defined signals feed team intake rules](0312-code-defined-signals-and-team-scoped-work-intents.md) | Accepted |
 | 0313 | [Console actions belong to the selected co-worker](0313-console-actions-belong-to-the-selected-co-worker.md) | Accepted |
 | 0314 | [Local Docker publication cluster for single-user development](0314-local-docker-publication-cluster.md) | Proposed |
+| 0315 | [A public factory run root names the issue of a private repository](0315-public-factory-run-root-names-a-private-issue.md) | Accepted |
+| 0316 | [A public factory run root shows the title of a public issue](0316-a-public-factory-run-root-shows-the-title-of-a-public-issue.md) | Accepted |
 | 0319 | [A factory ask carries a recommendation and takes one tap](0319-a-factory-ask-carries-a-recommendation-and-takes-one-tap.md) | Draft |
 | 0320 | [An unanswered factory ask can continue with the recommended choice](0320-an-unanswered-factory-ask-can-continue-with-the-recommended-choice.md) | Draft |
+| 0321 | [Unapproved work may open a draft pull request that is never a completed run](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md) | Accepted |
+| 0322 | [Service installations link accounts through GitHub sign-in](0322-service-installations-link-accounts-through-github-sign-in.md) | Accepted |
+| 0323 | [A public factory thread shows the questions of a public ticket](0323-a-public-factory-thread-shows-the-questions-of-a-public-ticket.md) | Accepted |
 <!-- END GENERATED: adr-index -->

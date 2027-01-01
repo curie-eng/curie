@@ -277,7 +277,7 @@ def _adopt_ref(self: Kernel, qevent: QueuedTurn, ack: ReplyAck) -> None:
 
     Args:
         qevent: The queued turn the delivery belonged to.
-        ack: The adapter's acknowledgement.
+        ack: The adapter's acknowledgment.
     """
     handle = qevent.reply_handle
     if handle is not None and ack.ref and handle.placeholder is None:
@@ -313,7 +313,7 @@ async def _reply_for(
             not-started notice itself, none of which is a result.
 
     Returns:
-        The adapter's acknowledgement.
+        The adapter's acknowledgment.
     """
     if _is_targetless(qevent) or self._is_factory_work_item_turn(qevent.event_id):
         # No requesting chat egress for a targetless turn (#2963) or a

@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1: `newest = sorted(widgets, key=lambda w: w.created)[-1]` in `widgets/dashboard.py` raises `IndexError` when `account.widgets()` is empty. Input: the dashboard for an account with no widgets, the ordinary state of a new account. The request now crashes instead of rendering. Guard the empty case (for example, `newest = max(widgets, key=..., default=None)` and pass no name when it is `None`) and add a test for an account with no widgets.
+- AC1: The added test asserts only `"cog" in client.get("/dashboard").text`. That substring check does not show that the page shows the newest widget rather than any widget name, and the diff does not show that it fails on the base code. If the base template already lists widget names, the test passes without the change, which is the `invalid_test` case. Make the test assert the newest name in a position or form the change produces (for example, the `newest` value the template renders), and confirm it fails on base.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_dashboard.py -k newest, exit 0

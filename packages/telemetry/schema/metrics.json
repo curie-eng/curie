@@ -1565,6 +1565,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -1585,6 +1587,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -1636,6 +1639,9 @@
           "/v1/internal/factory-slack/voice",
           "/v1/internal/factory-slack/kickoff",
           "/v1/internal/factory-slack/publication/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}/title",
+          "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}",
           "/v1/internal/channel-read/context",
           "/v1/internal/thread-attachments/query",
           "/v1/internal/thread-attachments/append",
@@ -1657,6 +1663,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -1699,7 +1706,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11720
+      "cardinality_bound": 12000
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1892,6 +1899,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -1912,6 +1921,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -1963,6 +1973,9 @@
           "/v1/internal/factory-slack/voice",
           "/v1/internal/factory-slack/kickoff",
           "/v1/internal/factory-slack/publication/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}/title",
+          "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}",
           "/v1/internal/channel-read/context",
           "/v1/internal/thread-attachments/query",
           "/v1/internal/thread-attachments/append",
@@ -1984,6 +1997,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -2026,7 +2040,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11720
+      "cardinality_bound": 12000
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2219,6 +2233,8 @@
           "/identity/me/github-link/callback",
           "/identity/connect/{token}",
           "/identity/connect/{token}/confirm",
+          "/identity/connect/{token}/github",
+          "/identity/connect/github/callback",
           "/teams",
           "/teams/metrics",
           "/agents/{agent_id}/access-policy",
@@ -2239,6 +2255,7 @@
           "/v1/internal/publications/{publication_id}/credential",
           "/v1/internal/publications/{publication_id}/pull-request",
           "/v1/internal/publications/{publication_id}/pull-request/metadata",
+          "/v1/internal/publications/{publication_id}/pull-request/text",
           "/v1/internal/publications/{publication_id}/branch-head",
           "/v1/internal/publications/{publication_id}/revision-commit",
           "/v1/internal/publications/{publication_id}/ui-evidence",
@@ -2290,6 +2307,9 @@
           "/v1/internal/factory-slack/voice",
           "/v1/internal/factory-slack/kickoff",
           "/v1/internal/factory-slack/publication/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}",
+          "/v1/internal/factory-slack/issue/{work_item_id}/title",
+          "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}",
           "/v1/internal/channel-read/context",
           "/v1/internal/thread-attachments/query",
           "/v1/internal/thread-attachments/append",
@@ -2311,6 +2331,7 @@
           "/v1/internal/connector-proofs/approval-grants",
           "/forges/credentials/health",
           "/factory/facts",
+          "/signals/catalog",
           "/remediation-nominations",
           "/remediation-nominations/{nomination_id}",
           "/schedules",
@@ -2346,7 +2367,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2344
+      "cardinality_bound": 2400
     },
     "curie.background.loop": {
       "type": "counter",
@@ -2602,6 +2623,7 @@
           "curie-api"
         ],
         "step": [
+          "release_lost_ci_turns",
           "settle_publications",
           "expire_waiting",
           "release_provider_gates",
@@ -2622,7 +2644,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 18
+      "cardinality_bound": 19
     },
     "curie.work_item.reconciler.step.consecutive_failures": {
       "type": "gauge",
@@ -2634,6 +2656,7 @@
           "curie-api"
         ],
         "step": [
+          "release_lost_ci_turns",
           "settle_publications",
           "expire_waiting",
           "release_provider_gates",
@@ -2654,7 +2677,7 @@
           "publish_execute_wakes"
         ]
       },
-      "cardinality_bound": 18
+      "cardinality_bound": 19
     },
     "curie.eval.process": {
       "type": "counter",

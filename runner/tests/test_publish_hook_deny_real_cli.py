@@ -25,6 +25,7 @@ from typing import Any
 
 import pytest
 from aci_protocol import SessionStatus
+from curie_internal.factory_draft import is_unapproved_draft
 from curie_runner.session import PUBLICATION_UNRECORDED_CLASSIFICATION
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
 from runner_publish_hook_deny_support import (
@@ -203,6 +204,41 @@ def test_the_review_gate_diff_approval_deny_holds(
         call_id(0)
     )
     _assert_nothing_published(turn)
+
+
+def test_the_review_gate_puts_the_draft_notice_into_the_recorded_body(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After the review cap, the recorded body is the gate's, not the model's (ADR 0321).
+
+    The model writes an ordinary body. The platform opens a draft only for the
+    notice, so a rewrite the CLI dropped would open a normal pull request.
+    """
+
+    workspace = workspace_with_change(tmp_path)
+    state_dir = tmp_path / "gate-state"
+    finding = "- AC1: the parser still drops the last line"
+    seed_review_gate(
+        workspace, state_dir, monkeypatch, diff_approved=False, draft_finding=finding
+    )
+    turn = run_publish_turn(
+        tmp_path,
+        monkeypatch,
+        workspace=workspace,
+        hook_command=f"{sys.executable} {REVIEW_GATE}",
+        script=[CORRECTED_BODY],
+        extra_env={
+            "DARK_FACTORY_STATE_DIR": str(state_dir),
+            "DARK_FACTORY_PROGRESS_LOG": str(tmp_path / "gate-progress.log"),
+        },
+    )
+
+    assert turn.emitted == [(call_id(0), {"title": TITLE, "body": CORRECTED_BODY})]
+    body = turn.gate.publication_body
+    assert body is not None and is_unapproved_draft(body)
+    assert f"> {finding}" in body
+    assert body.endswith(CORRECTED_BODY)
+    _assert_published_once(turn, call_id(0), body)
 
 
 _ROUTE = "publish-approvers"

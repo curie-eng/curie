@@ -367,7 +367,7 @@ class BootEnv(_AciModel):
     #   and no guidance about writing it.
     # - None: an older worker that predates the flag. The runner then falls
     #   back to the channel ref: a present ``channel_memory_ref`` means writes
-    #   are on, so a new runner behind an old worker keeps today's behaviour.
+    #   are on, so a new runner behind an old worker keeps today's behavior.
     # An unknown value reads as False, not None: None would fall back to the
     # channel ref and turn writes on, so False is the fail-closed choice.
     memory_writes: bool | None = Field(

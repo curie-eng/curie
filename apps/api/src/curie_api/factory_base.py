@@ -72,7 +72,7 @@ def _default(entry: RepositoryBindingConfig | None, default_branch: str | None) 
 def _single_base(
     named: set[str], entry: RepositoryBindingConfig | None, default_branch: str | None
 ) -> str | None:
-    """The one labelled branch, else the default. ``named`` has at most one."""
+    """The one labeled branch, else the default. ``named`` has at most one."""
 
     return next(iter(named)) if named else _default(entry, default_branch)
 

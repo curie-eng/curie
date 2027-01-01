@@ -36,6 +36,7 @@ from ..models import (
     TenantIdentityProvider,
 )
 from ..oidc import OidcClaims
+from . import account_linking
 from .service import find_or_create_namespace, resolve_principal
 from .slack import SlackEvidence
 
@@ -116,17 +117,22 @@ async def connect_issuer(
     if config is not None:
         return config.issuer
     settings = get_settings()
-    if personal_console_origin(settings) is None:
+    issuer = (
+        settings.oidc_issuer
+        if personal_console_origin(settings) is not None
+        else account_linking.issuer(settings)
+    )
+    if issuer is None:
         return None
     # A retained directory configuration must not acquire a different issuer
     # when a snapshot becomes unavailable or its authority is disabled.
     if await session.get(TenantIdentityProvider, tenant_id) is not None:
         return None
-    # Validation of a token already issued keeps the console issuer. New
+    # Validation of a token already issued keeps this issuer. New
     # issuance opts in through issue_for_sender; ordinary admission does not.
     if not allow_personal_issuer:
         return None
-    return settings.oidc_issuer
+    return issuer
 
 
 async def issue_for_sender(
@@ -137,7 +143,14 @@ async def issue_for_sender(
     channel_identity: str,
     slack: SlackEvidence | None,
     allow_personal_issuer: bool = False,
+    relink: bool = False,
 ) -> str | None:
+    """A new token for this sender, or None when none may be issued now.
+
+    ``relink`` also accepts a linked sender: the caller found that the person's
+    GitHub link is gone, and confirming restores it (ADR 0322).
+    """
+
     resolution = await resolve_principal(
         session,
         tenant_id=tenant_id,
@@ -145,7 +158,9 @@ async def issue_for_sender(
         channel_identity=channel_identity,
         slack=slack,
     )
-    if resolution.reason != "no_link" or resolution.namespace_id is None or slack is None:
+    if resolution.reason != "no_link" and not (relink and resolution.reason == "linked"):
+        return None
+    if resolution.namespace_id is None or slack is None:
         return None
     # resolve_principal has already derived and verified this exact native id.
     native_id = slack.user_id
@@ -172,7 +187,7 @@ async def issue_for_sender(
             IdentityLink.revoked_at.is_(None),
         )
     )
-    if existing is not None:
+    if existing is not None and not relink:
         return None
     now = datetime.now(UTC)
     account = (
@@ -324,6 +339,39 @@ async def preserve_verified_claims(
     await session.flush()
 
 
+def start_browser_sign_in(row: IdentityConnectToken, flow: str) -> None:
+    """Record the one sign-in this locked token waits for, replacing an earlier one.
+
+    The hash shares the column of the browser proof. It can never pass as one:
+    `browser_principal` also needs the verified person, which this clears.
+    """
+    row.browser_proof_hash = hash_token(flow)
+    row.verified_principal_id = None
+    row.verified_at = None
+    row.verified_email = None
+
+
+def _waits_for(row: IdentityConnectToken, value: str) -> bool:
+    return (
+        row.verified_principal_id is None
+        and row.browser_proof_hash is not None
+        and hmac.compare_digest(row.browser_proof_hash, hash_token(value))
+    )
+
+
+def spend_browser_sign_in(row: IdentityConnectToken, flow: str) -> None:
+    """Consume the sign-in ``flow`` started; refuse any other, or a second use."""
+    if not _waits_for(row, flow):
+        raise ConnectRefused("invalid_connect")
+    row.browser_proof_hash = hash_token(f"spent.{flow}")
+
+
+def require_spent_sign_in(row: IdentityConnectToken, flow: str) -> None:
+    """Refuse a sign-in that a newer one replaced while its provider answered."""
+    if not _waits_for(row, f"spent.{flow}"):
+        raise ConnectRefused("invalid_connect")
+
+
 async def bind_browser_proof(
     session: AsyncSession,
     *,
@@ -444,9 +492,64 @@ async def link_verified_email(
     await session.flush()
 
 
+async def _confirm_pair(
+    session: AsyncSession,
+    row: IdentityConnectToken,
+    person: Principal,
+    *,
+    slack: IdentityNamespace,
+    github: IdentityNamespace,
+) -> None:
+    """Link the token's Slack account and the signed-in GitHub account to one person.
+
+    The caller holds both namespaces and the person locked. Both links are
+    checked before either is written, so a refusal leaves no half pair.
+    """
+
+    accounts = (
+        (slack, row.provider_native_id, row.slack_display_name),
+        (github, person.idp_subject, person.display_name),
+    )
+    try:
+        held = [
+            await account_linking.current_link(session, namespace, native_id, person)
+            for namespace, native_id, _ in accounts
+        ]
+    except account_linking.AccountTaken:
+        raise ConnectRefused("account_already_linked") from None
+    row.consumed_at = datetime.now(UTC)
+    for (namespace, native_id, label), existing in zip(accounts, held, strict=True):
+        if existing is not None:
+            continue
+        link = IdentityLink(
+            tenant_id=row.tenant_id,
+            identity_namespace_id=namespace.id,
+            provider_native_id=native_id,
+            principal_id=person.id,
+            verification_source="provider_event_verified",
+            created_by_principal_id=person.id,
+            display_label=label,
+        )
+        session.add(link)
+        await session.flush()
+        identity_audit.record(
+            session,
+            tenant_id=row.tenant_id,
+            event_type="identity.account_connected",
+            actor=f"principal:{person.id}",
+            principal_id=person.id,
+            details={"identity_namespace_id": str(namespace.id), "link_id": str(link.id)},
+        )
+
+
 async def confirm(session: AsyncSession, *, token: str, principal: Principal) -> None:
     row = await live_token(session, token, lock=True)
     namespace_ids = {row.identity_namespace_id}
+    github_id = None
+    if account_linking.is_github_issuer(row.idp_issuer):
+        found = await account_linking.github_namespace(session, row.tenant_id, row.idp_issuer)
+        github_id = found.id
+        namespace_ids.add(github_id)
     if row.verified_principal_id == principal.id and row.verified_at and row.verified_email:
         config = await configured_provider(session, row.tenant_id)
         parsed = (
@@ -490,6 +593,12 @@ async def confirm(session: AsyncSession, *, token: str, principal: Principal) ->
         or namespace.status != "active"
     ):
         raise ConnectRefused("invalid_connect")
+    if github_id is not None:
+        github = next((ns for ns in namespaces if ns.id == github_id), None)
+        if github is None or github.status != "active":
+            raise ConnectRefused("invalid_connect")
+        await _confirm_pair(session, row, person, slack=namespace, github=github)
+        return
     existing = await session.scalar(
         select(IdentityLink.id).where(
             IdentityLink.identity_namespace_id == namespace.id,

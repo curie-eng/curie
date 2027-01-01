@@ -581,7 +581,7 @@ fn ambient_kind_context_terminal_decline_stops_and_yes_reaches_helm() {
 /// Mirrors #4626's fresh-install invariant across all three providers (`k3s`,
 /// `k3d`, and `kind`): with no existing context, `--dry-run` emits an
 /// unconditional plan (no `"not read under --dry-run"` or `"otherwise:"`),
-/// selects the expected default model (`claude-sonnet-5-5` for `sk-ant-*`),
+/// selects the expected default model (`claude-sonnet-5-6` for `sk-ant-*`),
 /// never leaks the fixture credential, and never invokes `helm` or `kubectl`.
 #[test]
 fn fresh_install_dry_run_is_unconditional_for_every_provider() {
@@ -659,7 +659,7 @@ fn fresh_install_dry_run_is_unconditional_for_every_provider() {
             ups[0]
         );
         assert!(
-            ups[0].contains("--model claude-sonnet-5-5"),
+            ups[0].contains("--model claude-sonnet-5-6"),
             "{provider}: {}",
             ups[0]
         );

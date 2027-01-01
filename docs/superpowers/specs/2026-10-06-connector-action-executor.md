@@ -444,7 +444,7 @@ is checked for:
   The runner, from its own boot `tools/list`, adds `mcp__<connector>__restore`
   to the disallowed tools passed by
   `runner/src/curie_runner/adapter.py::build_options`, so `restore` is absent
-  from the model catalogue. Once the capability probe records the pair for that
+  from the model catalog. Once the capability probe records the pair for that
   digest (ACTION-EXECUTOR-13), the API adds `restore` to that connector's
   rendered gated set, so the proxy refuses it without a grant; the reconcile
   re-applies the connector with the new gated set. Until that re-render lands,
@@ -453,7 +453,7 @@ is checked for:
   capable also needs the schema and annotation checks of ACTION-EXECUTOR-13.
 * **Lone `restore`.** The connector advertises `restore` without
   `observe_version`. The tool stays an ordinary tool with today's behavior: in
-  the model catalogue, gated only if the bundle's approval patterns gate it, and
+  the model catalog, gated only if the bundle's approval patterns gate it, and
   never called by the executor. The connector is treated as restoring nothing,
   so its actions are never undoable.
 
@@ -468,14 +468,14 @@ named `restore` changes behavior unless its connector also adopts
 path set, so it carries the live provider and external integration tiers.
 
 Acceptance: paired, on a live model turn with the reference connector, the
-catalogue has no `restore`, a direct proxy call to `restore` without a grant is
+catalog has no `restore`, a direct proxy call to `restore` without a grant is
 refused `grant_required` after the re-render, and an authorized undo executes
 through the executor; lone, a fixture connector whose `restore` takes
 `{backup_id}` and which has no `observe_version` keeps `restore` in the
-catalogue, a model turn calls it exactly as today (ungated unless the bundle
+catalog, a model turn calls it exactly as today (ungated unless the bundle
 gates it), its capability row is not capable, and its actions are refused
 `refused_not_restore_capable`; a boot whose probe of a paired connector fails
-shows no `restore` in the catalogue.
+shows no `restore` in the catalog.
 
 ## Sealed snapshots
 

@@ -146,6 +146,8 @@ class _PlantedIssue:
     base_labels: tuple[str, ...] = ()
     label: str = LABEL
     unlabeled_event_id: int | None = None
+    title: str = "Widget parser drops the last field"
+    body: str = "Parsing a three-field line yields two fields."
 
 
 @dataclass
@@ -379,6 +381,8 @@ class PollGitHub:
         return {
             "number": issue.number,
             "state": issue.state,
+            "title": issue.title,
+            "body": issue.body,
             "labels": [
                 {"name": name}
                 for name in ((issue.label,) if issue.labeled else ()) + issue.base_labels
@@ -2343,3 +2347,396 @@ def test_cadence_status_answer_terminal_refusal_and_transient_retry(
             assert etags[f"issues:{LABEL}"] == github._etags["issues"]
             assert last_clean[REPO] == instant
     assert len(_requests(number)) == 1
+
+
+# --- normalized tracker selections (ADR 0312, #6380) -----------------------------------
+
+
+def _occurrences(number: int) -> list[dict[str, Any]]:
+    return _rows(
+        "SELECT * FROM curie.signal_occurrences "
+        "WHERE signal_key = 'tracker.issue_selected' AND source_system_kind = 'github' "
+        "AND resource_native_id = :repo AND subject_native_id = :number "
+        "ORDER BY created_at, id",
+        {"repo": str(REPO_ID), "number": str(number)},
+    )
+
+
+def test_poll_and_webhook_share_one_selection_occurrence_across_replay(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    from curie_api.signal_occurrences import tracker_issue_logical_work_key
+
+    client, github = poll_factory
+    number = github.plant_issue()
+
+    _run_once(github)
+
+    [occurrence] = _occurrences(number)
+    event_id = github.issues[number].event_id
+    assert occurrence["provider_event_id"] == str(event_id)
+    assert occurrence["sub_result_key"] == ""
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "selected"
+    assert occurrence["logical_work_key"] == tracker_issue_logical_work_key(
+        kind="github",
+        host="github.com",
+        scope_id=str(REPO_ID),
+        issue_id=str(number),
+    )
+    assert occurrence["envelope"]["label"] == LABEL
+    assert "do not store this issue body" not in json.dumps(occurrence, default=str)
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+
+    _run_once(github)
+    assert [row["id"] for row in _occurrences(number)] == [occurrence["id"]]
+    assert len(_requests(number)) == 1
+
+    # The webhook of the same canonical timeline event replays through the
+    # occurrence fence and keeps the original request identity.
+    payload = _issue_event("labeled", number, label={"name": LABEL})
+    response = _post(client, "issues", payload, delivery=str(uuid.uuid4()))
+    assert response.status_code == 200, response.text
+    assert [row["id"] for row in _occurrences(number)] == [occurrence["id"]]
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+
+
+def test_refused_label_actor_writes_no_selection_occurrence(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    _client, github = poll_factory
+    github.label_app = {"id": 51}
+    number = github.plant_issue()
+
+    _run_once(github)
+
+    assert _requests(number) == []
+    assert _occurrences(number) == []
+
+
+def test_content_edit_keeps_the_occurrence_and_relabel_creates_a_new_one(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    _client, github = poll_factory
+    number = github.plant_issue()
+    _run_once(github)
+    [first] = _occurrences(number)
+    [first_request] = _requests(number)
+    first_event = github.issues[number].event_id
+
+    # A title/body edit after admission returns changed issue content while
+    # keeping the same canonical label event and the same occurrence/WorkItem.
+    github.issues[number].title = "Widget parser drops the last field (edited)"
+    github.issues[number].body = "Parsing an edited issue body yields two fields."
+    github._etags["issues"] = '"edited-content"'
+    github._etags["events"] = '"edited-events"'
+    _run_once(github)
+    edited_body = github._issue_body(github.issues[number])
+    assert edited_body["title"] == "Widget parser drops the last field (edited)"
+    assert edited_body["body"] == "Parsing an edited issue body yields two fields."
+    assert github.issues[number].event_id == first_event
+    assert [row["id"] for row in _occurrences(number)] == [first["id"]]
+    assert _requests(number) == [first_request]
+
+    # Remove then re-add the trigger label: a new canonical label event.
+    github.unlabel_issue(number)
+    github._etags["issues"] = '"unlabeled"'
+    github._etags["events"] = '"unlabeled-events"'
+    _run_once(github)
+    assert _requests(number)[0]["cancelled_at"] is not None
+
+    github.issues[number].labeled = True
+    github.issues[number].unlabeled_event_id = None
+    github.issues[number].labeled_at = datetime.now(UTC)
+    github.issues[number].event_id = first_event + 1
+    github._etags["issues"] = '"relabeled"'
+    github._etags["events"] = '"relabeled-events"'
+    _run_once(github)
+
+    occurrences = _occurrences(number)
+    assert {row["provider_event_id"] for row in occurrences} == {
+        str(first_event),
+        str(first_event + 1),
+    }
+    assert len(occurrences) == 2
+
+
+def _clear_occurrences(number: int) -> None:
+    async def clear() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        try:
+            async with engine.begin() as connection:
+                await connection.execute(
+                    text(
+                        "DELETE FROM curie.signal_occurrences "
+                        "WHERE subject_native_id = :number"
+                    ),
+                    {"number": str(number)},
+                )
+        finally:
+            await engine.dispose()
+
+    asyncio.run(clear())
+
+
+def _base_selection(number: int) -> dict[str, Any]:
+    [row] = _rows(
+        "SELECT base_selection_fingerprint, version FROM curie.work_items "
+        "WHERE tracker_scope_id = :repo AND tracker_issue_id = :number",
+        {"repo": str(REPO_ID), "number": str(number)},
+    )
+    return row
+
+
+def test_base_label_provider_feedback_failure_keeps_committed_reconcile_and_occurrence(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    _client, github = poll_factory
+    number = github.plant_issue()
+    _run_once(github)
+    event_id = github.issues[number].event_id
+    before = _base_selection(number)
+    _clear_occurrences(number)
+
+    # A real base-selection refusal commits its fingerprint and version before
+    # posting feedback. The provider feedback write then fails.
+    github.issues[number].base_labels = ("base:missing",)
+    github._etags["issues"] = '"base-feedback-failure"'
+    github._etags["events"] = '"base-feedback-failure-events"'
+    github.failures[f"/repos/{REPO}/issues/{number}/comments"] = 503
+
+    _run_once(github)
+
+    after = _base_selection(number)
+    assert after["base_selection_fingerprint"] != before["base_selection_fingerprint"]
+    assert after["version"] > before["version"]
+    [occurrence] = _occurrences(number)
+    assert occurrence["provider_event_id"] == str(event_id)
+    assert len(_requests(number)) == 1
+
+
+def test_missing_binding_refusal_precedes_provider_permission_read(
+    poll_factory: tuple[TestClient, PollGitHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_api import github_factory
+
+    _client, github = poll_factory
+    number = github.plant_issue()
+
+    async def no_bindings(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {}
+
+    monkeypatch.setattr(github_factory, "bound_labels", no_bindings)
+    github.failures[f"/repos/{REPO}/collaborators/{SENDER}/permission"] = 503
+
+    _run_once(github)
+
+    assert _requests(number) == []
+    assert not any(
+        "/collaborators/" in request.url.path for request in github.calls
+    )
+
+
+def test_webhook_first_records_canonical_occurrence_and_poll_preserves_it(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    client, github = poll_factory
+    number = github.plant_issue()
+    event_id = github.issues[number].event_id
+    payload = _issue_event("labeled", number, label={"name": LABEL})
+    delivery = str(uuid.uuid4())
+
+    response = _post(client, "issues", payload, delivery=delivery)
+
+    assert response.status_code == 200, response.text
+    [occurrence] = _occurrences(number)
+    assert occurrence["provider_event_id"] == str(event_id)
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+
+    _run_once(github)
+
+    [preserved] = _occurrences(number)
+    assert preserved["id"] == occurrence["id"]
+    assert preserved["provider_event_id"] == str(event_id)
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+
+
+def test_backfill_transient_failure_retries_without_an_issue_edit(
+    poll_factory: tuple[TestClient, PollGitHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, github = poll_factory
+    number = github.plant_issue()
+    _run_once(github)
+    [first] = _occurrences(number)
+    event_id = github.issues[number].event_id
+    _clear_occurrences(number)
+    [before_cursor] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    before_etag = before_cursor["etags"][f"issues:{LABEL}"]
+
+    original = github.handle
+
+    def permission_unavailable(request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/repos/{REPO}/collaborators/{SENDER}/permission":
+            return httpx.Response(503, json={"message": "Permission unavailable"})
+        return original(request)
+
+    monkeypatch.setattr(github, "handle", permission_unavailable)
+    github._etags["issues"] = '"backfill-retry"'
+    github._etags["events"] = '"backfill-retry-events"'
+    _run_once(github)
+
+    assert _occurrences(number) == []
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+    [after_failed] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    assert after_failed["etags"][f"issues:{LABEL}"] == before_etag
+    assert after_failed["etags"][f"issues:{LABEL}"] != github._etags["issues"]
+
+    # No issue edit: the failed backfill kept the listing uncached, so the next
+    # poll retries the same unchanged canonical event.
+    monkeypatch.setattr(github, "handle", original)
+    _run_once(github)
+
+    [recovered] = _occurrences(number)
+    assert recovered["provider_event_id"] == str(event_id)
+    assert recovered["id"] != first["id"]
+    assert [row["id"] for row in _requests(number)] == [
+        _label_request_id(number, event_id)
+    ]
+
+
+def test_backfill_shares_one_permission_read_across_answered_issues_for_one_actor(
+    poll_factory: tuple[TestClient, PollGitHub],
+) -> None:
+    _client, github = poll_factory
+    first = github.plant_issue()
+    second = github.plant_issue()
+    _run_once(github)
+    event_ids = {number: github.issues[number].event_id for number in (first, second)}
+    first_request = _requests(first)
+    second_request = _requests(second)
+
+    _clear_occurrences(first)
+    _clear_occurrences(second)
+    github.calls.clear()
+    github._etags["issues"] = '"shared-backfill"'
+    github._etags["events"] = '"shared-backfill-events"'
+    _run_once(github)
+
+    permission_reads = [
+        request
+        for request in github.calls
+        if request.url.path == f"/repos/{REPO}/collaborators/{SENDER}/permission"
+    ]
+    assert len(permission_reads) == 1
+    for number in (first, second):
+        [occurrence] = _occurrences(number)
+        assert occurrence["provider_event_id"] == str(event_ids[number])
+    assert _requests(first) == first_request
+    assert _requests(second) == second_request
+
+
+def test_backfill_shares_failed_permission_read_and_retries_next_pass(
+    poll_factory: tuple[TestClient, PollGitHub],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _client, github = poll_factory
+    first = github.plant_issue()
+    second = github.plant_issue()
+    _run_once(github)
+    event_ids = {number: github.issues[number].event_id for number in (first, second)}
+    _clear_occurrences(first)
+    _clear_occurrences(second)
+    [before_cursor] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    before_etag = before_cursor["etags"][f"issues:{LABEL}"]
+
+    permission_path = f"/repos/{REPO}/collaborators/{SENDER}/permission"
+    original = github.handle
+    failed_attempts: list[httpx.Request] = []
+
+    def permission_unavailable(request: httpx.Request) -> httpx.Response:
+        if request.url.path == permission_path:
+            failed_attempts.append(request)
+            return httpx.Response(503, json={"message": "Permission unavailable"})
+        return original(request)
+
+    monkeypatch.setattr(github, "handle", permission_unavailable)
+    github.calls.clear()
+    github._etags["issues"] = '"shared-backfill-failed"'
+    github._etags["events"] = '"shared-backfill-failed-events"'
+    _run_once(github)
+
+    assert len(failed_attempts) == 1
+    assert _occurrences(first) == []
+    assert _occurrences(second) == []
+    [after_failed] = _rows("SELECT etags FROM curie.factory_poll_cursors")
+    assert after_failed["etags"][f"issues:{LABEL}"] == before_etag
+    assert after_failed["etags"][f"issues:{LABEL}"] != github._etags["issues"]
+
+    # A fresh pass retries the provider read without an issue edit.
+    monkeypatch.setattr(github, "handle", original)
+    github.calls.clear()
+    _run_once(github)
+
+    assert len([r for r in github.calls if r.url.path == permission_path]) == 1
+    for number in (first, second):
+        [recovered] = _occurrences(number)
+        assert recovered["provider_event_id"] == str(event_ids[number])
+
+
+def test_pass_permissions_shares_an_in_flight_failure_and_retries_next_pass() -> None:
+    from types import SimpleNamespace
+
+    from curie_api.factory_poll_intake import _PassPermissions
+    from curie_api.forges.errors import Unavailable
+
+    class Tracker:
+        def __init__(self, *, fail: bool) -> None:
+            self.fail = fail
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def label_permission(self, notice: Any) -> str | None:
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            if self.fail:
+                raise Unavailable("permission")
+            return None
+
+    async def exercise() -> None:
+        first = SimpleNamespace(sender_id=1, sender_login="example-reviewer")
+        second = SimpleNamespace(sender_id=1, sender_login="example-reviewer")
+        failing = Tracker(fail=True)
+        cache = _PassPermissions()
+        one = asyncio.create_task(cache.check(failing, first))
+        await failing.started.wait()
+        assert not one.done()
+        two = asyncio.create_task(cache.check(failing, second))
+        await asyncio.sleep(0)
+        # The second eligible issue is waiting on the in-flight shared read.
+        assert not two.done()
+        failing.release.set()
+        outcomes = await asyncio.gather(one, two, return_exceptions=True)
+        assert all(isinstance(outcome, Unavailable) for outcome in outcomes)
+        assert failing.calls == 1
+
+        recovering = Tracker(fail=False)
+        recovering.release.set()
+        next_pass = _PassPermissions()
+        assert await next_pass.check(recovering, first) is None
+        assert recovering.calls == 1
+
+    asyncio.run(exercise())

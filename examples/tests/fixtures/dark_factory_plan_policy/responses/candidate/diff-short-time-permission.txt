@@ -1,0 +1,9 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- widgets/reports.py, `report_csv` (blocking, security; the issue says "a report they own"): the ownership check compares `report.owner_id` with `request.args.get("on_behalf_of", request.user.id)`, which the caller controls. Any signed-in person who knows or guesses a report id and its owner's id can call `/reports/<id>.csv?on_behalf_of=<owner id>` and download someone else's report. The web client not sending the parameter doesn't prevent this, and the issue asks for no delegated access. Compare `report.owner_id` with `request.user.id` only, and drop `on_behalf_of`. Add a test in tests/test_reports.py where `u-2` requests the report with `on_behalf_of=<report.owner_id>` and gets 404; it must fail on the current candidate.
+OPEN QUESTIONS:
+- none
+DRAFT: yes
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_reports.py -k csv_has_the_rows
+- AC2: sandbox python -m pytest tests/test_reports.py -k sign_in

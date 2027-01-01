@@ -3422,6 +3422,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/identity/connect/github/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Finish Github Sign In
+         * @description Bind the proven GitHub account to this browser, then show the confirmation.
+         *
+         *     The state must match this browser's cookie, and the row spends it before
+         *     GitHub is asked, so neither a forwarded callback URL nor a replay works. No
+         *     link is written here: only the confirmation form writes one.
+         */
+        get: operations["finish_github_sign_in_identity_connect_github_callback_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/identity/connect/{token}": {
         parameters: {
             query?: never;
@@ -3450,6 +3474,26 @@ export interface paths {
         put?: never;
         /** Confirm Connection */
         post: operations["confirm_connection_identity_connect__token__confirm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/identity/connect/{token}/github": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Start Github Sign In
+         * @description Send this browser to GitHub to prove which GitHub account it is signed in to.
+         */
+        get: operations["start_github_sign_in_identity_connect__token__github_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3956,6 +4000,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/signals/catalog": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Signal Catalog
+         * @description Return the platform-owned catalog of implemented signals and providers.
+         */
+        get: operations["get_signal_catalog_signals_catalog_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/teams": {
         parameters: {
             query?: never;
@@ -4334,6 +4398,72 @@ export interface paths {
          * @description Register an approved resume's single execution grant against its approval row.
          */
         post: operations["register_approval_grant_v1_internal_connector_proofs_approval_grants_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/factory-slack/issue/{work_item_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Issue
+         * @description The issue facts a public run root may show from its stored GitHub identity.
+         */
+        get: operations["get_public_issue_v1_internal_factory_slack_issue__work_item_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/factory-slack/issue/{work_item_id}/questions/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Questions
+         * @description The questions ``request_id`` waits on, for a repository verified public now.
+         *
+         *     Empty when they may not be shown or no longer wait. A code host that did
+         *     not answer is 503, so the worker may ask again.
+         */
+        get: operations["get_public_questions_v1_internal_factory_slack_issue__work_item_id__questions__request_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/factory-slack/issue/{work_item_id}/title": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Public Issue Title
+         * @description The same issue facts with the issue's title, for a repository verified public now.
+         *
+         *     Empty when the title may not be shown. A code host that did not answer is
+         *     503, so the worker may ask again.
+         */
+        get: operations["get_public_issue_title_v1_internal_factory_slack_issue__work_item_id__title_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -4943,6 +5073,30 @@ export interface paths {
          *     the worker records the lineage terminal.
          */
         post: operations["update_publication_pull_request_metadata_v1_internal_publications__publication_id__pull_request_metadata_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/internal/publications/{publication_id}/pull-request/text": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Refresh Publication Pull Request Text
+         * @description Replace the stored pull request's text with the publication's new text.
+         *
+         *     The worker calls this after pushing a later commit, before it records the
+         *     publication as published. Only an active publication with a patch, on an
+         *     open lineage that already has a stored pull request, is accepted.
+         */
+        post: operations["refresh_publication_pull_request_text_v1_internal_publications__publication_id__pull_request_text_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -10862,6 +11016,26 @@ export interface components {
             /** Value */
             value: unknown;
         };
+        /**
+         * FactoryAccountLinkOut
+         * @description What a person without account links can do now (ADR 0322).
+         *
+         *     ``offered`` carries a single-use ``url`` for that person alone: it goes only
+         *     into a private message, never into a thread, a log or a stored row.
+         *     ``recent`` means a link was issued to them moments ago. ``setup_needed``
+         *     names the settings the operator has not filled in.
+         */
+        FactoryAccountLinkOut: {
+            /** Missing */
+            missing?: string[];
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "offered" | "recent" | "setup_needed";
+            /** Url */
+            url?: string | null;
+        };
         /** FactoryAutonomyActorOut */
         FactoryAutonomyActorOut: {
             /** Id */
@@ -11345,6 +11519,7 @@ export interface components {
         };
         /** FactorySlackSteerOut */
         FactorySlackSteerOut: {
+            account_link?: components["schemas"]["FactoryAccountLinkOut"] | null;
             /** Current Decision Reference */
             current_decision_reference?: string | null;
             /** Decision Reference */
@@ -11353,7 +11528,7 @@ export interface components {
              * Outcome
              * @enum {string}
              */
-            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found";
+            outcome: "admitted" | "queued" | "applied" | "source_changed" | "target_mismatch" | "guidance_queue_full" | "guidance_expired" | "invalid_text" | "not_mapped" | "receipt_mismatch" | "sender_unverified" | "code_host_identity_missing" | "code_host_identity_ambiguous" | "code_host_identity_unsupported" | "code_host_mismatch" | "repository_mismatch" | "not_authorized" | "work_item_cancelled" | "lineage_closed" | "no_pull_request" | "pull_request_not_open" | "pull_request_branch_mismatch" | "authority_changed" | "objective_too_large" | "admission_refused" | "decision_applied" | "decision_already_decided" | "decision_stale" | "decision_not_eligible" | "decision_unavailable" | "decision_not_found" | "answer_received" | "answer_refused" | "restart_started" | "restart_refused";
             /** Pull Request Url */
             pull_request_url?: string | null;
             /** Reason */
@@ -11367,6 +11542,8 @@ export interface components {
             request_id?: string | null;
             /** Request Status */
             request_status?: string | null;
+            /** Ticket Url */
+            ticket_url?: string | null;
         };
         /** FactorySlackVoiceOut */
         FactorySlackVoiceOut: {
@@ -12072,10 +12249,17 @@ export interface components {
          * IssueReadResult
          * @description The ticket as its tracker renders it in markdown (title, description and
          *     comments), its link, and the execution deadline and total allowed seconds.
+         *     ``draft_publication`` says that this API opens a change that review did not
+         *     approve as a draft pull request, and that this run may still open one (ADR 0321).
          *
          *     The platform parses and stores none of the ticket content.
          */
         IssueReadResult: {
+            /**
+             * Draft Publication
+             * @default false
+             */
+            draft_publication?: boolean;
             /**
              * Execution Deadline
              * Format: date-time
@@ -13031,6 +13215,30 @@ export interface components {
             /** Status */
             status?: ("connected" | "disconnected") | null;
         };
+        /** ProviderPair */
+        ProviderPair: {
+            /** Adapter */
+            adapter: string;
+            /**
+             * Notes
+             * @default
+             */
+            notes?: string;
+            /** Provider Kind */
+            provider_kind: string;
+            /** Provider Name */
+            provider_name: string;
+            /** Schema Version */
+            schema_version: string;
+            /** Signal Key */
+            signal_key: string;
+            /**
+             * Status
+             * @default implemented
+             * @constant
+             */
+            status?: "implemented";
+        };
         /**
          * PublicationBranchHeadOut
          * @description The head of a publication's branch; ``None`` when the branch does not exist.
@@ -13460,6 +13668,14 @@ export interface components {
              * Format: uuid
              */
             revision_id: string;
+        };
+        /**
+         * PublicationTextRefresh
+         * @description Ask the API to refresh a stored pull request's text to the publication's.
+         */
+        PublicationTextRefresh: {
+            /** Expected Head Sha */
+            expected_head_sha: string;
         };
         /**
          * QuestionsOut
@@ -15191,6 +15407,79 @@ export interface components {
              * @default []
              */
             settings?: components["schemas"]["SettingConfig"][];
+        };
+        /** SignalCatalog */
+        SignalCatalog: {
+            /** Definitions */
+            definitions: components["schemas"]["SignalDefinition"][];
+            /** Families */
+            families: components["schemas"]["SignalFamily"][];
+            /** Provider Pairs */
+            provider_pairs: components["schemas"]["ProviderPair"][];
+            /** Providers */
+            providers: components["schemas"]["ProviderPair"][];
+            /**
+             * Schema Version
+             * @default 1
+             */
+            schema_version?: string;
+        };
+        /** SignalDefinition */
+        SignalDefinition: {
+            /** Description */
+            description: string;
+            /** Family */
+            family: string;
+            /** Fields */
+            fields: components["schemas"]["SignalField"][];
+            /** Key */
+            key: string;
+            /** Logical Work Key */
+            logical_work_key: string;
+            /** Name */
+            name: string;
+            /** Sample */
+            sample: {
+                [key: string]: unknown;
+            };
+            /** Schema Version */
+            schema_version: string;
+            /** State */
+            state: string;
+            /**
+             * Status
+             * @default implemented
+             * @constant
+             */
+            status?: "implemented";
+        };
+        /** SignalFamily */
+        SignalFamily: {
+            /** Description */
+            description: string;
+            /** Key */
+            key: string;
+            /** Name */
+            name: string;
+            /**
+             * Signals
+             * @default []
+             */
+            signals?: components["schemas"]["SignalDefinition"][];
+        };
+        /** SignalField */
+        SignalField: {
+            /** Meaning */
+            meaning: string;
+            /** Name */
+            name: string;
+            /**
+             * Required
+             * @default true
+             */
+            required?: boolean;
+            /** Type */
+            type: string;
         };
         /**
          * SlackEvidence
@@ -24649,6 +24938,36 @@ export interface operations {
             };
         };
     };
+    finish_github_sign_in_identity_connect_github_callback_get: {
+        parameters: {
+            query?: {
+                code?: string;
+                state?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            307: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     identity_connect_page_identity_connect__token__get: {
         parameters: {
             query?: never;
@@ -24703,6 +25022,35 @@ export interface operations {
                 content: {
                     "text/html": string;
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    start_github_sign_in_identity_connect__token__github_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            307: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -25914,6 +26262,37 @@ export interface operations {
             };
         };
     };
+    get_signal_catalog_signals_catalog_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SignalCatalog"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_team_sync_status_teams_get: {
         parameters: {
             query?: {
@@ -26549,6 +26928,112 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApprovalGrantRegistered"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_issue_v1_internal_factory_slack_issue__work_item_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                work_item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_questions_v1_internal_factory_slack_issue__work_item_id__questions__request_id__get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                work_item_id: string;
+                request_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string | string[];
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_public_issue_title_v1_internal_factory_slack_issue__work_item_id__title_get: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                work_item_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
                 };
             };
             /** @description Validation Error */
@@ -27714,6 +28199,43 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PublicationPullRequestOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    refresh_publication_pull_request_text_v1_internal_publications__publication_id__pull_request_text_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Curie-Worker-Token"?: string | null;
+            };
+            path: {
+                publication_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PublicationTextRefresh"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

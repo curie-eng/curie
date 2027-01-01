@@ -70,7 +70,7 @@ _READ_ENDED = frozenset({"confirmed", "refused", "failed", "indeterminate"})
 
 
 class RemediationCardError(RuntimeError):
-    """A card lease or acknowledgement lost its compare and set."""
+    """A card lease or acknowledgment lost its compare and set."""
 
 
 class CardMemory(Protocol):

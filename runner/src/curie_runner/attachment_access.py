@@ -201,7 +201,7 @@ async def _filesystem[DiskResult](operation: Callable[..., DiskResult], *args: A
                 return True, await anyio.to_thread.run_sync(operation, *args)
         except BaseException as exc:  # noqa: BLE001 - preserve worker failure until joined
             return False, exc
-        return False, AttachmentAccessError("Attachment filesystem operation was cancelled.")
+        return False, AttachmentAccessError("Attachment filesystem operation was canceled.")
 
     task = asyncio.create_task(run())
     try:

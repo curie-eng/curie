@@ -80,7 +80,7 @@ class ConfirmIntent(BaseModel):
     cancel: Action
     allow_free_text: bool = False
     # ADR 0297: the signed source revision an approver must verify before
-    # confirming. Adapters render an initially unchecked acknowledgement
+    # confirming. Adapters render an initially unchecked acknowledgment
     # control beside it. Omitted from the wire when absent, so a card without
     # it serializes exactly as before.
     source_revision: str | None = Field(default=None, min_length=1, max_length=256)

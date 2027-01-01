@@ -11,6 +11,7 @@ repository-addressed kind (GitLab) needs only its connection registered.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import TYPE_CHECKING
 
 import httpx
 
@@ -23,6 +24,9 @@ from curie_api.forges.hosts import repository_ref
 from curie_api.forges.ports import CodeHost, Tracker
 from curie_api.forges.registry import ForgeRegistry
 from curie_api.forges.types import RepositoryRef, TrackerIssueRef
+
+if TYPE_CHECKING:
+    from curie_api.forges.github.tracker import GitHubTracker
 
 _GITHUB_COMMENT_PREFIX = "#issuecomment-"
 _FOCUSED_COMMENT_PREFIX = "?focusedCommentId="
@@ -147,6 +151,24 @@ def tracker_for_work_item(
     if binding is None:
         raise NotFound("binding")
     return tracker_for_binding(registry, client, binding, label=label)
+
+
+def github_tracker_for_work_item(
+    registry: ForgeRegistry,
+    client: httpx.AsyncClient,
+    issue: TrackerIssueRef,
+    repository: RepositoryRef,
+    installation_id: int | None,
+) -> GitHubTracker | None:
+    """`tracker_for_work_item` for a caller that only serves GitHub issues.
+
+    None when the issue's tracker is of another kind.
+    """
+
+    from curie_api.forges.github.tracker import GitHubTracker
+
+    tracker = tracker_for_work_item(registry, client, issue, repository, installation_id)
+    return tracker if isinstance(tracker, GitHubTracker) else None
 
 
 def code_host_for_repository(

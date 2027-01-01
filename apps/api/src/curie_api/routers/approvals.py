@@ -409,7 +409,7 @@ async def _refuse_rejected_reraise(
     """
 
     # Plain values first: the audit append commits, and nothing below should
-    # depend on reloading ``rejected`` afterwards.
+    # depend on reloading ``rejected`` afterward.
     rejected_id = rejected.id
     rejected_by = rejected.resolved_by or "an approver"
     rejected_at = rejected.resolved_at
@@ -765,7 +765,7 @@ async def resolve_approval(
 
     if approval.source_provenance is not None:
         # ADR 0297: a provenance row is created and answered only through the
-        # HTTP identity composition, which judges its acknowledgement.
+        # HTTP identity composition, which judges its acknowledgment.
         raise HTTPException(status.HTTP_403_FORBIDDEN, "unsupported_approval")
     # The route binding is read fresh at resolve time (#420), so revoking an
     # approver takes effect on the next click rather than at the next restart.
@@ -895,7 +895,7 @@ async def resolve_approval(
         if expired is not None:
             # Read expires_at into a plain value up front: the except below now
             # rolls back, which expires every ORM instance in this session, so
-            # reading it off the record afterwards for the 410 message would
+            # reading it off the record afterward for the 410 message would
             # trigger an implicit reload (MissingGreenlet under the async
             # session) and turn the owed 410 back into a 500.
             expires_at = expired.expires_at

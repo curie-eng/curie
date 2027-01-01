@@ -19,7 +19,7 @@ binding scope's WorkItems not cancelled, which the adapter re-reads for a
 cancellation, and ``answering``, those of them whose question row is
 ``posting``, ``outstanding`` or ``answered``. On an answering issue the adapter
 turns every new comment by a person into an ``ANSWER`` notice, mention or not.
-The notice passes ``verify_current`` (the issue is still labelled and open and
+The notice passes ``verify_current`` (the issue is still labeled and open and
 the comment stands) and the binding's start authority read now, then goes to
 `factory_questions.admit_answer` with the comment's tracker id and creation
 time, which owns the fence, the coalescing, the follow-up and the receipt. The
@@ -74,7 +74,7 @@ comment, the cursor stays, and every other issue in the page is still applied.
 The next poll replays the page, and an already applied notice replays under
 its request id. A refused admission is not held: every
 ``factory_reconcile_interval_s`` a sweep re-reads the latest label add of every
-labelled issue and applies it again under the original event's request id, so
+labeled issue and applies it again under the original event's request id, so
 a repaired ticket admits and an admitted one replays.
 
 The pass holds ``pg_try_advisory_lock(3745, 197)`` on one connection, so only
@@ -119,6 +119,8 @@ from .forges.trackers import (
 )
 from .forges.types import (
     GITHUB,
+    GITLAB,
+    JIRA_CLOUD,
     LINEAR,
     Disposition,
     MarkedNotice,
@@ -135,6 +137,7 @@ from .models import (
     FactoryQuestionRound,
     WorkItem,
 )
+from .signal_occurrences import record_tracker_selection
 from .workitem_dispatch import Admission
 from .workitems import lifecycle
 
@@ -588,7 +591,7 @@ async def _sweep_label(
     label: str,
     held: set[TrackerIssueRef],
 ) -> None:
-    """Apply the latest label add of every labelled issue again (plan D2).
+    """Apply the latest label add of every labeled issue again (plan D2).
 
     No cursor is read or written. An admitted issue replays under its request
     id; a refused one is judged again on its current ticket. An issue in
@@ -709,6 +712,48 @@ async def _comment(tracker: Tracker, issue: TrackerIssueRef, marker: str, body: 
         raise FeedbackUnavailable("refusal_comment_unavailable") from None
 
 
+async def _record_tracker_selection(
+    session: AsyncSession,
+    scope: _Scope,
+    tracker: Tracker,
+    issue: TrackerIssueRef,
+    label: str,
+    notice: MarkedNotice,
+) -> None:
+    """Persist the normalized selection after source and actor authority.
+
+    Only GitLab and Jira Cloud are implemented normalized tracker pairs in this
+    delivery; Linear keeps its existing admission path untouched. A Jira issue
+    created with the pickup label already present uses the adapter's stable
+    ``creation:<issue_id>:<created_ms>`` notice identity. A missing issue
+    display key/link is optional evidence and never drops an otherwise verified
+    occurrence.
+    """
+
+    if issue.kind not in {GITLAB, JIRA_CLOUD}:
+        return
+    issue_url: str | None
+    try:
+        issue_url = tracker.issue_url(issue)
+    except ForgeError:
+        issue_url = None
+    await record_tracker_selection(
+        session,
+        issue=issue,
+        label=label,
+        provider_event_id=notice.event_id,
+        occurred_at=notice.occurred_at,
+        actor=notice.actor,
+        issue_url=issue_url,
+        connection_provenance={
+            "tracker_kind": scope.tracker.kind,
+            "tracker_host": scope.tracker.host,
+            "tracker_scope_id": scope.binding.tracker_scope_id,
+            "binding": scope.binding.name,
+        },
+    )
+
+
 async def _admit(
     session: AsyncSession,
     scope: _Scope,
@@ -724,6 +769,7 @@ async def _admit(
             binding.name,
         )
         return
+    await _record_tracker_selection(session, scope, tracker, issue, label, notice)
     bound = await bound_labels(session, scope.registry, scope.surface_kind, scope.location)
     matches = bound.get(label, [])
     if len(matches) != 1:

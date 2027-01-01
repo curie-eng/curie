@@ -574,7 +574,7 @@ def test_public_guidance_settles_the_placeholder_and_publishes_one_queued_status
     assert record["posted_ref"]
     messages = stack.slack.thread_posts(stack.factory_token, root)
     (queued,) = [post for post in messages if post.response.get("ts") == record["posted_ref"]]
-    assert "queued" in queued.text.lower()
+    assert "saved" in queued.text.lower()
     assert all(marker not in post.haystack for post in messages)
 
 

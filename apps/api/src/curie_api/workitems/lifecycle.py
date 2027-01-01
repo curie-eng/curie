@@ -2116,11 +2116,13 @@ async def terminalize_execution(
     # equal to ``factory_ci.CI_CAUSES`` (importing it here would be circular).
     ci_cause = cause.strip() in {
         "ci_failed",
+        "ci_fix_not_started",
         "ci_timeout",
         "ci_unverified",
         "merge_conflict",
         "nightly_dispatch_refused",
         "pr_closed",
+        "review_not_approved",
     }
     is_maintenance = (
         await session.scalar(
@@ -3448,7 +3450,7 @@ async def record_runtime_termination_where(
         session, work_item_id, request_id
     ):
         # Refused past the round cap (#5785, decision 14): losing its owner
-        # afterwards does not buy an owner loss successor.
+        # afterward does not buy an owner loss successor.
         terminal_cause = factory_questions.QUESTION_ROUNDS_EXHAUSTED
     now = await database_now(session)
     changed_id: uuid.UUID | None = await session.scalar(

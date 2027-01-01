@@ -457,7 +457,7 @@ def _format_check_data(check: dict[str, Any]) -> str:
     """One compact JSON line of declared check data and its startup result.
 
     The line carries the check id and its joined command so each check's data
-    is self-contained and never read as belonging to a neighbouring check.
+    is self-contained and never read as belonging to a neighboring check.
     """
 
     data: dict[str, Any] = {
@@ -2456,7 +2456,7 @@ def _serve() -> None:
     # port is up rather than after a real call.
     override = None
     # The provider scope is read off the boot env before the spawn env builder
-    # rewrites it (#5426): afterwards the SDK credential name is set, and the
+    # rewrites it (#5426): afterward the SDK credential name is set, and the
     # declared credential reference can no longer be told apart from it.
     boot_scope: ProviderScope | None = None
     if not fake_model:

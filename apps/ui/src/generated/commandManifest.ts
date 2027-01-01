@@ -4476,6 +4476,46 @@ export const commandManifest = {
           ]
         },
         {
+          "name": "account-links",
+          "args": [
+            {
+              "id": "tenant",
+              "long": "tenant",
+              "positional": false
+            },
+            {
+              "id": "unlink",
+              "long": "unlink",
+              "positional": false
+            },
+            {
+              "id": "api_url",
+              "long": "api-url",
+              "positional": false
+            },
+            {
+              "id": "api_key",
+              "long": "api-key",
+              "positional": false
+            },
+            {
+              "id": "namespace",
+              "long": "namespace",
+              "positional": false
+            },
+            {
+              "id": "release",
+              "long": "release",
+              "positional": false
+            },
+            {
+              "id": "dry_run",
+              "long": "dry-run",
+              "positional": false
+            }
+          ]
+        },
+        {
           "name": "directory",
           "args": [
             {

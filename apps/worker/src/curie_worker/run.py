@@ -67,7 +67,12 @@ from .deploy_notice import DeployNoticeConsumer
 from .e2e_reaper import E2EReaperLoop
 from .eval import EvalReporter, EvalStreamConsumer, LangfuseEvalRecorder
 from .factory_credit import FactoryCreditLoop
-from .factory_slack_progress import FactorySlackProgressLoop, PostgresFactorySlackStore
+from .factory_slack_progress import (
+    FactorySlackProgressLoop,
+    PostgresFactorySlackStore,
+    PublicIssueReference,
+    PublicQuestions,
+)
 from .factory_steering import FactorySteeringClient
 from .factory_tool_observer import FactoryToolObserver
 from .heartbeat import run_heartbeat
@@ -1439,7 +1444,7 @@ async def _supervise(
     restarting it keeps its siblings (runs, evals, killswitch, heartbeat) alive
     rather than letting the exception propagate out of the top-level gather and
     tear the whole worker down (#673). Paired with ``return_exceptions=True`` on
-    that gather, this is the defence-in-depth behind the per-entry isolation in
+    that gather, this is the defense-in-depth behind the per-entry isolation in
     ``StreamConsumer._consume``. ``CancelledError`` is a ``BaseException`` and
     still propagates, so cooperative shutdown is unaffected.
 
@@ -1907,6 +1912,10 @@ def _build_factory_steering(
     )
 
 
+# One read of what a public factory Slack message may show.
+_FACTORY_SLACK_FACTS_TIMEOUT_S = 5.0
+
+
 def _build_factory_slack_progress(
     config: WorkerConfig, engine: AsyncEngine, sink: ReplySinkRouter, client: httpx.AsyncClient
 ) -> FactorySlackProgressLoop | None:
@@ -1918,26 +1927,98 @@ def _build_factory_slack_progress(
     if not config.factory_slack_progress_enabled:
         return None
 
-    async def publication(work_item_id: uuid.UUID) -> str:
+    async def shareable_facts(work_item_id: uuid.UUID) -> dict[str, Any]:
+        """What the API verified a public message may show; empty when it could not."""
+
         if not config.internal_worker_token:
-            return ""
+            return {}
         try:
             response = await client.get(
                 f"{config.api_base_url.rstrip('/')}/v1/internal/factory-slack/publication/{work_item_id}",
                 headers={"X-Curie-Worker-Token": config.internal_worker_token},
                 follow_redirects=False,
-                timeout=5.0,
+                timeout=_FACTORY_SLACK_FACTS_TIMEOUT_S,
             )
             response.raise_for_status()
             facts = response.json()
         except (httpx.HTTPError, ValueError):
-            return ""
-        if not isinstance(facts, dict) or not facts.get("url"):
+            return {}
+        return facts if isinstance(facts, dict) else {}
+
+    def pull_request_line(facts: dict[str, Any]) -> str:
+        if not facts.get("url"):
             return ""
         line = f"PR #{facts['number']} {facts['url']}"
         if facts.get("checks") in {"pending", "success", "failure", "none"}:
             line += f" (checks: {facts['checks']} on {facts['head_sha'][:12]})"
         return line
+
+    async def publication(work_item_id: uuid.UUID) -> str:
+        return pull_request_line(await shareable_facts(work_item_id))
+
+    async def stop_links(work_item_id: uuid.UUID) -> tuple[str, str]:
+        facts = await shareable_facts(work_item_id)
+        issue, pull = facts.get("issue_url"), facts.get("url")
+        return issue if isinstance(issue, str) else "", pull if isinstance(pull, str) else ""
+
+    async def issue_answer(path: str) -> dict[str, Any]:
+        """What the API answered at ``path``, empty when it named nothing."""
+
+        response = await client.get(
+            f"{config.api_base_url.rstrip('/')}/v1/internal/factory-slack/issue/{path}",
+            headers={"X-Curie-Worker-Token": config.internal_worker_token},
+            follow_redirects=False,
+            timeout=_FACTORY_SLACK_FACTS_TIMEOUT_S,
+        )
+        response.raise_for_status()
+        facts = response.json()
+        return facts if isinstance(facts, dict) else {}
+
+    async def issue_facts(path: str) -> PublicIssueReference | None:
+        """The issue facts the API answered at ``path``; None when it named none."""
+
+        facts = await issue_answer(path)
+        repository_path = facts.get("repository_path")
+        issue_id = facts.get("issue_id")
+        url = facts.get("issue_url")
+        title = facts.get("title")
+        if not isinstance(repository_path, str) or not repository_path:
+            return None
+        if not isinstance(issue_id, str) or not issue_id:
+            return None
+        if not isinstance(url, str) or not url:
+            return None
+        return PublicIssueReference(
+            repository_path=repository_path,
+            issue_id=issue_id,
+            url=url,
+            title=title if isinstance(title, str) else "",
+        )
+
+    async def issue_reference(work_item_id: uuid.UUID) -> PublicIssueReference | None:
+        if not config.internal_worker_token:
+            return None
+        try:
+            return await issue_facts(str(work_item_id))
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    async def titled_issue(work_item_id: uuid.UUID) -> PublicIssueReference | None:
+        """The facts with a title the API verified as public; raises when it could not check."""
+
+        return await issue_facts(f"{work_item_id}/title")
+
+    async def asked_questions(
+        work_item_id: uuid.UUID, request_id: uuid.UUID
+    ) -> PublicQuestions | None:
+        """The questions the API verified as public; raises when it could not check."""
+
+        facts = await issue_answer(f"{work_item_id}/questions/{request_id}")
+        url, questions = facts.get("issue_url"), facts.get("questions")
+        if not isinstance(url, str) or not isinstance(questions, list):
+            return None
+        shown = tuple(question for question in questions if isinstance(question, str))
+        return PublicQuestions(url, shown) if shown else None
 
     return FactorySlackProgressLoop(
         store=PostgresFactorySlackStore(
@@ -1945,6 +2026,7 @@ def _build_factory_slack_progress(
             schema=config.db_schema,
             lease_owner=config.consumer_name,
             console_origin=config.console_origin,
+            answers_in_thread=bool(config.internal_worker_token),
         ),
         public_store=PostgresFactorySlackStore(
             engine,
@@ -1952,6 +2034,11 @@ def _build_factory_slack_progress(
             lease_owner=config.consumer_name,
             public_role=True,
             publication=publication,
+            issue_reference=issue_reference,
+            stop_links=stop_links,
+            titled_issue=titled_issue if config.internal_worker_token else None,
+            asked_questions=asked_questions if config.internal_worker_token else None,
+            answers_in_thread=bool(config.internal_worker_token),
         ),
         replies=ObservedReplySink(sink),
         interval_seconds=config.factory_slack_interval_s,

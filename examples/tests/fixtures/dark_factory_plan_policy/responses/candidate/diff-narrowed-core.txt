@@ -1,0 +1,8 @@
+REVIEWER: diff-reviewer
+VERDICT: CHANGES
+- AC1: The export still loses rows when rows are added while it runs. Rounds 1 to 3 each found a new case of this, and the issue says "The export must hold every row of the project" and that customers bill from it. The narrowed-change rule does not apply. Its second condition fails: a wrong result, here missing billed rows, is never a part of its own, and the export without AC1 is still wrong. The change must restore AC1: have the export read all project rows from one consistent snapshot (for example, one query or transaction), and add a test that adds rows during the export and asserts that none are missing. AC1 also needs a row in the verification table with its exact check and a passing run after the last edit.
+OPEN QUESTIONS:
+- none
+VERIFICATION:
+- AC1: refused missing_coverage
+- AC2: sandbox python -m pytest tests/test_export.py -k shows_the_count, exit 0

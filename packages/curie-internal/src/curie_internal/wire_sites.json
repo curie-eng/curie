@@ -238,6 +238,14 @@
       "value": "curie:global:vault",
       "reason": "Operating system credential vault namespace, not a Valkey key"
     },
+    "cli/src/secrets.rs:tests.credential_store_entries_keep_service_account_and_init_context:1": {
+      "value": "curie:global:vault",
+      "reason": "Operating system credential vault namespace, not a Valkey key"
+    },
+    "cli/src/secrets.rs:tests.credential_store_entries_keep_service_account_and_init_context:2": {
+      "value": "curie:global:GITHUB_TOKEN",
+      "reason": "Operating system credential vault namespace, not a Valkey key"
+    },
     "cli/src/secrets.rs:tests.vault_round_trips_multiple_credentials_in_one_payload:1": {
       "value": "curie:global:vault",
       "reason": "Operating system credential vault namespace, not a Valkey key"

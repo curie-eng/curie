@@ -427,8 +427,8 @@ KNOWN_CAUSES = frozenset(
         "runner_failed", "model_error", "model_unreachable", "max_turns", "early_stop",
         "no_pull_request", "pull_request_not_adopted", "publication_denied",
         "publication_expired", "publication_failed", "publication_refused",
-        "ci_failed", "ci_timeout", "ci_unverified", "merge_conflict", "pr_closed",
-        "unclassified",
+        "ci_failed", "ci_fix_not_started", "ci_timeout", "ci_unverified",
+        "merge_conflict", "pr_closed", "unclassified",
     }
 )  # fmt: skip
 UNRECOGNIZED = "unrecognized"

@@ -45,6 +45,11 @@ oauth.env
 # this the `*secret*` rule drops them and the red-on-revert coverage is untracked.
 !cli/tests/cluster_secret_scope.rs
 !cli/tests/cluster_secret_scope_kind.rs
+# Same exception for the vendored kubeconform schema for the core Secret kind.
+# It is the public upstream JSON Schema describing Secret shape, never secret
+# material. Without this the `*secret*` rule drops it and the vendored-schema
+# hash check goes red on a missing file.
+!charts/curie/ci/kubeconform-schemas/v1.29.0-standalone-strict/secret-v1.json
 
 # Python
 __pycache__/

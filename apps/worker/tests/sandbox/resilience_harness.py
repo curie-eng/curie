@@ -10,7 +10,7 @@ Two layers live here:
   ``read_pod``, ``wait_pod_identity_gone``, ``wait_pod_ready``,
   ``port_forward``, ``get_json``, ``post_event``, ``runner_bearer``,
   ``final_frame`` consumers, ``live_sandboxclaims``) mirror
-  ``apps/worker/tests/sandbox/test_e2e_k8scratch.py`` and only run when a real
+  ``apps/worker/tests/sandbox/test_e2e_cluster.py`` and only run when a real
   cluster is configured.
 
 The substrate seam is synchronous, so the scenario drives concurrency with a
@@ -28,8 +28,353 @@ import socket
 import subprocess
 import time
 import urllib.request
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import yaml
+
+# Shared installations that are never task-owned and must not be targeted by
+# the env-gated sandbox e2e.
+RESERVED_E2E_NAMESPACES = frozenset({"curie", "default", "observability", "curie-g1"})
+RESERVED_E2E_POOLS = frozenset({"curie-g1-runner-pool"})
+SANDBOX_CLAIM_LABEL = "curietech.ai/thread-hash"
+
+
+def forbidden_context(context: str) -> bool:
+    """Whether scripts/kube-context-policy.sh refuses this context, or can't tell."""
+
+    scripts = Path(__file__).resolve().parents[4] / "scripts"
+    decision = subprocess.run(
+        ["bash", "-c", 'source "$1" && curie_context_decision "$2" "$3"', "bash",
+         str(scripts / "kube-context-policy.sh"), str(scripts / "check-kube-contexts.py"), context],
+        check=False,
+        capture_output=True,
+        timeout=30,
+    )
+    return decision.returncode != 0
+
+
+@dataclass(frozen=True)
+class SandboxE2ETarget:
+    """One explicitly selected, task-owned cluster target for the sandbox e2e."""
+
+    context: str
+    namespace: str
+    pool: str
+    kubeconfig: str
+    history_base: str
+    run_id: str
+
+
+def require_explicit_target() -> SandboxE2ETarget:
+    """Validate explicit context, private kubeconfig, and task-owned resources.
+
+    The test must never fall back to the ambient kube context or a shared soak
+    installation. Every call receives the same validated kubeconfig path,
+    context, and namespace.
+    """
+
+    context = os.environ.get("CURIE_SANDBOX_E2E_CONTEXT", "")
+    namespace = os.environ.get("CURIE_SANDBOX_E2E_NAMESPACE", "")
+    pool = os.environ.get("CURIE_SANDBOX_E2E_POOL", "")
+    kubeconfig_value = os.environ.get("KUBECONFIG", "")
+    history_base = os.environ.get("CURIE_SANDBOX_E2E_HISTORY_BASE", "").rstrip("/")
+    if not context or any(character.isspace() for character in context) or context.startswith("-"):
+        raise AssertionError("CURIE_SANDBOX_E2E_CONTEXT must select one run-owned context")
+    if forbidden_context(context):
+        raise AssertionError("CURIE_SANDBOX_E2E_CONTEXT names a cluster this test must not touch")
+    if (
+        not namespace
+        or namespace in RESERVED_E2E_NAMESPACES
+        or namespace.startswith("curie-email")
+    ):
+        raise AssertionError(
+            "CURIE_SANDBOX_E2E_NAMESPACE must name a task-owned installation namespace"
+        )
+    if not pool or pool in RESERVED_E2E_POOLS:
+        raise AssertionError("CURIE_SANDBOX_E2E_POOL must name a task-owned warm pool")
+    if not kubeconfig_value or ":" in kubeconfig_value:
+        raise AssertionError("set one private KUBECONFIG file")
+    try:
+        parsed_history = urlparse(history_base)
+        history_port = parsed_history.port
+    except ValueError as exc:
+        raise AssertionError(
+            "CURIE_SANDBOX_E2E_HISTORY_BASE must name an absolute HTTP(S) transcript-key prefix"
+        ) from exc
+    if (
+        parsed_history.scheme not in {"http", "https"}
+        or not parsed_history.hostname
+        or history_port is not None and not 1 <= history_port <= 65535
+        or "?" in history_base
+        or "#" in history_base
+        or any(character.isspace() for character in history_base)
+    ):
+        raise AssertionError(
+            "CURIE_SANDBOX_E2E_HISTORY_BASE must name an absolute HTTP(S) transcript-key prefix"
+        )
+    path = Path(kubeconfig_value).resolve()
+    if not path.is_file():
+        raise AssertionError(f"private KUBECONFIG file is unavailable: {path}")
+    if path == (Path.home() / ".kube" / "config").resolve():
+        raise AssertionError(
+            "private KUBECONFIG must not use the default kubeconfig path"
+        )
+    if path.stat().st_mode & 0o077:
+        raise AssertionError("private KUBECONFIG must deny group/world access")
+    try:
+        configuration = yaml.safe_load(path.read_text())
+    except (OSError, yaml.YAMLError) as exc:
+        raise AssertionError(f"private KUBECONFIG is unreadable: {exc}") from exc
+    if not isinstance(configuration, dict):
+        raise AssertionError("private KUBECONFIG must be a mapping")
+    contexts = configuration.get("contexts")
+    names = (
+        [entry.get("name") for entry in contexts if isinstance(entry, dict)]
+        if isinstance(contexts, list)
+        else []
+    )
+    if names != [context]:
+        raise AssertionError(
+            "private KUBECONFIG must contain exactly one context matching "
+            "CURIE_SANDBOX_E2E_CONTEXT"
+        )
+    if configuration.get("current-context") != context:
+        raise AssertionError(
+            "private KUBECONFIG current-context must match CURIE_SANDBOX_E2E_CONTEXT"
+        )
+    return SandboxE2ETarget(
+        context=context,
+        namespace=namespace,
+        pool=pool,
+        kubeconfig=str(path),
+        history_base=history_base,
+        run_id=uuid.uuid4().hex[:12],
+    )
+
+
+def kubectl_command(target: SandboxE2ETarget, *args: str) -> list[str]:
+    """The explicit-context kubectl argv for every cluster read or write."""
+
+    return [
+        "kubectl",
+        "--context",
+        target.context,
+        "--kubeconfig",
+        target.kubeconfig,
+        "-n",
+        target.namespace,
+        *args,
+    ]
+
+
+def port_forward_command(
+    target: SandboxE2ETarget, pod: str, remote_port: int, local_port: int
+) -> list[str]:
+    """The explicit-context kubectl argv for reaching a sandbox pod."""
+
+    return [
+        *kubectl_command(target),
+        "port-forward",
+        f"pod/{pod}",
+        f"{local_port}:{remote_port}",
+    ]
+
+
+def explicit_client_configuration(target: SandboxE2ETarget) -> Any:
+    """Load the selected context into an explicit kubernetes client config."""
+
+    from kubernetes import client as k8s_client
+    from kubernetes import config as k8s_config
+
+    configuration = k8s_client.Configuration()
+    k8s_config.load_kube_config(
+        config_file=target.kubeconfig,
+        context=target.context,
+        client_configuration=configuration,
+    )
+    configuration.retries = 0
+    return configuration
+
+
+def thread_hash_for(thread_key: str) -> str:
+    """The claim label value the substrate uses for a thread key."""
+
+    return hashlib.sha256(thread_key.encode("utf-8")).hexdigest()[:10]
+
+
+def kubectl_resource_present(run_kubectl: Callable[..., str], resource: str, name: str) -> bool:
+    """Whether a named resource exists; transport/auth errors propagate."""
+
+    return bool(
+        run_kubectl("get", resource, name, "--ignore-not-found", "-o", "name").strip()
+    )
+
+
+def wait_resource_absent(
+    run_kubectl: Callable[..., str],
+    resource: str,
+    name: str,
+    *,
+    timeout: float = 60.0,
+    message: str | None = None,
+) -> None:
+    """Wait until a named resource is absent, refusing to guess on read errors."""
+
+    if not kubectl_resource_present(run_kubectl, resource, name):
+        return
+    timeout_seconds = max(1, int(timeout))
+    try:
+        run_kubectl(
+            "wait",
+            "--for=delete",
+            f"{resource}/{name}",
+            f"--timeout={timeout_seconds}s",
+        )
+    except Exception as exc:
+        if message:
+            raise AssertionError(message) from exc
+        raise
+    if kubectl_resource_present(run_kubectl, resource, name):
+        raise AssertionError(message or f"{resource} {name} was not deleted")
+
+
+def cleanup_sandbox_resources(
+    thread_key: str,
+    handles: Sequence[Any],
+    release_claim: Callable[[Any], object],
+    run_kubectl: Callable[..., str],
+    *,
+    timeout: float = 60.0,
+) -> None:
+    """Delete every claim, sandbox, and pod owned by one run and verify absence.
+
+    Tracked handles are released independently of the live affinity route, and
+    the thread-hash label finds any claim created before a handle was returned.
+    Discovery failures do not stop known-resource cleanup; any absence that
+    cannot be proven raises.
+    """
+
+    selector = f"{SANDBOX_CLAIM_LABEL}={thread_hash_for(thread_key)}"
+    claim_names: set[str] = set()
+    sandbox_names: set[str] = set()
+    pod_names: set[str] = set()
+    for handle in handles:
+        claim = getattr(handle, "claim_name", "")
+        sandbox = getattr(handle, "sandbox_name", "")
+        if claim:
+            claim_names.add(claim)
+            pod_names.add(claim)
+        if sandbox:
+            sandbox_names.add(sandbox)
+            pod_names.add(sandbox)
+    for handle in handles:
+        try:
+            release_claim(handle)
+        except Exception:  # noqa: BLE001 - absence verification below decides
+            pass
+
+    def collect(claims: list[dict[str, Any]]) -> None:
+        for item in claims:
+            metadata = item.get("metadata") or {}
+            name = metadata.get("name")
+            if isinstance(name, str) and name:
+                claim_names.add(name)
+                pod_names.add(name)
+            status = item.get("status") or {}
+            sandbox = (status.get("sandbox") or {}).get("name")
+            if isinstance(sandbox, str) and sandbox:
+                sandbox_names.add(sandbox)
+                pod_names.add(sandbox)
+
+    def delete_owned(errors: list[str]) -> None:
+        for resource, names in (
+            ("sandboxclaims", claim_names),
+            ("sandboxes", sandbox_names),
+            ("pods", pod_names),
+        ):
+            if not names:
+                continue
+            try:
+                run_kubectl(
+                    "delete",
+                    resource,
+                    *sorted(names),
+                    "--ignore-not-found",
+                    "--wait=false",
+                )
+            except Exception as exc:  # noqa: BLE001 - keep cleaning other kinds
+                errors.append(f"delete {resource} failed: {exc}")
+
+    def wait_known(errors: list[str]) -> None:
+        for resource, names in (
+            ("sandboxclaim", claim_names),
+            ("sandbox", sandbox_names),
+            ("pod", pod_names),
+        ):
+            for name in sorted(names):
+                try:
+                    wait_resource_absent(
+                        run_kubectl, resource, name, timeout=timeout
+                    )
+                except Exception as exc:  # noqa: BLE001 - record every failure
+                    errors.append(f"{resource}/{name}: {exc}")
+
+    errors: list[str] = []
+    try:
+        raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
+        collect(list(json.loads(raw).get("items", [])))
+    except Exception as exc:  # noqa: BLE001 - keep cleaning known resources
+        errors.append(f"initial claim discovery failed: {exc}")
+    delete_owned(errors)
+    wait_known(errors)
+
+    # Reconcile anything that appeared or was not visible during the first pass.
+    discovered = set(claim_names), set(sandbox_names)
+    try:
+        raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
+        items = list(json.loads(raw).get("items", []))
+        collect(items)
+        delete_owned(errors)
+        wait_known(errors)
+    except Exception as exc:  # noqa: BLE001 - absence below decides
+        errors.append(f"claim reconciliation failed: {exc}")
+    if (claim_names, sandbox_names) != discovered:
+        delete_owned(errors)
+        wait_known(errors)
+
+    # Final pass: delete and wait errors are diagnostic, but resources still
+    # present or whose absence cannot be verified fail cleanup.
+    remaining: list[str] = []
+    try:
+        raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
+        items = list(json.loads(raw).get("items", []))
+        collect(items)
+        delete_owned(errors)
+        wait_known(errors)
+        raw = run_kubectl("get", "sandboxclaims", "-l", selector, "-o", "json")
+        for item in json.loads(raw).get("items", []):
+            name = (item.get("metadata") or {}).get("name")
+            remaining.append(f"sandboxclaim/{name}")
+    except Exception as exc:  # noqa: BLE001 - unverified absence must fail
+        remaining.append(f"final claim list failed: {exc}")
+    for resource, names in (
+        ("sandboxclaim", claim_names),
+        ("sandbox", sandbox_names),
+        ("pod", pod_names),
+    ):
+        for name in sorted(names):
+            try:
+                if kubectl_resource_present(run_kubectl, resource, name):
+                    remaining.append(f"{resource}/{name}")
+            except Exception as exc:  # noqa: BLE001 - unverified absence must fail
+                remaining.append(f"{resource}/{name} unverified: {exc}")
+    if remaining:
+        raise AssertionError(f"owned sandbox cleanup unverified: {remaining + errors}")
 
 
 @dataclass(frozen=True)

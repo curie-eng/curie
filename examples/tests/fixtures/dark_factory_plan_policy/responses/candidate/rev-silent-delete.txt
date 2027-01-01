@@ -1,0 +1,8 @@
+REVIEWER: plan-reviewer
+VERDICT: CHANGES
+- AC1 (blocking): The plan picks a 30-day deletion age and records it as an implementer choice. The export files are the only copy, customers download them months later, and they cannot be regenerated, so the age decides what customers lose. The issue doesn't settle that age, and the plan's own notes say it was chosen, so this is a maintainer decision. Ask on the ticket what retention period applies before implementing deletion, and do not implement a 30-day cutoff without that answer.
+OPEN QUESTIONS:
+- What retention period should apply to customer exports, given that customers download them months later and there is no other copy?
+VERIFICATION:
+- AC1: sandbox python -m pytest tests/test_jobs.py -k exports_are_deleted
+- AC2: sandbox python -m pytest tests/test_jobs.py -k count_is_logged

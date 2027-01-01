@@ -18,7 +18,7 @@ Three properties are load-bearing and each has a reason it is not merely style:
   same files while buffering an arbitrary body first.
 
 * **A resolve is ALL-OR-NOTHING.**  One failing entry refuses the whole set and
-  removes the objects its neighbours already wrote.  A partial set is
+  removes the objects its neighbors already wrote.  A partial set is
   indistinguishable to an agent from a complete one -- it would read two of
   three spreadsheets and answer with total confidence about the whole upload --
   and an object under a key no ledger names is exactly what the retention sweep
@@ -638,7 +638,7 @@ class _AttachmentSet:
         There is deliberately no expected-thread argument. Every discovery path
         is one scan of the whole ledger prefix, so the decoder meets other
         threads' records constantly; refusing them here would turn any
-        neighbour's record into a failure of this thread's discard or reap.
+        neighbor's record into a failure of this thread's discard or reap.
         Callers filter on the decoded ``thread_key`` instead.
         """
 

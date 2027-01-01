@@ -2614,3 +2614,298 @@ def test_a_running_linear_issue_the_key_cannot_see_is_not_cancelled(
     intake.linear.archive(issue)
     intake.poll()
     assert _linear_items(issue)[0]["cancelled_at"] is not None
+
+
+# --- normalized tracker selections (ADR 0312, #6380) -----------------------------------
+
+
+def _occurrences(issue: jira_fake.JiraIssue) -> list[dict[str, Any]]:
+    return _rows(
+        "SELECT * FROM curie.signal_occurrences "
+        "WHERE signal_key = 'tracker.issue_selected' AND source_system_kind = 'jira_cloud' "
+        "AND source_host = :host AND resource_native_id = :scope AND subject_native_id = :id "
+        "ORDER BY created_at, id",
+        {
+            "host": jira_fake.SITE_HOST,
+            "scope": jira_fake.CLOUD_ID,
+            "id": str(issue.id),
+        },
+    )
+
+
+def test_a_jira_label_admission_records_one_idempotent_selection_occurrence(
+    intake: Intake,
+) -> None:
+    from curie_api.signal_occurrences import tracker_issue_logical_work_key
+
+    intake.agent()
+    issue = _issue(intake)
+    event = intake.jira.add_label(issue.id, LABEL, intake.starter)
+
+    intake.poll()
+
+    [item] = _work_items(issue)
+    [occurrence] = _occurrences(issue)
+    assert occurrence["provider_event_id"] == event
+    assert occurrence["sub_result_key"] == ""
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "selected"
+    assert occurrence["logical_work_key"] == tracker_issue_logical_work_key(
+        kind="jira_cloud",
+        host=jira_fake.SITE_HOST,
+        scope_id=jira_fake.CLOUD_ID,
+        issue_id=str(issue.id),
+    )
+    assert occurrence["envelope"]["label"] == LABEL
+    assert occurrence["connection_provenance"]["tracker_kind"] == "jira_cloud"
+    assert "Parsing a three-field line" not in str(occurrence)
+
+    intake.poll()
+    intake.sweep()
+
+    assert [row["id"] for row in _work_items(issue)] == [item["id"]]
+    assert [row["id"] for row in _occurrences(issue)] == [occurrence["id"]]
+
+    # A content edit that is not a label-add event keeps the same occurrence.
+    intake.jira.advance(5)
+    intake.jira.edit_summary(
+        issue.id, "Widget parser drops the last field (edited)", intake.outsider
+    )
+    intake.sweep()
+    assert [row["id"] for row in _occurrences(issue)] == [occurrence["id"]]
+    assert len(_work_items(issue)) == 1
+
+    # A later remove/re-add has a new canonical label event identity.
+    intake.jira.advance(5)
+    intake.jira.remove_label(issue.id, LABEL, intake.starter)
+    intake.poll()
+    assert _work_items(issue)[0]["cancelled_at"] is not None
+    intake.jira.advance(5)
+    relabel = intake.jira.add_label(issue.id, LABEL, intake.starter)
+    intake.poll()
+    occurrences = _occurrences(issue)
+    assert {row["provider_event_id"] for row in occurrences} == {event, relabel}
+    assert len(occurrences) == 2
+    assert len(_work_items(issue)) == 1
+
+
+def test_an_authorized_jira_creation_with_label_records_one_selection_occurrence(
+    intake: Intake,
+) -> None:
+    from curie_api.signal_occurrences import tracker_issue_logical_work_key
+
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created with the factory label",
+        "No label-add changelog event exists.",
+        creator=intake.starter,
+        labels=[LABEL],
+    )
+    event = f"creation:{created.id}:{created.created_ms}"
+
+    intake.poll()
+
+    [item] = _work_items(created)
+    occurrences = _occurrences(created)
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == event
+    assert occurrence["sub_result_key"] == ""
+    assert occurrence["schema_version"] == "1"
+    assert occurrence["state"] == "selected"
+    assert occurrence["logical_work_key"] == tracker_issue_logical_work_key(
+        kind="jira_cloud",
+        host=jira_fake.SITE_HOST,
+        scope_id=jira_fake.CLOUD_ID,
+        issue_id=str(created.id),
+    )
+    assert occurrence["envelope"]["label"] == LABEL
+    assert occurrence["envelope"]["actor"]["id"] == STARTER_ID
+    assert occurrence["envelope"]["occurred_at"] is not None
+    assert "No label-add changelog event exists" not in str(occurrence)
+    assert item["trigger_label"] == LABEL
+
+    # A separate, later genuine label add records its canonical history id.
+    added = _issue(intake)
+    history = intake.jira.add_label(added.id, LABEL, intake.starter)
+    intake.poll()
+    [added_occurrence] = _occurrences(added)
+    assert added_occurrence["provider_event_id"] == history
+
+
+def test_an_unauthorized_jira_creation_with_label_records_nothing(
+    intake: Intake,
+) -> None:
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created by an account without start authority",
+        "No label-add changelog event exists.",
+        creator=intake.outsider,
+        labels=[LABEL],
+    )
+
+    intake.poll()
+
+    assert _work_items(created) == []
+    assert _occurrences(created) == []
+
+
+def test_a_jira_creation_with_label_redelivery_keeps_one_occurrence(
+    intake: Intake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from curie_api import factory_tracker_intake
+
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created with the factory label",
+        "No label-add changelog event exists.",
+        creator=intake.starter,
+        labels=[LABEL],
+    )
+    event = f"creation:{created.id}:{created.created_ms}"
+    intake.poll()
+    [item] = _work_items(created)
+    occurrences = _occurrences(created)
+    assert len(occurrences) == 1
+    [occurrence] = occurrences
+    assert occurrence["provider_event_id"] == event
+
+    redelivered: list[str] = []
+    original = factory_tracker_intake.record_tracker_selection
+
+    async def spy(session: Any, **kwargs: Any) -> bool:
+        redelivered.append(str(kwargs["provider_event_id"]))
+        return await original(session, **kwargs)
+
+    monkeypatch.setattr(factory_tracker_intake, "record_tracker_selection", spy)
+
+    # The sweep re-observes the creation notice without a cursor; the same
+    # stable creation identity deduplicates the occurrence and WorkItem.
+    intake.sweep()
+
+    assert redelivered == [event]
+    assert [row["id"] for row in _occurrences(created)] == [occurrence["id"]]
+    assert [row["id"] for row in _work_items(created)] == [item["id"]]
+
+
+def test_a_jira_creation_then_remove_and_readd_records_a_separate_occurrence(
+    intake: Intake,
+) -> None:
+    intake.agent()
+    created = intake.jira.seed_issue(
+        "Created with the factory label",
+        "No label-add changelog event exists.",
+        creator=intake.starter,
+        labels=[LABEL],
+    )
+    creation_event = f"creation:{created.id}:{created.created_ms}"
+    intake.poll()
+    [original_item] = _work_items(created)
+    creation_occurrences = _occurrences(created)
+    assert len(creation_occurrences) == 1
+    [creation_occurrence] = creation_occurrences
+    assert creation_occurrence["provider_event_id"] == creation_event
+
+    intake.jira.advance(5)
+    intake.jira.remove_label(created.id, LABEL, intake.starter)
+    intake.poll()
+    assert _work_items(created)[0]["cancelled_at"] is not None
+
+    intake.jira.advance(5)
+    relabel = intake.jira.add_label(created.id, LABEL, intake.starter)
+    intake.poll()
+
+    occurrences = _occurrences(created)
+    assert {row["provider_event_id"] for row in occurrences} == {creation_event, relabel}
+    assert len(occurrences) == 2
+    assert {row["logical_work_key"] for row in occurrences} == {
+        creation_occurrence["logical_work_key"]
+    }
+    [item] = _work_items(created)
+    assert item["id"] == original_item["id"]
+
+
+def test_authorized_jira_event_without_a_display_key_still_commits_the_occurrence(
+    make_intake: Callable[[dict[str, Any]], Intake],
+) -> None:
+    intake = make_intake(_document())
+    intake.agent()
+    issue = _issue(intake)
+    issue.key = ""
+    event = intake.jira.add_label(issue.id, LABEL, intake.starter)
+
+    intake.poll()
+
+    [occurrence] = _occurrences(issue)
+    assert occurrence["provider_event_id"] == event
+    assert occurrence["evidence_links"] == []
+    # The legacy admission path cannot build its issue link, but the verified
+    # occurrence stays committed while that downstream refusal rolls back.
+    assert _work_items(issue) == []
+
+
+def test_linear_admission_writes_no_normalized_tracker_occurrence(
+    linear_intake: LinearIntake,
+) -> None:
+    intake = linear_intake
+    intake.agent()
+    issue = _linear_issue(intake)
+    intake.linear.add_label(issue, LABEL, intake.starter)
+    intake.poll()
+
+    assert len(_linear_items(issue)) == 1
+    assert (
+        _rows(
+            "SELECT id FROM curie.signal_occurrences WHERE source_system_kind = 'linear'"
+        )
+        == []
+    )
+
+
+@pytest.fixture
+def gitlab_install_fixture(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> Iterator[Any]:
+    from forge_fakes import gitlab_lifecycle
+
+    yield from gitlab_lifecycle.gitlab_install(monkeypatch, tmp_path)
+
+
+def test_a_gitlab_label_admission_persists_one_production_occurrence(
+    gitlab_install_fixture: Any,
+) -> None:
+    from curie_api.signal_occurrences import tracker_issue_logical_work_key
+    from forge_fakes import gitlab_lifecycle
+
+    install = gitlab_install_fixture
+    iid = gitlab_lifecycle.admit(install)
+    backend = install.backend
+
+    def rows() -> list[dict[str, Any]]:
+        return _rows(
+            "SELECT * FROM curie.signal_occurrences "
+            "WHERE signal_key = 'tracker.issue_selected' "
+            "AND source_system_kind = 'gitlab' AND source_host = :host "
+            "AND resource_native_id = :scope AND subject_native_id = :iid",
+            {
+                "host": backend.host,
+                "scope": str(backend.project_id),
+                "iid": str(iid),
+            },
+        )
+
+    [occurrence] = rows()
+    assert occurrence["provider_event_id"].startswith("label:")
+    assert occurrence["sub_result_key"] == ""
+    assert occurrence["logical_work_key"] == tracker_issue_logical_work_key(
+        kind="gitlab",
+        host=backend.host,
+        scope_id=str(backend.project_id),
+        issue_id=str(iid),
+    )
+    [link] = occurrence["evidence_links"]
+    assert link.endswith(f"/{backend.project_path}/-/issues/{iid}")
+
+    gitlab_lifecycle.reconcile()
+    assert [row["id"] for row in rows()] == [occurrence["id"]]
+    assert len(gitlab_lifecycle.work_items(iid)) == 1
