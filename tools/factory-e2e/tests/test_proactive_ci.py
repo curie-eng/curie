@@ -5,9 +5,11 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -1505,3 +1507,366 @@ def test_scheduled_repair_checks_name_the_missing_actions_write_permission():
     granted["actions"] = "write"
     with pytest.raises(Unverified, match="fixture_app_ci_permission_missing"):
         live._checks(candidate, {}, None)
+
+
+class _EnrollmentCandidate:
+    """A candidate whose API records enrollment writes instead of calling a server."""
+
+    def __init__(self, bundle_dir: Path) -> None:
+        from types import SimpleNamespace
+
+        self.config = SimpleNamespace(bundle_dir=bundle_dir)
+        self.evidence = {"agent_id": "agent"}
+        self.api_key = "key"
+        self.calls: list[tuple[str, str, object]] = []
+        self.enrollments: dict[int, dict] = {}
+
+    def api(self, method, path, *, headers, body=None):
+        assert headers == {"X-API-Key": "key"}
+        self.calls.append((method, path, body))
+        if method == "POST":
+            assert path == "/agents/agent/factory-autonomy/workflows"
+            row = {
+                "workflow_id": body["workflow_id"],
+                "effective": {"level": 3, "source": "override"},
+            }
+            self.enrollments[body["workflow_id"]] = row
+            return 201, {}
+        assert path == "/agents/agent/factory-autonomy"
+        return 200, {"workflows": list(self.enrollments.values())}
+
+
+def _declared_bundle(tmp_path: Path) -> Path:
+    from proactive_ci_bundle import DECLARATION
+
+    bundle = tmp_path / "declared-bundle"
+    checks = bundle / "verification" / "checks.json"
+    checks.parent.mkdir(parents=True)
+    checks.write_text(json.dumps(DECLARATION))
+    return bundle
+
+
+def test_enrollment_declaration_missing_refuses_before_enrollment(tmp_path):
+    from proactive_ci_live import _enroll
+
+    bundle = tmp_path / "no-declaration"
+    bundle.mkdir()
+    candidate = _EnrollmentCandidate(bundle)
+    with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+        _enroll(candidate, FixtureTarget(**TARGET))
+    assert candidate.calls == []
+    assert candidate.enrollments == {}
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "directory",
+        "malformed-json",
+        "invalid-declaration",
+        "empty-checks",
+        "omitted-checks",
+        "deeply-nested",
+        "permission-metadata",
+        "permission-open",
+    ],
+)
+def test_enrollment_declaration_unreadable_refuses_before_enrollment(
+    tmp_path, monkeypatch, damage
+):
+    from proactive_ci_bundle import DECLARATION
+    from proactive_ci_live import _enroll
+
+    bundle = tmp_path / damage
+    checks = bundle / "verification" / "checks.json"
+    if damage == "directory":
+        checks.mkdir(parents=True)
+    else:
+        checks.parent.mkdir(parents=True)
+        if damage == "malformed-json":
+            checks.write_text("{not json")
+        elif damage == "invalid-declaration":
+            checks.write_text('{"checks": [{}]}')
+        elif damage == "empty-checks":
+            checks.write_text('{"checks": []}')
+        elif damage == "omitted-checks":
+            checks.write_text('{"lockfile_installs": true}')
+        elif damage == "deeply-nested":
+            checks.write_text("[" * 10000 + "]" * 10000)
+        else:
+            checks.write_text(json.dumps(DECLARATION))
+        if damage == "permission-metadata":
+            real_exists = Path.exists
+
+            def denied_exists(self, _checks=checks, _real=real_exists):
+                if self == _checks:
+                    raise PermissionError("metadata denied")
+                return _real(self)
+
+            monkeypatch.setattr(Path, "exists", denied_exists)
+        elif damage == "permission-open":
+            real_open = Path.open
+
+            def denied_open(self, *args, _checks=checks, _real=real_open, **kwargs):
+                if self == _checks:
+                    raise PermissionError("open denied")
+                return _real(self, *args, **kwargs)
+
+            monkeypatch.setattr(Path, "open", denied_open)
+    candidate = _EnrollmentCandidate(bundle)
+    with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+        _enroll(candidate, FixtureTarget(**TARGET))
+    assert candidate.calls == []
+    assert candidate.enrollments == {}
+
+
+@pytest.mark.parametrize("case", ["missing", "unreadable"])
+def test_scheduled_install_declaration_unreadable_refuses_before_deployment(
+    tmp_path, monkeypatch, case
+):
+    from dataclasses import dataclass
+
+    import proactive_ci_live as live
+
+    @dataclass
+    class Config:
+        model: str = "fixture-model"
+        model_base_url: str | None = None
+        model_api_key: str | None = None
+        bundle_dir: Path = ROOT / "examples" / "dark-factory"
+
+    class Candidate:
+        def __init__(self) -> None:
+            self.config = Config()
+            self.workdir = tmp_path
+            self.calls: list[str] = []
+
+        def default_branch_head(self) -> str:
+            return TARGET["head_sha"]
+
+        def install(self, **kwargs) -> None:
+            self.calls.append("install")
+
+        def port_forward(self) -> None:
+            self.calls.append("port_forward")
+
+        def bind_agent(self, **kwargs) -> None:
+            self.calls.append("bind_agent")
+
+    candidate = Candidate()
+    monkeypatch.setattr(live, "_relay_pod", lambda *args: "192.0.2.1")
+    monkeypatch.setattr(live, "_enroll", lambda *args: candidate.calls.append("enroll"))
+    config: dict = {}
+    if case == "missing":
+        config["verification_declaration"] = False
+    else:
+        bundle = tmp_path / "unreadable-bundle"
+        (bundle / "verification" / "checks.json").mkdir(parents=True)
+        monkeypatch.setattr(live, "verified_bundle", lambda *args: bundle)
+    with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+        live._install_scheduled(candidate, config, FixtureTarget(**TARGET), None, False)
+    assert candidate.calls == []
+
+
+def test_enrollment_declared_enrolls_and_missing_is_refused(tmp_path):
+    from proactive_ci_live import _enroll
+
+    target = FixtureTarget(**TARGET)
+    absent = tmp_path / "absent"
+    absent.mkdir()
+    refused = _EnrollmentCandidate(absent)
+    with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+        _enroll(refused, target)
+    assert refused.calls == []
+    assert refused.enrollments == {}
+
+    candidate = _EnrollmentCandidate(_declared_bundle(tmp_path))
+    row = _enroll(candidate, target)
+    assert row == {
+        "workflow_id": target.wrapper_workflow_id,
+        "effective": {"level": 3, "source": "override"},
+    }
+    assert candidate.enrollments[target.wrapper_workflow_id] == row
+    method, path, body = candidate.calls[0]
+    assert (method, path) == ("POST", "/agents/agent/factory-autonomy/workflows")
+    assert body["workflow_id"] == target.wrapper_workflow_id
+    assert body["repository"]["project_id"] == str(target.repository_id)
+    assert [call[:2] for call in candidate.calls] == [
+        ("POST", "/agents/agent/factory-autonomy/workflows"),
+        ("GET", "/agents/agent/factory-autonomy"),
+    ]
+
+
+@contextmanager
+def _isolated_enrollment_api():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    calls: list[tuple[str, str, object]] = []
+    records: list[dict] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            return
+
+        def _reply(self, status: int, body: dict) -> None:
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length)) if length else None
+            calls.append(("POST", self.path, body))
+            if self.path != "/agents/agent/factory-autonomy/workflows":
+                self._reply(404, {})
+                return
+            assert self.headers.get("X-API-Key") == "key"
+            row = {"workflow_id": body["workflow_id"], "effective": {"level": 3}}
+            records.append(row)
+            self._reply(201, {})
+
+        def do_GET(self):
+            calls.append(("GET", self.path, None))
+            if self.path == "/agents/agent/factory-autonomy":
+                self._reply(200, {"workflows": records})
+                return
+            self._reply(404, {})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", calls, records
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def _enrollment_preflight(tmp_path: Path, url: str, bundle_dir: Path):
+    from dataclasses import dataclass
+
+    import factory_e2e as fe
+
+    @dataclass
+    class Config:
+        kube_context: str
+        bundle_dir: Path
+        model_api_key: str | None = None
+
+    candidate = fe.Preflight(
+        Config("test", bundle_dir),
+        repo_root=ROOT,
+        candidate="c" * 40,
+        namespace="test-enrollment",
+        evidence_path=tmp_path / "evidence.json",
+        admission_timeout=1,
+    )
+    candidate.api_url = url
+    candidate.api_key = "key"
+    candidate.evidence["agent_id"] = "agent"
+    return candidate
+
+
+def test_enrollment_refusal_and_readback_against_an_isolated_api(tmp_path):
+    import proactive_ci_live as live
+
+    target = FixtureTarget(**TARGET)
+    with _isolated_enrollment_api() as (url, calls, records):
+        missing_bundle = tmp_path / "missing-bundle"
+        missing_bundle.mkdir()
+        missing = _enrollment_preflight(tmp_path, url, missing_bundle)
+        try:
+            with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+                live._enroll(missing, target)
+            assert calls == [] and records == []
+        finally:
+            shutil.rmtree(missing.workdir, ignore_errors=True)
+
+        valid = _enrollment_preflight(tmp_path, url, _declared_bundle(tmp_path))
+        try:
+            row = live._enroll(valid, target)
+            assert row == {"workflow_id": target.wrapper_workflow_id, "effective": {"level": 3}}
+            assert records == [row]
+            assert [call[0] for call in calls] == ["POST", "GET"]
+        finally:
+            shutil.rmtree(valid.workdir, ignore_errors=True)
+
+
+class _StopAfterEnrollment(Exception):
+    pass
+
+
+@pytest.mark.parametrize("caller", ["substituted_admission", "exclusions"])
+def test_enrollment_callers_select_declared_bundle_against_isolated_api(
+    tmp_path, monkeypatch, caller
+):
+    import proactive_ci_live as live
+
+    target = FixtureTarget(**TARGET)
+    real_enroll = live._enroll
+    with _isolated_enrollment_api() as (url, calls, records):
+
+        def run_candidate(_config, _target, _sha, _evidence, run):
+            candidate = _enrollment_preflight(
+                tmp_path, url, ROOT / "examples" / "dark-factory"
+            )
+            candidate.install = lambda **kwargs: None
+            candidate.port_forward = lambda: None
+            candidate.bind_agent = lambda **kwargs: None
+            try:
+                return run(candidate)
+            finally:
+                shutil.rmtree(candidate.workdir, ignore_errors=True)
+
+        def stop_workers(*_args):
+            raise _StopAfterEnrollment
+
+        monkeypatch.setattr(live, "_fixture_owned", lambda *_args: None)
+        monkeypatch.setattr(live, "_run_candidate", run_candidate)
+        monkeypatch.setattr(live, "_workers", stop_workers)
+
+        for enabled in (False, True):
+            calls.clear()
+            records.clear()
+            seen: list[dict] = []
+
+            def captured(candidate, target, _seen=seen):
+                row = real_enroll(candidate, target)
+                _seen.append(row)
+                return row
+
+            monkeypatch.setattr(live, "_enroll", captured)
+            config: dict = {}
+            if caller == "exclusions":
+                config["exclusion_runs"] = {
+                    "wrong_branch": 1,
+                    "failed_before_tests": 2,
+                    "already_fixed": 3,
+                    "cron_not_selected": 4,
+                }
+            if not enabled:
+                config["verification_declaration"] = False
+
+            def invoke(config=config):
+                if caller == "substituted_admission":
+                    return live.live_substituted_admission(config, target, "c" * 40, tmp_path)
+                return live.live_scheduled_exclusions(config, target, "c" * 40, tmp_path)
+
+            if enabled:
+                with pytest.raises(_StopAfterEnrollment):
+                    invoke()
+                assert seen == [
+                    {"workflow_id": target.wrapper_workflow_id, "effective": {"level": 3}}
+                ]
+                assert records == seen
+                assert [call[0] for call in calls] == ["POST", "GET"]
+            else:
+                with pytest.raises(Unverified, match="^verification_declaration_missing$"):
+                    invoke()
+                assert seen == []
+                assert calls == [] and records == []

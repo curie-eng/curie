@@ -1,0 +1,165 @@
+{
+  "interpretation": "A bundle verification/checks.json is accepted when the runner's bundle declaration parser loads it without error; the harness enrollment reader must agree on every case and additionally requires at least one parsed check (enrollable).",
+  "cases": [
+    {
+      "id": "declared",
+      "valid": true,
+      "declaration": {
+        "lockfile_installs": true,
+        "checks": [
+          {
+            "id": "vitest",
+            "paths": ["**/*.js", "**/*.md", "package.json", "package-lock.json"],
+            "command": ["npm", "test"],
+            "install": ["npm", "ci", "--no-audit", "--no-fund"]
+          }
+        ]
+      }
+    },
+    {
+      "id": "empty-checks",
+      "valid": true,
+      "enrollable": false,
+      "declaration": {"lockfile_installs": true, "checks": []}
+    },
+    {
+      "id": "checks-default-empty",
+      "valid": true,
+      "enrollable": false,
+      "declaration": {"lockfile_installs": false}
+    },
+    {
+      "id": "delegated-check",
+      "valid": true,
+      "declaration": {
+        "checks": [
+          {
+            "id": "api",
+            "paths": ["apps/api/**/*.py"],
+            "command": ["uv", "run", "pytest", "apps/api/tests", "-q"],
+            "delegated_to": "Factory database tests (api)"
+          }
+        ]
+      }
+    },
+    {
+      "id": "not-an-object",
+      "valid": false,
+      "declaration": []
+    },
+    {
+      "id": "unknown-top-level-key",
+      "valid": false,
+      "declaration": {"lockfile_installs": true, "checks": [], "extra": true}
+    },
+    {
+      "id": "lockfile-not-boolean",
+      "valid": false,
+      "declaration": {"lockfile_installs": "yes", "checks": []}
+    },
+    {
+      "id": "checks-not-a-list",
+      "valid": false,
+      "declaration": {"checks": {}}
+    },
+    {
+      "id": "too-many-checks",
+      "valid": false,
+      "declaration": {
+        "checks": [
+          {"id": "a", "paths": ["x"], "command": ["true"]},
+          {"id": "b", "paths": ["x"], "command": ["true"]},
+          {"id": "c", "paths": ["x"], "command": ["true"]},
+          {"id": "d", "paths": ["x"], "command": ["true"]},
+          {"id": "e", "paths": ["x"], "command": ["true"]}
+        ]
+      }
+    },
+    {
+      "id": "duplicate-check-ids",
+      "valid": false,
+      "declaration": {
+        "checks": [
+          {"id": "same", "paths": ["x"], "command": ["true"]},
+          {"id": "same", "paths": ["x"], "command": ["true"]}
+        ]
+      }
+    },
+    {
+      "id": "check-not-an-object",
+      "valid": false,
+      "declaration": {"checks": ["x"]}
+    },
+    {
+      "id": "check-missing-command",
+      "valid": false,
+      "declaration": {"checks": [{"id": "a", "paths": ["x"]}]}
+    },
+    {
+      "id": "check-unknown-key",
+      "valid": false,
+      "declaration": {
+        "checks": [{"id": "a", "paths": ["x"], "command": ["true"], "extra": 1}]
+      }
+    },
+    {
+      "id": "bad-check-id",
+      "valid": false,
+      "declaration": {"checks": [{"id": "Bad", "paths": ["x"], "command": ["true"]}]}
+    },
+    {
+      "id": "empty-paths",
+      "valid": false,
+      "declaration": {"checks": [{"id": "a", "paths": [], "command": ["true"]}]}
+    },
+    {
+      "id": "empty-command",
+      "valid": false,
+      "declaration": {"checks": [{"id": "a", "paths": ["x"], "command": []}]}
+    },
+    {
+      "id": "backtick-command",
+      "valid": false,
+      "declaration": {
+        "checks": [{"id": "a", "paths": ["x"], "command": ["echo", "`x`"]}]
+      }
+    },
+    {
+      "id": "bad-install-program",
+      "valid": false,
+      "declaration": {
+        "checks": [
+          {
+            "id": "a",
+            "paths": ["x"],
+            "command": ["true"],
+            "install": ["pip", "install", "pkg"]
+          }
+        ]
+      }
+    },
+    {
+      "id": "unpinned-install",
+      "valid": false,
+      "declaration": {
+        "checks": [
+          {"id": "a", "paths": ["x"], "command": ["true"], "install": ["uv", "sync"]}
+        ]
+      }
+    },
+    {
+      "id": "delegated-to-surrounding-space",
+      "valid": false,
+      "declaration": {
+        "checks": [
+          {
+            "id": "a",
+            "paths": ["x"],
+            "command": ["true"],
+            "delegated_to": " Check "
+          }
+        ]
+      }
+    }
+  ]
+}

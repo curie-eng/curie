@@ -102,6 +102,25 @@ def test_empty_bundle_keeps_repository_checks_and_locked_installs(tmp_path: Path
     assert [check.id for check in declaration.checks] == ["api", "worker"]
 
 
+def test_bundle_declaration_vectors_match_the_harness_reader(tmp_path: Path) -> None:
+    vector = json.loads(
+        (REPOSITORY / "tests/vectors/verification-declaration.json").read_text(encoding="utf-8")
+    )
+    workspace = tmp_path / "workspace"
+    for case in vector["cases"]:
+        plugin = tmp_path / case["id"]
+        checks = plugin / "verification" / "checks.json"
+        checks.parent.mkdir(parents=True)
+        checks.write_text(json.dumps(case["declaration"]), encoding="utf-8")
+        try:
+            declaration = load_verification_declaration(plugin, workspace)
+        except ValueError:
+            assert case["valid"] is False, case["id"]
+        else:
+            assert case["valid"] is True, case["id"]
+            assert declaration.unreadable is None
+
+
 @pytest.mark.parametrize("suite", ["api", "worker"])
 def test_postgres_failure_is_delegatable(suite: str, monkeypatch: pytest.MonkeyPatch) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as closed_port:
