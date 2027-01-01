@@ -16,6 +16,9 @@ highest count seen for each message id. A provider that fills in the opening
 value, one that reports only at the end, and one call reported through several
 messages all count once.
 
+The CLI reports no final count for a subagent's calls. Their output counts only as
+far as the provider fills in the opening value.
+
 **When the run stops.** The ceiling decides whether the run may make another
 model call. The call that crosses it is paid for and completes. The session then
 halts the run as soon as another call shows up, with a classified-failure final.
