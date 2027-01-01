@@ -588,6 +588,64 @@ def test_a_started_request_with_no_usage_is_not_a_complete_zero(priced: Any) -> 
     assert body["cost_complete"] is False
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_turn_that_never_reported_makes_the_cost_a_lower_bound(
+    priced: Any,
+    lost: bool,
+) -> None:
+    """A CI fix is a second turn of one request, so the request has usage either way."""
+
+    client, github, sink, _book = priced
+    request_id = _admit(client, github, sink, 9651)
+    work_item_id = _request(9651)["work_item_id"]
+    _reconcile()
+    epoch = _start_running(client, request_id)
+    # Each post is sent twice: a runner repeats one whose answer was lost.
+    for turn_id, models in (
+        ("open:aaa", []),
+        ("turn-1", STANDARD),
+        ("closed:aaa", []),
+        # This open was slower than its close.
+        ("closed:slow", []),
+        ("open:slow", []),
+        ("open:bbb", []),
+        *([] if lost else [("closed:bbb", [])]),
+    ):
+        for _ in range(2):
+            assert _usage(client, request_id, models, turn_id=turn_id).status_code == 201
+    _finish_failed(client, request_id, epoch, "ci_failed")
+    _reconcile()
+
+    headers = {"X-API-Key": get_settings().api_key}
+    body = client.get(f"/work-items/{work_item_id}/usage", headers=headers).json()
+    assert body["cost_complete"] is not lost
+    assert body["requests_with_partial_usage"] == int(lost)
+    assert body["requests_without_usage"] == 0
+    assert _money(body["estimated_cost_usd"]) == Decimal("2.40")
+    assert {model["model"] for model in body["models"]} == {IMPLEMENTER, REVIEWER}
+    (comment,) = _marked(sink, request_id)
+    (line,) = [line for line in comment["body"].splitlines() if line.startswith("Usage:")]
+    if lost:
+        assert "total at least $2.40" in line
+        assert line.endswith(", usage not reported for part of 1 run")
+    else:
+        assert line == USAGE_LINE
+
+
+def test_a_run_whose_only_turn_was_lost_reported_nothing(priced: Any) -> None:
+    client, github, sink, _book = priced
+    request_id = _admit(client, github, sink, 9652)
+    work_item_id = _request(9652)["work_item_id"]
+    _start_running(client, request_id)
+    assert _usage(client, request_id, [], turn_id="open:ccc").status_code == 201
+
+    headers = {"X-API-Key": get_settings().api_key}
+    body = client.get(f"/work-items/{work_item_id}/usage", headers=headers).json()
+    assert body["models"] == []
+    assert body["cost_complete"] is False
+    assert (body["requests_without_usage"], body["requests_with_partial_usage"]) == (1, 0)
+
+
 def test_a_never_started_request_is_not_counted_as_missing(priced: Any) -> None:
     client, github, sink, _book = priced
     _admit(client, github, sink, 9624)

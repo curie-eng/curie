@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 import pytest
 import redis
+from curie_api import factory_usage
 from curie_api.config import get_settings
 from curie_api.factory_comment_text import marker_for
 from curie_api.factory_notices import (
@@ -646,6 +647,45 @@ def _recovery_run(api: TestClient, agent_id: uuid.UUID, issue: int) -> tuple[Run
     successor = _successor(run.ref.request_id)
     assert successor is not None
     return run, _run(api, successor["id"], run.ref.work_item_id), reservation
+
+
+def test_a_recovery_that_used_no_model_leaves_the_ticket_cost_complete(
+    api: TestClient, auth_headers: dict[str, str]
+) -> None:
+    run, recovery, _reservation = _recovery_run(api, _agent(api, auth_headers), 54790)
+    url = f"/work-items/{run.ref.work_item_id}/usage"
+
+    # The implementation run did use a model, and has not reported it.
+    before = api.get(url, headers=auth_headers).json()
+    assert (before["requests_without_usage"], before["cost_complete"]) == (1, False)
+
+    async def report() -> None:
+        async with api.app.state.sessionmaker() as session:  # type: ignore[attr-defined]
+            body = factory_usage.UsageReport(
+                turn_id="turn-1",
+                models=[
+                    factory_usage.ModelUsageEntry(
+                        model="example-model",
+                        input_tokens=0,
+                        cached_input_tokens=0,
+                        cache_write_tokens=0,
+                        output_tokens=0,
+                    )
+                ],
+            )
+            await factory_usage.record_usage(
+                session,
+                request_id=run.ref.request_id,
+                body=body,
+                price_book=factory_usage._NoPriceBook(),
+            )
+            recovered = await factory_usage.request_usage(session, recovery.ref.request_id)
+            assert (recovered.requests_without_usage, recovered.cost_complete) == (0, True)
+
+    api.portal.call(report)  # type: ignore[union-attr]
+
+    after = api.get(url, headers=auth_headers).json()
+    assert (after["requests_without_usage"], after["cost_complete"]) == (0, True)
 
 
 def test_recovery_route_answers_only_the_exact_candidate_of_a_live_recovery(

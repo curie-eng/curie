@@ -28,7 +28,9 @@ from typing import Any, Protocol, cast
 from uuid import uuid4
 
 import aiohttp
+import anyio
 from claude_agent_sdk import AssistantMessage, ResultMessage
+from curie_internal.turn_correlation import CLOSED_TURN, OPEN_TURN
 
 from .budget import ModelCallUsage
 
@@ -36,6 +38,10 @@ logger = logging.getLogger(__name__)
 
 USAGE_PATH = "/usage"
 _TIMEOUT_SECONDS = 10.0
+# A turn waits at most this long for the API to note that it began, and that it
+# ended with all its usage accepted.
+_BEGIN_SECONDS = 2.0
+_END_SECONDS = 5.0
 
 # ResultMessage.model_usage camelCase key -> wire key.
 _MODEL_USAGE_KEYS = {
@@ -64,6 +70,10 @@ _CONTEXT_WINDOW_SUFFIX = re.compile(r"\[[^\[\]]*\]$")
 
 
 class UsageSink(Protocol):
+    async def begin(self) -> None: ...
+
+    async def end(self) -> None: ...
+
     def observe(self, message: AssistantMessage | ModelCallUsage) -> None: ...
 
     async def report(self, message: ResultMessage, primary_model: str | None) -> None: ...
@@ -292,6 +302,32 @@ class UsageReporter:
         # turn id and roles. record_usage treats a replayed turn as a no-op.
         self._queue: list[tuple[dict[str, Any], str | None, dict[str, dict[str, int]]]] = []
         self._speculative: tuple[str | None, dict[str, dict[str, int]]] | None = None
+        # Turns the API may still hold as open, by the id they were opened with.
+        self._open_turns: list[str] = []
+
+    async def begin(self) -> None:
+        """Tell the API a turn begins, so it knows if its usage never arrives.
+
+        Best effort and bounded: a turn never waits long for a cost line.
+        """
+
+        turn = uuid4().hex
+        self._open_turns.append(turn)
+        with anyio.move_on_after(_BEGIN_SECONDS):
+            await self._post({"turn_id": f"{OPEN_TURN}{turn}", "primary_model": None, "models": []})
+
+    async def end(self) -> None:
+        """Close the begun turns, once every body they queued was accepted.
+
+        Not for a result the turn goes on after: what follows would be missed.
+        """
+
+        with anyio.move_on_after(_END_SECONDS):
+            while self._open_turns and not self._queue:
+                turn_id = f"{CLOSED_TURN}{self._open_turns[0]}"
+                if not await self._post({"turn_id": turn_id, "primary_model": None, "models": []}):
+                    return
+                self._open_turns.pop(0)
 
     def observe(self, message: AssistantMessage | ModelCallUsage) -> None:
         """Accumulate one response's usage under its SDK-given role.
@@ -492,6 +528,7 @@ class UsageReporter:
                 if any(entry[key] for key in _WIRE_KEYS):
                     models.append(entry)
             if not models:
+                await self.end()
                 return
             # Every posted count, whatever its role, reaches model_usage later, in
             # the drained result or a following turn; catch up by model total there.
@@ -528,6 +565,7 @@ class UsageReporter:
             logger.warning("usage report build failure: %s", type(exc).__name__)
             return
         await self._flush()
+        await self.end()
 
     def absorb(self, message: ResultMessage) -> None:
         """Advance the baseline from a result that is not reported.

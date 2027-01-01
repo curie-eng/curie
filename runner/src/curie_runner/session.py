@@ -1121,7 +1121,7 @@ class SessionRunner:
                 ):
                     self._history_durable = self._settled_history_durable()
 
-    async def _report_usage(self, message: ResultMessage) -> None:
+    async def _report_usage(self, message: ResultMessage, *, turn_goes_on: bool = False) -> None:
         """Report turn usage without ever failing the turn or cancelling peers."""
 
         if self._turn_correlation is not None:
@@ -1137,6 +1137,8 @@ class SessionRunner:
             return
         try:
             await self._usage_reporter.report(message, self._primary_model)
+            if not turn_goes_on:
+                await self._usage_reporter.end()
         except Exception as exc:  # noqa: BLE001 - never fail the turn over a cost line
             logger.warning(
                 "usage report failed session=%s error_class=%s",
@@ -1810,6 +1812,11 @@ class SessionRunner:
                             )
                             return
                         await self._refresh_connector_failures()
+                        if self._usage_reporter is not None:
+                            # Before the stops below are read, so one that arrives
+                            # meanwhile still ends the turn without a query.
+                            with contextlib.suppress(Exception):
+                                await self._usage_reporter.begin()
                         if self._timeout_requested:
                             # Timed out during recovery: the same terminal as
                             # the timeout path below, and the model is never
@@ -2332,7 +2339,7 @@ class SessionRunner:
                     # positive total and would hide the later one.
                     held_for_background = True
                     end_invocation(state)
-                    await self._report_usage(message)
+                    await self._report_usage(message, turn_goes_on=True)
                     continue
                 events = translate_message(
                     message, state, self._classifier, gen, activity=self._progress_activity

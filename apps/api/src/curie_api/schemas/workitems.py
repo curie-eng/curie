@@ -304,7 +304,8 @@ class WorkItemUsageOut(BaseModel):
 
     ``cost_complete`` is false when any reported model had no price, and then
     ``estimated_cost_usd`` covers only the priced models. It is also false when
-    ``requests_without_usage`` (started requests with no usage report) is > 0.
+    ``requests_without_usage`` (started requests with no usage report) is > 0, or
+    ``requests_with_partial_usage`` (requests with a turn that is not reported).
     """
 
     work_item_id: uuid.UUID
@@ -312,6 +313,7 @@ class WorkItemUsageOut(BaseModel):
     estimated_cost_usd: Decimal | None
     cost_complete: bool
     requests_without_usage: int = 0
+    requests_with_partial_usage: int = 0
     roles: dict[str, WorkItemUsageRole]
     models: list[WorkItemUsageModel]
     requests: list[WorkItemUsageRequest]
