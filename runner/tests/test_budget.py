@@ -1,10 +1,13 @@
 """Budget accounting and the per-run output-token halt."""
 
+from typing import Any
+
 import anyio
 import pytest
 from aci_protocol import Event, SessionStatus, parse_ndjson
 from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock
 from curie_runner import BudgetTracker, RunTracer, SideEffectClassifier
+from curie_runner.adapter import _SeededSessionStore, build_structured_resume
 from curie_runner.budget import BUDGET_CLASSIFICATION
 from curie_runner.fake import FakeModelSession
 from curie_runner.session import SessionRunner
@@ -108,6 +111,31 @@ def test_a_forked_subagent_repeating_the_implementers_call_adds_nothing() -> Non
     tracker.add_increment({"output_tokens": 90}, "msg_a")
     tracker.add_increment({"output_tokens": 90}, "msg_a", subagent=True)
     assert tracker.used == 90
+
+
+def test_the_mirror_reports_only_calls_the_subagent_made() -> None:
+    """A fork's transcript opens with copies of messages from any earlier turn."""
+
+    def entry(message_id: str, output: int) -> dict[str, Any]:
+        usage = {"output_tokens": output}
+        return {"type": "assistant", "message": {"id": message_id, "model": "m", "usage": usage}}
+
+    empty: Any = build_structured_resume([], curie_session_id="s", cwd=None).session_store
+    main = {**empty._key}
+    fork = {**main, "subpath": "subagents/agent-1"}
+    # A resumed session starts from the entries of the turns before it.
+    store = _SeededSessionStore(main, [entry("msg_resumed", 80)], checkpoint_required=True)
+
+    async def go() -> None:
+        await store.append(main, [entry("msg_earlier", 70)])
+        copies = [entry("msg_resumed", 80), entry("msg_earlier", 70)]
+        await store.append(fork, [*copies, entry("msg_fork", 30)])
+
+    anyio.run(go)
+    assert [(c.message_id, c.usage, c.subagent) for c in store.take_subagent_calls()] == [
+        ("msg_fork", {"output_tokens": 30}, True)
+    ]
+    assert store.take_subagent_calls() == []
 
 
 def _result(text: str | None, *, output: int, subtype: str = "success") -> ResultMessage:

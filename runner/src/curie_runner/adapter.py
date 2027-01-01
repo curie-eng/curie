@@ -231,6 +231,31 @@ def _withhold_arguments(entries: list[Any]) -> list[Any]:
     return entries
 
 
+def _finished_calls(entries: Iterable[Mapping[str, Any]]) -> list[ModelCallUsage]:
+    """The model calls that mirrored transcript entries report usage for.
+
+    One response is written as one entry per content block, each repeating the
+    response id and usage; the budget tracker counts an id once.
+    """
+
+    calls: list[ModelCallUsage] = []
+    for entry in entries:
+        message = entry.get("message") if entry.get("type") == "assistant" else None
+        if not isinstance(message, dict):
+            continue
+        message_id, usage, model = message.get("id"), message.get("usage"), message.get("model")
+        if isinstance(message_id, str) and message_id and isinstance(usage, dict):
+            calls.append(
+                ModelCallUsage(
+                    message_id=message_id,
+                    model=model if isinstance(model, str) else None,
+                    usage=usage,
+                    subagent=True,
+                )
+            )
+    return calls
+
+
 class _StreamedCall:
     """Joins a streamed call's opening usage with the counts its end reports."""
 
@@ -292,10 +317,40 @@ class _SeededSessionStore:
         self._entries = json.loads(json.dumps(entries))
         self._exported_from = len(entries)
         self._checkpoint_required = checkpoint_required
+        self._implementer_message_ids = {
+            call.message_id for call in _finished_calls(self._entries)
+        }
+        self._subagent_calls: list[ModelCallUsage] = []
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        """Mirror the implementer's entries and note what each subagent call used.
+
+        The SDK streams no partial messages for a subagent, and the subagent
+        messages it does forward carry only the opening usage of each call. The
+        CLI writes a transcript entry once the call has ended, with its final
+        usage, so this mirror is where a subagent's real output first shows up.
+        """
+
         if key == self._key:
             self._entries.extend(json.loads(json.dumps(entries)))
+            self._implementer_message_ids.update(
+                call.message_id for call in _finished_calls(entries)
+            )
+            return
+        if key.get("session_id") == self._key["session_id"] and key.get("subpath"):
+            # A forked subagent's transcript starts with copies of the
+            # implementer's messages; those calls are already counted.
+            self._subagent_calls.extend(
+                call
+                for call in _finished_calls(entries)
+                if call.message_id not in self._implementer_message_ids
+            )
+
+    def take_subagent_calls(self) -> list[ModelCallUsage]:
+        """Return the subagent calls noted since the last take, and forget them."""
+
+        calls, self._subagent_calls = self._subagent_calls, []
+        return calls
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
         return (
@@ -1006,9 +1061,13 @@ class ClaudeAgentSession:
     def receive_turn(self) -> AsyncIterator[Any]:
         async def normalized() -> AsyncIterator[Any]:
             response = cast("Any", self._client.receive_response())
+            store = self._options.session_store
             call = _StreamedCall()
             async with contextlib.aclosing(response):
                 async for message in response:
+                    if isinstance(store, _SeededSessionStore):
+                        for finished in store.take_subagent_calls():
+                            yield finished
                     if isinstance(message, StreamEvent):
                         event = message.event
                         if message.parent_tool_use_id is None:
