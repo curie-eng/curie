@@ -100,6 +100,9 @@ type SkillDraft = {
   created?: VersionOut;
 };
 
+// How the last deploy ended, shown only with the draft it belongs to.
+type DeployOutcome = { draftKey: string; label?: string; error?: string; issues?: BundleIssue[] };
+
 const TEAM_SCOPE_BINDING_KINDS = new Set(["github", "gitlab", "jira"]);
 
 // The wired agent-detail surface (FX2 headline). Opens from the Agents list:
@@ -125,15 +128,26 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
   const draftKey = `${agentId}:${state.env}`;
   const [drafts, setDrafts] = useState<Record<string, SkillDraft | undefined>>({});
   const draft = drafts[draftKey];
+  const [lastOutcome, setLastOutcome] = useState<DeployOutcome | null>(null);
+  // The version made from this draft can be live although its deployment reported
+  // an error, when only the answer was lost. Then the draft has done its job.
+  const landed =
+    draft?.created?.id === deployedId && versions.deployments.some((d) => d.status === "active") ? draft?.created : undefined;
+  useEffect(() => {
+    if (!landed) return;
+    setDrafts((prev) => ({ ...prev, [draftKey]: undefined }));
+    setLastOutcome({ draftKey, label: landed.version_label });
+  }, [landed, draftKey]);
   // A draft without edits only bridges the time until the versions list is fresh.
-  const held = draft && (Object.keys(draft.files).length > 0 || draft.created || !versionLabel(draft.baseId));
+  const held = draft && !landed && (Object.keys(draft.files).length > 0 || draft.created || !versionLabel(draft.baseId));
   const baseId = held ? draft.baseId : deployedId;
   const files = useVersionFiles(agentId, baseId);
+  const outcome = lastOutcome?.draftKey === draftKey ? lastOutcome : null;
+  const deployedLabel = outcome?.label;
+  const deployError = outcome?.error;
+  const issues = outcome?.issues ?? [];
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [deploying, setDeploying] = useState(false);
-  const [deployError, setDeployError] = useState<string | null>(null);
-  const [issues, setIssues] = useState<BundleIssue[]>([]);
-  const [deployedLabel, setDeployedLabel] = useState<string | null>(null);
   const [confirmingPromote, setConfirmingPromote] = useState(false);
   const [promoting, setPromoting] = useState(false);
   const [promoteError, setPromoteError] = useState<string | null>(null);
@@ -220,8 +234,6 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
     // Prefer a SKILL.md so the edit/deploy path is front and center, else the
     // first file in the tree.
     setSelectedPath(skillFiles[0]?.path ?? files.files?.[0]?.path ?? null);
-    setDeployError(null);
-    setIssues([]);
     // skillFiles is derived from files.files, so files.files is the real dep.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [files.files]);
@@ -348,10 +360,9 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
 
   const edits = held ? draft.files : {};
   const dirty = Object.keys(edits).length > 0;
-  // Someone else's version took the base's place. The version made from this very
-  // draft is not someone else's: its deployment may have succeeded unanswered.
+  // Another version took the base's place.
   const outdated =
-    !!held && !deploying && (dirty || !!draft.created) && deployedId !== baseId && deployedId !== draft.created?.id &&
+    !!held && !deploying && (dirty || !!draft.created) && deployedId !== baseId &&
     versions.deployments.some((d) => d.status === "active");
 
   const editSkill = (path: string, next: string) => {
@@ -359,17 +370,14 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
     const changed = { ...edits, [path]: next };
     if (next === skillFiles.find((f) => f.path === path)?.content) delete changed[path];
     setDrafts((prev) => ({ ...prev, [draftKey]: { baseId, files: changed } }));
-    setDeployedLabel(null);
-    setDeployError(null);
-    setIssues([]);
+    setLastOutcome(null);
   };
 
   const deploy = async () => {
     if (!agentId || !baseId || deploying || !files.files) return;
     const expectedPrincipal = getExpectedPrincipal();
     setDeploying(true);
-    setDeployError(null);
-    setIssues([]);
+    setLastOutcome(null);
     try {
       let version = held ? draft.created : undefined;
       if (!version) {
@@ -389,13 +397,13 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
       );
       const deployedVersionId = version.id;
       setDrafts((prev) => ({ ...prev, [draftKey]: { baseId: deployedVersionId, files: {} } }));
-      setDeployedLabel(version.version_label);
+      setLastOutcome({ draftKey, label: version.version_label });
       dispatch({ type: "toast", message: `Deployed ${version.version_label}` });
     } catch (e) {
       if (e instanceof BundleValidationError) {
-        setIssues(e.issues);
+        setLastOutcome({ draftKey, issues: e.issues });
       } else {
-        setDeployError(e instanceof ApiError ? e.message : e instanceof Error ? e.message : String(e));
+        setLastOutcome({ draftKey, error: e instanceof Error ? e.message : String(e) });
       }
     } finally {
       setDeploying(false);
@@ -808,7 +816,10 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
                 label="Discard edits and open it"
                 variant="ghost"
                 size="sm"
-                onClick={() => setDrafts((prev) => ({ ...prev, [draftKey]: undefined }))}
+                onClick={() => {
+                  setDrafts((prev) => ({ ...prev, [draftKey]: undefined }));
+                  setLastOutcome(null);
+                }}
               />
             </div>
           ) : null}

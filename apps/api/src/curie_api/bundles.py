@@ -733,17 +733,25 @@ class BundleEditRefused(Exception):
     """An edit names a path the console's skill editor may not change."""
 
 
+# An archive may hold a path more than once; the last one wins when it is unpacked.
+# An edited path is written once, or a small edit could grow with every repeat.
 def _rewrite_zip(data: bytes, replaced: Mapping[str, bytes], out: io.BytesIO) -> None:
     with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
         dst.comment = src.comment
+        written: set[str] = set()
         for old in src.infolist():
+            name = posixpath.normpath(old.filename)
+            if name in written:
+                continue
             new = zipfile.ZipInfo(old.filename, old.date_time)
             new.compress_type = old.compress_type
             new.create_system = old.create_system
             new.external_attr = old.external_attr
             new.internal_attr = old.internal_attr
             new.extra, new.comment = old.extra, old.comment
-            edit = replaced.get(posixpath.normpath(old.filename))
+            edit = replaced.get(name)
+            if edit is not None:
+                written.add(name)
             dst.writestr(new, src.read(old) if edit is None else edit)
 
 
@@ -756,7 +764,14 @@ def _rewrite_tar(
             fileobj=out, mode="w:gz" if gzipped else "w:", pax_headers=src.pax_headers
         ) as dst,
     ):
+        # What the writer put at the front; a later archive wide record changes
+        # src.pax_headers, and goes to each member it applies to instead.
+        shared = dict(src.pax_headers)
+        written: set[str] = set()
         for old in src:
+            name = posixpath.normpath(old.name)
+            if name in written:
+                continue
             new = tarfile.TarInfo(old.name)
             new.type = tarfile.DIRTYPE if old.isdir() else tarfile.REGTYPE
             new.mode, new.mtime, new.size = old.mode, old.mtime, old.size
@@ -768,12 +783,13 @@ def _rewrite_tar(
                 for key, value in old.pax_headers.items()
                 if key != "size"
                 and not key.startswith("GNU.sparse.")
-                and src.pax_headers.get(key) != value
+                and shared.get(key) != value
             }
-            edit = replaced.get(posixpath.normpath(old.name))
+            edit = replaced.get(name)
             if edit is None:
                 dst.addfile(new, src.extractfile(old))
             else:
+                written.add(name)
                 new.size = len(edit)
                 dst.addfile(new, io.BytesIO(edit))
 

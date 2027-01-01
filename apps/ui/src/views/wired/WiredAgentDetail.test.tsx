@@ -256,6 +256,25 @@ describe("Co-worker bundle editor", () => {
     expect(vi.mocked(createDeployment).mock.calls[0][0]).toMatchObject({ version_id: "v3", environment: "dev", expected_version_id: "v2" });
     await userEvent.click(screen.getByRole("button", { name: "prod" }));
     await shows(`${skillOf("v1")} prod edit`);
+    expect(screen.queryByTestId("deploy-success")).toBeNull();
+    expect(screen.getByText("v0.1.0 → prod · unsaved edits")).toBeInTheDocument();
+  });
+
+  it("opens its own version when the deployment took effect but its answer was lost", async () => {
+    vi.mocked(createVersionFromEdits).mockResolvedValue(version("v3", "v0.2.1"));
+    vi.mocked(createDeployment).mockRejectedValueOnce(new Error("network error"));
+    renderPerVersion();
+    await shows(skillOf("v1"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    vi.mocked(listVersions).mockResolvedValue([...VERSIONS, version("v3", "v0.2.1")]);
+    vi.mocked(listDeployments).mockResolvedValue([...DEPLOYMENTS, deployment("v3", "prod", "2026-07-09T00:00:00Z")]);
+    await clickDeploy();
+    await shows(skillOf("v3"));
+    expect(await screen.findByTestId("deploy-success")).toHaveTextContent("Deployed v0.2.1");
+    expect(screen.queryByTestId("deploy-error")).toBeNull();
+    await userEvent.type(screen.getByTestId("skill-editor"), "!");
+    expect(screen.getByTestId("skill-editor")).toHaveValue(`${skillOf("v3")}!`);
+    expect(screen.queryByTestId("draft-outdated")).toBeNull();
   });
 
   it("edits the served version when the target environment runs nothing yet", async () => {

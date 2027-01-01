@@ -15,6 +15,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from curie_api import bundles, deploy
 from curie_api.config import get_settings
 from sqlalchemy import make_url
 
@@ -307,11 +308,13 @@ def test_an_environment_with_no_deployment_is_edited_from_the_served_version(
     made = _edit(client, auth_headers, agent_id, dev, {SKILL_PATH: EDITED}, "prod")
     assert made.status_code == 201, made.text
     new = made.json()["id"]
-    for _ in range(2):  # the repeat is a retry after a lost response
-        resp = _post_deployment(
-            client, auth_headers, agent_id, new, "prod", expected_version_id=dev
-        )
-        assert resp.status_code == 201, resp.text
+    answers = [
+        _post_deployment(client, auth_headers, agent_id, new, "prod", expected_version_id=dev)
+        for _ in range(2)  # the repeat is a retry after a lost response
+    ]
+    assert [resp.status_code for resp in answers] == [201, 201]
+    assert answers[0].json()["id"] == answers[1].json()["id"]
+    assert _active(client, auth_headers, agent_id) == [old, dev, new]
 
 
 def _active(client: Any, headers: dict[str, str], agent_id: str) -> list[str]:
@@ -397,6 +400,74 @@ def test_an_expected_version_waits_for_a_deployment_already_in_progress(
     asyncio.run(run())
     assert done[0].status_code == 409, done[0].text
     assert _active(client, auth_headers, agent_id) == [base, other]
+
+
+def test_the_last_deployment_written_is_the_deployed_one(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow deployment that began first but is written last still takes effect."""
+
+    archive = _pack_zip()
+    agent_id, base = _deployed(client, auth_headers, archive)
+    slow = _add_version(client, auth_headers, agent_id, archive, "v0.2.0")
+    edited = _edit(client, auth_headers, agent_id, base, {SKILL_PATH: EDITED}).json()["id"]
+    check = deploy.check_stored_bundle_for_deploy
+    overtaken: list[Any] = []
+
+    async def overtake(store: Any, version: Any, *args: Any, **kwargs: Any) -> Any:
+        if str(version.id) == slow:
+            overtaken.append(
+                await asyncio.to_thread(
+                    _post_deployment,
+                    client,
+                    auth_headers,
+                    agent_id,
+                    edited,
+                    "dev",
+                    expected_version_id=base,
+                )
+            )
+        return await check(store, version, *args, **kwargs)
+
+    monkeypatch.setattr(deploy, "check_stored_bundle_for_deploy", overtake)
+    _deploy(client, auth_headers, agent_id, slow)
+    assert [resp.status_code for resp in overtaken] == [201]
+    assert _active(client, auth_headers, agent_id) == [base, edited, slow]
+
+
+def _tar(members: list[tuple[str, bytes]], notes: dict[int, str] | None = None) -> bytes:
+    """A plain tar; ``notes`` puts an archive wide record before a member's index."""
+
+    out = io.BytesIO()
+    for index, (path, body) in enumerate(members):
+        if notes and index in notes:
+            out.write(tarfile.TarInfo.create_pax_global_header({"SCHILY.note": notes[index]}))
+        info = tarfile.TarInfo(path)
+        info.size = len(body)
+        out.write(info.tobuf() + body + b"\0" * (-len(body) % tarfile.BLOCKSIZE))
+    return out.getvalue() + b"\0" * tarfile.BLOCKSIZE * 2
+
+
+def test_a_repeated_member_takes_the_edit_once() -> None:
+    manifest = (".claude-plugin/plugin.json", MEMBERS[".claude-plugin/plugin.json"][0])
+    skill = (SKILL_PATH, MEMBERS[SKILL_PATH][0])
+    edited = bundles.apply_skill_edits(_tar([manifest, *[skill] * 50]), {SKILL_PATH: EDITED})
+    with tarfile.open(fileobj=io.BytesIO(edited)) as tf:
+        assert tf.getnames() == [manifest[0], SKILL_PATH]
+        assert tf.extractfile(SKILL_PATH).read() == EDITED.encode()  # type: ignore[union-attr]
+
+
+def test_a_later_archive_wide_record_still_applies_to_later_members() -> None:
+    names = [".claude-plugin/plugin.json", SKILL_PATH, "README.md"]
+    data = _tar([(name, MEMBERS[name][0]) for name in names], {0: "first", 2: "second"})
+    edited = bundles.apply_skill_edits(data, {SKILL_PATH: EDITED})
+    for archive in (data, edited):
+        with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
+            notes = [member.pax_headers["SCHILY.note"] for member in tf]
+        assert notes == ["first", "first", "second"]
 
 
 def test_a_failed_store_leaves_no_version(
