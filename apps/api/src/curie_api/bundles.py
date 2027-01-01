@@ -9,6 +9,7 @@ router; this module is pure intake logic.
 import io
 import json
 import os
+import posixpath
 import tarfile
 import tempfile
 import zipfile
@@ -63,7 +64,9 @@ from curie_api.e2e_connector import (
 # plugin_format; safe_extract raises this single error for unsafe/unrecognized
 # archives.
 __all__ = [
+    "BundleEditRefused",
     "UnsupportedArchive",
+    "apply_skill_edits",
     "bundle_root",
     "declared_approval_route_map",
     "declared_approval_routes",
@@ -670,17 +673,19 @@ def _collect_text_files(root: Path) -> list[tuple[str, str]]:
     """The bundle's known text files as (bundle-relative posix path, content).
 
     Deliberately an allowlist of the bundle's structured text surfaces -- the
-    manifest, skill docs, agent definitions, and the .json and .md files directly
-    under evals/ -- so binaries and other files are skipped, not just filtered by
-    a guessed encoding. Paths are
-    relative to the bundle root and posix so the UI reads a stable shape.
+    manifest, `.mcp.json`, skill docs, agent definitions, and the .json and .md
+    files directly under evals/ -- so binaries and other files are skipped, not
+    just filtered by a guessed encoding. It is for display only: it is not the
+    whole bundle, so never build an archive from it (``apply_skill_edits`` does
+    that from the stored bytes). Paths are relative to the bundle root and posix
+    so the UI reads a stable shape.
     """
 
     candidates: list[Path] = []
     for fixed in MANIFEST_LOCATIONS:
         if (root / fixed).is_file():
             candidates.append(root / fixed)
-    for pattern in ("evals/*.json", "evals/*.md"):
+    for pattern in (".mcp.json", "evals/*.json", "evals/*.md"):
         candidates.extend(p for p in root.glob(pattern) if p.is_file())
     candidates.extend(p for p in root.glob("skills/**/SKILL.md") if p.is_file())
     candidates.extend(p for p in root.glob("agents/*.md") if p.is_file())
@@ -722,3 +727,122 @@ def read_bundle_text_files(
             max_members=max_members,
         )
         return _collect_text_files(bundle_root(dest))
+
+
+class BundleEditRefused(Exception):
+    """An edit names a path the console's skill editor may not change."""
+
+
+# An archive may hold a path more than once; the last one wins when it is unpacked.
+# An edited path is written once, or a small edit could grow with every repeat.
+def _rewrite_zip(data: bytes, replaced: Mapping[str, bytes], out: io.BytesIO) -> None:
+    with zipfile.ZipFile(io.BytesIO(data)) as src, zipfile.ZipFile(out, "w") as dst:
+        dst.comment = src.comment
+        written: set[str] = set()
+        for old in src.infolist():
+            name = posixpath.normpath(old.filename)
+            if name in written:
+                continue
+            new = zipfile.ZipInfo(old.filename, old.date_time)
+            new.compress_type = old.compress_type
+            new.create_system = old.create_system
+            new.external_attr = old.external_attr
+            new.internal_attr = old.internal_attr
+            new.extra, new.comment = old.extra, old.comment
+            edit = replaced.get(name)
+            if edit is not None:
+                written.add(name)
+            dst.writestr(new, src.read(old) if edit is None else edit)
+
+
+def _rewrite_tar(
+    data: bytes, replaced: Mapping[str, bytes], out: io.BytesIO, *, gzipped: bool
+) -> None:
+    with (
+        tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as src,
+        tarfile.open(
+            fileobj=out, mode="w:gz" if gzipped else "w:", pax_headers=src.pax_headers
+        ) as dst,
+    ):
+        # What the writer put at the front; a later archive wide record changes
+        # src.pax_headers, and goes to each member it applies to instead.
+        shared = dict(src.pax_headers)
+        written: set[str] = set()
+        for old in src:
+            name = posixpath.normpath(old.name)
+            if name in written:
+                continue
+            new = tarfile.TarInfo(old.name)
+            new.type = tarfile.DIRTYPE if old.isdir() else tarfile.REGTYPE
+            new.mode, new.mtime, new.size = old.mode, old.mtime, old.size
+            new.uid, new.gid, new.uname, new.gname = old.uid, old.gid, old.uname, old.gname
+            # The writer sets a size record when one is needed, a sparse file is
+            # written out in full, and the archive wide records are written once.
+            new.pax_headers = {
+                key: value
+                for key, value in old.pax_headers.items()
+                if key != "size"
+                and not key.startswith("GNU.sparse.")
+                and shared.get(key) != value
+            }
+            edit = replaced.get(name)
+            if edit is None:
+                dst.addfile(new, src.extractfile(old))
+            else:
+                written.add(name)
+                new.size = len(edit)
+                dst.addfile(new, io.BytesIO(edit))
+
+
+def apply_skill_edits(
+    data: bytes,
+    edits: Mapping[str, str],
+    *,
+    max_uncompressed_bytes: int = DEFAULT_MAX_UNCOMPRESSED_BYTES,
+    max_compression_ratio: float = DEFAULT_MAX_COMPRESSION_RATIO,
+    max_members: int = DEFAULT_MAX_MEMBERS,
+) -> bytes:
+    """Return the stored archive ``data`` with the edited skill docs replaced.
+
+    ``edits`` maps a bundle relative path to its new text. A path is accepted only
+    when it is exactly a ``SKILL.md`` that ``read_bundle_text_files`` lists for
+    these bytes, so a new file, any other file and a traversal all raise
+    ``BundleEditRefused``. Every other member is copied from the archive itself,
+    not from an extracted tree, because extracting a zip loses its file modes. The
+    archive format is kept. The caller validates the result like an upload.
+    """
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp)
+        safe_extract(
+            data,
+            dest,
+            max_uncompressed_bytes=max_uncompressed_bytes,
+            max_compression_ratio=max_compression_ratio,
+            max_members=max_members,
+        )
+        root = bundle_root(dest)
+        prefix = root.relative_to(dest).as_posix()
+        editable = {
+            path
+            for path, _ in _collect_text_files(root)
+            if posixpath.basename(path) == "SKILL.md"
+        }
+    refused = sorted(set(edits) - editable)
+    if refused:
+        raise BundleEditRefused(
+            "only the SKILL.md files of the deployed bundle can be edited here, not "
+            + ", ".join(repr(path) for path in refused)
+        )
+
+    replaced = {
+        posixpath.normpath(f"{prefix}/{path}"): text.encode("utf-8")
+        for path, text in edits.items()
+    }
+    out = io.BytesIO()
+    extension, _ = detect_format(data)
+    if extension == ".zip":
+        _rewrite_zip(data, replaced, out)
+    else:
+        _rewrite_tar(data, replaced, out, gzipped=extension == ".tar.gz")
+    return out.getvalue()
