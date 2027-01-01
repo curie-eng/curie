@@ -1594,13 +1594,18 @@ pub(crate) enum FactoryAction {
         /// Per run execution deadline in seconds for the deployed agent.
         #[arg(long, default_value_t = curie::factory_quickstart::DEFAULT_DEADLINE_SECONDS)]
         execution_deadline: u32,
-        /// Daily USD budget for the deployed agent.
-        #[arg(long, default_value_t = curie::factory_quickstart::DEFAULT_BUDGET_USD)]
-        budget: f64,
+        /// USD ceiling per model session, by the agent SDK's own estimate.
+        /// Defaults to 5 for a Claude model on an Anthropic key. The SDK
+        /// prices every other model at one flat rate, far above most of them,
+        /// so their default is 1000 and the model key's credit limit is the
+        /// spending cap.
+        #[arg(long)]
+        budget: Option<f64>,
         /// Output token allowance for each run of the deployed agent
-        /// (max_output_tokens_per_run). Must be > 0.
-        #[arg(long, value_name = "N", default_value_t = curie::factory_quickstart::DEFAULT_OUTPUT_TOKENS_PER_RUN, value_parser = clap::value_parser!(u64).range(1..))]
-        output_tokens: u64,
+        /// (max_output_tokens_per_run). Must be > 0. Defaults to 250000, or
+        /// to what the agent already has.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        output_tokens: Option<u64>,
         /// Agent to deploy. On a release that already records factory intake
         /// and with no App flags, the agent is added to that install: no
         /// cluster up, App registration, or intake.

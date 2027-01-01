@@ -1587,7 +1587,7 @@ fn both_default_passes_stay_within_the_line_budget_against_a_fake_cluster() {
             "PUT",
             "/agents/agent-fixture/budget",
             "max_usd_per_day",
-            json!(5.0),
+            json!(1000.0),
         ),
     ] {
         assert!(
@@ -2815,6 +2815,11 @@ fn factory_quickstart_direct_anthropic_credentials_select_native_sonnet_and_skip
         let ready: Value = serde_json::from_slice(&output.stdout).expect("one ready JSON object");
         assert_eq!(ready["phase"], "ready");
         assert_eq!(ready["credit_remaining_usd"], Value::Null);
+        assert_eq!(
+            ready["budget_usd"],
+            json!(5.0),
+            "Claude keeps the 5 USD ceiling"
+        );
         // The settled display value remains the OpenRouter reviewer id.
         assert_eq!(ready["reviewer_model"], "openai/gpt-6.2-sol");
         let values: Value =
@@ -3046,6 +3051,11 @@ fn factory_quickstart_rerun_preserves_the_recorded_native_model_without_a_local_
         2,
         "the merged intake and runner env upgrades preserve the recorded model: {upgrades:?}"
     );
+    assert_eq!(
+        ready["budget_usd"],
+        json!(5.0),
+        "the ceiling must fit the recorded model, not the missing credential"
+    );
     for upgrade in &upgrades {
         assert!(
             upgrade.iter().any(|arg| arg == "--reuse-values"),
@@ -3167,7 +3177,7 @@ fn default_plan_sets_factory_output_allowance() {
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &[]);
     assert!(
-        line.ends_with(" --limit 5 --output-tokens 250000"),
+        line.ends_with(" --limit 1000 --output-tokens 250000"),
         "the default factory budget step must set both the dollar limit and the 250000 token output allowance: {line}"
     );
 }
@@ -3177,7 +3187,7 @@ fn operator_output_tokens_reaches_budget_step() {
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &["--output-tokens", "400000"]);
     assert!(
-        line.ends_with(" --limit 5 --output-tokens 400000"),
+        line.ends_with(" --limit 1000 --output-tokens 400000"),
         "{line}"
     );
     assert!(!line.contains("250000"), "{line}");
@@ -3189,7 +3199,7 @@ fn output_tokens_one_is_accepted() {
     // parses and reaches the budget step.
     let fixture = Fixture::new();
     let line = dry_run_budget_line(&fixture, &["--output-tokens", "1"]);
-    assert!(line.ends_with(" --limit 5 --output-tokens 1"), "{line}");
+    assert!(line.ends_with(" --limit 1000 --output-tokens 1"), "{line}");
 }
 
 #[test]
@@ -3215,6 +3225,26 @@ fn output_tokens_zero_is_refused() {
 }
 
 #[test]
+fn an_explicit_budget_wins_over_the_default_for_the_model() {
+    for key in ["sk-or-PLACEHOLDER", "sk-ant-api03-PLACEHOLDER"] {
+        let fixture = Fixture::new();
+        let output = fixture
+            .command(true, &["--json", "--budget", "20"])
+            .env("CURIE_CREDENTIALS", key)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
+        assert_eq!(body["budget_usd"], json!(20.0), "{body}");
+    }
+}
+
+#[test]
 fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
     let fixture = Fixture::new();
     let output = fixture.command(true, &["--json"]).output().unwrap();
@@ -3226,7 +3256,8 @@ fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
     );
     let body: Value = serde_json::from_slice(&output.stdout).expect("one JSON object");
     assert_eq!(body["phase"], "ready", "{body}");
-    assert_eq!(body["budget_usd"], json!(5.0), "{body}");
+    // The fixture has an OpenRouter key, so the model is not Claude.
+    assert_eq!(body["budget_usd"], json!(1000.0), "{body}");
     assert_eq!(body["output_tokens_per_run"], json!(250000), "{body}");
     let puts: Vec<Value> = fixture
         .platform
@@ -3238,6 +3269,6 @@ fn the_ready_path_puts_the_factory_output_allowance_and_reports_it() {
     assert_eq!(puts.len(), 1, "{puts:?}");
     assert_eq!(
         puts[0],
-        json!({"max_output_tokens_per_run": 250000, "max_usd_per_day": 5.0})
+        json!({"max_output_tokens_per_run": 250000, "max_usd_per_day": 1000.0})
     );
 }
