@@ -357,6 +357,8 @@ def test_budget_rejects_non_positive(
         ('{"max_usd_per_day": 1e999}', "finite number"),
         ('{"max_usd_per_day": NaN}', "finite number"),
         ('{"max_usd_per_week": Infinity}', "Unknown budget field: max_usd_per_week."),
+        ('{"max_usd_per_week": [1e999]}', "Unknown budget field: max_usd_per_week."),
+        ('{"max_usd_per_day": [1e999]}', "valid number"),
         # One more than the integer column holds.
         ('{"max_output_tokens_per_run": 2147483648}', "less than or equal to 2147483647"),
     ],

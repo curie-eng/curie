@@ -181,6 +181,7 @@ _BUDGET_LABEL_AGAIN = (
     "remove the factory label and add it again; the new run starts from the beginning."
 )
 _BUDGET_ASK_ON_PULL_REQUEST = "ask for the rest in a comment on the pull request."
+_BUDGET_NEW_TICKET = "open a new ticket for the rest, since this pull request is no longer open."
 _RAISE_COST_LIMIT = (
     "To raise the cost limit, run `curie cluster budget <agent> --limit <usd>`. Then "
 )
@@ -191,7 +192,7 @@ _RAISE_OUTPUT_TOKEN_LIMIT = (
 _BUDGET_REMEDIES = tuple(
     raise_limit + go_on
     for raise_limit in (_RAISE_COST_LIMIT, _RAISE_OUTPUT_TOKEN_LIMIT)
-    for go_on in (_BUDGET_LABEL_AGAIN, _BUDGET_ASK_ON_PULL_REQUEST)
+    for go_on in (_BUDGET_LABEL_AGAIN, _BUDGET_ASK_ON_PULL_REQUEST, _BUDGET_NEW_TICKET)
 )
 # Horizontal space only: a label must not cross into the next publisher line
 # and swallow ``Cause:``. Quotes accept JSON escapes so an inner \" does not
@@ -454,6 +455,7 @@ def result_section(
     blocked_on: str | None = None,
     run_cost_usd: Decimal | None = None,
     run_cost_complete: bool = False,
+    pr_state: str | None = None,
     question_round: int | None = None,
     work_item_cancelled: bool = False,
     waiting_on_answers: bool = True,
@@ -469,6 +471,7 @@ def result_section(
     condition a ``retry_condition_expired`` request was still blocked on.
     ``run_cost_usd`` is this request's recorded estimate, not the WorkItem total,
     and ``run_cost_complete`` whether every reported model had a price.
+    ``pr_state`` is the state of this ticket's own pull request, if it has one.
     ``question_round`` is the round a ``questions_asked`` request posted.
     ``work_item_cancelled`` replaces the answer instruction once the WorkItem
     is cancelled. ``waiting_on_answers`` keeps that instruction only while
@@ -580,8 +583,13 @@ def result_section(
         elif cause == "budget_exceeded":
             stop = budget_stop(detail)
             # An open pull request keeps its work: a comment there asks for the rest.
-            on_pull_request = feedback_url is not None or bool(pr_url and pr_url.strip())
-            go_on = _BUDGET_ASK_ON_PULL_REQUEST if on_pull_request else _BUDGET_LABEL_AGAIN
+            # After it closed, neither a comment nor the label can publish more.
+            if pr_state in {"merged", "closed"}:
+                go_on = _BUDGET_NEW_TICKET
+            elif pr_state == "open" or feedback_url is not None:
+                go_on = _BUDGET_ASK_ON_PULL_REQUEST
+            else:
+                go_on = _BUDGET_LABEL_AGAIN
             if stop is None:
                 sentence = (
                     "the run reached a budget limit before it finished, but Curie "
@@ -2056,6 +2064,7 @@ async def _render(
                 blocked_on=request.blocked_on,
                 run_cost_usd=usage.estimated_cost_usd,
                 run_cost_complete=usage.cost_complete,
+                pr_state=pr_state,
                 question_round=(
                     await asked_round(session, work_item.id, request.id)
                     if cause == QUESTIONS_ASKED

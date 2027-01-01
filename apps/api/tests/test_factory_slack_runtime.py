@@ -4425,6 +4425,8 @@ def test_a_budget_stop_names_its_limit_and_how_to_go_on(
     assert reply in line
     assert "ask an administrator to raise the limit" in line
     assert "remove the factory label from the ticket and add it back" in line
+    # With an open pull request the label continues it, so this is not always true.
+    assert "from the beginning" not in line + _last_card(stack, item)
     assert card in _last_card(stack, item)
     assert all("private text" not in call.haystack for call in stack.slack.calls)
 

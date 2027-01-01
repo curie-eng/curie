@@ -53,13 +53,16 @@ class BudgetConfig(BaseModel):
     # Runs before the validator above: pydantic applies the last one first.
     @model_validator(mode="before")
     @classmethod
-    def _infinity_as_text(cls, data: Any) -> Any:
+    def _unwritable_as_text(cls, data: Any) -> Any:
         # Python reads Infinity and NaN from JSON but cannot write them back, so
         # the refusal that quotes one would be a 500. As text it is refused too.
         if not isinstance(data, dict):
             return data
         return {
-            name: str(value) if isinstance(value, float) and not math.isfinite(value) else value
+            name: str(value)[:64]
+            if isinstance(value, list | dict)
+            or (isinstance(value, float) and not math.isfinite(value))
+            else value
             for name, value in data.items()
         }
 

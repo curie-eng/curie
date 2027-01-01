@@ -25,6 +25,7 @@ from test_factory_usage import (  # noqa: F401 (fixtures)
     _usage,
     priced,
 )
+from test_github_factory_review import _own_pull_request
 
 USD_DETAIL = "USD budget exceeded (max_usd_per_run=50.0)"
 # What a runner from before the rename writes.
@@ -126,7 +127,7 @@ def test_the_notice_reads_every_runner_and_never_says_day(detail: str) -> None:
 @pytest.mark.parametrize(
     "where",
     [
-        {"pr_url": "https://github.com/acme-corp/acme-fixture/pull/7"},
+        {"pr_url": "https://github.com/acme-corp/acme-fixture/pull/7", "pr_state": "open"},
         {
             "pr_url": None,
             "feedback_url": "https://github.com/acme-corp/acme-fixture/pull/7#issuecomment-1",
@@ -140,6 +141,37 @@ def test_an_open_pull_request_is_continued_there(where: dict[str, Any], detail: 
     body = result_section("budget_exceeded", detail=detail, **where)
 
     assert "Then ask for the rest in a comment on the pull request." in body
+    assert "factory label" not in body
+
+    # Neither a comment nor the label publishes on a pull request that is over.
+    body = result_section("budget_exceeded", detail=detail, **{**where, "pr_state": "closed"})
+
+    assert "Then open a new ticket for the rest" in body
+    assert "comment" not in body.splitlines()[0]
+    assert "factory label" not in body
+
+
+@pytest.mark.parametrize(
+    ("state", "said"),
+    [
+        ("open", "Then ask for the rest in a comment on the pull request."),
+        ("closed", "Then open a new ticket for the rest"),
+    ],
+)
+def test_the_comment_follows_the_state_of_the_pull_request(
+    admitted: Any,  # noqa: F811
+    state: str,
+    said: str,
+) -> None:
+    client, github, sink = admitted
+    request_id = _admit(client, github, sink, 46989)
+    epoch = _start_running(client, request_id)
+    (row,) = _requests(46989)
+    _own_pull_request(row["work_item_id"], 46988, lineage_status=state)
+
+    body = _finish_body(client, sink, request_id, epoch)
+
+    assert said in body.split("<details>", 1)[0]
     assert "factory label" not in body
 
 

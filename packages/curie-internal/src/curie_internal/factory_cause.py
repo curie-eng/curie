@@ -20,9 +20,9 @@ PERSONAL_RESUME_STEPS = (
 # the recorded cause, and every comparison with it, stays ``budget_exceeded``.
 COST_LIMIT_REACHED = "budget_exceeded:cost"
 OUTPUT_TOKEN_LIMIT_REACHED = "budget_exceeded:output_tokens"
-_LABEL_AGAIN = (
-    "then remove the factory label and add it again; the new run starts from the beginning."
-)
+# True with and without a pull request: the label starts the run over, or continues
+# an open pull request (ADR 0208).
+_LABEL_AGAIN = "then remove the factory label and add it again."
 
 # The operator-facing sentence for each terminus cause (#3073). The raw code
 # still appears on the comment, but never as its headline.
@@ -285,15 +285,18 @@ _RESTART = (
     "To restart, please remove the factory label from the ticket and add it back. The run will "
     "start from the beginning"
 )
-_RAISE_AND_RESTART = f"Please ask an administrator to raise the limit. {_RESTART}"
+_RAISE_AND_LABEL = (
+    "Please ask an administrator to raise the limit, then remove the factory label from the "
+    "ticket and add it back"
+)
 # What to do on the ticket, and what to do on the pull request, without the final
 # punctuation: a link follows when the message may show one.
 NOTICE_TICKET_ASKS = {
     "model_credit_exhausted": _RESTART,
     "model_rate_limited": _RESTART,
-    "budget_exceeded": _RAISE_AND_RESTART,
-    COST_LIMIT_REACHED: _RAISE_AND_RESTART,
-    OUTPUT_TOKEN_LIMIT_REACHED: _RAISE_AND_RESTART,
+    "budget_exceeded": _RAISE_AND_LABEL,
+    COST_LIMIT_REACHED: _RAISE_AND_LABEL,
+    OUTPUT_TOKEN_LIMIT_REACHED: _RAISE_AND_LABEL,
     "question_rounds_exhausted": (
         "Please add the missing details to the ticket, then add the factory label again"
     ),
