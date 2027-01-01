@@ -531,11 +531,31 @@ describe("WiredWork", () => {
       render(<WiredWork />, { wrapper: wrapper() });
       await waitFor(() =>
         expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
-          "At least $0.00 for 2 tickets. 2 pull requests, 2 merged. 2 tickets have incomplete cost.",
+          "No cost is known yet for 2 tickets. 2 pull requests, 2 merged.",
         ),
       );
       expect(screen.getByTestId("work-cost-summary").textContent).not.toContain(
         "per merged pull request",
+      );
+    });
+
+    it("says how many tickets lack a cost when the rest really cost nothing so far", async () => {
+      serve([outcome("wi-1", "queued")]);
+      vi.mocked(getWorkItemCostSummary).mockResolvedValue(
+        summary({
+          tickets: 12,
+          pull_requests: 1,
+          merged_pull_requests: 0,
+          total_estimated_cost_usd: "0",
+          average_per_merged_pull_request_usd: null,
+          incomplete_cost_tickets: 8,
+        }),
+      );
+      render(<WiredWork />, { wrapper: wrapper() });
+      await waitFor(() =>
+        expect(screen.getByTestId("work-cost-summary")).toHaveTextContent(
+          "No merged pull requests yet. $0.00 so far for 12 tickets. 1 pull request, 0 merged. 8 tickets have incomplete cost.",
+        ),
       );
     });
 

@@ -35,6 +35,10 @@ function summaryText(summary: WorkItemCostSummary): string {
   const incomplete = summary.incomplete_cost_tickets;
   const total = usd(summary.total_estimated_cost_usd);
   const average = usd(summary.average_per_merged_pull_request_usd);
+  // "At least $0.00" says nothing. With no cost known at all, say that; with some
+  // tickets known, the figure is what they cost so far.
+  const zeroLooking = incomplete > 0 && total === "$0.00";
+  const unknownTotal = zeroLooking && incomplete === tickets && Number(summary.total_estimated_cost_usd) === 0;
   const sentences: string[] = [];
   if (merged > 0 && average !== "" && average !== "$0.00") {
     sentences.push(
@@ -43,13 +47,18 @@ function summaryText(summary: WorkItemCostSummary): string {
   } else if (merged === 0) {
     sentences.push("No merged pull requests yet.");
   }
+  const forTickets = `for ${tickets} ${tickets === 1 ? "ticket" : "tickets"}.`;
   sentences.push(
-    `${incomplete > 0 ? "At least " : ""}${total} for ${tickets} ${tickets === 1 ? "ticket" : "tickets"}.`,
+    unknownTotal
+      ? `No cost is known yet ${forTickets}`
+      : zeroLooking
+        ? `${total} so far ${forTickets}`
+        : `${incomplete > 0 ? "At least " : ""}${total} ${forTickets}`,
   );
   sentences.push(
     `${pullRequests} ${pullRequests === 1 ? "pull request" : "pull requests"}, ${merged} merged.`,
   );
-  if (incomplete > 0) {
+  if (incomplete > 0 && !unknownTotal) {
     sentences.push(
       `${incomplete} ${incomplete === 1 ? "ticket has" : "tickets have"} incomplete cost.`,
     );
