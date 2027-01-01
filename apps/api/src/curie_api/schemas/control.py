@@ -1,18 +1,67 @@
-from typing import Annotated
+import math
+from typing import Annotated, Any
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 from .observability import MetricPoint
+
+# ``agents.max_output_tokens_per_run`` is a four byte integer.
+_COLUMN_INT_MAX = 2_147_483_647
 
 
 class BudgetConfig(BaseModel):
     """Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
-    worker passes them straight through; null means platform defaults."""
+    worker passes them straight through; null means platform defaults.
 
-    model_config = ConfigDict(from_attributes=True)
+    Both limits count one start of a run: a new ticket, a CI fix or a follow-up
+    message each count from zero. A PUT replaces both limits, so an unknown field
+    is refused: ignoring a misspelled one would clear the limit it meant to set."""
 
-    max_usd_per_day: Annotated[float, Field(gt=0)] | None = None
-    max_output_tokens_per_run: Annotated[int, Field(gt=0)] | None = None
+    model_config = ConfigDict(from_attributes=True, extra="forbid")
+
+    max_usd_per_day: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = Field(
+        default=None,
+        title="Max USD per run",
+        description=(
+            "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run "
+            "counts from zero. Despite the field's name, there is no daily total."
+        ),
+    )
+    max_output_tokens_per_run: Annotated[int, Field(gt=0, le=_COLUMN_INT_MAX)] | None = Field(
+        default=None,
+        title="Max output tokens per run",
+        description="Most output tokens one run may produce.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_unknown_fields(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            unknown = sorted(str(name)[:64] for name in data if name not in cls.model_fields)
+            if unknown:
+                raise PydanticCustomError(
+                    "unknown_budget_field",
+                    "Unknown budget field: {unknown}. Nothing was changed. The fields are {known}.",
+                    {
+                        "unknown": ", ".join(unknown[:5]),
+                        "known": " and ".join(cls.model_fields),
+                    },
+                )
+        return data
+
+    # Runs before the validator above: pydantic applies the last one first.
+    @model_validator(mode="before")
+    @classmethod
+    def _infinity_as_text(cls, data: Any) -> Any:
+        # Python reads Infinity and NaN from JSON but cannot write them back, so
+        # the refusal that quotes one would be a 500. As text it is refused too.
+        if not isinstance(data, dict):
+            return data
+        return {
+            name: str(value) if isinstance(value, float) and not math.isfinite(value) else value
+            for name, value in data.items()
+        }
 
 
 class KillState(BaseModel):

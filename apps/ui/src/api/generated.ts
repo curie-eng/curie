@@ -8060,11 +8060,21 @@ export interface components {
          * BudgetConfig
          * @description Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
          *     worker passes them straight through; null means platform defaults.
+         *
+         *     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
+         *     message each count from zero. A PUT replaces both limits, so an unknown field
+         *     is refused: ignoring a misspelled one would clear the limit it meant to set.
          */
         BudgetConfig: {
-            /** Max Output Tokens Per Run */
+            /**
+             * Max output tokens per run
+             * @description Most output tokens one run may produce.
+             */
             max_output_tokens_per_run?: number | null;
-            /** Max Usd Per Day */
+            /**
+             * Max USD per run
+             * @description Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.
+             */
             max_usd_per_day?: number | null;
         };
         /**

@@ -4947,19 +4947,22 @@
         "type": "object"
       },
       "BudgetConfig": {
-        "description": "Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the\nworker passes them straight through; null means platform defaults.",
+        "additionalProperties": false,
+        "description": "Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the\nworker passes them straight through; null means platform defaults.\n\nBoth limits count one start of a run: a new ticket, a CI fix or a follow-up\nmessage each count from zero. A PUT replaces both limits, so an unknown field\nis refused: ignoring a misspelled one would clear the limit it meant to set.",
         "properties": {
           "max_output_tokens_per_run": {
             "anyOf": [
               {
                 "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Max Output Tokens Per Run"
+            "description": "Most output tokens one run may produce.",
+            "title": "Max output tokens per run"
           },
           "max_usd_per_day": {
             "anyOf": [
@@ -4971,7 +4974,8 @@
                 "type": "null"
               }
             ],
-            "title": "Max Usd Per Day"
+            "description": "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.",
+            "title": "Max USD per run"
           }
         },
         "title": "BudgetConfig",

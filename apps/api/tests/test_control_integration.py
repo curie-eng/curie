@@ -346,6 +346,38 @@ def test_budget_rejects_non_positive(
     assert resp.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        # A misspelled or newer name used to clear both limits without a word.
+        ('{"max_usd_per_week": 9}', "Unknown budget field: max_usd_per_week. Nothing was changed."),
+        ('{"max_usd_per_day": 9, "limit": 9}', "Unknown budget field: limit. Nothing was changed."),
+        # Python's JSON reader takes these; the sandbox would not boot with them.
+        ('{"max_usd_per_day": Infinity}', "finite number"),
+        ('{"max_usd_per_day": 1e999}', "finite number"),
+        ('{"max_usd_per_day": NaN}', "finite number"),
+        ('{"max_usd_per_week": Infinity}', "Unknown budget field: max_usd_per_week."),
+        # One more than the integer column holds.
+        ('{"max_output_tokens_per_run": 2147483648}', "less than or equal to 2147483647"),
+    ],
+)
+def test_a_refused_budget_says_why_and_changes_nothing(
+    client: Any, auth_headers: dict[str, str], clean_db: None, body: str, said: str
+) -> None:
+    agent_id = _make_agent(client, auth_headers)
+    budget = {"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000}
+    url = f"/agents/{agent_id}/budget"
+    assert client.put(url, json=budget, headers=auth_headers).status_code == 200
+
+    refused = client.put(
+        url, content=body, headers={**auth_headers, "Content-Type": "application/json"}
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert said in refused.json()["detail"][0]["msg"]
+    assert client.get(url, headers=auth_headers).json() == budget
+
+
 def test_cost_composes_metrics_for_the_agent(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:
