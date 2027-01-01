@@ -72,7 +72,8 @@ agent to publish, and ``publish_changes`` accepts only the checkout that review
 read, until D. Any other ``CHANGES`` opens the next round as usual, and
 its answer counts for nothing: a checkout edited after it needs its own review.
 The gate rewrites its body: a notice that review did not approve, with
-the open findings, opens it, and the platform opens every such body as a draft.
+the open findings in a closed section, opens it, and the platform opens every
+such body as a draft.
 A missing line, a line from a reviewer who was not asked, a ``no`` (a secret in
 the patch, or CI that would do harm), a CI fix round, a follow-up or an older
 platform keeps the plain stop (``draft_withheld`` with its cause). An approved
@@ -1472,8 +1473,9 @@ def changes_text(round_: int, *, reviews_left: int, narrow: bool) -> str:
 def without_draft_notice(body: str) -> str:
     """``body`` without the notice of an unapproved draft at its top.
 
-    A follow-up can copy the pull request's description, and an approved revision
-    must not ask for a draft again.
+    Handles both the closed-findings notice and the older open-findings notice
+    that open drafts still carry. A follow-up can copy the pull request's
+    description, and an approved revision must not ask for a draft again.
     """
     if not body.startswith(UNAPPROVED_DRAFT_LINE):
         return body
@@ -1504,7 +1506,11 @@ def draft_notice(state: dict[str, Any]) -> str:
         f"Review asked for changes {times}, and the run has no {left}. "
         "Please fix the open findings here, ask for the fix in a comment on this pull "
         "request, or close it. Please do not merge it before they are fixed.\n\n"
-        f"Open findings of the last review:\n\n{quoted}\n\n{DRAFT_NOTICE_END}\n\n"
+        "<details>\n"
+        "<summary>Open findings of the last review</summary>\n\n"
+        f"{quoted}\n\n"
+        "</details>\n\n"
+        f"{DRAFT_NOTICE_END}\n\n"
     )
 
 
