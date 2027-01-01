@@ -35,10 +35,11 @@ use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
     check_prerequisites, cluster_agent, confirm_remote_context, credential_line, deploy_budget,
     deploy_output_tokens, deployed_release_snapshot, ensure_factory_agent, forge_egress_line,
-    initial_agent_line, install_plan_lines, keep_surface_plan_line, kept_surface_line,
-    quickstart_budget, read_token, resolve_host, run_self, surface_to_keep,
-    unconfirmed_remote_context, validate_agent_flags, Action, CodeHostKind, EgressEntry,
-    ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT, DEFAULT_OUTPUT_TOKENS_PER_RUN,
+    initial_agent_line, install_plan_lines, keep_surface_plan_line, kept_limits_line,
+    kept_surface_line, limit_flags, quickstart_budget, read_token, resolve_host, run_self,
+    surface_to_keep, unconfirmed_remote_context, validate_agent_flags, Action, CodeHostKind,
+    EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use crate::exit::CliError;
 use crate::factory_intake::{
@@ -98,6 +99,7 @@ struct Plan {
     deadline_seconds: u32,
     budget_usd: f64,
     output_tokens: u64,
+    limit_flags: Vec<String>,
 }
 
 fn usage(message: impl Into<String>, fix: impl Into<String>) -> anyhow::Error {
@@ -402,6 +404,7 @@ fn describe(plan: &Plan) -> Vec<String> {
     for (args, _) in settings(plan, plan.budget_usd, plan.output_tokens) {
         lines.push(format!("curie {}", args.join(" ")));
     }
+    lines.extend(kept_limits_line(&plan.limit_flags));
     for args in deploy_argvs(plan, &bundle_path(plan)) {
         lines.push(format!("curie {}", args.join(" ")));
     }
@@ -679,6 +682,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         deadline_seconds: opts.execution_deadline_seconds,
         budget_usd,
         output_tokens: opts.output_tokens.unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN),
+        limit_flags: limit_flags(opts.budget_usd, opts.output_tokens),
     };
     if opts.dry_run {
         return Ok(QuickstartOutput::DryRun(DryRunPlan {
