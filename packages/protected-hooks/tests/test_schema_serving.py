@@ -8,7 +8,6 @@ import json
 import shutil
 import subprocess
 import sys
-import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -334,37 +333,10 @@ def test_api_exports_one_shared_window_class() -> None:
     assert schema_compat.load_window() == module.load_metadata().window
 
 
-def _write_source_wheel(wheel: Path) -> None:
-    """Build an equivalent wheel without a network-resolved build backend."""
-    source = ROOT / "packages/protected-hooks/src"
-    dist_info = "curie_protected_hooks-0.0.0.dist-info"
-    records = []
-    with zipfile.ZipFile(wheel, "w", zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted((source / "curie_protected_hooks").rglob("*")):
-            if not path.is_file():
-                continue
-            arcname = path.relative_to(source).as_posix()
-            archive.write(path, arcname)
-            records.append(f"{arcname},,")
-        archive.writestr(
-            f"{dist_info}/METADATA",
-            "Metadata-Version: 2.1\nName: curie-protected-hooks\nVersion: 0.0.0\n",
-        )
-        archive.writestr(
-            f"{dist_info}/WHEEL",
-            "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-        )
-        records.append(f"{dist_info}/METADATA,,")
-        records.append(f"{dist_info}/WHEEL,,")
-        records.append(f"{dist_info}/RECORD,,")
-        archive.writestr(f"{dist_info}/RECORD", "\n".join(records) + "\n")
-
-
 def test_built_installed_wheel_loads_without_api_worker_or_alembic(tmp_path: Path) -> None:
     """@spec PROTECTED-HOOK-SOURCE-2."""
     shared()
     wheels = tmp_path / "wheels"
-    wheels.mkdir()
     build = subprocess.run(
         ["uv", "build", "packages/protected-hooks", "--wheel", "--out-dir", str(wheels)],
         cwd=ROOT,
@@ -372,12 +344,8 @@ def test_built_installed_wheel_loads_without_api_worker_or_alembic(tmp_path: Pat
         text=True,
         timeout=60,
     )
-    if build.returncode != 0 and "hatchling was not found in the cache" in build.stderr:
-        wheel = wheels / "curie_protected_hooks-0.0.0-py3-none-any.whl"
-        _write_source_wheel(wheel)
-    else:
-        assert build.returncode == 0, build.stderr
-        (wheel,) = wheels.glob("*.whl")
+    assert build.returncode == 0, build.stderr
+    (wheel,) = wheels.glob("*.whl")
     installed = tmp_path / "installed"
     install = subprocess.run(
         ["uv", "pip", "install", "--no-deps", "--target", str(installed), str(wheel)],
@@ -436,11 +404,6 @@ def test_actual_checker_refuses_corrupted_shared_runtime_graph(
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, target)
     shutil.copytree(ROOT / "apps/api/alembic", tmp_path / "apps/api/alembic")
-    # Alembic's environment imports curie_api; keep the copied checker isolated
-    # by resolving that import from beside the script rather than PYTHONPATH.
-    shutil.copytree(
-        ROOT / "apps/api/src/curie_api", tmp_path / "scripts" / "curie_api"
-    )
     resource = tmp_path / RESOURCE
     resource.parent.mkdir(parents=True, exist_ok=True)
     payload = graph_payload()
@@ -468,13 +431,9 @@ def test_actual_checker_refuses_corrupted_shared_runtime_graph(
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", f"release {app_version}"], check=True)
         subprocess.run([*git, "tag", f"v{app_version}"], check=True)
-    healthy = subprocess.run(
-        command, cwd=tmp_path, capture_output=True, text=True, timeout=15
-    )
+    healthy = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15)
     assert healthy.returncode == 0, healthy.stderr
     payload["revision_parents"]["0076"] = []
     resource.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    invalid = subprocess.run(
-        command, cwd=tmp_path, capture_output=True, text=True, timeout=15
-    )
+    invalid = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15)
     assert invalid.returncode == 1, "SOURCE-2 checker silently accepts corrupted installed ancestry"

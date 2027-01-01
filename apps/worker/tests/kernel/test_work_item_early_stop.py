@@ -788,7 +788,7 @@ def test_an_answer_settled_no_change_without_a_pr_skips_the_continuation(make_ha
         assert terminal
         assert len(items.finishes) == 1
         assert items.finishes[0]["outcome"] == "failed"
-        assert items.finishes[0]["cause"] == "no_pull_request"
+        assert items.finishes[0]["cause"] == "early_stop"
         assert items.finishes[0]["detail"] == reply
 
     asyncio.run(exercise())
