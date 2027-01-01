@@ -7,6 +7,10 @@
 //
 //   .claude-plugin/plugin.json      (manifest: name required)
 //   skills/<name>/SKILL.md          (the editor content; frontmatter name+description)
+//
+// This is only for a brand new bundle. An edit of an existing one goes through
+// createVersionFromEdits: the browser reads only part of a stored bundle, so
+// packing what it has would drop the rest.
 
 export interface BundleInput {
   agentName: string;
@@ -36,47 +40,12 @@ export function bundleFileTree(input: BundleInput): Record<string, string> {
 }
 
 export async function buildBundleZip(input: BundleInput): Promise<Blob> {
-  return zipTree(bundleFileTree(input));
-}
-
-// ---- FX2 redeploy: re-pack an existing bundle's files with edits applied ----
-
-const MANIFEST_PATH = ".claude-plugin/plugin.json";
-
-export interface BundleFileEntry {
-  path: string;
-  content: string;
-}
-
-/**
- * Assemble the path->content tree for a redeploy from the version's existing
- * bundle files. Callers pass the fetched files (which may already include the
- * manifest and multiple skills) so nothing is silently dropped on redeploy; a
- * `.claude-plugin/plugin.json` is synthesized only if the bundle lacks one, so
- * the archive always satisfies the frozen plugin_format validator.
- */
-export function bundleTreeFromFiles(agentName: string, files: BundleFileEntry[]): Record<string, string> {
-  const tree: Record<string, string> = {};
-  for (const f of files) tree[f.path] = f.content;
-  if (!(MANIFEST_PATH in tree)) {
-    const firstSkill = files.find((f) => f.path.endsWith("/SKILL.md") || f.path === "SKILL.md");
-    const description = (firstSkill && descriptionFrom(firstSkill.content)) || `Agent ${agentName}`;
-    tree[MANIFEST_PATH] = JSON.stringify({ name: agentName, description }, null, 2);
-  }
-  return tree;
-}
-
-async function zipTree(tree: Record<string, string>): Promise<Blob> {
   const { default: JSZip } = await import("jszip");
   const zip = new JSZip();
-  for (const [path, content] of Object.entries(tree)) {
+  for (const [path, content] of Object.entries(bundleFileTree(input))) {
     zip.file(path, content);
   }
   return zip.generateAsync({ type: "blob", compression: "DEFLATE" });
-}
-
-export async function buildBundleZipFromFiles(agentName: string, files: BundleFileEntry[]): Promise<Blob> {
-  return zipTree(bundleTreeFromFiles(agentName, files));
 }
 
 // Compute the next version label for a redeploy. Bumps the patch of the highest

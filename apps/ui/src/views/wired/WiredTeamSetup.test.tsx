@@ -525,7 +525,7 @@ describe("Co-workers page", () => {
     renderPage("coworkers");
     await user.click(await screen.findByRole("button", { name: "Open builder" }));
     await user.click(screen.getByRole("button", { name: "Agent logic" }));
-    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    await user.click(screen.getByRole("button", { name: "View deployed bundle files →" }));
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("files only");
     await user.click(screen.getByRole("button", { name: "Edit skills and deploy new version →" }));
     expect(screen.getByTestId("bundle-editor-stub")).toHaveTextContent("ag-1 bundle");
@@ -613,7 +613,7 @@ describe("Co-workers page", () => {
     expect(screen.queryByTestId("factory-agent-stub")).toBeNull();
     expect(screen.queryByText(/These files describe available roles/)).toBeNull();
     expect(screen.queryByText(/Production view:/)).toBeNull();
-    await user.click(screen.getByRole("button", { name: "View full deployed bundle →" }));
+    await user.click(screen.getByRole("button", { name: "View deployed bundle files →" }));
     expect(screen.getByTestId("coworker-bundle")).toHaveTextContent("deployed bundle");
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 all files");
     await user.click(screen.getByRole("button", { name: "← Agent logic" }));
@@ -622,6 +622,22 @@ describe("Co-workers page", () => {
     expect(screen.getByTestId("coworker-detail")).toHaveTextContent("Not exposed by the current deployment API");
     await user.click(screen.getByRole("button", { name: /All co-workers/ }));
     expect(screen.getByTestId("team-coworkers")).toBeInTheDocument();
+  });
+
+  it.each([
+    [[{ path: ".mcp.json", content: '{"mcpServers":{"notes":{"command":"python3"}}}' }], "notes →"],
+    [[{ path: ".mcp.json", content: "{" }], "The .mcp.json could not be read"],
+    [[{ path: "evals/cases.json", content: "{}" }], "No .mcp.json in the active bundle"],
+  ])("says what the active bundle declares in .mcp.json", async (files, shown) => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(listVersions).mockResolvedValue([{ id: "v1", version_label: "1.0", created_at: "2026-12-01T00:00:00Z" }] as never);
+    vi.mocked(listDeployments).mockResolvedValue([{ id: "d1", version_id: "v1", status: "active" }] as never);
+    vi.mocked(getVersionFiles).mockResolvedValue({ files } as never);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    await user.click(screen.getByRole("button", { name: "Agent logic" }));
+    expect(await screen.findByText(shown)).toBeInTheDocument();
   });
 
   it("lists deployed eval suites and opens definitions and cases in the bundle", async () => {

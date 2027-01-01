@@ -141,6 +141,9 @@ class DeploymentCreate(BaseModel):
     # GitHub URL determine whether claim-time repository acquisition occurs.
     workspace_enabled: bool | None = None
     status: str = "active"
+    # The version the caller started from. When set, the deployment is refused if
+    # another version has become the deployed one in this environment since.
+    expected_version_id: uuid.UUID | None = None
 
     _check_commit_sha = field_validator("commit_sha")(validate_optional_commit_sha)
 
