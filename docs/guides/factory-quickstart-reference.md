@@ -285,6 +285,8 @@ Each step is safe to repeat. A rerun after a failure resumes: kind is not
 created again, `cluster up` keeps the recorded model credential, and the App
 setup, deploy, surface, deadline, publication policy, and budget are applied
 again to the same result.
+A ceiling that you set later with `curie cluster budget` is kept, unless the
+rerun passes `--budget`.
 
 By default, each run prints the Kubernetes context once and one line for each
 step it performs. Cluster installation inference notices remain visible. The

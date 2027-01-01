@@ -33,7 +33,7 @@ use super::jira_cloud::{self, preflight_site, JiraPlan, JiraSite};
 use super::native::{self, NativeInstall};
 use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
-    check_prerequisites, cluster_agent, confirm_remote_context, credential_line,
+    check_prerequisites, cluster_agent, confirm_remote_context, credential_line, deploy_budget,
     deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
     install_plan_lines, keep_surface_plan_line, kept_surface_line, quickstart_budget, read_token,
     resolve_host, run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags,
@@ -275,14 +275,14 @@ fn deploy_argvs(plan: &Plan, dir: &Path) -> Vec<Vec<String>> {
     ]
 }
 
-fn settings(plan: &Plan) -> Vec<(Vec<String>, &'static str)> {
+fn settings(plan: &Plan, budget_usd: f64) -> Vec<(Vec<String>, &'static str)> {
     agent_settings(
         &plan.agent,
         &plan.native.install.context,
         &plan.namespace,
         &plan.release,
         plan.deadline_seconds,
-        plan.budget_usd,
+        budget_usd,
         plan.output_tokens,
     )
 }
@@ -398,7 +398,7 @@ fn describe(plan: &Plan) -> Vec<String> {
             plan.label.as_deref(),
         ),
     ));
-    for (args, _) in settings(plan) {
+    for (args, _) in settings(plan, plan.budget_usd) {
         lines.push(format!("curie {}", args.join(" ")));
     }
     for args in deploy_argvs(plan, &bundle_path(plan)) {
@@ -766,12 +766,13 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
     .await?;
     // A label-less rerun keeps the surface the agent already holds (#4620).
     let kept = surface_to_keep(
-        &held,
+        &held.agent,
         "jira",
         &plan.jira.binding_name,
         plan.label.as_deref(),
     );
-    for (args, step) in settings(plan) {
+    let budget_usd = deploy_budget(opts.budget_usd, plan.budget_usd, &held);
+    for (args, step) in settings(plan, budget_usd) {
         run_self(&args, step, None, None).await?;
     }
     for (index, args) in deploy_argvs(plan, &dir).into_iter().enumerate() {
@@ -805,7 +806,7 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
         },
         runner_image: image,
         deadline_seconds: plan.deadline_seconds,
-        budget_usd: plan.budget_usd,
+        budget_usd,
         output_tokens: plan.output_tokens,
         credit_remaining_usd,
     })

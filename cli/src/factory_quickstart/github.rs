@@ -924,10 +924,12 @@ async fn execute(
                     repos.first().map(String::as_str),
                 )
                 .await?;
+                let budget_usd = deploy_budget(opts.budget_usd, budget_usd, &held);
                 // A label-less Jira rerun keeps the surface the agent holds.
-                let kept_jira: Option<Option<String>> = jira_binding
-                    .as_deref()
-                    .and_then(|binding| surface_to_keep(&held, "jira", binding, label.as_deref()));
+                let kept_jira: Option<Option<String>> =
+                    jira_binding.as_deref().and_then(|binding| {
+                        surface_to_keep(&held.agent, "jira", binding, label.as_deref())
+                    });
                 // A new agent is `approve`. The bundle upload refuses a tracker
                 // result until publication policy is `auto`, so the settings
                 // land before that upload.

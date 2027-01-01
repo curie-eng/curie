@@ -980,11 +980,32 @@ pub fn quickstart_model(model: Option<&str>, credential: Option<&str>) -> String
 /// Preserve an explicit `--budget`, otherwise select the session ceiling that
 /// fits `model`, the one the deployed agent runs.
 pub fn quickstart_budget(budget: Option<f64>, model: &str) -> f64 {
-    budget.unwrap_or(if model.contains("claude") {
+    let claude = ["claude", "sonnet", "opus", "haiku", "fable"]
+        .iter()
+        .any(|name| model.to_ascii_lowercase().contains(name));
+    budget.unwrap_or(if claude {
         DEFAULT_BUDGET_USD
     } else {
         UNPRICED_MODEL_BUDGET_USD
     })
+}
+
+/// The ceiling to write for the agent being deployed. Without `--budget`, a
+/// ceiling somebody set on it stays, and its own model override decides before
+/// the release's model. 5 USD counts as unset, because every earlier
+/// quickstart wrote it.
+fn deploy_budget(budget: Option<f64>, planned: f64, held: &HeldAgent) -> f64 {
+    if let Some(budget) = budget {
+        return budget;
+    }
+    match held.max_usd {
+        Some(limit) if limit != DEFAULT_BUDGET_USD => limit,
+        _ => held
+            .agent
+            .model
+            .as_deref()
+            .map_or(planned, |model| quickstart_budget(None, model)),
+    }
 }
 
 /// The model a release records, when it records one.
@@ -1287,6 +1308,9 @@ fn rerun_flags(input: &PlanInput) -> Vec<String> {
     }
     if let Some(dir) = &input.plugin_dir {
         flags.extend(["--plugin-dir".to_string(), dir.display().to_string()]);
+    }
+    if input.budget_usd != quickstart_budget(None, &input.model) {
+        flags.extend(["--budget".to_string(), budget_display(input.budget_usd)]);
     }
     flags
 }
@@ -1817,7 +1841,7 @@ async fn ensure_factory_agent(
     agent: &str,
     binding: ChannelBindingWrite,
     repo_full_name: Option<&str>,
-) -> Result<crate::api::Agent> {
+) -> Result<HeldAgent> {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let (url, key, port_forward) = crate::commands::resolve_cluster_conn(
         env("CURIE_API_URL"),
@@ -1827,11 +1851,23 @@ async fn ensure_factory_agent(
         false,
     )
     .await?;
-    let result = crate::api::ApiClient::new(&url, &key)?
-        .find_or_create_agent(agent, binding, repo_full_name)
-        .await;
+    let client = crate::api::ApiClient::new(&url, &key)?;
+    let result = async {
+        let agent = client
+            .find_or_create_agent(agent, binding, repo_full_name)
+            .await?;
+        let max_usd = client.get_budget(&agent.id).await?.max_usd_per_day;
+        Ok(HeldAgent { agent, max_usd })
+    }
+    .await;
     drop(port_forward);
     result
+}
+
+/// The agent a quickstart deploys to, with the ceiling it has now.
+struct HeldAgent {
+    agent: crate::api::Agent,
+    max_usd: Option<f64>,
 }
 
 /// The trigger label stored on the surface `agent` already holds on
@@ -3289,6 +3325,7 @@ mod tests {
     #[test]
     fn the_printed_rerun_keeps_an_explicit_context() {
         let mut input = base();
+        input.budget_usd = UNPRICED_MODEL_BUDGET_USD;
         let context = "remote-cluster";
         input.explicit_context = Some(context.into());
         input.namespace = "acme".into();
@@ -3306,6 +3343,10 @@ mod tests {
             .unwrap();
         assert!(!rerun.contains("--model"), "{rerun}");
         assert!(!text.contains("kind create"), "{text}");
+        assert!(!rerun.contains("--budget"), "{rerun}");
+        input.budget_usd = 20.0;
+        let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
+        assert!(text.contains(" --budget 20 --app-id"), "{text}");
     }
 
     #[test]
@@ -3336,6 +3377,8 @@ mod tests {
             ANTHROPIC_DEFAULT_MODEL,
             "claude-opus-5-5",
             "anthropic/claude-sonnet-5.6",
+            "sonnet",
+            "opus",
         ] {
             assert_eq!(
                 quickstart_budget(None, model),
@@ -3353,6 +3396,33 @@ mod tests {
         for model in [ANTHROPIC_DEFAULT_MODEL, DEFAULT_MODEL] {
             assert_eq!(quickstart_budget(Some(20.0), model), 20.0, "{model}");
         }
+    }
+
+    fn held(model: Option<&str>, max_usd: Option<f64>) -> HeldAgent {
+        let agent = serde_json::from_value(serde_json::json!({
+            "id": "agent-fixture", "name": "dark-factory", "channels": [],
+            "memory": false, "model": model
+        }))
+        .unwrap();
+        HeldAgent { agent, max_usd }
+    }
+
+    #[test]
+    fn a_rerun_keeps_a_ceiling_somebody_set_and_follows_the_agents_own_model() {
+        let other = UNPRICED_MODEL_BUDGET_USD;
+        // A new agent, or one that still has the 5 USD every quickstart wrote.
+        for max_usd in [None, Some(DEFAULT_BUDGET_USD)] {
+            assert_eq!(deploy_budget(None, other, &held(None, max_usd)), other);
+        }
+        assert_eq!(deploy_budget(None, other, &held(None, Some(10.0))), 10.0);
+        let claude = held(Some(ANTHROPIC_DEFAULT_MODEL), None);
+        assert_eq!(deploy_budget(None, other, &claude), DEFAULT_BUDGET_USD);
+        let glm = held(Some(DEFAULT_MODEL), None);
+        assert_eq!(deploy_budget(None, DEFAULT_BUDGET_USD, &glm), other);
+        assert_eq!(
+            deploy_budget(Some(20.0), other, &held(Some("sonnet"), Some(10.0))),
+            20.0
+        );
     }
 
     #[test]
