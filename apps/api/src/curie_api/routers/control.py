@@ -157,7 +157,7 @@ async def get_budget(
     agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> BudgetConfig:
     agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
-    return BudgetConfig.model_validate(agent)
+    return BudgetConfig.of(agent)
 
 
 @router.put("/budget", response_model=BudgetConfig)
@@ -174,7 +174,7 @@ async def put_budget(
         config.max_usd_per_day,
         config.max_output_tokens_per_run,
     )
-    return BudgetConfig.model_validate(updated)
+    return BudgetConfig.of(updated)
 
 
 @router.get("/behavior-packs", response_model=BehaviorPacksConfig)

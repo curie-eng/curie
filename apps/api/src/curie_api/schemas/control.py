@@ -1,10 +1,15 @@
+from __future__ import annotations
+
 import math
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import PydanticCustomError
 
 from .observability import MetricPoint
+
+if TYPE_CHECKING:
+    from curie_api.models import Agent
 
 # ``agents.max_output_tokens_per_run`` is a four byte integer.
 _COLUMN_INT_MAX = 2_147_483_647
@@ -18,7 +23,7 @@ class BudgetConfig(BaseModel):
     message each count from zero. A PUT replaces both limits, so an unknown field
     is refused: ignoring a misspelled one would clear the limit it meant to set."""
 
-    model_config = ConfigDict(from_attributes=True, extra="forbid")
+    model_config = ConfigDict(extra="forbid")
 
     max_usd_per_day: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = Field(
         default=None,
@@ -33,6 +38,20 @@ class BudgetConfig(BaseModel):
         title="Max output tokens per run",
         description="Most output tokens one run may produce.",
     )
+
+    @classmethod
+    def of(cls, agent: Agent) -> BudgetConfig:
+        """The budget stored on ``agent``.
+
+        An earlier API could store Infinity, which JSON cannot carry. It reads as
+        null, so a person can still open and replace that budget.
+        """
+
+        usd = agent.max_usd_per_day
+        return cls(
+            max_usd_per_day=usd if usd is None or math.isfinite(usd) else None,
+            max_output_tokens_per_run=agent.max_output_tokens_per_run,
+        )
 
     @model_validator(mode="before")
     @classmethod

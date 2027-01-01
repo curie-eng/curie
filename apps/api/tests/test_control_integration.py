@@ -380,6 +380,28 @@ def test_a_refused_budget_says_why_and_changes_nothing(
     assert client.get(url, headers=auth_headers).json() == budget
 
 
+def test_a_budget_stored_before_infinity_was_refused_can_be_replaced(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    agent_id = _make_agent(client, auth_headers)
+    url = f"/agents/{agent_id}/budget"
+
+    async def store_infinity() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE curie.agents SET max_usd_per_day = 'Infinity'"))
+        await engine.dispose()
+
+    client.portal.call(store_infinity)
+
+    assert client.get(url, headers=auth_headers).json()["max_usd_per_day"] is None
+    saved = client.put(url, json={"max_usd_per_day": 9}, headers=auth_headers)
+    assert saved.json()["max_usd_per_day"] == 9.0
+
+
 def test_cost_composes_metrics_for_the_agent(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:
