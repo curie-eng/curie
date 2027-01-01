@@ -18,6 +18,7 @@ streamed for the implementer only.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import time
 from collections.abc import Callable
@@ -49,6 +50,7 @@ _REVIEWER_MODEL = "acme-reviewer-model"
 _REVIEWER = "acme-reviewer"
 _CEILING = 1000
 _TURN_TIMEOUT_S = 120
+_HOLD_TIMEOUT_S = 10
 _USAGE_PATH = "/v1/work-item-progress/example-request/usage"
 
 Block = tuple[str, Any]
@@ -56,10 +58,16 @@ Block = tuple[str, Any]
 
 @dataclass
 class _Call:
-    """One scripted model answer and the output tokens it reports."""
+    """One scripted model answer and the output tokens it reports.
+
+    A ``held`` answer opens its stream and then waits for the next request, as a
+    call the runner cuts off does. The wait is bounded, so a run that does not
+    halt gets the rest of the answer and fails the test instead of hanging.
+    """
 
     output: int
     blocks: list[Block]
+    held: bool = False
 
 
 @dataclass
@@ -69,7 +77,6 @@ class _Provider:
     implementer: list[_Call]
     reviewer: list[_Call] = field(default_factory=list)
     counted_at: str = "end"
-    delay_s: float = 0.0
     served: list[str] = field(default_factory=list)
     usage_bodies: list[dict[str, Any]] = field(default_factory=list)
 
@@ -99,6 +106,8 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
 
 
 def _app(provider: _Provider) -> web.Application:
+    next_request = asyncio.Event()
+
     async def messages(request: web.Request) -> web.StreamResponse:
         body = await request.json()
         role = "reviewer" if body.get("model") == _REVIEWER_MODEL else "implementer"
@@ -106,6 +115,7 @@ def _app(provider: _Provider) -> web.Application:
             script = getattr(provider, role)
             step = provider.served.count(role)
             provider.served.append(role)
+            next_request.set()
             call = script[step] if step < len(script) else _Call(1, [_text("end")])
         else:
             # A CLI side request (title and the like) reports nothing.
@@ -124,7 +134,11 @@ def _app(provider: _Provider) -> web.Application:
         response = web.StreamResponse(headers={"content-type": "text/event-stream"})
         await response.prepare(request)
         await response.write(_sse("message_start", {"message": head}))
-        await asyncio.sleep(provider.delay_s)
+        if call.held:
+            next_request.clear()
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(_HOLD_TIMEOUT_S):
+                    await next_request.wait()
         for index, (kind, value) in enumerate(call.blocks):
             if kind == "text":
                 block: dict[str, Any] = {"type": "text", "text": ""}
@@ -280,12 +294,11 @@ def test_a_run_that_keeps_going_stops_at_the_call_after_the_crossing(
 ) -> None:
     provider = _Provider(
         implementer=[
-            *[_Call(600, [_text("looking"), _read(notes)]) for _ in range(3)],
+            *[_Call(600, [_text("looking"), _read(notes)]) for _ in range(2)],
+            _Call(600, [_text("looking"), _read(notes)], held=True),
             _Call(600, [_text("second answer")]),
         ],
         counted_at=counted_at,
-        # A real call takes seconds, so the stop lands while the third one runs.
-        delay_s=1.0,
     )
 
     [(final, errors), (next_final, next_errors)] = run_turns(provider, 2)
@@ -374,7 +387,7 @@ def test_a_publication_is_kept_while_a_background_task_still_runs(
 
     background = (
         "Bash",
-        {"command": "sleep 60", "description": "serve", "run_in_background": True},
+        {"command": "tail -f /dev/null", "description": "serve", "run_in_background": True},
     )
     publish = (PLATFORM_PUBLISH_TOOL_NAME, {"title": "Ship the acme change", "body": "Done."})
     provider = _Provider(implementer=[_Call(600, [background]), _Call(5000, [publish])])
