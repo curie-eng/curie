@@ -490,7 +490,7 @@ describe("Co-workers page", () => {
     serve([team()]);
     vi.mocked(getAgents).mockRejectedValue(new Error("Agent service unavailable"));
     renderPage("coworkers");
-    expect(await screen.findByText(/Could not load co-workers: Error: Agent service unavailable/)).toBeInTheDocument();
+    expect(await screen.findByText(/Could not load co-workers: Agent service unavailable/)).toBeInTheDocument();
     expect(screen.queryByTestId("unassigned-coworkers")).toBeNull();
   });
 

@@ -18,8 +18,11 @@ export function TeamOverview() {
   const go = (nav: "team" | "work" | "autonomy" | "co-workers") => dispatch({ type: "go", nav });
   if (!team) {
     if (selection?.error) return <div><SectionTitle title="Overview" /><Notice>Could not load co-worker teams: {selection.error}</Notice></div>;
+    // Not the no-team page yet: it would show another page's numbers, and its
+    // run history error, until the teams answer.
+    if (selection?.loading) return <div><SectionTitle title="Overview" /><Notice>Loading your team…</Notice></div>;
     return <>
-      {!selection?.loading ? <Notice>No co-worker team yet. Create one in Team setup.</Notice> : null}
+      <Notice>No co-worker team yet. Create one in Team setup.</Notice>
       <WiredOverview />
     </>;
   }

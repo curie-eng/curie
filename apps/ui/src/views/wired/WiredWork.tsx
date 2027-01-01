@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { instantMs } from "../../lib/time";
 import { Card, Chip, Dot, EmptyState, Notice, TeamEyebrow } from "../../primitives";
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
 import { WaitingLink } from "./WiredFactoryOnItsOwn";
-import { ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
+import { ApprovalsLink, ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, causeText, issueRef } from "./factoryParts";
 import { useFactoryAgent } from "./useFactoryAgent";
 import { useOptionalTeam } from "../../state/team";
 import { WORK_STATUSES, isDimmed, sourceText, triggerLabel, workOutcome, workStatus } from "./workStatus";
@@ -157,7 +158,7 @@ export function WiredWork() {
       ) : (!team && agentId === null) || list.isPending ? (
         <Notice>Loading work items…</Notice>
       ) : list.error ? (
-        <Notice>{`Could not load work items: ${String(list.error)}`}</Notice>
+        <Notice>{`Could not load work items: ${errorText(list.error)}`}</Notice>
       ) : (
         <>
           {list.data?.truncated ? (
@@ -279,14 +280,14 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
         <div style={{ fontSize: 11, color: C.muted }}>{sourceText(item)}</div>
         {workStatus(item) === "waiting-on-people" ? (
           <div data-testid="work-card-cause" style={{ fontSize: 11, color: workStatus(item) === "waiting-on-people" ? C.warn : C.text2, margin: "4px 0 8px", lineHeight: 1.35 }}>
-            {item.actionable_cause}
+            {causeText(item)}
           </div>
         ) : null}
         {stages.length > 0 ? <div data-testid="work-card-track" style={{ display: "flex", gap: 3, margin: "8px 0" }}>{stages.map((stage) => <b key={stage.id} data-state={stage.state} title={`${stage.label}: ${stage.state}`} style={{ flex: 1, height: 4, borderRadius: 2, background: STAGE_COLOR[stage.state] }} />)}</div> : null}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8, fontSize: 11, color: C.muted }}>
           <StatePill state={item.state} />
           <OriginChip item={item} />
-          {workStatus(item) === "waiting-on-people" && item.state === "awaiting_approval" ? <WaitingLink item={item} /> : null}
+          {workStatus(item) === "waiting-on-people" && item.state === "awaiting_approval" ? <><ApprovalsLink /><WaitingLink item={item} /></> : null}
           {workStatus(item) === "completed" && item.pr ? <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink> : null}
           <WorkTypeChips item={item} />
         </div>

@@ -296,7 +296,7 @@ test("cards land in all four lanes", async ({ page }) => {
   await expect(page.getByTestId("factory-kpi-shipped")).toContainText("3");
 
   const needsYou = page.getByTestId("factory-lane-needs-you");
-  await expect(needsYou).toContainText("Publication awaits approval");
+  await expect(needsYou).toContainText("This work is paused until someone approves it.");
   await expect(needsYou).toContainText("Run failed: tests could not reach the sandbox database");
   await expect(needsYou).toContainText("Expired before a runner picked it up");
   await expect(needsYou).toContainText("Finished with no change to publish");

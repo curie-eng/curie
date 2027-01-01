@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { C, R } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { instantMs } from "../../lib/time";
 import { Card, Dot, EmptyState, Notice, Tabs, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
@@ -19,7 +20,9 @@ import {
   REFETCH_MS,
   STAGE_COLOR,
   STATE_LANE,
+  ApprovalsLink,
   StatePill,
+  causeText,
   issueRef,
   type LaneId,
   type State,
@@ -207,7 +210,7 @@ function Overview({ items, query }: { items: WorkItemOutcome[]; query: Parameter
         </div>
       ) : null}
       {query.isPending ? <Notice>Loading work items…</Notice> : null}
-      {query.error ? <Notice>{`Could not load work items: ${String(query.error)}`}</Notice> : null}
+      {query.error ? <Notice>{`Could not load work items: ${errorText(query.error)}`}</Notice> : null}
       {!query.isPending && !query.error && items.length === 0 ? (
         <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
@@ -407,7 +410,7 @@ function LaneCard({
       </ExtLink>
       <div style={{ margin: "4px 0 8px", lineHeight: 1.35 }}>{item.title ?? ref}</div>
       {lane === "needs-you" ? (
-        <div style={{ fontSize: 11, color: C.warn, margin: "-2px 0 8px", lineHeight: 1.35 }}>{item.actionable_cause}</div>
+        <div style={{ fontSize: 11, color: C.warn, margin: "-2px 0 8px", lineHeight: 1.35 }}>{causeText(item)}</div>
       ) : null}
       {stages.length > 0 ? (
         <div data-testid="factory-card-track" style={{ display: "flex", gap: 3, marginBottom: 8 }}>
@@ -424,7 +427,7 @@ function LaneCard({
       <Meta>
         <StatePill state={item.state} />
         <OriginChip item={item} />
-        {lane === "needs-you" && item.state === "awaiting_approval" ? <WaitingLink item={item} /> : null}
+        {lane === "needs-you" && item.state === "awaiting_approval" ? <><ApprovalsLink /><WaitingLink item={item} /></> : null}
         {lane === "shipped" && item.pr ? (
           <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink>
         ) : null}
