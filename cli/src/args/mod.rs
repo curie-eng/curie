@@ -1598,13 +1598,15 @@ pub(crate) enum FactoryAction {
         /// Defaults to 25 for a Claude model on an Anthropic key. The SDK
         /// prices every other model at one flat rate, far above most of them,
         /// so their default is 1000 and the model key's credit limit is the
-        /// spending cap.
+        /// spending cap. A rerun keeps the limit an agent has, except the
+        /// earlier default 5; pass 5 to keep that.
         #[arg(long)]
         budget: Option<f64>,
         /// Output token allowance for each run of the deployed agent
         /// (max_output_tokens_per_run), the implementer and its reviewers
-        /// together. Must be > 0. Defaults to 500000, or to what was set on
-        /// the agent before.
+        /// together. Must be > 0. Defaults to 500000. A rerun keeps the
+        /// limit an agent has, except the earlier default 250000; pass 250000
+        /// to keep that.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
         output_tokens: Option<u64>,
         /// Agent to deploy. On a release that already records factory intake

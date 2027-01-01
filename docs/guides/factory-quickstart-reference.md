@@ -290,9 +290,10 @@ created again, `cluster up` keeps the recorded model credential, and the App
 setup, deploy, surface, deadline, publication policy, and budget are applied
 again to the same result.
 A ceiling or output allowance that you set later with `curie cluster budget` is
-kept, unless the rerun passes `--budget` or `--output-tokens`. Earlier
-quickstarts wrote 5 USD and 250000 output tokens on every agent, so a rerun
-treats those two values as not set and writes the current defaults.
+kept, unless the rerun passes `--budget` or `--output-tokens`. Two
+values are not kept, because they are earlier quickstart defaults: 5 USD and
+250000 output tokens. A rerun replaces each with the current default. To keep
+one, pass it as a flag.
 
 By default, each run prints the Kubernetes context once and one line for each
 step it performs. Cluster installation inference notices remain visible. The

@@ -68,8 +68,8 @@ pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
 /// factory use 9 to 193 million tokens, mostly cache reads, which is about 3 to
 /// 21 USD at Claude Sonnet prices.
 pub const DEFAULT_BUDGET_USD: f64 = 25.0;
-/// The ceiling every earlier quickstart wrote. A rerun reads it on an agent as
-/// one nobody chose, and replaces it.
+/// The earlier quickstart default. A rerun reads it on an agent as a ceiling
+/// nobody chose, and replaces it.
 pub const LEGACY_BUDGET_USD: f64 = 5.0;
 /// The session ceiling for a model that is not Claude. The agent SDK enforces
 /// the ceiling on its own estimate, which prices such a model far above its
@@ -82,8 +82,7 @@ pub const UNPRICED_MODEL_BUDGET_USD: f64 = 1000.0;
 /// reviewers together (#4939). The generic platform default stays 100000; the
 /// factory deploys with this larger one.
 pub const DEFAULT_OUTPUT_TOKENS_PER_RUN: u64 = 500_000;
-/// The allowance every earlier quickstart wrote, sized for the implementer
-/// alone. A rerun replaces it like [`LEGACY_BUDGET_USD`].
+/// The earlier quickstart default, sized for the implementer alone. A rerun replaces it like [`LEGACY_BUDGET_USD`].
 pub const LEGACY_OUTPUT_TOKENS_PER_RUN: u64 = 250_000;
 pub const DEFAULT_AGENT: &str = "dark-factory";
 pub const GVISOR_OFF_SET: &str = "security.gvisor.mode=off";
@@ -3023,7 +3022,7 @@ mod tests {
             model: DEFAULT_MODEL.into(),
             org: None,
             execution_deadline_seconds: DEFAULT_DEADLINE_SECONDS,
-            budget_usd: DEFAULT_BUDGET_USD,
+            budget_usd: quickstart_budget(None, DEFAULT_MODEL),
             output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
             limit_flags: Vec::new(),
             chart: "charts/curie".into(),
@@ -3370,7 +3369,7 @@ mod tests {
         assert!(text.contains("--add github=acme/widgets"), "{text}");
         assert!(text.contains("--execution-deadline 10800"), "{text}");
         assert!(text.contains("--policy auto"), "{text}");
-        assert!(text.contains("--limit 25"), "{text}");
+        assert!(text.contains("--limit 1000"), "{text}");
         assert!(text.contains("use CURIE_CREDENTIALS (no prompt)"), "{text}");
         assert!(!text.contains("registration link"), "{text}");
         assert!(plan_touches_forbidden_tool(&lines).is_none(), "{text}");
@@ -3421,10 +3420,11 @@ mod tests {
         assert!(!rerun.contains("--budget"), "{rerun}");
         // A limit that was passed is carried even when it equals the default:
         // without it the rerun would keep what the agent has.
-        input.limit_flags = limit_flags(Some(20.0), Some(DEFAULT_OUTPUT_TOKENS_PER_RUN));
+        input.limit_flags =
+            limit_flags(Some(input.budget_usd), Some(DEFAULT_OUTPUT_TOKENS_PER_RUN));
         let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
         assert!(
-            text.contains(" --budget 20 --output-tokens 500000 --app-id"),
+            text.contains(" --budget 1000 --output-tokens 500000 --app-id"),
             "{text}"
         );
     }
@@ -3654,7 +3654,7 @@ mod tests {
             "create agent dark-factory only if absent, with initial surface github=acme/widgets and the tracker default label; preserve an existing agent".to_string(),
             format!("curie cluster overrides dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --execution-deadline 10800"),
             format!("curie cluster publication-policy dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --policy auto"),
-            format!("curie cluster budget dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --limit 25 --output-tokens 500000"),
+            format!("curie cluster budget dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --limit 1000 --output-tokens 500000"),
             "without --budget and --output-tokens, an agent that already exists keeps its USD limit, unless that is the old default 5, and its output token limit, unless that is the old default 250000".to_string(),
             format!("curie cluster deploy --context {KIND_CONTEXT} --namespace curie --release curie --plugin-dir {} --agent dark-factory --env prod --repo acme/widgets", dir.display()),
             format!("curie cluster surfaces dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --add github=acme/widgets"),
