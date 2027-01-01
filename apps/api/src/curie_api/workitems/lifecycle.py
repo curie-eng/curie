@@ -1300,11 +1300,11 @@ async def _lineage_closed_for(
 
 
 def _has_no_change_marker(detail: str | None) -> bool:
-    """Whether the reply opens with the declared no-change marker.
+    """Whether any line starts with the no-change marker.
 
-    Only the opening counts: a later line, blockquote, or emphasis does not
-    qualify. A reply opening with ``Could not complete:`` never qualifies, and
-    "No changes needed because" does not count.
+    Leading whitespace on the line, then one leading run of blockquote (`>`)
+    and emphasis (`*` and `_`) markers, is ignored. A marker later in the
+    line does not count, and "No changes needed because" does not count.
     """
 
     return no_change_marker_line(detail) is not None

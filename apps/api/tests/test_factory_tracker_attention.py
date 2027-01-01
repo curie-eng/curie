@@ -8,6 +8,11 @@ from datetime import UTC, datetime
 
 import pytest
 from curie_api.factory_card import CardInput, render_card
+from curie_api.factory_no_change import (
+    no_change_marker_line,
+    no_change_reason,
+    opening_no_change_marker_line,
+)
 from curie_api.factory_notices import public_result_detail, result_section, status_body
 from curie_api.factory_run_handoff import (
     RunHandoff,
@@ -110,14 +115,40 @@ def test_no_change_answer_is_bounded_and_ignores_following_lines() -> None:
         "_No changes needed: existing tests cover this.",
     ],
 )
-def test_no_change_answer_requires_the_reply_to_open_with_the_marker(marker: str) -> None:
-    assert agent_no_change_answer(f"Earlier context.\n\n{marker}") is None
-
-
-def test_no_change_answer_accepts_an_opening_marker() -> None:
-    assert agent_no_change_answer("No changes needed: existing tests cover this.") == (
+def test_no_change_answer_uses_the_completion_marker_rules(marker: str) -> None:
+    assert no_change_marker_line(f"Earlier context.\n\n{marker}") is not None
+    assert agent_no_change_answer(f"Earlier context.\n\n{marker}") == (
         r"existing tests cover this\."
     )
+
+
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "Earlier context.\n\nNo changes needed: existing tests cover this.",
+        "> No changes needed: existing tests cover this.",
+        "**No changes needed:** existing tests cover this.",
+        "_No changes needed: existing tests cover this.",
+        "Could not complete: needs a decision.\nNo changes needed: existing tests cover this.",
+        "No changes needed:",
+        "No changes needed:   ",
+        "   \n",
+    ],
+)
+def test_no_change_reason_requires_an_opening_marker_with_a_reason(detail: str) -> None:
+    if detail.lstrip().startswith("No changes needed:"):
+        assert opening_no_change_marker_line(detail) is not None
+    else:
+        assert opening_no_change_marker_line(detail) is None
+    assert no_change_reason(detail) is None
+
+
+def test_no_change_reason_accepts_an_opening_marker() -> None:
+    detail = "No changes needed: existing tests cover this.\nMore detail."
+    assert opening_no_change_marker_line(detail) == (
+        "No changes needed: existing tests cover this."
+    )
+    assert no_change_reason(detail) == "existing tests cover this."
 
 
 def test_omitted_human_decision_is_not_attributed_to_agent() -> None:
