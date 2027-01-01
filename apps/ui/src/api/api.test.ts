@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { bundleFileTree, buildBundleZip, bundleTreeFromFiles, nextVersionLabel } from "./bundle";
+import { bundleFileTree, buildBundleZip, nextVersionLabel } from "./bundle";
 import {
   createAgent,
   updateAgent,
@@ -9,6 +9,7 @@ import {
   addAgentSurface,
   removeAgentSurface,
   uploadBundle,
+  createVersionFromEdits,
   BundleValidationError,
   ApiError,
   getVersionFiles,
@@ -160,33 +161,6 @@ describe("nextVersionLabel (redeploy)", () => {
   });
 });
 
-describe("bundleTreeFromFiles (redeploy re-pack)", () => {
-  it("preserves every file and keeps an existing manifest untouched", () => {
-    const manifest = JSON.stringify({ name: "deal-desk", description: "keep me" });
-    const tree = bundleTreeFromFiles("deal-desk", [
-      { path: ".claude-plugin/plugin.json", content: manifest },
-      { path: "skills/deal-desk/SKILL.md", content: "edited body" },
-      { path: "policy.yaml", content: "approver: J. Whitfield" },
-    ]);
-    // nothing dropped, and the manifest we passed is not overwritten
-    expect(Object.keys(tree).sort()).toEqual(
-      [".claude-plugin/plugin.json", "policy.yaml", "skills/deal-desk/SKILL.md"].sort(),
-    );
-    expect(tree[".claude-plugin/plugin.json"]).toBe(manifest);
-    expect(tree["skills/deal-desk/SKILL.md"]).toBe("edited body");
-  });
-
-  it("synthesizes a manifest from the first skill when the bundle lacks one", () => {
-    const tree = bundleTreeFromFiles("deal-desk", [
-      { path: "skills/deal-desk/SKILL.md", content: "---\nname: deal-desk\ndescription: Approves deals\n---\n# body" },
-    ]);
-    expect(Object.keys(tree)).toContain(".claude-plugin/plugin.json");
-    const manifest = JSON.parse(tree[".claude-plugin/plugin.json"]);
-    expect(manifest.name).toBe("deal-desk");
-    expect(manifest.description).toBe("Approves deals");
-  });
-});
-
 describe("agent-detail client calls", () => {
   it("lists versions and deployments at the right URLs", async () => {
     const fetchMock = vi.fn().mockImplementation(() => Promise.resolve(jsonResponse(200, [])));
@@ -195,6 +169,25 @@ describe("agent-detail client calls", () => {
     await listDeployments("a1");
     expect(fetchMock.mock.calls[0][0]).toBe("/api/agents/a1/versions");
     expect(fetchMock.mock.calls[1][0]).toBe("/api/deployments?agent_id=a1");
+  });
+
+  it("posts only the edits to the base version and maps validator issues", async () => {
+    const edits = { version_label: "v0.1.1", created_by: "ui", files: { "skills/x/SKILL.md": "new" } };
+    const fetchMock = vi.fn().mockResolvedValueOnce(jsonResponse(201, { id: "v2" }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(createVersionFromEdits("a1", "v1", edits)).resolves.toEqual({ id: "v2" });
+    const [target, init] = fetchMock.mock.calls[0];
+    expect([target, init.method, JSON.parse(init.body)]).toEqual(["/api/agents/a1/versions/v1/bundle/edits", "POST", edits]);
+
+    const issue = { code: "skill.frontmatter_missing", message: "no frontmatter", location: "skills/x/SKILL.md" };
+    fetchMock.mockResolvedValueOnce(jsonResponse(422, { detail: { detail: "bundle failed validation", errors: [issue] } }));
+    const invalid = await createVersionFromEdits("a1", "v1", edits).catch((e: unknown) => e);
+    expect(invalid).toBeInstanceOf(BundleValidationError);
+    expect((invalid as BundleValidationError).issues).toEqual([issue]);
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(409, { detail: "no longer the deployed version" }));
+    const conflict = await createVersionFromEdits("a1", "v1", edits).catch((e: unknown) => e);
+    expect(conflict).toMatchObject({ name: "ApiError", status: 409, message: "no longer the deployed version" });
   });
 
   it("reads bundle files and surfaces a 404 as ApiError(status=404)", async () => {

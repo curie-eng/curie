@@ -15,7 +15,10 @@ import {
   patchAgentChannel,
   addAgentSurface,
   removeAgentSurface,
+  uploadBundle,
   createDeployment,
+  createVersionFromEdits,
+  ApiError,
   type AgentOut,
   type VersionOut,
   type DeploymentOut,
@@ -26,8 +29,8 @@ import {
 // classes (the hooks branch on `instanceof ApiError`) and the untouched helpers.
 // `patchAgentChannel` is mocked for the channel-edit tests; `updateAgent` for the
 // model-edit tests; `createDeployment` for the promote-to-prod tests;
-// createVersion/uploadBundle are stubbed so the deploy path never hits the
-// network even though these tests don't exercise it.
+// `createVersionFromEdits` for the skill deploy tests. `uploadBundle` is stubbed to
+// prove an edit never uploads an archive.
 vi.mock("../../api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/client")>();
   return {
@@ -40,7 +43,7 @@ vi.mock("../../api/client", async (importOriginal) => {
     patchAgentChannel: vi.fn(),
     addAgentSurface: vi.fn(),
     removeAgentSurface: vi.fn(),
-    createVersion: vi.fn(),
+    createVersionFromEdits: vi.fn(),
     uploadBundle: vi.fn(),
     createDeployment: vi.fn(),
   };
@@ -185,6 +188,37 @@ describe("Co-worker bundle editor", () => {
     expect(screen.getByRole("button", { name: "Deploy new version" })).toBeInTheDocument();
     expect(screen.queryByTestId("channel-input")).toBeNull();
     expect(screen.queryByTestId("agent-memory")).toBeNull();
+  });
+
+  const OTHER = { path: "skills/other/SKILL.md", content: "---\nname: other\ndescription: o\n---\n# other" };
+
+  it("sends only the edited skill against the active version, then deploys the result", async () => {
+    const user = userEvent.setup();
+    vi.mocked(getVersionFiles).mockResolvedValue({ files: [...FILES.files, OTHER] });
+    vi.mocked(createVersionFromEdits).mockResolvedValue(version("v3", "v0.2.1"));
+    renderBundleEditor();
+    const editor = await screen.findByTestId("skill-editor");
+    await user.type(editor, " more");
+    await user.click(screen.getByRole("button", { name: "Deploy new version" }));
+
+    expect(await screen.findByTestId("deploy-success")).toHaveTextContent("Deployed v0.2.1");
+    expect(vi.mocked(createVersionFromEdits).mock.calls.map((call) => call.slice(0, 3))).toEqual([
+      ["a1", "v1", { version_label: "v0.2.1", created_by: "ui", files: { [FILES.files[0].path]: FILES.files[0].content + " more" } }],
+    ]);
+    expect(vi.mocked(createDeployment).mock.calls[0][0]).toMatchObject({ agent_id: "a1", version_id: "v3" });
+    expect(uploadBundle).not.toHaveBeenCalled();
+  });
+
+  it("keeps the edit and deploys nothing when the base is no longer the deployed version", async () => {
+    const user = userEvent.setup();
+    vi.mocked(createVersionFromEdits).mockRejectedValue(new ApiError(409, "no longer the deployed version"));
+    renderBundleEditor();
+    await user.type(await screen.findByTestId("skill-editor"), " more");
+    await user.click(screen.getByRole("button", { name: "Deploy new version" }));
+
+    expect(await screen.findByTestId("deploy-error")).toHaveTextContent("no longer the deployed version");
+    expect(screen.getByTestId("skill-editor")).toHaveValue(FILES.files[0].content + " more");
+    expect(createDeployment).not.toHaveBeenCalled();
   });
 });
 

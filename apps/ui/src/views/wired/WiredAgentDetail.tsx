@@ -13,8 +13,7 @@ import { useWired } from "../../state/wired";
 import { useAgentVersions, useVersionFiles } from "../../api/hooks";
 import { channelIdentityKey, channelNamedIdentity } from "../../lib/format";
 import {
-  createVersion,
-  uploadBundle,
+  createVersionFromEdits,
   createDeployment,
   getExpectedPrincipal,
   updateAgent,
@@ -24,11 +23,10 @@ import {
   BundleValidationError,
   ApiError,
   SLACK_ADDRESS_RE,
-  type BundleFile,
   type BundleIssue,
   type ChannelBinding,
 } from "../../api/client";
-import { buildBundleZipFromFiles, nextVersionLabel } from "../../api/bundle";
+import { nextVersionLabel } from "../../api/bundle";
 import { formatBundleFileText } from "./bundleFileText";
 
 function isSkillFile(path: string): boolean {
@@ -96,8 +94,8 @@ const TEAM_SCOPE_BINDING_KINDS = new Set(["github", "gitlab", "jira"]);
 // The wired agent-detail surface (FX2 headline). Opens from the Agents list:
 // loads the agent's active version, shows its bundle's skills, lets you edit each
 // skills/*/SKILL.md in the same editor as the create modal, and ships a new
-// version via the create-path sequence (POST version + PUT bundle + activate
-// deployment) carrying the edited content — nothing else in the bundle is lost.
+// version: POST only the edited files against the active version, then activate a
+// deployment. The server carries every other file of the bundle over unchanged.
 export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: { agentIdOverride?: string | null; variant?: "full" | "bundle" | "communication" | "routing" } = {}) {
   const { state, dispatch } = useStore();
   const { agents, refetch } = useWired();
@@ -180,8 +178,8 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
     setModelError(null);
   }, [agent?.id, agent?.model]);
 
-  // The whole bundle tree (item 4): every file is browsable; only SKILL.md files
-  // are editable, the rest are read-only views.
+  // The bundle's readable files (item 4), not its whole tree: scripts, hooks and
+  // binaries are stored but not listed. Only SKILL.md files are editable here.
   const allFiles = files.files ?? [];
   const skillFiles = useMemo(() => (files.files ?? []).filter((f) => isSkillFile(f.path)), [files.files]);
 
@@ -330,23 +328,28 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
   // reducer lands on Overview, so navigate explicitly instead.
   const back = () => dispatch({ type: "go", nav: "agents" });
 
-  const dirty = useMemo(
-    () => (files.files ?? []).some((f) => (edited[f.path] ?? f.content) !== f.content),
-    [files.files, edited],
-  );
+  const edits = useMemo(() => {
+    const changed: Record<string, string> = {};
+    for (const f of skillFiles) {
+      const next = edited[f.path] ?? f.content;
+      if (next !== f.content) changed[f.path] = next;
+    }
+    return changed;
+  }, [skillFiles, edited]);
+  const dirty = Object.keys(edits).length > 0;
 
   const deploy = async () => {
-    if (!agentId || !agent || deploying || !files.files) return;
+    const baseVersionId = versions.activeVersionId;
+    if (!agentId || !baseVersionId || deploying || !files.files) return;
     const expectedPrincipal = getExpectedPrincipal();
     setDeploying(true);
     setDeployError(null);
     setIssues([]);
     const label = nextVersionLabel(versions.versions.map((v) => v.version_label));
-    const merged: BundleFile[] = files.files.map((f) => ({ path: f.path, content: edited[f.path] ?? f.content }));
     try {
-      const version = await createVersion(agentId, { version_label: label, created_by: "ui" }, expectedPrincipal);
-      const archive = await buildBundleZipFromFiles(agent.name, merged);
-      await uploadBundle(agentId, version.id, archive, expectedPrincipal);
+      const version = await createVersionFromEdits(
+        agentId, baseVersionId, { version_label: label, created_by: "ui", files: edits }, expectedPrincipal,
+      );
       await createDeployment({ agent_id: agentId, version_id: version.id, environment: state.env }, expectedPrincipal);
       setDeployedLabel(label);
       dispatch({ type: "toast", message: `Deployed ${label}` });

@@ -100,6 +100,11 @@ honest `ComingSoon` stub (the Workspace section of Settings).
   `/agents/{id}/versions`, packages the editor's skill.md into a plugin bundle
   client-side (jszip), and PUTs it to `/agents/{id}/versions/{vid}/bundle`. The
   bundle validator's 422 `errors[]` render inline under the editor.
+- Edit skills + Deploy new version: POSTs only the edited `SKILL.md` files to
+  `/agents/{id}/versions/{vid}/bundle/edits`, where `{vid}` is the active
+  version, then activates a deployment of the version it returns. The API copies
+  every other file of the bundle unchanged. Never pack an archive from
+  `/files`: it lists only part of the bundle.
 - Agent detail > Behavior packs: a settings-style panel over
   `GET/PUT /agents/{id}/behavior-packs` (#870). Toggles each opt-in pack (load
   lines, tips, greeting/help short-circuits, the nav hub button) and edits its
