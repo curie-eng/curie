@@ -162,7 +162,7 @@ from channel_protocol.reply import (
     ReplyUpdate,
 )
 from curie_channel_gateway.reply_errors import InvalidReplyTargetError, reply_error_response
-from curie_internal.factory_cause import PERSONAL_RESUME_STEPS
+from curie_internal.factory_cause import PERSONAL_RESUME_STEPS, stop_cause
 from curie_internal.factory_draft import UNAPPROVED_DRAFT_LINE
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
@@ -783,6 +783,7 @@ def _render(row: RowMapping, reports: Sequence[RowMapping]) -> CardRender:
     request = CardRequest(
         status=str(row["status"]),
         terminal_cause=_str(row["terminal_cause"]),
+        detail=_str(row["terminal_detail"]),
         first=row["sequence"] == row["first_sequence"],
         declaration=dict(declaration) if isinstance(declaration, dict) else None,
         reports=card_reports([dict(report) for report in reports]),
@@ -1246,6 +1247,8 @@ class PostgresFactorySlackStore:
             result = await connection.execute(
                 text(f"""
                     SELECT q.terminal_cause, r.phase, r.loop_round,
+                           (SELECT n.detail FROM {self._notices} n
+                             WHERE n.execution_request_id = q.id) AS detail,
                            {self._restart_here} AS restart_here
                       FROM {self._requests} q
                       JOIN {self._work_items} w ON w.id = q.work_item_id
@@ -1262,7 +1265,8 @@ class PostgresFactorySlackStore:
         return public_stop_text(
             stopped["phase"],
             stopped["loop_round"],
-            stopped["terminal_cause"],
+            # Only which limit it was, never the recorded text.
+            stop_cause(stopped["terminal_cause"], stopped["detail"]),
             issue_url=issue_url,
             pull_url=pull_url,
             restart_here=stopped["restart_here"] is True,
@@ -1481,6 +1485,17 @@ class PostgresFactorySlackStore:
                     """),
                         {"id": work.work_item_id},
                     )
+                    if payload.get("cause") == "budget_exceeded":
+                        payload["cause"] = stop_cause(
+                            "budget_exceeded",
+                            await connection.scalar(
+                                text(f"""
+                                SELECT detail FROM {self._notices}
+                                 WHERE execution_request_id = :request
+                            """),
+                                {"request": uuid.UUID(work.post_key.split(":", 1)[1])},
+                            ),
+                        )
             return render_post(work.kind, payload)
         if work.kind == "ready":
             return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
@@ -2226,6 +2241,10 @@ class PostgresFactorySlackStore:
                        AS requester_login,
                    {self._issue_url} AS ticket_url,
                    q.id AS request_id, q.sequence, q.status, q.terminal_cause,
+                   (
+                       SELECT n.detail FROM {self._notices} n
+                        WHERE n.execution_request_id = q.id
+                   ) AS terminal_detail,
                    (w.cancelled_at IS NOT NULL) AS work_item_cancelled,
                    {self._answer_here} AS answer_here,
                    {self._restart_here} AS restart_here,

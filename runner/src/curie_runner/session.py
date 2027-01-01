@@ -2363,7 +2363,7 @@ class SessionRunner:
                         outbound = outbound.model_copy(
                             update={
                                 "message": (
-                                    f"USD budget exceeded (max_usd_per_day={self._max_usd_per_day})"
+                                    f"USD budget exceeded (max_usd_per_run={self._max_usd_per_day})"
                                 )
                             }
                         )

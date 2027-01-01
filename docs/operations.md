@@ -2534,7 +2534,8 @@ Only the cluster message relay delivers that record. Every channel a person read
 gets one plain sentence chosen by the class instead, such as "I couldn't finish
 this request. It was too large to complete in one go. Please try again, or split
 it into smaller parts.", and the full record stays in the worker's `escalating
-event` warning log (#5984).
+event` warning log (#5984). For `budget-exceeded` the sentence says whether the
+cost limit or the output limit for one run was reached.
 Other escalations use that same first line with their own token
 (`delivery-deadline`, `prior-side-effect`, `approval-route-unbound`,
 `approval-approvers-unverifiable`, `approval-route-unsupported`, `approval-no-email-approvers`,

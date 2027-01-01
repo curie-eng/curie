@@ -116,6 +116,36 @@ def test_cluster_message_relay_keeps_the_marked_record(make_harness) -> None:
 
 
 @pytest.mark.parametrize(
+    ("detail", "said"),
+    [
+        ("USD budget exceeded (max_usd_per_run=6.5)", "cost limit for one run"),
+        ("USD budget exceeded (max_usd_per_day=6.5)", "cost limit for one run"),
+        (
+            "run halted: output token budget exceeded (max_output_tokens_per_run=64000)",
+            "output limit for one run",
+        ),
+    ],
+)
+def test_a_budget_stop_in_chat_names_its_limit(make_harness, detail: str, said: str) -> None:
+    async def go() -> None:
+        router, channel, _ = _router()
+        async with make_harness(sink=router) as h:
+            h.runner.default_script = [
+                ErrorEvent(message=detail, classification="budget-exceeded"),
+                Final(text="failed", status=FAIL),
+            ]
+            await h.kernel.process_event(qevent("go", event_id="evt-budget"))
+
+        reply = channel.last_text()
+        assert reply in failure_notice.PLAIN_FAILURE_REPLIES
+        assert said in reply
+        assert "raise this agent's budget" in reply
+        assert "too large" not in reply
+
+    asyncio.run(go())
+
+
+@pytest.mark.parametrize(
     "failure_class",
     [
         pytest.param("runner-timeout-unconfirmed", id="unconfirmed-stop"),

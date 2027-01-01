@@ -597,15 +597,15 @@ def test_a_ci_cause_still_labels_its_details() -> None:
     [
         (
             "output token budget exceeded (max_output_tokens_per_run=64000)",
-            "max_output_tokens_per_run",
-            "64000",
+            "output tokens per run",
+            "64,000",
             "curie cluster budget <agent> --output-tokens <tokens>",
             "--limit",
         ),
         (
-            "USD budget exceeded (max_usd_per_day=6.5)",
-            "max_usd_per_day",
-            "6.5",
+            "USD budget exceeded (max_usd_per_run=6.5)",
+            "cost limit",
+            "$6.50 per run",
             "curie cluster budget <agent> --limit <usd>",
             "--output-tokens",
         ),
