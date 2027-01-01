@@ -131,7 +131,7 @@ describe("WiredOverview parallel boot and React Query /agents cache", () => {
 
     renderWithProviders(<WiredOverview />);
 
-    expect(await screen.findByText("Could not load traces: Error: traces down")).toBeInTheDocument();
+    expect(await screen.findByText("Could not load run history: traces down")).toBeInTheDocument();
   });
 
   it("shares the React Query ['agents'] cache between WiredProvider and useAgents(true)", async () => {

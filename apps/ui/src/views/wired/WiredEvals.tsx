@@ -67,7 +67,7 @@ export function EvalResultsMatrix({ suite }: { suite: string }) {
     return (
       <ComingSoon
         title="The eval matrix is not available"
-        body={`Could not load the matrix from the backend: ${error}`}
+        body={error}
       />
     );
   }

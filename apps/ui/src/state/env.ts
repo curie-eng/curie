@@ -1,4 +1,14 @@
 import type { DeploymentOut, Environment } from "../api/client";
+import { instantMs } from "../lib/time";
+
+// The deployment an environment serves: its newest active one. Deploying appends a
+// row and leaves the older ones "active", so the status alone does not say it. The
+// API lists oldest first, so the later row wins when two read as the same millisecond.
+export function servedDeployment(deployments: DeploymentOut[], env: Environment): DeploymentOut | null {
+  return deployments
+    .filter((d) => d.status === "active" && d.environment === env)
+    .reduce<DeploymentOut | null>((best, d) => (best && instantMs(best.deployed_at) > instantMs(d.deployed_at) ? best : d), null);
+}
 
 // Client-side env scoping: the agent_ids that have an ACTIVE deployment in the
 // given environment. A deployment only counts when it is live (status "active")

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { Card, Button, AreaChart, Chip, Notice } from "../../primitives";
 import { useAgents, useCost } from "../../api/hooks";
 import {
@@ -56,7 +57,7 @@ function CostPanel({ agentId }: { agentId: string }) {
       {loading ? (
         <Notice>Loading cost…</Notice>
       ) : error ? (
-        <Notice>Could not load cost: {error}</Notice>
+        <Notice>{error}</Notice>
       ) : !data ? null : data.cost_known === false ? (
         <div>
           <div style={{ fontSize: 20, color: C.warn, marginBottom: 8 }} data-testid="cost-unknown">Cost unavailable</div>
@@ -118,7 +119,7 @@ function BudgetPanel({ agentId }: { agentId: string }) {
       })
       .catch((e: unknown) => {
         if (!live) return;
-        setError(String(e));
+        setError(errorText(e));
         setLoading(false);
       });
     return () => {
@@ -243,7 +244,7 @@ function KillPanel({ agentId }: { agentId: string }) {
       })
       .catch((e: unknown) => {
         if (!live) return;
-        setError(String(e));
+        setError(errorText(e));
         setLoading(false);
       });
     return () => {

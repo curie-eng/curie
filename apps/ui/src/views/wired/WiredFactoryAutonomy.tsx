@@ -1,6 +1,7 @@
 import { useId, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { formatWhen } from "../../lib/time";
 import { Button, Card, Chip, CliHint, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import {
@@ -50,11 +51,6 @@ const ROW_STYLE = {
 } as const;
 
 const META_STYLE = { fontSize: 11.5, color: C.muted, lineHeight: 1.4 } as const;
-
-function formatWhen(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
-}
 
 function changedText(by: { login: string } | null, at: string | null): string {
   if (!by) return "Not changed yet";

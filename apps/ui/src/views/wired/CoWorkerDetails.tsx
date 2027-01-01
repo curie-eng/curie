@@ -1,6 +1,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { servedDeployment } from "../../state/env";
 import { Button, Card, Notice, SectionTitle, Tabs } from "../../primitives";
 import { useWired } from "../../state/wired";
 import { useAgentVersions, useVersionFiles } from "../../api/hooks";
@@ -153,6 +154,8 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
   const files = bundle.files ?? EMPTY_FILES;
   const version = versions.find((row) => row.id === activeVersionId);
   const deployment = deployments.find((row) => row.status === "active" && row.version_id === activeVersionId);
+  // "prod", "dev" or "prod and dev": every environment serving this version now.
+  const deployedTo = (["prod", "dev"] as const).filter((env) => activeVersionId !== null && servedDeployment(deployments, env)?.version_id === activeVersionId).join(" and ");
   const manifest = useMemo(() => bundleManifest(files), [files]);
   const subagents = useMemo(() => files.filter((file) => isSubagentPath(file.path)), [files]);
   const skills = useMemo(() => files.filter((file) => isSkillPath(file.path)), [files]);
@@ -191,12 +194,12 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
 
   return <div data-testid="coworker-detail">
     <button type="button" onClick={onBack} style={{ display: "block", border: 0, padding: 0, marginBottom: 15, background: "none", color: C.link, fontSize: 12, cursor: "pointer" }}>← All co-workers</button>
-    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}` : "No active deployment"}</DetailBadge>} />
+    <SectionTitle title={member?.agent_name ?? agent?.name ?? "Co-worker"} sub={member && team ? `A co-worker in the ${team.name} team.` : team ? "This co-worker is not assigned to the selected team." : "This co-worker has not been assigned to a team."} eyebrow={team ? undefined : "Installation · Co-workers"} right={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Deployed ${version?.version_label ?? "version"}${deployedTo ? ` to ${deployedTo}` : ""}` : "No active deployment"}</DetailBadge>} />
     <Tabs tabs={DETAIL_TABS} active={tab} onSelect={(next) => { setTab(next); setBundleView(null); setBehaviorOpen(false); }} />
     {sourceStatus ? <Notice>{sourceStatus}</Notice> : null}
     {tab === "overview" ? <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))", gap: 15 }}>
       <DetailCard title="Current deployment">
-        <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? "Active" : "No active deployment"}</DetailBadge>} />
+        <Fact label="Status" value={<DetailBadge tone={deployment ? "green" : "amber"}>{deployment ? `Active${deployedTo ? ` in ${deployedTo}` : ""}` : "No active deployment"}</DetailBadge>} />
         <Fact label="Deployed version" value={deployment ? version?.version_label ?? "Version label unavailable" : "Not deployed"} />
         <Fact label="Team" value={member && team ? team.name : "Not assigned to a team"} />
         <Fact label="Co-worker ID" value={<span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}><code style={{ fontFamily: C.mono, fontSize: 11 }}>{agentId}</code><button type="button" aria-label="Copy co-worker ID" title="Copy co-worker ID" onClick={() => { void navigator.clipboard.writeText(agentId).then(() => { setIdCopied(true); window.setTimeout(() => setIdCopied(false), 2000); }); }} style={{ border: 0, background: "none", color: C.link, cursor: "pointer", fontSize: 15, padding: 2 }}>⧉</button>{idCopied ? <span style={{ color: C.muted, fontSize: 11 }}>Copied</span> : null}</span>} />

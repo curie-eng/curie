@@ -56,6 +56,16 @@ describe("chrome workspace name", () => {
   });
 });
 
+describe("sidebar workspace box", () => {
+  it("is plain text: no dead button and no environment claim", () => {
+    vi.mocked(useWired).mockReturnValue(wiredValue({ orgName: "Globex Corporation" }));
+    renderChrome();
+    expect(screen.queryByRole("button", { name: /Globex Corporation/ })).toBeNull();
+    expect(screen.queryByText("production")).toBeNull();
+    expect(screen.getByTestId("sidebar-workspace")).toHaveTextContent(/^GGlobex Corporation$/);
+  });
+});
+
 describe("sidebar navigation order", () => {
   it("lists the demo pages in order and keeps Settings", () => {
     vi.mocked(useWired).mockReturnValue(wiredValue({}));

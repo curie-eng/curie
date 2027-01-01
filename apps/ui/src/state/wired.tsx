@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getAgents, getConfig, type AgentOut } from "../api/client";
+import { errorText } from "../lib/errors";
 
 // Fallback workspace name shown while config is loading.
 const DEFAULT_ORG_NAME = "Curie";
@@ -71,7 +72,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
   const orgName = configQuery.data?.org_name || DEFAULT_ORG_NAME;
   const defaultModel = configQuery.data?.default_model || null;
   const loading = agentsQuery.isPending || (agentsQuery.isFetching && agentsQuery.data === undefined);
-  const error = agentsQuery.error ? String(agentsQuery.error) : null;
+  const error = agentsQuery.error ? errorText(agentsQuery.error) : null;
 
   const value = useMemo<WiredData>(
     () => ({

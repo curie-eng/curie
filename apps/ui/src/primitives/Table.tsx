@@ -17,19 +17,29 @@ export function Table({
   columns,
   headers,
   rows,
+  className,
 }: {
+  /** Names the table for a phone rule in styles.css that drops columns. */
+  className?: string;
   columns: string;
   headers: string[];
   rows: TableRow[];
 }) {
+  // A row with an accent rail is inset from it. Every row and the header take the
+  // same inset, or the header would not line up with the cells below it.
+  const inset = {
+    paddingLeft: rows.some((r) => r.accent) ? 12 : 0,
+    borderLeft: "2px solid transparent",
+  };
   return (
-    <div>
+    <div className={className}>
       <div
         style={{
+          ...inset,
           display: "grid",
           gridTemplateColumns: columns,
           gap: 12,
-          padding: "0 0 12px",
+          paddingBottom: 12,
           fontSize: 12,
           color: C.muted,
           borderBottom: "1px solid " + C.border,
@@ -42,10 +52,13 @@ export function Table({
       {rows.map((r) => {
         const clickable = !!r.onClick;
         const base = {
+          ...inset,
           display: "grid",
           gridTemplateColumns: columns,
           gap: 12,
-          padding: "13px 0" + (r.accent ? " 13px 12px" : ""),
+          paddingTop: 13,
+          paddingBottom: 13,
+          paddingRight: 0,
           alignItems: "center",
           borderBottom: "1px solid " + C.border,
           background: "transparent",
@@ -71,7 +84,7 @@ export function Table({
             key={r.key}
             type="button"
             onClick={r.onClick}
-            style={{ ...base, border: "none", cursor: "pointer" }}
+            style={{ ...base, borderTop: 0, borderRight: 0, cursor: "pointer" }}
             {...hoverBg("transparent", C.hover)}
           >
             {r.cells.map((c, i) => (

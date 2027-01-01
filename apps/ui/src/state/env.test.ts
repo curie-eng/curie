@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { agentIdsForEnv, hiddenAgentIdsForEnv } from "./env";
+import { agentIdsForEnv, hiddenAgentIdsForEnv, servedDeployment } from "./env";
 import type { DeploymentOut, Environment } from "../api/client";
 
 // Deployment builder mirroring the fixtures used in hooks.test.ts / WiredVersions.test.ts.
@@ -16,6 +16,14 @@ const dep = (
   status,
   deployed_at: "2026-07-08T00:00:00Z",
   workspace_enabled: false,
+});
+
+describe("servedDeployment", () => {
+  it("takes the later of two deployments in the same millisecond, as the worker does", () => {
+    const first = { ...dep("a", "prod"), id: "first", deployed_at: "2026-07-08T12:00:00.123100Z" };
+    const second = { ...first, id: "second", deployed_at: "2026-07-08T12:00:00.123900Z" };
+    expect(servedDeployment([first, second], "prod")?.id).toBe("second");
+  });
 });
 
 describe("agentIdsForEnv (client-side env scoping)", () => {

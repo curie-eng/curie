@@ -96,7 +96,7 @@ test("lists work items and opens a detail with the CI unavailable reason", async
 
   const row = page.getByTestId("work-item-row");
   await expect(row).toHaveCount(1);
-  await expect(row).toContainText("published");
+  await expect(row).toContainText("Published");
   await expect(row.getByRole("link", { name: /acme-corp\/acme-bot#2577/ })).toHaveAttribute(
     "href",
     "https://github.com/acme-corp/acme-bot/issues/2577",
@@ -106,7 +106,7 @@ test("lists work items and opens a detail with the CI unavailable reason", async
   const detail = page.getByTestId("work-item-detail");
   await expect(detail).toBeVisible();
   await expect(detail).toContainText("unavailable");
-  await expect(detail).toContainText("app_not_configured");
+  await expect(detail).toContainText("app not configured");
   await expect(detail).toContainText(/not asserted by the platform/i);
 });
 

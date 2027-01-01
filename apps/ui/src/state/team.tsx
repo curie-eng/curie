@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { listCoworkerTeams, type CoworkerTeam } from "../api/client";
+import { errorText } from "../lib/errors";
 
 interface TeamSelection {
   teams: CoworkerTeam[];
@@ -37,7 +38,7 @@ export function TeamProvider({ children }: { children: ReactNode }) {
       selectedId: team?.id ?? null,
       select,
       loading: query.isPending,
-      error: query.error ? String(query.error) : null,
+      error: query.error ? errorText(query.error) : null,
     }}>
       {children}
     </TeamContext.Provider>

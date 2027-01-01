@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
+import { formatWhen } from "../../lib/time";
 import { Card, SectionTitle, EmptyState, Notice, Button, CliHint, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
@@ -12,7 +14,7 @@ import {
   type MemoryRule,
   type WorkItemOutcome,
 } from "../../api/client";
-import { OriginChip, issueRef } from "./factoryParts";
+import { ApprovalsLink, OriginChip, STATE_LABEL, causeText, issueRef, plainCode } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Factory outcomes console (#2577): the GitHub-issue-driven agent's queue of
@@ -114,7 +116,7 @@ export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } =
       ) : null}
 
       {listQuery.isPending ? <Notice>Loading work items…</Notice> : null}
-      {listQuery.error ? <Notice>{`Could not load work items: ${String(listQuery.error)}`}</Notice> : null}
+      {listQuery.error ? <Notice>{`Could not load work items: ${errorText(listQuery.error)}`}</Notice> : null}
       {!listQuery.isPending && !listQuery.error && items.length === 0 ? (
         <EmptyState title="No coworker work items yet" sub="Once the coworker picks up a GitHub issue, it shows up here." />
       ) : null}
@@ -132,7 +134,7 @@ export function WiredWorkItems({ agentId: fixedAgentId }: { agentId?: string } =
       {selectedId ? (
         <div style={{ marginTop: 20 }}>
           {detailQuery.isPending ? <Notice>Loading work item…</Notice> : null}
-          {detailQuery.error ? <Notice>{`Could not load work item: ${String(detailQuery.error)}`}</Notice> : null}
+          {detailQuery.error ? <Notice>{`Could not load work item: ${errorText(detailQuery.error)}`}</Notice> : null}
           {detailQuery.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
           {detailQuery.data?.item ? <WorkItemDetail item={detailQuery.data.item} onChanged={refresh} /> : null}
         </div>
@@ -178,7 +180,7 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
           color: C.text2,
         }}
       >
-        {item.state}
+        {STATE_LABEL[item.state]}
       </span>
       <a
         href={item.tracker.url}
@@ -190,7 +192,7 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
         {issueRef(item)}
       </a>
       <span style={{ fontSize: 13, color: C.text2, flex: "1 1 160px", minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-        {item.actionable_cause}
+        {causeText(item)}
       </span>
       <OriginChip item={item} />
       {item.pr ? (
@@ -303,11 +305,11 @@ function WorkItemDetail({ item, onChanged }: { item: WorkItemOutcome; onChanged:
         ) : null}
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>state</div>
-          <div style={{ fontFamily: C.mono }}>{item.state}</div>
+          <div>{STATE_LABEL[item.state]}</div>
         </div>
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>cause</div>
-          <div>{item.actionable_cause}</div>
+          <div>{causeText(item)} {item.state === "awaiting_approval" ? <ApprovalsLink /> : null}</div>
         </div>
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>objective</div>
@@ -317,10 +319,10 @@ function WorkItemDetail({ item, onChanged }: { item: WorkItemOutcome; onChanged:
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>CI</div>
           {item.ci ? (
             <div style={{ fontFamily: C.mono }}>
-              {item.ci.state}
-              {item.ci.reason ? ` — ${item.ci.reason}` : ""}
+              {plainCode(item.ci.state)}
+              {item.ci.reason ? ` (${plainCode(item.ci.reason)})` : ""}
               {" · observed "}
-              <time dateTime={item.ci.observed_at ?? undefined}>{item.ci.observed_at}</time>
+              <time dateTime={item.ci.observed_at ?? undefined}>{formatWhen(item.ci.observed_at)}</time>
             </div>
           ) : (
             <div style={{ color: C.muted }}>no CI observation yet</div>
