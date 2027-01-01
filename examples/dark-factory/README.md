@@ -533,7 +533,9 @@ curie cluster factory \
 curie cluster deploy --plugin-dir ./dark-factory \
   --agent dark-factory --env prod --repo acme-corp/acme-bot
 # Illustrative USD cap for a run that can last 3 hours. Tune it for your model.
-curie cluster budget dark-factory --limit 100
+# The output token limit covers the implementer and its reviewers together; the
+# platform default of 100000 stops an ordinary run.
+curie cluster budget dark-factory --limit 100 --output-tokens 500000
 curie cluster surfaces dark-factory --add github=acme-corp/acme-bot
 
 # Optional. Human approval of each pull request stays the default.

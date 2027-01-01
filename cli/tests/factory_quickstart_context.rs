@@ -37,6 +37,7 @@ fn plan_input() -> PlanInput {
         execution_deadline_seconds: DEFAULT_DEADLINE_SECONDS,
         budget_usd: DEFAULT_BUDGET_USD,
         output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+        limit_flags: Vec::new(),
         chart: "charts/curie".into(),
         credential_in_env: false,
         release_has_real_model: false,

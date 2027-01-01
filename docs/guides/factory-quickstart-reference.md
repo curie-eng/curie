@@ -46,7 +46,7 @@ For the GitHub walkthrough, polling is the intake. There is no webhook, no
 tunnel, and no personal access token. The platform reads the issue for the sandbox.
 
 Quickstart selects automatic initial PR publication and a configured session
-ceiling: 5 USD for a Claude model on an Anthropic key and 1000 USD for anything
+ceiling: 25 USD for a Claude model on an Anthropic key and 1000 USD for anything
 else. The agent SDK enforces the ceiling on its own estimate, and it prices
 every model it doesn't know at one flat rate. For most of them that is far too
 high, so a low ceiling stops a run that cost only a few cents. For a few
@@ -54,7 +54,9 @@ expensive models it is too low, so the real cost can pass the ceiling. With an
 OpenRouter key, set a credit limit on the key itself to cap what you spend. Pass
 `--budget <usd>` to choose another ceiling. Despite the
 `max_usd_per_day` field name, the SDK applies this
-limit per session; it does not aggregate daily spending across runs. See
+limit per session; it does not aggregate daily spending across runs. Each run
+may also produce 500000 output tokens, the implementer and its reviewers
+together; `--output-tokens <n>` sets another limit. See
 [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
 Production agents default to human publication approval. Neither policy merges
 the PR. A trial repository can have no CI, but that outcome carries a no-CI
@@ -288,7 +290,9 @@ created again, `cluster up` keeps the recorded model credential, and the App
 setup, deploy, surface, deadline, publication policy, and budget are applied
 again to the same result.
 A ceiling or output allowance that you set later with `curie cluster budget` is
-kept, unless the rerun passes `--budget` or `--output-tokens`.
+kept, unless the rerun passes `--budget` or `--output-tokens`. Earlier
+quickstarts wrote 5 USD and 250000 output tokens on every agent, so a rerun
+treats those two values as not set and writes the current defaults.
 
 By default, each run prints the Kubernetes context once and one line for each
 step it performs. Cluster installation inference notices remain visible. The
@@ -387,7 +391,7 @@ label to try again. Credit exhaustion continues to use the add-credit remedy.
 The recommended 5 USD of available provider credit is a planning allowance,
 not a guaranteed minimum charge per run. Actual spend depends on the task,
 including the reviewers. Separately, quickstart configures the agent's
-USD ceiling per session, despite the daily-named configuration field: 5 USD for
+USD ceiling per session, despite the daily-named configuration field: 25 USD for
 a Claude model on an Anthropic key and 1000 USD otherwise. Multiple sessions can
 therefore exceed the ceiling in aggregate in one day. Having provider credit
 does not raise the configured session ceiling.
@@ -404,7 +408,8 @@ The second run configures these values:
 | GitHub surface | `github=<owner>/<name>`, one per repository |
 | Execution deadline | 10800 seconds |
 | Publication | `auto` |
-| Budget | Configured session ceiling of 5 USD for a Claude model on an Anthropic key, otherwise 1000 USD; no shared daily ledger |
+| Budget | Configured session ceiling of 25 USD for a Claude model on an Anthropic key, otherwise 1000 USD; no shared daily ledger |
+| Output tokens | 500000 per run, the implementer and its reviewers together |
 
 The card image stays a text checklist unless you later set a public
 `--card-base-url` on the cluster factory command. Polling does not need one.

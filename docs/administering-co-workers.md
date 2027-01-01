@@ -103,7 +103,7 @@ model for each ticket.
 curie cluster overrides dark-factory --model <provider-model-id>
 curie cluster overrides dark-factory --reviewer-model <reviewer-model-id>
 curie cluster overrides dark-factory
-curie cluster budget dark-factory --limit 100 --output-tokens 100000
+curie cluster budget dark-factory --limit 100 --output-tokens 500000
 ```
 
 Values are illustrative. Preserve compatible provider configuration, credentials
