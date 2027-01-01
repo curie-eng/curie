@@ -77,7 +77,11 @@ export function plainCode(code: string): string {
 // is shared with the CLI, and for a pending approval it names a CLI command; the
 // console has an Approvals page, so it says what is going on and links there.
 export function causeText(item: Pick<WorkItemOutcome, "state" | "actionable_cause">): string {
-  if (item.state === "awaiting_approval") return "This work is paused until someone approves it.";
+  if (item.state === "awaiting_approval") {
+    if (item.actionable_cause.startsWith("publication approval")) return "The change is ready. Someone needs to approve publishing it.";
+    if (item.actionable_cause.startsWith("a tool approval")) return "This work is paused until someone approves a tool call.";
+    return "This work is paused until someone approves it.";
+  }
   // "failed: owner_lost" and the like: a bare code after the word for the state.
   return item.actionable_cause.replace(/^(failed: )([a-z0-9_]+)/, (_all, lead: string, code: string) => lead + plainCode(code));
 }

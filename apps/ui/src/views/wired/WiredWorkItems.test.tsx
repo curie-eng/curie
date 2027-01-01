@@ -251,10 +251,22 @@ describe("WiredWorkItems (#2577)", () => {
     renderView();
     const row = await screen.findByTestId("work-item-row");
     expect(row).toHaveTextContent("Needs approval");
-    expect(row).toHaveTextContent("This work is paused until someone approves it.");
+    expect(row).toHaveTextContent("This work is paused until someone approves a tool call.");
     expect(row).not.toHaveTextContent("curie <local|cluster>");
     await userEvent.click(row);
     expect(await screen.findByText("Could not load work item: database is down")).toBeInTheDocument();
+  });
+
+  it("tells a publication approval from a tool approval", async () => {
+    const pending = outcome({
+      state: "awaiting_approval",
+      actionable_cause: "publication approval pending; resolve it with `curie <local|cluster> approvals <agent> --list`",
+    });
+    vi.mocked(listWorkItems).mockResolvedValue({ items: [pending], limit: 50, truncated: false });
+    renderView();
+    expect(await screen.findByTestId("work-item-row")).toHaveTextContent(
+      "The change is ready. Someone needs to approve publishing it.",
+    );
   });
 
   it("renders the empty state, not an error, for an empty install", async () => {
