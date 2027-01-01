@@ -83,6 +83,46 @@ def test_zero_ceiling_is_unlimited() -> None:
     assert not tracker.exceeded
 
 
+def test_implementer_and_subagents_are_one_total() -> None:
+    tracker = BudgetTracker(ceiling=100)
+    tracker.add_increment({"output_tokens": 60}, "msg_main")
+    tracker.add_increment({"output_tokens": 40}, "msg_review", subagent=True)
+    # The result's total is the implementer's alone, so it adds nothing here.
+    tracker.set_total({"output_tokens": 60})
+    assert tracker.used == 100
+    assert not tracker.exceeded
+    tracker.add_increment({"output_tokens": 1}, "msg_review_2", subagent=True)
+    assert tracker.exceeded
+
+
+def test_a_final_count_replaces_the_opening_one() -> None:
+    tracker = BudgetTracker(ceiling=100)
+    tracker.add_increment({"output_tokens": 1}, "msg_a")
+    tracker.add_increment({"output_tokens": 90}, "msg_a")
+    tracker.add_increment({"output_tokens": 1}, "msg_a")
+    assert tracker.used == 90
+
+
+def test_a_forked_subagent_repeating_the_implementers_call_adds_nothing() -> None:
+    tracker = BudgetTracker(ceiling=100)
+    tracker.add_increment({"output_tokens": 90}, "msg_a")
+    tracker.add_increment({"output_tokens": 90}, "msg_a", subagent=True)
+    assert tracker.used == 90
+
+
+def _result(text: str | None, *, output: int, subtype: str = "success") -> ResultMessage:
+    return ResultMessage(
+        subtype=subtype,
+        duration_ms=1,
+        duration_api_ms=1,
+        is_error=subtype != "success",
+        num_turns=1,
+        session_id="s",
+        result=text,
+        usage={"output_tokens": output},
+    )
+
+
 def _event() -> Event:
     return Event(type="message", text="hi", user="U1", ts="1.0")
 
@@ -120,20 +160,13 @@ def test_budget_halt_on_assistant_usage() -> None:
             model="fake",
             usage={"output_tokens": 500},
         ),
-        ResultMessage(
-            subtype="success",
-            duration_ms=1,
-            duration_api_ms=1,
-            is_error=False,
-            num_turns=1,
-            session_id="s",
-            result="done",
-            usage={"output_tokens": 500},
-        ),
+        AssistantMessage(content=[TextBlock(text="and harder")], model="fake"),
+        _result("done", output=500),
     ]
     runner, fake = _runner(script, ceiling=10)
     events = _run(runner, _event())
 
+    assert [e.text.strip() for e in events if e.type == "text_delta"] == ["thinking hard"]
     final = events[-1]
     assert final.type == "final"
     assert final.status == SessionStatus.CLASSIFIED_FAILURE
@@ -143,28 +176,47 @@ def test_budget_halt_on_assistant_usage() -> None:
     assert runner.status == SessionStatus.CLASSIFIED_FAILURE
 
 
-def test_budget_halt_when_usage_only_on_result() -> None:
+@pytest.mark.parametrize("counted_on_message", [False, True])
+def test_a_finished_turn_over_the_ceiling_keeps_its_result(counted_on_message: bool) -> None:
     script = [
-        AssistantMessage(content=[TextBlock(text="quick")], model="fake"),
-        ResultMessage(
-            subtype="success",
-            duration_ms=1,
-            duration_api_ms=1,
-            is_error=False,
-            num_turns=1,
-            session_id="s",
-            result="done",
-            usage={"output_tokens": 999},
+        AssistantMessage(
+            content=[TextBlock(text="all done")],
+            model="fake",
+            usage={"output_tokens": 999} if counted_on_message else None,
         ),
+        _result("all done", output=999),
     ]
+    runner, fake = _runner(script, ceiling=10)
+    events = _run(runner, _event())
+    assert events[-1].type == "final"
+    assert events[-1].status == SessionStatus.DONE
+    assert events[-1].text == "all done"
+    assert not any(e.type == "error" for e in events)
+    assert fake.interrupts == 0
+
+
+def test_a_failed_turn_over_the_ceiling_is_a_budget_halt() -> None:
+    # The worker never retries a budget halt, so a run that failed past its
+    # ceiling must not come back as a retryable failure.
+    script = [_result(None, output=999, subtype="error_during_execution")]
     runner, _ = _runner(script, ceiling=10)
     events = _run(runner, _event())
-    final = events[-1]
-    assert final.type == "final"
-    assert final.status == SessionStatus.CLASSIFIED_FAILURE
-    # The budget error must be present even when the ceiling is only crossed at
-    # the terminal result, so consumers can distinguish it from a model failure.
-    assert any(e.type == "error" and e.classification == BUDGET_CLASSIFICATION for e in events)
+    assert events[-1].status == SessionStatus.CLASSIFIED_FAILURE
+    errors = [e.classification for e in events if e.type == "error"]
+    assert errors[-1] == BUDGET_CLASSIFICATION
+
+
+def test_the_cli_writing_its_own_message_is_not_another_model_call() -> None:
+    script = [
+        AssistantMessage(
+            content=[TextBlock(text="all done")], model="fake", usage={"output_tokens": 999}
+        ),
+        AssistantMessage(content=[TextBlock(text="No response needed.")], model="<synthetic>"),
+        _result("all done", output=999),
+    ]
+    runner, fake = _runner(script, ceiling=10)
+    assert _run(runner, _event())[-1].status == SessionStatus.DONE
+    assert fake.interrupts == 0
 
 
 def test_no_false_halt_from_terminal_double_report() -> None:
@@ -231,6 +283,7 @@ def test_duplicate_usage_does_not_halt_early(new_response: bool) -> None:
                 usage={"output_tokens": 75},
             )
         )
+        script.append(AssistantMessage(content=[TextBlock(text="one more")], model="fake"))
     script.append(
         ResultMessage(
             subtype="success",
@@ -245,8 +298,8 @@ def test_duplicate_usage_does_not_halt_early(new_response: bool) -> None:
     )
     runner, fake = _runner(script, ceiling=150)
     events = _run(runner, _event())
-    # All repeated blocks must be delivered before any budget halt. With a new
-    # response, the halt must land on that response, before the terminal total.
+    # All repeated blocks must be delivered before any budget halt. A new
+    # response that crosses the ceiling is delivered too; the one after it is not.
     texts = [e.text.strip() for e in events if e.type == "text_delta"]
     assert texts == ["block 0", "block 1", "block 2"] + (["new response"] if new_response else [])
     assert fake.interrupts == int(new_response)
@@ -277,6 +330,7 @@ def test_deduplication_resets_each_turn() -> None:
                         message_id="msg_same",
                         usage={"output_tokens": count},
                     ),
+                    AssistantMessage(content=[TextBlock(text="more")], model="fake"),
                     ResultMessage(
                         subtype="success",
                         duration_ms=1,

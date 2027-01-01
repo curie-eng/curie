@@ -75,7 +75,7 @@ from .approval import (
     platform_tool_names,
 )
 from .attachment_access import LAZY_ATTACHMENT_NOTICE, AttachmentAccessTurn
-from .budget import BUDGET_CLASSIFICATION, BudgetTracker
+from .budget import BUDGET_CLASSIFICATION, BudgetTracker, ModelCallUsage
 from .final_answer import (
     FINAL_ANSWER_CLASSIFICATION,
     FINAL_ANSWER_DIAGNOSTIC,
@@ -300,9 +300,10 @@ def _apply_approval_override(final: Final, state: TurnState) -> Final:
 
     What still outranks a pending approval, unchanged:
 
-    - the **budget halt**, checked before this call in ``_drive_turn`` (a run
-      that blew its ceiling has not completed cleanly, and approving it would
-      resume straight back into the same halt);
+    - the **budget halt** of a run that tried to go on past its output ceiling,
+      which ``_drive_turn`` ends before any final exists. A turn that stopped for
+      the approval without another model call keeps the pause, even when its last
+      call crossed the ceiling;
     - a **genuine operator interrupt**, excluded upstream at the
       ``_merge_gate_block`` guard (the operator asked for the turn to stop and
       must get idle-awaiting-input, not a pause behind a decision they did not
@@ -471,6 +472,23 @@ def _track_live_background_tasks(live: set[str], message: object) -> None:
         status = patch.get("status")
         if status in TERMINAL_TASK_STATUSES:
             live.discard(message.task_id)
+
+
+def _starts_model_call(message: object, tracker: BudgetTracker) -> bool:
+    """Whether ``message`` shows a model call the tracker has not counted yet.
+
+    The implementer's calls open with a stream boundary. A subagent's calls, and
+    a harness without partial messages, first show up as an assistant message
+    with a new response id. The CLI's own ``<synthetic>`` messages are not calls.
+    """
+
+    if isinstance(message, PartialMessageBoundary):
+        return message.event_type == "message_start"
+    return (
+        isinstance(message, AssistantMessage)
+        and message.model != "<synthetic>"
+        and tracker.starts_new_call(message.message_id)
+    )
 
 
 class SessionRunner:
@@ -2051,6 +2069,8 @@ class SessionRunner:
                         if self._usage_reporter is not None:
                             # Its tokens were posted as unfinished; move the baseline only.
                             self._usage_reporter.absorb(message)
+                        if self._turn_correlation is not None:
+                            self._turn_correlation.absorb(message)
                         break
                 # Reaching the result, or the iterator's own end, means the old
                 # turn's stream is exhausted; only the timeout leaves it pending.
@@ -2101,7 +2121,7 @@ class SessionRunner:
         if self._status is SessionStatus.AWAITING_APPROVAL:
             return "awaiting_approval"
         if self._status is SessionStatus.CLASSIFIED_FAILURE:
-            return "budget_halted" if tracker.exceeded else "classified_failure"
+            return "budget_halted" if tracker.halted else "classified_failure"
         if self._interrupt_requested:
             return "interrupted"
         return "idle"
@@ -2171,8 +2191,23 @@ class SessionRunner:
         live_background: set[str] = set()
         while True:
             held_for_background = False
+            halt_over_ceiling = False
             async for message in self._session.receive_turn():
                 _track_live_background_tasks(live_background, message)
+                if isinstance(message, ModelCallUsage):
+                    tracker.add_increment(
+                        message.usage, message.message_id, subagent=message.subagent
+                    )
+                    if self._usage_reporter is not None:
+                        self._usage_reporter.observe(message)
+                    if self._turn_correlation is not None:
+                        self._turn_correlation.observe(message)
+                    continue
+                if tracker.exceeded and _starts_model_call(message, tracker):
+                    # The call that crossed the ceiling has ended and the run
+                    # goes on: stop it here, before this call is paid for in full.
+                    halt_over_ceiling = True
+                    break
                 # A result while a background task is still live is the CLI
                 # pausing, not the end of the factory turn (#4902). Accounting
                 # still runs; the next receive_turn on this same session
@@ -2276,8 +2311,22 @@ class SessionRunner:
                         )
                         self._resume_cache_metric_recorded = True
                 else:
-                    tracker.add_increment(usage, message_id=getattr(message, "message_id", None))
-                if background_hold and not tracker.exceeded:
+                    tracker.add_increment(
+                        usage,
+                        getattr(message, "message_id", None),
+                        subagent=getattr(message, "parent_tool_use_id", None) is not None,
+                    )
+                if background_hold and tracker.exceeded:
+                    # The live background work either calls the model itself or
+                    # wakes the implementer, so this run is not finished.
+                    gen.record_result_usage(usage)
+                    await self._report_usage(message)
+                    # This was the CLI's result for the prompt. It is idle now and
+                    # an interrupt produces no second one to wait for.
+                    self._result_pending = False
+                    halt_over_ceiling = True
+                    break
+                if background_hold:
                     # Keep the turn open. Generation usage stays on the
                     # terminal result: record_result_usage keeps the first
                     # positive total and would hide the later one.
@@ -2285,7 +2334,6 @@ class SessionRunner:
                     end_invocation(state)
                     await self._report_usage(message)
                     continue
-                budget_hit = tracker.exceeded
                 events = translate_message(
                     message, state, self._classifier, gen, activity=self._progress_activity
                 )
@@ -2320,25 +2368,41 @@ class SessionRunner:
                     )
                     return
                 pending_usage_result: ResultMessage | None = None
+                budget_hit = False
                 if isinstance(message, ResultMessage):
                     terminal_reason = getattr(message, "terminal_reason", None)
                     cancelled = self._interrupt_requested and not self._timeout_requested
                     subtype = message.subtype or ""
+                    self._merge_gate_block(state)
+                    sdk_final = next(
+                        (outbound for outbound in events if isinstance(outbound, Final)),
+                        None,
+                    )
+                    if sdk_final is not None:
+                        decided_result_final = _apply_approval_override(
+                            self._reclassify(sdk_final), state
+                        )
+                    if tracker.exceeded:
+                        # No other model call followed the one that crossed the
+                        # ceiling. Finished work, or a pause for a person, keeps
+                        # its outcome; a run that failed anyway is a budget halt.
+                        budget_hit = (
+                            decided_result_final is None
+                            or decided_result_final.status is SessionStatus.CLASSIFIED_FAILURE
+                        )
+                        if not budget_hit:
+                            logger.warning(
+                                "turn finished over the output token budget session=%s"
+                                " used=%d max_output_tokens_per_run=%d",
+                                self._session_id,
+                                tracker.used,
+                                self._ceiling,
+                            )
                     result_failed = (
                         self._timeout_requested
                         or budget_hit
                         or (not cancelled and (message.is_error or subtype.startswith("error")))
                     )
-                    if not budget_hit:
-                        self._merge_gate_block(state)
-                        sdk_final = next(
-                            (outbound for outbound in events if isinstance(outbound, Final)),
-                            None,
-                        )
-                        if sdk_final is not None:
-                            decided_result_final = _apply_approval_override(
-                                self._reclassify(sdk_final), state
-                            )
                     gen.record_result_usage(getattr(message, "usage", None))
                     if self._usage_reporter is not None or (
                         self._turn_correlation is not None
@@ -2383,7 +2447,7 @@ class SessionRunner:
                             if live_background:
                                 await self._session.interrupt()
                             self._set_failed(gen)
-                            for line in self._budget_halt_lines():
+                            for line in self._budget_halt_lines(tracker):
                                 yield line
                             return
                         if decided_result_final is None:
@@ -2494,24 +2558,27 @@ class SessionRunner:
                     await self._report_usage(pending_usage_result)
                     pending_usage_result = None
 
-                if budget_hit:
-                    # Budget crossed on a non-terminal message: stop the live run,
-                    # then emit the same error+final pair.
-                    await self._session.interrupt()
-                    self._set_failed(gen)
-                    for line in self._budget_halt_lines():
-                        yield line
-                    return
-
+            if halt_over_ceiling:
+                await self._session.interrupt()
+                if self._stopped_for_a_person():
+                    # A recorded publication or question round had already ended
+                    # the work; only a background task was still running.
+                    break
+                self._set_failed(gen)
+                for line in self._budget_halt_lines(tracker):
+                    yield line
+                return
             if held_for_background:
                 continue
+            # The iterator ran to its own end, so nothing from this turn is left
+            # queued for the next one (#3425).
+            self._result_pending = False
             break
 
         # The turn iterator ended without a terminal result (e.g. an interrupt
-        # aborted before the model produced one). Emit a final so the stream
-        # always terminates in a final event. The iterator ran to its own end,
-        # so nothing from this turn is left queued for the next one (#3425).
-        self._result_pending = False
+        # aborted before the model produced one), or the ceiling stopped work
+        # that was already finished. Emit a final so the stream always terminates
+        # in a final event.
         if self._timeout_requested:
             status = SessionStatus.CLASSIFIED_FAILURE
         elif self._interrupt_requested:
@@ -2948,14 +3015,29 @@ class SessionRunner:
         if gate.pending_halt and not self._interrupt_requested and not self._timeout_requested:
             state.approval_halt_requested = True
 
-    def _budget_halt_lines(self) -> list[str]:
+    def _stopped_for_a_person(self) -> bool:
+        """Whether a tool call already ended this turn's work for a person to act on.
+
+        True once a question round was posted, or once the gate asked the CLI to
+        stop for a recorded approval, a publication included.
+        """
+
+        gate = self._approval_gate
+        return self._questions_posted() or (gate is not None and gate.pending_halt)
+
+    def _budget_halt_lines(self, tracker: BudgetTracker) -> list[str]:
         """The error+final pair emitted whenever the output-token ceiling trips.
 
         The error carries the budget classification so downstream retry rules can
         tell a budget halt from any other classified failure.
         """
 
-        logger.warning("budget halt session=%s: output token budget exceeded", self._session_id)
+        tracker.halted = True
+        logger.warning(
+            "budget halt session=%s: output token budget exceeded used=%d",
+            self._session_id,
+            tracker.used,
+        )
         self._turn_open = False
         self._turn_ready = False
         self._status = SessionStatus.CLASSIFIED_FAILURE

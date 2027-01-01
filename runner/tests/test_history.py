@@ -1455,7 +1455,8 @@ def test_budget_halted_turn_is_not_appended_to_the_transcript() -> None:
                     content=[TextBlock(text="thinking")],
                     model="fake-model",
                     usage={"output_tokens": 2},
-                )
+                ),
+                AssistantMessage(content=[TextBlock(text="more")], model="fake-model"),
             ],
         ),
         Event(type="message", text="q", user="U", ts="1"),

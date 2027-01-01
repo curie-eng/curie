@@ -433,6 +433,7 @@ def test_every_declared_key_emits_its_committed_value_type() -> None:
                     model="fake-model",
                     usage={"input_tokens": 1, "output_tokens": 9},
                 ),
+                AssistantMessage(content=[TextBlock(text="more")], model="fake-model"),
                 ResultMessage(
                     subtype="success",
                     duration_ms=1,

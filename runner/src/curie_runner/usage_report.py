@@ -30,6 +30,8 @@ from uuid import uuid4
 import aiohttp
 from claude_agent_sdk import AssistantMessage, ResultMessage
 
+from .budget import ModelCallUsage
+
 logger = logging.getLogger(__name__)
 
 USAGE_PATH = "/usage"
@@ -62,7 +64,7 @@ _CONTEXT_WINDOW_SUFFIX = re.compile(r"\[[^\[\]]*\]$")
 
 
 class UsageSink(Protocol):
-    def observe(self, message: AssistantMessage) -> None: ...
+    def observe(self, message: AssistantMessage | ModelCallUsage) -> None: ...
 
     async def report(self, message: ResultMessage, primary_model: str | None) -> None: ...
 
@@ -75,6 +77,22 @@ def _count(raw: object) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int | float):
         return 0
     return max(int(raw), 0)
+
+
+def add_call_usage(
+    totals: dict[str, int], counted: dict[str, int], usage: Mapping[str, Any]
+) -> None:
+    """Add to ``totals`` what ``usage`` reports beyond what ``counted`` holds.
+
+    ``counted`` is what this response already added to ``totals``, and is
+    updated, so repeated reports of one response count once at their highest.
+    """
+
+    for source, wire in _USAGE_KEYS.items():
+        known = counted.get(wire, 0)
+        count = max(_count(usage.get(source)), known)
+        totals[wire] += count - known
+        counted[wire] = count
 
 
 def _entry(model: str, raw: dict[str, Any], keys: dict[str, str]) -> dict[str, Any]:
@@ -255,7 +273,7 @@ class UsageReporter:
         self._url = url
         self._token = token
         self._observed: dict[tuple[str, str], dict[str, int]] = {}
-        self._seen_message_ids: set[tuple[str, str, str]] = set()
+        self._counted_calls: dict[tuple[str, str, str], dict[str, int]] = {}
         # The SDK session of this turn's latest observed message.
         self._observed_session: str | None = None
         # Session-cumulative model_usage already accepted by the API.
@@ -275,14 +293,16 @@ class UsageReporter:
         self._queue: list[tuple[dict[str, Any], str | None, dict[str, dict[str, int]]]] = []
         self._speculative: tuple[str | None, dict[str, dict[str, int]]] | None = None
 
-    def observe(self, message: AssistantMessage) -> None:
-        """Accumulate one assistant message's usage under its SDK-given role.
+    def observe(self, message: AssistantMessage | ModelCallUsage) -> None:
+        """Accumulate one response's usage under its SDK-given role.
 
         The Claude Agent SDK can yield several ``AssistantMessage`` objects for
         one API response, each repeating ``message_id`` and ``usage`` (one per
-        content block when the model emits parallel tools). Count each
-        ``message_id`` once per ``(role, model)``. Messages with no id still
-        accumulate, because there is nothing to deduplicate.
+        content block when the model emits parallel tools). That usage is the
+        one the response opened with; a ``ModelCallUsage`` brings the final
+        counts under the same id. Count each ``message_id`` once per
+        ``(role, model)``, at the highest count reported. Messages with no id
+        still accumulate, because there is nothing to deduplicate.
         """
 
         usage = getattr(message, "usage", None)
@@ -296,16 +316,17 @@ class UsageReporter:
         session_id = getattr(message, "session_id", None)
         if isinstance(session_id, str) and session_id:
             self._observed_session = session_id
-        role = REVIEWER if getattr(message, "parent_tool_use_id", None) is not None else IMPLEMENTER
-        message_id = getattr(message, "message_id", None)
-        if isinstance(message_id, str) and message_id:
-            seen = (role, model, message_id)
-            if seen in self._seen_message_ids:
-                return
-            self._seen_message_ids.add(seen)
+        if isinstance(message, ModelCallUsage):
+            role = REVIEWER if message.subagent else IMPLEMENTER
+        else:
+            parent = getattr(message, "parent_tool_use_id", None)
+            role = REVIEWER if parent is not None else IMPLEMENTER
         bucket = self._observed.setdefault((role, model), dict.fromkeys(_WIRE_KEYS, 0))
-        for source, wire in _USAGE_KEYS.items():
-            bucket[wire] += _count(usage.get(source))
+        message_id = getattr(message, "message_id", None)
+        counted: dict[str, int] = {}
+        if isinstance(message_id, str) and message_id:
+            counted = self._counted_calls.setdefault((role, model, message_id), {})
+        add_call_usage(bucket, counted, usage)
 
     def _isolate_turn(
         self,
@@ -405,7 +426,7 @@ class UsageReporter:
 
     async def report(self, message: ResultMessage, primary_model: str | None) -> None:
         observed, self._observed = self._observed, {}
-        self._seen_message_ids.clear()
+        self._counted_calls.clear()
         self._observed_session = None
         try:
             model_usage = getattr(message, "model_usage", None)
@@ -461,7 +482,7 @@ class UsageReporter:
         """
 
         observed, self._observed = self._observed, {}
-        self._seen_message_ids.clear()
+        self._counted_calls.clear()
         observed_session, self._observed_session = self._observed_session, None
         try:
             models: list[dict[str, Any]] = []
@@ -517,7 +538,7 @@ class UsageReporter:
         """
 
         self._observed = {}
-        self._seen_message_ids.clear()
+        self._counted_calls.clear()
         self._observed_session = None
         try:
             model_usage = getattr(message, "model_usage", None)

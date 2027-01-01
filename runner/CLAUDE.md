@@ -19,9 +19,11 @@ Docker via `curie skill up`. Full behavior spec in `runner/README.md`.
   session per turn or per request; that throws away the cache-reuse property
   the whole design depends on.
 - **Budget enforcement is the runner's job, locally.** `CURIE_BUDGET.max_output_tokens_per_run`
-  halts a run with a classified-failure `final`; the daily USD cap is handed
-  to the SDK natively. This is per-run/per-process enforcement only --
-  end-to-end budget wiring through the API and UI Cost view is separate,
+  counts the final usage of each model call (never `AssistantMessage.usage` alone, which can be the opening
+  placeholder), and halts a run that starts another model call past the cap with
+  a classified-failure `final`. Finished work over the cap keeps its result. The
+  USD cap is handed to the SDK natively. This is per-run/per-process enforcement
+  only -- end-to-end budget wiring through the API and UI Cost view is separate,
   not-yet-built work; do not assume this runner-local enforcement is the
   whole budget story.
 - **`side_effect_flag` uses a deny-by-default, read-only allowlist**
