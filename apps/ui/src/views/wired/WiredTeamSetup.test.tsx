@@ -648,4 +648,19 @@ describe("Co-workers page", () => {
     await user.click(screen.getByRole("button", { name: "evals/investigation-cases.json →" }));
     expect(screen.getByTestId("factory-agent-stub")).toHaveTextContent("ag-1 evals/investigation-cases.json");
   });
+
+  it("names the environment a co-worker is deployed to", async () => {
+    const user = userEvent.setup();
+    serve([team()]);
+    vi.mocked(listVersions).mockResolvedValue([{ id: "v1", version_label: "1.0", created_at: "2026-12-01T00:00:00Z" }] as never);
+    vi.mocked(listDeployments).mockResolvedValue([{ id: "d1", version_id: "v1", environment: "dev", status: "active", deployed_at: "2026-12-02T00:00:00Z" },
+      // prod moved on from this version, but its row stays active.
+      { id: "d2", version_id: "v1", environment: "prod", status: "active", deployed_at: "2026-12-01T00:00:00Z" },
+      { id: "d3", version_id: "v0", environment: "prod", status: "active", deployed_at: "2026-12-03T00:00:00Z" },
+    ] as never);
+    renderPage("coworkers");
+    await user.click(await screen.findByRole("button", { name: "Open builder" }));
+    expect(await screen.findByText("Deployed 1.0 to dev")).toBeInTheDocument();
+    expect(screen.getByText("Active in dev")).toBeInTheDocument();
+  });
 });

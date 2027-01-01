@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { C } from "../../tokens";
 import { formatWhen } from "../../lib/time";
+import { servedDeployment } from "../../state/env";
 import { Button, Card, SectionTitle, Chip, CliHint, Dot, Modal, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useAgents, useAgentVersions } from "../../api/hooks";
@@ -33,6 +34,21 @@ export function buildRows(versions: VersionOut[], deployments: DeploymentOut[]):
   });
 }
 
+// What to say for a version with no deployment in the selected environment. The
+// table shows one environment, so "not deployed" would be false for a version
+// another environment has or had.
+function elsewhereStatus(version: VersionOut, deployments: DeploymentOut[], env: Environment): string {
+  if (!deployments.some((d) => d.version_id === version.id)) return "not deployed";
+  const other: Environment = env === "prod" ? "dev" : "prod";
+  return servedDeployment(deployments, other)?.version_id === version.id ? `active in ${other}, not in ${env}` : `not in ${env}`;
+}
+
+// An older row keeps the API status "active" after a newer deployment took over.
+function rowStatus(deployment: DeploymentOut, served: boolean): string {
+  if (served) return "active";
+  return deployment.status === "active" ? "replaced" : deployment.status;
+}
+
 function statusColor(status: string | null): string {
   if (status === "active") return C.success;
   if (status === null) return C.mutedStatus;
@@ -53,16 +69,16 @@ interface RollbackTarget {
 
 export function VersionsTable({ agentId }: { agentId: string }) {
   const { state } = useStore();
-  const { versions, deployments, activeVersionId, loading, error, reload } = useAgentVersions(agentId);
+  const { versions, deployments, loading, error, reload } = useAgentVersions(agentId);
   const [target, setTarget] = useState<RollbackTarget | null>(null);
   const [rolling, setRolling] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
 
   // Scope to the selected environment first, then join with versions. Memoized
   // so modal/UI state updates do not re-filter and re-sort the version table.
-  const rows = useMemo(() => {
-    const scopedDeployments = deployments.filter((d) => d.environment === state.env);
-    return buildRows(versions, scopedDeployments);
+  const { rows, served } = useMemo(() => {
+    const scoped = deployments.filter((d) => d.environment === state.env);
+    return { rows: buildRows(versions, scoped), served: servedDeployment(deployments, state.env) };
   }, [versions, deployments, state.env]);
 
   const confirmRollback = async () => {
@@ -123,6 +139,7 @@ export function VersionsTable({ agentId }: { agentId: string }) {
         </div>
       </div>
       <div
+        className="versions-grid"
         style={{
           display: "grid",
           gridTemplateColumns: grid,
@@ -140,12 +157,14 @@ export function VersionsTable({ agentId }: { agentId: string }) {
       {rows.map((r, i) => {
         const dep = r.deployment;
         const env = dep?.environment ?? null;
-        const isActive = dep?.status === "active" && r.version.id === activeVersionId;
-        const canRollback = dep !== null && !isActive;
+        const isActive = dep !== null && dep.id === served?.id;
+        const status = dep ? rowStatus(dep, isActive) : elsewhereStatus(r.version, deployments, state.env);
+        const canRollback = dep !== null && r.version.id !== served?.version_id;
         return (
           <div
             key={`${r.version.id}-${r.deployment?.id ?? "none"}-${i}`}
             data-testid="version-row"
+            className="versions-grid"
             style={{
               display: "grid",
               gridTemplateColumns: grid,
@@ -156,7 +175,7 @@ export function VersionsTable({ agentId }: { agentId: string }) {
               fontSize: 13.5,
             }}
           >
-            <span style={{ fontFamily: C.mono, fontSize: 12.5, display: "flex", alignItems: "center", gap: 8 }}>
+            <span style={{ fontFamily: C.mono, fontSize: 12.5, display: "flex", flexWrap: "wrap", alignItems: "center", gap: "4px 8px", minWidth: 0, overflowWrap: "anywhere" }}>
               {r.version.version_label}
               {isActive ? <Chip color={C.brand} border="rgba(62,207,142,.4)">active</Chip> : null}
             </span>
@@ -173,11 +192,11 @@ export function VersionsTable({ agentId }: { agentId: string }) {
               )}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 7 }}>
-              <Dot color={statusColor(dep?.status ?? null)} size={7} />
+              <Dot color={statusColor(dep ? status : null)} size={7} />
               {/* The currently-served row reads "active" (the live version, named
-                  by the chip too); other rows show their raw deployment status. */}
+                  by the chip too); rowStatus and elsewhereStatus word the rest. */}
               <span data-testid="version-status" style={{ fontSize: 12.5, color: C.text2 }}>
-                {isActive ? "active" : (dep?.status ?? "not deployed")}
+                {status}
               </span>
             </div>
             <span style={{ color: C.muted, fontFamily: C.mono, fontSize: 12 }}>
