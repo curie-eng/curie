@@ -58,6 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .budget import ModelCallUsage
 from .credit_retry import CREDIT_RETRY_ENV, CreditRetryRelay, relay_upstream
 from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
@@ -228,6 +229,53 @@ def _withhold_arguments(entries: list[Any]) -> list[Any]:
             ):
                 block["input"] = {}
     return entries
+
+
+class _StreamedCall:
+    """Joins a streamed call's opening usage with the counts its end reports."""
+
+    def __init__(self) -> None:
+        self._message: dict[str, Any] = {}
+
+    def observe(self, event: Any) -> ModelCallUsage | None:
+        """Return the call's usage when ``event`` is its end, else None.
+
+        ``message_delta`` counts are totals for the call, not increments, and
+        name only the fields the provider knows by then, so they replace the
+        opening values and never fall below them.
+        """
+
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") == "message_start":
+            message = event.get("message")
+            self._message = message if isinstance(message, dict) else {}
+            return None
+        final = event.get("usage")
+        message_id = self._message.get("id")
+        if (
+            event.get("type") != "message_delta"
+            or not isinstance(final, dict)
+            or not isinstance(message_id, str)
+            or not message_id
+        ):
+            return None
+        opening = self._message.get("usage")
+        usage = dict(opening) if isinstance(opening, dict) else {}
+        for name, count in final.items():
+            if type(count) is int and count >= _int_or_zero(usage.get(name)):
+                usage[name] = count
+        model = self._message.get("model")
+        return ModelCallUsage(
+            message_id=message_id,
+            model=model if isinstance(model, str) else None,
+            usage=usage,
+            subagent=False,
+        )
+
+
+def _int_or_zero(value: object) -> int:
+    return value if type(value) is int else 0
 
 
 class _SeededSessionStore:
@@ -958,10 +1006,15 @@ class ClaudeAgentSession:
     def receive_turn(self) -> AsyncIterator[Any]:
         async def normalized() -> AsyncIterator[Any]:
             response = cast("Any", self._client.receive_response())
+            call = _StreamedCall()
             async with contextlib.aclosing(response):
                 async for message in response:
                     if isinstance(message, StreamEvent):
                         event = message.event
+                        if message.parent_tool_use_id is None:
+                            ended = call.observe(event)
+                            if ended is not None:
+                                yield ended
                         event_type = event.get("type") if isinstance(event, dict) else None
                         if event_type == "content_block_start":
                             content_block = event.get("content_block")

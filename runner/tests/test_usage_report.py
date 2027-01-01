@@ -1351,6 +1351,46 @@ async def _abandon_at_tool_line(runner: SessionRunner, text: str) -> None:
                     break
 
 
+@pytest.mark.parametrize("finished", [False, True])
+def test_a_calls_final_counts_replace_its_opening_ones(finished: bool) -> None:
+    """Both roles on one model: only the final counts tell their shares apart."""
+
+    from aiohttp.test_utils import TestServer
+    from curie_runner.budget import ModelCallUsage
+    from curie_runner.usage_report import UsageReporter
+    recorder = _Recorder()
+
+    async def go() -> None:
+        async with TestServer(recorder.app()) as server:
+            reporter = UsageReporter(str(server.make_url(USAGE_PATH_EXAMPLE)), TOKEN)
+            for message_id, parent, final in (("m1", None, 20), ("r1", "toolu_example", 500)):
+                opening = _assistant(
+                    SHARED, _sdk_usage(100, 1), parent=parent, message_id=message_id
+                )
+                reporter.observe(opening)
+                reporter.observe(
+                    ModelCallUsage(
+                        message_id=message_id,
+                        model=SHARED,
+                        usage=_sdk_usage(100, final),
+                        subagent=parent is not None,
+                    )
+                )
+                reporter.observe(opening)
+            if finished:
+                await reporter.report(
+                    _result(model_usage={SHARED: _model_usage(200, 520)}, uuid="t"), SHARED
+                )
+            else:
+                await reporter.report_unfinished(SHARED)
+
+    anyio.run(go)
+    (body, _key), = recorder.received
+    models = _by_role_model(body)
+    assert _wire_of(models[("implementer", SHARED)]) == _wire(100, 20)
+    assert _wire_of(models[("reviewer", SHARED)]) == _wire(100, 500)
+
+
 def test_report_unfinished_posts_observed_counts_once_per_role_and_model() -> None:
     from aiohttp.test_utils import TestServer
     from curie_runner.usage_report import UsageReporter
