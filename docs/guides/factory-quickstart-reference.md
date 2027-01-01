@@ -45,8 +45,13 @@ guarantee that the whole walkthrough finishes within the allowance.
 For the GitHub walkthrough, polling is the intake. There is no webhook, no
 tunnel, and no personal access token. The platform reads the issue for the sandbox.
 
-Quickstart selects automatic initial PR publication and a 5 USD configured
-session ceiling. Despite the `max_usd_per_day` field name, the SDK applies this
+Quickstart selects automatic initial PR publication and a configured session
+ceiling: 5 USD for a Claude model and 1000 USD for any other model. The agent
+SDK enforces the ceiling on its own estimate, which prices a model it doesn't
+know far above its provider, so a low ceiling stops a run that cost only a few
+cents. With an OpenRouter key, set a credit limit on the key itself to cap what
+you spend. Pass `--budget <usd>` to choose another ceiling. Despite the
+`max_usd_per_day` field name, the SDK applies this
 limit per session; it does not aggregate daily spending across runs. See
 [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
 Production agents default to human publication approval. Neither policy merges
@@ -378,9 +383,10 @@ label to try again. Credit exhaustion continues to use the add-credit remedy.
 The recommended 5 USD of available provider credit is a planning allowance,
 not a guaranteed minimum charge per run. Actual spend depends on the task,
 including the reviewers. Separately, quickstart configures the agent's
-USD ceiling to 5 USD per session despite the daily-named configuration field.
-Multiple sessions can therefore exceed 5 USD in aggregate in one day.
-Having provider credit does not raise the configured session ceiling.
+USD ceiling per session, despite the daily-named configuration field: 5 USD for
+a Claude model and 1000 USD for any other model. Multiple sessions can
+therefore exceed the ceiling in aggregate in one day. Having provider credit
+does not raise the configured session ceiling.
 
 The second run configures these values:
 
@@ -394,7 +400,7 @@ The second run configures these values:
 | GitHub surface | `github=<owner>/<name>`, one per repository |
 | Execution deadline | 10800 seconds |
 | Publication | `auto` |
-| Budget | 5 USD configured session ceiling; no shared daily ledger |
+| Budget | Configured session ceiling of 5 USD for a Claude model or 1000 USD for any other model; no shared daily ledger |
 
 The card image stays a text checklist unless you later set a public
 `--card-base-url` on the cluster factory command. Polling does not need one.

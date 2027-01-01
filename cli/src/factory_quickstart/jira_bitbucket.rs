@@ -35,9 +35,9 @@ use super::{
     agent_settings, bitbucket_cloud, bitbucket_dc, bundle_dir, bundle_line, check_credit,
     check_prerequisites, cluster_agent, confirm_remote_context, credential_line,
     deployed_release_snapshot, ensure_factory_agent, forge_egress_line, initial_agent_line,
-    install_plan_lines, keep_surface_plan_line, kept_surface_line, read_token, resolve_host,
-    run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags, Action,
-    CodeHostKind, EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
+    install_plan_lines, keep_surface_plan_line, kept_surface_line, quickstart_budget, read_token,
+    resolve_host, run_self, surface_to_keep, unconfirmed_remote_context, validate_agent_flags,
+    Action, CodeHostKind, EgressEntry, ForgeFlags, QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
 };
 use crate::exit::CliError;
 use crate::factory_intake::{
@@ -653,6 +653,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         observation,
     } = checked;
 
+    let budget_usd = quickstart_budget(opts.budget_usd, &native.model);
     let plan = Plan {
         native,
         site,
@@ -675,7 +676,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         runner_image,
         deploy_chart: opts.chart_explicit.then(|| opts.chart.clone()),
         deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: opts.budget_usd,
+        budget_usd,
         output_tokens: opts.output_tokens,
     };
     if opts.dry_run {
@@ -689,7 +690,7 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
 
 async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result<QuickstartOutput> {
     let install = &plan.native;
-    let release_has_real_model = native::run_install(
+    let (release_has_real_model, prompted_model) = native::run_install(
         &install.install,
         &install.credential,
         install.release_has_real_model,
@@ -697,6 +698,9 @@ async fn execute_jira_bitbucket(mut plan: Plan, opts: &QuickstartOpts) -> Result
         &mut plan.observation,
     )
     .await?;
+    if let Some(model) = &prompted_model {
+        plan.budget_usd = quickstart_budget(opts.budget_usd, model);
+    }
     let common = CommonOpts {
         namespace: plan.namespace.clone(),
         release: plan.release.clone(),

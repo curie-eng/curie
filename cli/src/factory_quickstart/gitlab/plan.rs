@@ -22,9 +22,9 @@ use crate::factory_quickstart::{
     agent_settings, bundle_dir, bundle_line, check_credit, check_prerequisites, cluster_agent,
     confirm_remote_context, credential_line, deployed_release_snapshot, ensure_factory_agent,
     forge_egress_line, initial_agent_line, install_plan_lines, keep_surface_plan_line,
-    kept_surface_line, native, read_token, run_self, surface_to_keep, unconfirmed_remote_context,
-    validate_agent_flags, Action, CredentialDecision, InstallSteps, QuickstartOpts,
-    QuickstartOutput, DEFAULT_AGENT,
+    kept_surface_line, native, quickstart_budget, read_token, run_self, surface_to_keep,
+    unconfirmed_remote_context, validate_agent_flags, Action, CredentialDecision, InstallSteps,
+    QuickstartOpts, QuickstartOutput, DEFAULT_AGENT,
 };
 use crate::ops::CommonOpts;
 use crate::ui::DryRunPlan;
@@ -491,6 +491,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
     }
 
     let release_has_real_model = planned.release_has_real_model;
+    let budget_usd = quickstart_budget(opts.budget_usd, &planned.model);
     let plan = GitlabPlan {
         install: planned.install,
         credential: planned.credential,
@@ -515,7 +516,7 @@ pub(in crate::factory_quickstart) async fn quickstart(
         runner_image,
         deploy_chart: opts.chart_explicit.then(|| opts.chart.clone()),
         deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: opts.budget_usd,
+        budget_usd,
         output_tokens: opts.output_tokens,
     };
     if opts.dry_run {
@@ -534,7 +535,7 @@ async fn execute_gitlab(
     opts: &QuickstartOpts,
     release_has_real_model: bool,
 ) -> Result<QuickstartOutput> {
-    let release_has_real_model = native::run_install(
+    let (release_has_real_model, prompted_model) = native::run_install(
         &plan.install,
         &plan.credential,
         release_has_real_model,
@@ -542,6 +543,9 @@ async fn execute_gitlab(
         &mut plan.observation,
     )
     .await?;
+    if let Some(model) = &prompted_model {
+        plan.budget_usd = quickstart_budget(opts.budget_usd, model);
+    }
     let common = CommonOpts {
         namespace: plan.namespace.clone(),
         release: plan.release.clone(),

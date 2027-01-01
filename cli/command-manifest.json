@@ -11726,11 +11726,8 @@
               "required": false
             },
             {
-              "default_values": [
-                "5"
-              ],
               "global": false,
-              "help": "Daily USD budget for the deployed agent",
+              "help": "USD ceiling per model session, by the agent SDK's own estimate. Defaults to 5 for a Claude model. The SDK prices other models far above their provider, so their default is 1000 and the model key's credit limit is the spending cap",
               "id": "budget",
               "long": "budget",
               "positional": false,

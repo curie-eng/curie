@@ -1594,9 +1594,12 @@ pub(crate) enum FactoryAction {
         /// Per run execution deadline in seconds for the deployed agent.
         #[arg(long, default_value_t = curie::factory_quickstart::DEFAULT_DEADLINE_SECONDS)]
         execution_deadline: u32,
-        /// Daily USD budget for the deployed agent.
-        #[arg(long, default_value_t = curie::factory_quickstart::DEFAULT_BUDGET_USD)]
-        budget: f64,
+        /// USD ceiling per model session, by the agent SDK's own estimate.
+        /// Defaults to 5 for a Claude model. The SDK prices other models far
+        /// above their provider, so their default is 1000 and the model key's
+        /// credit limit is the spending cap.
+        #[arg(long)]
+        budget: Option<f64>,
         /// Output token allowance for each run of the deployed agent
         /// (max_output_tokens_per_run). Must be > 0.
         #[arg(long, value_name = "N", default_value_t = curie::factory_quickstart::DEFAULT_OUTPUT_TOKENS_PER_RUN, value_parser = clap::value_parser!(u64).range(1..))]

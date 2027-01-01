@@ -65,6 +65,13 @@ pub const DEFAULT_MODEL: &str = "z-ai/glm-5.3-flash";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
 pub const DEFAULT_BUDGET_USD: f64 = 5.0;
+/// The session ceiling for a model that is not Claude. The agent SDK enforces
+/// the ceiling on its own estimate, which prices such a model far above its
+/// provider: a run that cost 0.34 USD reached 5 USD and stopped. Runs of our
+/// own factory pass 100 million tokens, so the ceiling has to leave room for
+/// them. The output token allowance, the execution deadline and the key's own
+/// credit limit still bound a run.
+pub const UNPRICED_MODEL_BUDGET_USD: f64 = 1000.0;
 /// Per-run output token allowance for factory agents (#4939). The generic
 /// platform default stays 100000; the factory deploys with this larger one.
 pub const DEFAULT_OUTPUT_TOKENS_PER_RUN: u64 = 250_000;
@@ -89,7 +96,8 @@ pub struct QuickstartOpts {
     pub kind_name: String,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
-    pub budget_usd: f64,
+    /// `--budget`. None selects the ceiling from the model ([`quickstart_budget`]).
+    pub budget_usd: Option<f64>,
     pub output_tokens: u64,
     /// The agent to deploy (`--agent`, default [`DEFAULT_AGENT`]).
     pub agent: String,
@@ -967,6 +975,24 @@ pub fn quickstart_model(model: Option<&str>, credential: Option<&str>) -> String
             }
         })
         .to_string()
+}
+
+/// Preserve an explicit `--budget`, otherwise select the session ceiling that
+/// fits `model`, the one the deployed agent runs.
+pub fn quickstart_budget(budget: Option<f64>, model: &str) -> f64 {
+    budget.unwrap_or(if model.contains("claude") {
+        DEFAULT_BUDGET_USD
+    } else {
+        UNPRICED_MODEL_BUDGET_USD
+    })
+}
+
+/// The model a release records, when it records one.
+pub(super) fn recorded_model(values: &serde_json::Value) -> Option<&str> {
+    values
+        .pointer("/agentSandbox/runner/model")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
 }
 
 pub fn credential_decision(
@@ -2263,11 +2289,7 @@ async fn release_matches_quickstart_target(
     // With no local credential the release keeps its recorded key. Keep its
     // model too, so an Anthropic rerun cannot install an OpenRouter-only id.
     let model = if preserve_recorded_model {
-        values
-            .pointer("/agentSandbox/runner/model")
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(model)
+        recorded_model(&values).unwrap_or(model)
     } else {
         model
     };
@@ -3304,6 +3326,33 @@ mod tests {
             credential_decision(false, false, false),
             CredentialDecision::RefuseNonInteractive
         );
+    }
+
+    /// The agent SDK prices only Claude models, so every other model needs a
+    /// ceiling its estimate doesn't reach in an ordinary run.
+    #[test]
+    fn the_session_ceiling_follows_the_model_unless_it_is_passed() {
+        for model in [
+            ANTHROPIC_DEFAULT_MODEL,
+            "claude-opus-5-5",
+            "anthropic/claude-sonnet-5.6",
+        ] {
+            assert_eq!(
+                quickstart_budget(None, model),
+                DEFAULT_BUDGET_USD,
+                "{model}"
+            );
+        }
+        for model in [DEFAULT_MODEL, "deepseek/deepseek-v4.1-flash-1214"] {
+            assert_eq!(
+                quickstart_budget(None, model),
+                UNPRICED_MODEL_BUDGET_USD,
+                "{model}"
+            );
+        }
+        for model in [ANTHROPIC_DEFAULT_MODEL, DEFAULT_MODEL] {
+            assert_eq!(quickstart_budget(Some(20.0), model), 20.0, "{model}");
+        }
     }
 
     #[test]
