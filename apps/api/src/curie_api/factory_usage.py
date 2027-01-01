@@ -6,7 +6,8 @@ an estimate priced from a public model price list when one matches. A model
 with no price keeps its tokens and no estimate, so the cost is never a guess.
 
 The operator route sums every request of a WorkItem, including retries and
-CI-fix rounds. A terminal status comment sums only its own execution request.
+CI-fix rounds. A terminal status comment sums only its own execution request,
+and adds one line with the ticket's total up to that run.
 
 Prices: OpenRouter's public model list, https://openrouter.ai/docs/api-reference/list-available-models
 (per-token USD strings under ``pricing``).
@@ -323,9 +324,36 @@ def _add(total: Decimal | None, cost: Decimal | None) -> Decimal | None:
     return cost if total is None else total + cost
 
 
-async def work_item_usage(session: AsyncSession, work_item_id: uuid.UUID) -> WorkItemUsageOut:
-    """Usage summed over every request of the WorkItem. PR fields are left unset."""
+async def work_item_usage(
+    session: AsyncSession, work_item_id: uuid.UUID, *, through: int | None = None
+) -> WorkItemUsageOut:
+    """Usage summed over every request of the WorkItem. PR fields are left unset.
 
+    ``through`` is a request sequence: later requests are then left out, so a
+    comment about one run keeps its total when it is written again.
+    """
+
+    requests = [ExecutionRequest.work_item_id == work_item_id]
+    if through is not None:
+        requests.append(ExecutionRequest.sequence <= through)
+    # Counted before the rows are read: a report that arrives in between makes the
+    # total a lower bound, never a complete total without that run.
+    reported = select(ExecutionRequestModelUsage.execution_request_id).distinct()
+    runs, missing = (
+        await session.execute(
+            select(
+                func.count(),
+                func.count().filter(ExecutionRequest.id.not_in(reported)),
+            )
+            .select_from(ExecutionRequest)
+            .where(
+                *requests,
+                ExecutionRequest.started_at.is_not(None),
+                # A publication recovery publishes finished work with no model.
+                ExecutionRequest.execution_kind != "publication_recovery",
+            )
+        )
+    ).one()
     rows = list(
         await session.scalars(
             select(ExecutionRequestModelUsage)
@@ -333,25 +361,13 @@ async def work_item_usage(session: AsyncSession, work_item_id: uuid.UUID) -> Wor
                 ExecutionRequest,
                 ExecutionRequest.id == ExecutionRequestModelUsage.execution_request_id,
             )
-            .where(ExecutionRequest.work_item_id == work_item_id)
+            .where(*requests)
             .order_by(ExecutionRequest.sequence, ExecutionRequestModelUsage.id)
         )
     )
-    # A started run with no usage row reported nothing.
-    reported = select(ExecutionRequestModelUsage.execution_request_id).distinct()
-    missing = (
-        await session.scalar(
-            select(func.count())
-            .select_from(ExecutionRequest)
-            .where(
-                ExecutionRequest.work_item_id == work_item_id,
-                ExecutionRequest.started_at.is_not(None),
-                ExecutionRequest.id.not_in(reported),
-            )
-        )
-        or 0
-    )
-    return _rollup_usage(work_item_id, rows, missing)
+    usage = _rollup_usage(work_item_id, rows, missing)
+    usage.runs = runs
+    return usage
 
 
 async def request_usage(session: AsyncSession, request_id: uuid.UUID) -> WorkItemUsageOut:
@@ -692,3 +708,17 @@ def usage_line(usage: WorkItemUsageOut) -> str | None:
     # A source URL is operator configuration, never model text, but keep the
     # line one line whatever it holds.
     return " ".join(line.split())
+
+
+def ticket_line(usage: WorkItemUsageOut) -> str | None:
+    """What the whole ticket cost so far, for a person; None before its first run."""
+
+    if not usage.runs:
+        return None
+    runs = f"{usage.runs} run" if usage.runs == 1 else f"{usage.runs} runs"
+    cost = usage.estimated_cost_usd
+    amount = None if cost is None else format_usd(cost)
+    if amount is None or (amount == "$0.00" and not usage.cost_complete):
+        return f"This ticket so far: {runs}, cost unknown."
+    at_least = "" if usage.cost_complete else "at least "
+    return f"This ticket so far: {at_least}{amount} in {runs}."

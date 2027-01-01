@@ -17,7 +17,7 @@ installed release before choosing a measurement method.
 |---|---|---|
 | Issue, PR, execution requests, state, and cause | Issue status comment; `curie cluster work-items [ID]`; operator API `GET /work-items` and `GET /work-items/{id}` | Your cohort, completion definition, observation cutoff, and exclusions |
 | CI at the PR or merge-request head | The selected code host's CI status; `ci` on the work item detail API | Historic CI snapshots if you need a time series; list API has `ci: null` |
-| Tokens and estimated cost over requests | Operator API `GET /work-items/{id}/usage`; terminal issue usage summary when recorded | Provider-billed cost reconciliation and costs outside reported model usage |
+| Tokens and estimated cost over requests | Operator API `GET /work-items/{id}/usage`; terminal issue usage summary when recorded; the line `This ticket so far: $17.66 in 4 runs.` on a finished run's issue comment, and the same total on the work item's page in the console | Provider-billed cost reconciliation and costs outside reported model usage |
 | Implementer/reviewer split | Usage API `roles` and `models` | Whether a model choice improves acceptance or reduces review effort |
 | Merged change | The code host's PR or merge-request state and timestamp | Whether it meets the agreed task definition and remains accepted |
 | Accepted change | Human decision recorded in the code host or your trial ledger | Acceptance rubric; this is not a platform-derived business KPI |
@@ -87,6 +87,12 @@ The usage API returns `estimated_cost_usd`, `cost_complete`,
 lookup is distinct from a provider invoice. Preserve those fields with each
 measurement. Token counts include separate input, cached input, cache-write,
 and output categories; price them with their corresponding recorded rates.
+
+The total covers every run of the ticket: retries, CI fixes, repairs and
+revisions included. `runs` counts the runs that started, without a run that
+only published finished work. The comment of one run shows the total up to that
+run. A run reports its usage when a turn ends, so a run that is still going adds
+nothing yet, and the total then says "at least".
 
 If `cost_complete` is false, the aggregate covers only the known priced usage;
 it is a lower bound, not the full cost. A started request with no report is

@@ -550,6 +550,54 @@ def test_cost_summary_keeps_a_priced_ticket_complete_with_a_model_free_recovery_
         assert body["incomplete_cost_tickets"] == 0
 
 
+def test_the_card_total_is_the_sum_of_the_ticket_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Work card and one ticket's own total may never tell two stories."""
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        _owner_b,
+        _platform,
+        _login,
+        _github,
+    ):
+        agent = _seed_agent(owner_a.tenant_id, "acme-cost-agreement")
+        tickets = {
+            _seed_ticket(
+                agent,
+                tenant_id=owner_a.tenant_id,
+                issue_number=351,
+                runs=[
+                    {"created_at": _days_ago(4), "cost": Decimal("5.06")},
+                    {"created_at": _days_ago(3), "cost": Decimal("5.30")},
+                    {"created_at": _days_ago(2), "execution_kind": "publication_recovery"},
+                ],
+            ): 2,
+            _seed_ticket(
+                agent,
+                tenant_id=owner_a.tenant_id,
+                issue_number=352,
+                runs=[{"created_at": _days_ago(1), "cost": Decimal("0.18")}],
+            ): 1,
+        }
+
+        total = Decimal(0)
+        for work_item_id, runs in tickets.items():
+            response = client.get(f"/work-items/{work_item_id}/usage", headers=owner_a.headers())
+            assert response.status_code == 200, response.text
+            usage = response.json()
+            assert usage["runs"] == runs
+            assert usage["cost_complete"] is True
+            total += _money(usage["estimated_cost_usd"])
+
+        body = _summary(client, owner_a.headers(), days=30)
+        assert body["tickets"] == 2
+        assert total == _money(body["total_estimated_cost_usd"]) == Decimal("10.54")
+        assert body["incomplete_cost_tickets"] == 0
+
+
 def test_cost_summary_is_scoped_to_the_callers_tenant(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

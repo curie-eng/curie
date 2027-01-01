@@ -10,6 +10,7 @@ import {
   type WorkItemStage,
   type WorkItemUsage,
 } from "../../api/client";
+import { usd } from "./usd";
 import { ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
@@ -175,7 +176,7 @@ function DetailBody({
 
       <Section label="Cost">
         <div data-testid="factory-cost">
-          <CostBody usage={usage} />
+          <CostBody usage={usage} active={!TERMINAL_STATES.has(item.state)} />
         </div>
       </Section>
 
@@ -199,22 +200,36 @@ function DetailBody({
   );
 }
 
-function money(usd: string | null | undefined): string {
-  if (usd == null) return "no estimate";
-  const n = Number(usd);
-  return Number.isFinite(n) ? `$${n.toFixed(2)}` : "no estimate";
+function money(value: string | null | undefined): string {
+  return usd(value) || "no estimate";
 }
 
-function CostBody({ usage }: { usage: { data?: Found<WorkItemUsage>; isPending: boolean; error: unknown } }) {
+/** The total of every run on the ticket, in the words of the line on the ticket itself. */
+function ticketTotal(u: WorkItemUsage): string {
+  if (u.runs === 0) return "no runs yet";
+  const amount = usd(u.estimated_cost_usd);
+  const known = amount !== "" && (amount !== "$0.00" || u.cost_complete);
+  const total = `${u.cost_complete ? "" : "at least "}${amount}`;
+  // An API from before `runs` existed.
+  if (u.runs === undefined) return known ? total : "cost unknown";
+  const runs = u.runs === 1 ? "1 run" : `${u.runs} runs`;
+  return known ? `${total} in ${runs}` : `${runs}, cost unknown`;
+}
+
+function CostBody({
+  usage,
+  active,
+}: {
+  usage: { data?: Found<WorkItemUsage>; isPending: boolean; error: unknown };
+  active: boolean;
+}) {
   if (usage.isPending) return <Muted>Loading cost…</Muted>;
   if (usage.error) return <Muted>{`Could not load cost: ${String(usage.error)}`}</Muted>;
   const u = usage.data?.value;
   if (!u) return <Muted>No usage reported.</Muted>;
   return (
     <>
-      <Row label="Total so far">
-        <span style={{ fontFamily: C.mono }}>{money(u.estimated_cost_usd)}</span>
-      </Row>
+      <Row label="This ticket so far">{ticketTotal(u)}</Row>
       {u.models.map((m) => (
         <div key={`${m.role}:${m.model}`} data-testid="factory-cost-model">
           <Row label={m.model}>
@@ -222,8 +237,12 @@ function CostBody({ usage }: { usage: { data?: Found<WorkItemUsage>; isPending: 
           </Row>
         </div>
       ))}
-      {u.cost_complete ? null : (
-        <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>estimate incomplete</div>
+      {u.cost_complete || u.runs === 0 ? null : (
+        <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>
+          {active
+            ? "The cost of a run is added when it ends. A model without a price adds nothing."
+            : "Some usage has no known cost."}
+        </div>
       )}
     </>
   );

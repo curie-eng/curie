@@ -477,6 +477,116 @@ def test_terminal_comments_report_only_their_execution_request_usage(priced: Any
     assert _money(body["estimated_cost_usd"]) == Decimal("2.43")
 
 
+def _ticket_lines(body: str) -> list[str]:
+    return [line for line in body.splitlines() if line.startswith("This ticket so far:")]
+
+
+def test_each_terminal_comment_shows_what_the_ticket_cost_up_to_that_run(priced: Any) -> None:
+    client, github, sink, _book = priced
+    first = _admit(client, github, sink, 9651)
+    work_item_id = _request(9651)["work_item_id"]
+    _reconcile()
+    epoch = _start_running(client, first)
+    assert _usage(client, first, STANDARD).status_code == 201
+    _finish_failed(client, first, epoch, "ci_failed")
+    _reconcile()
+    second = _second_request(work_item_id, first)
+    epoch = _start_running(client, second)
+    assert _usage(client, second, [_entry(IMPLEMENTER, 20_000, 5_000)]).status_code == 201
+    _finish_failed(client, second, epoch, "runner_escalated")
+    _reconcile()
+
+    (comment,) = _marked(sink, second)
+    assert _ticket_lines(comment["body"]) == ["This ticket so far: $2.43 in 2 runs."]
+    # A person reads it without opening the details.
+    assert "This ticket so far:" in comment["body"].split("<details>", 1)[0]
+
+    # A later edit of the first comment does not take in the run after it.
+    _execute(
+        "UPDATE curie.factory_terminal_notices SET finalized_at = NULL, rendered_digest = NULL "
+        "WHERE execution_request_id = :id",
+        {"id": first},
+    )
+    _reconcile()
+    (comment,) = _marked(sink, first)
+    assert _rows(
+        "SELECT finalized_at IS NOT NULL AS done FROM curie.factory_terminal_notices "
+        "WHERE execution_request_id = :id",
+        {"id": first},
+    ) == [{"done": True}]
+    assert _ticket_lines(comment["body"]) == ["This ticket so far: $2.40 in 1 run."]
+
+
+@pytest.mark.parametrize(
+    ("second_usage", "expected"),
+    [
+        (None, "This ticket so far: at least $2.40 in 2 runs."),
+        ([(UNPRICED, 5, 5)], "This ticket so far: at least $2.40 in 2 runs."),
+    ],
+)
+def test_the_ticket_total_says_at_least_when_a_run_has_no_known_cost(
+    priced: Any, second_usage: list[tuple[str, int, int]] | None, expected: str
+) -> None:
+    client, github, sink, _book = priced
+    first = _admit(client, github, sink, 9652)
+    work_item_id = _request(9652)["work_item_id"]
+    epoch = _start_running(client, first)
+    assert _usage(client, first, STANDARD).status_code == 201
+    _finish_failed(client, first, epoch, "ci_failed")
+    second = _second_request(work_item_id, first)
+    epoch = _start_running(client, second)
+    if second_usage is not None:
+        entries = [_entry(*entry) for entry in second_usage]
+        assert _usage(client, second, entries).status_code == 201
+    _finish_failed(client, second, epoch, "runner_escalated")
+    _reconcile()
+
+    (comment,) = _marked(sink, second)
+    assert _ticket_lines(comment["body"]) == [expected]
+
+
+@pytest.mark.parametrize("unpriced", [False, True])
+def test_a_ticket_with_no_known_cost_shows_no_amount(priced: Any, unpriced: bool) -> None:
+    client, github, sink, _book = priced
+    request_id = _admit(client, github, sink, 9653)
+    epoch = _start_running(client, request_id)
+    if unpriced:
+        assert _usage(client, request_id, [_entry(UNPRICED, 5, 5)]).status_code == 201
+    _finish_failed(client, request_id, epoch, "runner_escalated")
+    _reconcile()
+
+    (comment,) = _marked(sink, request_id)
+    assert _ticket_lines(comment["body"]) == ["This ticket so far: 1 run, cost unknown."]
+
+
+def test_a_ticket_that_never_started_shows_no_total(priced: Any) -> None:
+    client, github, sink, _book = priced
+    request_id = _admit(client, github, sink, 9654)
+    _execute(
+        "UPDATE curie.execution_requests SET status = 'cancelled', terminal_cause = "
+        "'issue_cancelled', terminal_at = clock_timestamp() WHERE id = :id",
+        {"id": request_id},
+    )
+    _reconcile()
+
+    for comment in _marked(sink, request_id):
+        assert _ticket_lines(comment["body"]) == []
+
+
+def test_the_usage_route_counts_runs_that_used_a_model(priced: Any) -> None:
+    client, github, sink, _book = priced
+    first = _admit(client, github, sink, 9655)
+    work_item_id = _request(9655)["work_item_id"]
+    headers = {"X-API-Key": get_settings().api_key}
+    url = f"/work-items/{work_item_id}/usage"
+    assert client.get(url, headers=headers).json()["runs"] == 0
+    epoch = _start_running(client, first)
+    assert client.get(url, headers=headers).json()["runs"] == 1
+    _finish_failed(client, first, epoch, "ci_failed")
+    _second_request(work_item_id, first)
+    assert client.get(url, headers=headers).json()["runs"] == 1
+
+
 def test_an_unpriced_role_says_cost_unknown(priced: Any) -> None:
     client, github, sink, _book = priced
     request_id = _admit(client, github, sink, 9612)

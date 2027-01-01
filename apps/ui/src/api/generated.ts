@@ -16820,6 +16820,8 @@ export interface components {
          *     ``cost_complete`` is false when any reported model had no price, and then
          *     ``estimated_cost_usd`` covers only the priced models. It is also false when
          *     ``requests_without_usage`` (started requests with no usage report) is > 0.
+         *     ``runs`` counts the started requests that could use a model, so a
+         *     publication recovery is not one.
          */
         WorkItemUsageOut: {
             /** Cost Complete */
@@ -16845,6 +16847,11 @@ export interface components {
             roles: {
                 [key: string]: components["schemas"]["WorkItemUsageRole"];
             };
+            /**
+             * Runs
+             * @default 0
+             */
+            runs?: number;
             /** Total Tokens */
             total_tokens: number;
             /**

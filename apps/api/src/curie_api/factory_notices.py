@@ -83,7 +83,7 @@ from .factory_run_handoff import (
     successful_summary,
 )
 from .factory_tracker_attention import live_lines
-from .factory_usage import format_usd, request_usage, usage_line
+from .factory_usage import format_usd, request_usage, ticket_line, usage_line, work_item_usage
 from .forges.capabilities import Operation, Support
 from .forges.errors import ForgeError, NotFound, Unauthorized
 from .forges.github.comments import static_token
@@ -836,6 +836,7 @@ def status_body(
     answer_text: str | None = None,
     pr_outcome: PullRequestOutcome | None = None,
     opened_unapproved: bool = False,
+    ticket_cost: str | None = None,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -849,6 +850,8 @@ def status_body(
     state of ``pr_url`` on the first line; the run's own result stays in the
     details. ``opened_unapproved`` says that an earlier run opened ``pr_url`` as a
     draft that review did not approve; only a person marks it ready (ADR 0321).
+    ``ticket_cost`` is the line with the ticket's total after an ended run. It is
+    visible, except under an open question.
     """
 
     displayed_result = result
@@ -903,6 +906,9 @@ def status_body(
         visible.append(ask)
         if rest:
             parts.append(rest)
+    if ticket_cost:
+        # An open question is the only thing to read above the details.
+        (parts if awaiting_ask else visible).append(ticket_cost)
     if result is not None:
         if not awaiting_ask:
             parts.append((displayed_result or "").strip())
@@ -1969,6 +1975,7 @@ async def _render(
 
     cause = row.terminal_cause or request.terminal_cause
     linked_pr_url = pr_url
+    ticket_cost: str | None = None
     result: str | None = None
     retrying = False
     unchanged = False
@@ -2086,6 +2093,9 @@ async def _render(
             ):
                 state = "closed without merging" if pr_state == "closed" else pr_state
                 result += f"Pull request: {pr_url} ({state})\n"
+            ticket_cost = ticket_line(
+                await work_item_usage(session, work_item.id, through=request.sequence)
+            )
             # This request's usage follows the Cause line.
             line = usage_line(usage)
             if line is not None:
@@ -2410,6 +2420,7 @@ async def _render(
         answer_text=answer_text,
         pr_outcome=pr_outcome,
         opened_unapproved=opened_unapproved,
+        ticket_cost=ticket_cost,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")

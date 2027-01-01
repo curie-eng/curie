@@ -25848,7 +25848,7 @@
         "type": "object"
       },
       "WorkItemUsageOut": {
-        "description": "Token usage and estimated cost summed over every request of a WorkItem (#3223).\n\n``cost_complete`` is false when any reported model had no price, and then\n``estimated_cost_usd`` covers only the priced models. It is also false when\n``requests_without_usage`` (started requests with no usage report) is > 0.",
+        "description": "Token usage and estimated cost summed over every request of a WorkItem (#3223).\n\n``cost_complete`` is false when any reported model had no price, and then\n``estimated_cost_usd`` covers only the priced models. It is also false when\n``requests_without_usage`` (started requests with no usage report) is > 0.\n``runs`` counts the started requests that could use a model, so a\npublication recovery is not one.",
         "properties": {
           "cost_complete": {
             "title": "Cost Complete",
@@ -25919,6 +25919,11 @@
             },
             "title": "Roles",
             "type": "object"
+          },
+          "runs": {
+            "default": 0,
+            "title": "Runs",
+            "type": "integer"
           },
           "total_tokens": {
             "title": "Total Tokens",
