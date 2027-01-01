@@ -12,7 +12,9 @@ use:
   ``message_delta`` repeats it.
 
 Measured with the bundled CLI 2.1.354 (2026-12-31): partial messages are
-streamed for the implementer only.
+streamed for the implementer only. A subagent's final counts first show up in
+the transcript entries the CLI mirrors to the session store, so these sessions
+carry the store ``__main__`` gives every session.
 """
 
 from __future__ import annotations
@@ -60,14 +62,17 @@ Block = tuple[str, Any]
 class _Call:
     """One scripted model answer and the output tokens it reports.
 
-    A ``held`` answer opens its stream and then waits for the next request, as a
-    call the runner cuts off does. The wait is bounded, so a run that does not
-    halt gets the rest of the answer and fails the test instead of hanging.
+    A ``held`` answer sends its first block and then waits for the next request,
+    as a call the runner cuts off does. ``after_mirrored`` delays that first
+    block until the CLI has mirrored this many reviewer tokens, which a real
+    call's first block always follows. Both waits are bounded, so a run that
+    does not halt gets the rest and fails the test instead of hanging.
     """
 
     output: int
     blocks: list[Block]
     held: bool = False
+    after_mirrored: int = 0
 
 
 @dataclass
@@ -78,6 +83,8 @@ class _Provider:
     reviewer: list[_Call] = field(default_factory=list)
     counted_at: str = "end"
     served: list[str] = field(default_factory=list)
+    mirrored: dict[str, int] = field(default_factory=dict)
+    mirror_grew: asyncio.Event = field(default_factory=asyncio.Event)
     usage_bodies: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -134,11 +141,12 @@ def _app(provider: _Provider) -> web.Application:
         response = web.StreamResponse(headers={"content-type": "text/event-stream"})
         await response.prepare(request)
         await response.write(_sse("message_start", {"message": head}))
-        if call.held:
-            next_request.clear()
-            with contextlib.suppress(TimeoutError):
-                async with asyncio.timeout(_HOLD_TIMEOUT_S):
-                    await next_request.wait()
+        next_request.clear()
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(_HOLD_TIMEOUT_S):
+                while sum(provider.mirrored.values()) < call.after_mirrored:
+                    provider.mirror_grew.clear()
+                    await provider.mirror_grew.wait()
         for index, (kind, value) in enumerate(call.blocks):
             if kind == "text":
                 block: dict[str, Any] = {"type": "text", "text": ""}
@@ -152,6 +160,10 @@ def _app(provider: _Provider) -> web.Application:
             )
             await response.write(_sse("content_block_delta", {"index": index, "delta": delta}))
             await response.write(_sse("content_block_stop", {"index": index}))
+            if call.held and index == 0:
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout(_HOLD_TIMEOUT_S):
+                        await next_request.wait()
         stop = "end_turn" if all(kind == "text" for kind, _ in call.blocks) else "tool_use"
         await response.write(
             _sse(
@@ -198,6 +210,18 @@ def run_turns(
         gate = build_approval_gate(operator_tools=None, policy_routes={}, managed_workspace=True)
         assert gate is not None
         resume = build_structured_resume([], curie_session_id="session-PLACEHOLDER", cwd=str(cwd))
+        store: Any = resume.session_store
+        mirror = store.append
+
+        async def append(key: Any, entries: list[Any]) -> None:
+            await mirror(key, entries)
+            for entry in entries:
+                if key.get("subpath") and entry.get("type") == "assistant":
+                    message = entry["message"]
+                    provider.mirrored[message["id"]] = message["usage"]["output_tokens"]
+            provider.mirror_grew.set()
+
+        monkeypatch.setattr(store, "append", append)
         async with TestServer(_app(provider), host="127.0.0.1") as server:
             base_url = str(server.make_url("")).rstrip("/")
             options = build_options(
@@ -313,6 +337,32 @@ def test_a_run_that_keeps_going_stops_at_the_call_after_the_crossing(
     assert next_final.status is SessionStatus.DONE
     assert next_final.text == "second answer"
     assert _reported_output(provider)["implementer"] == 1800
+
+
+@pytest.mark.parametrize("counted_at", ["end", "start"])
+def test_reviewer_output_counts_toward_the_same_ceiling(
+    run_turns: Any, notes: Path, counted_at: str
+) -> None:
+    provider = _Provider(
+        implementer=[_Call(300, [_review()])],
+        reviewer=[
+            _Call(400, [_read(notes)]),
+            _Call(400, [_read(notes)]),
+            _Call(400, [_text("still reading"), _read(notes)], held=True, after_mirrored=800),
+        ],
+        counted_at=counted_at,
+    )
+
+    [(final, errors), (next_final, next_errors)] = run_turns(provider, 2)
+
+    assert final.status is SessionStatus.CLASSIFIED_FAILURE
+    assert errors == [BUDGET_CLASSIFICATION]
+    # 300 + 400 + 400 crossed 1000 at the reviewer's second call, and its third
+    # was cut off. The next turn has a ceiling of its own.
+    assert provider.served == ["implementer", *["reviewer"] * 3, "implementer"]
+    assert next_errors == []
+    assert next_final.status is SessionStatus.DONE
+    assert _reported_output(provider) == {"implementer": 301, "reviewer": 800}
 
 
 @pytest.mark.parametrize("counted_at", ["end", "start"])

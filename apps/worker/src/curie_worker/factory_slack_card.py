@@ -32,6 +32,7 @@ from curie_internal.factory_cause import (
     RESTART_CAUSES,
     cause_text,
     notice_cause_text,
+    stop_cause,
 )
 from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
@@ -229,6 +230,8 @@ class CardRequest:
     answer_here: bool = False
     # Whether a mention in this thread starts a stopped run again.
     restart_here: bool = False
+    # The recorded failure text. It only tells which budget limit was reached.
+    detail: str | None = None
 
 
 def _view(request: CardRequest) -> PhaseView | None:
@@ -382,7 +385,8 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         if request.terminal_cause == "authentication_required" and request.personal:
             sentence = f"Your Claude plan was rejected. {PERSONAL_RESUME_STEPS}"
         else:
-            sentence = _sentence(cause_text(str(request.terminal_cause or "")))
+            cause = stop_cause(request.terminal_cause, request.detail)
+            sentence = _sentence(cause_text(str(cause or "")))
         body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
         if request.restart_here and request.terminal_cause in RESTART_CAUSES:
             body.append(_RESTART_HERE)
@@ -466,7 +470,10 @@ def _stop_notice(
     """
 
     happened = notice_cause_text(cause)
-    general = cause not in NOTICE_HEADLINES and cause not in NOTICE_PULL_REQUEST_ASKS
+    # A cause that only ends a run with a pull request already says where it stopped.
+    general = cause not in NOTICE_HEADLINES and (
+        cause not in NOTICE_PULL_REQUEST_ASKS or cause in NOTICE_TICKET_ASKS
+    )
     if general and where:
         if cause == "no_pull_request" and not pull_url:
             happened = f"It stopped {where}, so there's no pull request yet."

@@ -32,9 +32,9 @@ use std::process::{Command, Stdio};
 use curie::factory_intake::forge_entries_values;
 use curie::factory_quickstart::{
     deploy_args, describe, forge_binding_name, forge_entry_name, forge_secret_name, jira_preflight,
-    quickstart_plan, Action, CodeHostKind, EgressEntry, EgressPort, ForgeFlags, JiraPlan,
-    Observation, PlanInput, RecordedIntake, ReleaseRead, SecretUse, TrackerKind, DEFAULT_AGENT,
-    DEFAULT_BUDGET_USD, DEFAULT_DEADLINE_SECONDS, DEFAULT_KIND_NAME, DEFAULT_MODEL,
+    quickstart_budget, quickstart_plan, Action, CodeHostKind, EgressEntry, EgressPort, ForgeFlags,
+    JiraPlan, Observation, PlanInput, RecordedIntake, ReleaseRead, SecretUse, TrackerKind,
+    DEFAULT_AGENT, DEFAULT_DEADLINE_SECONDS, DEFAULT_KIND_NAME, DEFAULT_MODEL,
     DEFAULT_OUTPUT_TOKENS_PER_RUN,
 };
 use curie::factory_toolchain::{preflight, preflight_with_pem, AppPreflight};
@@ -722,8 +722,9 @@ fn input() -> PlanInput {
         model: DEFAULT_MODEL.into(),
         org: None,
         execution_deadline_seconds: DEFAULT_DEADLINE_SECONDS,
-        budget_usd: DEFAULT_BUDGET_USD,
+        budget_usd: quickstart_budget(None, DEFAULT_MODEL),
         output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+        limit_flags: Vec::new(),
         chart: "charts/curie".into(),
         credential_in_env: true,
         release_has_real_model: false,

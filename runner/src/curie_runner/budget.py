@@ -16,8 +16,8 @@ highest count seen for each message id. A provider that fills in the opening
 value, one that reports only at the end, and one call reported through several
 messages all count once.
 
-The CLI reports no final count for a subagent's calls. Their output counts only as
-far as the provider fills in the opening value.
+The CLI streams no end of a subagent's calls. Their final counts come from the
+transcript entries it mirrors to the session store.
 
 **When the run stops.** The ceiling decides whether the run may make another
 model call. The call that crosses it is paid for and completes. The session then
@@ -26,7 +26,8 @@ If no other call follows, the work was already finished (the model ended its
 turn, or a recorded publication or question round stopped it) and the turn keeps
 its result. A run that keeps going always makes another call, so it cannot pass
 the ceiling by more than the call that crossed it, plus what calls already in
-flight, or started before the halt landed, produce.
+flight, or started before the halt landed, produce. A subagent's count arrives
+about 0.1 s after its call ends, well inside the time its next call takes.
 """
 
 from collections.abc import Mapping

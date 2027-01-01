@@ -737,6 +737,20 @@ async def update_budget(
     return agent
 
 
+async def change_budget(session: AsyncSession, agent: Agent, limits: dict[str, Any]) -> Agent:
+    """Write only ``limits``, so a change of one leaves a newer value of the other.
+
+    An UPDATE, not an attribute: the session skips an attribute that equals the
+    value it read, which another person may have replaced since.
+    """
+
+    if limits:
+        await session.execute(update(Agent).where(Agent.id == agent.id).values(**limits))
+        await session.commit()
+    await session.refresh(agent)
+    return agent
+
+
 async def update_behavior_packs(
     session: AsyncSession, agent: Agent, behavior_packs: dict[str, Any] | None
 ) -> Agent:

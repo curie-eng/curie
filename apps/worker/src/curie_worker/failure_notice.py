@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 
 from channel_protocol.reply import ReplyEvent, ReplyUpdate
+from curie_internal.budget_stop import budget_limit_in
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,16 @@ _REPLY_PREFIX = "curie-turn-failure:"
 TOO_LARGE = (
     "I couldn't finish this request. It was too large to complete in one go. "
     "Please try again, or split it into smaller parts."
+)
+COST_LIMIT = (
+    "I couldn't finish this request because it reached the cost limit for one run. "
+    "Please ask an administrator to raise this agent's budget, or split the request "
+    "into smaller parts."
+)
+OUTPUT_LIMIT = (
+    "I couldn't finish this request because it reached the output limit for one run. "
+    "Please ask an administrator to raise this agent's budget, or split the request "
+    "into smaller parts."
 )
 TOO_LONG = (
     "I couldn't finish this request because it took too long. "
@@ -61,6 +72,8 @@ PLAIN_FAILURE_REPLIES = (
     NOT_ALLOWED,
     GENERIC,
     LOST,
+    COST_LIMIT,
+    OUTPUT_LIMIT,
 )
 
 # Classes whose turn may already have acted. The runner ran, and a stop was
@@ -100,9 +113,17 @@ def failure_class(text: str) -> str | None:
     return token
 
 
-def plain_failure_text(failure_class: str) -> str:
-    """The sentence a person sees for a turn that failed with ``failure_class``."""
+def plain_failure_text(failure_class: str, record: str = "") -> str:
+    """The sentence a person sees for a turn that failed with ``failure_class``.
 
+    ``record`` is the marked record. For a budget stop it tells which limit was
+    reached; nothing of it is shown.
+    """
+
+    if failure_class == "budget-exceeded":
+        limit = budget_limit_in(record)
+        if limit is not None:
+            return COST_LIMIT if limit == "cost" else OUTPUT_LIMIT
     if failure_class.startswith("approval-"):
         return APPROVAL_UNAVAILABLE
     return _BY_CLASS.get(failure_class, GENERIC)
@@ -125,4 +146,4 @@ def for_person(event: ReplyEvent) -> ReplyEvent:
         "replacing a failed turn's record with the plain notice for a person failure_class=%s",
         token,
     )
-    return event.model_copy(update={"text": plain_failure_text(token)})
+    return event.model_copy(update={"text": plain_failure_text(token, event.text)})

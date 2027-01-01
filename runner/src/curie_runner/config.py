@@ -212,6 +212,8 @@ class RunnerConfig:
 
     @property
     def max_usd_per_day(self) -> float:
+        """The cost cap for this process. The ACI field name says day; no daily total exists."""
+
         return self.session.budget.max_usd_per_day
 
     @classmethod

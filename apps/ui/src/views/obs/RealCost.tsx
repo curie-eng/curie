@@ -5,7 +5,7 @@ import { Card, Button, AreaChart, Chip, Notice } from "../../primitives";
 import { useAgents, useCost } from "../../api/hooks";
 import {
   getBudget,
-  putBudget,
+  changeBudget,
   getKillState,
   killAgent,
   resumeAgent,
@@ -24,6 +24,12 @@ const numInput = {
   fontSize: 13,
 } as const;
 
+const USD_LABEL = "Max $ per run (estimate)";
+const TOKENS_LABEL = "Max output tokens per run";
+const RUN_HINT = "A run is one start: a new ticket, a CI fix or a follow-up message. Each one counts from zero.";
+// The API stores the token limit in a four byte integer.
+const MAX_TOKENS = 2_147_483_647;
+
 // ---- Cost panel: total + daily spend chart, honest empty state ----
 function CostPanel({ agentId }: { agentId: string }) {
   const [days, setDays] = useState(7);
@@ -33,6 +39,8 @@ function CostPanel({ agentId }: { agentId: string }) {
     setDays(next);
     setStart(new Date(Date.now() - next * 86_400_000).toISOString());
   };
+  // Models whose usage has no price. An API from before the field sends none.
+  const unpriced = data?.unpriced_models ?? [];
   return (
     <Card style={{ marginBottom: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
@@ -66,12 +74,17 @@ function CostPanel({ agentId }: { agentId: string }) {
         </div>
       ) : (
         <div>
-          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 10 }}>
+          <div style={{ display: "flex", alignItems: "baseline", flexWrap: "wrap", gap: 10, marginBottom: 10 }}>
             <span style={{ fontFamily: C.mono, fontSize: 28, color: C.text }} data-testid="cost-total">
-              ${data.total_usd.toFixed(2)}
+              {unpriced.length > 0 ? "At least " : ""}${data.total_usd.toFixed(2)}
             </span>
             <span style={{ fontSize: 12.5, color: C.muted }}>total · {data.points.length} days</span>
           </div>
+          {unpriced.length > 0 ? (
+            <div style={{ fontSize: 12.5, color: C.warn, marginBottom: 10, overflowWrap: "anywhere" }} data-testid="cost-unpriced">
+              The total leaves out {unpriced.join(", ")}, because there is no price for {unpriced.length === 1 ? "it" : "them"}.
+            </div>
+          ) : null}
           <div data-testid="cost-chart">
             <AreaChart data={data.points.map((p) => p.value)} color={C.brand} height={110} />
           </div>
@@ -134,12 +147,14 @@ function BudgetPanel({ agentId }: { agentId: string }) {
   const save = async () => {
     const u = parseField(usd, false);
     const tk = parseField(tokens, true);
-    if (u === "invalid") return setFormError("Max $/day must be a positive number.");
-    if (tk === "invalid") return setFormError("Max tokens/run must be a positive whole number.");
+    if (u === "invalid") return setFormError(`${USD_LABEL} must be a positive number.`);
+    if (tk === "invalid" || (tk !== null && tk > MAX_TOKENS)) {
+      return setFormError(`${TOKENS_LABEL} must be a positive whole number, at most ${MAX_TOKENS.toLocaleString("en-US")}.`);
+    }
     setFormError(null);
     setSaving(true);
     try {
-      const saved = await putBudget(agentId, { max_usd_per_day: u, max_output_tokens_per_run: tk });
+      const saved = await changeBudget(agentId, config ?? {}, { max_usd_per_day: u, max_output_tokens_per_run: tk });
       setConfig(saved);
       setEditing(false);
     } catch (e) {
@@ -170,11 +185,11 @@ function BudgetPanel({ agentId }: { agentId: string }) {
         <div data-testid="budget-form">
           <div style={{ display: "flex", gap: 20, flexWrap: "wrap", marginBottom: 12 }}>
             <label style={{ fontSize: 12.5, color: C.muted }}>
-              <div style={{ marginBottom: 5 }}>Max $/day</div>
+              <div style={{ marginBottom: 5 }}>{USD_LABEL}</div>
               <input data-testid="budget-usd" value={usd} onChange={(e) => setUsd(e.target.value)} placeholder="platform default" style={numInput} />
             </label>
             <label style={{ fontSize: 12.5, color: C.muted }}>
-              <div style={{ marginBottom: 5 }}>Max output tokens/run</div>
+              <div style={{ marginBottom: 5 }}>{TOKENS_LABEL}</div>
               <input data-testid="budget-tokens" value={tokens} onChange={(e) => setTokens(e.target.value)} placeholder="platform default" style={numInput} />
             </label>
           </div>
@@ -183,23 +198,26 @@ function BudgetPanel({ agentId }: { agentId: string }) {
               {formError}
             </div>
           ) : null}
-          <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 12 }}>Leave a field blank for the platform default.</div>
+          <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 12 }}>{RUN_HINT} Leave a field blank for the platform default.</div>
           <div style={{ display: "flex", gap: 10 }}>
             <Button label="Cancel" variant="ghost" size="sm" onClick={() => setEditing(false)} />
             {saving ? <Button label="Saving…" size="sm" disabled /> : <Button label="Save budget" variant="primary" size="sm" onClick={() => void save()} />}
           </div>
         </div>
       ) : (
-        <div style={{ display: "flex", gap: 34, flexWrap: "wrap" }} data-testid="budget-display">
-          <div>
-            <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 3 }}>Max $/day</div>
-            <div style={{ fontFamily: C.mono, fontSize: 15 }}>{shown(config?.max_usd_per_day, "$")}</div>
+        <>
+          <div style={{ display: "flex", gap: 34, flexWrap: "wrap" }} data-testid="budget-display">
+            <div>
+              <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 3 }}>{USD_LABEL}</div>
+              <div style={{ fontFamily: C.mono, fontSize: 15 }}>{shown(config?.max_usd_per_day, "$")}</div>
+            </div>
+            <div>
+              <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 3 }}>{TOKENS_LABEL}</div>
+              <div style={{ fontFamily: C.mono, fontSize: 15 }}>{shown(config?.max_output_tokens_per_run, "")}</div>
+            </div>
           </div>
-          <div>
-            <div style={{ fontSize: 11.5, color: C.muted, marginBottom: 3 }}>Max output tokens/run</div>
-            <div style={{ fontFamily: C.mono, fontSize: 15 }}>{shown(config?.max_output_tokens_per_run, "")}</div>
-          </div>
-        </div>
+          <div style={{ fontSize: 11.5, color: C.muted, marginTop: 10 }} data-testid="budget-hint">{RUN_HINT}</div>
+        </>
       )}
     </Card>
   );

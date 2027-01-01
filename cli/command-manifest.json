@@ -4217,7 +4217,7 @@
             },
             {
               "global": false,
-              "help": "Daily spend cap in USD. Must be > 0",
+              "help": "Most USD one run may spend, by the agent SDK's own estimate. Every start counts from zero: a new ticket, a CI fix or a follow-up message. There is no daily total. Must be > 0",
               "id": "limit",
               "long": "limit",
               "positional": false,
@@ -4225,7 +4225,7 @@
             },
             {
               "global": false,
-              "help": "Output token cap for each run. Must be > 0",
+              "help": "Most output tokens one run may produce. Must be > 0 and at most 2147483647",
               "id": "output_tokens",
               "long": "output-tokens",
               "positional": false,
@@ -8900,7 +8900,7 @@
             },
             {
               "global": false,
-              "help": "Daily spend cap in USD (BudgetConfig.max_usd_per_day). Must be > 0",
+              "help": "Most USD one run may spend, by the agent SDK's own estimate. Every start counts from zero: a new ticket, a CI fix or a follow-up message. There is no daily total. Must be > 0",
               "id": "limit",
               "long": "limit",
               "positional": false,
@@ -8908,7 +8908,7 @@
             },
             {
               "global": false,
-              "help": "Output token cap for each run (BudgetConfig.max_output_tokens_per_run). Must be > 0",
+              "help": "Most output tokens one run may produce. Must be > 0 and at most 2147483647",
               "id": "output_tokens",
               "long": "output-tokens",
               "positional": false,
@@ -11727,7 +11727,7 @@
             },
             {
               "global": false,
-              "help": "USD ceiling per model session, by the agent SDK's own estimate. Defaults to 5 for a Claude model on an Anthropic key. The SDK prices every other model at one flat rate, far above most of them, so their default is 1000 and the model key's credit limit is the spending cap",
+              "help": "USD ceiling per model session, by the agent SDK's own estimate. Defaults to 25 for a Claude model on an Anthropic key. The SDK prices every other model at one flat rate, far above most of them, so their default is 1000 and the model key's credit limit is the spending cap. A rerun keeps the limit an agent has, except the earlier default 5; pass 5 to keep that",
               "id": "budget",
               "long": "budget",
               "positional": false,
@@ -11735,7 +11735,7 @@
             },
             {
               "global": false,
-              "help": "Output token allowance for each run of the deployed agent (max_output_tokens_per_run). Must be > 0. Defaults to 250000, or to what the agent already has",
+              "help": "Output token allowance for each run of the deployed agent (max_output_tokens_per_run), the implementer and its reviewers together. Must be > 0. Defaults to 500000. A rerun keeps the limit an agent has, except the earlier default 250000; pass 250000 to keep that",
               "id": "output_tokens",
               "long": "output-tokens",
               "positional": false,

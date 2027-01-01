@@ -1,6 +1,6 @@
 //! Integration: `curie cluster budget` driven through the built binary keeps a
 //! factory agent's per-run output allowance when only the dollar limit
-//! changes (#4939). The factory quickstart sets 250000 output tokens per run;
+//! changes (#4939). The factory quickstart sets 500000 output tokens per run;
 //! a later `--limit` change must not reset that to null or to the generic
 //! default. The platform API is the only fake, using the `BudgetConfig` shape
 //! from the committed apps/api openapi.json.
@@ -25,13 +25,9 @@ fn budget_limit_change_keeps_the_factory_output_allowance() {
                     r#"[{{"id":"{AGENT_ID}","name":"dark-factory","channels":[{{"kind":"github","address":"acme/widgets"}}],"created_at":"2026-10-04T00:00:00Z","memory":false}}]"#
                 ),
             ),
-            ("GET", p) if p == budget_path => Response::json(
+            ("PATCH", p) if p == budget_path => Response::json(
                 200,
-                r#"{"max_output_tokens_per_run":250000,"max_usd_per_day":5.0}"#,
-            ),
-            ("PUT", p) if p == budget_path => Response::json(
-                200,
-                r#"{"max_output_tokens_per_run":250000,"max_usd_per_day":9.0}"#,
+                r#"{"max_output_tokens_per_run":500000,"max_usd_per_day":9.0}"#,
             ),
             other => Response::json(500, &format!(r#"{{"detail":"unexpected {other:?}"}}"#)),
         })
@@ -67,21 +63,17 @@ fn budget_limit_change_keeps_the_factory_output_allowance() {
         .collect();
     assert_eq!(
         flow,
-        vec![
-            ("GET", "/agents"),
-            ("GET", budget_path.as_str()),
-            ("PUT", budget_path.as_str()),
-        ],
+        vec![("GET", "/agents"), ("PATCH", budget_path.as_str()),],
         "{shown}"
     );
-    let put: serde_json::Value = serde_json::from_slice(&requests[2].body).unwrap();
+    let sent: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
     assert_eq!(
-        put,
-        serde_json::json!({"max_output_tokens_per_run": 250000, "max_usd_per_day": 9.0}),
+        sent,
+        serde_json::json!({"max_usd_per_day": 9.0}),
         "a dollar-only change must keep the factory output allowance"
     );
     let saved: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(saved["max_output_tokens_per_run"], 250000, "{saved}");
+    assert_eq!(saved["max_output_tokens_per_run"], 500000, "{saved}");
     assert_eq!(saved["max_usd_per_day"], 9.0, "{saved}");
 }
 

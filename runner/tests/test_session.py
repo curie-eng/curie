@@ -2273,7 +2273,7 @@ def test_sdk_usd_budget_failure_names_the_configured_limit(max_usd_per_day: floa
     assert [event.type for event in events] == ["error", "final"]
     assert isinstance(events[0], ErrorEvent)
     assert events[0].classification == "budget-exceeded"
-    assert events[0].message == (f"USD budget exceeded (max_usd_per_day={max_usd_per_day})")
+    assert events[0].message == (f"USD budget exceeded (max_usd_per_run={max_usd_per_day})")
     assert events[-1].status == SessionStatus.CLASSIFIED_FAILURE
     assert fake.interrupts == 0
 

@@ -157,7 +157,7 @@ async def get_budget(
     agent_id: uuid.UUID, session: SessionDep, tenant_id: CallerTenantDep
 ) -> BudgetConfig:
     agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
-    return BudgetConfig.model_validate(agent)
+    return BudgetConfig.of(agent)
 
 
 @router.put("/budget", response_model=BudgetConfig)
@@ -174,7 +174,27 @@ async def put_budget(
         config.max_usd_per_day,
         config.max_output_tokens_per_run,
     )
-    return BudgetConfig.model_validate(updated)
+    return BudgetConfig.of(updated)
+
+
+@router.patch("/budget", response_model=BudgetConfig)
+async def patch_budget(
+    agent_id: uuid.UUID,
+    config: BudgetConfig,
+    session: SessionDep,
+    tenant_id: CallerTenantDep,
+) -> BudgetConfig:
+    """Change only the limits the body names. Null sets one to the platform default.
+
+    Two people who each change one limit do not undo each other. PUT replaces
+    both limits and stays for clients from before this route.
+    """
+
+    agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
+    updated = await crud_agents.change_budget(
+        session, agent, config.model_dump(include=config.model_fields_set)
+    )
+    return BudgetConfig.of(updated)
 
 
 @router.get("/behavior-packs", response_model=BehaviorPacksConfig)
@@ -229,10 +249,12 @@ async def get_cost(
     # A total of 0 over a window with token usage is a missing Langfuse price row,
     # not a free agent -- flag it so the Cost view renders "unknown" not $0.00 (#547).
     known = await metrics_service.cost_known(lf, start_iso, end_iso, None, agent_filter)
+    unpriced = await metrics_service.unpriced_models(lf, start_iso, end_iso, None, agent_filter)
     return CostReport(
         start=start_iso,
         end=end_iso,
         total_usd=sum(point.value for point in series.points),
         cost_known=known,
+        unpriced_models=unpriced,
         points=series.points,
     )

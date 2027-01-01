@@ -479,7 +479,14 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Patch Budget
+         * @description Change only the limits the body names. Null sets one to the platform default.
+         *
+         *     Two people who each change one limit do not undo each other. PUT replaces
+         *     both limits and stays for clients from before this route.
+         */
+        patch: operations["patch_budget_agents__agent_id__budget_patch"];
         trace?: never;
     };
     "/agents/{agent_id}/channels": {
@@ -8085,11 +8092,22 @@ export interface components {
          * BudgetConfig
          * @description Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
          *     worker passes them straight through; null means platform defaults.
+         *
+         *     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
+         *     message each count from zero. A PUT replaces both limits and a PATCH changes
+         *     the ones it names, so an unknown field is refused: ignoring a misspelled one
+         *     would clear the limit it meant to set, or change nothing without a word.
          */
         BudgetConfig: {
-            /** Max Output Tokens Per Run */
+            /**
+             * Max output tokens per run
+             * @description Most output tokens one run may produce.
+             */
             max_output_tokens_per_run?: number | null;
-            /** Max Usd Per Day */
+            /**
+             * Max USD per run
+             * @description Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.
+             */
             max_usd_per_day?: number | null;
         };
         /**
@@ -9614,6 +9632,11 @@ export interface components {
             start: string;
             /** Total Usd */
             total_usd: number;
+            /**
+             * Unpriced Models
+             * @default []
+             */
+            unpriced_models?: string[];
         };
         /** CoworkerTeamBackfillIn */
         CoworkerTeamBackfillIn: {
@@ -16559,7 +16582,8 @@ export interface components {
          *
          *     ``cost_complete`` is false when any reported model had no price, and then
          *     ``estimated_cost_usd`` covers only the priced models. It is also false when
-         *     ``requests_without_usage`` (started requests with no usage report) is > 0.
+         *     ``requests_without_usage`` (started requests with no usage report) is > 0, or
+         *     ``requests_with_partial_usage`` (requests with a turn that is not reported).
          */
         WorkItemUsageOut: {
             /** Cost Complete */
@@ -16576,6 +16600,11 @@ export interface components {
             price_sources: components["schemas"]["WorkItemUsagePriceSource"][];
             /** Requests */
             requests: components["schemas"]["WorkItemUsageRequest"][];
+            /**
+             * Requests With Partial Usage
+             * @default 0
+             */
+            requests_with_partial_usage?: number;
             /**
              * Requests Without Usage
              * @default 0
@@ -17600,6 +17629,43 @@ export interface operations {
         };
     };
     put_budget_agents__agent_id__budget_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_budget_agents__agent_id__budget_patch: {
         parameters: {
             query?: never;
             header?: {

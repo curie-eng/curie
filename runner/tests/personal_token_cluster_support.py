@@ -1586,7 +1586,9 @@ print(json.dumps(files))
         usage = []
         for name, content in files.items():
             if name.endswith("usage.jsonl"):
-                usage += [json.loads(line) for line in content.splitlines() if line]
+                bodies = [json.loads(line) for line in content.splitlines() if line]
+                # A body with no models only opens or closes a turn.
+                usage += [body for body in bodies if body.get("models")]
         return {
             "files": files,
             **native_transcript_records(files),

@@ -904,6 +904,11 @@
       ]
     },
     {
+      "struct": "BudgetChange",
+      "schema": "BudgetConfig",
+      "omissions": []
+    },
+    {
       "struct": "BudgetConfig",
       "schema": "BudgetConfig",
       "omissions": []
@@ -1135,6 +1140,12 @@
       "struct": "DeploymentCreate",
       "method": "post",
       "path": "/deployments"
+    },
+    {
+      "function": "change_budget",
+      "struct": "BudgetChange",
+      "method": "patch",
+      "path": "/agents/{agent_id}/budget"
     },
     {
       "function": "set_budget",

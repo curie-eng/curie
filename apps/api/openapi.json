@@ -4947,19 +4947,22 @@
         "type": "object"
       },
       "BudgetConfig": {
-        "description": "Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the\nworker passes them straight through; null means platform defaults.",
+        "additionalProperties": false,
+        "description": "Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the\nworker passes them straight through; null means platform defaults.\n\nBoth limits count one start of a run: a new ticket, a CI fix or a follow-up\nmessage each count from zero. A PUT replaces both limits and a PATCH changes\nthe ones it names, so an unknown field is refused: ignoring a misspelled one\nwould clear the limit it meant to set, or change nothing without a word.",
         "properties": {
           "max_output_tokens_per_run": {
             "anyOf": [
               {
                 "exclusiveMinimum": 0.0,
+                "maximum": 2147483647.0,
                 "type": "integer"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Max Output Tokens Per Run"
+            "description": "Most output tokens one run may produce.",
+            "title": "Max output tokens per run"
           },
           "max_usd_per_day": {
             "anyOf": [
@@ -4971,7 +4974,8 @@
                 "type": "null"
               }
             ],
-            "title": "Max Usd Per Day"
+            "description": "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.",
+            "title": "Max USD per run"
           }
         },
         "title": "BudgetConfig",
@@ -8725,6 +8729,14 @@
           "total_usd": {
             "title": "Total Usd",
             "type": "number"
+          },
+          "unpriced_models": {
+            "default": [],
+            "items": {
+              "type": "string"
+            },
+            "title": "Unpriced Models",
+            "type": "array"
           }
         },
         "required": [
@@ -25498,7 +25510,7 @@
         "type": "object"
       },
       "WorkItemUsageOut": {
-        "description": "Token usage and estimated cost summed over every request of a WorkItem (#3223).\n\n``cost_complete`` is false when any reported model had no price, and then\n``estimated_cost_usd`` covers only the priced models. It is also false when\n``requests_without_usage`` (started requests with no usage report) is > 0.",
+        "description": "Token usage and estimated cost summed over every request of a WorkItem (#3223).\n\n``cost_complete`` is false when any reported model had no price, and then\n``estimated_cost_usd`` covers only the priced models. It is also false when\n``requests_without_usage`` (started requests with no usage report) is > 0, or\n``requests_with_partial_usage`` (requests with a turn that is not reported).",
         "properties": {
           "cost_complete": {
             "title": "Cost Complete",
@@ -25557,6 +25569,11 @@
             },
             "title": "Requests",
             "type": "array"
+          },
+          "requests_with_partial_usage": {
+            "default": 0,
+            "title": "Requests With Partial Usage",
+            "type": "integer"
           },
           "requests_without_usage": {
             "default": 0,
@@ -27538,6 +27555,74 @@
           }
         },
         "summary": "Get Budget",
+        "tags": [
+          "control"
+        ]
+      },
+      "patch": {
+        "description": "Change only the limits the body names. Null sets one to the platform default.\n\nTwo people who each change one limit do not undo each other. PUT replaces\nboth limits and stays for clients from before this route.",
+        "operationId": "patch_budget_agents__agent_id__budget_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "agent_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Agent Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "x-api-key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Api-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BudgetConfig"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BudgetConfig"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Budget",
         "tags": [
           "control"
         ]
