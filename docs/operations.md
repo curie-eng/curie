@@ -52,6 +52,9 @@ curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
 export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 ```
 
+The k3s quickstart leaves the admin kubeconfig readable by every local user
+(`--write-kubeconfig-mode 644`), so use it only on a single-user machine.
+
 To install Curie without the observability stack and with lowered single-node
 requests (`agentSandbox.warmPool.replicas=0`, `runner-prewarm` disabled, and
 `security.gvisor.mode=off`):

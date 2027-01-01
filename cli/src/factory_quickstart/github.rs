@@ -806,13 +806,7 @@ async fn execute(
                     org: org.as_deref(),
                 });
                 carry_rerun_flags(&mut steps, rerun_flags);
-                if planned.local_provider == Some(ClusterProvider::K3s) {
-                    for step in &mut steps {
-                        if let Some(rest) = step.strip_prefix("Rerun: ") {
-                            *step = format!("Rerun: KUBECONFIG={K3S_KUBECONFIG_PATH} {rest}");
-                        }
-                    }
-                }
+                super::prefix_k3s_rerun_steps(&mut steps, planned.local_provider);
                 return Ok(QuickstartOutput::Registration {
                     context: planned.context.clone(),
                     url,

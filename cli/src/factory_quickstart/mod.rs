@@ -330,6 +330,51 @@ pub(super) fn ensure_k3s_kubeconfig_in_env() {
     std::env::set_var("KUBECONFIG", K3S_KUBECONFIG_PATH);
 }
 
+/// Whether the kubeconfig list resolves to `/etc/rancher/k3s/k3s.yaml` first
+/// (ignoring any `current-context` pin file prepended by `kube_context`).
+fn kubeconfig_targets_k3s(kubeconfig: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = kubeconfig.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    let k3s_path = Path::new(K3S_KUBECONFIG_PATH);
+    std::env::split_paths(raw)
+        .find(|p| !crate::kube_context::is_pin_file(p))
+        .is_some_and(|p| p == k3s_path)
+}
+
+/// Prefix a printed command with `KUBECONFIG=/etc/rancher/k3s/k3s.yaml ` when
+/// the k3s provider is selected or the active `KUBECONFIG` targets the k3s
+/// kubeconfig file, so pasting it in another shell cannot hit a different
+/// `default` context.
+pub(super) fn with_k3s_kubeconfig_prefix(
+    command: &str,
+    local_provider: Option<ClusterProvider>,
+) -> String {
+    if local_provider == Some(ClusterProvider::K3s)
+        || kubeconfig_targets_k3s(std::env::var_os("KUBECONFIG").as_deref())
+    {
+        format!("KUBECONFIG={K3S_KUBECONFIG_PATH} {command}")
+    } else {
+        command.to_string()
+    }
+}
+
+/// Prefix any `Rerun: ` command in `steps` with the k3s `KUBECONFIG` when
+/// `local_provider` is k3s or the active `KUBECONFIG` targets k3s.
+pub(super) fn prefix_k3s_rerun_steps(
+    steps: &mut [String],
+    local_provider: Option<ClusterProvider>,
+) {
+    for step in steps {
+        if let Some(rest) = step.strip_prefix("Rerun: ") {
+            *step = format!(
+                "Rerun: {}",
+                with_k3s_kubeconfig_prefix(rest, local_provider)
+            );
+        }
+    }
+}
+
 fn is_local_cluster_create_action(action: &Action) -> bool {
     matches!(
         action,
@@ -1391,6 +1436,7 @@ fn console_access_hint(context: &str, namespace: &str, release: &str) -> String 
             command.push_str(&format!(" {flag} {}", shell_quote(value)));
         }
     }
+    let command = with_k3s_kubeconfig_prefix(&command, None);
     format!(
         "To open the Console and Langfuse on localhost, run `{command}`. It forwards them while it runs."
     )
@@ -2183,6 +2229,7 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     org: org.as_deref(),
                 });
                 github::carry_rerun_flags(&mut steps, rerun_flags);
+                prefix_k3s_rerun_steps(&mut steps, planned.local_provider);
                 lines.extend(steps);
             }
             Action::Intake(opts) => {
@@ -4173,6 +4220,7 @@ mod tests {
 
     #[test]
     fn k3s_kubeconfig_env_isolates_k3s_from_existing_default_context() {
+        let _lock = crate::PROCESS_ENV_LOCK.blocking_lock();
         let dir = tempfile::tempdir().unwrap();
         let ambient = dir.path().join("kubeconfig");
         std::fs::write(
@@ -4230,6 +4278,80 @@ mod tests {
             paths,
             vec![PathBuf::from(K3S_KUBECONFIG_PATH)],
             "k3s must isolate KUBECONFIG to {K3S_KUBECONFIG_PATH}, got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn k3s_dry_run_rerun_names_k3s_kubeconfig() {
+        let mut input = base();
+        input.cluster_provider = Some(ClusterProvider::K3s);
+        let planned = quickstart_plan(&input).unwrap();
+        let lines = describe(&planned);
+        let rerun = lines
+            .iter()
+            .find(|line| line.starts_with("Rerun:"))
+            .unwrap();
+        assert!(
+            rerun.starts_with(&format!(
+                "Rerun: KUBECONFIG={K3S_KUBECONFIG_PATH} curie factory quickstart "
+            )),
+            "expected dry-run rerun to prefix KUBECONFIG, got: {rerun}"
+        );
+    }
+
+    #[test]
+    fn k3s_console_access_hint_names_k3s_kubeconfig() {
+        let _lock = crate::PROCESS_ENV_LOCK.blocking_lock();
+        let prev = std::env::var_os("KUBECONFIG");
+        let pin = crate::kube_context::pin_file_path(Path::new("/tmp"), 1000, DEFAULT_K3S_CONTEXT);
+        let pinned = std::env::join_paths([&pin, Path::new(K3S_KUBECONFIG_PATH)]).unwrap();
+
+        std::env::set_var("KUBECONFIG", K3S_KUBECONFIG_PATH);
+        let raw_hint = console_access_hint(DEFAULT_K3S_CONTEXT, "curie", "curie");
+
+        std::env::set_var("KUBECONFIG", &pinned);
+        let pinned_hint = console_access_hint(DEFAULT_K3S_CONTEXT, "curie", "curie");
+
+        match prev {
+            Some(v) => std::env::set_var("KUBECONFIG", v),
+            None => std::env::remove_var("KUBECONFIG"),
+        }
+
+        let expected = format!(
+            "`KUBECONFIG={K3S_KUBECONFIG_PATH} curie cluster access --context {DEFAULT_K3S_CONTEXT}`"
+        );
+        assert!(raw_hint.contains(&expected), "{raw_hint}");
+        assert!(pinned_hint.contains(&expected), "{pinned_hint}");
+    }
+
+    #[test]
+    fn k3s_second_rerun_keeps_k3s_kubeconfig_prefix() {
+        let _lock = crate::PROCESS_ENV_LOCK.blocking_lock();
+        let prev = std::env::var_os("KUBECONFIG");
+        std::env::set_var("KUBECONFIG", K3S_KUBECONFIG_PATH);
+
+        let mut input = base();
+        input.current_context = Some(DEFAULT_K3S_CONTEXT.into());
+        input.cluster_provider = None;
+        input.interactive = true;
+        let planned = quickstart_plan(&input).unwrap();
+        let lines = describe(&planned);
+
+        match prev {
+            Some(v) => std::env::set_var("KUBECONFIG", v),
+            None => std::env::remove_var("KUBECONFIG"),
+        }
+
+        assert!(planned.local_provider.is_none());
+        let rerun = lines
+            .iter()
+            .find(|line| line.starts_with("Rerun:"))
+            .unwrap();
+        assert!(
+            rerun.starts_with(&format!(
+                "Rerun: KUBECONFIG={K3S_KUBECONFIG_PATH} curie factory quickstart "
+            )),
+            "expected second rerun to keep KUBECONFIG prefix, got: {rerun}"
         );
     }
 
