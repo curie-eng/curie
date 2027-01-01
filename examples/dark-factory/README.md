@@ -266,9 +266,9 @@ left, the next round opens as usual and the answer is not used.
 After `VERDICT: CHANGES` with `DRAFT: yes` in the last review, the hook tells
 the agent to publish that exact checkout. It refuses any other checkout, and it
 writes the top of the body itself: a notice that review did not approve the
-change and that the run has no review or no time left, then the open findings.
-The platform opens every body with that notice as a draft and ends the run as
-needing a person, without waiting for CI
+change and that the run has no review or no time left, then the open findings
+in a closed section. The platform opens every body with that notice as a draft
+and ends the run as needing a person, without waiting for CI
 ([ADR 0321](../../docs/adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
 
 The run publishes nothing, as before, when the answer is `no` or missing, when

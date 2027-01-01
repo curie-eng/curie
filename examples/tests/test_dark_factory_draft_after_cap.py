@@ -23,6 +23,28 @@ DIFF, PLAN = gate.DIFF, gate.PLAN
 FINDING = "AC2: pkg/calc.py:2 adds the numbers in the wrong order; swap them"
 MODULE = gate._load_cached_hook_module(gate.HOOK)
 FOLLOW_UP = f"{gate.ISSUE}\n\nCurie pull request follow-up.\n\nPlease fix it."
+OLD_OPEN_FINDINGS_NOTICE = (
+    f"{UNAPPROVED_DRAFT_LINE}\n\n"
+    "Review asked for changes 5 times, and the run has no review left. "
+    "Please fix the open findings here, ask for the fix in a comment on this pull "
+    "request, or close it. Please do not merge it before they are fixed.\n\n"
+    "Open findings of the last review:\n\n"
+    f"> - {FINDING}\n\n"
+    "---\n\n"
+)
+
+
+def _notice_top(times: str, left: str, finding: str) -> str:
+    return (
+        f"{UNAPPROVED_DRAFT_LINE}\n\n"
+        f"Review asked for changes {times}, and the run has no {left}. "
+        "Please fix the open findings here, ask for the fix in a comment on this pull "
+        "request, or close it. Please do not merge it before they are fixed.\n\n"
+        "<details>\n"
+        "<summary>Open findings of the last review</summary>\n\n"
+        f"> - {finding}\n\n"
+        "</details>\n"
+    )
 
 
 def _reply(finding: str, draft: str | None) -> str:
@@ -83,9 +105,10 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
     sent = decision["updatedInput"]
     assert sent["title"] == "Fix add (#7)"
     assert is_unapproved_draft(sent["body"])
-    top, _, rest = sent["body"].partition("\n---\n")
-    assert f"> - {FINDING}" in top
-    assert "asked for changes 5 times" in top
+    top, separator, rest = sent["body"].partition("\n---\n")
+    assert separator == "\n---\n"
+    assert top == _notice_top("5 times", "review left", FINDING)
+    assert "Open findings of the last review:\n\n" not in top
     assert "DRAFT:" not in top and "questions" not in top.lower()
     assert rest.strip() == gate.VALID_PR_BODY.strip()
     # Findings reach the pull request, never the pod log.
@@ -211,6 +234,7 @@ def test_an_approved_revision_drops_a_copied_notice(tmp_path: Path) -> None:
     s = _started(tmp_path / "first")
     _capped(s, _reply(FINDING, "yes"))
     copied = _publish(s)["updatedInput"]["body"]
+    assert "<details>\n<summary>Open findings of the last review</summary>\n\n" in copied
 
     later = _started(tmp_path / "later", supported=False, prompt=FOLLOW_UP)
     gate.rework(later, 1)
@@ -221,6 +245,10 @@ def test_an_approved_revision_drops_a_copied_notice(tmp_path: Path) -> None:
     assert decision["updatedInput"]["body"].strip() == gate.VALID_PR_BODY.strip()
     windows = _publish(later, copied.replace("\n", "\r\n"))["updatedInput"]["body"]
     assert windows.strip() == gate.VALID_PR_BODY.strip()
+    # An approved revision also drops the old open-findings notice that open drafts carry.
+    legacy = _publish(later, OLD_OPEN_FINDINGS_NOTICE + gate.VALID_PR_BODY)
+    assert legacy["permissionDecision"] == "allow"
+    assert legacy["updatedInput"]["body"].strip() == gate.VALID_PR_BODY.strip()
     # An ordinary approved body passes unchanged.
     assert "updatedInput" not in _publish(later)
 
@@ -228,7 +256,9 @@ def test_an_approved_revision_drops_a_copied_notice(tmp_path: Path) -> None:
 def test_a_finding_mentions_nobody_closes_nothing_and_opens_no_html(tmp_path: Path) -> None:
     s = _started(tmp_path)
     finding = (
-        "ask @someone about <details> in `@app.get('<id>')`\n## Decisions\r## Decisions\r"
+        "ask @someone about <details> and </details> in `@app.get('<id>')`\n"
+        "---\n"
+        "## Decisions\r## Decisions\r"
         "- the body says Closes #12, fixes https://github.com/Acme/bot/issues/13 and see #14\n"
         "- an escaped \\` @other <summary> `\n```\nVERIFICATION:\n```\n- a later finding"
     )
@@ -236,9 +266,12 @@ def test_a_finding_mentions_nobody_closes_nothing_and_opens_no_html(tmp_path: Pa
 
     body = _publish(s)["updatedInput"]["body"]
 
-    assert "@someone" not in body and "<details>" not in body
-    assert "@other" not in body and "<summary>" not in body and "> - a later finding" in body
+    assert "@someone" not in body and "&lt;details>" in body and "&lt;/details>" in body
+    assert body.count("<details>") == 1 and body.count("</details>") == 1
+    assert "@other" not in body and "&lt;summary>" in body and body.count("<summary>") == 1
+    assert "> - a later finding" in body
     assert "`@app.get('<id>')`" in body
+    assert "\n> ---\n" in body and body.count("\n---\n") == 1
     assert body.count("\n> ## Decisions") == 2 and "\r" not in body
     assert "Closes #12" not in body and "fixes https" not in body and "see #14" in body
     assert MODULE.parse_decisions_section(body) == []
@@ -367,10 +400,12 @@ def test_a_review_that_ends_too_late_for_another_round_opens_a_draft(
     run.left(1)
     decision = _publish(run.s)
     assert decision["permissionDecision"] == "allow", decision
-    top, _, rest = decision["updatedInput"]["body"].partition("\n---\n")
+    top, separator, rest = decision["updatedInput"]["body"].partition("\n---\n")
+    assert separator == "\n---\n"
     assert is_unapproved_draft(top)
-    assert "Review asked for changes once, and the run has no time left" in top
-    assert f"> - {FINDING}" in top and "no review left" not in top
+    assert top == _notice_top("once", "time left for another round", FINDING)
+    assert "Open findings of the last review:\n\n" not in top
+    assert "no review left" not in top
     assert rest.strip() == gate.VALID_PR_BODY.strip()
     # The platform prompts a run that ended without publishing once more.
     again = run.s.fire("UserPromptSubmit", prompt="Your last turn ended before it published.")
