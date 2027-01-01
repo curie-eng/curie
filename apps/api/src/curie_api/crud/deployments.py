@@ -113,6 +113,28 @@ async def get_active_deployment(
     return result
 
 
+async def get_serving_version_id(
+    session: AsyncSession, agent_id: uuid.UUID
+) -> uuid.UUID | None:
+    """The version the agent serves now, in the worker resolver's order.
+
+    Prod outranks dev, then the most recent active row wins, as in
+    ``curie_worker.binding`` and the console's ``pickActiveVersion``.
+    """
+
+    result: uuid.UUID | None = await session.scalar(
+        select(Deployment.version_id)
+        .where(Deployment.agent_id == agent_id, Deployment.status == "active")
+        .order_by(
+            (Deployment.environment == Environment.prod).desc(),
+            Deployment.deployed_at.desc(),
+            Deployment.id.desc(),
+        )
+        .limit(1)
+    )
+    return result
+
+
 async def list_active_deployment_versions(
     session: AsyncSession, agent_id: uuid.UUID
 ) -> list[AgentVersion]:

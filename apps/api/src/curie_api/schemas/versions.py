@@ -7,6 +7,12 @@ from ..models import GIT_FLOW_CREATED_BY
 from .common import validate_optional_commit_sha
 
 
+def _reject_internal_provenance(value: str) -> str:
+    if value == GIT_FLOW_CREATED_BY:
+        raise ValueError("created_by is reserved for internal Git flow versions")
+    return value
+
+
 class VersionCreate(BaseModel):
     version_label: str
     bundle_ref: str | None = None
@@ -14,13 +20,7 @@ class VersionCreate(BaseModel):
     created_by: str
 
     _check_commit_sha = field_validator("commit_sha")(validate_optional_commit_sha)
-
-    @field_validator("created_by")
-    @classmethod
-    def reject_internal_provenance(cls, value: str) -> str:
-        if value == GIT_FLOW_CREATED_BY:
-            raise ValueError("created_by is reserved for internal Git flow versions")
-        return value
+    _check_created_by = field_validator("created_by")(_reject_internal_provenance)
 
 
 class VersionOut(BaseModel):
@@ -45,6 +45,17 @@ class BundleOut(BaseModel):
     size_bytes: int
 
 
+class BundleEdits(BaseModel):
+    """A new version made from a deployed one by replacing some of its skill docs."""
+
+    version_label: str
+    created_by: str
+    # Path relative to the bundle root -> the file's whole new text.
+    files: dict[str, str]
+
+    _check_created_by = field_validator("created_by")(_reject_internal_provenance)
+
+
 class BundleFile(BaseModel):
     """One text file inside a stored bundle (path relative to the bundle root)."""
 
@@ -53,6 +64,6 @@ class BundleFile(BaseModel):
 
 
 class BundleFiles(BaseModel):
-    """The readable text surfaces of a version's stored bundle."""
+    """The readable text surfaces of a version's stored bundle, not all its files."""
 
     files: list[BundleFile]
