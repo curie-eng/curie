@@ -129,6 +129,14 @@ pub fn pin_file_path(temp_dir: &Path, uid: u32, context: &str) -> PathBuf {
         .join(format!("{hex}.yaml"))
 }
 
+/// True when `path` is a pin file created by [`pin_file_path`].
+pub fn is_pin_file(path: &Path) -> bool {
+    path.parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("curie-kube-context-"))
+}
+
 fn current_uid() -> u32 {
     use std::os::unix::fs::MetadataExt;
     // `/proc/self` is Linux only; on macOS the owner of `$HOME` names the same user.

@@ -734,14 +734,20 @@ async fn execute(
             if planned.kind_cluster.is_some() || planned.local_provider.is_some() {
                 if planned.local_provider == Some(ClusterProvider::K3s) {
                     ensure_k3s_kubeconfig_in_env();
+                    // Fail before prompting or running `cluster up` if the k3s
+                    // kubeconfig is missing, unreadable, or lacks its context.
+                    crate::kube_context::pin_for_cluster_command(Some(&planned.context))?;
+                    release_has_real_model = release_model_recorded(opts).await.unwrap_or(true);
+                } else {
+                    // The plan could not read the release: the context did not
+                    // exist yet. Read it now, before `cluster up` records a key.
+                    // It only picks the key the credit check reads, so a failed
+                    // read never stops the install; it skips the saved key instead.
+                    release_has_real_model =
+                        crate::kube_context::pin_for_cluster_command(Some(&planned.context))
+                            .is_err()
+                            || release_model_recorded(opts).await.unwrap_or(true);
                 }
-                // The plan could not read the release: the context did not
-                // exist yet. Read it now, before `cluster up` records a key.
-                // It only picks the key the credit check reads, so a failed
-                // read never stops the install; it skips the saved key instead.
-                release_has_real_model =
-                    crate::kube_context::pin_for_cluster_command(Some(&planned.context)).is_err()
-                        || release_model_recorded(opts).await.unwrap_or(true);
             }
             ensure_credential(&planned.credential)?;
             if planned.credential == CredentialDecision::PromptOnce {
@@ -800,13 +806,7 @@ async fn execute(
                     org: org.as_deref(),
                 });
                 carry_rerun_flags(&mut steps, rerun_flags);
-                if planned.local_provider == Some(ClusterProvider::K3s) {
-                    for step in &mut steps {
-                        if let Some(rest) = step.strip_prefix("Rerun: ") {
-                            *step = format!("Rerun: KUBECONFIG={K3S_KUBECONFIG_PATH} {rest}");
-                        }
-                    }
-                }
+                super::prefix_k3s_rerun_steps(&mut steps, planned.local_provider);
                 return Ok(QuickstartOutput::Registration {
                     context: planned.context.clone(),
                     url,
