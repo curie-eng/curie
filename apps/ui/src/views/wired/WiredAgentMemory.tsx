@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { Button, Card, CliHint, Notice, PARITY_TRACKING_ISSUE } from "../../primitives";
 import {
   listMemory,
@@ -32,7 +33,7 @@ export function WiredAgentMemory({ agentId }: { agentId: string }) {
     try {
       setEntries(await listMemory(agentId));
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -56,7 +57,7 @@ export function WiredAgentMemory({ agentId }: { agentId: string }) {
       setEditingIndex(null);
       await load();
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
     } finally {
       setBusyIndex(null);
     }
@@ -69,7 +70,7 @@ export function WiredAgentMemory({ agentId }: { agentId: string }) {
       await deleteMemory(agentId, index, expectedVersion);
       await load();
     } catch (e) {
-      setError(String(e));
+      setError(errorText(e));
     } finally {
       setBusyIndex(null);
     }

@@ -199,7 +199,7 @@ describe("WiredWorkItems (#2577)", () => {
     expect(rows).toHaveLength(2);
 
     const published = rows[0];
-    expect(within(published).getByText("published")).toBeInTheDocument();
+    expect(within(published).getByText("Published")).toBeInTheDocument();
     expect(within(published).getByText(/zq-cause-verbatim/)).toBeInTheDocument();
     const issue = within(published).getByRole("link", { name: /acme-corp\/acme-bot#2577/ });
     expect(issue).toHaveAttribute("href", "https://github.com/acme-corp/acme-bot/issues/2577");
@@ -209,7 +209,7 @@ describe("WiredWorkItems (#2577)", () => {
     expect(pr).toHaveAttribute("href", "https://github.com/acme-corp/acme-bot/pull/123");
 
     const waiting = rows[1];
-    expect(within(waiting).getByText("waiting")).toBeInTheDocument();
+    expect(within(waiting).getByText("Waiting to start")).toBeInTheDocument();
     expect(within(waiting).getByText(/zq-waiting-verbatim/)).toBeInTheDocument();
     expect(within(waiting).getByText("none")).toBeInTheDocument();
     expect(within(waiting).queryByRole("link", { name: /pull/ })).toBeNull();
@@ -235,10 +235,38 @@ describe("WiredWorkItems (#2577)", () => {
     renderView();
 
     const row = await screen.findByTestId("work-item-row");
-    expect(within(row).getByText("queued")).toBeInTheDocument();
+    expect(within(row).getByText("Queued")).toBeInTheDocument();
     expect(row).toHaveTextContent("revision waiting for the current run");
     await userEvent.click(row);
     expect(await screen.findByTestId("work-item-detail")).toHaveTextContent("#1 queued");
+  });
+
+  it("words a pending approval and a failed read for people", async () => {
+    const pending = outcome({
+      state: "awaiting_approval",
+      actionable_cause: "a tool approval is pending on this conversation; resolve it with `curie <local|cluster> approvals <agent> --list`",
+    });
+    vi.mocked(listWorkItems).mockResolvedValue({ items: [pending], limit: 50, truncated: false });
+    vi.mocked(getWorkItem).mockRejectedValue(new ApiError(500, "database is down"));
+    renderView();
+    const row = await screen.findByTestId("work-item-row");
+    expect(row).toHaveTextContent("Needs approval");
+    expect(row).toHaveTextContent("This work is paused until someone approves a tool call.");
+    expect(row).not.toHaveTextContent("curie <local|cluster>");
+    await userEvent.click(row);
+    expect(await screen.findByText("Could not load work item: database is down")).toBeInTheDocument();
+  });
+
+  it("tells a publication approval from a tool approval", async () => {
+    const pending = outcome({
+      state: "awaiting_approval",
+      actionable_cause: "publication approval pending; resolve it with `curie <local|cluster> approvals <agent> --list`",
+    });
+    vi.mocked(listWorkItems).mockResolvedValue({ items: [pending], limit: 50, truncated: false });
+    renderView();
+    expect(await screen.findByTestId("work-item-row")).toHaveTextContent(
+      "The change is ready. Someone needs to approve publishing it.",
+    );
   });
 
   it("renders the empty state, not an error, for an empty install", async () => {
@@ -269,7 +297,7 @@ describe("WiredWorkItems (#2577)", () => {
     await waitFor(() => expect(getWorkItem).toHaveBeenCalledWith("wi-1"));
     const detail = await screen.findByTestId("work-item-detail");
     expect(detail).toHaveTextContent("unavailable");
-    expect(detail).toHaveTextContent("github_forbidden");
+    expect(detail).toHaveTextContent("github forbidden");
     expect(detail).toHaveTextContent(/not asserted by the platform/i);
     expect(detail).toHaveTextContent(/owned by the bundle/i);
     expect(detail).toHaveTextContent("succeeded");

@@ -1,11 +1,12 @@
 import type { CSSProperties, ReactNode } from "react";
 import { C } from "../../tokens";
 import { Chip, Dot } from "../../primitives";
+import { useStore } from "../../state/store";
 import type { WorkItemOutcome, WorkItemStage } from "../../api/client";
 
 // Shared pieces of the Factory view (#4102): the lane mapping, the state pill,
-// the issue link, and the stage colors. State strings come from the API and
-// are rendered verbatim; the console never re-derives them (#2577).
+// the issue link, and the stage colors. A state comes from the API and the
+// console never re-derives it (#2577); STATE_LABEL only words it for people.
 
 // The list, the open detail and its usage all refetch this often (Decision 9).
 export const REFETCH_MS = 15_000;
@@ -52,17 +53,70 @@ const PILL_COLOR: Record<LaneId, string> = {
   shipped: C.success,
 };
 
+// Typed as Record<State, ...> so a new enum value fails typecheck until it is worded.
+export const STATE_LABEL: Record<State, string> = {
+  queued: "Queued",
+  waiting: "Waiting to start",
+  running: "Running",
+  cancellation_requested: "Canceling",
+  publishing: "Publishing",
+  awaiting_approval: "Needs approval",
+  completed_unpublished: "No pull request",
+  published: "Published",
+  failed: "Failed",
+  expired: "Expired",
+  cancelled: "Canceled",
+};
+
+/** An API code such as `no_pull_request` in words. Text that is already a sentence is unchanged. */
+export function plainCode(code: string): string {
+  return /^[a-z0-9]+(_[a-z0-9]+)+$/.test(code) ? code.replace(/_/g, " ") : code;
+}
+
+// What a person reads about why an item stands where it does. The API's sentence
+// is shared with the CLI, and for a pending approval it names a CLI command; the
+// console has an Approvals page, so it says what is going on and links there.
+export function causeText(item: Pick<WorkItemOutcome, "state" | "actionable_cause">): string {
+  if (item.state === "awaiting_approval") {
+    if (item.actionable_cause.startsWith("publication approval")) return "The change is ready. Someone needs to approve publishing it.";
+    if (item.actionable_cause.startsWith("a tool approval")) return "This work is paused until someone approves a tool call.";
+    return "This work is paused until someone approves it.";
+  }
+  // "failed: owner_lost" and the like: a bare code after the word for the state.
+  return item.actionable_cause.replace(/^(failed: )([a-z0-9_]+)/, (_all, lead: string, code: string) => lead + plainCode(code));
+}
+
+/** Opens the Approvals page. Never selects the card it sits in. */
+export function ApprovalsLink() {
+  const { dispatch } = useStore();
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        dispatch({ type: "go", nav: "observability" });
+      }}
+      onKeyDown={(e) => e.stopPropagation()}
+      style={{ border: 0, background: "none", padding: 0, color: C.link, fontSize: 12, cursor: "pointer" }}
+    >
+      Open Approvals
+    </button>
+  );
+}
+
 export function StatePill({ state }: { state: State }) {
   const lane = STATE_LANE[state];
   const color = lane ? PILL_COLOR[lane] : C.text2;
   return (
-    <Chip
-      color={color}
-      border={lane === "queued" || lane === "running" || !lane ? C.borderStrong : color}
-      pre={lane === "running" ? <Dot color={C.brand} size={7} /> : undefined}
-    >
-      {state}
-    </Chip>
+    <span data-testid="work-state">
+      <Chip
+        color={color}
+        border={lane === "queued" || lane === "running" || !lane ? C.borderStrong : color}
+        pre={lane === "running" ? <Dot color={C.brand} size={7} /> : undefined}
+      >
+        {STATE_LABEL[state]}
+      </Chip>
+    </span>
   );
 }
 

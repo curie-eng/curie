@@ -202,3 +202,55 @@ describe("WiredVersions rollback", () => {
     await waitFor(() => expect(listVersions).toHaveBeenCalledTimes(2));
   });
 });
+
+describe("version status across environments", () => {
+  // No EnvDev here: the console opens on prod.
+  function prodWrapper() {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return ({ children }: PropsWithChildren) =>
+      createElement(QueryClientProvider, { client }, createElement(StoreProvider, null, children));
+  }
+
+  it("says a version is active in dev instead of calling it not deployed", async () => {
+    vi.mocked(listVersions).mockResolvedValue([V_OLD, V_ACTIVE, mkVersion("v3", "v0.1.2", "2026-07-07T00:00:00Z")]);
+    vi.mocked(listDeployments).mockResolvedValue([mkDep("dep-old", "v1", "dev", "2026-07-02T00:00:00Z", "superseded"), DEP_ACTIVE]);
+    render(<WiredVersions />, { wrapper: prodWrapper() });
+
+    expect(within(await rowFor("v0.1.1")).getByTestId("version-status")).toHaveTextContent(/^active in dev, not in prod$/);
+    expect(within(await rowFor("v0.1.0")).getByTestId("version-status")).toHaveTextContent(/^not in prod$/);
+    expect(within(await rowFor("v0.1.2")).getByTestId("version-status")).toHaveTextContent(/^not deployed$/);
+  });
+
+  it("marks dev's own active version in DEV when prod serves another one", async () => {
+    vi.mocked(listDeployments).mockResolvedValue([mkDep("dep-prod", "v1", "prod", "2026-07-01T00:00:00Z"), DEP_ACTIVE]);
+    render(<WiredVersions />, { wrapper: wrapper() });
+
+    const dev = await rowFor("v0.1.1");
+    expect(within(dev).getByTestId("version-status")).toHaveTextContent(/^active$/);
+    expect(within(dev).queryByRole("button", { name: ROLLBACK })).toBeNull();
+    expect(within(await rowFor("v0.1.0")).getByTestId("version-status")).toHaveTextContent(/^active in prod, not in dev$/);
+  });
+
+  it("does not call an older deployment active elsewhere: each environment keeps its past rows active", async () => {
+    vi.mocked(listDeployments).mockResolvedValue([
+      mkDep("dev-1", "v1", "dev", "2026-07-02T00:00:00Z"),
+      mkDep("dev-2", "v2", "dev", "2026-07-06T00:00:00Z"),
+    ]);
+    render(<WiredVersions />, { wrapper: prodWrapper() });
+    expect(within(await rowFor("v0.1.0")).getByTestId("version-status")).toHaveTextContent(/^not in prod$/);
+    expect(within(await rowFor("v0.1.1")).getByTestId("version-status")).toHaveTextContent(/^active in dev, not in prod$/);
+  });
+
+  it("offers no rollback to the version already served, and calls its older deployment replaced", async () => {
+    vi.mocked(listDeployments).mockResolvedValue([
+      mkDep("p-1", "v1", "prod", "2026-07-02T00:00:00Z"),
+      mkDep("p-2", "v2", "prod", "2026-07-06T00:00:00Z"),
+      mkDep("p-3", "v1", "prod", "2026-07-08T00:00:00Z"),
+    ]);
+    render(<WiredVersions />, { wrapper: prodWrapper() });
+    await rowFor("v0.1.0");
+    const rows = screen.getAllByTestId("version-row");
+    expect(rows.map((row) => within(row).getByTestId("version-status").textContent)).toEqual(["active", "replaced", "replaced"]);
+    expect(rows.map((row) => within(row).queryByRole("button", { name: ROLLBACK }) !== null)).toEqual([false, true, false]);
+  });
+});
