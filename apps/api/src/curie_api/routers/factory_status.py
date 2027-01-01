@@ -20,7 +20,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from curie_internal import sandbox_token
-from curie_internal.factory_cause import stop_cause
+from curie_internal.factory_cause import SETTLED_NO_CHANGE, stop_cause
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, phase_view
 from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from fastapi.responses import JSONResponse
@@ -29,6 +29,7 @@ from sqlalchemy import select
 from ..config import get_settings
 from ..deps import SessionDep
 from ..factory_card import CardInput, render_card
+from ..factory_no_change import no_change_reason
 from ..factory_notices import (
     cause_text,
     is_waiting_on_answers,
@@ -215,6 +216,14 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
                 revision_pr = lineage.pr_number
             pr_open = lineage.pr_number is not None and lineage.status == "open"
     terminal = request.terminal_cause if request.terminal_at is not None else None
+    settled_no_change = terminal == SETTLED_NO_CHANGE
+    settled_text: str | None = None
+    if settled_no_change:
+        answer = no_change_reason(row.detail)
+        settled_text = "Nothing needs to change."
+        if answer:
+            settled_text += f" {answer}"
+        settled_text += " Close the ticket."
     # Any automatic successor, owner loss or ordinary failure (ADR 0269).
     retrying = await retry_successor(session, request) is not None
     latest_note = next(
@@ -251,6 +260,7 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
                 round_outstanding=round_outstanding,
             ),
             questions_asked=questions_asked_completion(request.status, terminal),
+            settled_no_change=settled_no_change,
             started_at=request.started_at,
             terminal_at=request.terminal_at,
             now=datetime.now(UTC),
@@ -269,7 +279,9 @@ async def factory_status_card(token: str, session: SessionDep) -> Response:
                 request.terminal_cause,
             ),
             cause_text=(
-                cause_text(str(stop_cause(terminal, row.detail)))
+                settled_text
+                if settled_no_change
+                else cause_text(str(stop_cause(terminal, row.detail)))
                 if terminal and terminal != "completed"
                 else None
             ),

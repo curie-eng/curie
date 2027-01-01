@@ -27,7 +27,7 @@ from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Literal, cast
 
-from curie_internal.factory_cause import cause_text
+from curie_internal.factory_cause import SETTLED_NO_CHANGE, cause_text
 from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import phase_view
 from sqlalchemy import func, select
@@ -69,6 +69,7 @@ from . import factory_decisions, memory_rules_admission
 from .config import Settings
 from .factory_autonomy import AutonomyLevel
 from .factory_autonomy_levels import LEVELS
+from .factory_no_change import no_change_reason
 from .factory_notices import (
     is_waiting_on_answers,
     outstanding_question_rounds,
@@ -235,6 +236,7 @@ def _cause(
     now: datetime,
     *,
     cancelled_at: datetime | None,
+    terminal_detail: str | None = None,
 ) -> str:
     if req is None:
         if state == "cancelled":
@@ -382,6 +384,12 @@ def _cause(
             return f"completed: pull request #{lineage.pr_number} merged{closed}"
         return f"pull request #{lineage.pr_number} opened; CI and review are the next signals"
     # completed_unpublished
+    if req is not None and req.terminal_cause == SETTLED_NO_CHANGE:
+        answer = no_change_reason(terminal_detail)
+        sentence = "nothing needs to change"
+        if answer:
+            sentence += f": {answer}"
+        return f"settled: {sentence}. Please close the ticket if that is right."
     if publication is None:
         return "execution completed without a publication"
     return f"execution completed; publication {publication.status}, no pull request"
@@ -423,6 +431,7 @@ def derive_outcome(
     observation: FactoryCiObservation | None = None,
     memory_rule_numbers: Sequence[int] = (),
     question_round_outstanding: bool = False,
+    terminal_detail: str | None = None,
 ) -> WorkItemOutcomeOut:
     """Derive one operator view. Pure: no I/O. ``ci`` is left null.
 
@@ -577,6 +586,7 @@ def derive_outcome(
                 approval,
                 now,
                 cancelled_at=item.cancelled_at,
+                terminal_detail=terminal_detail,
             )
         ),
         objective=objective[:OBJECTIVE_LIMIT] if objective is not None else None,
@@ -917,6 +927,9 @@ async def _views(
             observation=observations.get(current_request.id) if current_request else None,
             memory_rule_numbers=pinned_rules.get(item.id, ()),
             question_round_outstanding=item.id in outstanding_rounds,
+            terminal_detail=(
+                latest_comment[item.id].detail if item.id in latest_comment else None
+            ),
         )
         origin = scheduled.get(item.id)
         if origin is not None:

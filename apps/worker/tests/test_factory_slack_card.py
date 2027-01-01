@@ -4,7 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from curie_internal.factory_cause import RESTART_CAUSES
+from curie_internal.factory_cause import RESTART_CAUSES, SETTLED_NO_CHANGE
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
@@ -332,3 +332,49 @@ def test_a_stop_that_asks_for_the_label_says_how_to_restart_here(cause: str) -> 
 
 def test_a_stop_that_asks_for_something_else_does_not_offer_a_restart() -> None:
     assert "restart" not in needs_person_text(None, "no_pull_request", restart_here=True)
+
+
+def test_a_settled_no_change_card_is_neutral_and_names_the_answer() -> None:
+    request = replace(
+        _request(terminal_cause=SETTLED_NO_CHANGE),
+        detail="No changes needed: Nothing needs to change here; the report was already settled.",
+    )
+
+    rendered = render_card(_subject(), request, now=_NOW)
+
+    assert rendered.state == "finished"
+    assert rendered.message.header == "Factory run: finished"
+    text = rendered.message.text
+    assert "Settled." in text
+    assert "Nothing needs to change." in text
+    assert "The answer: Nothing needs to change here; the report was already settled." in text
+    assert "Please close the ticket if that's right." in text
+    assert "needs a person" not in text.lower()
+    assert "Needs a person" not in text
+    assert "Could not complete" not in text
+    assert [link.url for link in rendered.message.links] == ["https://github.com/acme/widgets/issues/7"]
+
+
+def test_a_settled_public_card_is_neutral() -> None:
+    rendered = render_public_card(
+        "completed",
+        None,
+        "",
+        terminal_cause=SETTLED_NO_CHANGE,
+        work_item_cancelled=False,
+    )
+
+    assert rendered.state == "finished"
+    assert "Nothing needs to change." in rendered.message.text
+    assert "Please close the ticket if that's right." in rendered.message.text
+    assert "needs a person" not in rendered.message.text.lower()
+
+
+def test_a_settled_stop_notice_does_not_ask_for_help_or_a_restart() -> None:
+    notice = needs_person_text(None, SETTLED_NO_CHANGE, restart_here=True)
+
+    assert "This ticket is settled." in notice
+    assert "Nothing needs to change" in notice
+    assert "close the ticket" in notice.lower()
+    assert "needs your help" not in notice.lower()
+    assert "restart" not in notice.lower()

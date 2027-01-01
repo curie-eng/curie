@@ -11,7 +11,7 @@ import {
   type WorkItemStage,
   type WorkItemUsage,
 } from "../../api/client";
-import { ApprovalsLink, ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, causeText, issueRef, plainCode } from "./factoryParts";
+import { ApprovalsLink, ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, causeText, isSettledNoChange, issueRef, plainCode } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Work detail and usage refetch every 15 seconds while active. Decisions can be
@@ -117,18 +117,20 @@ function DetailBody({
 }) {
   const stages = item.progress?.stages ?? [];
   const note = item.progress?.note;
+  const settled = isSettledNoChange(item);
   const showCause =
     item.state === "failed" ||
     item.state === "expired" ||
     item.waiting_on_people ||
-    item.state === "awaiting_approval";
+    item.state === "awaiting_approval" ||
+    settled;
   return (
     <div data-testid="factory-detail">
       <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
         <ExtLink href={item.tracker.url} style={{ fontFamily: C.mono, fontSize: 12 }}>
           {issueRef(item)}
         </ExtLink>
-        <StatePill state={item.state} />
+        <StatePill state={item.state} settled={settled} />
       </div>
       <h2 ref={headingRef} style={{ fontSize: 15, fontWeight: 600, margin: "6px 0 2px", lineHeight: 1.35, color: C.text }}>
         {item.title ?? issueRef(item)}
@@ -145,7 +147,7 @@ function DetailBody({
         {showCause && item.actionable_cause ? (
           <div
             data-testid="work-detail-cause"
-            style={{ fontSize: 12, lineHeight: 1.4, color: C.warn, marginBottom: 8 }}
+            style={{ fontSize: 12, lineHeight: 1.4, color: settled ? C.text2 : C.warn, marginBottom: 8 }}
           >
             {causeText(item)}{" "}
             {item.state === "awaiting_approval" ? <ApprovalsLink /> : null}

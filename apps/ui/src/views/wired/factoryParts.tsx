@@ -68,6 +68,11 @@ export const STATE_LABEL: Record<State, string> = {
   cancelled: "Canceled",
 };
 
+/** A ticket an authorized answer settled with no code change (#6456). */
+export function isSettledNoChange(item: Pick<WorkItemOutcome, "state" | "actionable_cause">): boolean {
+  return item.state === "completed_unpublished" && item.actionable_cause.startsWith("settled:");
+}
+
 /** An API code such as `no_pull_request` in words. Text that is already a sentence is unchanged. */
 export function plainCode(code: string): string {
   return /^[a-z0-9]+(_[a-z0-9]+)+$/.test(code) ? code.replace(/_/g, " ") : code;
@@ -104,9 +109,9 @@ export function ApprovalsLink() {
   );
 }
 
-export function StatePill({ state }: { state: State }) {
+export function StatePill({ state, settled = false }: { state: State; settled?: boolean }) {
   const lane = STATE_LANE[state];
-  const color = lane ? PILL_COLOR[lane] : C.text2;
+  const color = settled ? C.success : lane ? PILL_COLOR[lane] : C.text2;
   return (
     <span data-testid="work-state">
       <Chip
@@ -114,7 +119,7 @@ export function StatePill({ state }: { state: State }) {
         border={lane === "queued" || lane === "running" || !lane ? C.borderStrong : color}
         pre={lane === "running" ? <Dot color={C.brand} size={7} /> : undefined}
       >
-        {STATE_LABEL[state]}
+        {settled ? "Settled" : STATE_LABEL[state]}
       </Chip>
     </span>
   );

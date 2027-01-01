@@ -632,6 +632,8 @@ _WAITING_ON_ANSWERS = ("WAITING ON ANSWERS", "#0969da", False)
 # The same completion after the round is answered or the issue is closed.
 # It is not a published success.
 _QUESTIONS_ASKED = ("QUESTIONS ASKED", "#0969da", False)
+# A ticket an authorized answer settled with no code change (#6456).
+_SETTLED = ("SETTLED", "#0969da", False)
 # What the linked pull request says about a finished run, over the run's own
 # ending. The comment and the card share one read (``pull_request_outcome``).
 PullRequestOutcome = Literal["merged", "checks_passed"]
@@ -647,6 +649,7 @@ def pill_for(
     answered: bool = False,
     waiting_on_answers: bool = False,
     questions_asked: bool = False,
+    settled_no_change: bool = False,
     pr_outcome: PullRequestOutcome | None = None,
 ) -> tuple[str, str, bool]:
     """The status pill: label, color, and whether its dot pulses."""
@@ -665,4 +668,6 @@ def pill_for(
         return _ANSWERED
     if questions_asked and status == "completed":
         return _QUESTIONS_ASKED
+    if settled_no_change and status == "completed":
+        return _SETTLED
     return _PILLS.get(status, (status.upper(), _UNKNOWN_COLOR, False))

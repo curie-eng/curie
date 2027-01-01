@@ -13,3 +13,17 @@ def no_change_marker_line(detail: str | None) -> str | None:
         if candidate.startswith("No changes needed:"):
             return candidate
     return None
+
+
+def no_change_reason(detail: str | None, *, limit: int = 240) -> str | None:
+    """The bounded reason after the declared no-change marker, as plain text."""
+
+    marker = no_change_marker_line(detail)
+    if marker is None:
+        return None
+    reason = marker.removeprefix("No changes needed:").strip()
+    if reason.startswith("** "):
+        reason = reason[3:]
+    if not reason:
+        return None
+    return reason if len(reason) <= limit else reason[: limit - 3].rstrip() + "..."

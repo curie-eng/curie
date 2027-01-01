@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -154,7 +155,8 @@ def graph_payload() -> dict[str, Any]:
         ("0213", False),
         ("0214", False),
         ("0215", False),
-        ("0219", True),
+        ("0219", False),
+        ("0220", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -224,11 +226,11 @@ def test_candidate_window_requires_schema_for_decision_closure() -> None:
     Channel turn records require 0212.
     Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-    Publication pull request text digests require 0219, the floor.
+    The settled no-change ending requires 0220, the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0219"
-    assert window.schema_head == "0219"
+    assert window.schema_min == "0220"
+    assert window.schema_head == "0220"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])
@@ -343,6 +345,9 @@ def test_built_installed_wheel_loads_without_api_worker_or_alembic(tmp_path: Pat
         text=True,
         timeout=60,
     )
+    if build.returncode != 0 and os.environ.get("UV_OFFLINE") == "1":
+        if "network was disabled" in build.stderr or "not found in the cache" in build.stderr:
+            pytest.skip("offline uv cache has no hatchling build backend")
     assert build.returncode == 0, build.stderr
     (wheel,) = wheels.glob("*.whl")
     installed = tmp_path / "installed"
@@ -430,9 +435,24 @@ def test_actual_checker_refuses_corrupted_shared_runtime_graph(
         subprocess.run([*git, "add", "-A"], check=True)
         subprocess.run([*git, "commit", "-q", "-m", f"release {app_version}"], check=True)
         subprocess.run([*git, "tag", f"v{app_version}"], check=True)
-    healthy = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    source_paths = [
+        entry
+        for entry in sys.path
+        if entry and Path(entry).is_dir() and Path(entry).resolve().is_relative_to(ROOT)
+    ]
+    env = dict(os.environ)
+    if source_paths:
+        existing = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = os.pathsep.join(
+            [*source_paths, *([existing] if existing else [])]
+        )
+    healthy = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=15, env=env
+    )
     assert healthy.returncode == 0, healthy.stderr
     payload["revision_parents"]["0076"] = []
     resource.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    invalid = subprocess.run(command, cwd=tmp_path, capture_output=True, text=True, timeout=15)
+    invalid = subprocess.run(
+        command, cwd=tmp_path, capture_output=True, text=True, timeout=15, env=env
+    )
     assert invalid.returncode == 1, "SOURCE-2 checker silently accepts corrupted installed ancestry"

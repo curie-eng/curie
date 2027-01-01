@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 WAIT_CI_PHASE = "wait_ci"
+SETTLED_NO_CHANGE = "settled_no_change"
 
 
 class PhaseReport(Protocol):
@@ -80,9 +81,10 @@ def phase_view(
     """Derive every declared phase's state and every loop's round from reports.
 
     A completed run marks every declared step done, except a questions-only
-    ending (``terminal_cause`` ``questions_asked``). That ending ticks a phase
-    only when a report recorded it, and a stage only when every phase in it
-    was reported. Unreported steps stay pending, and none is current.
+    ending (``terminal_cause`` ``questions_asked``) or a ticket settled by an
+    answer with no code change (``settled_no_change``). Those endings tick a
+    phase only when a report recorded it, and a stage only when every phase in
+    it was reported. Unreported steps stay pending, and none is current.
     """
 
     phases = [(str(p["id"]), str(p["label"])) for p in declaration.get("phases", [])]
@@ -101,7 +103,10 @@ def phase_view(
         phase_id: stage_id for stage_id, _label, phase_ids in stage_specs for phase_id in phase_ids
     }
     ordered = sorted(reports, key=lambda report: report.id or 0)
-    questions_only = status == "completed" and terminal_cause == "questions_asked"
+    questions_only = status == "completed" and terminal_cause in (
+        "questions_asked",
+        SETTLED_NO_CHANGE,
+    )
     completed = status == "completed" and not questions_only
     current: str | None = None
     if not completed and not questions_only:

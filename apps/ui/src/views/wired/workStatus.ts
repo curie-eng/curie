@@ -37,7 +37,10 @@ export const STATE_ROWS: Record<WorkItemState, StateRow> = {
   cancellation_requested: { status: "working", outcome: null },
   publishing: { status: "working", outcome: null },
   awaiting_approval: { status: "waiting-on-people", outcome: null },
-  completed_unpublished: { status: "completed", outcome: () => "Completed without a pull request" },
+  completed_unpublished: {
+    status: "completed",
+    outcome: (item) => item.actionable_cause.startsWith("settled:") ? item.actionable_cause : "Completed without a pull request",
+  },
   published: { status: "completed", outcome: publishedOutcome },
   failed: { status: "completed", outcome: () => "Failed" },
   expired: { status: "completed", outcome: () => "Expired" },

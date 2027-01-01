@@ -1636,7 +1636,9 @@ class ExecutionRequest(Base):
         # may also end ``retry_condition_expired`` when it was blocked. Then
         # migration 0184 (#5785): a started completed request may also end
         # ``questions_asked``, a request that posted questions and opened no
-        # pull request. Migration 0197 allows an unstarted maintenance refusal.
+        # pull request, or ``settled_no_change`` for a ticket an authorized
+        # answer settled without a code change. Migration 0197 allows an
+        # unstarted maintenance refusal.
         CheckConstraint(
             "((status = 'failed' AND started_at IS NULL AND execution_deadline IS NULL "
             "AND terminal_at IS NOT NULL "
@@ -1664,7 +1666,8 @@ class ExecutionRequest(Base):
             "OR (status = 'completed' AND started_at IS NOT NULL "
             "AND execution_deadline IS NOT NULL AND terminal_at IS NOT NULL "
             "AND terminal_cause IS NOT NULL "
-            "AND terminal_cause IN ('completed', 'questions_asked')) "
+            "AND terminal_cause IN ('completed', 'questions_asked', "
+            "'settled_no_change')) "
             "OR (status = 'failed' AND started_at IS NOT NULL "
             "AND execution_deadline IS NOT NULL AND terminal_at IS NOT NULL "
             "AND terminal_cause IS NOT NULL "

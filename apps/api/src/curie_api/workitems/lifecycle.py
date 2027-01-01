@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+from curie_internal.factory_cause import SETTLED_NO_CHANGE
 from curie_internal.requester_coding_instructions import EvidenceState
 from curie_telemetry.redact import redact_text
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
@@ -1309,6 +1310,26 @@ def _has_no_change_marker(detail: str | None) -> bool:
     return no_change_marker_line(detail) is not None
 
 
+async def _answer_settled_no_change(
+    session: AsyncSession,
+    work_item: WorkItem,
+    request: ExecutionRequest,
+    detail: str | None,
+) -> bool:
+    """A ticket revision an authorized answer queued may settle with no change.
+
+    The answer must have created this request for the WorkItem's current
+    question round, and the run must end with the declared no-change reply.
+    A self-decided no-change or a run without an answer never qualifies.
+    """
+
+    if request.reply_target_kind != "issue" or not _has_no_change_marker(detail):
+        return False
+    return await factory_questions.answer_settled_current_round(
+        session, work_item.id, request.id
+    )
+
+
 async def _unchanged_follow_up(
     session: AsyncSession,
     work_item: WorkItem,
@@ -2209,6 +2230,14 @@ async def terminalize_execution(
         if not is_maintenance and await _unchanged_follow_up(session, work_item, request, detail):
             status = "completed"
             cause = "completed"
+        elif not is_maintenance and await _answer_settled_no_change(
+            session, work_item, request, detail
+        ):
+            # #6456: an authorized answer on the ticket settled the ticket and
+            # the run made no code change. This is its own completed outcome,
+            # never a failure and never needs-human.
+            status = "completed"
+            cause = SETTLED_NO_CHANGE
         elif not is_maintenance and (
             await factory_questions.question_ending(session, work_item.id, request.id)
             == factory_questions.QUESTIONS_ASKED

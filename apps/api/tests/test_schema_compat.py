@@ -107,8 +107,8 @@ CONTRACT = "0041"
 # Channel turn records require 0212.
 # Co-worker teams and work types (ADR 0307) require 0213 and 0214.
 # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-# Publication pull request text digests require 0219, the floor.
-APP_SCHEMA_MIN = "0219"
+# The settled no-change ending requires 0220, the floor.
+APP_SCHEMA_MIN = "0220"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -141,7 +141,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0219"
+    assert HEAD == "0220"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -176,7 +176,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     assert kinds["0188"] == KIND_CONTRACT
     assert kinds["0189"] == KIND_EXPAND
     assert kinds["0191"] == KIND_EXPAND
-    assert kinds["0219"] == KIND_EXPAND
+    assert kinds["0220"] == KIND_EXPAND
     assert kinds[PREV] == KIND_EXPAND
     assert kinds["0016"] == KIND_IRREVERSIBLE
 
@@ -303,6 +303,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0214",
             "0215",
             "0219",
+            "0220",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -400,8 +401,9 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0214",
             "0215",
             "0219",
+            "0220",
         }
-    assert current_revision() == "0219"
+    assert current_revision() == "0220"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -544,8 +546,8 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Channel turn records require 0212.
     # Co-worker teams and work types (ADR 0307) require 0213 and 0214.
     # Reply wire 1.6 opt-in and the approval status outbox (ADR 0309) require 0215.
-    # Publication pull request text digests require 0219, the floor.
-    for revision in sorted(known - {"0219"}):
+    # The settled no-change ending requires 0220, the floor.
+    for revision in sorted(known - {"0220"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -614,7 +616,7 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0213", window, known) is False
     assert can_serve("0214", window, known) is False
     assert can_serve("0215", window, known) is False
-    assert can_serve("0219", window, known) is True
+    assert can_serve("0220", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:
