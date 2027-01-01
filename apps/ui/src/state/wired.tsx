@@ -27,6 +27,9 @@ export interface WiredData {
   orgName: string;
   /** Model baked into the runner template for agents without an override. */
   defaultModel: string | null;
+  // The budget of a run whose agent has none. Null where the API does not know it.
+  defaultMaxUsdPerRun: number | null;
+  defaultMaxOutputTokensPerRun: number | null;
   loading: boolean;
   error: string | null;
   refetch: () => void;
@@ -71,6 +74,8 @@ export function WiredProvider({ children }: { children: ReactNode }) {
   const agents = agentsQuery.data ?? EMPTY_AGENTS;
   const orgName = configQuery.data?.org_name || DEFAULT_ORG_NAME;
   const defaultModel = configQuery.data?.default_model || null;
+  const defaultMaxUsdPerRun = configQuery.data?.default_max_usd_per_run ?? null;
+  const defaultMaxOutputTokensPerRun = configQuery.data?.default_max_output_tokens_per_run ?? null;
   const loading = agentsQuery.isPending || (agentsQuery.isFetching && agentsQuery.data === undefined);
   const error = agentsQuery.error ? errorText(agentsQuery.error) : null;
 
@@ -80,6 +85,8 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       agents,
       orgName,
       defaultModel,
+      defaultMaxUsdPerRun,
+      defaultMaxOutputTokensPerRun,
       loading,
       error,
       refetch,
@@ -87,7 +94,7 @@ export function WiredProvider({ children }: { children: ReactNode }) {
       markDeployed,
       clearDeployed,
     }),
-    [agents, orgName, defaultModel, loading, error, refetch, justDeployed, markDeployed, clearDeployed],
+    [agents, orgName, defaultModel, defaultMaxUsdPerRun, defaultMaxOutputTokensPerRun, loading, error, refetch, justDeployed, markDeployed, clearDeployed],
   );
 
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;

@@ -171,7 +171,7 @@ async def put_budget(
     updated = await crud_agents.update_budget(
         session,
         agent,
-        config.max_usd_per_day,
+        config.max_usd_per_run,
         config.max_output_tokens_per_run,
     )
     return BudgetConfig.of(updated)
@@ -191,9 +191,7 @@ async def patch_budget(
     """
 
     agent = await _load_agent(session, agent_id, tenant_id=tenant_id)
-    updated = await crud_agents.change_budget(
-        session, agent, config.model_dump(include=config.model_fields_set)
-    )
+    updated = await crud_agents.change_budget(session, agent, config.changes())
     return BudgetConfig.of(updated)
 
 

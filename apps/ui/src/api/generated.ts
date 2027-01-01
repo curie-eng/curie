@@ -8202,13 +8202,14 @@ export interface components {
         };
         /**
          * BudgetConfig
-         * @description Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
-         *     worker passes them straight through; null means platform defaults.
+         * @description Per-agent budget (L1); null means the platform default.
          *
          *     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
-         *     message each count from zero. A PUT replaces both limits and a PATCH changes
-         *     the ones it names, so an unknown field is refused: ignoring a misspelled one
-         *     would clear the limit it meant to set, or change nothing without a word.
+         *     message each count from zero. ``max_usd_per_day`` is the deprecated name of
+         *     ``max_usd_per_run``. A response carries both with one value, and a request may
+         *     send either. A PUT replaces both limits and a PATCH changes the ones it names,
+         *     so an unknown field or two different USD values are refused: guessing could
+         *     clear the limit the caller meant to set, or change nothing without a word.
          */
         BudgetConfig: {
             /**
@@ -8217,10 +8218,16 @@ export interface components {
              */
             max_output_tokens_per_run?: number | null;
             /**
-             * Max USD per run
-             * @description Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.
+             * Max USD per run (old name)
+             * @deprecated
+             * @description Deprecated: use max_usd_per_run. It was never a limit per day.
              */
             max_usd_per_day?: number | null;
+            /**
+             * Max USD per run
+             * @description Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero; there is no daily total.
+             */
+            max_usd_per_run?: number | null;
         };
         /**
          * BundleEdits

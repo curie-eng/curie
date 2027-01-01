@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import PydanticCustomError
@@ -15,24 +15,35 @@ if TYPE_CHECKING:
 _COLUMN_INT_MAX = 2_147_483_647
 
 
+# The old name of ``max_usd_per_run``. The database column keeps it.
+_OLD_USD_FIELD = "max_usd_per_day"
+
+
 class BudgetConfig(BaseModel):
-    """Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
-    worker passes them straight through; null means platform defaults.
+    """Per-agent budget (L1); null means the platform default.
 
     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
-    message each count from zero. A PUT replaces both limits and a PATCH changes
-    the ones it names, so an unknown field is refused: ignoring a misspelled one
-    would clear the limit it meant to set, or change nothing without a word."""
+    message each count from zero. ``max_usd_per_day`` is the deprecated name of
+    ``max_usd_per_run``. A response carries both with one value, and a request may
+    send either. A PUT replaces both limits and a PATCH changes the ones it names,
+    so an unknown field or two different USD values are refused: guessing could
+    clear the limit the caller meant to set, or change nothing without a word."""
 
     model_config = ConfigDict(extra="forbid")
 
-    max_usd_per_day: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = Field(
+    max_usd_per_run: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = Field(
         default=None,
         title="Max USD per run",
         description=(
             "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run "
-            "counts from zero. Despite the field's name, there is no daily total."
+            "counts from zero; there is no daily total."
         ),
+    )
+    max_usd_per_day: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = Field(
+        default=None,
+        title="Max USD per run (old name)",
+        description="Deprecated: use max_usd_per_run. It was never a limit per day.",
+        json_schema_extra={"deprecated": True},
     )
     max_output_tokens_per_run: Annotated[int, Field(gt=0, le=_COLUMN_INT_MAX)] | None = Field(
         default=None,
@@ -42,7 +53,7 @@ class BudgetConfig(BaseModel):
 
     @classmethod
     def of(cls, agent: Agent) -> BudgetConfig:
-        """The budget stored on ``agent``.
+        """The budget stored on ``agent``, whose column has the old name.
 
         An earlier API could store Infinity, which JSON cannot carry. It reads as
         null, so a person can still open and replace that budget.
@@ -50,7 +61,7 @@ class BudgetConfig(BaseModel):
 
         usd = agent.max_usd_per_day
         return cls(
-            max_usd_per_day=usd if usd is None or math.isfinite(usd) else None,
+            max_usd_per_run=usd if usd is None or math.isfinite(usd) else None,
             max_output_tokens_per_run=agent.max_output_tokens_per_run,
         )
 
@@ -65,7 +76,9 @@ class BudgetConfig(BaseModel):
                     "Unknown budget field: {unknown}. Nothing was changed. The fields are {known}.",
                     {
                         "unknown": ", ".join(unknown[:5]),
-                        "known": " and ".join(cls.model_fields),
+                        "known": " and ".join(
+                            name for name in cls.model_fields if name != _OLD_USD_FIELD
+                        ),
                     },
                 )
         return data
@@ -85,6 +98,26 @@ class BudgetConfig(BaseModel):
             else value
             for name, value in data.items()
         }
+
+    @model_validator(mode="after")
+    def _one_usd_limit(self) -> Self:
+        new, old = self.max_usd_per_run, self.max_usd_per_day
+        sent = self.model_fields_set & {"max_usd_per_run", _OLD_USD_FIELD}
+        if len(sent) == 2 and new != old:
+            raise PydanticCustomError(
+                "conflicting_usd_limits",
+                "max_usd_per_run and max_usd_per_day are two names for one limit, and their "
+                "values differ. Nothing was changed. Send only max_usd_per_run.",
+            )
+        # Only when one was sent: a PATCH changes each field that is set.
+        if sent:
+            self.max_usd_per_run = self.max_usd_per_day = old if sent == {_OLD_USD_FIELD} else new
+        return self
+
+    def changes(self) -> dict[str, Any]:
+        """The limits the caller named, by their database column."""
+
+        return self.model_dump(include=self.model_fields_set - {"max_usd_per_run"})
 
 
 class KillState(BaseModel):

@@ -61,7 +61,7 @@
       "result": "BudgetOutput",
       "kind": "CliOutput",
       "schema": "budget.schema.json",
-      "version": "2.0"
+      "version": "2.1"
     },
     {
       "result": "BumpVersionOutput",

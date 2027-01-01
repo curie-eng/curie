@@ -255,15 +255,17 @@ pub async fn resume(opts: AgentActionOpts) -> Result<ResumeOutput> {
 }
 
 /// Output of `<tier> budget <agent>`: the dry-run plan, or the saved budget.
-/// Each limit is `None` when the platform default applies. Owns its data so it
-/// outlives the `ApiClient`.
+/// Each limit is `None` when the platform default applies, and `defaults` is
+/// that default where the API knows it. Owns its data so it outlives the
+/// `ApiClient`.
 #[derive(Debug)]
 pub enum BudgetOutput {
     DryRun(crate::ui::DryRunPlan),
     Done {
         agent: String,
-        max_usd_per_day: Option<f64>,
+        max_usd_per_run: Option<f64>,
         max_output_tokens_per_run: Option<u64>,
+        defaults: crate::api::DefaultBudget,
     },
 }
 
@@ -273,12 +275,17 @@ impl crate::ui::CliOutput for BudgetOutput {
             BudgetOutput::DryRun(plan) => plan.to_json(),
             BudgetOutput::Done {
                 agent,
-                max_usd_per_day,
+                max_usd_per_run,
                 max_output_tokens_per_run,
+                defaults,
             } => serde_json::json!({
                 "agent": agent,
-                "max_usd_per_day": max_usd_per_day,
+                "max_usd_per_run": max_usd_per_run,
+                // Deprecated: the old name of the same limit.
+                "max_usd_per_day": max_usd_per_run,
                 "max_output_tokens_per_run": max_output_tokens_per_run,
+                "default_max_usd_per_run": defaults.default_max_usd_per_run,
+                "default_max_output_tokens_per_run": defaults.default_max_output_tokens_per_run,
             }),
         }
     }
@@ -288,15 +295,20 @@ impl crate::ui::CliOutput for BudgetOutput {
             BudgetOutput::DryRun(plan) => plan.render(ui),
             BudgetOutput::Done {
                 agent,
-                max_usd_per_day,
+                max_usd_per_run,
                 max_output_tokens_per_run,
+                defaults,
             } => {
-                let usd = max_usd_per_day
-                    .map(|v| format!("${v}"))
-                    .unwrap_or_else(|| "platform default".to_string());
-                let tokens = max_output_tokens_per_run
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "platform default".to_string());
+                let usd = limit_text(
+                    max_usd_per_run.map(|v| format!("${v}")),
+                    defaults.default_max_usd_per_run.map(|v| format!("${v}")),
+                );
+                let tokens = limit_text(
+                    max_output_tokens_per_run.map(|v| v.to_string()),
+                    defaults
+                        .default_max_output_tokens_per_run
+                        .map(|v| v.to_string()),
+                );
                 ui.payload(&format!(
                     "budget for {agent} set: max $ per run (estimate) {usd}, max output tokens per run {tokens}"
                 ));
@@ -319,16 +331,27 @@ async fn save_budget(
         max_output_tokens_per_run: change
             .max_output_tokens_per_run
             .or(current.max_output_tokens_per_run),
-        max_usd_per_day: change.max_usd_per_day.or(current.max_usd_per_day),
+        max_usd_per_day: change.max_usd_per_day.or(current.usd_per_run()),
+        ..Default::default()
     };
     client.set_budget(agent_id, &whole).await
+}
+
+/// A limit as a person reads it: its own value, or the platform default and how
+/// much that is when the API knows it.
+fn limit_text(own: Option<String>, default: Option<String>) -> String {
+    match (own, default) {
+        (Some(value), _) => value,
+        (None, Some(value)) => format!("{value} (platform default)"),
+        (None, None) => "platform default".to_string(),
+    }
 }
 
 /// The largest output token limit the platform stores (a four byte integer).
 const MAX_OUTPUT_TOKENS_PER_RUN: u64 = i32::MAX as u64;
 
 /// Update the agent budget through `PATCH /agents/{id}/budget`. `--limit` sets
-/// `max_usd_per_day` and `--output-tokens` sets `max_output_tokens_per_run`. At
+/// `max_usd_per_day`, the name every API takes, and `--output-tokens` sets `max_output_tokens_per_run`. At
 /// least one is required, and a limit that is not given is not sent, so a change
 /// another person makes to it at the same time stays. An API from before PATCH
 /// gets the whole budget instead, read first.
@@ -391,10 +414,16 @@ pub async fn budget(
             return Err(err);
         }
     };
+    let defaults = if saved.usd_per_run().is_none() || saved.max_output_tokens_per_run.is_none() {
+        client.default_budget().await
+    } else {
+        crate::api::DefaultBudget::default()
+    };
     Ok(BudgetOutput::Done {
         agent: agent.name,
-        max_usd_per_day: saved.max_usd_per_day,
+        max_usd_per_run: saved.usd_per_run(),
         max_output_tokens_per_run: saved.max_output_tokens_per_run,
+        defaults,
     })
 }
 

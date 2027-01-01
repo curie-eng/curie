@@ -308,30 +308,49 @@ def test_reset_thread_requires_a_real_agent(
     assert client.get(missing, headers=auth_headers).status_code == 404
 
 
-def test_budget_round_trips_through_postgres(
-    client: Any, auth_headers: dict[str, str], clean_db: None
+def _budget(usd: float | None, tokens: int | None) -> dict[str, Any]:
+    """A budget as the API answers it: the old name repeats the new one's value."""
+
+    return {"max_usd_per_run": usd, "max_usd_per_day": usd, "max_output_tokens_per_run": tokens}
+
+
+@pytest.mark.parametrize("name", ["max_usd_per_run", "max_usd_per_day"])
+def test_budget_round_trips_through_postgres_under_both_names(
+    client: Any, auth_headers: dict[str, str], clean_db: None, name: str
 ) -> None:
-    agent_id = _make_agent(client, auth_headers)
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
 
     # Defaults are null until set.
-    assert client.get(f"/agents/{agent_id}/budget", headers=auth_headers).json() == {
-        "max_usd_per_day": None,
-        "max_output_tokens_per_run": None,
-    }
+    assert client.get(url, headers=auth_headers).json() == _budget(None, None)
 
     put = client.put(
-        f"/agents/{agent_id}/budget",
-        json={"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000},
-        headers=auth_headers,
+        url, json={name: 5.0, "max_output_tokens_per_run": 1000}, headers=auth_headers
     )
     assert put.status_code == 200
-    assert put.json() == {"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000}
+    assert put.json() == _budget(5.0, 1000)
 
-    # Persisted: a fresh GET reads it back from the database.
-    assert client.get(f"/agents/{agent_id}/budget", headers=auth_headers).json() == {
-        "max_usd_per_day": 5.0,
-        "max_output_tokens_per_run": 1000,
-    }
+    # Persisted: a fresh GET reads it back from the database, and its body can be sent back.
+    read = client.get(url, headers=auth_headers).json()
+    assert read == _budget(5.0, 1000)
+    assert client.put(url, json=read, headers=auth_headers).json() == read
+
+    assert client.put(url, json={name: None}, headers=auth_headers).json() == _budget(None, None)
+
+
+@pytest.mark.parametrize(("new", "old"), [(5, 9), (None, 9), (5, None)])
+def test_two_different_usd_limits_are_refused_and_change_nothing(
+    client: Any, auth_headers: dict[str, str], clean_db: None, new: int | None, old: int | None
+) -> None:
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
+    client.put(url, json={"max_usd_per_run": 7}, headers=auth_headers)
+
+    refused = client.put(
+        url, json={"max_usd_per_run": new, "max_usd_per_day": old}, headers=auth_headers
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert "two names for one limit" in refused.json()["detail"][0]["msg"]
+    assert client.get(url, headers=auth_headers).json() == _budget(7.0, None)
 
 
 def test_budget_rejects_non_positive(
@@ -356,6 +375,7 @@ def test_budget_rejects_non_positive(
         ('{"max_usd_per_day": Infinity}', "finite number"),
         ('{"max_usd_per_day": 1e999}', "finite number"),
         ('{"max_usd_per_day": NaN}', "finite number"),
+        ('{"max_usd_per_run": Infinity}', "finite number"),
         ('{"max_usd_per_week": Infinity}', "Unknown budget field: max_usd_per_week."),
         ('{"max_usd_per_week": [1e999]}', "Unknown budget field: max_usd_per_week."),
         ('{"max_usd_per_day": [1e999]}', "valid number"),
@@ -367,7 +387,7 @@ def test_a_refused_budget_says_why_and_changes_nothing(
     client: Any, auth_headers: dict[str, str], clean_db: None, body: str, said: str
 ) -> None:
     agent_id = _make_agent(client, auth_headers)
-    budget = {"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000}
+    budget = _budget(5.0, 1000)
     url = f"/agents/{agent_id}/budget"
     assert client.put(url, json=budget, headers=auth_headers).status_code == 200
 
@@ -380,8 +400,9 @@ def test_a_refused_budget_says_why_and_changes_nothing(
     assert client.get(url, headers=auth_headers).json() == budget
 
 
+@pytest.mark.parametrize("name", ["max_usd_per_run", "max_usd_per_day"])
 def test_a_change_of_one_limit_leaves_the_other_person_s_change(
-    client: Any, auth_headers: dict[str, str], clean_db: None
+    client: Any, auth_headers: dict[str, str], clean_db: None, name: str
 ) -> None:
     url = f"/agents/{_make_agent(client, auth_headers)}/budget"
 
@@ -394,14 +415,11 @@ def test_a_change_of_one_limit_leaves_the_other_person_s_change(
         url, json={"max_usd_per_day": 5, "max_output_tokens_per_run": 1000}, headers=auth_headers
     )
     # Both people read 5 and 1000, then each saves the one limit they changed.
-    change(max_usd_per_day=9)
-    assert change(max_output_tokens_per_run=2000) == {
-        "max_usd_per_day": 9.0,
-        "max_output_tokens_per_run": 2000,
-    }
+    change(**{name: 9})
+    assert change(max_output_tokens_per_run=2000) == _budget(9.0, 2000)
     # Null is the platform default. A limit that is not named never changes.
-    assert change(max_usd_per_day=None)["max_usd_per_day"] is None
-    assert change() == {"max_usd_per_day": None, "max_output_tokens_per_run": 2000}
+    assert change(**{name: None}) == _budget(None, 2000)
+    assert change() == _budget(None, 2000)
 
     refused = client.patch(url, json={"max_usd_per_week": 9}, headers=auth_headers)
     assert refused.status_code == 422

@@ -2216,12 +2216,35 @@ pub struct EvalMatrix {
 
 /// The per-agent budget (`BudgetConfig` in openapi.json): the request and
 /// response body of `GET /agents/{id}/budget` and `PUT /agents/{id}/budget`.
-/// A null field means "platform default". Serialize both fields so a budget
-/// update sends the complete configuration, including preserved defaults.
+/// A null field means "platform default", and a PUT replaces both limits.
+///
+/// `max_usd_per_run` is the new name of `max_usd_per_day`. It is read, never
+/// sent: an API from before it ignores the name and would clear both limits, and
+/// during a rolling upgrade the GET and the PUT can reach different versions.
+/// Every API takes the old name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BudgetConfig {
     pub max_output_tokens_per_run: Option<u64>,
+    #[serde(default, skip_serializing)]
+    pub max_usd_per_run: Option<f64>,
     pub max_usd_per_day: Option<f64>,
+}
+
+impl BudgetConfig {
+    /// The USD limit, under the new name or the old one.
+    pub fn usd_per_run(&self) -> Option<f64> {
+        self.max_usd_per_run.or(self.max_usd_per_day)
+    }
+}
+
+/// The platform's default budget, from the open `GET /config`. A field is `None`
+/// when the API does not know which default its worker uses.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DefaultBudget {
+    #[serde(default)]
+    pub default_max_usd_per_run: Option<f64>,
+    #[serde(default)]
+    pub default_max_output_tokens_per_run: Option<u64>,
 }
 
 /// The limits one `PATCH /agents/{id}/budget` changes. An unset field is left
@@ -4740,6 +4763,18 @@ impl ApiClient {
             .json()
             .await
             .context("decoding budget")
+    }
+
+    /// The platform's default budget, to show what a null limit means. It is only
+    /// for display, so an API that cannot answer reads as "not known".
+    pub async fn default_budget(&self) -> DefaultBudget {
+        let answer = async {
+            let request = self.http.get(format!("{}/config", self.base_url));
+            let resp = self.send_request(request, "GET /config").await?;
+            let resp = Self::expect_ok(resp, "reading the platform defaults").await?;
+            resp.json().await.context("decoding the platform defaults")
+        };
+        answer.await.unwrap_or_default()
     }
 
     /// Change only the given limits: `PATCH /agents/{id}/budget`. `None` when the

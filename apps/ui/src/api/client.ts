@@ -338,6 +338,12 @@ export type CostReport = Schemas["CostReport"];
 // Values must be > 0.
 export type BudgetConfig = Schemas["BudgetConfig"];
 
+// The USD limit of a budget. `max_usd_per_day` is its old name, and the only one
+// an API from before the new name sends.
+export function usdPerRun(budget: BudgetConfig | null): number | null {
+  return budget?.max_usd_per_run ?? budget?.max_usd_per_day ?? null;
+}
+
 export type KillState = Schemas["KillState"];
 
 // The forced-thread-reset state (#737/#735). `requested` is true from the moment
@@ -723,7 +729,8 @@ export async function getBudget(agentId: string): Promise<BudgetConfig> {
 
 // Save only the limits that changed, so two people who each change one do not undo
 // each other. Null is the platform default. An API from before PATCH answers 405
-// and gets the whole budget, read again just before.
+// and gets the whole budget, read again just before. The USD limit goes in its old
+// name, which every API takes: one from before the new name ignores or refuses that.
 export async function changeBudget(agentId: string, before: BudgetConfig, after: BudgetConfig): Promise<BudgetConfig> {
   const changed = Object.fromEntries(
     Object.entries(after).filter(([name, value]) => value !== (before[name as keyof BudgetConfig] ?? null)),
@@ -734,7 +741,12 @@ export async function changeBudget(agentId: string, before: BudgetConfig, after:
     body: JSON.stringify(changed),
   });
   if (resp.status !== 405) return jsonOrThrow<BudgetConfig>(resp);
-  return putBudget(agentId, { ...(await getBudget(agentId)), ...changed });
+  const now = await getBudget(agentId);
+  return putBudget(agentId, {
+    max_usd_per_day: usdPerRun(now),
+    max_output_tokens_per_run: now.max_output_tokens_per_run,
+    ...changed,
+  });
 }
 
 // PUT the budget. A non-positive value 422s server-side (Field(gt=0)); the

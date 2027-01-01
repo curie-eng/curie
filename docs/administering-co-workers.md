@@ -115,9 +115,9 @@ a live thread retains its boot configuration. See
 execution deadlines and worker/runner limits.
 
 Both budget limits are **per run**, and a run is one start: a new ticket, a CI
-fix or a follow-up message each count from zero. There is no daily total, despite
-the `max_usd_per_day` field name in the API. The SDK enforces the USD limit with
-its own price table. SDK cost may be an estimate rather than provider billing,
+fix or a follow-up message each count from zero. There is no daily total;
+`max_usd_per_day` is the deprecated name of `max_usd_per_run` in the API. The SDK
+enforces the USD limit with its own price table. SDK cost may be an estimate rather than provider billing,
 and enforcement can overshoot by one API call. The output token limit
 covers the implementer and its reviewers together. Curie counts each model call
 when it ends, so a run stops at the next call after the one that crossed the

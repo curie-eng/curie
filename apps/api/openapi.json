@@ -4970,7 +4970,7 @@
       },
       "BudgetConfig": {
         "additionalProperties": false,
-        "description": "Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the\nworker passes them straight through; null means platform defaults.\n\nBoth limits count one start of a run: a new ticket, a CI fix or a follow-up\nmessage each count from zero. A PUT replaces both limits and a PATCH changes\nthe ones it names, so an unknown field is refused: ignoring a misspelled one\nwould clear the limit it meant to set, or change nothing without a word.",
+        "description": "Per-agent budget (L1); null means the platform default.\n\nBoth limits count one start of a run: a new ticket, a CI fix or a follow-up\nmessage each count from zero. ``max_usd_per_day`` is the deprecated name of\n``max_usd_per_run``. A response carries both with one value, and a request may\nsend either. A PUT replaces both limits and a PATCH changes the ones it names,\nso an unknown field or two different USD values are refused: guessing could\nclear the limit the caller meant to set, or change nothing without a word.",
         "properties": {
           "max_output_tokens_per_run": {
             "anyOf": [
@@ -4996,7 +4996,21 @@
                 "type": "null"
               }
             ],
-            "description": "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero. Despite the field's name, there is no daily total.",
+            "deprecated": true,
+            "description": "Deprecated: use max_usd_per_run. It was never a limit per day.",
+            "title": "Max USD per run (old name)"
+          },
+          "max_usd_per_run": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero; there is no daily total.",
             "title": "Max USD per run"
           }
         },

@@ -54,9 +54,8 @@ every model it doesn't know at one flat rate. For most of them that is far too
 high, so a low ceiling stops a run that cost only a few cents. For a few
 expensive models it is too low, so the real cost can pass the ceiling. With an
 OpenRouter key, set a credit limit on the key itself to cap what you spend. Pass
-`--budget <usd>` to choose another ceiling. Despite the
-`max_usd_per_day` field name, the SDK applies this
-limit per session; it does not aggregate daily spending across runs. Each run
+`--budget <usd>` to choose another ceiling. The SDK applies this limit (`max_usd_per_run`) per
+session; it does not aggregate daily spending across runs. Each run
 may also produce 500000 output tokens, the implementer and its reviewers
 together; `--output-tokens <n>` sets another limit. See
 [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
@@ -394,7 +393,7 @@ label to try again. Credit exhaustion continues to use the add-credit remedy.
 The recommended 5 USD of available provider credit is a planning allowance,
 not a guaranteed minimum charge per run. Actual spend depends on the task,
 including the reviewers. Separately, quickstart configures the agent's
-USD ceiling per session, despite the daily-named configuration field: 25 USD for
+USD ceiling per session: 25 USD for
 a Claude model on an Anthropic key and 1000 USD otherwise. Multiple sessions can
 therefore exceed the ceiling in aggregate in one day. Having provider credit
 does not raise the configured session ceiling.

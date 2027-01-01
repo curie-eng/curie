@@ -16,11 +16,12 @@ const AGENT = { id: "a1", name: "deal-desk", channels: [{ kind: "slack", address
 
 interface StubState {
   cost: { start: string; end: string; total_usd: number; cost_known?: boolean; unpriced_models?: string[]; points: { ts: string; value: number }[] };
-  budget: { max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
+  budget: { max_usd_per_run?: number | null; max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
   killed: boolean;
   budgetPutStatus: number; // 200 or 422
   budgetPatch: boolean;
   budgetWrites: { method: string; sent: unknown }[];
+  config: Record<string, unknown>;
 }
 
 function json(status: number, body: unknown) {
@@ -39,11 +40,12 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
         { ts: "2026-07-05", value: 5.0 },
       ],
     },
-    budget: { max_usd_per_day: 25, max_output_tokens_per_run: 4096 },
+    budget: { max_usd_per_run: 25, max_usd_per_day: 25, max_output_tokens_per_run: 4096 },
     killed: false,
     budgetPutStatus: 200,
     budgetPatch: true,
     budgetWrites: [],
+    config: { org_name: "Curie", default_model: null },
     ...override,
   };
 
@@ -62,11 +64,15 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
       const sent = JSON.parse(route.request().postData() ?? "{}");
       state.budgetWrites.push({ method, sent });
       const unset = { max_usd_per_day: null, max_output_tokens_per_run: null };
-      state.budget = { ...(method === "PATCH" ? state.budget : unset), ...sent };
+      const { max_usd_per_day, max_output_tokens_per_run } = { ...(method === "PATCH" ? state.budget : unset), ...sent };
+      // An API with the new name answers with both, one from before it never does.
+      const named = "max_usd_per_run" in state.budget ? { max_usd_per_run: max_usd_per_day } : {};
+      state.budget = { ...named, max_usd_per_day, max_output_tokens_per_run };
       return route.fulfill(json(200, state.budget));
     }
     return route.fulfill(json(200, state.budget));
   });
+  await page.route("**/api/config", (route) => route.fulfill(json(200, state.config)));
   await page.route("**/api/agents/*/kill", (route) => {
     if (route.request().method() === "POST") state.killed = true;
     return route.fulfill(json(200, { killed: state.killed }));
@@ -189,7 +195,7 @@ test("saving one limit keeps what another person just saved in the other", async
   await openCost(page);
   await page.getByRole("button", { name: "Edit" }).click();
   // Meanwhile another person changes the USD limit.
-  state.budget = { ...state.budget, max_usd_per_day: 40 };
+  state.budget = { ...state.budget, max_usd_per_run: 40, max_usd_per_day: 40 };
   await page.getByTestId("budget-tokens").fill("8192");
   await page.getByRole("button", { name: "Save budget" }).click();
   await expect(page.getByTestId("budget-display")).toContainText("8192");
@@ -208,7 +214,7 @@ test("clearing a limit sets the platform default", async ({ page }) => {
 });
 
 test("an API before PATCH gets the whole budget, so no limit is cleared", async ({ page }) => {
-  const state = await stubL1(page, { budgetPatch: false });
+  const state = await stubL1(page, { budgetPatch: false, budget: { max_usd_per_day: 25, max_output_tokens_per_run: 4096 } });
   await openCost(page);
   await page.getByRole("button", { name: "Edit" }).click();
   state.budget = { ...state.budget, max_usd_per_day: 40 };
@@ -217,6 +223,26 @@ test("an API before PATCH gets the whole budget, so no limit is cleared", async 
   await expect(page.getByTestId("budget-display")).toContainText("8192");
   await expect(page.getByTestId("budget-display")).toContainText("$40");
   expect(state.budgetWrites).toEqual([{ method: "PUT", sent: { max_usd_per_day: 40, max_output_tokens_per_run: 8192 } }]);
+});
+
+test("an unset limit shows the platform default and its amount", async ({ page }) => {
+  await stubL1(page, {
+    budget: { max_usd_per_run: null, max_usd_per_day: null, max_output_tokens_per_run: null },
+    config: { org_name: "Curie", default_max_usd_per_run: 10, default_max_output_tokens_per_run: 100000 },
+  });
+  await openCost(page);
+  await expect(page.getByTestId("budget-display")).toContainText("$10 (platform default)");
+  await expect(page.getByTestId("budget-display")).toContainText("100000 (platform default)");
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByTestId("budget-usd")).toHaveValue("");
+  await expect(page.getByTestId("budget-usd")).toHaveAttribute("placeholder", "$10 (platform default)");
+});
+
+test("an unset limit claims no amount the API does not know", async ({ page }) => {
+  await stubL1(page, { budget: { max_usd_per_run: null, max_usd_per_day: null, max_output_tokens_per_run: 4096 } });
+  await openCost(page);
+  await expect(page.getByTestId("budget-display")).toContainText("platform default");
+  await expect(page.getByTestId("budget-display")).not.toContainText(/\$\d/);
 });
 
 test("budget rejects a non-positive value client-side", async ({ page }) => {
