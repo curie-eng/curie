@@ -345,6 +345,51 @@ def test_the_second_of_two_edits_of_one_version_cannot_be_deployed(
     _deploy(client, auth_headers, agent_id, second)
 
 
+def _run_while_held(hold: str, args: list[Any], work: Any) -> bool:
+    """Run ``work`` while another transaction holds ``hold``; say whether it had to wait."""
+
+    done: list[bool] = []
+    waited = False
+
+    def run_work() -> None:
+        work()
+        done.append(True)
+
+    async def run() -> None:
+        nonlocal waited
+        url = make_url(get_settings().database_url)
+        connect = {
+            "user": url.username,
+            "password": url.password,
+            "host": url.host,
+            "port": url.port,
+            "database": url.database,
+        }
+        conn, observer = await asyncpg.connect(**connect), await asyncpg.connect(**connect)
+        worker = threading.Thread(target=run_work)
+        try:
+            async with conn.transaction():
+                await conn.execute(hold, *args)
+                holder = await conn.fetchval("SELECT pg_backend_pid()")
+                worker.start()
+                async with asyncio.timeout(10):
+                    while not done and not waited:
+                        waited = bool(
+                            await observer.fetchval(
+                                "SELECT count(*) FROM pg_stat_activity"
+                                " WHERE $1 = ANY(pg_blocking_pids(pid))",
+                                holder,
+                            )
+                        )
+        finally:
+            await asyncio.to_thread(worker.join, 10)
+            await conn.close()
+            await observer.close()
+
+    asyncio.run(run())
+    return waited
+
+
 def test_an_expected_version_waits_for_a_deployment_already_in_progress(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:
@@ -355,51 +400,39 @@ def test_an_expected_version_waits_for_a_deployment_already_in_progress(
     other = _add_version(client, auth_headers, agent_id, archive, "v0.2.0")
     edited = _edit(client, auth_headers, agent_id, base, {SKILL_PATH: EDITED}).json()["id"]
     done: list[Any] = []
-
-    def deploy_edit() -> None:
-        done.append(
+    _run_while_held(
+        "INSERT INTO curie.deployments (id, agent_id, version_id, environment,"
+        " workspace_enabled) VALUES ($1, $2, $3, 'dev', false)",
+        [uuid.uuid4(), uuid.UUID(agent_id), uuid.UUID(other)],
+        lambda: done.append(
             _post_deployment(
                 client, auth_headers, agent_id, edited, "dev", expected_version_id=base
             )
-        )
-
-    async def run() -> None:
-        url = make_url(get_settings().database_url)
-        connect = {
-            "user": url.username,
-            "password": url.password,
-            "host": url.host,
-            "port": url.port,
-            "database": url.database,
-        }
-        conn, observer = await asyncpg.connect(**connect), await asyncpg.connect(**connect)
-        worker = threading.Thread(target=deploy_edit)
-        try:
-            async with conn.transaction():
-                await conn.execute(
-                    "INSERT INTO curie.deployments (id, agent_id, version_id, environment,"
-                    " workspace_enabled) VALUES ($1, $2, $3, 'dev', false)",
-                    uuid.uuid4(),
-                    uuid.UUID(agent_id),
-                    uuid.UUID(other),
-                )
-                holder = await conn.fetchval("SELECT pg_backend_pid()")
-                worker.start()
-                async with asyncio.timeout(10):
-                    while not done and not await observer.fetchval(
-                        "SELECT count(*) FROM pg_stat_activity"
-                        " WHERE $1 = ANY(pg_blocking_pids(pid))",
-                        holder,
-                    ):
-                        await asyncio.sleep(0)
-        finally:
-            await asyncio.to_thread(worker.join, 10)
-            await conn.close()
-            await observer.close()
-
-    asyncio.run(run())
+        ),
+    )
     assert done[0].status_code == 409, done[0].text
     assert _active(client, auth_headers, agent_id) == [base, other]
+
+
+def test_stopping_a_deployment_waits_for_one_being_written(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """A stop changes the deployed version, so it takes the same lock."""
+
+    agent_id, _ = _deployed(client, auth_headers, _pack_zip())
+    listed = client.get(f"/deployments?agent_id={agent_id}", headers=auth_headers).json()
+    done: list[Any] = []
+    waited = _run_while_held(
+        "SELECT id FROM curie.agents WHERE id = $1 FOR UPDATE",
+        [uuid.UUID(agent_id)],
+        lambda: done.append(
+            client.delete(f"/deployments/{listed[0]['id']}", headers=auth_headers)
+        ),
+    )
+    assert waited
+    assert done[0].is_success, done[0].text
+    after = client.get(f"/deployments?agent_id={agent_id}", headers=auth_headers).json()
+    assert [row["status"] for row in after] == ["stopped"]
 
 
 def test_the_last_deployment_written_is_the_deployed_one(

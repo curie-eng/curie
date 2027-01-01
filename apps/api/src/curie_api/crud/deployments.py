@@ -229,5 +229,9 @@ async def get_deployment(
 
 
 async def end_deployment(session: AsyncSession, deployment: Deployment) -> None:
+    # The same lock as create_deployment_row, whose expected version this can change.
+    await session.execute(
+        select(Agent.id).where(Agent.id == deployment.agent_id).with_for_update()
+    )
     deployment.status = "stopped"
     await session.commit()

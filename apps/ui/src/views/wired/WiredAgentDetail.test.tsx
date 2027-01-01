@@ -277,6 +277,21 @@ describe("Co-worker bundle editor", () => {
     expect(screen.queryByTestId("draft-outdated")).toBeNull();
   });
 
+  it("does not take a deployment in another environment for its own", async () => {
+    vi.mocked(listDeployments).mockResolvedValue([DEPLOYMENTS[1]]);
+    vi.mocked(createVersionFromEdits).mockResolvedValue(version("v3", "v0.2.1"));
+    vi.mocked(createDeployment).mockRejectedValueOnce(new ApiError(503, "try again"));
+    renderPerVersion();
+    await shows(skillOf("v2"));
+    await userEvent.type(screen.getByTestId("skill-editor"), " A");
+    vi.mocked(listVersions).mockResolvedValue([...VERSIONS, version("v3", "v0.2.1")]);
+    vi.mocked(listDeployments).mockResolvedValue([DEPLOYMENTS[1], deployment("v3", "dev", "2026-07-09T00:00:00Z")]);
+    await clickDeploy();
+    expect(await screen.findByTestId("deploy-error")).toHaveTextContent("try again");
+    expect(screen.queryByTestId("deploy-success")).toBeNull();
+    expect(screen.getByTestId("skill-editor")).toHaveValue(`${skillOf("v2")} A`);
+  });
+
   it("edits the served version when the target environment runs nothing yet", async () => {
     vi.mocked(listDeployments).mockResolvedValue([DEPLOYMENTS[1]]);
     renderPerVersion();

@@ -132,7 +132,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
   // The version made from this draft can be live although its deployment reported
   // an error, when only the answer was lost. Then the draft has done its job.
   const landed =
-    draft?.created?.id === deployedId && versions.deployments.some((d) => d.status === "active") ? draft?.created : undefined;
+    inEnv.length > 0 && draft?.created?.id === deployedId ? draft?.created : undefined;
   useEffect(() => {
     if (!landed) return;
     setDrafts((prev) => ({ ...prev, [draftKey]: undefined }));
