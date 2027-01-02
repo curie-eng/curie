@@ -358,6 +358,15 @@ fn platform(request: &Request, agents: &Agents) -> Response {
                 .extend(body.as_object().unwrap().clone());
             budget.clone()
         }
+        ("DELETE", ["agents", id, "channels"]) => {
+            let agent = agents.get_mut(*id).unwrap();
+            let query = request.path.replace("%2F", "/");
+            agent["channels"].as_array_mut().unwrap().retain(|channel| {
+                let address = channel["address"].as_str().unwrap();
+                !query.contains(&format!("address={address}"))
+            });
+            shown(agent)
+        }
         ("PUT", ["agents", id, "budget"]) => {
             agents.get_mut(*id).unwrap()["budget"] = body.clone();
             body
@@ -898,9 +907,10 @@ fn local_errors_put_the_agent_back() {
     let before = stack.agent("dark-factory");
     stack.refuse_deploy();
     let extra = ["--budget", "100", "--execution-deadline", "7200"];
-    let failed = stack.quickstart("acme-corp/one", "123456", &extra);
+    let failed = stack.quickstart("acme-corp/one,acme-corp/two", "123456", &extra);
     assert!(!failed.status.success(), "{}", text(&failed));
     let after = stack.agent("dark-factory");
+    assert_eq!(after["channels"], before["channels"]);
     for field in ["publication_policy", "execution_deadline_seconds"] {
         assert_eq!(after[field], before[field], "{field}");
     }
@@ -932,6 +942,7 @@ fn local_run_limits_are_checked_against_the_deadline_the_agent_keeps() {
     assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
     assert!(text(&refused).contains("21600"), "{}", text(&refused));
     assert_eq!(stack.kept(), kept);
+    assert!(!stack.composed().is_empty(), "the stack was never started");
     // A shorter deadline needs no more than itself.
     stack
         .agents
@@ -939,8 +950,11 @@ fn local_run_limits_are_checked_against_the_deadline_the_agent_keeps() {
         .unwrap()
         .get_mut("dark-factory")
         .unwrap()["execution_deadline_seconds"] = json!(600);
-    let accepted = run("900");
-    assert!(accepted.status.success(), "{}", text(&accepted));
+    for down in [0, 1] {
+        stack.down.store(down, Ordering::SeqCst);
+        let accepted = run("900");
+        assert!(accepted.status.success(), "{down} {}", text(&accepted));
+    }
 }
 
 /// Containers of a start that failed still hold the new settings.

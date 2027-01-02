@@ -45,8 +45,8 @@ Source builds from this branch also accept `curie software` as an alias for
 For single-user local development without Kubernetes, pass `--local` to
 `curie factory quickstart` (GitHub only; optional `--observability` and `--build`)
 to seed the GitHub App key into Docker, start `curie local up --minimal`, set the
-agent's deadline, budget and automatic publication, deploy the factory bundle, and
-bind each `github=<owner/repo>` surface. The settings are saved per compose project
+agent's deadline, budget and automatic publication, bind each
+`github=<owner/repo>` surface, and deploy the factory bundle. The settings are saved per compose project
 in `<config dir>/local/<project>.factory.json` (default `~/.config/curie`, mode
 0600, no secret inside), so `curie local up`, `local rebuild` and `local comms`
 keep the factory on with no flag. The App key itself stays in the project's
