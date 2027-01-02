@@ -389,6 +389,15 @@ def _container_transport(inspect_obj: Mapping[str, Any]) -> PublicationTransport
     return None
 
 
+def _never_started(inspect_obj: Mapping[str, Any]) -> bool:
+    """Whether the container was created but never ran, as when its worker died.
+
+    It has pushed nothing, so it counts as absent and ``apply`` replaces it.
+    """
+
+    return str((inspect_obj.get("State") or {}).get("Status") or "").lower() == "created"
+
+
 class DockerPublicationCluster:
     """Ephemeral Docker container backend for ``PublicationCluster``."""
 
@@ -553,9 +562,13 @@ class DockerPublicationCluster:
                 f"got {type(resources).__name__}"
             )
         existing = self._inspect(resources.container_name)
-        if existing is not None:
+        if existing is not None and not _never_started(existing):
             self._validate_inspected(existing, resources)
             return
+        # A worker that died before the start leaves volumes, and maybe the
+        # container, behind. The seed cannot write into a used volume, and the
+        # old credential may have expired, so start from nothing.
+        self.cleanup_terminal(resources.names)
 
         created_container = False
         try:
@@ -663,7 +676,7 @@ class DockerPublicationCluster:
 
     def observe(self, job_name: str) -> PublicationJobObservation:
         inspected = self._inspect(job_name)
-        if inspected is None:
+        if inspected is None or _never_started(inspected):
             return PublicationJobObservation(
                 phase="pending",
                 commit_sha=None,
@@ -678,7 +691,7 @@ class DockerPublicationCluster:
         state = inspected.get("State") or {}
         status = str(state.get("Status") or "").lower()
         exit_code = state.get("ExitCode")
-        if status in {"created", "running", "restarting"}:
+        if status in {"running", "restarting"}:
             phase = "running"
         elif status == "exited" and exit_code == 0:
             phase = "succeeded"

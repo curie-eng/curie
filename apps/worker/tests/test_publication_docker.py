@@ -383,6 +383,49 @@ def test_apply_cleans_up_on_start_failure_and_adopts_on_create_conflict() -> Non
     assert resources.container_name in docker_race.containers
 
 
+class _WorkerKilled(BaseException):
+    """The worker process is gone, so its cleanup code reaches Docker no more."""
+
+
+class _KilledAfter:
+    """A Docker client whose worker is killed once ``command`` has succeeded."""
+
+    def __init__(self, docker: FakeDocker, command: str) -> None:
+        self._docker = docker
+        self._command = command
+        self._killed = False
+
+    def __call__(
+        self, args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if self._killed:
+            raise _WorkerKilled
+        result = self._docker(args, stdin_bytes)
+        self._killed = args[0] == self._command
+        return result
+
+
+def test_container_a_killed_worker_never_started_is_replaced() -> None:
+    """A container left between create and start runs under the next worker's credential."""
+    docker = FakeDocker()
+    first = DockerPublicationCluster(_settings(), docker=_KilledAfter(docker, "create"))
+    resources = first.build_resources(_payload(), credential=FAKE_CRED)
+    with pytest.raises(_WorkerKilled):
+        first.apply(resources)
+    name = resources.container_name
+    assert docker.containers[name]["State"]["Status"] == "created"
+
+    # Nothing ran, so nothing is in flight and the reconciler applies again.
+    restarted = DockerPublicationCluster(_settings(), docker=docker)
+    assert restarted.observe(name).exists is False
+    fresh_credential = "Basic ZnJlc2g6c2VjcmV0"
+    restarted.apply(restarted.build_resources(_payload(), credential=fresh_credential))
+
+    assert docker.containers[name]["State"]["Status"] == "running"
+    assert docker.volumes[resources.cred_volume]["credential"][0].decode() == fresh_credential
+    assert restarted.observe(name).exists is True
+
+
 def test_validate_existing_detects_script_label_and_full_env_mismatches() -> None:
     """validate_existing catches script digest, label, optional env key, and env value tampering."""
     docker = FakeDocker()

@@ -24,6 +24,10 @@ Tests in this module:
    passing a stale ``expected_remote_head`` lease, verifying the container fails
    cleanly without overwriting the remote branch, leaks no secrets, and tears
    down all Docker resources cleanly.
+
+3. ``test_docker_publication_recovers_from_a_worker_killed_before_start`` —
+   Kills the worker after it seeded a volume, and after it created the
+   container, and verifies that the next worker still pushes the patch.
 """
 
 from __future__ import annotations
@@ -38,7 +42,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
@@ -48,6 +52,7 @@ import pytest
 from curie_worker.publication_docker import (
     DockerPublicationCluster,
     DockerPublicationSettings,
+    _default_docker,
 )
 from curie_worker.publication_spec import (
     PublicationPayload,
@@ -665,5 +670,89 @@ def test_docker_publication_rejects_stale_remote_head_conflict(
         assert not _docker_exists("container", resources.container_name)
         assert not _docker_exists("volume", resources.pub_volume)
         assert not _docker_exists("volume", resources.cred_volume)
+    finally:
+        cluster.cleanup_terminal(resources.names)
+
+
+class _WorkerKilled(BaseException):
+    """The worker process is gone, so its cleanup code reaches Docker no more."""
+
+
+@pytest.mark.parametrize("killed_after", ["run", "create"])
+def test_docker_publication_recovers_from_a_worker_killed_before_start(
+    runner_image: str,
+    https_git_server: tuple[_LocalHttpsGitServer, str | None],
+    killed_after: str,
+) -> None:
+    """The next worker publishes when a worker died before it started the container."""
+    server, container_network = https_git_server
+    pub_id = uuid.uuid4()
+    branch = f"curie/publication-{pub_id.hex}"
+    settings = DockerPublicationSettings(
+        runner_image=runner_image,
+        git_user_name="Curie Bot",
+        git_user_email="curie@example.com",
+        ca_bundle_path=str(server.ca_file),
+        network=container_network,
+    )
+    payload = PublicationPayload(
+        publication_id=pub_id,
+        revision_id=uuid.uuid4(),
+        revision_number=1,
+        repo_full_name=REPO,
+        clean_clone_url=server.clone_url,
+        base_branch="main",
+        base_sha=server.base_sha,
+        expected_prior_head=server.base_sha,
+        expected_remote_head=None,
+        patch=(
+            b"diff --git a/README.md b/README.md\n"
+            b"--- a/README.md\n"
+            b"+++ b/README.md\n"
+            b"@@ -1 +1,2 @@\n"
+            b" hello\n"
+            b"+published after a restart\n"
+        ),
+        branch=branch,
+        title="Publish after a restart",
+        transport=PublicationTransport(
+            origin=server.origin,
+            header_form="authorization_basic",
+            ca_bundle_ref=CA_BUNDLE_REF,
+        ),
+        adoptable_revision_ids=(),
+    )
+    killed = False
+
+    def dying_docker(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal killed
+        if killed:
+            raise _WorkerKilled
+        result = _default_docker(args, stdin_bytes)
+        killed = args[0] == killed_after
+        return result
+
+    cluster = DockerPublicationCluster(settings)
+    # The credential of the dead worker has expired by the time of the restart.
+    stale = cluster.build_resources(payload, credential="Basic c3RhbGU6c3RhbGU=")
+    resources = cluster.build_resources(payload, credential=TEST_BASIC_CRED)
+    try:
+        with pytest.raises(_WorkerKilled):
+            DockerPublicationCluster(settings, docker=dying_docker).apply(stale)
+        assert _docker_exists("volume", resources.pub_volume)
+
+        assert cluster.observe(resources.container_name).exists is False
+        cluster.apply(resources)
+        subprocess.run(
+            ["docker", "wait", resources.container_name],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        obs = cluster.observe(resources.container_name)
+        assert obs.phase == "succeeded", f"unexpected failure: {obs.error}\nlogs:\n{obs.logs}"
+        assert server.rev_parse(f"refs/heads/{branch}") == obs.commit_sha
     finally:
         cluster.cleanup_terminal(resources.names)
