@@ -2368,18 +2368,22 @@ class PostgresFactorySlackStore:
                 )
             if work.kind in ("root", "card"):
                 column = "root_ts" if work.kind == "root" else "card_ts"
-                # What `post_text` ended the root with.
-                status = f", root_status = '{ROOT_WORKING}'" if work.kind == "root" else ""
                 await connection.execute(
                     text(
                         f"""
                         UPDATE {self._threads}
-                           SET {column} = :ref{status}
+                           SET {column} = :ref,
+                               -- What `post_text` ended the root with.
+                               root_status = COALESCE(:status, root_status)
                          WHERE work_item_id = :work_item_id
                            AND {column} IS NULL
                         """
                     ),
-                    {"ref": ref, "work_item_id": work.work_item_id},
+                    {
+                        "ref": ref,
+                        "status": ROOT_WORKING if work.kind == "root" else None,
+                        "work_item_id": work.work_item_id,
+                    },
                 )
 
     @asynccontextmanager
