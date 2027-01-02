@@ -937,7 +937,7 @@ def test_the_retired_triage_route_is_gone(
     """No route serves a POST to the removed path any more: with a valid
     capability, which the completion contract route still accepts, it reaches
     only the WorkItem read, ``GET /work-items/{work_item_id}``, so it answers
-    405 allowing GET alone."""
+    405 allowing only GET (and FastAPI's HEAD fallback)."""
 
     job = support._admit_run(admitted, monkeypatch, 9612)
     support._begin(job)
@@ -946,7 +946,11 @@ def test_the_retired_triage_route_is_gone(
     gone = job.client.post(RETIRED_TRIAGE_ROUTE, headers=headers, json={"proposal": {}})
 
     assert gone.status_code == 405, gone.text
-    assert gone.headers["allow"] == "GET"
+    allowed = {
+        method.strip().upper() for method in gone.headers["allow"].split(",") if method.strip()
+    }
+    assert "GET" in allowed
+    assert allowed <= {"GET", "HEAD"}
     assert _contract(job.client, job.capability).status_code == 200
 
 
