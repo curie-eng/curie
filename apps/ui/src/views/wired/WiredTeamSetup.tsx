@@ -24,6 +24,7 @@ import { WiredTeamWorkSetup } from "./WiredTeamWorkSetup";
 import { useOptionalTeam } from "../../state/team";
 import { NewAgentModal } from "../../components/modals/NewAgentModal";
 import { trackerNames } from "./teamTrackers";
+import { TrackerSourceOptions, isTrackerSource, trackerSourceName } from "./trackerSources";
 import { unassignedCoworkers } from "./coworkerMembership";
 
 // Team setup edits scope, routes, membership, work types, triggers and policies.
@@ -487,7 +488,6 @@ function ScopeTab(props: TabProps & { teams: CoworkerTeam[] }) {
   );
 }
 
-const ROUTE_KINDS = ["github", "gitlab", "jira"];
 const ROUTE_CELL: CSSProperties = { padding: "9px 10px", borderBottom: `1px solid ${C.border}`, fontSize: 12, color: C.text2 };
 
 function TeamMembers(props: TabProps & { teams: CoworkerTeam[] }) {
@@ -548,7 +548,7 @@ function RouteRow({ agentId, coworker, binding, onChanged }: { agentId: string; 
     finally { setBusy(false); }
   };
   return <tr data-testid="routing-row">
-    <td style={ROUTE_CELL}>{binding.kind === "github" ? "GitHub" : binding.kind === "gitlab" ? "GitLab" : "Jira"}</td>
+    <td style={ROUTE_CELL}>{trackerSourceName(binding.kind)}</td>
     <td style={ROUTE_CELL}><input aria-label={`${coworker} ${binding.kind} address`} value={address} onChange={(event) => setAddress(event.target.value)} style={{ ...FIELD, width: "min(100%, 230px)", fontFamily: C.mono }} /></td>
     <td style={ROUTE_CELL}>{coworker}</td>
     <td style={ROUTE_CELL}><div style={{ display: "flex", gap: 6, alignItems: "center" }}><Button label={busy ? "Saving…" : "Save"} size="sm" variant="secondary" disabled={busy || !address.trim() || address.trim() === binding.address} onClick={() => void save()} /><Button label="Remove" size="sm" variant="ghost" disabled={busy} onClick={() => void remove()} /></div>{error ? <div role="alert" style={{ color: C.destructive, marginTop: 5 }}>{error}</div> : null}</td>
@@ -568,7 +568,7 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
   const [error, setError] = useState<string | null>(null);
   const routes = team.members.flatMap((member) => {
     const agent = agents.find((row) => row.id === member.agent_id);
-    return (agent?.channels ?? []).filter((binding) => ROUTE_KINDS.includes(binding.kind)).map((binding) => ({ binding, agentId: member.agent_id, coworker: member.agent_name }));
+    return (agent?.channels ?? []).filter((binding) => isTrackerSource(binding.kind)).map((binding) => ({ binding, agentId: member.agent_id, coworker: member.agent_name }));
   });
   const add = async () => {
     if (busy || !agentId || !address.trim() || !endpoint.trim() || !adapter.trim()) return;
@@ -586,7 +586,7 @@ function RoutingTab({ team }: { team: CoworkerTeam }) {
         {!routes.length ? <tr><td colSpan={4} style={ROUTE_CELL}>No version control or tracker routes are configured.</td></tr> : null}</tbody></table></div>
       <div style={{ borderTop: `1px solid ${C.border}`, marginTop: 15, paddingTop: 15 }}><h3 style={{ color: C.text2, fontSize: 13, fontWeight: 550, margin: "0 0 10px" }}>Add route</h3>
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "end" }}>
-          <label style={{ display: "grid", gap: 4, color: C.muted, fontSize: 11 }}>Source<select aria-label="New route source" value={kind} onChange={(event) => setKind(event.target.value)} style={FIELD}><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="jira">Jira</option></select></label>
+          <label style={{ display: "grid", gap: 4, color: C.muted, fontSize: 11 }}>Source<select aria-label="New route source" value={kind} onChange={(event) => setKind(event.target.value)} style={FIELD}><TrackerSourceOptions /></select></label>
           <label style={{ display: "grid", gap: 4, color: C.muted, fontSize: 11 }}>Address<input aria-label="New route address" value={address} onChange={(event) => setAddress(event.target.value)} style={FIELD} /></label>
           <label style={{ display: "grid", gap: 4, color: C.muted, fontSize: 11 }}>Co-worker<select aria-label="New route co-worker" value={agentId} onChange={(event) => setAgentId(event.target.value)} style={FIELD}><option value="">Select co-worker</option>{team.members.map((member) => <option key={member.agent_id} value={member.agent_id}>{member.agent_name}</option>)}</select></label>
           <label style={{ display: "grid", gap: 4, color: C.muted, fontSize: 11 }}>Reply endpoint<input aria-label="New route endpoint" value={endpoint} onChange={(event) => setEndpoint(event.target.value)} style={FIELD} /></label>

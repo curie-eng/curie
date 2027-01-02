@@ -413,6 +413,17 @@ describe("Routing within Scope", () => {
     expect(screen.queryByTestId("progress-channel-stub")).toBeNull();
   });
 
+  it("shows a Linear tracker as a route and offers it as a source", async () => {
+    const binding = { kind: "linear", address: "ENG", adapter: "linear-app" };
+    serve([team()], [{ ...agent("ag-1", "builder"), channels: [binding] } as AgentOut]);
+    renderPage();
+    const row = await screen.findByTestId("routing-row");
+    expect(within(row).getByText("Linear")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "builder linear address" })).toHaveValue("ENG");
+    const source = screen.getByRole("combobox", { name: "New route source" });
+    expect(within(source).getAllByRole("option").map((option) => option.textContent)).toEqual(["GitHub", "GitLab", "Jira", "Linear"]);
+  });
+
   it("edits and adds routes through the existing agent binding API", async () => {
     const user = userEvent.setup();
     const binding = { kind: "github", address: "acme/widgets", adapter: "github-app" };

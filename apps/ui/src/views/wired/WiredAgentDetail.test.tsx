@@ -384,11 +384,12 @@ describe("Team routing editor", () => {
     vi.mocked(getAgents).mockResolvedValue([{ ...AGENT, channels: [
       { kind: "github", address: "acme/widgets", adapter: "github-app" },
       { kind: "jira", address: "WID", adapter: "jira-app" },
+      { kind: "linear", address: "ENG", adapter: "linear-app" },
       { kind: "slack", address: "C0123ABCD", adapter: "default" },
     ] }]);
     renderRoutingEditor();
     expect(await screen.findByTestId("surface-add")).toBeInTheDocument();
-    expect(screen.getAllByTestId("channel-input").map((input) => (input as HTMLInputElement).value)).toEqual(["acme/widgets", "WID"]);
+    expect(screen.getAllByTestId("channel-input").map((input) => (input as HTMLInputElement).value)).toEqual(["acme/widgets", "WID", "ENG"]);
     expect(screen.getByRole("combobox", { name: "Source type" })).toBeInTheDocument();
     expect(screen.queryByTestId("model-input")).toBeNull();
     expect(screen.queryByTestId("skill-editor")).toBeNull();
