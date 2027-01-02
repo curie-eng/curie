@@ -459,11 +459,9 @@ impl Stack {
             if stored["api_key"].as_str() != request.header("x-api-key") {
                 return Response::json(401, r#"{"detail":"missing or invalid API key"}"#);
             }
-            let take = |left: usize| left.checked_sub(1);
-            if waiting
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
-                .is_ok()
-            {
+            let left = waiting.load(Ordering::SeqCst);
+            if left > 0 {
+                waiting.store(left - 1, Ordering::SeqCst);
                 return Response::json(503, "{}");
             }
             platform(request, &held)
