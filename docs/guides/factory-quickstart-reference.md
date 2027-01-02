@@ -818,6 +818,8 @@ issue's history shows it was added by an allowlisted person; an app user,
 an integration or the factory user itself never starts work. An issue created
 with the label starts work when its creator is allowlisted. Removing the label,
 completing or canceling the issue, or archiving or deleting it cancels the run.
+Renaming the label in Linear cancels nothing by itself. Removing the renamed label
+from an issue still cancels its run.
 
 ### The chart values
 

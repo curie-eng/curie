@@ -35,7 +35,9 @@ already considered within `WINDOW_MS` of ``T``. Each window starts that long
 before ``T`` and overlaps the last; the id set keeps the overlap from
 delivering an event twice. Each id carries its namespace (``h`` a history
 entry, ``c`` a comment, ``i`` an issue's creation). ``None`` is the first
-poll: only the latest selection of each labelled issue is a notice.
+poll: only the latest selection of each labelled issue is a notice. ``<ids>``
+also keeps, as ``l``, every id the trigger label had, because a label that was
+removed from an issue and then renamed is no longer found by its name.
 """
 
 from __future__ import annotations
@@ -74,8 +76,9 @@ EARLIER_COMMENTS = "_Earlier comments were not read._"
 _HISTORY = "h"
 _COMMENT = "c"
 _CREATION = "i"
+_LABEL = "l"
 _ID = r"[0-9A-Za-z-]+"
-_ID_TOKEN = re.compile(rf"(?:[{_HISTORY}{_COMMENT}]{_ID}|{_CREATION}{_ID}:[0-9]+)")
+_ID_TOKEN = re.compile(rf"(?:[{_HISTORY}{_COMMENT}{_LABEL}]{_ID}|{_CREATION}{_ID}:[0-9]+)")
 
 _ISSUE_FIELDS = """
   id identifier title createdAt updatedAt completedAt canceledAt
@@ -574,14 +577,17 @@ class LinearTracker:
                     profile=identity.profile_url,
                 )
             )
+        labels = {token for token in known if token.startswith(_LABEL)}
+        labels |= {f"{_LABEL}{label_id}" for label_id in trigger}
+        ever_trigger = frozenset(token.removeprefix(_LABEL) for token in labels)
         for ref in running:
-            cancel = await self._cancellation(ref, trigger)
+            cancel = await self._cancellation(ref, ever_trigger)
             if cancel is not None:
                 pending.append(cancel)
         ids = {token for token, created in considered.items() if created >= floor}
         if latest == previous:
             ids |= known - considered.keys()
-        page_cursor = Cursor(latest, frozenset(ids)).render()
+        page_cursor = Cursor(latest, frozenset(ids | labels)).render()
         return NoticePage(
             notices=tuple(
                 MarkedNotice(
@@ -707,7 +713,9 @@ class LinearTracker:
         return notices
 
     async def _cancellation(self, ref: TrackerIssueRef, trigger: frozenset[str]) -> _Pending | None:
-        """A running issue without the label, done, or archived is cancelled; a
+        """A running issue that lost the label, is done, or archived is cancelled.
+        ``trigger`` holds every id the label had. An issue that only lost the name,
+        because the label itself was renamed, keeps its work until it ends. A
         deleted issue stays archived for 30 days
         (https://linear.app/docs/delete-archive-issues), so it is read with
         ``includeArchived``. One this key cannot read at all, as when its
@@ -723,14 +731,15 @@ class LinearTracker:
             return _Pending(
                 ref, Actor(id="system", login="system"), "deleted", Disposition.CANCEL, None
             )
-        labelled = self.label in _labels(issue).values()
-        if labelled and not _done(issue):
+        labels = _labels(issue)
+        labelled = self.label in labels.values() or bool(labels.keys() & trigger)
+        done = _done(issue)
+        if labelled and not done:
             return None
-        events = await self._history(issue_id)
         event = None
-        for candidate in events:
+        for candidate in await self._history(issue_id):
             if (not labelled and self._removes(candidate, trigger)) or (
-                labelled and candidate.state_changed
+                done and candidate.state_changed
             ):
                 event = candidate
         if event is None:

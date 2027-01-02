@@ -298,6 +298,64 @@ async def test_a_running_linear_issue_that_ends_is_cancelled(fake: LinearFake, e
 
 
 @pytest.mark.anyio
+async def test_a_linear_label_removed_then_renamed_before_the_poll_still_cancels(
+    fake: LinearFake,
+) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    issue = fake.seed_issue("Ticket")
+    fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(issue),)
+
+    event = fake.remove_label(issue, LABEL, starter)
+    fake.label(LABEL).name = "old-factory"
+
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    (cancel,) = page.notices
+    assert (cancel.disposition, cancel.event_id, cancel.actor) == (
+        Disposition.CANCEL,
+        event,
+        starter.actor,
+    )
+    assert await tracker.verify_current(cancel) is True
+    # The next page still knows the label, so a removal that waits is not lost.
+    later = await tracker.poll_marked(page.cursor, running=running, answering=())
+    assert [n.event_id for n in later.notices] == [event]
+
+
+@pytest.mark.anyio
+async def test_a_renamed_linear_label_cancels_nothing_until_the_issue_ends(
+    fake: LinearFake,
+) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    finished = fake.seed_issue("Finished")
+    unlabelled = fake.seed_issue("Unlabelled")
+    for issue in (finished, unlabelled):
+        fake.add_label(issue, "triage", starter)
+        fake.add_label(issue, LABEL, starter)
+        fake.remove_label(issue, LABEL, starter)
+        fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(finished), fake.ref(unlabelled))
+
+    fake.label(LABEL).name = "new-factory"
+    for issue in (finished, unlabelled):
+        fake.remove_label(issue, "triage", starter)
+    quiet = await tracker.poll_marked(first.cursor, running=running, answering=())
+    assert quiet.notices == ()
+
+    completed = fake.complete(finished, starter)
+    removed = fake.remove_label(unlabelled, "new-factory", starter)
+    page = await tracker.poll_marked(quiet.cursor, running=running, answering=())
+    assert {(n.disposition, n.event_id) for n in page.notices} == {
+        (Disposition.CANCEL, completed),
+        (Disposition.CANCEL, removed),
+    }
+
+
+@pytest.mark.anyio
 async def test_a_running_linear_issue_a_replacement_key_cannot_see_is_not_cancelled(
     fake: LinearFake,
 ) -> None:
