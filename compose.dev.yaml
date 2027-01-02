@@ -525,6 +525,7 @@ services:
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-dev-webhook-secret}
+      GITHUB_REPO_ALLOWLIST: ${GITHUB_REPO_ALLOWLIST:-[]}
       # Provider reads authenticate to the gateway with an API-only credential.
       CURIE_CHANNEL_GATEWAY_URL: http://host.docker.internal:${CURIE_LOCAL_GATEWAY_PORT:-8081}
       CURIE_CHANNEL_GATEWAY_TOKEN: ${CURIE_CHANNEL_GATEWAY_API_TOKEN:-curie-dev-gateway-api}
@@ -666,6 +667,8 @@ services:
       - CURIE_OBJECT_STORE=${CURIE_OBJECT_STORE:-filesystem}
       - CURIE_OBJECT_STORE_PATH=/var/lib/curie/bundles
       - CURIE_WORKSPACE_BUCKET=curie-workspaces
+      - CURIE_PUBLICATION_ENABLED=${CURIE_PUBLICATION_ENABLED:-true}
+      - CURIE_PUBLICATION_DOCKER_NETWORK=${CURIE_PUBLICATION_DOCKER_NETWORK:-}
       - CURIE_API_URL=http://localhost:28000
       # The worker calls the platform API (eval reports, bindings, work items)
       # with this key, so it must match curie-api's API_KEY. The Helm chart sets

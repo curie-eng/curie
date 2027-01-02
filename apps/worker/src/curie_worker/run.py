@@ -111,6 +111,7 @@ from .publication_clients import (
     PublicationLineageClient,
     PublicationTranscriptClient,
 )
+from .publication_docker import DockerPublicationCluster, DockerPublicationSettings
 from .publication_k8s import KubernetesPublicationCluster, PublicationJobSettings
 from .publication_loop import (
     PublicationReconcileLoop,
@@ -1154,13 +1155,9 @@ def build(
             else None
         ),
         approvals=approval_client,
-        # Publication is cluster-only in v1. A local request sees an actionable
-        # refusal in the kernel before either durable row is created.
-        publication_creator=(
-            approval_client
-            if config.publication_enabled and sandbox_substrate(env) == "kubernetes"
-            else None
-        ),
+        # Publication runs on Kubernetes (production) and local Docker (ADR 0314).
+        # Static substrate stays disabled and sees an actionable refusal in the kernel.
+        publication_creator=_publication_creator(config, env, approval_client),
         # The same client, handed in twice under the two roles the kernel needs
         # (#1084). Two parameters rather than one so a test can fake the create
         # half without also implementing a read it never exercises.
@@ -2045,6 +2042,17 @@ def _build_factory_slack_progress(
     )
 
 
+def _publication_creator(
+    config: WorkerConfig,
+    env: Mapping[str, str],
+    approval_client: ApprovalClient,
+) -> ApprovalClient | None:
+    """Return the kernel's publication creator on substrates that execute publication."""
+    if config.publication_enabled and sandbox_substrate(env) in {"kubernetes", "docker"}:
+        return approval_client
+    return None
+
+
 def _build_publication_loop(
     config: WorkerConfig,
     env: Mapping[str, str],
@@ -2053,12 +2061,31 @@ def _build_publication_loop(
     http: httpx.AsyncClient,
     card_store: ApprovalCardStore,
 ) -> PublicationReconcileLoop | None:
-    """Build the worker-owned Kubernetes publication lane, never a local twin."""
+    """Build the worker-owned publication lane for Kubernetes or local Docker."""
 
-    if not config.publication_enabled or sandbox_substrate(env) != "kubernetes":
+    if not config.publication_enabled:
         return None
+    substrate = sandbox_substrate(env)
     namespace = config.publication_namespace
-    cluster = KubernetesPublicationCluster(namespace)
+    runner_image = env.get("CURIE_RUNNER_IMAGE", "curie-runner")
+    cluster: KubernetesPublicationCluster | DockerPublicationCluster
+    resource_builder = None
+    if substrate == "kubernetes":
+        cluster = KubernetesPublicationCluster(namespace)
+    elif substrate == "docker":
+        docker_settings = DockerPublicationSettings(
+            runner_image=runner_image,
+            git_user_name=config.publication_git_user_name,
+            git_user_email=config.publication_git_user_email,
+            git_timeout_seconds=config.publication_git_command_timeout_seconds,
+            ca_bundle_path=config.publication_ca_bundle_path,
+            network=config.publication_docker_network or None,
+        )
+        docker_cluster = DockerPublicationCluster(docker_settings)
+        cluster = docker_cluster
+        resource_builder = docker_cluster.build_resources
+    else:
+        return None
     store = PostgresPublicationStore(
         engine,
         schema=config.db_schema,
@@ -2102,7 +2129,7 @@ def _build_publication_loop(
         ),
         job_settings=PublicationJobSettings(
             namespace=namespace,
-            runner_image=env.get("CURIE_RUNNER_IMAGE", "curie-runner"),
+            runner_image=runner_image,
             image_pull_policy=config.publication_image_pull_policy,
             image_pull_secrets=config.publication_image_pull_secrets,
             priority_class_name=config.publication_priority_class_name,
@@ -2120,6 +2147,7 @@ def _build_publication_loop(
             ephemeral_request=config.publication_ephemeral_request,
             ephemeral_limit=config.publication_ephemeral_limit,
         ),
+        resource_builder=resource_builder,
     )
     return PublicationReconcileLoop(
         store=store,

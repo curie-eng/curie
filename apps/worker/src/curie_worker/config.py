@@ -1480,6 +1480,9 @@ class WorkerConfig(BaseSettings):
     publication_ephemeral_limit: str = Field(
         default="4Gi", validation_alias="CURIE_PUBLICATION_EPHEMERAL_LIMIT"
     )
+    publication_docker_network: str = Field(
+        default="", validation_alias="CURIE_PUBLICATION_DOCKER_NETWORK"
+    )
     # Bundle extraction bounds (ADR-0059 decision 3), applied by the Docker
     # substrate's claim-time bundle-fetch (`sandbox/docker.py`'s
     # `_prepare_bundle` -> `bundle_store.extract_bundle`) and the eval-stream
