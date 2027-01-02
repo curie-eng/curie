@@ -1283,7 +1283,13 @@ class RunnerClient:
                     headers=headers,
                     timeout=self._request_timeout(remaining_s),
                 ) as resp:
-                    raw = await resp.content.read(_EXECUTE_BODY_MAX_BYTES + 1)
+                    # One read returns only what has arrived, and half an answer
+                    # would report a write that happened as lost.
+                    raw = bytearray()
+                    async for chunk in resp.content.iter_any():
+                        raw.extend(chunk)
+                        if len(raw) > _EXECUTE_BODY_MAX_BYTES:
+                            break
                     status = resp.status
             except (aiohttp.ClientError, TimeoutError) as exc:
                 code = _execute_failure_code(phase, None, None)

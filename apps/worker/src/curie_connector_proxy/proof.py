@@ -13,7 +13,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from aiohttp import ClientError, ClientSession, ClientTimeout
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
 from cryptography.exceptions import UnsupportedAlgorithm
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
@@ -278,6 +278,17 @@ class ProofExchangeError(Exception):
         self.code = code
 
 
+async def _read_answer(response: ClientResponse) -> bytes:
+    """The whole body: one read returns only what has arrived so far."""
+
+    raw = bytearray()
+    async for chunk in response.content.iter_any():
+        raw.extend(chunk)
+        if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
+            raise ProofExchangeError(503, "authority_unavailable")
+    return bytes(raw)
+
+
 async def _post_proof_api(
     session: ClientSession,
     config: ProofProxyConfig,
@@ -302,9 +313,7 @@ async def _post_proof_api(
             allow_redirects=False,
             timeout=ClientTimeout(total=_EXCHANGE_TIMEOUT_S, sock_connect=3.0),
         ) as response:
-            raw = await response.content.read(_MAX_EXCHANGE_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
-                raise ProofExchangeError(503, "authority_unavailable")
+            raw = await _read_answer(response)
             if response.status == 200:
                 try:
                     body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
@@ -398,9 +407,7 @@ async def obtain_workload_proof(
             allow_redirects=False,
             timeout=ClientTimeout(total=_EXCHANGE_TIMEOUT_S, sock_connect=3.0),
         ) as response:
-            raw = await response.content.read(_MAX_EXCHANGE_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_EXCHANGE_RESPONSE_BYTES:
-                raise ProofExchangeError(503, "authority_unavailable")
+            raw = await _read_answer(response)
             if response.status == 200:
                 try:
                     body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)

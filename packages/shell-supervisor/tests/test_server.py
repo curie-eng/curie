@@ -7,7 +7,8 @@ import dataclasses
 import sys
 import threading
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import aiohttp
 import pytest
@@ -212,3 +213,47 @@ def test_await_ready_backs_off_from_initial_delay_to_configured_cap(
     asyncio.run(supervisor._await_ready(lease))
     assert lease.ready is True
     assert recorded_delays == expected_delays
+
+
+@pytest.mark.parametrize(("padding", "settled"), [(0, True), (64 * 1024, False)])
+def test_a_status_answer_in_two_parts_is_read_whole_up_to_the_limit(
+    tmp_path: Path, padding: int, settled: bool
+) -> None:
+    """One read of the body returns what has arrived so far, and half an answer quarantines."""
+
+    config = dataclasses.replace(_config(tmp_path), settle_timeout_s=0.5)
+    body = b'{"turn_active": false, "history_durable": true}' + b" " * padding
+
+    async def status(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(body[:10])
+        await asyncio.sleep(0.1)
+        await response.write(body[10:])
+        return response
+
+    async def scenario() -> bool:
+        app = web.Application()
+        app.router.add_get("/v1/status", status)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        await web.TCPSite(runner, "127.0.0.1", config.child_port).start()
+        supervisor = Supervisor(config)
+        lease = Lease(
+            claim="claim-status",
+            generation=1,
+            digest="",
+            bearer=BEARER.encode(),
+            staged=cast(Any, None),
+            child=cast(Any, SimpleNamespace(returncode=None)),
+            started_at="",
+            ready=True,
+        )
+        try:
+            async with aiohttp.ClientSession() as client:
+                supervisor._http = client
+                return await supervisor._settled(lease)
+        finally:
+            await runner.cleanup()
+
+    assert asyncio.run(scenario()) is settled

@@ -415,7 +415,12 @@ class Supervisor:
                     url, headers=headers, timeout=aiohttp.ClientTimeout(total=2.0)
                 ) as resp:
                     if resp.status == 200:
-                        raw = await resp.content.read(_STATUS_MAX_BYTES + 1)
+                        # One read returns only what has arrived so far.
+                        raw = bytearray()
+                        async for chunk in resp.content.iter_any():
+                            raw.extend(chunk)
+                            if len(raw) > _STATUS_MAX_BYTES:
+                                break
                         if len(raw) <= _STATUS_MAX_BYTES:
                             body = json.loads(raw)
             except (aiohttp.ClientError, TimeoutError, ValueError):
