@@ -2043,8 +2043,9 @@ class PostgresFactorySlackStore:
                AND NOT {self._question_reply_due}
             """
         )
-        # A help reply still unsent when the next request is live would ask for help
-        # that nobody needs. A leased send is left to finish.
+        # A help reply still unsent when a newer request exists would ask for help that
+        # nobody needs, also when that request has already ended: like the latest
+        # status, only the newest request can ask. A leased send is left to finish.
         discard_stale_help = text(
             f"""
             UPDATE {self._posts} p
@@ -2058,7 +2059,6 @@ class PostgresFactorySlackStore:
                AND EXISTS (
                    SELECT 1 FROM {self._requests} s
                     WHERE s.work_item_id = q.work_item_id AND s.sequence > q.sequence
-                      AND s.status IN ({_LIVE_SQL})
                )
             """
         )
