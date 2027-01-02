@@ -1,11 +1,12 @@
 name: Nightly lightweight cluster E2E
 
-# Overnight regression and benchmark suite for issue #6323 (item 7). Runs
+# Overnight regression and benchmark suite for issue #6323 (items 7 & 8). Runs
 # outside merge_group so neither PR latency nor merge-queue throughput
 # regresses.
 #
-# Exercises kind, native single-node k3s, and k3d (k3s in Docker) on identical
-# ubuntu-24.04 runners with the lightweight `--no-observability` profile:
+# Exercises kind, native single-node k3s, k3d (k3s in Docker), and local Docker
+# Compose (`curie local up --minimal` + `DockerPublicationCluster`) on identical
+# ubuntu-24.04 runners:
 #   1. Cluster bootstrap (k3s/k3d disable traefik, servicelb, metrics-server,
 #      keeping kube-router NetworkPolicy and local-path PVCs).
 #   2. Lightweight Curie install via
@@ -22,10 +23,10 @@ on:
   workflow_dispatch:
     inputs:
       providers:
-        description: "Cluster providers to test"
+        description: "Providers to test"
         required: false
         type: choice
-        options: [all, kind, k3s, k3d]
+        options: [all, kind, k3s, k3d, local-docker]
         default: all
       model:
         description: "OpenRouter model route for the optional live factory check"
@@ -429,13 +430,292 @@ jobs:
             kind delete cluster --name curie-nightly || true
           fi
 
+  nightly-local-docker:
+    name: Nightly local Docker Compose publication E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs: build-cli
+    steps:
+      - name: Check provider filter
+        id: filter
+        env:
+          SELECTED: ${{ github.event_name == 'workflow_dispatch' && inputs.providers || 'all' }}
+        run: |
+          if [[ "$SELECTED" == "all" || "$SELECTED" == "local-docker" ]]; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v7
+        if: steps.filter.outputs.run == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Download the curie binary built by build-cli
+        if: steps.filter.outputs.run == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: curie-x86_64-linux-${{ github.sha }}
+          path: cli/target/release
+
+      - name: Make curie executable
+        if: steps.filter.outputs.run == 'true'
+        run: chmod +x cli/target/release/curie
+
+      - name: Install uv
+        if: steps.filter.outputs.run == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Sync worker Python dependencies
+        if: steps.filter.outputs.run == 'true'
+        run: uv sync --package curie-worker
+
+      - name: Capture pre-startup RAM and disk baseline
+        if: steps.filter.outputs.run == 'true'
+        id: baseline
+        run: |
+          set -euo pipefail
+          ram_used=$(free -m | awk '/^Mem:/ {print $3}')
+          disk_used=$(df -m / | awk 'NR==2 {print $3}')
+          echo "ram_used_mb=$ram_used" >> "$GITHUB_OUTPUT"
+          echo "disk_used_mb=$disk_used" >> "$GITHUB_OUTPUT"
+
+      - name: Start local Docker Compose stack (--minimal --build)
+        if: steps.filter.outputs.run == 'true'
+        id: local_up
+        run: |
+          set -euo pipefail
+          start_ts=$(date +%s)
+          ./cli/target/release/curie local up --minimal --build
+          ./cli/target/release/curie local status
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "startup_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Run real-Docker publication integration suite
+        if: steps.filter.outputs.run == 'true'
+        id: pub_e2e
+        env:
+          CURIE_PUBLICATION_TEST_RUNNER_IMAGE: ghcr.io/curie-eng/curie-runner:dev
+        run: |
+          set -euo pipefail
+          start_ts=$(date +%s)
+          uv run --no-sync pytest apps/worker/tests/test_publication_docker_integration.py -v
+          leftover_containers=$(docker ps -a --filter "name=curie-publication-" --format "{{.Names}}")
+          leftover_volumes=$(docker volume ls --filter "name=curie-publication-" --format "{{.Name}}")
+          if [[ -n "$leftover_containers" || -n "$leftover_volumes" ]]; then
+            echo "Leftover publication resources detected:" >&2
+            echo "containers: $leftover_containers" >&2
+            echo "volumes: $leftover_volumes" >&2
+            exit 1
+          fi
+          elapsed=$(( $(date +%s) - start_ts ))
+          echo "pub_test_seconds=$elapsed" >> "$GITHUB_OUTPUT"
+
+      - name: Optional live factory quickstart --local issue-to-PR check
+        if: steps.filter.outputs.run == 'true'
+        id: factory_e2e
+        env:
+          FACTORY_REPO: ${{ github.event_name == 'workflow_dispatch' && inputs.repo || '' }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          MODEL: ${{ github.event_name == 'workflow_dispatch' && inputs.model || 'z-ai/glm-5.2' }}
+          GH_TOKEN: ${{ secrets.CURIE_FACTORY_TEST_TOKEN }}
+          FACTORY_APP_ID: ${{ secrets.CURIE_FACTORY_APP_ID }}
+          FACTORY_APP_PEM: ${{ secrets.CURIE_FACTORY_APP_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$FACTORY_REPO" || -z "$OPENROUTER_API_KEY" || -z "$GH_TOKEN" || -z "$FACTORY_APP_ID" || -z "$FACTORY_APP_PEM" ]]; then
+            echo "issue_to_pr_seconds=" >> "$GITHUB_OUTPUT"
+            echo "issue_to_pr_status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pem_file="$RUNNER_TEMP/factory-app.pem"
+          printf '%s\n' "$FACTORY_APP_PEM" > "$pem_file"
+          chmod 600 "$pem_file"
+          cleanup() {
+            rm -f "$pem_file"
+            if [[ -n "${issue_num:-}" ]]; then
+              gh issue close "$issue_num" --repo "$FACTORY_REPO" --comment "Nightly local Docker verification finished." || true
+            fi
+          }
+          trap cleanup EXIT
+          export CURIE_CREDENTIALS="$OPENROUTER_API_KEY"
+          export CURIE_BASE_TAG=dev
+          export CURIE_RUNNER_IMAGE=ghcr.io/curie-eng/curie-runner:dev
+          ./cli/target/release/curie factory quickstart --local \
+            --repo "$FACTORY_REPO" \
+            --app-id "$FACTORY_APP_ID" \
+            --private-key-file "$pem_file" \
+            --model "$MODEL" \
+            --execution-deadline 1800
+          start_ts=$(date +%s)
+          issue_url="$(gh issue create --repo "$FACTORY_REPO" \
+            --title "nightly(local-docker): bounded smoke issue" \
+            --body "Automated nightly verification issue for local-docker (${GITHUB_RUN_ID}). Add a short comment line to README.md mentioning nightly verification." \
+            --label "curie-factory")"
+          issue_num="${issue_url##*/}"
+          echo "Opened disposable issue: $issue_url"
+          python3 - "$FACTORY_REPO" "$issue_num" "$start_ts" "$GITHUB_OUTPUT" <<'PY'
+          import json
+          import subprocess
+          import sys
+          import time
+
+          repo, issue_num, start_ts_s, gh_output = sys.argv[1:5]
+          def emit(seconds: str, status: str) -> None:
+              with open(gh_output, "a", encoding="utf-8") as out:
+                  out.write(f"issue_to_pr_seconds={seconds}\n")
+                  out.write(f"issue_to_pr_status={status}\n")
+
+          start_ts = int(start_ts_s)
+          deadline = start_ts + 900
+          while time.time() < deadline:
+              proc = subprocess.run(
+                  [
+                      "gh", "pr", "list",
+                      "--repo", repo,
+                      "--state", "open",
+                      "--search", f"in:body #{issue_num}",
+                      "--json", "url",
+                  ],
+                  text=True, capture_output=True, check=False,
+              )
+              if proc.returncode == 0:
+                  items = json.loads(proc.stdout or "[]")
+                  if items:
+                      pr_url = items[0]["url"]
+                      elapsed = int(time.time()) - start_ts
+                      emit(str(elapsed), "passed")
+                      subprocess.run(["gh", "pr", "close", pr_url, "--repo", repo, "--delete-branch"], check=False)
+                      raise SystemExit(0)
+              time.sleep(20)
+          emit("", "timeout")
+          print(f"Timed out waiting for a PR linked to #{issue_num} on {repo}", file=sys.stderr)
+          raise SystemExit(1)
+          PY
+
+      - name: Record and export structured metrics
+        if: always() && steps.filter.outputs.run == 'true' && steps.local_up.outputs.ready == 'true'
+        env:
+          BASELINE_RAM_MB: ${{ steps.baseline.outputs.ram_used_mb }}
+          BASELINE_DISK_MB: ${{ steps.baseline.outputs.disk_used_mb }}
+          STARTUP_S: ${{ steps.local_up.outputs.startup_seconds }}
+          PUB_TEST_S: ${{ steps.pub_e2e.outputs.pub_test_seconds }}
+          ISSUE_TO_PR_S: ${{ steps.factory_e2e.outputs.issue_to_pr_seconds }}
+          ISSUE_TO_PR_STATUS: ${{ steps.factory_e2e.outputs.issue_to_pr_status }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/metrics-local-docker.json"
+          python3 - "$out" <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+          import sys
+
+          def to_int(name: str):
+              raw = os.environ.get(name, "").strip()
+              return int(raw) if raw.isdigit() else None
+
+          def run_lines(cmd: list[str]) -> str:
+              return subprocess.run(cmd, text=True, capture_output=True, check=False).stdout
+
+          free_out = run_lines(["free", "-m"])
+          ram_total = ram_used = None
+          for line in free_out.splitlines():
+              if line.startswith("Mem:"):
+                  parts = line.split()
+                  if len(parts) >= 3:
+                      ram_total, ram_used = int(parts[1]), int(parts[2])
+
+          df_out = run_lines(["df", "-m", "/"])
+          disk_total = disk_used = None
+          lines = df_out.splitlines()
+          if len(lines) >= 2:
+              parts = lines[1].split()
+              if len(parts) >= 3:
+                  disk_total, disk_used = int(parts[1]), int(parts[2])
+
+          ram_baseline = to_int("BASELINE_RAM_MB")
+          disk_baseline = to_int("BASELINE_DISK_MB")
+          ram_delta = (ram_used - ram_baseline) if (ram_used is not None and ram_baseline is not None) else None
+          disk_delta = (disk_used - disk_baseline) if (disk_used is not None and disk_baseline is not None) else None
+          startup_s = to_int("STARTUP_S")
+          pub_test_s = to_int("PUB_TEST_S")
+
+          timings = dict(
+              total_startup=startup_s,
+              publication_e2e=pub_test_s,
+              issue_to_pr=to_int("ISSUE_TO_PR_S"))
+          footprint = dict(
+              ram_baseline_mb=ram_baseline,
+              ram_used_mb=ram_used,
+              ram_delta_mb=ram_delta,
+              ram_total_mb=ram_total,
+              disk_baseline_mb=disk_baseline,
+              disk_used_mb=disk_used,
+              disk_delta_mb=disk_delta,
+              disk_total_mb=disk_total)
+          record = dict(
+              provider="local-docker",
+              run_id=os.environ.get("GITHUB_RUN_ID"),
+              sha=os.environ.get("GITHUB_SHA"),
+              timestamp=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              steps_to_start=1,
+              timings_seconds=timings,
+              issue_to_pr_status=os.environ.get("ISSUE_TO_PR_STATUS") or "not_run",
+              footprint=footprint)
+          with open(sys.argv[1], "w", encoding="utf-8") as fh:
+              json.dump(record, fh, indent=2)
+              fh.write("\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as sf:
+                  sf.write("### Local Docker Compose metrics (local-docker)\n\n")
+                  sf.write("| Metric | Value |\n|---|---|\n")
+                  sf.write(f"| Total startup time (`local up --minimal --build`) | `{startup_s}s` |\n")
+                  sf.write(f"| Real-Docker publication E2E time | `{pub_test_s}s` |\n")
+                  sf.write(f"| Issue-to-PR duration | `{record['timings_seconds']['issue_to_pr']}s` ({record['issue_to_pr_status']}) |\n")
+                  sf.write(f"| RAM delta (used / baseline / total) | `{ram_delta} MiB` (`{ram_used}` / `{ram_baseline}` / `{ram_total} MiB`) |\n")
+                  sf.write(f"| Disk delta (used / baseline / total `/`) | `{disk_delta} MiB` (`{disk_used}` / `{disk_baseline}` / `{disk_total} MiB`) |\n\n")
+          PY
+          echo "Saved metrics to $out"
+
+      - name: Upload structured metrics artifact
+        if: always() && steps.filter.outputs.run == 'true' && steps.local_up.outputs.ready == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: metrics-local-docker-${{ github.run_id }}
+          path: ${{ runner.temp }}/metrics-local-docker.json
+          retention-days: 90
+          if-no-files-found: warn
+
+      - name: Dump Docker diagnostics on failure
+        if: failure() && steps.filter.outputs.run == 'true'
+        run: |
+          docker ps -a || true
+          docker compose -f compose.dev.yaml logs --no-color --tail=100 curie-api curie-worker || true
+
+      - name: Tear down local Docker Compose stack
+        if: always() && steps.filter.outputs.run == 'true'
+        run: |
+          ./cli/target/release/curie local down || true
+          docker ps -a --filter "name=curie-publication-" -q | xargs -r docker rm -f || true
+          docker volume ls --filter "name=curie-publication-" -q | xargs -r docker volume rm -f || true
+
   file-failures:
     name: File nightly lightweight cluster regression issue
-    needs: [build-cli, nightly-cluster]
+    needs: [build-cli, nightly-cluster, nightly-local-docker]
     if: |
       always() && (
         needs.build-cli.result == 'failure' ||
-        needs.nightly-cluster.result == 'failure'
+        needs.nightly-cluster.result == 'failure' ||
+        needs.nightly-local-docker.result == 'failure'
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -450,7 +730,7 @@ jobs:
           set -euo pipefail
           title="Nightly lightweight cluster E2E failure"
           existing="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')"
-          body="Nightly lightweight cluster E2E failed: $RUN_URL (build-cli=${{ needs.build-cli.result }}, nightly-cluster=${{ needs.nightly-cluster.result }})."
+          body="Nightly lightweight cluster E2E failed: $RUN_URL (build-cli=${{ needs.build-cli.result }}, nightly-cluster=${{ needs.nightly-cluster.result }}, nightly-local-docker=${{ needs.nightly-local-docker.result }})."
           if [[ -n "$existing" ]]; then
             gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
