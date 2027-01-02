@@ -46,6 +46,7 @@ from pydantic import ValidationError
 from sqlalchemy import Text, cast, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -1102,6 +1103,21 @@ async def _get_entry_locked(
     return entry
 
 
+async def _commit_entry(session: AsyncSession, entry: WorkflowStateEntry) -> StateEntryOut:
+    """Commit one write and return exactly what it stored.
+
+    The row is read back before the commit, while this write still holds its
+    lock. Read after the commit, it could be another writer's value and version,
+    or already deleted.
+    """
+
+    await session.flush()
+    await session.refresh(entry)
+    written = StateEntryOut.model_validate(entry)
+    await session.commit()
+    return written
+
+
 async def _put_state(
     agent_id: uuid.UUID,
     scope: str | None,
@@ -1140,10 +1156,11 @@ async def _put_state(
                 f"version mismatch: expected {data.expected_version}, stored {entry.version}",
             )
         entry.value = data.value
+        # SQLAlchemy compares old and new with ==, where True equals 1, and would
+        # skip the column when only such a type changed.
+        flag_modified(entry, "value")
         entry.version += 1
-    await session.commit()
-    await session.refresh(entry)
-    return StateEntryOut.model_validate(entry)
+    return await _commit_entry(session, entry)
 
 
 @router.put(
@@ -1262,9 +1279,7 @@ async def _append_state(
         )
         entry.value = new_value
         entry.version += 1
-    await session.commit()
-    await session.refresh(entry)
-    return StateEntryOut.model_validate(entry)
+    return await _commit_entry(session, entry)
 
 
 @router.post(

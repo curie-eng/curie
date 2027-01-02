@@ -631,8 +631,11 @@ _ANSWER_REFUSALS: Final = {
         _ANSWER_ON_TICKET,
     ),
     "not_copied": (
-        "The answer couldn't be copied to the ticket, so the run hasn't started again.",
-        _ANSWER_ON_TICKET,
+        # The code host can store the copy and still answer with an error.
+        "It couldn't be confirmed that your answer was copied to the ticket, so the run hasn't "
+        "started again.",
+        "Please write your answer as a comment on the ticket, even if a copy of it is already "
+        "there",
     ),
     "not_started": (
         "The answer is on the ticket, but the run couldn't start again.",

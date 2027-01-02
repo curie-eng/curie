@@ -1458,6 +1458,19 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
             False,
         ),
         (
+            # GitHub can store the copy and still answer with an error.
+            {
+                "outcome": "answer_refused",
+                "reason": "not_copied",
+                "ticket_url": "https://github.com/acme/widgets/issues/7",
+            },
+            "⚠️ It couldn't be confirmed that your answer was copied to the ticket, so the run "
+            "hasn't started again.\n"
+            "Please write your answer as a comment on the ticket, even if a copy of it is already "
+            "there:\nhttps://github.com/acme/widgets/issues/7",
+            False,
+        ),
+        (
             # A reason this worker does not know yet still says where to answer.
             {"outcome": "answer_refused", "reason": "some_new_reason"},
             "⚠️ This answer couldn't be used here.\nPlease answer on the ticket.",
@@ -1472,6 +1485,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
         "restart_replayed",
         "restart_refused",
         "restart_unknown_reason",
+        "copy_not_confirmed",
         "unknown_reason",
     ],
 )

@@ -1693,7 +1693,9 @@ poll pass that lists it after the question round ended does not admit it as a
 mention, even if its author gained write permission since. Otherwise a
 later bounded execution requires a new issue comment that explicitly mentions
 that login and whose sender currently has write or admin permission; ordinary
-comments, edits, and events sent by the App do not execute work. Removing
+comments, edits, and events sent by the App do not execute work. On every
+tracker, a mention written before the label was added asks for no revision;
+the first run reads it with the ticket. Removing
 that label or closing the issue cancels waiting work and requests termination
 of a running execution. Cancellation stays requested until the runtime
 reports that it stopped. An already linked pull request stays linked, and
@@ -2146,7 +2148,7 @@ A GitHub ticket labeled while its agent's current fact is insufficient waits ins
 
 > This ticket is waiting because the model account is low on credit. Please add credits. The run will start by itself after that.
 
-In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself: redeliver the webhook after credit is added. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
+In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself, so the comment asks the person to add credits, wait about 5 minutes, remove the factory label and add it back. Delivering the held webhook again also starts it. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
 
 Only a current insufficient fact holds a ticket. A missing, expired or unknown fact does not, so a provider that reports no balance is never held, and a held ticket starts if the reading becomes unknown. The hold applies to a labeled GitHub ticket that has no work item yet. It does not stop a run that was already accepted, and it does not apply to a label added again to a ticket that already has a work item, a mention, a Slack kickoff, a scheduled CI repair, another tracker, or an installation that runs on personal model accounts.
 
@@ -3953,7 +3955,7 @@ While a question round is open, a threaded mention of the app in the run's Slack
 3. One Slack message is one answer. A redelivery or an edit of it changes nothing. Answers that arrive before the next attempt starts, on the ticket or in Slack, join that one attempt, which reads them all.
 4. A message written before the question, or after the answered run has started, is handled as steering, as before.
 
-A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the comment cannot be written, nothing starts and the person is told to answer on the ticket. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
+A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the API cannot confirm that the comment was written, nothing starts, and the person is told to answer in a comment of their own on the ticket, even if the copy is already there: the App's copy starts nothing by itself. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
 
 #### Restarting a stopped run in Slack
 

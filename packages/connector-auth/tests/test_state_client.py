@@ -356,6 +356,85 @@ def test_token_file_reloads_once_on_401_and_stops_on_permanent_401(tmp_path: Pat
     assert len(perm_transport.calls) == 2
 
 
+def test_token_file_replaced_before_its_old_token_was_revoked_is_used_after_a_403(
+    tmp_path: Path,
+) -> None:
+    tok_file = tmp_path / "token"
+    tok_file.write_text("sbx.old\n", encoding="utf-8")
+    revoked: set[str] = set()
+
+    def handler(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> tuple[int, Mapping[str, str], bytes]:
+        del method, url, body
+        if headers["X-API-Key"] in revoked:
+            return _json_response(403, {"detail": "credential released"})
+        return _json_response(200, [])
+
+    transport = _StubTransport(handler)
+    client = ConnectorStateClient(
+        "http://api.example.com/agents/1/state",
+        "connector:acme-ledger",
+        token_file=tok_file,
+        transport=transport,
+    )
+    assert client.list() == []
+
+    tok_file.write_text("sbx.new\n", encoding="utf-8")
+    revoked.add("sbx.old")
+    assert client.list() == []
+    assert client.list() == []
+    assert [call[2]["X-API-Key"] for call in transport.calls] == [
+        "sbx.old",
+        "sbx.old",
+        "sbx.new",
+        "sbx.new",
+    ]
+
+    # The file still holds the refused token: no second request.
+    revoked.add("sbx.new")
+    sent = len(transport.calls)
+    with pytest.raises(StateAuthError) as exc_info:
+        client.list()
+    assert exc_info.value.status_code == 403
+    assert len(transport.calls) == sent + 1
+
+    # The replacement is refused too: one retry, then the error.
+    tok_file.write_text("sbx.newer\n", encoding="utf-8")
+    revoked.add("sbx.newer")
+    sent = len(transport.calls)
+    with pytest.raises(StateAuthError) as exc_info:
+        client.list()
+    assert exc_info.value.status_code == 403
+    assert len(transport.calls) == sent + 2
+
+
+def test_a_403_never_mints_a_new_token_from_the_peer_credential(tmp_path: Path) -> None:
+    peer = tmp_path / "peer"
+    peer.write_text("peer-credential\n", encoding="utf-8")
+
+    def handler(
+        method: str, url: str, headers: dict[str, str], body: bytes | None
+    ) -> tuple[int, Mapping[str, str], bytes]:
+        del headers, body
+        if method == "POST" and url.endswith("/state-token"):
+            return _json_response(200, {"token": "sbx.minted", "expires_at": _future_iso()})
+        return _json_response(403, {"detail": "credential released"})
+
+    transport = _StubTransport(handler)
+    client = ConnectorStateClient(
+        "https://api.example.com/agents/1/state",
+        "connector:acme-ledger",
+        peer_credential_file=peer,
+        state_token_url="https://api.example.com/v1/connector-proofs/state-token",
+        transport=transport,
+    )
+    with pytest.raises(StateAuthError) as exc_info:
+        client.list()
+    assert exc_info.value.status_code == 403
+    assert [call[0] for call in transport.calls] == ["POST", "GET"]
+
+
 def test_peer_credential_refresh_recovers_on_401_and_bounds_retries(tmp_path: Path) -> None:
     peer_file = tmp_path / "peer-cred"
     peer_file.write_text("peer-secret-value-xyz", encoding="utf-8")

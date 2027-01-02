@@ -8,14 +8,18 @@ compose Postgres.
 import asyncio
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 import asyncpg
+import pytest
 from curie_api.config import get_settings
+from curie_api.models import WorkflowStateEntry
 from curie_internal.sandbox_token import mint
 from sqlalchemy import make_url
+from sqlalchemy.ext.asyncio import AsyncSession
 
 
 def _agent(client: Any, headers: dict[str, str]) -> str:
@@ -898,3 +902,88 @@ def test_a_refused_memory_delete_records_nothing(
     assert missing.status_code == 404
     assert stale.status_code == 409
     assert _mutation_records(caplog) == []
+
+
+def _after_next_commit(
+    monkeypatch: pytest.MonkeyPatch, aid: str, key: str, statement: str
+) -> list[bool]:
+    """Run ``statement`` on the agent's ``key`` row right after the next write to
+    it commits, before that request can do anything else."""
+
+    ran: list[bool] = []
+    commit = AsyncSession.commit
+
+    async def commit_then_interrupt(session: AsyncSession) -> None:
+        rows = [*session.identity_map.values(), *session.new]
+        writes = any(isinstance(row, WorkflowStateEntry) for row in rows)
+        await commit(session)
+        if not writes or ran:
+            return
+        ran.append(True)
+        connection = await asyncpg.connect(_asyncpg_dsn())
+        try:
+            await connection.execute(statement, uuid.UUID(aid), key)
+        finally:
+            await connection.close()
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_then_interrupt)
+    return ran
+
+
+_ROW = "agent_id = $1 AND namespace = 'memory' AND key = $2"
+_OTHER_LOG = f"""
+    UPDATE curie.workflow_state_entries
+    SET value = value || '[{{"content": "other"}}]'::jsonb, version = version + 1 WHERE {_ROW}
+"""
+_OTHER_GUIDANCE = f"""
+    UPDATE curie.workflow_state_entries
+    SET value = '{{"text": "other"}}'::jsonb, version = version + 1 WHERE {_ROW}
+"""
+_DELETE = f"DELETE FROM curie.workflow_state_entries WHERE {_ROW}"
+
+
+@pytest.mark.parametrize("other", [_OTHER_LOG, _DELETE], ids=["append", "delete"])
+@pytest.mark.parametrize("seeded", [True, False], ids=["existing", "new"])
+def test_create_memory_answers_with_its_own_entry_when_another_writer_follows_at_once(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+    seeded: bool,
+    other: str,
+) -> None:
+    aid = _agent(client, auth_headers)
+    if seeded:
+        _remember(client, auth_headers, aid, {"content": "seed", "provenance": {}})
+    ran = _after_next_commit(monkeypatch, aid, "log", other)
+
+    created = client.post(f"/agents/{aid}/memory", json={"content": "mine"}, headers=auth_headers)
+
+    assert ran == [True]
+    assert created.status_code == 201, created.text
+    body = created.json()
+    position = 1 if seeded else 0
+    assert (body["content"], body["index"], body["version"]) == ("mine", position, position + 1)
+
+
+@pytest.mark.parametrize("other", [_OTHER_GUIDANCE, _DELETE], ids=["write", "delete"])
+@pytest.mark.parametrize("seeded", [True, False], ids=["existing", "new"])
+def test_put_guidance_answers_with_its_own_text_when_another_writer_follows_at_once(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+    seeded: bool,
+    other: str,
+) -> None:
+    aid = _agent(client, auth_headers)
+    url = f"/agents/{aid}/memory/guidance"
+    if seeded:
+        assert client.put(url, json={"text": "seed"}, headers=auth_headers).status_code == 200
+    ran = _after_next_commit(monkeypatch, aid, "guidance", other)
+
+    stored = client.put(url, json={"text": "mine"}, headers=auth_headers)
+
+    assert ran == [True]
+    assert stored.status_code == 200, stored.text
+    assert stored.json() == {"text": "mine", "source": "operator"}
