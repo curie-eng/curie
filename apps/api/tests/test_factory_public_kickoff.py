@@ -26,6 +26,7 @@ from apps.api.tests.test_factory_slack_runtime import (
     CHANNEL,
     OTHER_CHANNEL,
     REPO,
+    WORKING,
     SteeringStack,
     _db,
     _rows,
@@ -181,7 +182,8 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
     assert len(separate_roots) == (0 if shared else 1)
     if separate_roots:
         assert separate_roots[0].text == (
-            f"🏭 Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
+            f"🏭 Factory run: {REPO} issue ticket #{number}\n"
+            f"https://github.com/{REPO}/issues/{number}{WORKING}"
         )
     assert source_marker not in caplog.text and report_marker not in caplog.text
     ready = [

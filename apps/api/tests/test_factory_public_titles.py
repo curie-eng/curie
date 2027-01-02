@@ -31,6 +31,7 @@ from apps.api.tests.test_factory_public_notifications import configure_public, d
 from apps.api.tests.test_factory_slack_runtime import (
     CHANNEL,
     REPO,
+    WORKING,
     SlackCall,
     SteeringStack,
     _rows,
@@ -87,7 +88,12 @@ def _title_edits(stack: SteeringStack) -> list[SlackCall]:
 
 
 def _first_text(number: int) -> str:
-    return f"🏭 Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
+    return f"{_root_line(number)}{WORKING}"
+
+
+def _root_line(number: int, title: str = "") -> str:
+    named = f"🏭 Factory run: {REPO} issue ticket #{number}{title}"
+    return f"{named}\nhttps://github.com/{REPO}/issues/{number}"
 
 
 def _repository_read(request: httpx.Request) -> bool:
@@ -110,7 +116,7 @@ def test_a_public_repository_gets_its_ticket_title_after_the_first_message(
     assert _title_pass(stack) == 1
     (edit,) = _title_edits(stack)
     assert edit.text == (
-        f"🏭 Factory run: {REPO} issue ticket #{number} {TITLE}\nhttps://github.com/{REPO}/issues/{number}"
+        _root_line(number, f" {TITLE}") + WORKING
     )
     assert TITLE in json.dumps(edit.params["blocks"])
     assert edit.params["channel"] == CHANNEL
@@ -260,7 +266,7 @@ def test_a_hostile_title_stays_one_line_of_plain_words(
     drain_public(stack)
     assert _title_pass(stack) == 1
     (edit,) = _title_edits(stack)
-    line, link = edit.text.split("\n")
+    line, link = edit.text.removesuffix(WORKING).split("\n")
     assert link == f"https://github.com/{REPO}/issues/{number}"
     prefix = f"🏭 Factory run: {REPO} issue ticket #{number} "
     assert line.startswith(prefix + "Fix this now &lt;!channel&gt; ")
@@ -348,3 +354,83 @@ def test_the_title_route_answers_nothing_without_a_public_thread(steering: Steer
     assert stack.client.get(
         f"/v1/internal/factory-slack/issue/{item}/title"
     ).status_code in {401, 403}
+
+
+def _status_pass(stack: SteeringStack) -> int:
+    return stack.client.portal.call(_loop(stack).show_statuses)
+
+
+@pytest.mark.parametrize("first", ["title", "status"])
+def test_the_title_and_the_latest_status_never_remove_each_other(
+    steering: SteeringStack, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    stack = steering
+    number, request, _ = _public_run(stack, monkeypatch)
+    stack.start(request)
+    drain_public(stack)
+    steps = {"title": _title_pass, "status": _status_pass}
+    if first == "title":
+        assert steps["title"](stack) == 1
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', terminal_at = clock_timestamp(), "
+        "terminal_cause = 'runner_failed', version = version + 1 WHERE id = :id",
+        {"id": request},
+    )
+    drain_public(stack)
+    assert steps["status"](stack) == 1
+    if first == "status":
+        assert steps["title"](stack) == 1
+    assert _title_edits(stack)[-1].text == (
+        f"{_root_line(number, f' {TITLE}')}\nLatest Status: 🙋 Needs help\n"
+        "Please see this thread for details."
+    )
+    assert _status_pass(stack) == 0
+
+
+def test_a_repository_that_turned_private_loses_its_title_with_the_next_status(
+    steering: SteeringStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stack = steering
+    number, request, _ = _public_run(stack, monkeypatch)
+    stack.start(request)
+    drain_public(stack)
+    assert _title_pass(stack) == 1
+    stack.github.public_repository = False
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', "
+        "terminal_at = clock_timestamp(), terminal_cause = 'runner_failed', "
+        "version = version + 1 WHERE id = :id",
+        {"id": request},
+    )
+    drain_public(stack)
+    assert _status_pass(stack) == 1
+    assert _title_edits(stack)[-1].text.startswith(
+        f"{_root_line(number)}\nLatest Status: 🙋 Needs help\n"
+    )
+
+
+def test_a_root_that_became_public_keeps_its_latest_status_current(
+    steering: SteeringStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The same message, moved from the private progress setting to the public one."""
+
+    stack = steering
+    _, request, item = _public_run(stack, monkeypatch)
+    stack.start(request)
+    drain_public(stack)
+    _rows(
+        "INSERT INTO curie.factory_slack_threads (work_item_id, agent_id, channel_identity, "
+        "channel, root_ts, root_status, first_sequence) SELECT work_item_id, agent_id, "
+        "channel_identity, channel, root_ts, root_status, first_sequence "
+        "FROM curie.factory_slack_public_threads WHERE work_item_id = :id",
+        {"id": item},
+    )
+    _rows("UPDATE curie.factory_slack_public_threads SET root_status = NULL")
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', terminal_at = clock_timestamp(), "
+        "terminal_cause = 'runner_failed', version = version + 1 WHERE id = :id",
+        {"id": request},
+    )
+    drain_public(stack)
+    assert _status_pass(stack) == 1
+    assert "Latest Status: 🙋 Needs help" in _title_edits(stack)[-1].text

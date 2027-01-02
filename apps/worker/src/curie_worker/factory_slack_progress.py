@@ -121,6 +121,13 @@ so a slow check holds back no post. The title is not owed: it is tried a few
 times from memory, and a root without one keeps its first text. A thread
 rooted at a person's own message has no root post and gets no title.
 
+Every root post ends with the run's latest status. ``show_statuses`` edits that
+line when the status changes, after the titles and beside the passes. The
+thread's ``root_status`` is what the message shows, and a root an earlier release
+posted has none and is never edited. Every edit of a root writes its whole text
+under one advisory lock, so none removes what another added. An edit that failed
+may still land: the next one waits until it cannot, then always goes out.
+
 A public ``needs_answer`` reply works the same way (ADR 0323): it is
 posted with the link only, and ``show_questions`` then edits the questions into
 it, in a lane of its own. The API reads them back from the ticket, because no
@@ -172,6 +179,7 @@ from . import factory_slack_marks as marks
 from .factory_slack_card import (
     HELP_OVER_CHECKS_PASSED,
     PUBLIC_STARTING_TEXT,
+    ROOT_WORKING,
     CardRender,
     CardRequest,
     CardSubject,
@@ -185,6 +193,7 @@ from .factory_slack_card import (
     render_card,
     render_public_card,
     starting_text,
+    with_latest_status,
     with_questions,
 )
 from .factory_slack_marks import marked
@@ -296,6 +305,15 @@ _TITLE_RETRY_SECONDS: Final = 30.0
 # Roots waiting for a title, at most. More than this in an outage go without one.
 # The same limits hold for replies waiting for their questions.
 _TITLE_BACKLOG: Final = 100
+# What ``root_status`` holds after an edit that failed: the message may show either text.
+_ROOT_UNKNOWN: Final = "unknown"
+# Longer than the gateway works on one reply (120 seconds), so a failed edit of a root
+# cannot land after the next one.
+_ROOT_EDIT_WAIT: Final = "interval '3 minutes'"
+# The read of a root's public facts and its edit, together.
+_ROOT_EDIT_TIMEOUT: Final = 45.0
+# A merged, closed or canceled root this old is not read again.
+_ROOT_STATUS_WINDOW: Final = "interval '90 days'"
 # The latest implementation request at or after the thread's first sequence,
 # the one the card shows. Alias t is the thread.
 _SHOWN_SQL = """
@@ -704,6 +722,12 @@ def _public_root_text(reference: PublicIssueReference) -> str:
     return _with_url(f"{line} {title}" if title else line, reference.url)
 
 
+def _public_root(reference: PublicIssueReference | None) -> str:
+    """A public root, which names nothing when the stored identity has no issue."""
+
+    return marked(marks.RUN, "Factory run") if reference is None else _public_root_text(reference)
+
+
 @dataclass(frozen=True)
 class PublicQuestions:
     """The questions a run waits on, on a repository the API verified as public."""
@@ -736,6 +760,30 @@ class FactorySlackWork:
     channel_identity: str
     channel: str
     root_ts: str | None
+
+
+@dataclass(frozen=True)
+class FactorySlackRoot:
+    """One root post whose latest status changed; ``payload`` is what it was posted from."""
+
+    work_item_id: uuid.UUID
+    channel_identity: str
+    channel: str
+    ts: str
+    payload: dict[str, Any]
+
+
+@dataclass
+class HeldRoot:
+    """A root only this worker may edit: the status it shows, the one that holds now, and when.
+
+    ``sent`` is set before the edit goes out: a failure after that may still have landed.
+    """
+
+    shown: str | None
+    status: str | None
+    read_at: datetime
+    sent: bool = False
 
 
 @dataclass(frozen=True)
@@ -838,6 +886,7 @@ class PostgresFactorySlackStore:
         | None = None,
         stop_links: Callable[[uuid.UUID], Awaitable[tuple[str, str]]] | None = None,
         titled_issue: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]] | None = None,
+        root_issue: Callable[[uuid.UUID], Awaitable[PublicIssueReference | None]] | None = None,
         asked_questions: Callable[[uuid.UUID, uuid.UUID], Awaitable[PublicQuestions | None]]
         | None = None,
         answers_in_thread: bool = False,
@@ -872,6 +921,7 @@ class PostgresFactorySlackStore:
         self.stop_links = stop_links
         # Answers None when the title may not be shown, and raises when that is not known.
         self.titled_issue = titled_issue
+        self.root_issue = root_issue
         self.asked_questions = asked_questions
         self._reserve_public_root = f'"{schema}".reserve_factory_slack_public_root'
         self._origin_posts = f'"{schema}".factory_slack_posts'
@@ -971,6 +1021,52 @@ class PostgresFactorySlackStore:
                 AND h.posted_at IS NOT NULL
                 AND p.post_key = '{_HELP_OVER_KEY}' || q.id)
         """
+        # The latest status of the shown request ``q`` of WorkItem ``w`` with lineage
+        # ``l``, or NULL while it cannot be told, which keeps the status shown. Help is
+        # needed once the thread asked for it, so an automatic retry never shows it. A
+        # label that was just removed may come back (`_HELP_OVER_RELABEL`).
+        # A draft that review did not approve still needs a person, whatever follows it.
+        reviewable = f"""
+            CASE WHEN EXISTS (
+                SELECT 1 FROM (
+                    SELECT b.body FROM {self._publications} b
+                     WHERE b.lineage_id = l.id AND b.status = 'succeeded'
+                     ORDER BY b.terminal_at DESC NULLS LAST, b.id DESC
+                     LIMIT 1
+                ) latest WHERE starts_with(latest.body, :unapproved_draft_line)
+            ) THEN 'needs_help' ELSE 'ready' END
+        """
+        self._root_status_now = f"""
+            CASE
+                WHEN l.status IN ('merged', 'closed') AND q.created_at <= l.updated_at
+                    THEN l.status
+                WHEN q.status = 'completed' AND l.status = 'open'
+                     AND q.terminal_cause IS DISTINCT FROM 'questions_asked'
+                    THEN {reviewable}
+                WHEN w.cancelled_at IS NOT NULL
+                    THEN CASE WHEN w.cancelled_at < now() - {_HELP_OVER_RELABEL}
+                                   AND w.readmit_request_id IS NULL THEN 'canceled' END
+                WHEN q.status IN ('cancelled', 'cancellation_requested') THEN 'canceled'
+                WHEN EXISTS (
+                    SELECT 1 FROM {self._decisions} d
+                     WHERE d.work_item_id = w.id AND d.asking_request_id = q.id
+                       AND d.state = 'outstanding'
+                ) THEN 'needs_help'
+                WHEN q.status = 'completed'
+                    THEN CASE WHEN q.terminal_cause = 'questions_asked' THEN 'question' END
+                WHEN q.status IN ('failed', 'expired') THEN CASE
+                    WHEN l.status = 'open' AND EXISTS (
+                        SELECT 1 FROM "{schema}".factory_ci_observations o
+                         WHERE o.request_id = q.id AND o.status = 'completed'
+                           AND o.lineage_id = l.id AND o.head_sha = l.head_sha
+                    ) THEN {reviewable}
+                    WHEN EXISTS (
+                        SELECT 1 FROM {self._posts} h
+                         WHERE h.work_item_id = w.id AND h.post_key = 'needs_person:' || q.id
+                    ) THEN 'needs_help' END
+                ELSE 'working'
+            END
+        """
         self._role_eligible = (
             "true"
             if public_role
@@ -1023,6 +1119,13 @@ class PostgresFactorySlackStore:
         self._issue_url = _ISSUE_URL_SQL.format(requests=self._requests)
         self._root_payload = _ROOT_PAYLOAD_SQL.format(issue_url=self._issue_url)
         self._shown = _SHOWN_SQL.format(requests=self._requests)
+        # What `_root_status_now` and the thread's liveness read, for a thread ``t``.
+        self._root_facts = f"""
+              JOIN {self._agents} a ON a.id = t.agent_id
+              JOIN {self._work_items} w ON w.id = t.work_item_id
+              CROSS JOIN LATERAL ({self._shown}) q
+              LEFT JOIN {self._lineages} l ON l.id = w.publication_lineage_id
+        """
         self._mention = _MENTION_SQL.format(
             requests=self._requests,
             identities=f'"{schema}".channel_identities',
@@ -1458,9 +1561,7 @@ class PostgresFactorySlackStore:
                 if self.issue_reference is not None
                 else None
             )
-            if reference is None:
-                return marked(marks.RUN, "Factory run")
-            return _public_root_text(reference)
+            return with_latest_status(_public_root(reference), ROOT_WORKING)
         if self.public_role and work.kind == "card":
             return PUBLIC_STARTING_TEXT
         if self.public_role and work.kind == "maintenance":
@@ -1516,7 +1617,8 @@ class PostgresFactorySlackStore:
                                 {"request": uuid.UUID(work.post_key.split(":", 1)[1])},
                             ),
                         )
-            return render_post(work.kind, payload)
+            posted = render_post(work.kind, payload)
+            return with_latest_status(posted, ROOT_WORKING) if work.kind == "root" else posted
         if work.kind == "ready":
             return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
         return await self._public_stop_text(work, _user(payload))
@@ -1545,20 +1647,161 @@ class PostgresFactorySlackStore:
             )
         return bool(waits)
 
-    async def root_editable(self, work: FactorySlackWork, root_ts: str) -> bool:
-        """Whether ``root_ts`` still roots a live thread whose binding the app holds."""
+    async def adopt_root_statuses(self) -> None:
+        """Carry the status of a root that moved from the origin lane to the public one."""
+
+        async with self._engine.begin() as connection:
+            await connection.execute(
+                text(f"""
+                UPDATE {self._public_threads} p
+                   SET root_status = t.root_status, root_edit_after = t.root_edit_after
+                  FROM {self._origin_threads} t
+                 WHERE t.work_item_id = p.work_item_id AND t.root_ts = p.root_ts
+                   AND p.root_status IS NULL AND t.root_status IS NOT NULL
+            """)
+            )
+
+    async def changed_roots(self, *, limit: int) -> list[FactorySlackRoot]:
+        """The root posts that show a status other than the one that holds now."""
+
+        changed = text(
+            f"""
+            SELECT t.work_item_id, t.channel_identity, t.channel, t.root_ts, r.payload
+              FROM {self._threads} t
+              JOIN {self._posts} r ON r.work_item_id = t.work_item_id AND r.post_key = 'root'
+              {self._root_facts}
+             WHERE t.root_status IS NOT NULL
+               AND t.root_ts IS NOT NULL
+               AND (t.root_edit_after IS NULL OR t.root_edit_after <= now())
+               AND (t.root_status NOT IN ('merged', 'closed', 'canceled')
+                    OR t.created_at > now() - {_ROOT_STATUS_WINDOW})
+               AND {self._live_thread} AND {self._role_eligible}
+               AND {self._root_status_now} <> t.root_status
+               AND {self._bound_thread}
+             ORDER BY t.root_edit_after NULLS FIRST, t.created_at DESC
+             LIMIT :limit
+            """
+        )
+        async with self._engine.connect() as connection:
+            rows = (
+                (
+                    await connection.execute(
+                        changed, {"limit": limit, "unapproved_draft_line": UNAPPROVED_DRAFT_LINE}
+                    )
+                )
+                .mappings()
+                .all()
+            )
+        return [
+            FactorySlackRoot(
+                work_item_id=uuid.UUID(str(row["work_item_id"])),
+                channel_identity=str(row["channel_identity"]),
+                channel=str(row["channel"]),
+                ts=str(row["root_ts"]),
+                payload=(
+                    json.loads(row["payload"])
+                    if isinstance(row["payload"], str)
+                    else dict(row["payload"])
+                ),
+            )
+            for row in rows
+        ]
+
+    @asynccontextmanager
+    async def held_root(
+        self, work_item_id: uuid.UUID, root_ts: str
+    ) -> AsyncIterator[HeldRoot | None]:
+        """Let one worker at a time edit the root ``root_ts``.
+
+        None when it no longer roots a live thread whose binding the app holds.
+        Raises when it cannot be edited now: another worker holds it, or an edit that
+        failed may still land. The status that holds now is stored as the shown one
+        when the body succeeds, and as unknown when it fails after its edit was sent.
+        """
 
         async with self._engine.connect() as connection:
-            live = await connection.scalar(
-                text(f"""
-                SELECT EXISTS (
-                    SELECT 1 FROM {self._threads} t JOIN {self._agents} a ON a.id = t.agent_id
-                     WHERE t.work_item_id = :item AND t.root_ts = :root
-                       AND {self._live_thread} AND {self._bound_thread})
-            """),
-                {"item": work.work_item_id, "root": root_ts},
+            # Not the thread's row lock: posts and cards must not wait for a slow edit.
+            locked = await connection.scalar(
+                text("SELECT pg_try_advisory_xact_lock(hashtextextended(:key, 222))"),
+                {"key": f"factory-slack-root:{work_item_id}"},
             )
-        return bool(live)
+            row = (
+                (
+                    await connection.execute(
+                        text(f"""
+                    SELECT t.root_status, {self._root_status_now} AS status,
+                           COALESCE(t.root_edit_after > now(), false) AS waiting,
+                           clock_timestamp() AS read_at
+                      FROM {self._threads} t
+                      {self._root_facts}
+                     WHERE t.work_item_id = :item AND t.root_ts = :root
+                       AND {self._live_thread} AND {self._bound_thread}
+                """),
+                        {
+                            "item": work_item_id,
+                            "root": root_ts,
+                            "unapproved_draft_line": UNAPPROVED_DRAFT_LINE,
+                        },
+                    )
+                )
+                .mappings()
+                .first()
+            )
+            if row is None:
+                yield None
+                return
+            if not locked or row["waiting"]:
+                raise FactorySlackProgressError("the root cannot be edited right now")
+            shown = _str(row["root_status"])
+            status = None if shown is None else _str(row["status"]) or shown
+            if status == _ROOT_UNKNOWN:
+                raise FactorySlackProgressError("the root's status cannot be told right now")
+            held = HeldRoot(shown=shown, status=status, read_at=row["read_at"])
+            store = text(
+                f"UPDATE {self._threads} SET root_status = :status, "
+                f"root_edit_after = CASE WHEN :failed THEN now() + {_ROOT_EDIT_WAIT} END "
+                "WHERE work_item_id = :id"
+            )
+            try:
+                yield held
+            except BaseException:
+                if held.sent:
+                    await connection.execute(
+                        store,
+                        {
+                            "status": None if shown is None else _ROOT_UNKNOWN,
+                            "failed": True,
+                            "id": work_item_id,
+                        },
+                    )
+                    await connection.commit()
+                raise
+            await connection.execute(
+                store, {"status": status, "failed": False, "id": work_item_id}
+            )
+            await connection.commit()
+
+    async def postpone_root(self, root: FactorySlackRoot) -> None:
+        """Hold back the next status edit of a root whose edit failed."""
+
+        async with self._engine.begin() as connection:
+            await connection.execute(
+                text(
+                    f"UPDATE {self._threads} SET root_edit_after = now() + {_ROOT_EDIT_WAIT} "
+                    "WHERE work_item_id = :id"
+                ),
+                {"id": root.work_item_id},
+            )
+
+    async def root_text(self, root: FactorySlackRoot) -> str:
+        """The root post's text without its status; raises when it could not be read now."""
+
+        if not self.public_role:
+            return render_post("root", root.payload)
+        if self.root_issue is None:
+            raise FactorySlackProgressError("a public root cannot be read without the API")
+        reference = await self.root_issue(root.work_item_id)
+        return _public_root(reference)
 
     async def materialize(self) -> None:
         """Record every post now owed, once; repeated passes add nothing new."""
@@ -2116,11 +2359,13 @@ class PostgresFactorySlackStore:
                 )
             if work.kind in ("root", "card"):
                 column = "root_ts" if work.kind == "root" else "card_ts"
+                # What `post_text` ended the root with.
+                status = f", root_status = '{ROOT_WORKING}'" if work.kind == "root" else ""
                 await connection.execute(
                     text(
                         f"""
                         UPDATE {self._threads}
-                           SET {column} = :ref
+                           SET {column} = :ref{status}
                          WHERE work_item_id = :work_item_id
                            AND {column} IS NULL
                         """
@@ -2978,6 +3223,81 @@ class FactorySlackProgressLoop:
             return await self._public_loop.show_questions()
         return await self._later_edits(self._unshown, self._show_question, "questions")
 
+    async def edit_roots(self) -> int:
+        """Add the titles, then the statuses, one root at a time; returns edits sent."""
+
+        return await self.title_roots() + await self.show_statuses()
+
+    async def show_statuses(self) -> int:
+        """Edit the latest status into each root that shows an older one; returns edits sent."""
+
+        edited = 0
+        if self._store.public_role:
+            await self._store.adopt_root_statuses()
+        for root in await self._store.changed_roots(limit=self._batch_limit):
+            try:
+                edited += await self._show_status(root)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - broad catch kept at a failure boundary
+                await self._store.postpone_root(root)
+                logger.warning(
+                    "factory Slack status for work item %s not shown (%s); retrying after a wait",
+                    root.work_item_id,
+                    type(exc).__name__,
+                )
+        if self._public_loop is not None:
+            edited += await self._public_loop.show_statuses()
+        return edited
+
+    async def _show_status(self, root: FactorySlackRoot) -> bool:
+        """Edit one root to the status that holds now; False when it already shows it."""
+
+        async with (
+            asyncio.timeout(_ROOT_EDIT_TIMEOUT),
+            self._store.held_root(root.work_item_id, root.ts) as held,
+        ):
+            if held is None or held.status == held.shown:
+                return False
+            shown = with_latest_status(await self._store.root_text(root), held.status)
+            held.sent = True
+            await self._replace_root(
+                root.work_item_id, root.channel_identity, root.channel, root.ts, shown, held
+            )
+        logger.info(
+            "factory Slack root for work item %s shows %s", root.work_item_id, held.status
+        )
+        return True
+
+    async def _replace_root(
+        self,
+        work_item_id: uuid.UUID,
+        identity: str,
+        channel: str,
+        ts: str,
+        shown: str,
+        held: HeldRoot,
+    ) -> None:
+        """Replace the whole text of the root at ``ts``."""
+
+        role = "public/root" if self._store.public_role else "root"
+        await self._replies.emit(
+            ReplyUpdate(
+                version=SCOPED_REPLY_WIRE_VERSION,
+                event="reply.update",
+                target=ReplyTarget(
+                    kind=_SLACK_KIND, address=channel, conversation_id=ts, reply_ref=ts
+                ),
+                # A status can come back, and the gateway sends an identical request only
+                # once, so each edit has its own id.
+                delivery_id=delivery_id_for(work_item_id, f"{role}/{held.read_at}"),
+                message=OutboundMessage(version=MESSAGE_VERSION, text=shown),
+                message_mode="replace",
+            ),
+            route=TargetRoute(adapter=identity, factory_public=self._store.public_role),
+            best_effort_unreachable=False,
+        )
+
     async def _later_edits(
         self,
         waiting: deque[_LaterEdit],
@@ -3017,14 +3337,21 @@ class FactorySlackProgressLoop:
         work = post.work
         if self._store.titled_issue is None:
             return False
-        reference = await self._store.titled_issue(work.work_item_id)
-        if reference is None or not inert_title(reference.title):
-            return False
-        if not await self._store.root_editable(work, post.ts):
-            return False
-        await self._replace_public(
-            work, post.ts, _public_root_text(reference), root_ts=post.ts, key="root/title"
-        )
+        async with (
+            asyncio.timeout(_ROOT_EDIT_TIMEOUT),
+            self._store.held_root(work.work_item_id, post.ts) as held,
+        ):
+            if held is None:
+                return False
+            # Read while no other worker can edit the root, so no later answer is undone.
+            reference = await self._store.titled_issue(work.work_item_id)
+            if reference is None or not inert_title(reference.title):
+                return False
+            shown = with_latest_status(_public_root_text(reference), held.status)
+            held.sent = True
+            await self._replace_root(
+                work.work_item_id, work.channel_identity, work.channel, post.ts, shown, held
+            )
         logger.info("factory Slack root title added for work item %s", work.work_item_id)
         return True
 
@@ -3277,7 +3604,7 @@ class FactorySlackProgressLoop:
         """
 
         beside = [
-            asyncio.create_task(self._repeat(self.title_roots, "title pass", shutdown)),
+            asyncio.create_task(self._repeat(self.edit_roots, "root pass", shutdown)),
             asyncio.create_task(self._repeat(self.show_questions, "question pass", shutdown)),
         ]
         try:

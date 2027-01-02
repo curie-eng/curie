@@ -99,8 +99,9 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     # Hosted connector state token generation and withdrawal trigger (ADR 0311) require 0217.
     # Publication pull request text digests require 0219.
     # The 0220 merge revision joins both chains.
-    # Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
-    candidate = {"schema_min": "0221", "schema_head": "0221"}
+    # Durable normalized signal occurrences (ADR 0312) require 0221.
+    # The latest status of a factory Slack root requires 0222, the floor.
+    candidate = {"schema_min": "0222", "schema_head": "0222"}
     assert catalog["windows"]["0.12.0"] == released
     assert catalog["windows"]["0.12.0-rc.1"] == released
     assert catalog["windows"]["0.12.1"] == stable
@@ -108,7 +109,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
     assert catalog["windows"]["0.12.3"] == {"schema_min": "0076", "schema_head": "0093"}
     assert catalog["candidate"] == candidate
     assert catalog["windows"]["0.13.0"] == released_0130
-    assert catalog["revisions"][-97:] == [
+    assert catalog["revisions"][-98:] == [
         "0095",
         "0096",
         "0097",
@@ -206,6 +207,7 @@ def test_candidate_does_not_rewrite_released_windows() -> None:
         "0219",
         "0220",
         "0221",
+        "0222",
     ]
     assert "0074" not in catalog["revisions"]
     prior_windows = json.loads(

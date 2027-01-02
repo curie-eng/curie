@@ -812,9 +812,10 @@ print(json.dumps(graph))
         // Hosted connector state token generation (ADR 0311) requires 0217.
         // Publication pull request text digests require 0219.
         // The 0220 merge revision joins both chains.
-        // Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
-        assert_eq!(candidate.schema_min, "0221");
-        assert_eq!(candidate.schema_head, "0221");
+        // Durable normalized signal occurrences (ADR 0312) require 0221.
+        // The latest status of a factory Slack root requires 0222, the floor.
+        assert_eq!(candidate.schema_min, "0222");
+        assert_eq!(candidate.schema_head, "0222");
         assert_eq!(
             candidate.schema_head.as_str(),
             catalog().revisions.last().unwrap()
@@ -916,7 +917,8 @@ print(json.dumps(graph))
         assert!(!live_in_window("0217", &current));
         assert!(!live_in_window("0219", &current));
         assert!(!live_in_window("0220", &current));
-        assert!(live_in_window("0221", &current));
+        assert!(!live_in_window("0221", &current));
+        assert!(live_in_window("0222", &current));
         assert!(!live_in_window("0075", &current));
         assert!(!live_in_window("0076", &current));
         let retained = window_for("0.12.0").expect("published foundation remains catalogued");

@@ -111,8 +111,9 @@ CONTRACT = "0041"
 # Hosted connector state token generation (ADR 0311) requires 0217.
 # Publication pull request text digests require 0219.
 # The 0220 merge revision joins both chains.
-# Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
-APP_SCHEMA_MIN = "0221"
+# Durable normalized signal occurrences (ADR 0312) require 0221.
+# The latest status of a factory Slack root requires 0222, the floor.
+APP_SCHEMA_MIN = "0222"
 REVIEW_SCHEMA_MIN = "0063"
 PREV = "0040"
 
@@ -145,7 +146,7 @@ def test_released_application_declares_a_machine_readable_window() -> None:
     window = load_window()
     assert window.schema_min == APP_SCHEMA_MIN
     assert window.schema_head == HEAD
-    assert HEAD == "0221"
+    assert HEAD == "0222"
     kinds = load_kinds()
     assert kinds[CONTRACT] == KIND_CONTRACT
     # 0103 drops the GitHub identity columns (ADR 0197): a contract below the floor.
@@ -311,6 +312,7 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0219",
             "0220",
             "0221",
+            "0222",
         } <= pending
         assert not pending & {"0091", "0092", "0093"}
     else:
@@ -412,8 +414,9 @@ def test_upgrade_from_either_train_applies_the_missing_sibling_and_preserves_row
             "0219",
             "0220",
             "0221",
+            "0222",
         }
-    assert current_revision() == "0221"
+    assert current_revision() == "0222"
     assert sql_rows("SELECT name FROM curie.agents WHERE id=:id", {"id": agent_id}) == [
         ("merge-example",)
     ]
@@ -560,8 +563,9 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     # Hosted connector state token generation (ADR 0311) requires 0217.
     # Publication pull request text digests require 0219.
     # The 0220 merge revision joins both chains.
-    # Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
-    for revision in sorted(known - {"0221"}):
+    # Durable normalized signal occurrences (ADR 0312) require 0221.
+    # The latest status of a factory Slack root requires 0222, the floor.
+    for revision in sorted(known - {"0222"}):
         assert can_serve(revision, window, known) is False
     assert can_serve("0140", window, known) is False
     assert can_serve("0141", window, known) is False
@@ -634,7 +638,8 @@ def test_agent_reads_refuse_the_schema_before_deploy_notification_expand() -> No
     assert can_serve("0217", window, known) is False
     assert can_serve("0219", window, known) is False
     assert can_serve("0220", window, known) is False
-    assert can_serve("0221", window, known) is True
+    assert can_serve("0221", window, known) is False
+    assert can_serve("0222", window, known) is True
 
 
 def test_planner_refuses_irreversible_before_mutation() -> None:

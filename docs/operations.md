@@ -3792,7 +3792,7 @@ An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
-A configured thread's root is one line, `🏭 Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
+A configured thread's root names the run, `🏭 Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL and [the latest status](#the-latest-status-in-the-channel). Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
 1. A header, `Factory run: <state>` after the emoji of that state, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
@@ -3805,6 +3805,29 @@ The card's message text is the same content without the buttons. A kickoff's car
 Delivery is at least once and ordered per WorkItem: the root first, then the card, then each reply only after every earlier owed one. A rejected send, including one for an identity whose token this worker lacks, stays owed and retries with backoff; only an invalid target fails permanently. A refused card edit is retried on a later pass. A worker that stops mid-send posts that message again after a restart, and a worker restarted after a long outage posts everything owed since; an edit in flight is sent again with the same content.
 
 Upgrading to a release with the card: a thread whose run is live at upgrade time gets its card as its next reply, since it cannot be the first. Threads that ended before the upgrade get no card. The migration records a durable cutoff, so a run live at upgrade time still gets its card after a worker outage. Phase, PR open and run outcome lines left unposted by an older release are never posted and never hold back the card or a reply. The worker no longer reads a phase lines setting.
+
+#### The latest status in the channel
+
+The first message of a run ends with its latest status, so a person sees in the channel which threads need them. The rest of the message never changes.
+
+```text
+🏭 Factory run: acme/widgets issue ticket #12 Fix the greeting
+https://github.com/acme/widgets/issues/12
+Latest Status: 🙋 Needs help
+Please see this thread for details.
+```
+
+| Status | When | Open the thread? |
+|---|---|---|
+| ⏳ In progress | The run works, waits for its checks, or repairs them | No |
+| 🙋 Needs help | The run stopped, a decision waits, or review did not approve the draft | Yes |
+| ❓ Waiting for an answer | The run asked questions on the ticket | Yes |
+| ✅ Ready for review | The run is complete and its pull request is open, or its checks passed later | Yes |
+| 👌 Merged | The pull request was merged | No |
+| 👌 Closed without merging | The pull request was closed | No |
+| ⏹️ Canceled | The ticket was closed or its factory label was removed | No |
+
+The line is edited only when the status changes. Slack sends no notification for an edit, so the replies in the thread still tell people. A label that is removed and added back within three minutes, as a restart does, is not shown as canceled. An edit that fails is tried again three minutes later. Some roots have no status line: a person's own message that started a run from Slack, and a root that a release before 0.19.0 posted. A merged, closed or canceled root older than 90 days keeps the status it shows.
 
 #### What the emoji mean
 
