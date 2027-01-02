@@ -1592,6 +1592,19 @@ pub(crate) enum FactoryAction {
         /// valid /proc/mounts), k3d if installed, and kind otherwise.
         #[arg(long, value_enum)]
         cluster_provider: Option<curie::factory_quickstart::ClusterProvider>,
+        /// Run the Software Factory against the local Docker Compose stack
+        /// (`curie local up`) instead of a Kubernetes cluster (single-user
+        /// local dev and trials, ADR 0314).
+        #[arg(long, conflicts_with_all = ["context", "cluster_provider", "chart", "candidate"])]
+        local: bool,
+        /// With --local, also start the local observability profile
+        /// (ClickHouse, Langfuse, and OTel Collector).
+        #[arg(long, requires = "local")]
+        observability: bool,
+        /// With --local, pass --build to `curie local up` to build local :dev
+        /// images from a source checkout.
+        #[arg(long, requires = "local")]
+        build: bool,
         /// Model id installed by cluster up. Defaults to Claude Sonnet for
         /// Anthropic credentials, or GLM Flash for OpenRouter credentials.
         #[arg(long)]

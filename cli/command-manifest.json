@@ -11769,6 +11769,42 @@
             },
             {
               "global": false,
+              "help": "Run the Software Factory against the local Docker Compose stack (`curie local up`) instead of a Kubernetes cluster (single-user local dev and trials, ADR 0314)",
+              "id": "local",
+              "long": "local",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "With --local, also start the local observability profile (ClickHouse, Langfuse, and OTel Collector)",
+              "id": "observability",
+              "long": "observability",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
+              "help": "With --local, pass --build to `curie local up` to build local :dev images from a source checkout",
+              "id": "build",
+              "long": "build",
+              "positional": false,
+              "possible_values": [
+                "true",
+                "false"
+              ],
+              "required": false
+            },
+            {
+              "global": false,
               "help": "Model id installed by cluster up. Defaults to Claude Sonnet for Anthropic credentials, or GLM Flash for OpenRouter credentials",
               "id": "model",
               "long": "model",

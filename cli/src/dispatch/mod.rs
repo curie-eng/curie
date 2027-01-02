@@ -712,6 +712,9 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                 org,
                 kind_name,
                 cluster_provider,
+                local,
+                observability,
+                build,
                 model,
                 execution_deadline,
                 budget,
@@ -748,6 +751,9 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                     tracker_token_file,
                 };
                 // Refuse an unusable forge selection before the chart fetch.
+                if local {
+                    curie::factory_quickstart::local::validate_local_forge(&forge)?;
+                }
                 curie::factory_quickstart::select_forge(&forge)?;
                 curie::factory_quickstart::check_candidate_forge(&forge, candidate.as_deref())?;
                 let candidate = match candidate {
@@ -757,14 +763,18 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                     None => None,
                 };
                 let chart_explicit = chart.is_some();
-                let resolved = artifacts::resolve_chart(
-                    chart.as_deref(),
-                    artifacts::Channel::current(),
-                    artifacts::version(),
-                    artifacts::cache_root,
-                    std::path::Path::new("charts/curie").is_dir(),
-                )?;
-                let chart = materialize_artifact(resolved, dry_run, "chart").await?;
+                let chart = if local {
+                    String::new()
+                } else {
+                    let resolved = artifacts::resolve_chart(
+                        chart.as_deref(),
+                        artifacts::Channel::current(),
+                        artifacts::version(),
+                        artifacts::cache_root,
+                        std::path::Path::new("charts/curie").is_dir(),
+                    )?;
+                    materialize_artifact(resolved, dry_run, "chart").await?
+                };
                 let (hint_namespace, hint_release) = (namespace.clone(), release.clone());
                 let output = curie::factory_quickstart::quickstart(
                     curie::factory_quickstart::QuickstartOpts {
@@ -777,6 +787,9 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                         org,
                         kind_name,
                         cluster_provider,
+                        local,
+                        observability,
+                        build,
                         model,
                         execution_deadline_seconds: execution_deadline,
                         budget_usd: budget,

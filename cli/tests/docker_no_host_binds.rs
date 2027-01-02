@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use curie::docker::{model_probe_args, ollama_run_args, CheckSpec, StartSpec};
+use curie::factory_quickstart::local::pem_seed_run_args;
 use proc_macro2::{TokenStream, TokenTree};
 use syn::visit::Visit;
 
@@ -128,6 +129,15 @@ fn model_sidecar_and_cache_probe_argv_have_no_client_host_binds() {
             "client bind in {args:?}"
         );
     }
+}
+
+#[test]
+fn factory_quickstart_local_pem_seed_argv_has_no_client_host_bind() {
+    let args = pem_seed_run_args();
+    assert!(
+        client_host_binds(&args).is_empty(),
+        "client bind in {args:?}"
+    );
 }
 
 #[test]
@@ -452,6 +462,10 @@ fn every_rust_mount_builder_is_reviewed_for_remote_docker() {
         ("src/docker.rs::model_probe_args".into(), 1),
         ("src/docker.rs::ollama_run_args".into(), 1),
         ("src/docker.rs::seed_volume".into(), 1),
+        (
+            "src/factory_quickstart/local.rs::pem_seed_run_args".into(),
+            1,
+        ),
         ("src/local.rs::down_command".into(), 1),
     ]);
     assert_eq!(
