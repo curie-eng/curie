@@ -70,6 +70,12 @@ class ToolProbe(_Model):
 
     name: NonBlank
     command: Command
+    # #6236 decision 5: operator-owned publication authorization for the probe
+    # ID, never its command, arguments, output, bounded reason, image or
+    # platform details. Omitted is false; validated as a boolean only. A false
+    # value is carried by omission, so a later change to false is what every
+    # reader of the current definition sees.
+    public_safe: Annotated[StrictBool, Field(exclude_if=lambda value: not value)] = False
 
 
 class RunnerConfig(_Model):

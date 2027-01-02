@@ -59,7 +59,8 @@
           "minItems": 1,
           "items": [{"type": "string", "pattern": "\\S"}],
           "additionalItems": {"type": "string"}
-        }
+        },
+        "publicSafe": {"type": "boolean"}
       }
     },
     "repositoryRunner": {

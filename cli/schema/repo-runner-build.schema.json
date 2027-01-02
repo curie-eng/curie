@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://schemas.curietech.ai/cli/repo-runner-build/v1.json",
+  "$id": "https://schemas.curietech.ai/cli/repo-runner-build/v1.1.json",
   "title": "curie build --repo-runner --json",
   "description": "The `curie build --repo-runner` receipt (ADR 0216): the pushed repository runner image as the Helm values `runner` block of `factory.bindings[].repos[].runner`, ready to paste, plus the platform runner it was built on, the catalog version and the path of the tool manifest inside the image.",
   "type": "object",
@@ -75,6 +75,10 @@
                 "items": {
                   "type": "string"
                 }
+              },
+              "publicSafe": {
+                "type": "boolean",
+                "description": "Operator-owned publication authorization for this probe ID (#6236 decision 5), never its command or output. Omitted when false."
               }
             },
             "required": [

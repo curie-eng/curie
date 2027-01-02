@@ -95,6 +95,11 @@ def test_chart_runner_tools_match_the_catalog_contract() -> None:
         {"probes": [{"name": "check", "command": []}]},
         {"probes": [{"name": "check", "command": [" \t"]}]},
         {"probes": [{"name": "check", "command": ["x"]}] * 2},
+        # #6236 decision 5: the publication flag validates as a boolean only.
+        {"probes": [{"name": "check", "command": ["check"], "public_safe": "true"}]},
+        {"probes": [{"name": "check", "command": ["check"], "public_safe": "yes"}]},
+        {"probes": [{"name": "check", "command": ["check"], "public_safe": 1}]},
+        {"probes": [{"name": "check", "command": ["check"], "public_safe": None}]},
     ],
 )
 def test_invalid_runner_refused_through_settings(
@@ -124,6 +129,26 @@ def test_registry_port_and_optional_tag_accept_digest_pins(tag: str) -> None:
     image = "registry.example.com:5000/acme/runner" + tag + "@" + INDEX
     runner = _runner(image=image, probes=[{"name": "check", "command": ["check", "", "-v"]}])
     assert RunnerConfig.model_validate(runner).model_dump(mode="json") == runner
+
+
+@pytest.mark.parametrize("public_safe", [True, False])
+def test_public_safe_flag_loads_and_defaults_false(public_safe: bool) -> None:
+    """#6236 decision 5: an explicit true survives validated operator
+    configuration; an omitted value is false; false stays out of the dump."""
+
+    probe = {"name": "check", "command": ["check"], "public_safe": public_safe}
+    runner = RunnerConfig.model_validate(_runner(probes=[probe]))
+    assert runner.probes[0].public_safe is public_safe
+
+    omitted = RunnerConfig.model_validate(
+        _runner(probes=[{"name": "check", "command": ["check"]}])
+    )
+    assert omitted.probes[0].public_safe is False
+    # A false value is carried by omission, so an operator flipping the flag
+    # back to false leaves no public_safe in the serialized definition.
+    assert omitted.model_dump(mode="json") == _runner(
+        probes=[{"name": "check", "command": ["check"]}]
+    )
 
 
 @pytest.mark.parametrize(
