@@ -133,6 +133,9 @@ prepare feedback, or use the companion [PR review skill](guides/factory-pr-revie
 Approved feedback can request another factory revision through the configured
 intake. A local review alone does not start implementation.
 
+See [repository coding standards](guides/factory-coding-standards.md) for the
+files a run reads and how it handles conflicting instructions.
+
 <a id="install-software-factory-skills"></a>
 
 ## Install preparation skills

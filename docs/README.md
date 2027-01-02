@@ -26,6 +26,8 @@ command is `curie factory quickstart`.
   issue selection through review, CI, and outcome.
 - [User guide](guides/factory-user-guide.md): prepare an issue, follow work,
   answer questions, and review the resulting change.
+- [Repository coding standards](guides/factory-coding-standards.md) explains how
+  a run reads your coding instructions and which rules take precedence.
 - [Review and revision](guides/factory-pr-review.md): inspect a change and
   send feedback.
 - [Eval-informed improvement](guides/eval-informed-improvement.md): compare
