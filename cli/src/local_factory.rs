@@ -19,12 +19,16 @@ use serde_json::{json, Value};
 
 use crate::exit::CliError;
 use crate::local_stack_keys::{probe_volume, VolumeProbe};
+use crate::ops::{plain, run_capture, OpsCommand};
 
 /// The compose variable with the forge config. A shell that sets it configures
 /// the factory itself, so nothing saved applies.
 pub const FORGES_ENV: &str = "CURIE_FORGES";
 const DELIVERY_BUDGET_ENV: &str = "CURIE_DELIVERY_BUDGET_S";
 const RUNNER_TIMEOUT_ENV: &str = "CURIE_RUNNER_TOTAL_TIMEOUT_S";
+const HOOK_LEASE_ENV: &str = "CURIE_HOOK_CLAIM_LEASE_S";
+/// The longest run the API and the worker accept.
+const MAX_RUN_SECONDS: f64 = 43_200.0;
 /// The API refuses the development default. Polling takes no signed delivery.
 const POLL_WEBHOOK_SECRET: &str = "local-poll-unused-secret";
 const POLL_INTERVAL_S: u64 = 15;
@@ -86,13 +90,15 @@ impl FactorySettings {
         let bindings: Vec<Value> = repos
             .iter()
             .map(|repo| {
-                let alias = repo.path.replace('/', "-");
+                // Two paths can read the same without their slash, and the API
+                // takes short lowercase names only. The id has neither problem.
+                let name = format!("github-{}", repo.project_id);
                 json!({
-                    "name": alias,
+                    "name": name,
                     "tracker": "github",
                     "tracker_scope_id": repo.project_id,
                     "repos": [{
-                        "alias": alias,
+                        "alias": name,
                         "code_host": "github",
                         "project_id": repo.project_id,
                         "path": repo.path,
@@ -153,8 +159,9 @@ impl FactorySettings {
             .collect()
     }
 
-    /// The compose environment that runs the factory on these settings.
-    fn compose_env(&self, shell_sets: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    /// The compose environment that runs the factory on these settings, next to
+    /// what `shell` sets.
+    fn compose_env(&self, shell: impl Fn(&str) -> Option<String>) -> Result<Vec<(String, String)>> {
         let paths: Vec<String> = self.repos().into_iter().map(|repo| repo.path).collect();
         let mut env = vec![
             ("FACTORY_ENABLED", "true".to_string()),
@@ -167,17 +174,92 @@ impl FactorySettings {
             ("GITHUB_APP_PRIVATE_KEY_FILE", KEY_CONTAINER_PATH.into()),
             (FORGES_ENV, self.forges.to_string()),
         ];
-        // The worker refuses a request timeout above the whole run's budget, so
-        // the two are set together or left to the shell together.
-        if !shell_sets(DELIVERY_BUDGET_ENV) && !shell_sets(RUNNER_TIMEOUT_ENV) {
-            let seconds = self.run_ceiling_seconds.to_string();
-            env.push((DELIVERY_BUDGET_ENV, seconds.clone()));
-            env.push((RUNNER_TIMEOUT_ENV, seconds));
-        }
-        env.into_iter()
+        let limits = RunLimits::resolve(self.run_ceiling_seconds, shell)?;
+        env.push((DELIVERY_BUDGET_ENV, limits.budget.to_string()));
+        env.push((RUNNER_TIMEOUT_ENV, limits.request.to_string()));
+        Ok(env
+            .into_iter()
             .map(|(name, value)| (name.to_string(), value))
-            .collect()
+            .collect())
     }
+}
+
+/// The two limits the worker puts on every run, in seconds.
+#[derive(Debug, PartialEq)]
+struct RunLimits {
+    /// The whole run.
+    budget: f64,
+    /// One request to the runner, which a factory run is.
+    request: f64,
+}
+
+impl RunLimits {
+    /// The factory's `ceiling`, unless the shell sets a limit itself. A limit it
+    /// leaves out follows the one it sets. What the API or the worker would
+    /// refuse at boot is refused here, while the stack still runs.
+    fn resolve(ceiling: u32, shell: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let set = |name: &str| -> Result<Option<f64>> {
+            let Some(raw) = shell(name) else {
+                return Ok(None);
+            };
+            match raw.trim().parse::<f64>() {
+                Ok(seconds) if seconds > 0.0 && seconds.is_finite() => Ok(Some(seconds)),
+                _ => Err(refuse_limit(
+                    format!("{name} is {raw:?} in this shell, which is not a number of seconds"),
+                    format!("Unset {name}"),
+                )),
+            }
+        };
+        let ceiling = f64::from(ceiling);
+        let (own_budget, own_request) = (set(DELIVERY_BUDGET_ENV)?, set(RUNNER_TIMEOUT_ENV)?);
+        let budget = own_budget.unwrap_or(ceiling.max(own_request.unwrap_or(0.0)));
+        let request = own_request.unwrap_or(budget);
+        if request > budget {
+            return Err(refuse_limit(
+                format!("{RUNNER_TIMEOUT_ENV} is {request} in this shell, above {DELIVERY_BUDGET_ENV}, which is {budget}"),
+                format!("Unset {RUNNER_TIMEOUT_ENV}, or raise {DELIVERY_BUDGET_ENV}"),
+            ));
+        }
+        if budget > MAX_RUN_SECONDS {
+            return Err(refuse_limit(
+                format!("a run may take at most {MAX_RUN_SECONDS} seconds, and this shell asks for {budget}"),
+                format!("Lower or unset {DELIVERY_BUDGET_ENV} and {RUNNER_TIMEOUT_ENV}"),
+            ));
+        }
+        if let Some(lease) = set(HOOK_LEASE_ENV)?.filter(|lease| *lease < budget) {
+            return Err(refuse_limit(
+                format!("{HOOK_LEASE_ENV} is {lease} in this shell, below the {budget} seconds a run on this stack may take with its Software Factory"),
+                format!("Unset {HOOK_LEASE_ENV}, or set it to {budget} or more"),
+            ));
+        }
+        Ok(Self { budget, request })
+    }
+}
+
+fn refuse_limit(problem: String, fix: String) -> anyhow::Error {
+    CliError::usage(format!("{problem}. {fix}"))
+        .with_fix(fix)
+        .into()
+}
+
+/// Refuse a shell whose run limits would stop the stack, or end a run before
+/// `deadline_seconds`, the deadline quickstart is about to report.
+pub fn check_run_limits(ceiling: u32, deadline_seconds: u32) -> Result<()> {
+    let limits = RunLimits::resolve(ceiling, shell_value)?;
+    if limits.request >= f64::from(deadline_seconds) {
+        return Ok(());
+    }
+    let name = match shell_value(RUNNER_TIMEOUT_ENV) {
+        Some(_) => RUNNER_TIMEOUT_ENV,
+        None => DELIVERY_BUDGET_ENV,
+    };
+    Err(refuse_limit(
+        format!(
+            "{name} is {} in this shell, so a run would end before its deadline of {deadline_seconds} seconds",
+            limits.request
+        ),
+        format!("Unset {name}, or pass a shorter --execution-deadline"),
+    ))
 }
 
 /// `held` with each of `new` added, or replacing the entry of the same GitHub
@@ -234,14 +316,14 @@ pub fn save_settings(project: &str, settings: Option<&FactorySettings>) -> Resul
     crate::local_stack_keys::write_private_in_dir(&path, &body)
 }
 
-fn shell_sets(name: &str) -> bool {
-    std::env::var(name).is_ok_and(|value| !value.is_empty())
+fn shell_value(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
 }
 
 /// Refuse a shell that configures the factory itself: what quickstart saves
 /// would never apply.
 pub fn refuse_shell_config() -> Result<()> {
-    if !shell_sets(FORGES_ENV) {
+    if shell_value(FORGES_ENV).is_none() {
         return Ok(());
     }
     let fix = format!("Unset {FORGES_ENV} and rerun");
@@ -252,26 +334,49 @@ pub fn refuse_shell_config() -> Result<()> {
     .into())
 }
 
+/// Whether the API can read the App key in `project`'s volume.
+async fn key_is_present(project: &str, dry_run: bool) -> Result<bool> {
+    // A mount of a missing volume would create it outside compose.
+    if probe_volume(&key_volume(project)).await == VolumeProbe::Absent {
+        return Ok(false);
+    }
+    let args = key_args(project, KeyStep::Check).into_iter().map(plain);
+    match run_capture(&OpsCommand::new("docker", args.collect())).await {
+        Ok((true, stdout, _)) => Ok(stdout.trim() == "present"),
+        // A plan is made without docker too.
+        _ if dry_run => Ok(true),
+        Ok((_, _, stderr)) => {
+            Err(CliError::failure(format!(
+                "could not check the Software Factory's GitHub App key: {}. Check that Docker is running, then rerun",
+                stderr.trim()
+            ))
+            .with_fix("check that Docker is running, then rerun")
+            .into())
+        }
+        Err(error) => Err(error.context("checking the Software Factory's GitHub App key")),
+    }
+}
+
 /// The compose environment of `project`'s saved factory, empty without one.
-/// Saved settings whose volume is gone are dropped with a warning: the key went
-/// with the volume, and the API refuses to start on a key it cannot read.
+/// Saved settings whose key is gone are dropped with a warning, because the API
+/// refuses to start on a key it cannot read.
 pub async fn saved_compose_env(project: &str, dry_run: bool) -> Result<Vec<(String, String)>> {
-    if shell_sets(FORGES_ENV) {
+    if shell_value(FORGES_ENV).is_some() {
         return Ok(Vec::new());
     }
     let Some(settings) = load_settings(project)? else {
         return Ok(Vec::new());
     };
-    if probe_volume(&key_volume(project)).await == VolumeProbe::Absent {
+    if !key_is_present(project, dry_run).await? {
         crate::ui::ui().warn(
-            "The Software Factory is off: this stack's volumes were removed, and its GitHub App key with them. Run `curie factory quickstart --local` again to set it up.",
+            "The Software Factory is off: its GitHub App key is no longer in this stack's volume. Run `curie factory quickstart --local` again to set it up.",
         );
         if !dry_run {
             save_settings(project, None)?;
         }
         return Ok(Vec::new());
     }
-    Ok(settings.compose_env(shell_sets))
+    settings.compose_env(shell_value)
 }
 
 /// The `docker volume create` arguments for the key's volume. The labels are
@@ -288,20 +393,49 @@ pub fn key_volume_args(project: &str) -> Vec<String> {
     ]
 }
 
-/// The `docker run` arguments that write the key from stdin into `project`'s
-/// volume, with no path of this machine and no key in them. The API runs as uid
-/// 1000 and is the only reader. It also owns the folder: docker gives a volume
-/// the image's owner only while the volume is still empty.
-pub fn key_seed_args(project: &str) -> Vec<String> {
-    let script = format!(
-        "set -e; umask 077; cat >/mnt/{KEY_FILE}.new; chown 1000:1000 /mnt /mnt/{KEY_FILE}.new; chmod 0400 /mnt/{KEY_FILE}.new; mv -f /mnt/{KEY_FILE}.new /mnt/{KEY_FILE}"
-    );
+/// What a helper container does with the key in the volume.
+#[derive(Debug, Clone, Copy)]
+pub enum KeyStep {
+    /// Write the key from stdin and set an earlier one aside.
+    Save,
+    /// Put the earlier key back, or remove the new one when there was none.
+    Restore,
+    /// Drop the earlier key: the new one works.
+    Accept,
+    /// Print `present` when the API's user can read a key.
+    Check,
+}
+
+/// The `docker run` arguments of `step` on `project`'s volume, with no path of
+/// this machine and no key in them. The API runs as uid 1000 and is the only
+/// reader of the key. It also owns the folder: docker gives a volume the image's
+/// owner only while the volume is still empty.
+pub fn key_args(project: &str, step: KeyStep) -> Vec<String> {
+    let key = format!("/mnt/{KEY_FILE}");
+    let script = match step {
+        KeyStep::Save => format!(
+            "set -e; umask 077; cat >{key}.new; chown 1000:1000 /mnt {key}.new; chmod 0400 {key}.new; rm -f {key}.old; if [ -e {key} ]; then cp -p {key} {key}.old; fi; mv -f {key}.new {key}"
+        ),
+        KeyStep::Restore => {
+            format!("if [ -e {key}.old ]; then mv -f {key}.old {key}; else rm -f {key}; fi")
+        }
+        KeyStep::Accept => format!("rm -f {key}.old"),
+        KeyStep::Check => {
+            format!("if [ -r {key} ] && [ -s {key} ]; then echo present; else echo missing; fi")
+        }
+    };
+    let user = match step {
+        KeyStep::Check => "1000:1000",
+        _ => "0:0",
+    };
     vec![
         "run".into(),
         "--rm".into(),
         "-i".into(),
         "--network".into(),
         "none".into(),
+        "--user".into(),
+        user.into(),
         "--mount".into(),
         format!("type=volume,src={},dst=/mnt", key_volume(project)),
         "--entrypoint".into(),
@@ -376,7 +510,7 @@ mod tests {
         assert!(compose.contains("- curie_bundles:/var/lib/curie/bundles\n"));
         let api = std::fs::read_to_string(format!("{root}apps/api/Dockerfile")).unwrap();
         assert!(api.contains("USER 1000\n"));
-        let args = key_seed_args("acme-dev").join(" ");
+        let args = key_args("acme-dev", KeyStep::Save).join(" ");
         assert!(args.contains("src=acme-dev_curie_bundles,"), "{args}");
         assert!(args.contains("chmod 0400"), "{args}");
     }
@@ -404,16 +538,40 @@ mod tests {
     }
 
     #[test]
-    fn a_shell_that_sets_a_run_limit_keeps_both() {
-        let names = |env: Vec<(String, String)>| -> Vec<String> {
-            env.into_iter().map(|(name, _)| name).collect()
+    fn a_limit_the_shell_leaves_out_follows_the_one_it_sets() {
+        let limits = |vars: &[(&str, &str)]| {
+            RunLimits::resolve(10_800, |name| {
+                vars.iter()
+                    .find(|(known, _)| *known == name)
+                    .map(|(_, value)| value.to_string())
+            })
+            .map(|limits| (limits.budget, limits.request))
+            .ok()
         };
-        let all = names(sample_settings().compose_env(|_| false));
-        assert!(all.contains(&DELIVERY_BUDGET_ENV.to_string()));
-        assert!(all.contains(&RUNNER_TIMEOUT_ENV.to_string()));
-        let shell = names(sample_settings().compose_env(|name| name == DELIVERY_BUDGET_ENV));
-        assert!(!shell.contains(&DELIVERY_BUDGET_ENV.to_string()));
-        assert!(!shell.contains(&RUNNER_TIMEOUT_ENV.to_string()));
+        let (budget, request, lease) = (DELIVERY_BUDGET_ENV, RUNNER_TIMEOUT_ENV, HOOK_LEASE_ENV);
+        assert_eq!(limits(&[]), Some((10_800.0, 10_800.0)));
+        assert_eq!(limits(&[(budget, "7200")]), Some((7200.0, 7200.0)));
+        assert_eq!(limits(&[(request, "900")]), Some((10_800.0, 900.0)));
+        assert_eq!(limits(&[(request, "12000")]), Some((12_000.0, 12_000.0)));
+        assert_eq!(limits(&[(budget, "600"), (request, "900")]), None);
+        assert_eq!(limits(&[(budget, "50000")]), None);
+        assert_eq!(limits(&[(budget, "soon")]), None);
+        assert_eq!(limits(&[(lease, "900")]), None);
+        assert_eq!(
+            limits(&[(lease, "900"), (budget, "600")]),
+            Some((600.0, 600.0))
+        );
+    }
+
+    #[test]
+    fn settings_saved_with_the_earlier_binding_names_still_load() {
+        let mut old = sample_settings();
+        old.forges["bindings"][0]["name"] = json!("acme-corp-one");
+        old.forges["bindings"][0]["repos"][0]["alias"] = json!("acme-corp-one");
+        assert_eq!(old.repos(), sample_settings().repos());
+        let env = old.compose_env(|_| None).unwrap();
+        let forges = env.iter().find(|(name, _)| name == FORGES_ENV).unwrap();
+        assert!(forges.1.contains("acme-corp-one"), "{}", forges.1);
     }
 
     #[test]

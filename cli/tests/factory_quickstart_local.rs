@@ -32,6 +32,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
@@ -277,10 +278,11 @@ fn local_rejects_non_github_forge_non_numeric_app_id_and_bad_pem() {
     assert!(String::from_utf8_lossy(&bad_pem_out.stderr).contains("valid PEM"));
 }
 
-/// Volumes are lines of `$STATE/volumes`. Every compose child appends one JSON
-/// line of the variables under test to `$STATE/compose`.
+/// Volumes are lines of `$STATE/volumes`, and the content of the one under test
+/// is `$STATE/volume`, where the real helper scripts run. Every compose child
+/// appends one JSON line of the variables under test to `$STATE/compose`.
 const DOCKER: &str = r#"#!/usr/bin/env python3
-import json, os, sys
+import json, os, shutil, subprocess, sys
 state, args = os.environ["STATE"], sys.argv[1:]
 volumes = os.path.join(state, "volumes")
 def known():
@@ -291,9 +293,14 @@ if args[:2] == ["volume", "inspect"]:
     sys.exit("Error: no such volume: " + args[2])
 if args[:2] == ["volume", "create"]:
     open(volumes, "a").write(args[-1] + "\n")
+elif args[0] == "run" and "cat >" in args[-1] and os.environ.get("KEY_WRITE_FAILS"):
+    sys.exit("no space left on device")
 elif args[0] == "run":
-    open(os.path.join(state, "seed-args"), "w").write(json.dumps(args))
-    open(os.path.join(state, "key"), "w").write(sys.stdin.read())
+    os.makedirs(os.path.join(state, "volume"), exist_ok=True)
+    script = args[-1].replace("/mnt", os.path.join(state, "volume")).replace("chown 1000:1000", "true")
+    sys.exit(subprocess.run(["/bin/sh", "-c", script]).returncode)
+elif args[0] == "compose" and "config" in args:
+    print(open(os.path.join(state, "config.json")).read())
 elif args[0] == "compose":
     names = ["FACTORY_ENABLED", "CURIE_FORGES", "GITHUB_REPO_ALLOWLIST", "GITHUB_APP_PRIVATE_KEY",
              "GITHUB_APP_PRIVATE_KEY_FILE", "CURIE_DELIVERY_BUDGET_S", "CURIE_RUNNER_TOTAL_TIMEOUT_S"]
@@ -301,7 +308,9 @@ elif args[0] == "compose":
     open(os.path.join(state, "compose"), "a").write(json.dumps(line) + "\n")
     if "down" in args and "-v" in args and os.path.exists(volumes):
         os.remove(volumes)
+        shutil.rmtree(os.path.join(state, "volume"))
 "#;
+const KEY: &str = "volume/.curie-factory-github-app.pem";
 
 /// The agents the fake platform holds, by name, each with its budget.
 type Agents = Arc<Mutex<BTreeMap<String, Value>>>;
@@ -376,11 +385,12 @@ fn platform(request: &Request, agents: &Agents) -> Response {
 
 fn github(request: &Request) -> Response {
     let path = request.path.split('?').next().unwrap();
-    let id = match path.split('/').nth(3) {
-        Some("one") => 1,
-        Some("two") => 2,
-        _ => 0,
-    };
+    let id: u32 = path
+        .split('/')
+        .skip(2)
+        .take(2)
+        .flat_map(str::bytes)
+        .fold(7, |id, byte| id.wrapping_mul(31).wrapping_add(byte.into()));
     match (request.method.as_str(), path) {
         ("GET", "/app") => Response::json(200, r#"{"id":123456,"slug":"acme-factory"}"#),
         ("POST", "/app/installations/42/access_tokens") => {
@@ -395,9 +405,12 @@ fn github(request: &Request) -> Response {
     }
 }
 
+/// An isolated stack, project `acme-dev`, whose API is the fake platform.
 struct Stack {
     dir: tempfile::TempDir,
     agents: Agents,
+    /// How many requests the API answers with 503 first, like a stopped stack.
+    down: Arc<AtomicUsize>,
     github: MockServer,
     platform: MockServer,
 }
@@ -414,19 +427,71 @@ impl Stack {
             r#"{"name":"dark-factory","version":"0.1.0"}"#,
         )
         .unwrap();
+        fs::write(dir.path().join("override.yaml"), "services: {}\n").unwrap();
+        let agents = Agents::default();
+        let held = agents.clone();
+        let down = Arc::new(AtomicUsize::new(0));
+        let waiting = down.clone();
+        // The key `local up` makes for the stack on its first start.
+        let keys = dir.path().join("config/local/acme-dev.json");
+        let platform = serve(move |request| {
+            let stored = fs::read_to_string(&keys).unwrap_or_default();
+            let stored: Value = serde_json::from_str(&stored).unwrap_or_default();
+            if stored["api_key"].as_str() != request.header("x-api-key") {
+                return Response::json(401, r#"{"detail":"missing or invalid API key"}"#);
+            }
+            let take = |left: usize| left.checked_sub(1);
+            if waiting
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
+                .is_ok()
+            {
+                return Response::json(503, "{}");
+            }
+            platform(request, &held)
+        });
+        let gateway = "http://localhost:18081";
+        let config = json!({
+            "services": {
+                "curie-worker": {"environment": {
+                    "DATABASE_URL": "postgresql://127.0.0.1:35432/postgres",
+                    "VALKEY_HOST": "127.0.0.1", "VALKEY_PORT": "36379",
+                    "S3_ENDPOINT_URL": "http://127.0.0.1:39000",
+                    "CURIE_API_URL": platform.base_url,
+                    "CURIE_DOCKER_NETWORK": "acme-dev_runner",
+                    "CURIE_CHANNEL_GATEWAY_URL": gateway,
+                }},
+                "curie-api": {"environment": {"CURIE_CHANNEL_GATEWAY_URL": gateway}},
+                "curie-channel-gateway": {"environment": {
+                    "CURIE_CHANNEL_GATEWAY_PORT": "18081",
+                    "SLACK_API_BASE_URL": "http://localhost:18155/api/",
+                }},
+            },
+            "networks": {"curie_runner": {"name": "acme-dev_runner"}},
+        });
+        fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        let stack = Self {
+            agents,
+            down,
+            github: serve(github),
+            platform,
+            dir,
+        };
+        stack.new_key();
+        stack
+    }
+
+    /// Put a fresh App key where `quickstart` reads it, and return it.
+    fn new_key(&self) -> String {
         let key = Command::new("openssl")
             .args(["genrsa", "2048"])
             .output()
             .unwrap();
-        fs::write(dir.path().join("app.pem"), key.stdout).unwrap();
-        let agents = Agents::default();
-        let held = agents.clone();
-        Self {
-            agents,
-            github: serve(github),
-            platform: serve(move |request| platform(request, &held)),
-            dir,
-        }
+        fs::write(self.dir.path().join("app.pem"), &key.stdout).unwrap();
+        String::from_utf8(key.stdout).unwrap()
+    }
+
+    fn read(&self, name: &str) -> String {
+        fs::read_to_string(self.dir.path().join(name)).unwrap_or_default()
     }
 
     fn curie(&self, args: &[&str]) -> Command {
@@ -443,12 +508,26 @@ impl Stack {
             .env("CURIE_CONFIG_DIR", self.dir.path().join("config"))
             .env("CURIE_GITHUB_API_URL", &self.github.base_url)
             .env("CURIE_API_URL", &self.platform.base_url)
-            .env("CURIE_API_KEY", "fixture-key")
             .env("CURIE_CREDENTIALS", "sk-ant-fixture");
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../compose.dev.yaml");
+        cmd.env("COMPOSE_PROJECT_NAME", "acme-dev")
+            .env(
+                "COMPOSE_FILE",
+                format!("{root}:{}", self.dir.path().join("override.yaml").display()),
+            )
+            .env("VALKEY_HOST", "127.0.0.1")
+            .env("VALKEY_PORT", "36379")
+            .env("S3_ENDPOINT_URL", "http://127.0.0.1:39000")
+            .env("CURIE_DOCKER_NETWORK", "acme-dev_runner")
+            .env("CURIE_LOCAL_STUB_PORT", "18155")
+            .env("CURIE_LOCAL_GATEWAY_PORT", "18081")
+            .env("CURIE_LOCAL_POSTGRES_HOST", "127.0.0.1")
+            .env("CURIE_LOCAL_POSTGRES_PORT", "35432")
+            .env("CURIE_LOCAL_IMAGE_TAG", "acme-dev");
         for name in [
-            "COMPOSE_FILE",
-            "COMPOSE_PROJECT_NAME",
+            "CURIE_API_KEY",
             "CURIE_FORGES",
+            "CURIE_HOOK_CLAIM_LEASE_S",
             "CURIE_OBJECT_STORE",
             "CURIE_MODEL",
             "CURIE_DELIVERY_BUDGET_S",
@@ -460,17 +539,25 @@ impl Stack {
         cmd
     }
 
-    fn quickstart(&self, repo: &str, app_id: &str, extra: &[&str]) -> Output {
-        let key = self.dir.path().join("app.pem");
-        let bundle = self.dir.path().join("bundle");
-        self.curie(&["--json", "factory", "quickstart", "--local", "--repo", repo])
-            .args(["--app-id", app_id, "--private-key-file"])
-            .arg(key)
+    fn quickstart_command(&self, repo: &str, app_id: &str, extra: &[&str]) -> Command {
+        let mut cmd = self.curie(&["--json", "factory", "quickstart", "--local", "--repo", repo]);
+        cmd.args(["--app-id", app_id, "--private-key-file"])
+            .arg(self.dir.path().join("app.pem"))
             .arg("--plugin-dir")
-            .arg(bundle)
-            .args(extra)
+            .arg(self.dir.path().join("bundle"))
+            .args(extra);
+        cmd
+    }
+
+    fn quickstart(&self, repo: &str, app_id: &str, extra: &[&str]) -> Output {
+        self.quickstart_command(repo, app_id, extra)
             .output()
             .unwrap()
+    }
+
+    /// The saved settings and the key: what an error must leave as it was.
+    fn kept(&self) -> [String; 2] {
+        [self.read(SETTINGS), self.read(KEY)]
     }
 
     fn ready(&self, repo: &str, extra: &[&str]) -> Value {
@@ -493,6 +580,8 @@ impl Stack {
             .collect()
     }
 }
+
+const SETTINGS: &str = "config/local/acme-dev.factory.json";
 
 fn text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
@@ -562,15 +651,13 @@ fn local_second_repository_joins_the_first_and_another_app_is_refused() {
     let forges: Value = serde_json::from_str(env["CURIE_FORGES"].as_str().unwrap()).unwrap();
     assert_eq!(forges["bindings"].as_array().unwrap().len(), 2);
 
-    fs::write(stack.dir.path().join("key"), "untouched").unwrap();
+    let kept = stack.kept();
+    stack.new_key();
     let refused = stack.quickstart("acme-corp/two", "999", &[]);
     assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
     assert!(text(&refused).contains("123456"), "{}", text(&refused));
     assert!(stack.composed().is_empty(), "the stack was restarted");
-    assert_eq!(
-        fs::read_to_string(stack.dir.path().join("key")).unwrap(),
-        "untouched"
-    );
+    assert_eq!(stack.kept(), kept);
 }
 
 #[test]
@@ -584,11 +671,7 @@ fn local_factory_survives_every_restart_and_a_wipe_removes_it() {
     assert_eq!(plain_up(&stack)["FACTORY_ENABLED"], "");
 
     stack.ready("acme-corp/one", &[]);
-    let pem = fs::read_to_string(stack.dir.path().join("app.pem")).unwrap();
-    assert_eq!(
-        fs::read_to_string(stack.dir.path().join("key")).unwrap(),
-        pem
-    );
+    assert_eq!(stack.read(KEY), stack.read("app.pem"));
     let first = stack.composed().pop().unwrap()["env"].clone();
     assert_eq!(first["FACTORY_ENABLED"], "true");
     assert_eq!(first["GITHUB_APP_PRIVATE_KEY"], "", "the key is in a file");
@@ -613,8 +696,7 @@ fn local_factory_survives_every_restart_and_a_wipe_removes_it() {
         }
     }
     // The saved file names the key's path and never holds the key.
-    let saved = stack.dir.path().join("config/local/curie.factory.json");
-    let body = fs::read_to_string(&saved).unwrap();
+    let body = stack.read(SETTINGS);
     assert!(!body.contains("PRIVATE KEY"), "{body}");
 
     let output = stack
@@ -622,24 +704,186 @@ fn local_factory_survives_every_restart_and_a_wipe_removes_it() {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", text(&output));
-    assert!(!saved.exists());
+    assert_eq!(stack.kept(), ["", ""]);
     assert_eq!(plain_up(&stack)["FACTORY_ENABLED"], "");
 }
 
 #[test]
-fn local_settings_whose_volume_is_gone_are_dropped_with_a_warning() {
+fn local_settings_without_their_key_are_dropped_with_a_warning() {
+    // The volume is gone, or it was made again without the key.
+    for lost in ["volumes", KEY] {
+        let stack = Stack::new();
+        stack.ready("acme-corp/one", &[]);
+        stack.composed();
+        fs::remove_file(stack.dir.path().join(lost)).unwrap();
+        let output = stack.curie(&["local", "up", "--minimal"]).output().unwrap();
+        let shown = text(&output);
+        assert!(output.status.success(), "{lost}: {shown}");
+        assert!(
+            shown.contains("factory quickstart --local"),
+            "{lost}: {shown}"
+        );
+        assert_eq!(stack.composed()[0]["env"]["FACTORY_ENABLED"], "", "{lost}");
+        assert_eq!(stack.read(SETTINGS), "", "{lost}");
+    }
+}
+
+#[test]
+fn local_refuses_an_api_that_is_not_the_local_stack() {
+    let stack = Stack::new();
+    let output = stack
+        .quickstart_command("acme-corp/one", "123456", &[])
+        .env_remove("COMPOSE_PROJECT_NAME")
+        .env_remove("COMPOSE_FILE")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(text(&output).contains("CURIE_API_URL"), "{}", text(&output));
+    assert!(stack.platform.recorded().is_empty());
+    assert!(stack.github.recorded().is_empty());
+    assert_eq!(stack.read(KEY), "");
+}
+
+#[test]
+fn local_run_limits_of_the_shell_are_completed_or_refused_before_any_change() {
+    let stack = Stack::new();
+    let run = |vars: &[(&str, &str)]| {
+        stack
+            .quickstart_command("acme-corp/one", "123456", &[])
+            .envs(vars.iter().copied())
+            .output()
+            .unwrap()
+    };
+    const BUDGET: &str = "CURIE_DELIVERY_BUDGET_S";
+    const REQUEST: &str = "CURIE_RUNNER_TOTAL_TIMEOUT_S";
+    const LEASE: &str = "CURIE_HOOK_CLAIM_LEASE_S";
+    for (vars, named) in [
+        (&[(BUDGET, "900")][..], BUDGET),
+        (&[(REQUEST, "900")], REQUEST),
+        (&[(BUDGET, "11000"), (REQUEST, "12000")], REQUEST),
+        (&[(LEASE, "900")], LEASE),
+    ] {
+        let output = run(vars);
+        assert_eq!(output.status.code(), Some(2), "{vars:?} {}", text(&output));
+        assert!(text(&output).contains(named), "{vars:?} {}", text(&output));
+        assert_eq!(stack.kept(), ["", ""], "{vars:?}");
+        assert!(stack.composed().is_empty(), "{vars:?}");
+        assert!(stack.github.recorded().is_empty(), "{vars:?}");
+    }
+    for (vars, seconds) in [
+        (&[(BUDGET, "11000")][..], "11000"),
+        (&[(REQUEST, "12000")], "12000"),
+    ] {
+        let output = run(vars);
+        assert!(output.status.success(), "{vars:?} {}", text(&output));
+        let env = stack.composed().pop().unwrap()["env"].clone();
+        assert_eq!(env[BUDGET], seconds, "{vars:?}");
+        assert_eq!(env[REQUEST], seconds, "{vars:?}");
+    }
+    // A later start says the same instead of stopping the API.
+    let output = stack
+        .curie(&["local", "up", "--minimal"])
+        .env(LEASE, "900")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{}", text(&output));
+    assert!(text(&output).contains(LEASE), "{}", text(&output));
+    assert!(stack.composed().is_empty());
+}
+
+#[test]
+fn local_bindings_of_similar_repository_names_stay_apart() {
+    let stack = Stack::new();
+    stack.ready("acme-tools/widgets", &[]);
+    stack.ready("Acme/tools-widgets", &["--agent", "second"]);
+    let env = stack.composed().pop().unwrap()["env"].clone();
+    let forges: Value = serde_json::from_str(env["CURIE_FORGES"].as_str().unwrap()).unwrap();
+    let names: Vec<&str> = forges["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|binding| binding["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert_ne!(names[0], names[1]);
+    // The API takes lowercase names only.
+    assert!(names.iter().all(|name| name.to_lowercase() == *name));
+}
+
+/// An error in any step leaves the factory that works as it was.
+#[test]
+fn local_errors_put_the_working_factory_back() {
     let stack = Stack::new();
     stack.ready("acme-corp/one", &[]);
-    stack.composed();
-    fs::remove_file(stack.dir.path().join("volumes")).unwrap();
-    let output = stack.curie(&["local", "up", "--minimal"]).output().unwrap();
-    assert!(output.status.success(), "{}", text(&output));
+    let kept = stack.kept();
+    let first = stack.composed().pop().unwrap()["env"].clone();
+    stack.new_key();
+    let both = "acme-corp/one,acme-corp/two";
+
+    // The API is up: a conflict is found before anything changes.
+    let refused = stack.quickstart(both, "123456", &["--agent", "second"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert_eq!(stack.kept(), kept);
+    assert!(stack.composed().is_empty(), "the stack was restarted");
+
+    // The API was down: the conflict is found after the start.
+    stack.down.store(1, Ordering::SeqCst);
+    let refused = stack.quickstart(both, "123456", &["--agent", "second"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
     assert!(
-        text(&output).contains("factory quickstart --local"),
+        text(&refused).contains("dark-factory"),
         "{}",
-        text(&output)
+        text(&refused)
     );
-    assert_eq!(stack.composed()[0]["env"]["FACTORY_ENABLED"], "");
+    assert_eq!(stack.kept(), kept);
+    assert_eq!(stack.composed().pop().unwrap()["env"], first);
+
+    // The new key cannot be written.
+    let failed = stack
+        .quickstart_command("acme-corp/two", "123456", &["--agent", "second"])
+        .env("KEY_WRITE_FAILS", "1")
+        .output()
+        .unwrap();
+    assert!(text(&failed).contains("no space left"), "{}", text(&failed));
+    assert_eq!(stack.kept(), kept);
+    assert!(stack.composed().is_empty(), "the stack was restarted");
+
+    // A bundle the deploy refuses.
+    let plugin = stack.dir.path().join("bundle/.claude-plugin/plugin.json");
+    fs::write(&plugin, "not json").unwrap();
+    let failed = stack.quickstart("acme-corp/two", "123456", &["--agent", "second"]);
+    assert!(!failed.status.success(), "{}", text(&failed));
+    assert_eq!(stack.kept(), kept);
+    assert_eq!(stack.composed().pop().unwrap()["env"], first);
+}
+
+#[test]
+fn local_first_setup_that_fails_leaves_no_factory() {
+    let stack = Stack::new();
+    let plugin = stack.dir.path().join("bundle/.claude-plugin/plugin.json");
+    fs::write(&plugin, "not json").unwrap();
+    let failed = stack.quickstart("acme-corp/one", "123456", &[]);
+    assert!(!failed.status.success(), "{}", text(&failed));
+    assert_eq!(stack.kept(), ["", ""]);
+    assert_eq!(
+        stack.composed().pop().unwrap()["env"]["FACTORY_ENABLED"],
+        ""
+    );
+}
+
+#[test]
+fn local_limits_no_agent_can_have_are_refused_before_any_change() {
+    let stack = Stack::new();
+    for extra in [
+        ["--execution-deadline", "50000"],
+        ["--budget", "0"],
+        ["--output-tokens", "0"],
+    ] {
+        let output = stack.quickstart("acme-corp/one", "123456", &extra);
+        assert_eq!(output.status.code(), Some(2), "{extra:?} {}", text(&output));
+        assert!(text(&output).contains(extra[0]), "{}", text(&output));
+        assert!(stack.composed().is_empty(), "{extra:?}");
+    }
 }
 
 #[test]

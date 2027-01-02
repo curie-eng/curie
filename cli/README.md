@@ -52,7 +52,9 @@ in `<config dir>/local/<project>.factory.json` (default `~/.config/curie`, mode
 keep the factory on with no flag. The App key itself stays in the project's
 `curie_bundles` volume, where only the API's user can read it. Another run adds its
 repositories and its agent to the same factory; one stack serves one GitHub App, and
-another `--app-id` is refused. `curie local down --wipe` removes the settings and the
+another `--app-id` is refused. An error puts the earlier settings and key back, so a
+factory that works keeps working. `CURIE_API_URL` must name the local stack or be
+unset. `curie local down --wipe` removes the settings and the
 key.
 
 Choose `codex`, `claude-code`, `copilot`, `gemini` (Gemini CLI), or `cursor`.

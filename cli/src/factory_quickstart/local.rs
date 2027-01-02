@@ -29,7 +29,7 @@ use super::{
     QuickstartOutput, TrackerKind, DEFAULT_DEADLINE_SECONDS, POLL_INTAKE,
 };
 use crate::exit::CliError;
-use crate::local_factory::{self, FactoryRepo, FactorySettings};
+use crate::local_factory::{self, FactoryRepo, FactorySettings, KeyStep};
 use crate::ui::DryRunPlan;
 
 const LOCAL_CONTEXT: &str = "local";
@@ -110,6 +110,31 @@ fn validate_local_opts(opts: &QuickstartOpts) -> Result<()> {
     validate_local_forge(&opts.forge)?;
     validate_repos(&opts.repos)?;
     validate_agent_flags(&opts.agent, opts.label.as_deref())?;
+    validate_limits(opts)
+}
+
+/// Refuse a limit the agent commands would refuse, before the stack changes.
+fn validate_limits(opts: &QuickstartOpts) -> Result<()> {
+    crate::commands::OverrideChange::resolve_execution_deadline(
+        opts.execution_deadline_flag
+            .map(|seconds| seconds.to_string()),
+        false,
+    )?;
+    if let Some(budget) = opts.budget_usd {
+        if !budget.is_finite() || budget <= 0.0 {
+            return Err(crate::exit::usage(format!(
+                "--budget must be a finite value greater than 0 (got {budget})"
+            )));
+        }
+    }
+    if let Some(tokens) = opts.output_tokens {
+        if tokens == 0 || tokens > i32::MAX as u64 {
+            return Err(crate::exit::usage(format!(
+                "--output-tokens must be from 1 to {} (got {tokens})",
+                i32::MAX
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -289,8 +314,8 @@ fn docker_failure(step: &str, output: &std::process::Output) -> anyhow::Error {
     .into()
 }
 
-/// Write the App key into `project`'s bundle volume. It travels on stdin.
-fn seed_app_key(project: &str, pem: &str) -> Result<()> {
+/// Write the App key into `project`'s bundle volume, next to the earlier one.
+fn save_app_key(project: &str, pem: &str) -> Result<()> {
     let create = std::process::Command::new("docker")
         .args(local_factory::key_volume_args(project))
         .output()
@@ -298,24 +323,29 @@ fn seed_app_key(project: &str, pem: &str) -> Result<()> {
     if !create.status.success() {
         return Err(docker_failure("creating the bundle volume", &create));
     }
+    run_key_step(project, KeyStep::Save, pem)
+}
+
+/// Run `step` on the App key in the volume. A key travels on stdin.
+fn run_key_step(project: &str, step: KeyStep, input: &str) -> Result<()> {
     let mut child = std::process::Command::new("docker")
-        .args(local_factory::key_seed_args(project))
+        .args(local_factory::key_args(project, step))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("starting the docker helper that writes the GitHub App key")?;
+        .context("starting the docker helper for the GitHub App key")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(pem.as_bytes())
+            .write_all(input.as_bytes())
             .context("writing the GitHub App key to the docker helper")?;
     }
     let output = child
         .wait_with_output()
-        .context("waiting for the docker helper that writes the GitHub App key")?;
+        .context("waiting for the docker helper for the GitHub App key")?;
     if !output.status.success() {
         return Err(docker_failure(
-            "writing the GitHub App key into the bundle volume",
+            "changing the GitHub App key in the bundle volume",
             &output,
         ));
     }
@@ -616,6 +646,144 @@ fn surface_args(agent: &str, repo: &str, label: Option<&str>) -> Vec<String> {
     args
 }
 
+/// Refuse a `CURIE_API_URL` that is not this stack's own API. Every step below
+/// writes to that URL, and the first ones send the stack's key.
+fn refuse_another_api(stack_url: &str) -> Result<()> {
+    // `localhost` and `127.0.0.1` are the same API, so the port decides.
+    let same = |a: &str, b: &str| match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => {
+            a.scheme() == b.scheme()
+                && a.port_or_known_default() == b.port_or_known_default()
+                && a.path() == b.path()
+        }
+        _ => false,
+    };
+    let chosen = std::env::var("CURIE_API_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| stack_url.to_string());
+    if crate::api::is_loopback_destination(&chosen) && same(&chosen, stack_url) {
+        return Ok(());
+    }
+    let fix = "Unset CURIE_API_URL and rerun";
+    Err(CliError::usage(format!(
+        "CURIE_API_URL in this shell is not the API of the local stack, which --local sets up. {fix}"
+    ))
+    .with_fix(fix)
+    .into())
+}
+
+/// A client for the stack's API. [`crate::api::ApiClient::new`] adds the key the
+/// stack has now, and only for a loopback URL.
+fn stack_client(api_url: &str) -> Result<crate::api::ApiClient> {
+    let key = std::env::var("CURIE_API_KEY")
+        .ok()
+        .filter(|key| !key.is_empty());
+    let key = key.as_deref().unwrap_or(crate::message::DEFAULT_API_KEY);
+    crate::api::ApiClient::new(api_url, key)
+}
+
+/// The bindings `opts` asks for, checked against those of every agent.
+async fn check_bindings(client: &crate::api::ApiClient, opts: &QuickstartOpts) -> Result<()> {
+    check_agent_bindings(
+        "local",
+        &opts.agent,
+        opts.label.as_deref(),
+        Some(crate::factory_app::DEFAULT_LABEL),
+        &opts.repos,
+        &github_bindings(client.list_agents().await?),
+    )
+}
+
+/// The limits the agent has in the end.
+struct AgentLimits {
+    deadline_seconds: u32,
+    budget_usd: f64,
+    output_tokens: u64,
+}
+
+/// Put the settings and the key back as they were before a failed run, and
+/// restart the stack on them when this run had started it.
+fn restore_factory(
+    opts: &QuickstartOpts,
+    project: &str,
+    earlier: Option<&FactorySettings>,
+    started: bool,
+) -> Result<()> {
+    run_key_step(project, KeyStep::Restore, "")?;
+    local_factory::save_settings(project, earlier)?;
+    if started || earlier.is_some() {
+        run_curie_child(
+            &local_up_args(opts.observability, false),
+            "restart the local stack on its earlier settings",
+        )?;
+    }
+    Ok(())
+}
+
+/// Set the agent's limits and policy, deploy it and bind its repositories.
+async fn set_up_agent(
+    client: &crate::api::ApiClient,
+    opts: &QuickstartOpts,
+    model: &str,
+) -> Result<AgentLimits> {
+    check_bindings(client, opts).await?;
+    let first_repo = opts.repos[0].clone();
+    let held = held_factory_agent(
+        client,
+        &opts.agent,
+        super::github::initial_binding(&opts.repos, None, opts.label.as_deref()),
+        Some(&first_repo),
+    )
+    .await?;
+    let deadline_seconds = opts
+        .execution_deadline_flag
+        .or(held.agent.execution_deadline_seconds)
+        .unwrap_or(opts.execution_deadline_seconds);
+    let planned_budget = quickstart_budget(opts.budget_usd, model);
+    let budget_usd = deploy_budget(opts.budget_usd, planned_budget, &held);
+    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    for (args, step) in agent_settings(
+        &opts.agent,
+        opts.model.as_deref(),
+        deadline_seconds,
+        budget_usd,
+        output_tokens,
+    ) {
+        run_curie_child(&args, step)?;
+    }
+
+    let bundle = prepare_local_bundle(opts)?;
+    let deploy_args = vec![
+        "local".into(),
+        "deploy".into(),
+        "--plugin-dir".into(),
+        bundle.display().to_string(),
+        "--agent".into(),
+        opts.agent.clone(),
+        "--env".into(),
+        "prod".into(),
+        "--repo".into(),
+        first_repo,
+    ];
+    run_curie_child(&deploy_args, "deploy local factory agent")?;
+    for repo in &opts.repos {
+        let bound =
+            held.agent.channels.iter().any(|channel| {
+                channel.kind == "github" && channel.address.eq_ignore_ascii_case(repo)
+            });
+        if !bound {
+            let args = surface_args(&opts.agent, repo, opts.label.as_deref());
+            run_curie_child(&args, "bind GitHub surface")?;
+        }
+    }
+    Ok(AgentLimits {
+        deadline_seconds,
+        budget_usd,
+        output_tokens,
+    })
+}
+
 pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
     validate_local_opts(&opts)?;
 
@@ -645,15 +813,21 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
 
     local_factory::refuse_shell_config()?;
     let resources = crate::local::current_resources()?;
+    refuse_another_api(&resources.api_url)?;
     let project = resources.project.as_str();
-    let saved = local_factory::load_settings(project)?;
     let held = if opts.dry_run {
-        saved.clone()
+        local_factory::load_settings(project)?
     } else {
         crate::ops::require_on_path("docker")?;
         existing_factory(project).await?
     };
     refuse_another_app(held.as_ref(), &app_id)?;
+    let run_ceiling_seconds = held
+        .as_ref()
+        .map_or(0, |held| held.run_ceiling_seconds)
+        .max(opts.execution_deadline_seconds)
+        .max(DEFAULT_DEADLINE_SECONDS);
+    local_factory::check_run_limits(run_ceiling_seconds, opts.execution_deadline_seconds)?;
 
     if opts.dry_run {
         return Ok(QuickstartOutput::DryRun(DryRunPlan {
@@ -668,6 +842,12 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         }));
     }
 
+    // A stack that is down has no answer yet. The check runs again after the
+    // start, where it must have one.
+    let client = stack_client(&resources.api_url)?;
+    if client.list_agents().await.is_ok() {
+        check_bindings(&client, &opts).await?;
+    }
     let model = planned_model(&opts)?;
     let preflight = preflight_github_app(&app_id, &pem, &opts.repos, &effective_label).await?;
     let held_repos = held
@@ -682,85 +862,41 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         &preflight.slug,
         crate::factory_app::DEFAULT_LABEL,
         &repos,
-        held.as_ref()
-            .map_or(0, |held| held.run_ceiling_seconds)
-            .max(opts.execution_deadline_seconds)
-            .max(DEFAULT_DEADLINE_SECONDS),
+        run_ceiling_seconds,
     );
 
-    seed_app_key(project, &pem)?;
-    local_factory::save_settings(project, Some(&settings))?;
-    let up_args = local_up_args(opts.observability, opts.build);
-    if let Err(error) = run_curie_child(&up_args, "start local Docker Compose stack") {
-        // Leave the next `local up` the settings it had.
-        local_factory::save_settings(project, saved.as_ref())?;
-        return Err(error);
+    // From here on an error puts everything back.
+    let (mut changed, mut started) = (false, false);
+    let outcome = async {
+        save_app_key(project, &pem)?;
+        changed = true;
+        local_factory::save_settings(project, Some(&settings))?;
+        let up_args = local_up_args(opts.observability, opts.build);
+        run_curie_child(&up_args, "start local Docker Compose stack")?;
+        started = true;
+        // The first start of a stack makes its key, so the client is made again.
+        set_up_agent(&stack_client(&resources.api_url)?, &opts, &model).await
     }
-
-    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    let client = crate::api::ApiClient::new(
-        &env("CURIE_API_URL").unwrap_or(resources.api_url.clone()),
-        &env("CURIE_API_KEY")
-            .or_else(|| crate::local_stack_keys::stored_api_key(project))
-            .unwrap_or_else(|| crate::message::DEFAULT_API_KEY.to_string()),
-    )?;
-    let bindings = github_bindings(client.list_agents().await?);
-    check_agent_bindings(
-        "local",
-        &opts.agent,
-        opts.label.as_deref(),
-        Some(crate::factory_app::DEFAULT_LABEL),
-        &opts.repos,
-        &bindings,
-    )?;
-    let first_repo = opts.repos[0].clone();
-    let held = held_factory_agent(
-        &client,
-        &opts.agent,
-        super::github::initial_binding(&opts.repos, None, opts.label.as_deref()),
-        Some(&first_repo),
-    )
-    .await?;
-    let deadline_seconds = opts
-        .execution_deadline_flag
-        .or(held.agent.execution_deadline_seconds)
-        .unwrap_or(opts.execution_deadline_seconds);
-    let planned_budget = quickstart_budget(opts.budget_usd, &model);
-    let budget_usd = deploy_budget(opts.budget_usd, planned_budget, &held);
-    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
-    for (args, step) in agent_settings(
-        &opts.agent,
-        opts.model.as_deref(),
-        deadline_seconds,
-        budget_usd,
-        output_tokens,
-    ) {
-        run_curie_child(&args, step)?;
-    }
-
-    let bundle = prepare_local_bundle(&opts)?;
-    let deploy_args = vec![
-        "local".into(),
-        "deploy".into(),
-        "--plugin-dir".into(),
-        bundle.display().to_string(),
-        "--agent".into(),
-        opts.agent.clone(),
-        "--env".into(),
-        "prod".into(),
-        "--repo".into(),
-        first_repo,
-    ];
-    run_curie_child(&deploy_args, "deploy local factory agent")?;
-    for repo in &opts.repos {
-        let bound =
-            held.agent.channels.iter().any(|channel| {
-                channel.kind == "github" && channel.address.eq_ignore_ascii_case(repo)
-            });
-        if !bound {
-            let args = surface_args(&opts.agent, repo, opts.label.as_deref());
-            run_curie_child(&args, "bind GitHub surface")?;
+    .await;
+    let limits = match outcome {
+        Ok(limits) => limits,
+        Err(error) if !changed => return Err(error),
+        Err(error) => {
+            match restore_factory(&opts, project, held.as_ref(), started) {
+                Ok(()) => crate::ui::ui().note(
+                    "The local stack is back on the Software Factory settings it had before.",
+                ),
+                Err(restore) => crate::ui::ui().warn(&format!(
+                    "Going back to the earlier Software Factory settings failed too: {restore:#}"
+                )),
+            }
+            return Err(error);
         }
+    };
+    if let Err(error) = run_key_step(project, KeyStep::Accept, "") {
+        crate::ui::ui().warn(&format!(
+            "The earlier GitHub App key is still in the stack's volume, next to the new one: {error:#}"
+        ));
     }
 
     Ok(QuickstartOutput::Ready {
@@ -778,9 +914,9 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         agent: opts.agent,
         trigger_label: opts.label,
         effective_label,
-        deadline_seconds,
-        budget_usd,
-        output_tokens,
+        deadline_seconds: limits.deadline_seconds,
+        budget_usd: limits.budget_usd,
+        output_tokens: limits.output_tokens,
         credit_remaining_usd: None,
     })
 }

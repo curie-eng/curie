@@ -85,7 +85,12 @@ that already has a deadline keeps it unless you pass the flag.
   before anything changes.
 - **Run time.** The worker of the whole stack lets a run take up to the longest
   deadline set by quickstart, at least 10800 seconds, as on a cluster. Each
-  agent's own deadline ends its runs earlier.
+  agent's own deadline ends its runs earlier. A shell that sets
+  `CURIE_DELIVERY_BUDGET_S` or `CURIE_RUNNER_TOTAL_TIMEOUT_S` chooses that limit
+  itself. The command refuses a value that would end a run before its deadline,
+  and a `CURIE_HOOK_CLAIM_LEASE_S` below the limit.
+- **Errors.** When a step fails, the stack goes back to the factory settings and
+  the App key it had before.
 - **Removal.** `curie local down --wipe` removes the factory settings and the
   App key with the rest of the stack's data.
 

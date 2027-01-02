@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use curie::docker::{model_probe_args, ollama_run_args, CheckSpec, StartSpec};
-use curie::local_factory::key_seed_args;
+use curie::local_factory::{key_args, KeyStep};
 use proc_macro2::{TokenStream, TokenTree};
 use syn::visit::Visit;
 
@@ -145,12 +145,15 @@ fn model_sidecar_and_cache_probe_argv_have_no_client_host_binds() {
 }
 
 #[test]
-fn local_factory_key_seed_argv_has_no_client_host_bind() {
-    let args = key_seed_args("acme-dev");
-    assert!(
-        client_host_binds(&args).is_empty(),
-        "client bind in {args:?}"
-    );
+fn local_factory_key_argv_has_no_client_host_bind() {
+    for step in [
+        KeyStep::Save,
+        KeyStep::Restore,
+        KeyStep::Accept,
+        KeyStep::Check,
+    ] {
+        assert_no_client_host_binds(&key_args("acme-dev", step));
+    }
 }
 
 #[test]
@@ -476,7 +479,7 @@ fn every_rust_mount_builder_is_reviewed_for_remote_docker() {
         ("src/docker.rs::ollama_run_args".into(), 1),
         ("src/docker.rs::seed_volume".into(), 1),
         ("src/local_bundle_store.rs::read_stores_args".into(), 2),
-        ("src/local_factory.rs::key_seed_args".into(), 1),
+        ("src/local_factory.rs::key_args".into(), 1),
         ("src/local.rs::down_command".into(), 1),
     ]);
     assert_eq!(

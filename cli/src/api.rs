@@ -2343,7 +2343,7 @@ fn api_key_for_destination(
 /// in 127.0.0.0/8, or `::1`. Deliberately narrower than [`has_local_host`]: no
 /// unspecified address and no `*.localhost` names, since this gates sending a
 /// private key.
-fn is_loopback_destination(base_url: &str) -> bool {
+pub(crate) fn is_loopback_destination(base_url: &str) -> bool {
     let Ok(endpoint) = reqwest::Url::parse(base_url.trim()) else {
         return false;
     };
