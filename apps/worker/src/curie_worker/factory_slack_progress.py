@@ -168,6 +168,7 @@ from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from . import factory_slack_marks as marks
 from .factory_slack_card import (
     HELP_OVER_CHECKS_PASSED,
     PUBLIC_STARTING_TEXT,
@@ -177,7 +178,6 @@ from .factory_slack_card import (
     card_reports,
     help_over_text,
     inert_title,
-    mention,
     needs_person_text,
     public_stop_text,
     question_text,
@@ -187,6 +187,7 @@ from .factory_slack_card import (
     starting_text,
     with_questions,
 )
+from .factory_slack_marks import marked
 from .reply_sink import ReplySink, TargetRoute
 
 logger = logging.getLogger(__name__)
@@ -353,7 +354,7 @@ def _with_url(line: str, url: object) -> str:
 
 def _root_line(payload: dict[str, Any]) -> str:
     repository = _escaped(payload.get("repository_path") or "")
-    line = f"Factory run: {repository} issue ticket {_issue_label(payload)}"
+    line = f"{marks.RUN} Factory run: {repository} issue ticket {_issue_label(payload)}"
     title = payload.get("title")
     if title:
         line += f" {_escaped(title)}"
@@ -387,6 +388,7 @@ def _refusal_sentence(reason: str, login: object) -> str:
 
 # Why no automatic repair was started. Only a reason a person can act on asks for something.
 _LOOK_AT_PULL_REQUEST: Final = "Please take a look at the pull request."
+_NOTHING_TO_DO: Final = "There's nothing you need to do"
 _MAINTENANCE_REFUSALS = {
     "repair_disabled": f"automatic fixes are turned off. {_LOOK_AT_PULL_REQUEST}",
     "reason_unavailable": (
@@ -443,25 +445,35 @@ def _maintenance_text(payload: dict[str, Any]) -> str:
         # A public thread's payload names no commit.
         head = str(payload.get("head_sha") or "")
         if head and not re.fullmatch(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})", head):
-            return "The recorded CI result has no valid commit identifier."
+            return marked(marks.NOT_USED, "The recorded CI result has no valid commit identifier.")
         on = f" on {head[:7]}" if head else ""
         if outcome == "green":
-            return f"The checks passed{on}."
-        return f"There are no checks to wait for{on}."
+            return marked(marks.DONE, f"The checks passed{on}.")
+        return marked(marks.NOTHING_TO_DO, f"There are no checks to wait for{on}.")
     if outcome == "admitted":
         if payload.get("reason") == "base_conflict":
-            return (
+            return marked(
+                marks.FIXING,
                 "The pull request conflicts with its base branch. An automatic fix is starting, "
-                "and there's nothing you need to do right now."
+                "and there's nothing you need to do right now.",
             )
-        return (
+        return marked(
+            marks.FIXING,
             "Some checks failed. An automatic fix is starting, and there's nothing you need to do "
-            "right now."
+            "right now.",
         )
     reason = _MAINTENANCE_REFUSALS.get(outcome)
     if reason is None:
-        return "Please see the ticket for the result of the automatic fix."
-    return f"No automatic fix was started, because {reason}"
+        return marked(
+            marks.NOT_USED, "Please see the ticket for the result of the automatic fix."
+        )
+    mark = marks.NOTHING_TO_DO if _NOTHING_TO_DO in reason else marks.NOT_USED
+    return marked(mark, f"No automatic fix was started, because {reason}")
+
+
+_SAVED_NOT_USED: Final = marked(
+    marks.NOT_USED, "A saved message wasn't used. Please send it again if it's still needed."
+)
 
 
 def render_post(kind: str, payload: dict[str, Any]) -> str:
@@ -564,7 +576,8 @@ def render_decision(
         level = str(required_level)
         scope = f"at the {DECISION_LEVELS[required_level][0]} level"
     lines = [
-        f"This run needs your decision ({_escaped(reference)}): may it make this fix {scope}?"
+        f"{marks.ACT} This run needs your decision ({_escaped(reference)}): may it make this fix "
+        f"{scope}?"
     ]
     if category:
         lines.append(f"Category: {_escaped(category)}")
@@ -586,7 +599,10 @@ def render_decision_resolved(
         outcome = f"allowed once at {_level_words(required_level)}"
     else:
         outcome = "closed"
-    return f"Decision {_escaped(reference)}: {outcome}. There's nothing more you need to do."
+    return marked(
+        marks.NOTHING_TO_DO,
+        f"Decision {_escaped(reference)}: {outcome}. There's nothing more you need to do.",
+    )
 
 
 def render_refusal(payload: dict[str, Any]) -> str:
@@ -597,7 +613,7 @@ def render_refusal(payload: dict[str, Any]) -> str:
 
     sentence = _refusal_sentence(str(payload.get("reason") or ""), payload.get("actor_login"))
     line = (
-        f"This run didn't start: {_escaped(payload.get('repository_path') or '')} "
+        f"{marks.NOT_USED} This run didn't start: {_escaped(payload.get('repository_path') or '')} "
         f"issue ticket #{_escaped(payload.get('issue_id') or '')}\n{_escaped(sentence)}"
     )
     url = payload.get("issue_url")
@@ -643,8 +659,8 @@ def render_grant_notice(payload: dict[str, Any]) -> tuple[str, tuple[MessageLink
     title = payload.get("title")
     titled = f" {_escaped(title)}" if title else ""
     line = (
-        "Your Claude plan was rejected when Curie tried to use it, so your factory run for "
-        f"{key}{titled} stopped. The work is kept. {PERSONAL_RESUME_STEPS}"
+        f"{marks.ACT} Your Claude plan was rejected when Curie tried to use it, so your factory "
+        f"run for {key}{titled} stopped. The work is kept. {PERSONAL_RESUME_STEPS}"
     )
     url = payload.get("reconnect_url")
     links: tuple[MessageLink, ...] = ()
@@ -681,7 +697,7 @@ def _public_root_text(reference: PublicIssueReference) -> str:
     """A public root: the repository, the issue number, any title, and the link."""
 
     line = (
-        f"Factory run: {_escaped(reference.repository_path)} "
+        f"{marks.RUN} Factory run: {_escaped(reference.repository_path)} "
         f"issue ticket #{_escaped(reference.issue_id)}"
     )
     title = inert_title(reference.title)
@@ -1240,7 +1256,7 @@ class PostgresFactorySlackStore:
             return "", ""
         return await self.stop_links(work_item_id)
 
-    async def _public_stop_text(self, work: FactorySlackWork) -> str:
+    async def _public_stop_text(self, work: FactorySlackWork, user: str | None) -> str:
         """A public stop reply, from the stopped request's recorded cause and last step."""
 
         async with self._engine.connect() as connection:
@@ -1270,6 +1286,7 @@ class PostgresFactorySlackStore:
             issue_url=issue_url,
             pull_url=pull_url,
             restart_here=stopped["restart_here"] is True,
+            user=user,
         )
 
     async def _help_over_text(self, work: FactorySlackWork) -> str:
@@ -1362,12 +1379,16 @@ class PostgresFactorySlackStore:
                 .first()
             )
         if row is None:
-            return "A decision in this thread is no longer open. There's nothing you need to do."
+            return marked(
+                marks.NOTHING_TO_DO,
+                "A decision in this thread is no longer open. There's nothing you need to do.",
+            )
         if row["state"] == "binding_removed":
             reference = decision_reference(decision_id, int(row["question_version"]))
-            return (
+            return marked(
+                marks.NOTHING_TO_DO,
                 f"Decision {reference} was closed, because the repository is no longer connected. "
-                "There's nothing you need to do."
+                "There's nothing you need to do.",
             )
         if work.kind == "decision":
             version = int(key[2].removeprefix("v"))
@@ -1388,7 +1409,9 @@ class PostgresFactorySlackStore:
             return await self._decision_text(work)
         if work.kind.startswith("steering_"):
             if work.kind == "steering_queued":
-                return "A message is saved. The run will use it in its next part."
+                return marked(
+                    marks.WORKING, "A message is saved. The run will use it in its next part."
+                )
             async with self._engine.connect() as connection:
                 detail = (
                     await connection.execute(
@@ -1405,7 +1428,7 @@ class PostgresFactorySlackStore:
                     )
                 ).one()
             if work.kind == "steering_applied":
-                return "The run is now using the saved message."
+                return marked(marks.FIXING, "The run is now using the saved message.")
             if detail.at_source and (
                 not self.public_role
                 or detail.refusal_code
@@ -1425,11 +1448,8 @@ class PostgresFactorySlackStore:
                     "pull_request_branch_mismatch",
                 }
             ):
-                return (
-                    "A saved message wasn't used. Please send it again if it's still needed.\n"
-                    f"Outcome: {_escaped(detail.refusal_code)}"
-                )
-            return "A saved message wasn't used. Please send it again if it's still needed."
+                return f"{_SAVED_NOT_USED}\nOutcome: {_escaped(detail.refusal_code)}"
+            return _SAVED_NOT_USED
         if work.post_key.startswith(_HELP_OVER_KEY):
             return await self._help_over_text(work)
         if self.public_role and work.kind == "root":
@@ -1439,7 +1459,7 @@ class PostgresFactorySlackStore:
                 else None
             )
             if reference is None:
-                return "Factory run"
+                return marked(marks.RUN, "Factory run")
             return _public_root_text(reference)
         if self.public_role and work.kind == "card":
             return PUBLIC_STARTING_TEXT
@@ -1499,9 +1519,7 @@ class PostgresFactorySlackStore:
             return render_post(work.kind, payload)
         if work.kind == "ready":
             return ready_text(_user(payload), (await self._public_links(work.work_item_id))[1])
-        who = mention(_user(payload))
-        notice = await self._public_stop_text(work)
-        return f"{who} {notice}" if who else notice
+        return await self._public_stop_text(work, _user(payload))
 
     async def question_editable(self, work: FactorySlackWork, ts: str) -> bool:
         """Whether the reply at ``ts`` still asks: its round waits for an answer,

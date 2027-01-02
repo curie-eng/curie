@@ -19,7 +19,7 @@ FIXTURE_CHANGED_PATHS = [
 ]
 # The Slack channel the factory agent is bound to, and the text its root post starts with.
 SLACK_CHANNEL = "C0EXAMPLE7"
-SLACK_ROOT_PREFIX = "Factory run: acme-corp/acme-bot issue ticket #3815"
+SLACK_ROOT_PREFIX = "🏭 Factory run: acme-corp/acme-bot issue ticket #3815"
 # The prefixes #3617 treated as the only editable tree.
 _CURIE_PREFIXES = ("apps/", "cli/", "runner/", "packages/", "charts/")
 

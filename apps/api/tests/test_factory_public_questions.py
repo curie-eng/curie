@@ -68,7 +68,7 @@ class Asked:
     @property
     def link_only(self) -> str:
         return (
-            f"<@{self.slack_user}> There's a question for you on this ticket.\n"
+            f"❓ <@{self.slack_user}> There's a question for you on this ticket.\n"
             f"Please answer it there, and the work will continue:\n{self.url}\n{HERE}"
         )
 
@@ -85,7 +85,7 @@ class Asked:
         (reply,) = [
             post
             for post in self.stack.slack.thread_posts(self.stack.factory_token, root)
-            if post.text.startswith("<@")
+            if post.text.startswith("❓ <@")
         ]
         return reply
 
@@ -186,7 +186,7 @@ def test_a_public_repository_shows_the_questions_in_the_reply_that_asks(
     assert asked.show() == 1
     (edit,) = asked.edits()
     assert edit.text == (
-        f"<@{asked.slack_user}> There's a question for you on this ticket.\n"
+        f"❓ <@{asked.slack_user}> There's a question for you on this ticket.\n"
         "\n"
         "1. Should a repeated request return the first result or an error?\n"
         "   - Return the first result\n"
@@ -219,7 +219,8 @@ def test_a_private_repository_keeps_the_link_and_its_questions_are_never_read(
 ) -> None:
     asked = _ask(steering, monkeypatch, QUESTION, public=False)
     first = asked.reply().text
-    assert first.startswith(f"<@{asked.slack_user}> There's a question for you on this ticket.\n")
+    opening = f"❓ <@{asked.slack_user}> There's a question for you on this ticket.\n"
+    assert first.startswith(opening)
     assert "http" not in first
     steering.github.paths.clear()
     assert asked.show() == 0
@@ -429,7 +430,7 @@ def test_hostile_questions_mention_no_one_and_add_no_link(
     for whole in (edit.text, _blocks(edit)):
         opening, _, rest = whole.partition("\n\n")
         shown, _, closing = rest.partition("\n\n")
-        assert opening == f"<@{asked.slack_user}> There's a question for you on this ticket."
+        assert opening == f"❓ <@{asked.slack_user}> There's a question for you on this ticket."
         assert closing == (
             f"Please answer it there, and the work will continue:\n{asked.url}\n{HERE}"
         )

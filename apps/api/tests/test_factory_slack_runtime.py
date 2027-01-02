@@ -1037,11 +1037,11 @@ def _thread_texts(stack: Stack, root_ts: str) -> list[str]:
 
 # --- the progress card (#5715) ---------------------------------------------------------
 
-CARD_POST = "Factory run starting: "
-NEEDS_YOU = "This run needs your help to continue.\n"
+CARD_POST = "🚀 Factory run starting: "
+NEEDS_YOU = "🙋 This run needs your help to continue.\n"
 SEE_TICKET = "\nPlease see the ticket for the details and a suggested next step."
-NOT_STARTED = "This run didn't start:"
-READY = "The pull request is ready for you to review:\n"
+NOT_STARTED = "⚠️ This run didn't start:"
+READY = "✅ The pull request is ready for you to review:\n"
 _KICKOFF_ROOTS = itertools.count(1)
 
 
@@ -1180,7 +1180,7 @@ def test_progress_posts_once_in_one_root_across_revisions_failures_and_restarts(
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
+    assert root.text.startswith(f"🏭 Factory run: {REPO} issue ticket #{number}"), root.text
     root_ts = root.response["ts"]
     (thread,) = stack.threads()
     assert (thread["work_item_id"], thread["channel_identity"], thread["channel"]) == (
@@ -1731,7 +1731,7 @@ def test_the_switch_off_posts_nothing_and_a_worker_with_it_on_posts_what_is_owed
     )
     assert built is True
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
+    assert root.text.startswith(f"🏭 Factory run: {REPO} issue ticket #{number}"), root.text
     texts = [
         call.text for call in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     ]
@@ -1993,7 +1993,7 @@ def test_the_production_worker_runtime_posts_owed_progress_only_with_the_switch_
     def rooted() -> bool:
         roots = stack.slack.roots(stack.factory_token)
         return bool(roots) and roots[0].text.startswith(
-            f"Factory run: {REPO} issue ticket #{number}"
+            f"🏭 Factory run: {REPO} issue ticket #{number}"
         )
 
     monkeypatch.setenv("CURIE_FACTORY_SLACK_PROGRESS_ENABLED", "false")
@@ -4470,7 +4470,7 @@ def _intake_notice(
 
 def _refused_line(number: int, sentence: str) -> str:
     url = f"https://github.com/{REPO}/issues/{number}"
-    return f"This run didn't start: {REPO} issue ticket #{number}\n{sentence}:\n{url}"
+    return f"⚠️ This run didn't start: {REPO} issue ticket #{number}\n{sentence}:\n{url}"
 
 
 
@@ -4483,14 +4483,14 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     """
 
     assert render_post("root", {"repository_path": REPO, "issue_id": "9"}) == (
-        f"Factory run: {REPO} issue ticket #9"
+        f"🏭 Factory run: {REPO} issue ticket #9"
     )
     assert (
         render_post(
             "root",
             {"repository_path": REPO, "display_key": "BOT-9", "issue_id": "9", "title": "T"},
         )
-        == f"Factory run: {REPO} issue ticket BOT-9 T"
+        == f"🏭 Factory run: {REPO} issue ticket BOT-9 T"
     )
 
     number = next(_ISSUES)
@@ -4513,7 +4513,7 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     root, card, reply = posts
     assert not root.params.get("thread_ts")
     assert root.text == (
-        f"Factory run: {REPO} issue ticket #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+        f"🏭 Factory run: {REPO} issue ticket #{number} Totals &lt;are&gt; off &amp; late\n{url}"
     )
     assert card.text == f"{CARD_POST}#{number} Totals &lt;are&gt; off &amp; late"
     assert reply.text == f"{READY}{pr_url}"
@@ -4827,7 +4827,7 @@ def test_progress_card_configured_thread_gets_a_one_line_root_and_the_card_as_fi
     stack.drain()
 
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text == f"Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
     replies = stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     assert [call.text for call in replies] == [f"{CARD_POST}#{number} Totals are off"]
     (card,) = replies
@@ -5230,7 +5230,7 @@ def test_progress_card_configured_thread_mentions_the_requesters_linked_slack_us
         if "your help" in call.text
     ]
     assert linked_replies == [
-        f"<@{slack_user}> {NEEDS_YOU}{sentence}{SEE_TICKET}"
+        f"🙋 <@{slack_user}> {NEEDS_YOU.removeprefix('🙋 ')}{sentence}{SEE_TICKET}"
     ]
     (plain_thread,) = stack.threads(plain_item)
     assert _replies(stack, plain_thread["root_ts"], NEEDS_YOU) == [
@@ -5301,7 +5301,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
     assert [call.response["ts"] for call in thread][0] == placeholder
     bot_replies = [call for call in thread if call.response["ts"] != placeholder]
     assert [call.text for call in bot_replies] == [
-        f"<@{person.slack_user}> {READY}{pull_url}"
+        f"✅ <@{person.slack_user}> {READY.removeprefix('✅ ')}{pull_url}"
     ]
     assert stack.slack.roots(stack.factory_token) == []
 
@@ -5312,7 +5312,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
     blocks = json.loads(blocks) if isinstance(blocks, str) else blocks
     assert blocks[0] == {
         "type": "header",
-        "text": {"type": "plain_text", "text": "Factory run: finished"},
+        "text": {"type": "plain_text", "text": "✅ Factory run: finished"},
     }
     body = blocks[1]["text"]["text"]
     assert f"Started by <@{person.slack_user}>" in body
@@ -5320,7 +5320,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
     assert [line.split(" _")[0] for line in checklist[: len(STAGED_DECLARATION["stages"])]] == [
         f":white_check_mark: {stage['label']}" for stage in STAGED_DECLARATION["stages"]
     ]
-    assert f":tada: *Done.* Opened pull request #{pull}: Factory change. CI passed." in body
+    assert f"*Done.* Opened pull request #{pull}: Factory change. CI passed." in body
     (button,) = blocks[2]["elements"]
     assert (button["text"]["text"], button["url"]) == (f"View pull request #{pull}", pull_url)
     assert blocks[3]["elements"][0]["text"].startswith("Finished in ")
@@ -5337,7 +5337,7 @@ def test_progress_card_kickoff_run_edits_its_placeholder_through_to_finished(
 CONSOLE_ORIGIN = "https://console.example.com"
 RECONNECT_URL = f"{CONSOLE_ORIGIN}/settings/claude-plan"
 GRANT_SENTENCE = (
-    "Your Claude plan was rejected when Curie tried to use it, so your factory run for "
+    "🙋 Your Claude plan was rejected when Curie tried to use it, so your factory run for "
 )
 
 

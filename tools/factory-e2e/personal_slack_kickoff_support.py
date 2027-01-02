@@ -3291,10 +3291,20 @@ _FINISHED_IN = re.compile(r"Finished in \d+m \d{2}s")
 _SLACK_AUTOLINK = re.compile(r"<(https?://[^|>\s]+)>")
 
 
-def slack_plain(text: str) -> str:
-    """``text`` with Slack's autolink markup around bare URLs removed."""
+# The emoji a message starts with. Slack can hand it back as its ":name:" code.
+_LEADING_MARK = re.compile(r"^(?::[a-z0-9_+-]+:|[^\x00-\x7f]+) ")
 
-    return _SLACK_AUTOLINK.sub(r"\1", text)
+
+def unmarked(text: str) -> str:
+    """``text`` without the emoji it starts with."""
+
+    return _LEADING_MARK.sub("", text, count=1)
+
+
+def slack_plain(text: str) -> str:
+    """``text`` with its first emoji and Slack's autolink markup around bare URLs removed."""
+
+    return _SLACK_AUTOLINK.sub(r"\1", unmarked(text))
 
 
 def ready_text(sender_user: str, pull_request_url: str) -> str:
@@ -3319,11 +3329,11 @@ def _block_text(block: Mapping[str, Any]) -> str:
 
 
 def card_header(message: Mapping[str, Any]) -> str | None:
-    """The plain text of the card's first block when it is a header block."""
+    """The card's header without its emoji, when its first block is a header block."""
 
     blocks = _blocks(message)
     if blocks and blocks[0].get("type") == "header":
-        return _block_text(blocks[0])
+        return unmarked(_block_text(blocks[0]))
     return None
 
 
@@ -3350,7 +3360,7 @@ def _card_finished_ok(message: Mapping[str, Any], pull_request_url: str) -> bool
     steps_ok = len(done) == len(CARD_STEPS) and all(
         line.lstrip("*").startswith(label) for line, label in zip(done, CARD_STEPS, strict=True)
     )
-    summary = f":tada: *Done.* Opened pull request #{number}: "
+    summary = f"*Done.* Opened pull request #{number}: "
     summary_ok = any(line.startswith(summary) and line.endswith(CARD_CI_ENDINGS) for line in lines)
     elements = blocks[-2].get("elements")
     buttons = elements if isinstance(elements, list) else []
@@ -3405,7 +3415,9 @@ def _judge_progress(ledger: Ledger) -> tuple[dict[str, bool], dict[str, int]]:
         notify_ok = (
             mentions_sender
             and len(notify) == 1
-            and str(notify[0].get("text") or "").startswith(needs_person_prefix(str(sender)))
+            and unmarked(str(notify[0].get("text") or "")).startswith(
+                needs_person_prefix(str(sender))
+            )
         )
         card_final = card is not None and card_header(card) in CARD_TERMINAL_HEADERS
     texts = [message_text(r) for r in bot_replies]

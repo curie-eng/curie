@@ -72,7 +72,7 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     root = roots[0]
     root_ts = root.response["ts"]
     assert root.text == (
-        f"Factory run: {REPO} issue ticket #8012\nhttps://github.com/{REPO}/issues/8012"
+        f"🏭 Factory run: {REPO} issue ticket #8012\nhttps://github.com/{REPO}/issues/8012"
     )
     assert str(item) not in root.text
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
@@ -101,7 +101,7 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     assert stack.client.portal.call(run)
     assert stack.client.portal.call(run)
     messages = stack.slack.thread_posts(stack.factory_token, root_ts)
-    assert [m.text for m in messages].count("The checks passed.") == 1
+    assert [m.text for m in messages].count("✅ The checks passed.") == 1
     assert all(private_head not in m.text for m in messages)
     assert _rows("SELECT kind FROM curie.factory_slack_posts") == []
     assert _rows("SELECT DISTINCT payload FROM curie.factory_slack_public_posts") == [
@@ -135,7 +135,7 @@ def test_public_root_issue_link_names_issue_and_url(
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
     assert "installation.example" not in root.text
     assert str(item) not in root.text
     assert stack.github.repository_reads == []
@@ -159,7 +159,7 @@ def test_public_root_issue_link_for_private_repository(stack: Stack) -> None:
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
     assert str(item) not in root.text
     assert marker not in root.haystack
     assert stack.github.repository_reads == []
@@ -179,7 +179,7 @@ def test_public_root_issue_link_survives_failed_github_read(stack: Stack) -> Non
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
     assert str(item) not in root.text
     assert stack.github.repository_reads == []
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
@@ -213,7 +213,7 @@ def test_public_root_issue_link_omitted_on_tracker_identity_mismatch(
     _, item = stack.admit(number, tracker=tracker)
     assert stack.client.portal.call(run)
     root = stack.slack.roots(stack.factory_token)[0]
-    assert root.text == "Factory run"
+    assert root.text == "🏭 Factory run"
     assert REPO not in root.haystack
     assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
     assert str(item) not in root.text
@@ -246,7 +246,7 @@ def test_public_root_issue_link_omitted_for_invalid_repository_identity(
     _, item = stack.admit(number, tracker=tracker, repository=repository)
     assert stack.client.portal.call(run)
     root = stack.slack.roots(stack.factory_token)[0]
-    assert root.text == "Factory run"
+    assert root.text == "🏭 Factory run"
     assert REPO not in root.haystack
     assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
     assert str(item) not in root.text
@@ -363,7 +363,7 @@ def _stopped_message(
     stops = [
         message.text
         for message in stack.slack.thread_posts(stack.factory_token, root.response["ts"])
-        if message.text.startswith("This run ")
+        if message.text.startswith("🙋 This run ")
     ]
     assert len(stops) == 1
     assert all(notes not in call.haystack for call in stack.slack.calls)
@@ -378,7 +378,7 @@ def test_public_stop_after_review_names_the_step_and_links_the_ticket(stack: Sta
         stack, 8021, "no_pull_request", "implement", "review_diff", "implement", "review_diff"
     )
     assert message == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "It stopped during review, so there's no pull request yet.\n"
         "Please see the ticket for the details and a suggested next step:\n"
         f"https://github.com/{REPO}/issues/8021"
@@ -388,7 +388,7 @@ def test_public_stop_after_review_names_the_step_and_links_the_ticket(stack: Sta
 def test_public_stop_on_a_missing_tool_names_the_step(stack: Stack) -> None:
     message = _stopped_message(stack, 8022, "no_pull_request", "plan", "implement")
     assert message.startswith(
-        "This run needs your help to continue.\nIt stopped while writing the change, "
+        "🙋 This run needs your help to continue.\nIt stopped while writing the change, "
     )
 
 
@@ -397,7 +397,7 @@ def test_public_stop_on_credits_says_it_may_be_temporary_and_how_to_restart(
 ) -> None:
     message = _stopped_message(stack, 8023, "model_credit_exhausted")
     assert message == (
-        "This run is paused because the model account is low on credit.\n"
+        "🙋 This run is paused because the model account is low on credit.\n"
         "This may clear up by itself once other runs finish. If it happens again, please add "
         "credits or raise the key's limit.\n"
         "To restart, please remove the factory label from the ticket and add it back. "
@@ -419,7 +419,7 @@ def test_public_stop_for_a_restricted_repository_has_no_name_or_link(
         stack.github.visibility = "private"
     message = _stopped_message(stack, 8024, "no_pull_request", "implement")
     assert message == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "It stopped while writing the change, so there's no pull request yet.\n"
         "Please see the ticket for the details and a suggested next step."
     )

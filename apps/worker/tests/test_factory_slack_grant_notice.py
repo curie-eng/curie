@@ -84,7 +84,7 @@ def test_grant_notice_posts_once_to_the_owner_and_survives_a_restart(
     (posted,) = _direct_messages(stack, slack_user)
     issue_url = f"https://github.com/{REPO}/issues/{number}"
     assert posted.params["text"] == (
-        "Your Claude plan was rejected when Curie tried to use it, so your factory run for "
+        "🙋 Your Claude plan was rejected when Curie tried to use it, so your factory run for "
         f"#{number} Fix the greeting stopped. The work is kept. "
         "The owner can reconnect or replace the enrollment on the Claude plan page if needed. "
         "To resume, the owner can remove and reapply the issue's trigger label, or mention the app "

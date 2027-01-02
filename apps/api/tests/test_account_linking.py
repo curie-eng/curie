@@ -361,7 +361,7 @@ def test_an_unlinked_person_links_and_then_answers_the_factorys_questions(
         "sender_unverified",
     )
     assert refused.edits[-1].text == (
-        "Your Slack account isn't linked to a GitHub account, so this answer wasn't used. "
+        "🔗 Your Slack account isn't linked to a GitHub account, so this answer wasn't used. "
         "Nothing was copied to the ticket.\n"
         "Please see the private message in this thread for the next step, or answer on the "
         f"ticket:\nhttps://github.com/{REPO}/issues/{number}"
@@ -377,7 +377,7 @@ def test_an_unlinked_person_links_and_then_answers_the_factorys_questions(
     assert number not in stack.github.issue_comments
 
     answered = stack.steer(user, text, thread_ts=root_ts)
-    assert answered.edits[-1].text == "Thank you for your answer. The work is starting again."
+    assert answered.edits[-1].text == "🚀 Thank you for your answer. The work is starting again."
     (copy,) = stack.github.issue_comments[number]
     assert f"**{account.login}** answered" in copy["body"] and f"> {text}" in copy["body"]
     (created,) = answered.new_requests
@@ -423,7 +423,7 @@ def test_an_answer_keeps_the_ticket_notice_where_no_link_is_offered(
     since = len(stack.slack.calls)
     refused = stack.steer_queued(_slack_user(), "Yes.", thread_ts=root_ts)
     assert refused.edits[-1].text == (
-        "Your Slack account isn't linked in Curie, so this answer wasn't used.\n"
+        "🔗 Your Slack account isn't linked in Curie, so this answer wasn't used.\n"
         "Please answer on the ticket, or ask your Curie administrator to link your GitHub "
         f"account:\nhttps://github.com/{REPO}/issues/{number}"
     )
