@@ -304,7 +304,7 @@ class _FakeDocker:
             }
             return subprocess.CompletedProcess(cmd, 0, f"cid-{name}\n".encode(), b"")
         if sub == "start":
-            name = cmd[1]
+            name = cmd[1].removeprefix("cid-")
             self.containers[name]["State"] = {"Status": "running", "Running": True, "ExitCode": 0}
             return subprocess.CompletedProcess(cmd, 0, f"{name}\n".encode(), b"")
         if sub == "logs":
