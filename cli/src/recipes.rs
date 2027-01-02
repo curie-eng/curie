@@ -174,7 +174,7 @@ pub(crate) fn recipes() -> Vec<Recipe> {
             // the clap grammar yet (the cluster twin is tracked as issue #460).
             args: vec![ArgPart::Literal("local"), ArgPart::Literal("observability")],
             fields: vec![],
-            notes: &["Start the platform first with `curie local up`."],
+            notes: &["Start the platform first with `curie local up --observability`; a plain `curie local up` starts no Langfuse."],
         },
         Recipe {
             tabs: &["platform"],
@@ -725,6 +725,10 @@ mod tests {
     #[test]
     fn observability_stays_local_only_until_cluster_gains_the_verb() {
         let recipe = recipe_named("Open observability (Console + Langfuse)");
+        assert!(
+            recipe.notes[0].contains("curie local up --observability"),
+            "a plain `curie local up` does not start Langfuse"
+        );
         assert!(
             !recipe.args.contains(&ArgPart::Tier),
             "observability has no cluster verb (#460); it must not become tier-bearing"

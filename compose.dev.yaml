@@ -17,9 +17,9 @@
 # core          = postgres, valkey, curie-migrate, curie-api, curie-worker,
 #                 curie-gateway-replay-perms, curie-channel-gateway
 # ui            = curie-ui
-# observability = rustfs-perms, rustfs, rustfs-init, clickhouse,
-#                 langfuse-web, langfuse-worker, otel-collector-perms,
-#                 otel-collector
+# storage       = rustfs-perms, rustfs, rustfs-init
+# observability = storage, clickhouse, langfuse-web, langfuse-worker,
+#                 otel-collector-perms, otel-collector
 # full          = core + ui + observability
 # The CLI `curie local up` defaults to `core` + `ui`; `--minimal` omits `ui`,
 # and `--observability` adds `observability` (both flags compose cleanly).
@@ -88,9 +88,12 @@ x-langfuse-env: &langfuse-env
 # console without observability; `observability` adds ClickHouse, Langfuse, and
 # the OTel Collector; `full` is all three. `curie local up` defaults to `core`
 # + `ui`; `--minimal` omits `ui`, and `--observability` adds `observability`.
+# `storage` is RustFS and its buckets alone, for bundles kept in RustFS
+# (CURIE_OBJECT_STORE=s3). `observability` includes it.
 x-core-profiles: &core_profiles [core, full]
 x-ui-profiles: &ui_profiles [ui, full]
 x-observability-profiles: &observability_profiles [observability, full]
+x-storage-profiles: &storage_profiles [storage, observability, full]
 
 services:
   postgres:
@@ -164,7 +167,7 @@ services:
   # before this service starts, matching RustFS's documented Compose pattern.
   rustfs:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *observability_profiles
+    profiles: *storage_profiles
     depends_on:
       rustfs-perms:
         condition: service_completed_successfully
@@ -195,7 +198,7 @@ services:
   # amazon/aws-cli (~418 MB) or coupling backing-store setup to curie-api.
   rustfs-init:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *observability_profiles
+    profiles: *storage_profiles
     depends_on:
       rustfs:
         condition: service_healthy
@@ -236,7 +239,7 @@ services:
   # This one shot helper makes both named volumes writable before RustFS boots.
   rustfs-perms:
     image: rustfs/rustfs:1.0.0-beta.12
-    profiles: *observability_profiles
+    profiles: *storage_profiles
     user: "0"
     volumes:
       - rustfs_data:/data
@@ -445,8 +448,8 @@ services:
       rustfs:
         condition: service_healthy
         required: false
-      # Adopt the one-shot bucket bootstrap when RustFS is active (observability
-      # or full profile). required: false keeps the default core profile running
+      # Adopt the one-shot bucket bootstrap when RustFS is active (storage,
+      # observability or full profile). required: false keeps the default core profile running
       # without RustFS while using the local filesystem bundle store.
       rustfs-init:
         condition: service_completed_successfully

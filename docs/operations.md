@@ -41,7 +41,9 @@ Install k3s with unneeded add-ons disabled while keeping `kube-router`
 PVCs). On compatible Linux hosts (with `systemd`, root/`sudo`, and a valid
 6-field `/proc/mounts`), `curie factory quickstart` selects `k3s` by default
 when no kubeconfig context is set (falling back to `k3d` if installed, then
-`kind`). Pass `--cluster-provider k3s` explicitly to force it.
+`kind`). Pass `--cluster-provider k3s` explicitly to force it. The flag is
+refused with `--context`, and when a current context points at another cluster,
+because the install goes there and no cluster is created.
 
 ```bash
 curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\

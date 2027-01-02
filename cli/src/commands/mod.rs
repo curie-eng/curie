@@ -151,7 +151,10 @@ pub async fn observability(open: bool) -> Result<crate::observability::Observabi
     crate::observability::open_endpoints(&surfaces, open, ui.json()).await;
     // A hint, not payload: `observability` never checks whether the stack is
     // up, so this is stderr guidance rather than a claim about what happened.
-    ui.note("start these surfaces with `curie local up` if they are unreachable");
+    ui.note(
+        "if they are unreachable, start the Console and the API with `curie local up`; \
+         Langfuse starts only with `curie local up --observability`",
+    );
     Ok(crate::observability::ObservabilityOutput::Surfaces(
         surfaces,
     ))

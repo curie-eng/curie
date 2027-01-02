@@ -76,6 +76,10 @@ pub struct LocalCommsOpts {
     /// again: the `up` below recreates the api through `depends_on`, and an api
     /// recreated without them falls back to compose's well-known dev key.
     pub stack_secret_env: Vec<(String, String)>,
+    /// Whether the stack keeps its agent bundles in RustFS
+    /// (`local_bundle_store::uses_rustfs`). Same parity obligation: a worker
+    /// recreated on the other store cannot read them.
+    pub rustfs_bundles: bool,
 }
 
 pub fn connect_commands(opts: &CommsOpts) -> Vec<OpsCommand> {
@@ -129,6 +133,12 @@ fn comms_compose_args(o: &LocalCommsOpts, profiles: &[&str], tail: &[&str]) -> V
     for profile in profiles {
         args.extend([plain("--profile"), plain(*profile)]);
     }
+    if o.rustfs_bundles {
+        args.extend([
+            plain("--profile"),
+            plain(crate::local_bundle_store::STORAGE_PROFILE),
+        ]);
+    }
     args.extend([plain("-p"), plain(&o.project)]);
     for file in &o.files {
         args.extend([plain("-f"), plain(file)]);
@@ -144,6 +154,7 @@ pub fn local_connect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
         env.push(("CURIE_MODEL".into(), model.clone()));
     }
     env.extend(otel_endpoint_env_override(!o.observability));
+    env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
     env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     env.extend(o.stack_image_env.iter().cloned());
     let mut model_credentials = vec![
@@ -184,6 +195,7 @@ pub fn local_disconnect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
         worker_env.push(("CURIE_MODEL".into(), model.clone()));
     }
     worker_env.extend(otel_endpoint_env_override(!o.observability));
+    worker_env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
     worker_env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     worker_env.extend(o.stack_image_env.iter().cloned());
     vec![
@@ -969,6 +981,7 @@ mod tests {
             observability,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
+            rustfs_bundles: false,
         }
     }
 
@@ -989,6 +1002,7 @@ mod tests {
             observability: true,
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
+            rustfs_bundles: false,
         });
         assert_eq!(cmds.len(), 1);
         let line = cmds[0].display();
