@@ -732,11 +732,14 @@ async def update_budget(
 ) -> Agent:
     # The column keeps the old name: renaming it would break the previous
     # worker's SQL during a rolling upgrade.
-    agent.max_usd_per_day = max_usd_per_run
-    agent.max_output_tokens_per_run = max_output_tokens_per_run
-    await session.commit()
-    await session.refresh(agent)
-    return agent
+    return await change_budget(
+        session,
+        agent,
+        {
+            "max_usd_per_day": max_usd_per_run,
+            "max_output_tokens_per_run": max_output_tokens_per_run,
+        },
+    )
 
 
 async def change_budget(session: AsyncSession, agent: Agent, limits: dict[str, Any]) -> Agent:
