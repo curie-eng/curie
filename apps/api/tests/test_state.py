@@ -513,6 +513,32 @@ def test_a_write_answers_with_its_own_result_when_another_writer_follows_at_once
     assert (response.json()["value"], response.json()["version"]) == (value, 2 if seeded else 1)
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ({"enabled": 1}, {"enabled": True}),
+        ({"enabled": False}, {"enabled": 0}),
+        ([1, 0], [True, False]),
+        ({"amount": 1}, {"amount": 1.0}),
+    ],
+)
+def test_put_stores_a_value_python_calls_equal_to_the_old_one(
+    client: Any, auth_headers: dict[str, str], clean_db: None, before: Any, after: Any
+) -> None:
+    aid = _agent(client, auth_headers)
+    url = f"/agents/{aid}/state/config/flags"
+    client.put(url, json={"value": before}, headers=auth_headers)
+
+    put = client.put(url, json={"value": after, "expected_version": 1}, headers=auth_headers)
+
+    assert put.status_code == 200, put.text
+    stored = client.get(url, headers=auth_headers).json()
+    assert stored["version"] == put.json()["version"] == 2
+    # Python compares 1 and True as equal, so compare the JSON text.
+    assert json.dumps(stored["value"]) == json.dumps(after)
+    assert json.dumps(put.json()["value"]) == json.dumps(after)
+
+
 def test_put_unknown_agent_is_404(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:

@@ -46,6 +46,7 @@ from pydantic import ValidationError
 from sqlalchemy import Text, cast, delete, func, select, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
@@ -1155,6 +1156,9 @@ async def _put_state(
                 f"version mismatch: expected {data.expected_version}, stored {entry.version}",
             )
         entry.value = data.value
+        # SQLAlchemy compares old and new with ==, where True equals 1, and would
+        # skip the column when only such a type changed.
+        flag_modified(entry, "value")
         entry.version += 1
     return await _commit_entry(session, entry)
 
