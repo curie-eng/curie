@@ -1337,11 +1337,18 @@ def _reply_text(response: Any) -> str:
     prompt is the implementing agent's text, not the reviewer's, so a
     ``VERDICT:`` or ``VERIFICATION:`` line in it must never be read as the
     reviewer's. From a dict response, read ``content`` alone: a dict without
-    it yields no reply, so the gate stops rather than read its other fields.
+    it yields no reply, so the gate stops rather than read its other fields. Of a
+    text block only ``text`` is the reply, not its ``type``.
     """
-    if isinstance(response, dict):
-        return _text(response.get("content"))
-    return _text(response)
+    content = response.get("content") if isinstance(response, dict) else response
+    if isinstance(content, list):
+        content = [
+            block["text"]
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+            else block
+            for block in content
+        ]
+    return _text(content)
 
 
 def parse_verdict(kind: str, response: Any) -> str | None:
@@ -1414,15 +1421,29 @@ def _doubted(marked: list[tuple[str, str]], mark: str) -> list[tuple[str, str]]:
     return [(line, _DOUBTFUL if found == mark else found) for line, found in marked]
 
 
+def _one_code_block(text: str) -> bool:
+    """Whether the first line opens a code fence that only the last line closes."""
+    lines = text.splitlines(keepends=True)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines or not _FENCE.match(lines[0].rstrip()):
+        return False
+    # Without the last line the fence is open to the end; with it, it is closed.
+    still_open = all(mark == _DOUBTFUL for _, mark in _marked_lines("".join(lines[:-1])))
+    return still_open and _marked_lines("".join(lines))[0][1] == _QUOTED
+
+
 def _review(
     kind: str, text: str
 ) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]] | None:
     """The reviewer's verdict with the marked text before and after it, or ``None`` without one.
 
     An approval counts only in the reviewer's own words; a doubtful line can still
-    ask for changes. A reply whose only ``REVIEWER:`` header is itself quoted may be
-    wrapped in one code block, or may quote an older review. Nothing tells the two
-    apart, so there every quoted line counts as doubtful.
+    ask for changes. A reply whose only ``REVIEWER:`` header is itself quoted is the
+    reviewer's own only when the whole reply is one code block. Any other such reply
+    may just repeat an older review, so every line of it is doubtful.
     """
     name = kind.split(":", 1)[1]
     pattern = re.compile(rf"^\s*REVIEWER:\s*{re.escape(name)}\s*$", re.MULTILINE)
@@ -1434,6 +1455,8 @@ def _review(
     marked = _marked_lines(text[header.end() :], margin)
     if own_header is None:
         marked = _doubted(marked, _QUOTED)
+        if not _one_code_block(text):
+            marked = _doubted(marked, _OWN)
     approve = _APPROVE.search(_only(marked, _OWN))
     changes = _CHANGES.search(_only(marked, _OWN, _DOUBTFUL))
     verdicts = [match.end() for match in (approve, changes) if match]
@@ -1463,9 +1486,9 @@ def findings_of(kind: str, response: Any) -> str:
         return ""
     kept: list[str] = []
     for line, mark in review[2]:
-        if mark == _OWN and _VERIFICATION_HEAD.match(line):
+        if mark != _QUOTED and _VERIFICATION_HEAD.match(line):
             break
-        if mark != _OWN or not _DRAFT_LINE.match(line):
+        if mark == _QUOTED or not _DRAFT_LINE.match(line):
             kept.append(line)
     return _bounded("\n".join(kept).strip())
 
