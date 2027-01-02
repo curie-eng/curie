@@ -144,17 +144,19 @@ pub(super) fn secure_scheme(url: &reqwest::Url) -> bool {
     url.scheme() == "https" || (url.scheme() == "http" && is_loopback(url))
 }
 
+/// An error repeats `raw` only after the checks that refuse a password, a
+/// query and a fragment: a pasted URL can carry a secret in any of them.
 fn parse_url(raw: &str, flag: &str, token_flag: &str) -> Result<JiraUrl> {
     let parsed = reqwest::Url::parse(raw)
-        .map_err(|error| usage(format!("{flag} {raw:?} is not a URL: {error}"), URL_FORMS))?;
+        .map_err(|error| usage(format!("{flag} is not a URL: {error}"), URL_FORMS))?;
     if !secure_scheme(&parsed) {
         return Err(usage(
-            format!("{flag} {raw} must use https; plain http is accepted only for localhost"),
+            format!("{flag} must use https; plain http is accepted only for localhost"),
             URL_FORMS,
         ));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(usage(format!("{flag} {raw} names no host"), URL_FORMS));
+        return Err(usage(format!("{flag} names no host"), URL_FORMS));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(usage(
@@ -164,7 +166,7 @@ fn parse_url(raw: &str, flag: &str, token_flag: &str) -> Result<JiraUrl> {
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(usage(
-            format!("{flag} {raw} must not carry a query or fragment"),
+            format!("{flag} must not carry a query or fragment"),
             URL_FORMS,
         ));
     }
@@ -674,6 +676,25 @@ mod tests {
             "ops/api".into(),
         ];
         assert_eq!(aliases(&repos), ["widgets", "acme-api", "ops-api"]);
+    }
+
+    #[test]
+    fn jira_url_errors_never_repeat_a_secret() {
+        for refused in [
+            "http://user:placeholder-secret@acme.atlassian.net",
+            "https://user:placeholder-secret@acme.atlassian.net",
+            "https://user:placeholder-secret@acme.atlassian.net:bad",
+            "user:placeholder-secret@acme.atlassian.net",
+            "https://acme.atlassian.net/?token=placeholder-secret",
+            "https://acme.atlassian.net/#placeholder-secret",
+        ] {
+            let error = parse_url(refused, "--tracker-url", "--tracker-token-file")
+                .map(|_| ())
+                .expect_err(refused);
+            let shown = format!("{error:?}");
+            assert!(shown.contains("--tracker-url"), "{refused}: {shown}");
+            assert!(!shown.contains("placeholder-secret"), "{refused}: {shown}");
+        }
     }
 
     #[test]

@@ -102,21 +102,18 @@ pub(super) struct LinearFlags {
 const URL_FORM: &str =
     "omit --forge-url for https://api.linear.app/graphql, or pass an https GraphQL endpoint";
 
+/// No error repeats `raw`: a pasted endpoint can carry a password or a key.
 fn parse_url(raw: &str) -> Result<(String, reqwest::Url)> {
-    let parsed = reqwest::Url::parse(raw).map_err(|error| {
-        usage(
-            format!("--forge-url {raw:?} is not a URL: {error}"),
-            URL_FORM,
-        )
-    })?;
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|error| usage(format!("--forge-url is not a URL: {error}"), URL_FORM))?;
     if !jira_cloud::secure_scheme(&parsed) {
         return Err(usage(
-            format!("--forge-url {raw} must use https; plain http is accepted only for localhost"),
+            "--forge-url must use https; plain http is accepted only for localhost",
             URL_FORM,
         ));
     }
     if parsed.host_str().is_none_or(str::is_empty) {
-        return Err(usage(format!("--forge-url {raw} names no host"), URL_FORM));
+        return Err(usage("--forge-url names no host", URL_FORM));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(usage(
@@ -126,7 +123,7 @@ fn parse_url(raw: &str) -> Result<(String, reqwest::Url)> {
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
         return Err(usage(
-            format!("--forge-url {raw} must not carry a query or fragment"),
+            "--forge-url must not carry a query or fragment",
             URL_FORM,
         ));
     }
@@ -653,5 +650,23 @@ mod tests {
             ..forge
         };
         assert!(flags(&remote_http).is_err());
+    }
+
+    #[test]
+    fn linear_endpoint_errors_never_repeat_the_value() {
+        for refused in [
+            "http://user:placeholder-secret@linear.example.com/graphql",
+            "https://user:placeholder-secret@linear.example.com/graphql",
+            "https://user:placeholder-secret@linear.example.com:bad/graphql",
+            "user:placeholder-secret@linear.example.com/graphql",
+            "https://linear.example.com/graphql?key=placeholder-secret",
+            "https://linear.example.com/graphql#placeholder-secret",
+            "placeholder-secret",
+        ] {
+            let error = parse_url(refused).map(|_| ()).expect_err(refused);
+            let shown = format!("{error:?}");
+            assert!(shown.contains("--forge-url"), "{refused}: {shown}");
+            assert!(!shown.contains("placeholder-secret"), "{refused}: {shown}");
+        }
     }
 }
