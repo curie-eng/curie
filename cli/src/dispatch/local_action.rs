@@ -126,6 +126,8 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
             comms::require_connect_tokens(disconnect, &app_token, &bot_token)?;
             let rustfs_bundles =
                 curie::local_bundle_store::uses_rustfs(model_opts.project(), dry_run).await?;
+            let factory_env =
+                curie::local_factory::saved_compose_env(model_opts.project(), dry_run).await?;
             emit(
                 comms::local_comms(LocalCommsOpts {
                     project: model_opts.project().to_string(),
@@ -143,6 +145,7 @@ pub(super) async fn run(action: LocalAction) -> Result<()> {
                     stack_image_env: model_opts.stack_image_env,
                     stack_secret_env,
                     rustfs_bundles,
+                    factory_env,
                 })
                 .await?,
             )

@@ -7961,6 +7961,7 @@ mod tests {
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
             rustfs_bundles: false,
+            factory_env: Vec::new(),
         }
     }
 

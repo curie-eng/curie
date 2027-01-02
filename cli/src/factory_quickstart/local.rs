@@ -3,18 +3,19 @@
 //! Automates single-user local Software Factory setup against `curie local up`
 //! and `DockerPublicationCluster` (ADR 0314) without requiring Kubernetes:
 //! 1. Validates inputs and GitHub App credentials (or prints registration steps
-//!    when `--app-id` / `--private-key-file` are omitted).
+//!    when `--app-id` / `--private-key-file` are omitted), and refuses another
+//!    App than the one this stack's factory already uses.
 //! 2. Preflights the GitHub App against the GitHub API to resolve the App slug
 //!    and each repository's immutable numeric `project_id`, and ensures the
 //!    trigger label exists.
-//! 3. Seeds the GitHub App PEM into the `curie_curie_bundles` Docker volume via
-//!    stdin (no host bind mount, never in argv or logs).
-//! 4. Starts the local Compose stack via `curie local up` with factory polling
-//!    and `CURIE_FORGES` configured.
-//! 5. Deploys the agent bundle via `curie local deploy`, binds each repository's
-//!    `github=<owner/repo>` surface, and sets `publication-policy auto`.
+//! 3. Writes the GitHub App key into the compose project's bundle volume via
+//!    stdin (no host bind mount, never in argv or logs) and saves the factory
+//!    settings, with the repositories it already served (`local_factory`).
+//! 4. Starts the local Compose stack via `curie local up`, which reads them.
+//! 5. Sets the agent's deadline, publication policy and budget, deploys the
+//!    bundle via `curie local deploy`, and binds each repository's
+//!    `github=<owner/repo>` surface.
 
-use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -22,92 +23,21 @@ use std::process::Stdio;
 use anyhow::{Context, Result};
 
 use super::{
-    bundle_dir, validate_agent_flags, validate_repos, CodeHostKind, QuickstartOpts,
-    QuickstartOutput, TrackerKind, POLL_INTAKE,
+    budget_display, bundle_dir, check_agent_bindings, deploy_budget, deploy_output_tokens,
+    github_bindings, held_factory_agent, kept_limits_line, limit_flags, quickstart_budget,
+    quickstart_model, validate_agent_flags, validate_repos, CodeHostKind, QuickstartOpts,
+    QuickstartOutput, TrackerKind, DEFAULT_DEADLINE_SECONDS, POLL_INTAKE,
 };
 use crate::exit::CliError;
+use crate::local_factory::{self, FactoryRepo, FactorySettings};
 use crate::ui::DryRunPlan;
 
-/// Fixed container path inside `curie_curie_bundles` where the local quickstart
-/// seeds the GitHub App PEM for `curie-api`'s `CURIE_FORGES`.
-pub const LOCAL_PEM_CONTAINER_PATH: &str = "/var/lib/curie/bundles/.curie-factory-github-app.pem";
-const LOCAL_PEM_VOLUME_NAME: &str = "curie_curie_bundles";
-const LOCAL_PEM_FILENAME: &str = ".curie-factory-github-app.pem";
 const LOCAL_CONTEXT: &str = "local";
-const LOCAL_POLL_WEBHOOK_SECRET: &str = "local-poll-unused-secret";
-const LOCAL_POLL_INTERVAL_S: u64 = 15;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedLocalRepo {
-    pub path: String,
-    pub project_id: String,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalAppPreflight {
     slug: String,
-    repos: Vec<ResolvedLocalRepo>,
-}
-
-/// Pure builder for the `CURIE_FORGES` JSON passed to `curie-api` in `--local` mode.
-pub fn build_local_forges_json(
-    app_id: &str,
-    slug: &str,
-    label: &str,
-    repos: &[ResolvedLocalRepo],
-) -> String {
-    let bindings: Vec<serde_json::Value> = repos
-        .iter()
-        .map(|repo| {
-            let alias = repo.path.replace('/', "-");
-            serde_json::json!({
-                "name": alias,
-                "tracker": "github",
-                "tracker_scope_id": repo.project_id,
-                "repos": [
-                    {
-                        "alias": alias,
-                        "code_host": "github",
-                        "project_id": repo.project_id,
-                        "path": repo.path,
-                    }
-                ]
-            })
-        })
-        .collect();
-    let doc = serde_json::json!({
-        "code_hosts": [
-            {
-                "name": "github",
-                "kind": "github",
-                "host": "github.com",
-                "api_url": "https://api.github.com",
-                "credential": {
-                    "type": "github_app",
-                    "app_id": app_id,
-                    "private_key_file": LOCAL_PEM_CONTAINER_PATH,
-                }
-            }
-        ],
-        "trackers": [
-            {
-                "name": "github",
-                "kind": "github",
-                "host": "github.com",
-                "api_url": "https://api.github.com",
-                "credential": {
-                    "type": "github_app",
-                    "app_id": app_id,
-                    "private_key_file": LOCAL_PEM_CONTAINER_PATH,
-                },
-                "label": label,
-                "mention": slug,
-                "poll_interval_s": LOCAL_POLL_INTERVAL_S,
-            }
-        ],
-        "bindings": bindings,
-    });
-    doc.to_string()
+    repos: Vec<FactoryRepo>,
 }
 
 /// Build the `curie local up` argument list for `--local` quickstart.
@@ -139,6 +69,12 @@ pub fn local_registration_steps(opts: &QuickstartOpts) -> Vec<String> {
     }
     if let Some(model) = &opts.model {
         rerun.push_str(&format!(" --model {model}"));
+    }
+    if let Some(seconds) = opts.execution_deadline_flag {
+        rerun.push_str(&format!(" --execution-deadline {seconds}"));
+    }
+    for part in limit_flags(opts.budget_usd, opts.output_tokens) {
+        rerun.push_str(&format!(" {part}"));
     }
     if opts.observability {
         rerun.push_str(" --observability");
@@ -333,7 +269,7 @@ async fn preflight_github_app(
             .send()
             .await;
 
-        resolved.push(ResolvedLocalRepo {
+        resolved.push(FactoryRepo {
             path: repo.clone(),
             project_id,
         });
@@ -345,78 +281,53 @@ async fn preflight_github_app(
     })
 }
 
-/// Build the `docker run` arguments that stream the GitHub App PEM into the
-/// shared Docker volume via stdin without binding any client host path.
-pub fn pem_seed_run_args() -> Vec<String> {
-    let seed_cmd =
-        format!("cat >/mnt/{LOCAL_PEM_FILENAME} && chmod 0644 /mnt/{LOCAL_PEM_FILENAME}");
-    vec![
-        "run".into(),
-        "--rm".into(),
-        "-i".into(),
-        "--network".into(),
-        "none".into(),
-        "--mount".into(),
-        format!("type=volume,src={LOCAL_PEM_VOLUME_NAME},dst=/mnt"),
-        "alpine".into(),
-        "sh".into(),
-        "-c".into(),
-        seed_cmd,
-    ]
+fn docker_failure(step: &str, output: &std::process::Output) -> anyhow::Error {
+    CliError::failure(format!(
+        "{step} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    ))
+    .into()
 }
 
-fn seed_pem_into_docker_volume(pem: &str) -> Result<()> {
+/// Write the App key into `project`'s bundle volume. It travels on stdin.
+fn seed_app_key(project: &str, pem: &str) -> Result<()> {
     let create = std::process::Command::new("docker")
-        .args(["volume", "create", LOCAL_PEM_VOLUME_NAME])
+        .args(local_factory::key_volume_args(project))
         .output()
         .context("running docker volume create")?;
     if !create.status.success() {
-        return Err(CliError::failure(format!(
-            "docker volume create {LOCAL_PEM_VOLUME_NAME} failed: {}",
-            String::from_utf8_lossy(&create.stderr).trim()
-        ))
-        .into());
+        return Err(docker_failure("creating the bundle volume", &create));
     }
-
     let mut child = std::process::Command::new("docker")
-        .args(pem_seed_run_args())
+        .args(local_factory::key_seed_args(project))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("spawning docker helper to seed GitHub App PEM")?;
-
+        .context("starting the docker helper that writes the GitHub App key")?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(pem.as_bytes())
-            .context("writing PEM to docker helper stdin")?;
+            .context("writing the GitHub App key to the docker helper")?;
     }
     let output = child
         .wait_with_output()
-        .context("waiting for docker PEM seed helper")?;
+        .context("waiting for the docker helper that writes the GitHub App key")?;
     if !output.status.success() {
-        return Err(CliError::failure(format!(
-            "failed to seed GitHub App PEM into {LOCAL_PEM_VOLUME_NAME}: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
-        .into());
+        return Err(docker_failure(
+            "writing the GitHub App key into the bundle volume",
+            &output,
+        ));
     }
     Ok(())
 }
 
-fn run_curie_child(
-    args: &[String],
-    extra_env: &BTreeMap<String, String>,
-    step: &str,
-) -> Result<()> {
+fn run_curie_child(args: &[String], step: &str) -> Result<()> {
     let program = std::env::current_exe().map_err(|err| {
         CliError::failure(format!("cannot locate curie binary to run {step}: {err}"))
     })?;
     let mut cmd = std::process::Command::new(&program);
     cmd.args(args);
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let output = cmd
         .output()
         .with_context(|| format!("running `curie {}` for {step}", args.join(" ")))?;
@@ -454,7 +365,7 @@ fn prepare_local_bundle(opts: &QuickstartOpts) -> Result<PathBuf> {
         "--out".into(),
         out.display().to_string(),
     ];
-    run_curie_child(&render_args, &BTreeMap::new(), "render dark-factory bundle")?;
+    run_curie_child(&render_args, "render dark-factory bundle")?;
 
     // On a dev source build, `render` emits no `connectors.lock.yaml` because no
     // published runner layer exists for the dev version; fall back to the platform
@@ -470,7 +381,146 @@ fn prepare_local_bundle(opts: &QuickstartOpts) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn dry_run_lines(opts: &QuickstartOpts, app_id: &str, pem_path: &Path, label: &str) -> Vec<String> {
+/// The `curie local` argvs that set `agent`'s limits and policy, each with its
+/// step. They touch this agent only. A new agent is `approve`, and the bundle
+/// upload refuses a tracker result until the policy is `auto`, so they run
+/// before it.
+fn agent_settings(
+    agent: &str,
+    model: Option<&str>,
+    deadline_seconds: u32,
+    budget_usd: f64,
+    output_tokens: u64,
+) -> Vec<(Vec<String>, &'static str)> {
+    let local = |verb: &str, extra: &[&str]| -> Vec<String> {
+        ["local", verb, agent]
+            .iter()
+            .chain(extra)
+            .map(|part| part.to_string())
+            .collect()
+    };
+    let deadline = deadline_seconds.to_string();
+    let mut overrides = vec!["--execution-deadline", &deadline];
+    if let Some(model) = model {
+        overrides.extend(["--model", model]);
+    }
+    vec![
+        (
+            local("overrides", &overrides),
+            "set the agent's execution deadline",
+        ),
+        (
+            local("publication-policy", &["--policy", "auto"]),
+            "enable automatic publication policy",
+        ),
+        (
+            local(
+                "budget",
+                &[
+                    "--limit",
+                    &budget_display(budget_usd),
+                    "--output-tokens",
+                    &output_tokens.to_string(),
+                ],
+            ),
+            "set the agent's budget",
+        ),
+    ]
+}
+
+/// The factory `project` already runs: the saved settings, or those of an API
+/// container an earlier quickstart started without saving them. A factory set up
+/// by hand is refused, because this run would replace its configuration.
+async fn existing_factory(project: &str) -> Result<Option<FactorySettings>> {
+    if let Some(saved) = local_factory::load_settings(project)? {
+        return Ok(Some(saved));
+    }
+    let Some(env) = crate::local::api_container_env(project).await? else {
+        return Ok(None);
+    };
+    if env
+        .get(local_factory::FORGES_ENV)
+        .is_none_or(String::is_empty)
+    {
+        return Ok(None);
+    }
+    FactorySettings::from_api_env(&env)
+        .map(Some)
+        .ok_or_else(|| {
+            let fix = "Run `curie local down` first if quickstart should replace it";
+            CliError::usage(format!(
+            "this local stack already runs a Software Factory that quickstart did not set up. {fix}"
+        ))
+            .with_fix(fix)
+            .into()
+        })
+}
+
+/// One stack serves one GitHub App: its key and its mention are shared by every
+/// repository on the stack.
+fn refuse_another_app(held: Option<&FactorySettings>, app_id: &str) -> Result<()> {
+    let Some(held) = held.filter(|held| held.app_id() != app_id) else {
+        return Ok(());
+    };
+    let fix = format!(
+        "Rerun with --app-id {} and its key, or remove this stack and its data first with `curie local down --wipe`",
+        held.app_id()
+    );
+    Err(CliError::usage(format!(
+        "this local stack's Software Factory uses GitHub App {}, not {app_id}. Nothing was changed. {fix}",
+        held.app_id()
+    ))
+    .with_fix(fix)
+    .into())
+}
+
+/// The model the deployed agent runs, which decides its default budget, as far
+/// as this shell shows it. Also says when a later start would lose the key.
+fn planned_model(opts: &QuickstartOpts) -> Result<String> {
+    let ui = crate::ui::ui();
+    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let shell = crate::local::CREDENTIAL_ENV_VARS
+        .iter()
+        .find_map(|name| set(name).map(|value| (name.to_string(), value)));
+    let key = match shell {
+        Some((name, value)) => {
+            if !crate::secrets::is_saved(&name)? {
+                ui.note(&format!(
+                    "{name} comes from this shell. Save it with `curie secrets set {name}`, or a later `curie local up` in another shell runs without a model."
+                ));
+            }
+            Some((name, value))
+        }
+        None => crate::commands::load_model_credentials_from_secret_store()?
+            .into_iter()
+            .next(),
+    };
+    if key.is_none() {
+        ui.warn(
+            "No model credential is set, so the factory runs the fake model and cannot do real work. Save one with `curie secrets set CURIE_CREDENTIALS` and run `curie local up`.",
+        );
+    }
+    // The two SDK names hold Anthropic credentials whatever they start with.
+    let credential = key.map(|(name, value)| match name.as_str() {
+        "CURIE_CREDENTIALS" => value,
+        _ => "sk-ant-".to_string(),
+    });
+    let model = opts.model.clone().or_else(|| set("CURIE_MODEL"));
+    Ok(quickstart_model(model.as_deref(), credential.as_deref()))
+}
+
+fn repo_paths(repos: &[FactoryRepo]) -> Vec<String> {
+    repos.iter().map(|repo| repo.path.clone()).collect()
+}
+
+fn dry_run_lines(
+    opts: &QuickstartOpts,
+    project: &str,
+    held: Option<&FactorySettings>,
+    app_id: &str,
+    pem_path: &Path,
+    label: &str,
+) -> Vec<String> {
     let up = local_up_args(opts.observability, opts.build);
     let bundle_display = opts
         .plugin_dir
@@ -482,6 +532,17 @@ fn dry_run_lines(opts: &QuickstartOpts, app_id: &str, pem_path: &Path, label: &s
                 .to_string()
         });
     let first_repo = opts.repos.first().cloned().unwrap_or_default();
+    let mut allowlist = held
+        .map(|held| repo_paths(&held.repos()))
+        .unwrap_or_default();
+    for repo in &opts.repos {
+        if !allowlist
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(repo))
+        {
+            allowlist.push(repo.clone());
+        }
+    }
     let mut lines = vec![
         format!(
             "preflight GitHub App {app_id} (key {}) for {}",
@@ -489,34 +550,70 @@ fn dry_run_lines(opts: &QuickstartOpts, app_id: &str, pem_path: &Path, label: &s
             opts.repos.join(", ")
         ),
         format!(
-            "seed GitHub App PEM into Docker volume {LOCAL_PEM_VOLUME_NAME} at {LOCAL_PEM_CONTAINER_PATH}"
+            "seed GitHub App PEM into Docker volume {} at {}",
+            local_factory::key_volume(project),
+            local_factory::KEY_CONTAINER_PATH
         ),
         format!(
-            "curie {} (FACTORY_ENABLED=true FACTORY_INTAKE={POLL_INTAKE} GITHUB_REPO_ALLOWLIST={} CURIE_FORGES=<generated>)",
-            up.join(" "),
-            serde_json::to_string(&opts.repos).unwrap_or_default()
+            "save the factory settings for later starts: GitHub App {app_id}, intake {POLL_INTAKE}, repositories {}",
+            allowlist.join(", ")
         ),
-        format!(
-            "curie local deploy --plugin-dir {bundle_display} --agent {} --env prod --repo {first_repo}",
-            opts.agent
-        ),
+        format!("curie {}", up.join(" ")),
     ];
-    for repo in &opts.repos {
-        let mut line = format!("curie local surfaces {} --add github={repo}", opts.agent);
-        if let Some(explicit_label) = &opts.label {
-            line.push_str(&format!(" --label {explicit_label}"));
-        }
-        lines.push(line);
+    let model = opts
+        .model
+        .as_deref()
+        .unwrap_or(super::ANTHROPIC_DEFAULT_MODEL);
+    lines.extend(
+        agent_settings(
+            &opts.agent,
+            opts.model.as_deref(),
+            opts.execution_deadline_seconds,
+            quickstart_budget(opts.budget_usd, model),
+            opts.output_tokens
+                .unwrap_or(super::DEFAULT_OUTPUT_TOKENS_PER_RUN),
+        )
+        .into_iter()
+        .map(|(args, _)| format!("curie {}", args.join(" "))),
+    );
+    if opts.execution_deadline_flag.is_none() {
+        lines.push(
+            "without --execution-deadline, an agent that already has a deadline keeps it".into(),
+        );
     }
+    lines.extend(kept_limits_line(&limit_flags(
+        opts.budget_usd,
+        opts.output_tokens,
+    )));
     lines.push(format!(
-        "curie local publication-policy {} --policy auto",
+        "curie local deploy --plugin-dir {bundle_display} --agent {} --env prod --repo {first_repo}",
         opts.agent
     ));
+    for repo in &opts.repos {
+        lines.push(format!(
+            "curie {}",
+            surface_args(&opts.agent, repo, opts.label.as_deref()).join(" ")
+        ));
+    }
     lines.push(format!(
         "ensure trigger label {label} exists on {}",
         opts.repos.join(", ")
     ));
     lines
+}
+
+fn surface_args(agent: &str, repo: &str, label: Option<&str>) -> Vec<String> {
+    let mut args = vec![
+        "local".into(),
+        "surfaces".into(),
+        agent.into(),
+        "--add".into(),
+        format!("github={repo}"),
+    ];
+    if let Some(label) = label {
+        args.extend(["--label".into(), label.into()]);
+    }
+    args
 }
 
 pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
@@ -546,45 +643,102 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         .clone()
         .unwrap_or_else(|| crate::factory_app::DEFAULT_LABEL.to_string());
 
+    local_factory::refuse_shell_config()?;
+    let resources = crate::local::current_resources()?;
+    let project = resources.project.as_str();
+    let saved = local_factory::load_settings(project)?;
+    let held = if opts.dry_run {
+        saved.clone()
+    } else {
+        crate::ops::require_on_path("docker")?;
+        existing_factory(project).await?
+    };
+    refuse_another_app(held.as_ref(), &app_id)?;
+
     if opts.dry_run {
         return Ok(QuickstartOutput::DryRun(DryRunPlan {
-            lines: dry_run_lines(&opts, &app_id, pem_path, &effective_label),
+            lines: dry_run_lines(
+                &opts,
+                project,
+                held.as_ref(),
+                &app_id,
+                pem_path,
+                &effective_label,
+            ),
         }));
     }
 
+    let model = planned_model(&opts)?;
     let preflight = preflight_github_app(&app_id, &pem, &opts.repos, &effective_label).await?;
-    let forges_json =
-        build_local_forges_json(&app_id, &preflight.slug, &effective_label, &preflight.repos);
+    let held_repos = held
+        .as_ref()
+        .map(FactorySettings::repos)
+        .unwrap_or_default();
+    let repos = local_factory::merge_repos(held_repos, &preflight.repos);
+    // `--label` belongs to this agent's surfaces. The factory's own label stays
+    // the default one, which another agent's label-less surface is served by.
+    let settings = FactorySettings::new(
+        &app_id,
+        &preflight.slug,
+        crate::factory_app::DEFAULT_LABEL,
+        &repos,
+        held.as_ref()
+            .map_or(0, |held| held.run_ceiling_seconds)
+            .max(opts.execution_deadline_seconds)
+            .max(DEFAULT_DEADLINE_SECONDS),
+    );
 
-    seed_pem_into_docker_volume(&pem)?;
-
-    let mut up_env = BTreeMap::new();
-    up_env.insert("FACTORY_ENABLED".into(), "true".into());
-    up_env.insert("FACTORY_INTAKE".into(), POLL_INTAKE.into());
-    up_env.insert(
-        "GITHUB_WEBHOOK_SECRET".into(),
-        LOCAL_POLL_WEBHOOK_SECRET.into(),
-    );
-    up_env.insert(
-        "GITHUB_REPO_ALLOWLIST".into(),
-        serde_json::to_string(&opts.repos)?,
-    );
-    up_env.insert("GITHUB_APP_ID".into(), app_id.clone());
-    up_env.insert("GITHUB_APP_PRIVATE_KEY".into(), pem);
-    up_env.insert("CURIE_FORGES".into(), forges_json);
-    up_env.insert(
-        "CURIE_DELIVERY_BUDGET_S".into(),
-        opts.execution_deadline_seconds.to_string(),
-    );
-    if let Some(model) = &opts.model {
-        up_env.insert("CURIE_MODEL".into(), model.clone());
+    seed_app_key(project, &pem)?;
+    local_factory::save_settings(project, Some(&settings))?;
+    let up_args = local_up_args(opts.observability, opts.build);
+    if let Err(error) = run_curie_child(&up_args, "start local Docker Compose stack") {
+        // Leave the next `local up` the settings it had.
+        local_factory::save_settings(project, saved.as_ref())?;
+        return Err(error);
     }
 
-    let up_args = local_up_args(opts.observability, opts.build);
-    run_curie_child(&up_args, &up_env, "start local Docker Compose stack")?;
+    let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let client = crate::api::ApiClient::new(
+        &env("CURIE_API_URL").unwrap_or(resources.api_url.clone()),
+        &env("CURIE_API_KEY")
+            .or_else(|| crate::local_stack_keys::stored_api_key(project))
+            .unwrap_or_else(|| crate::message::DEFAULT_API_KEY.to_string()),
+    )?;
+    let bindings = github_bindings(client.list_agents().await?);
+    check_agent_bindings(
+        "local",
+        &opts.agent,
+        opts.label.as_deref(),
+        Some(crate::factory_app::DEFAULT_LABEL),
+        &opts.repos,
+        &bindings,
+    )?;
+    let first_repo = opts.repos[0].clone();
+    let held = held_factory_agent(
+        &client,
+        &opts.agent,
+        super::github::initial_binding(&opts.repos, None, opts.label.as_deref()),
+        Some(&first_repo),
+    )
+    .await?;
+    let deadline_seconds = opts
+        .execution_deadline_flag
+        .or(held.agent.execution_deadline_seconds)
+        .unwrap_or(opts.execution_deadline_seconds);
+    let planned_budget = quickstart_budget(opts.budget_usd, &model);
+    let budget_usd = deploy_budget(opts.budget_usd, planned_budget, &held);
+    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    for (args, step) in agent_settings(
+        &opts.agent,
+        opts.model.as_deref(),
+        deadline_seconds,
+        budget_usd,
+        output_tokens,
+    ) {
+        run_curie_child(&args, step)?;
+    }
 
     let bundle = prepare_local_bundle(&opts)?;
-    let first_repo = opts.repos[0].clone();
     let deploy_args = vec![
         "local".into(),
         "deploy".into(),
@@ -595,68 +749,38 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         "--env".into(),
         "prod".into(),
         "--repo".into(),
-        first_repo.clone(),
+        first_repo,
     ];
-    run_curie_child(&deploy_args, &BTreeMap::new(), "deploy local factory agent")?;
-
+    run_curie_child(&deploy_args, "deploy local factory agent")?;
     for repo in &opts.repos {
-        let mut surface_args = vec![
-            "local".into(),
-            "surfaces".into(),
-            opts.agent.clone(),
-            "--add".into(),
-            format!("github={repo}"),
-        ];
-        if let Some(explicit_label) = &opts.label {
-            surface_args.extend(["--label".into(), explicit_label.clone()]);
-        }
-        // Ignore 409 conflict when re-running against an already-bound surface.
-        if let Err(err) = run_curie_child(&surface_args, &BTreeMap::new(), "bind GitHub surface") {
-            let msg = format!("{err:#}");
-            if !msg.contains("409") && !msg.to_ascii_lowercase().contains("already bound") {
-                return Err(err);
-            }
+        let bound =
+            held.agent.channels.iter().any(|channel| {
+                channel.kind == "github" && channel.address.eq_ignore_ascii_case(repo)
+            });
+        if !bound {
+            let args = surface_args(&opts.agent, repo, opts.label.as_deref());
+            run_curie_child(&args, "bind GitHub surface")?;
         }
     }
 
-    let policy_args = vec![
-        "local".into(),
-        "publication-policy".into(),
-        opts.agent.clone(),
-        "--policy".into(),
-        "auto".into(),
-    ];
-    run_curie_child(
-        &policy_args,
-        &BTreeMap::new(),
-        "enable automatic publication policy",
-    )?;
-
     Ok(QuickstartOutput::Ready {
         context: LOCAL_CONTEXT.into(),
-        repo: first_repo,
+        repo: opts.repos.join(","),
         intake: POLL_INTAKE.into(),
         app_id,
         mention: format!("@{}", preflight.slug),
         slug: preflight.slug,
         mention_inferred: false,
-        repos: opts.repos,
-        label: effective_label.clone(),
-        label_inferred: opts.label.is_none(),
+        repos: repo_paths(&repos),
+        label: crate::factory_app::DEFAULT_LABEL.into(),
+        label_inferred: true,
         runner_image: None,
         agent: opts.agent,
         trigger_label: opts.label,
         effective_label,
-        deadline_seconds: opts.execution_deadline_seconds,
-        budget_usd: super::quickstart_budget(
-            opts.budget_usd,
-            opts.model
-                .as_deref()
-                .unwrap_or(super::ANTHROPIC_DEFAULT_MODEL),
-        ),
-        output_tokens: opts
-            .output_tokens
-            .unwrap_or(super::DEFAULT_OUTPUT_TOKENS_PER_RUN),
+        deadline_seconds,
+        budget_usd,
+        output_tokens,
         credit_remaining_usd: None,
     })
 }
@@ -664,34 +788,6 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn build_local_forges_json_produces_valid_github_app_schema() {
-        let raw = build_local_forges_json(
-            "123456",
-            "acme-factory",
-            "curie-factory",
-            &[ResolvedLocalRepo {
-                path: "acme-corp/acme-bot".into(),
-                project_id: "987654321".into(),
-            }],
-        );
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("valid JSON");
-        assert_eq!(parsed["code_hosts"][0]["credential"]["type"], "github_app");
-        assert_eq!(parsed["code_hosts"][0]["credential"]["app_id"], "123456");
-        assert_eq!(
-            parsed["code_hosts"][0]["credential"]["private_key_file"],
-            LOCAL_PEM_CONTAINER_PATH
-        );
-        assert_eq!(parsed["trackers"][0]["label"], "curie-factory");
-        assert_eq!(parsed["trackers"][0]["mention"], "acme-factory");
-        assert_eq!(parsed["bindings"][0]["tracker_scope_id"], "987654321");
-        assert_eq!(
-            parsed["bindings"][0]["repos"][0]["path"],
-            "acme-corp/acme-bot"
-        );
-        assert_eq!(parsed["bindings"][0]["repos"][0]["project_id"], "987654321");
-    }
 
     #[test]
     fn local_up_args_respects_observability_and_build_flags() {

@@ -80,6 +80,9 @@ pub struct LocalCommsOpts {
     /// (`local_bundle_store::uses_rustfs`). Same parity obligation: a worker
     /// recreated on the other store cannot read them.
     pub rustfs_bundles: bool,
+    /// The saved Software Factory's compose environment
+    /// (`local_factory::saved_compose_env`), under the same obligation.
+    pub factory_env: Vec<(String, String)>,
 }
 
 pub fn connect_commands(opts: &CommsOpts) -> Vec<OpsCommand> {
@@ -155,6 +158,7 @@ pub fn local_connect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     }
     env.extend(otel_endpoint_env_override(!o.observability));
     env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
+    env.extend(o.factory_env.iter().cloned());
     env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     env.extend(o.stack_image_env.iter().cloned());
     let mut model_credentials = vec![
@@ -196,6 +200,7 @@ pub fn local_disconnect_commands(o: &LocalCommsOpts) -> Vec<OpsCommand> {
     }
     worker_env.extend(otel_endpoint_env_override(!o.observability));
     worker_env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
+    worker_env.extend(o.factory_env.iter().cloned());
     worker_env.push(("COMPOSE_PROJECT_NAME".into(), o.project.clone()));
     worker_env.extend(o.stack_image_env.iter().cloned());
     vec![
@@ -982,6 +987,7 @@ mod tests {
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
             rustfs_bundles: false,
+            factory_env: Vec::new(),
         }
     }
 
@@ -1003,6 +1009,7 @@ mod tests {
             stack_image_env: Vec::new(),
             stack_secret_env: Vec::new(),
             rustfs_bundles: false,
+            factory_env: Vec::new(),
         });
         assert_eq!(cmds.len(), 1);
         let line = cmds[0].display();

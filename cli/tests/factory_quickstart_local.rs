@@ -24,10 +24,19 @@
 //! 4. `local_rejects_non_github_forge_non_numeric_app_id_and_bad_pem` —
 //!    Passing a non-GitHub forge, non-numeric `--app-id`, or non-PEM key file
 //!    with `--local` fails closed before invoking Docker or GitHub.
+//!
+//! The rest run the whole setup against a `docker` stub that records what each
+//! compose child was given, a fake GitHub and a fake platform API.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+
+use crate::support::{executable, serve, MockServer, Request, Response};
 
 fn curie_bin() -> &'static str {
     env!("CARGO_BIN_EXE_curie")
@@ -266,4 +275,393 @@ fn local_rejects_non_github_forge_non_numeric_app_id_and_bad_pem() {
     let _ = fs::remove_dir_all(bad_pem.parent().unwrap());
     assert!(!bad_pem_out.status.success());
     assert!(String::from_utf8_lossy(&bad_pem_out.stderr).contains("valid PEM"));
+}
+
+/// Volumes are lines of `$STATE/volumes`. Every compose child appends one JSON
+/// line of the variables under test to `$STATE/compose`.
+const DOCKER: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+state, args = os.environ["STATE"], sys.argv[1:]
+volumes = os.path.join(state, "volumes")
+def known():
+    return open(volumes).read().split() if os.path.exists(volumes) else []
+if args[:2] == ["volume", "inspect"]:
+    if args[2] in known():
+        sys.exit(0)
+    sys.exit("Error: no such volume: " + args[2])
+if args[:2] == ["volume", "create"]:
+    open(volumes, "a").write(args[-1] + "\n")
+elif args[0] == "run":
+    open(os.path.join(state, "seed-args"), "w").write(json.dumps(args))
+    open(os.path.join(state, "key"), "w").write(sys.stdin.read())
+elif args[0] == "compose":
+    names = ["FACTORY_ENABLED", "CURIE_FORGES", "GITHUB_REPO_ALLOWLIST", "GITHUB_APP_PRIVATE_KEY",
+             "GITHUB_APP_PRIVATE_KEY_FILE", "CURIE_DELIVERY_BUDGET_S", "CURIE_RUNNER_TOTAL_TIMEOUT_S"]
+    line = {"args": args, "env": {name: os.environ.get(name, "") for name in names}}
+    open(os.path.join(state, "compose"), "a").write(json.dumps(line) + "\n")
+    if "down" in args and "-v" in args and os.path.exists(volumes):
+        os.remove(volumes)
+"#;
+
+/// The agents the fake platform holds, by name, each with its budget.
+type Agents = Arc<Mutex<BTreeMap<String, Value>>>;
+
+fn platform(request: &Request, agents: &Agents) -> Response {
+    let path = request.path.split('?').next().unwrap();
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let body: Value = serde_json::from_slice(&request.body).unwrap_or_default();
+    let mut agents = agents.lock().unwrap();
+    let shown = |agent: &Value| {
+        let mut agent = agent.clone();
+        agent.as_object_mut().unwrap().remove("budget");
+        agent
+    };
+    let answer = match (request.method.as_str(), parts.as_slice()) {
+        ("GET", ["agents"]) => agents.values().map(shown).collect(),
+        ("POST", ["agents"]) => {
+            let name = body["name"].as_str().unwrap().to_string();
+            let agent = json!({
+                "id": name, "name": name, "channels": [body["channel"]],
+                "created_at": "2027-01-02T00:00:00Z", "memory": false, "memory_writes": true,
+                "publication_policy": "approve", "execution_deadline_seconds": null,
+                "budget": {"max_usd_per_day": null, "max_output_tokens_per_run": null},
+            });
+            agents.insert(name, agent.clone());
+            return Response::json(201, &shown(&agent).to_string());
+        }
+        ("GET", ["agents", id]) => shown(&agents[*id]),
+        ("PATCH", ["agents", id]) => {
+            let agent = agents.get_mut(*id).unwrap();
+            agent
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            shown(agent)
+        }
+        ("GET", ["agents", id, "budget"]) => agents[*id]["budget"].clone(),
+        ("PATCH", ["agents", id, "budget"]) => {
+            let budget = &mut agents.get_mut(*id).unwrap()["budget"];
+            budget
+                .as_object_mut()
+                .unwrap()
+                .extend(body.as_object().unwrap().clone());
+            budget.clone()
+        }
+        ("POST", ["agents", id, "channels"]) => {
+            let agent = agents.get_mut(*id).unwrap();
+            agent["channels"].as_array_mut().unwrap().push(body);
+            shown(agent)
+        }
+        ("POST", ["agents", id, "versions"]) => {
+            json!({"id": "v1", "agent_id": id, "version_label": "v1", "created_by": "test",
+                   "created_at": "2027-01-02T00:00:00Z"})
+        }
+        ("PUT", ["agents", _, "versions", _, "bundle"]) => {
+            json!({"version_id": "v1", "bundle_ref": "b", "bundle_sha256": "s", "size_bytes": 1})
+        }
+        ("GET", ["agents", _, "versions", _, "connectors"]) => {
+            json!({"manifests": [], "owned_secret_name": "", "owned_secret_keys": [],
+                   "mcp_entries": {}, "version_id": "v1", "triggers": []})
+        }
+        ("GET", ["deployments"]) => json!([]),
+        ("POST", ["deployments"]) => {
+            json!({"id": "d1", "agent_id": "a", "version_id": "v1", "environment": "prod",
+                   "workspace_enabled": false, "status": "active",
+                   "deployed_at": "2027-01-02T00:00:00Z"})
+        }
+        _ => return Response::json(404, r#"{"detail":"not found"}"#),
+    };
+    Response::json(200, &answer.to_string())
+}
+
+fn github(request: &Request) -> Response {
+    let path = request.path.split('?').next().unwrap();
+    let id = match path.split('/').nth(3) {
+        Some("one") => 1,
+        Some("two") => 2,
+        _ => 0,
+    };
+    match (request.method.as_str(), path) {
+        ("GET", "/app") => Response::json(200, r#"{"id":123456,"slug":"acme-factory"}"#),
+        ("POST", "/app/installations/42/access_tokens") => {
+            Response::json(201, r#"{"token":"ghs_fixture"}"#)
+        }
+        ("GET", path) if path.ends_with("/installation") => Response::json(200, r#"{"id":42}"#),
+        ("GET", path) if path.starts_with("/repos/") => {
+            Response::json(200, &json!({ "id": id }).to_string())
+        }
+        ("POST", path) if path.ends_with("/labels") => Response::json(201, "{}"),
+        _ => Response::json(404, "{}"),
+    }
+}
+
+struct Stack {
+    dir: tempfile::TempDir,
+    agents: Agents,
+    github: MockServer,
+    platform: MockServer,
+}
+
+impl Stack {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("bin")).unwrap();
+        executable::install_in(&dir.path().join("bin"), "docker", DOCKER);
+        let bundle = dir.path().join("bundle");
+        fs::create_dir_all(bundle.join(".claude-plugin")).unwrap();
+        fs::write(
+            bundle.join(".claude-plugin/plugin.json"),
+            r#"{"name":"dark-factory","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let key = Command::new("openssl")
+            .args(["genrsa", "2048"])
+            .output()
+            .unwrap();
+        fs::write(dir.path().join("app.pem"), key.stdout).unwrap();
+        let agents = Agents::default();
+        let held = agents.clone();
+        Self {
+            agents,
+            github: serve(github),
+            platform: serve(move |request| platform(request, &held)),
+            dir,
+        }
+    }
+
+    fn curie(&self, args: &[&str]) -> Command {
+        let mut paths = vec![self.dir.path().join("bin")];
+        paths.extend(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        ));
+        let mut cmd = Command::new(curie_bin());
+        cmd.args(args)
+            .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/.."))
+            .env("PATH", std::env::join_paths(paths).unwrap())
+            .env("STATE", self.dir.path())
+            .env("HOME", self.dir.path())
+            .env("CURIE_CONFIG_DIR", self.dir.path().join("config"))
+            .env("CURIE_GITHUB_API_URL", &self.github.base_url)
+            .env("CURIE_API_URL", &self.platform.base_url)
+            .env("CURIE_API_KEY", "fixture-key")
+            .env("CURIE_CREDENTIALS", "sk-ant-fixture");
+        for name in [
+            "COMPOSE_FILE",
+            "COMPOSE_PROJECT_NAME",
+            "CURIE_FORGES",
+            "CURIE_OBJECT_STORE",
+            "CURIE_MODEL",
+            "CURIE_DELIVERY_BUDGET_S",
+            "CURIE_RUNNER_TOTAL_TIMEOUT_S",
+            "GITHUB_APP_PRIVATE_KEY",
+        ] {
+            cmd.env_remove(name);
+        }
+        cmd
+    }
+
+    fn quickstart(&self, repo: &str, app_id: &str, extra: &[&str]) -> Output {
+        let key = self.dir.path().join("app.pem");
+        let bundle = self.dir.path().join("bundle");
+        self.curie(&["--json", "factory", "quickstart", "--local", "--repo", repo])
+            .args(["--app-id", app_id, "--private-key-file"])
+            .arg(key)
+            .arg("--plugin-dir")
+            .arg(bundle)
+            .args(extra)
+            .output()
+            .unwrap()
+    }
+
+    fn ready(&self, repo: &str, extra: &[&str]) -> Value {
+        let output = self.quickstart(repo, "123456", extra);
+        assert!(output.status.success(), "{}", text(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn agent(&self, name: &str) -> Value {
+        self.agents.lock().unwrap()[name].clone()
+    }
+
+    /// The environment of each compose child since the last call.
+    fn composed(&self) -> Vec<Value> {
+        let log = self.dir.path().join("compose");
+        let raw = fs::read_to_string(&log).unwrap_or_default();
+        let _ = fs::remove_file(&log);
+        raw.lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+}
+
+fn text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned() + &String::from_utf8_lossy(&output.stderr)
+}
+
+#[test]
+fn local_limits_are_set_on_the_agent_and_a_rerun_keeps_them() {
+    let stack = Stack::new();
+    let flags = [
+        "--budget",
+        "2",
+        "--output-tokens",
+        "10000",
+        "--execution-deadline",
+        "1800",
+    ];
+    for extra in [&flags[..], &[]] {
+        let shown = stack.ready("acme-corp/one", extra);
+        assert_eq!(shown["budget_usd"], 2.0, "{extra:?} {shown}");
+        assert_eq!(shown["output_tokens_per_run"], 10_000, "{extra:?} {shown}");
+        assert_eq!(
+            shown["execution_deadline_seconds"], 1800,
+            "{extra:?} {shown}"
+        );
+        let agent = stack.agent("dark-factory");
+        assert_eq!(agent["budget"]["max_usd_per_day"], 2.0, "{agent}");
+        assert_eq!(agent["budget"]["max_output_tokens_per_run"], 10_000);
+        assert_eq!(agent["execution_deadline_seconds"], 1800);
+        assert_eq!(agent["publication_policy"], "auto");
+    }
+    // The stack's own ceiling leaves room for every agent's deadline.
+    let env = &stack.composed()[0]["env"];
+    assert_eq!(env["CURIE_DELIVERY_BUDGET_S"], "10800");
+    assert_eq!(env["CURIE_RUNNER_TOTAL_TIMEOUT_S"], "10800");
+
+    let defaults = stack.ready(
+        "acme-corp/one",
+        &["--agent", "second", "--label", "second-label"],
+    );
+    assert_eq!(defaults["budget_usd"], 25.0, "{defaults}");
+    assert_eq!(defaults["output_tokens_per_run"], 500_000);
+    assert_eq!(defaults["execution_deadline_seconds"], 10_800);
+    assert_eq!(
+        stack.agent("second")["budget"]["max_output_tokens_per_run"],
+        500_000
+    );
+    assert_eq!(
+        stack.agent("dark-factory")["budget"]["max_usd_per_day"],
+        2.0
+    );
+}
+
+#[test]
+fn local_second_repository_joins_the_first_and_another_app_is_refused() {
+    let stack = Stack::new();
+    stack.ready("acme-corp/one", &[]);
+    let shown = stack.ready("acme-corp/two", &["--agent", "second"]);
+    assert_eq!(
+        shown["github_app"]["repos"],
+        json!(["acme-corp/one", "acme-corp/two"])
+    );
+    let env = stack.composed().pop().unwrap()["env"].clone();
+    assert_eq!(
+        env["GITHUB_REPO_ALLOWLIST"],
+        r#"["acme-corp/one","acme-corp/two"]"#
+    );
+    let forges: Value = serde_json::from_str(env["CURIE_FORGES"].as_str().unwrap()).unwrap();
+    assert_eq!(forges["bindings"].as_array().unwrap().len(), 2);
+
+    fs::write(stack.dir.path().join("key"), "untouched").unwrap();
+    let refused = stack.quickstart("acme-corp/two", "999", &[]);
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(text(&refused).contains("123456"), "{}", text(&refused));
+    assert!(stack.composed().is_empty(), "the stack was restarted");
+    assert_eq!(
+        fs::read_to_string(stack.dir.path().join("key")).unwrap(),
+        "untouched"
+    );
+}
+
+#[test]
+fn local_factory_survives_every_restart_and_a_wipe_removes_it() {
+    let stack = Stack::new();
+    let plain_up = |stack: &Stack| {
+        let output = stack.curie(&["local", "up", "--minimal"]).output().unwrap();
+        assert!(output.status.success(), "{}", text(&output));
+        stack.composed().pop().unwrap()["env"].clone()
+    };
+    assert_eq!(plain_up(&stack)["FACTORY_ENABLED"], "");
+
+    stack.ready("acme-corp/one", &[]);
+    let pem = fs::read_to_string(stack.dir.path().join("app.pem")).unwrap();
+    assert_eq!(
+        fs::read_to_string(stack.dir.path().join("key")).unwrap(),
+        pem
+    );
+    let first = stack.composed().pop().unwrap()["env"].clone();
+    assert_eq!(first["FACTORY_ENABLED"], "true");
+    assert_eq!(first["GITHUB_APP_PRIVATE_KEY"], "", "the key is in a file");
+
+    for args in [
+        &["local", "down"][..],
+        &["local", "up", "--minimal"],
+        &["local", "rebuild", "curie-api"],
+        &["local", "comms", "--slack", "--disconnect"],
+    ] {
+        let output = stack
+            .curie(args)
+            .env("GITHUB_APP_PRIVATE_KEY", "another-key")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?} {}", text(&output));
+        for child in stack.composed() {
+            let verbs = child["args"].as_array().unwrap();
+            if verbs.contains(&json!("up")) {
+                assert_eq!(child["env"], first, "{args:?}");
+            }
+        }
+    }
+    // The saved file names the key's path and never holds the key.
+    let saved = stack.dir.path().join("config/local/curie.factory.json");
+    let body = fs::read_to_string(&saved).unwrap();
+    assert!(!body.contains("PRIVATE KEY"), "{body}");
+
+    let output = stack
+        .curie(&["local", "down", "--wipe", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(!saved.exists());
+    assert_eq!(plain_up(&stack)["FACTORY_ENABLED"], "");
+}
+
+#[test]
+fn local_settings_whose_volume_is_gone_are_dropped_with_a_warning() {
+    let stack = Stack::new();
+    stack.ready("acme-corp/one", &[]);
+    stack.composed();
+    fs::remove_file(stack.dir.path().join("volumes")).unwrap();
+    let output = stack.curie(&["local", "up", "--minimal"]).output().unwrap();
+    assert!(output.status.success(), "{}", text(&output));
+    assert!(
+        text(&output).contains("factory quickstart --local"),
+        "{}",
+        text(&output)
+    );
+    assert_eq!(stack.composed()[0]["env"]["FACTORY_ENABLED"], "");
+}
+
+#[test]
+fn local_label_conflicts_are_errors() {
+    let stack = Stack::new();
+    stack.ready("acme-corp/one", &["--label", "old-label"]);
+    // This agent already listens to another label there.
+    let own = stack.quickstart("acme-corp/one", "123456", &["--label", "new-label"]);
+    assert!(!own.status.success(), "{}", text(&own));
+    assert!(text(&own).contains("old-label"), "{}", text(&own));
+    assert!(
+        text(&own).contains("curie local surfaces"),
+        "{}",
+        text(&own)
+    );
+    // Another agent already listens to this label there.
+    let other = stack.quickstart(
+        "acme-corp/one",
+        "123456",
+        &["--label", "old-label", "--agent", "second"],
+    );
+    assert!(!other.status.success(), "{}", text(&other));
+    assert!(text(&other).contains("dark-factory"), "{}", text(&other));
+    assert!(!stack.agents.lock().unwrap().contains_key("second"));
 }

@@ -11812,11 +11812,8 @@
               "required": false
             },
             {
-              "default_values": [
-                "10800"
-              ],
               "global": false,
-              "help": "Per run execution deadline in seconds for the deployed agent",
+              "help": "Per run execution deadline in seconds for the deployed agent. Default: 10800. With --local, an agent that already has a deadline keeps it unless this is passed",
               "id": "execution_deadline",
               "long": "execution-deadline",
               "positional": false,

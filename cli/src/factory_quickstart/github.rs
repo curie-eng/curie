@@ -164,21 +164,7 @@ async fn read_bindings(common: &CommonOpts) -> Result<Vec<AgentBinding>> {
     let agents = crate::api::ApiClient::new(&url, &key)?
         .list_agents()
         .await?;
-    Ok(agents
-        .into_iter()
-        .flat_map(|agent| {
-            let name = agent.name;
-            agent
-                .channels
-                .into_iter()
-                .filter(|binding| binding.kind == "github")
-                .map(move |binding| AgentBinding {
-                    agent: name.clone(),
-                    repo: binding.address,
-                    trigger_label: binding.trigger_label,
-                })
-        })
-        .collect())
+    Ok(super::github_bindings(agents))
 }
 
 /// What a run read from the serving release: its snapshot, recorded

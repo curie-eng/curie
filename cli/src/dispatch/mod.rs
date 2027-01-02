@@ -791,7 +791,9 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                         observability,
                         build,
                         model,
-                        execution_deadline_seconds: execution_deadline,
+                        execution_deadline_seconds: execution_deadline
+                            .unwrap_or(curie::factory_quickstart::DEFAULT_DEADLINE_SECONDS),
+                        execution_deadline_flag: execution_deadline,
                         budget_usd: budget,
                         output_tokens,
                         agent,

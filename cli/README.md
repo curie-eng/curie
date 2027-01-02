@@ -44,9 +44,16 @@ Source builds from this branch also accept `curie software` as an alias for
 `factory` spelling with a released CLI until the alias is included in a release.
 For single-user local development without Kubernetes, pass `--local` to
 `curie factory quickstart` (GitHub only; optional `--observability` and `--build`)
-to seed the GitHub App key into Docker, start `curie local up --minimal`, deploy
-the factory bundle, bind each `github=<owner/repo>` surface, and enable automatic
-publication.
+to seed the GitHub App key into Docker, start `curie local up --minimal`, set the
+agent's deadline, budget and automatic publication, deploy the factory bundle, and
+bind each `github=<owner/repo>` surface. The settings are saved per compose project
+in `<config dir>/local/<project>.factory.json` (default `~/.config/curie`, mode
+0600, no secret inside), so `curie local up`, `local rebuild` and `local comms`
+keep the factory on with no flag. The App key itself stays in the project's
+`curie_bundles` volume, where only the API's user can read it. Another run adds its
+repositories and its agent to the same factory; one stack serves one GitHub App, and
+another `--app-id` is refused. `curie local down --wipe` removes the settings and the
+key.
 
 Choose `codex`, `claude-code`, `copilot`, `gemini` (Gemini CLI), or `cursor`.
 By default the skills are installed in the current repository root; outside Git,
@@ -547,7 +554,7 @@ socket mount refers to the daemon host's socket.
 
 | Command | What it does |
 |---|---|
-| `curie local up` | Bring the compose stack up (`--profile core --profile ui` by default; `--minimal` omits `ui`; `--observability` adds `observability`; both compose cleanly) and print URLs.<br>• `--project` / `COMPOSE_PROJECT_NAME` and repeated `-f` / `COMPOSE_FILE` select an isolated stack; a custom project requires ordered files (candidate compose.dev.yaml then override) and matching host endpoints, otherwise usage exit 2 (#2780).<br>• `--observability` starts RustFS, ClickHouse, Langfuse, and the OTel Collector.<br>• Agent bundles live on a local volume. A stack whose only bundles are in RustFS (every stack from v0.18 or earlier) keeps them there and also starts RustFS (`--profile storage`); `CURIE_OBJECT_STORE=s3` or `filesystem` overrides the choice.<br>• `--slack` appends `--profile slack`.<br>• `--build` builds the stack's images from the source checkout as `:dev` and runs those instead of the published ones; it needs a compose file that substitutes the image tags, so a release-channel `curie` must pass `-f compose.dev.yaml` or it refuses before building anything (#1926).<br>• `--local-model [<id>]` adds the `local-model` profile and routes runners at the compose Ollama (default `qwen3:4b`). Same pre-provisioning rule as `skill up`: the ~8.9 GB image and the model must already be cached or `up` refuses before starting anything; `--pull-model` accepts the download for that run (ADR 0093, #1183).<br>• `--env-file <PATH>` reads the model credential from a bundle `.env` as a last resort (precedence: shell env > file; only `CURIE_CREDENTIALS`/`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`, and the value never reaches argv or logs), so the stack boots live with no `set -a; source .env` step (#749). |
+| `curie local up` | Bring the compose stack up (`--profile core --profile ui` by default; `--minimal` omits `ui`; `--observability` adds `observability`; both compose cleanly) and print URLs.<br>• `--project` / `COMPOSE_PROJECT_NAME` and repeated `-f` / `COMPOSE_FILE` select an isolated stack; a custom project requires ordered files (candidate compose.dev.yaml then override) and matching host endpoints, otherwise usage exit 2 (#2780).<br>• `--observability` starts RustFS, ClickHouse, Langfuse, and the OTel Collector.<br>• Agent bundles live on a local volume. A stack whose only bundles are in RustFS (every stack from v0.18 or earlier) keeps them there and also starts RustFS (`--profile storage`); `CURIE_OBJECT_STORE=s3` or `filesystem` overrides the choice.<br>• A Software Factory set up with `curie factory quickstart --local` comes back on every start. A shell that sets `CURIE_FORGES` configures the factory itself and replaces it for that start.<br>• `--slack` appends `--profile slack`.<br>• `--build` builds the stack's images from the source checkout as `:dev` and runs those instead of the published ones; it needs a compose file that substitutes the image tags, so a release-channel `curie` must pass `-f compose.dev.yaml` or it refuses before building anything (#1926).<br>• `--local-model [<id>]` adds the `local-model` profile and routes runners at the compose Ollama (default `qwen3:4b`). Same pre-provisioning rule as `skill up`: the ~8.9 GB image and the model must already be cached or `up` refuses before starting anything; `--pull-model` accepts the download for that run (ADR 0093, #1183).<br>• `--env-file <PATH>` reads the model credential from a bundle `.env` as a last resort (precedence: shell env > file; only `CURIE_CREDENTIALS`/`CLAUDE_CODE_OAUTH_TOKEN`/`ANTHROPIC_API_KEY`, and the value never reaches argv or logs), so the stack boots live with no `set -a; source .env` step (#749). |
 | `curie local down` | Stop the compose stack (`docker compose down`), keeping volumes. |
 | `curie local status` | Show the compose stack's service status (`docker compose ps`). |
 | `curie local observability` | Print the local platform's observability surfaces: Curie Console, Langfuse UI (traces / cost / evals), and the Curie API base. URLs are printed only; pass `--open` to also open the browsable ones (Console, Langfuse) in a browser. Langfuse runs only after `curie local up --observability`. `--json` never opens a browser. |
