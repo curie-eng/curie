@@ -494,6 +494,7 @@ class JiraTracker:
                 self._mention_notices(
                     ref,
                     comments[issue_id],
+                    histories[issue_id],
                     start,
                     window,
                     known,
@@ -607,10 +608,27 @@ class JiraTracker:
             notices.append(_Pending(ref, actor, history_id, Disposition.ADMIT, created))
         return notices
 
+    def _carried(self, histories: Sequence[Mapping[str, Any]], at: int) -> bool:
+        """Whether the issue carried the label at ``at``, from the changelog
+        entries that touch it. Before the first of them, it did unless that one
+        adds it."""
+
+        touching = [
+            (created, adds_label(history, self.label))
+            for history in histories
+            if (adds_label(history, self.label) or removes_label(history, self.label))
+            and (created := jira_ms(history.get("created"))) is not None
+        ]
+        earlier = [adds for created, adds in touching if created <= at]
+        if earlier:
+            return earlier[-1]
+        return not touching or not touching[0][1]
+
     def _mention_notices(
         self,
         ref: TrackerIssueRef,
         comments: Sequence[Mapping[str, Any]],
+        histories: Sequence[Mapping[str, Any]],
         start: Cursor | None,
         window: int | None,
         known: frozenset[str],
@@ -629,7 +647,10 @@ class JiraTracker:
         first poll again, so a comment remembered here and never delivered
         would be lost. The answer core's fence refuses a comment older than
         the question, its receipt makes a replay harmless, and a replayed
-        mention replays under its request id."""
+        mention replays under its request id.
+
+        A later poll drops a mention made while the issue did not carry the
+        label: the run reads it with the ticket, and it asks for no revision."""
 
         disposition = Disposition.ANSWER if answering else Disposition.MENTION
         notices: list[_Pending] = []
@@ -657,8 +678,9 @@ class JiraTracker:
             if window is not None and created < window:
                 continue
             considered[token] = created
-            if token not in known:
-                notices.append(_Pending(ref, actor, str(comment_id), disposition, created))
+            if token in known or not (answering or self._carried(histories, created)):
+                continue
+            notices.append(_Pending(ref, actor, str(comment_id), disposition, created))
         return notices
 
     async def _cancellation(self, ref: TrackerIssueRef) -> _Pending | None:
