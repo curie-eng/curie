@@ -527,6 +527,7 @@ services:
       CURIE_FORGES: ${CURIE_FORGES:-}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_PRIVATE_KEY: ${GITHUB_APP_PRIVATE_KEY:-}
+      GITHUB_APP_PRIVATE_KEY_FILE: ${GITHUB_APP_PRIVATE_KEY_FILE:-}
       GITHUB_WEBHOOK_SECRET: ${GITHUB_WEBHOOK_SECRET:-dev-webhook-secret}
       GITHUB_REPO_ALLOWLIST: ${GITHUB_REPO_ALLOWLIST:-[]}
       # Provider reads authenticate to the gateway with an API-only credential.
@@ -790,6 +791,9 @@ services:
       # mapping value: unset stays null, empty stays empty, and a set value is
       # that value. Do not give it an empty default.
       - CURIE_DELIVERY_BUDGET_S=${CURIE_DELIVERY_BUDGET_S:-600}
+      # How long one runner request may take, at most the budget above. A factory
+      # run is one long request, so quickstart raises both together.
+      - CURIE_RUNNER_TOTAL_TIMEOUT_S=${CURIE_RUNNER_TOTAL_TIMEOUT_S:-600}
       - CURIE_HOOK_CLAIM_LEASE_S
     restart: unless-stopped
 

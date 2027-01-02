@@ -613,6 +613,9 @@ class Settings(BaseSettings):
     # in the installation, so it is the most sensitive value here: never log it,
     # never place it in argv.
     github_app_private_key: str = ""
+    # A file that holds the same key, read once at boot when the value above is
+    # blank, so the key can stay out of the environment.
+    github_app_private_key_file: str = ""
     github_app_timeout_seconds: float = 15.0
     # Repositories the runtime workspace selector may bind to a thread. Exact
     # owner/repository entries and owner-wide owner/* entries are supported.
@@ -1640,6 +1643,17 @@ class Settings(BaseSettings):
         ]
         if invalid:
             raise ValueError("GITHUB_REPO_ALLOWLIST entries must be owner/repository or owner/*")
+        return self
+
+    @model_validator(mode="after")
+    def _read_github_app_private_key_file(self) -> "Settings":
+        path = self.github_app_private_key_file
+        if not path or self.github_app_private_key.strip():
+            return self
+        try:
+            self.github_app_private_key = Path(path).read_text()
+        except OSError:
+            raise ValueError(f"GITHUB_APP_PRIVATE_KEY_FILE {path} cannot be read") from None
         return self
 
     @model_validator(mode="after")

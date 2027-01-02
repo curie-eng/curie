@@ -479,6 +479,9 @@ pub struct QuickstartOpts {
     pub build: bool,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
+    /// `--execution-deadline` as the operator passed it. `--local` keeps the
+    /// deadline an agent already has when this is None.
+    pub execution_deadline_flag: Option<u32>,
     /// `--budget`. None selects the ceiling from the model ([`quickstart_budget`]).
     pub budget_usd: Option<f64>,
     /// `--output-tokens`. None keeps the agent's allowance, or sets
@@ -1179,9 +1182,7 @@ impl QuickstartOutput {
     /// name, which the result does not carry.
     pub fn console_access_hint(&self, namespace: &str, release: &str) -> Option<String> {
         match self {
-            Self::Ready { context, .. } | Self::AgentAdded { context, .. }
-                if context != "local" =>
-            {
+            Self::Ready { context, .. } | Self::AgentAdded { context, .. } => {
                 Some(console_access_hint(context, namespace, release))
             }
             _ => None,
@@ -1839,28 +1840,43 @@ fn check_allowlist_kept(input: &PlanInput, recorded: &RecordedIntake) -> Result<
 /// label. Another agent may not hold the requested effective label on a
 /// repository, and this agent's own binding there must already carry it.
 fn check_bindings(input: &PlanInput) -> Result<()> {
-    let install = input.recorded.as_ref().map(|r| r.install_label.as_str());
-    let requested = input.label.as_deref().or(install);
-    for repo in &input.repos {
-        for binding in input
-            .bindings
+    check_agent_bindings(
+        "cluster",
+        &input.agent,
+        input.label.as_deref(),
+        input.recorded.as_ref().map(|r| r.install_label.as_str()),
+        &input.repos,
+        &input.bindings,
+    )
+}
+
+/// [`check_bindings`] on what the API of either tier lists. `tier` names the
+/// command that removes a surface.
+fn check_agent_bindings(
+    tier: &str,
+    agent: &str,
+    label: Option<&str>,
+    install: Option<&str>,
+    repos: &[String],
+    bindings: &[AgentBinding],
+) -> Result<()> {
+    let requested = label.or(install);
+    for repo in repos {
+        for binding in bindings
             .iter()
             .filter(|binding| binding.repo.eq_ignore_ascii_case(repo))
         {
             let held = binding.trigger_label.as_deref().or(install);
             let shown = |label: Option<&str>| label.unwrap_or("the install label").to_string();
-            if binding.agent == input.agent {
+            if binding.agent == agent {
                 if held != requested {
                     return Err(CliError::usage(format!(
-                        "agent {} already holds github={repo} under label {}, not {}; run `curie cluster surfaces {} --remove github={repo}`, then rerun",
-                        input.agent,
+                        "agent {agent} already holds github={repo} under label {}, not {}; run `curie {tier} surfaces {agent} --remove github={repo}`, then rerun. An agent's only surface cannot be removed; in that case pass a new --agent",
                         shown(held),
                         shown(requested),
-                        input.agent
                     ))
                     .with_fix(format!(
-                        "run curie cluster surfaces {} --remove github={repo} and rerun",
-                        input.agent
+                        "run curie {tier} surfaces {agent} --remove github={repo} and rerun"
                     ))
                     .into());
                 }
@@ -2508,20 +2524,46 @@ async fn ensure_factory_agent(
     )
     .await?;
     let client = crate::api::ApiClient::new(&url, &key)?;
-    let result = async {
-        let agent = client
-            .find_or_create_agent(agent, binding, repo_full_name)
-            .await?;
-        let budget = client.get_budget(&agent.id).await?;
-        Ok(HeldAgent {
-            agent,
-            max_usd: budget.max_usd_per_day,
-            max_output_tokens: budget.max_output_tokens_per_run,
-        })
-    }
-    .await;
+    let result = held_factory_agent(&client, agent, binding, repo_full_name).await;
     drop(port_forward);
     result
+}
+
+/// The agent named `agent`, created when it is missing, with its limits.
+async fn held_factory_agent(
+    client: &crate::api::ApiClient,
+    agent: &str,
+    binding: ChannelBindingWrite,
+    repo_full_name: Option<&str>,
+) -> Result<HeldAgent> {
+    let agent = client
+        .find_or_create_agent(agent, binding, repo_full_name)
+        .await?;
+    let budget = client.get_budget(&agent.id).await?;
+    Ok(HeldAgent {
+        agent,
+        max_usd: budget.max_usd_per_day,
+        max_output_tokens: budget.max_output_tokens_per_run,
+    })
+}
+
+/// Every GitHub binding of `agents`.
+fn github_bindings(agents: Vec<crate::api::Agent>) -> Vec<AgentBinding> {
+    agents
+        .into_iter()
+        .flat_map(|agent| {
+            let name = agent.name;
+            agent
+                .channels
+                .into_iter()
+                .filter(|binding| binding.kind == "github")
+                .map(move |binding| AgentBinding {
+                    agent: name.clone(),
+                    repo: binding.address,
+                    trigger_label: binding.trigger_label,
+                })
+        })
+        .collect()
 }
 
 /// The agent a quickstart deploys to, with the limits it has now.
@@ -4515,6 +4557,25 @@ mod tests {
         assert!(check(ClusterProvider::K3s, None, None).is_ok());
         assert!(check(ClusterProvider::K3s, Some("default"), None).is_err());
         assert!(check(ClusterProvider::K3s, Some("kind-curie-factory"), None).is_err());
+    }
+
+    #[test]
+    fn a_kube_context_named_local_keeps_its_access_hint() {
+        let added = QuickstartOutput::AgentAdded {
+            context: "local".into(),
+            agent: DEFAULT_AGENT.into(),
+            repos: vec!["acme/widgets".into()],
+            trigger_label: None,
+            effective_label: "curie-factory".into(),
+            bundle: "published".into(),
+            runner_image: None,
+            deadline_seconds: DEFAULT_DEADLINE_SECONDS,
+            budget_usd: DEFAULT_BUDGET_USD,
+            output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+            credit_remaining_usd: None,
+        };
+        let hint = added.console_access_hint("curie", "curie");
+        assert!(hint.is_some_and(|hint| hint.contains("cluster access")));
     }
 
     #[test]

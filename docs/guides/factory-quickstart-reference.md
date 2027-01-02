@@ -66,6 +66,35 @@ under `.github/`. Start with a bounded issue in a small repository; larger
 builds and other toolchains need the setup described in the
 [bundle reference](../../examples/dark-factory/README.md#deploy-it-as-the-factory-agent).
 
+## Local setup without Kubernetes
+
+`curie factory quickstart --local` runs the factory on the Docker Compose stack
+of `curie local up`, for one person on one machine. It supports GitHub only and
+needs Docker and the App flags from the walkthrough below. The budget, the output
+limit and the execution deadline follow the rules above, and the result shows the
+values the agent really has. `--execution-deadline` is kept as well: an agent
+that already has a deadline keeps it unless you pass the flag.
+
+- **Restarts.** The factory comes back with `curie local up`, `curie local
+  rebuild` and `curie local comms`, with no flag. The model key must be there
+  too: save it once with `curie secrets set CURIE_CREDENTIALS`, or the stack
+  runs the fake model.
+- **More repositories.** Run the command again with another `--repo`, and
+  another `--agent` if you want one. Repositories that already work stay.
+- **One GitHub App.** A stack serves one App. Another `--app-id` is refused
+  before anything changes.
+- **Run time.** The worker of the whole stack lets a run take up to the longest
+  deadline set by quickstart, at least 10800 seconds, as on a cluster. Each
+  agent's own deadline ends its runs earlier. A shell that sets
+  `CURIE_DELIVERY_BUDGET_S` or `CURIE_RUNNER_TOTAL_TIMEOUT_S` chooses that limit
+  itself. The command refuses a value that would end a run before its deadline,
+  and a `CURIE_HOOK_CLAIM_LEASE_S` below the limit.
+- **Errors.** When a step fails, the stack goes back to the factory settings and
+  the App key it had before. An agent that existed gets its model, deadline,
+  budget, publication policy and repositories back, and one that the run created is removed.
+- **Removal.** `curie local down --wipe` removes the factory settings and the
+  App key with the rest of the stack's data.
+
 ## What you need
 
 | Tool | Used for |

@@ -270,8 +270,13 @@ fn classify_volume_inspect(success: bool, stderr: &[u8]) -> VolumeProbe {
     }
 }
 
-/// Write the store 0600 inside a 0700 directory.
 fn store(path: &Path, creds: &LocalStackCredentials) -> Result<()> {
+    let body = serde_json::to_vec_pretty(creds).context("serializing local stack credentials")?;
+    write_private_in_dir(path, &body)
+}
+
+/// Write `body` to `path` 0600 inside a 0700 directory.
+pub(crate) fn write_private_in_dir(path: &Path, body: &[u8]) -> Result<()> {
     let dir = path
         .parent()
         .context("local stack credential path has no parent directory")?;
@@ -283,8 +288,7 @@ fn store(path: &Path, creds: &LocalStackCredentials) -> Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .with_context(|| format!("securing local credential dir {}", dir.display()))?;
     }
-    let body = serde_json::to_vec_pretty(creds).context("serializing local stack credentials")?;
-    crate::secrets::write_private(path, &body)
+    crate::secrets::write_private(path, body)
 }
 
 #[cfg(test)]

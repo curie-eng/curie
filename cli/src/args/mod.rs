@@ -1612,8 +1612,10 @@ pub(crate) enum FactoryAction {
         #[arg(long)]
         model: Option<String>,
         /// Per run execution deadline in seconds for the deployed agent.
-        #[arg(long, default_value_t = curie::factory_quickstart::DEFAULT_DEADLINE_SECONDS)]
-        execution_deadline: u32,
+        /// Default: 10800. With --local, an agent that already has a deadline
+        /// keeps it unless this is passed.
+        #[arg(long)]
+        execution_deadline: Option<u32>,
         /// USD ceiling per model session, by the agent SDK's own estimate.
         /// Defaults to 25 for a Claude model on an Anthropic key. The SDK
         /// prices every other model at one flat rate, far above most of them,

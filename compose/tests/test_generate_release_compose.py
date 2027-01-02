@@ -1304,6 +1304,17 @@ def test_storage_profile_starts_rustfs_alone(label_index):
     assert storage == {"rustfs-perms", "rustfs", "rustfs-init"}, label
 
 
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_factory_settings_of_the_local_quickstart_reach_the_services(label_index):
+    """`curie factory quickstart --local` sets these; a missing name is dropped in silence."""
+    label, doc = compose_docs()[label_index]
+    api = service_env(doc, "curie-api")
+    worker = service_env(doc, "curie-worker")
+    assert api["GITHUB_APP_PRIVATE_KEY_FILE"] == "${GITHUB_APP_PRIVATE_KEY_FILE:-}", label
+    for name in ("CURIE_DELIVERY_BUDGET_S", "CURIE_RUNNER_TOTAL_TIMEOUT_S"):
+        assert worker[name] == f"${{{name}:-600}}", label
+
+
 def test_api_langfuse_host_uses_unset_only_default():
     doc = yaml.safe_load(DEV_TEXT)
     assert service_env(doc, "curie-api")["LANGFUSE_HOST"] == "${LANGFUSE_HOST-http://langfuse-web:3000}"

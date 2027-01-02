@@ -387,6 +387,10 @@ pub struct LocalOpts {
     /// [`crate::local_bundle_store::uses_rustfs`]. Every verb that recreates the
     /// api or the worker needs it: they must all read the store that holds them.
     pub rustfs_bundles: bool,
+    /// The compose environment of this stack's saved Software Factory, from
+    /// [`crate::local_factory::saved_compose_env`]. Empty without a factory.
+    /// Every verb that recreates the api or the worker needs it too.
+    pub factory_env: Vec<(String, String)>,
 }
 
 impl LocalOpts {
@@ -404,6 +408,7 @@ impl LocalOpts {
             build: None,
             stack_image_env: Vec::new(),
             rustfs_bundles: false,
+            factory_env: Vec::new(),
         }
     }
 
@@ -1088,6 +1093,33 @@ where
         .then_some(candidate)
 }
 
+/// The environment of `project`'s API container, or `None` when there is no
+/// container. A container that exists but cannot be read is an error.
+pub(crate) async fn api_container_env(project: &str) -> Result<Option<BTreeMap<String, String>>> {
+    let read = |command: OpsCommand| async move {
+        let (ok, stdout, stderr) = run_capture(&command).await?;
+        if !ok {
+            bail!("reading the local API container failed: {}", stderr.trim());
+        }
+        Ok(stdout)
+    };
+    let names = read(api_ps_command(project)).await?;
+    let Some(container) = names.lines().map(str::trim).find(|line| !line.is_empty()) else {
+        return Ok(None);
+    };
+    let args = ["inspect", "--format", "{{json .Config.Env}}", container];
+    let raw = read(OpsCommand::new("docker", args.map(plain).to_vec())).await?;
+    let entries: Vec<String> =
+        serde_json::from_str(raw.trim()).context("decoding the local API container")?;
+    Ok(Some(
+        entries
+            .iter()
+            .filter_map(|entry| entry.split_once('='))
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect(),
+    ))
+}
+
 /// Resolve `image` at the running local stack's tag when that candidate exists.
 /// Best-effort: any unreadable probe leaves compose's own default in force.
 pub(crate) async fn running_stack_image(image: &str, project: &str) -> Option<String> {
@@ -1286,6 +1318,7 @@ fn compose_model_env(o: &LocalOpts, model: Option<&str>) -> Vec<(String, String)
     // does not fall through to the else arm.
     env.extend(otel_endpoint_env_override(!o.observability));
     env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
+    env.extend(o.factory_env.iter().cloned());
     env.push(("COMPOSE_PROJECT_NAME".into(), o.resources.project.clone()));
     if !env.iter().any(|(k, _)| k == "CURIE_DOCKER_NETWORK") {
         env.push((
@@ -1725,6 +1758,7 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
         require_on_path("docker")?;
     }
     o.rustfs_bundles = crate::local_bundle_store::uses_rustfs(o.project(), o.dry_run).await?;
+    o.factory_env = crate::local_factory::saved_compose_env(o.project(), o.dry_run).await?;
     let cmd = with_stack_secret_env(
         up_command_with_model(&o, model.as_deref()),
         env_creds,
@@ -1869,6 +1903,8 @@ pub async fn rebuild(mut o: LocalRebuildOpts) -> Result<LocalRebuildOutput> {
     }
     o.common.rustfs_bundles =
         crate::local_bundle_store::uses_rustfs(o.common.project(), o.common.dry_run).await?;
+    o.common.factory_env =
+        crate::local_factory::saved_compose_env(o.common.project(), o.common.dry_run).await?;
     // #3557 under #853's rule: the recreated service must start on the same
     // install credentials the running stack uses. Those are the stored ones, or
     // none when the stack predates the store. Only `up` adopts CURIE_API_KEY or
@@ -2077,6 +2113,12 @@ pub async fn down(o: LocalDownOpts) -> Result<LocalDownOutput> {
     }
     match run_step(&cl, label, "stopped", &cmd).await {
         Ok(_) => {
+            // The GitHub App key went with the volumes.
+            if o.wipe {
+                if let Err(err) = crate::local_factory::save_settings(o.common.project(), None) {
+                    problems.push(format!("{err:#}"));
+                }
+            }
             if let Err(err) =
                 docker::cleanup_stack_claim_inputs(&o.common.resources.docker_network).await
             {
@@ -2576,6 +2618,7 @@ mod tests {
             stack_image_env: derived.clone(),
             stack_secret_env: Vec::new(),
             rustfs_bundles: false,
+            factory_env: Vec::new(),
         };
 
         // Each entry is one verb and the compose child it emits that RECREATES

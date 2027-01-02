@@ -1,5 +1,6 @@
 """Boot-time configuration contract for GitHub review-feedback ingress (#2275)."""
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -11,6 +12,7 @@ _REVIEW_ENV = (
     "GITHUB_REVIEW_RECONCILER_INTERVAL_S",
     "GITHUB_APP_ID",
     "GITHUB_APP_PRIVATE_KEY",
+    "GITHUB_APP_PRIVATE_KEY_FILE",
     "GITHUB_WEBHOOK_SECRET",
 )
 
@@ -95,3 +97,19 @@ def test_enabled_review_ingress_refuses_incomplete_or_inert_configuration(
         _enabled_settings(**overrides)
 
     assert offender in str(exc.value)
+
+
+def test_the_app_key_is_read_from_its_file(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key = tmp_path / "app.pem"
+    key.write_text("example-key-from-a-file")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", "")
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY_FILE", str(key))
+    assert Settings(_env_file=None).github_app_private_key == "example-key-from-a-file"
+
+    monkeypatch.setenv("GITHUB_APP_PRIVATE_KEY", "example-key-from-the-environment")
+    assert Settings(_env_file=None).github_app_private_key == "example-key-from-the-environment"
+
+
+def test_an_unreadable_app_key_file_stops_the_boot(tmp_path: Path) -> None:
+    with pytest.raises(ValidationError, match="GITHUB_APP_PRIVATE_KEY_FILE .*cannot be read"):
+        Settings(_env_file=None, github_app_private_key_file=str(tmp_path / "absent.pem"))

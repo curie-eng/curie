@@ -407,7 +407,7 @@ fn is_help_pointer(line: &str) -> bool {
     let opens = ["run '", "run \"", "see '", "see \""]
         .iter()
         .any(|opener| lower.starts_with(opener));
-    opens && lower.contains("--help")
+    (opens && lower.contains("--help")) || lower.starts_with("use --debug flag")
 }
 
 /// One-line reason drawn from a captured stderr: the last non-empty trimmed
@@ -7544,6 +7544,11 @@ mod tests {
         );
         let kubectl = "error: unknown flag: --foo\nSee 'kubectl get --help' for usage.\n";
         assert_eq!(failure_reason(kubectl), "error: unknown flag: --foo");
+        let helm = "Error: execution error at (curie/templates/worker.yaml:1:2): set a host\n\nUse --debug flag to render out invalid YAML\n";
+        assert_eq!(
+            failure_reason(helm),
+            "Error: execution error at (curie/templates/worker.yaml:1:2): set a host"
+        );
     }
 
     // REGRESSION GUARD, and the reason the naive inverse ("take the first
