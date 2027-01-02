@@ -40,36 +40,24 @@ pub fn compose_env(rustfs_bundles: bool) -> Option<(String, String)> {
     rustfs_bundles.then(|| (OBJECT_STORE_ENV.to_string(), S3.to_string()))
 }
 
-/// The `docker run` that reads both volumes, read only and without a network.
+/// The `docker` argv that reads both volumes, read only and without a network.
 /// `bundles_volume` is absent until the filesystem store was first used.
-fn read_stores_command(
+pub fn read_stores_args(
     rustfs_volume: &str,
     bundles_volume: Option<&str>,
     dry_run: bool,
-) -> OpsCommand {
-    let mut args = vec![plain("run"), plain("--rm")];
+) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into(), "--rm".into()];
     if dry_run {
-        args.push(plain("--pull=never"));
+        args.push("--pull=never".into());
     }
-    args.extend([
-        plain("--network"),
-        plain("none"),
-        plain("--user"),
-        plain("0"),
-        plain("-v"),
-        plain(format!("{rustfs_volume}:/data:ro")),
-    ]);
+    args.extend(["--network", "none", "--user", "0"].map(String::from));
+    args.extend(["-v".into(), format!("{rustfs_volume}:/data:ro")]);
     if let Some(volume) = bundles_volume {
-        args.extend([plain("-v"), plain(format!("{volume}:/bundles:ro"))]);
+        args.extend(["-v".into(), format!("{volume}:/bundles:ro")]);
     }
-    args.extend([
-        plain("--entrypoint"),
-        plain("/bin/sh"),
-        plain(RUSTFS_IMAGE),
-        plain("-c"),
-        plain(READ_STORES),
-    ]);
-    OpsCommand::new("docker", args)
+    args.extend(["--entrypoint", "/bin/sh", RUSTFS_IMAGE, "-c", READ_STORES].map(String::from));
+    args
 }
 
 async fn rustfs_holds_the_only_bundles(project: &str, dry_run: bool) -> Result<bool> {
@@ -86,7 +74,8 @@ async fn rustfs_holds_the_only_bundles(project: &str, dry_run: bool) -> Result<b
         VolumeProbe::Exists => Some(bundles_volume),
         VolumeProbe::Unknown => anyhow::bail!("docker did not answer for volume {bundles_volume}"),
     };
-    let command = read_stores_command(&rustfs_volume, bundles_volume.as_deref(), dry_run);
+    let args = read_stores_args(&rustfs_volume, bundles_volume.as_deref(), dry_run);
+    let command = OpsCommand::new("docker", args.into_iter().map(plain).collect());
     let (ok, stdout, stderr) = run_capture(&command)
         .await
         .context("reading the bundle volumes")?;
