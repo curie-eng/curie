@@ -4655,6 +4655,9 @@ and the CLI then show "platform default" without a number. A
 `DEFAULT_MAX_USD_PER_DAY` of 0 or less never let a run on the default budget
 start. Now the worker refuses it at start: remove it or set a number above 0.
 
+`maxOutputTokensPerRun: 0` never reached a run, and `helm upgrade` now refuses it:
+set a whole number of 1 or more, or remove the key to get 100000.
+
 A limit that gets lower can stop runs that finished before. A budget set on an
 agent with `curie <tier> budget` does not change.
 
