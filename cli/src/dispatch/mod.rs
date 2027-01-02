@@ -805,7 +805,11 @@ pub(crate) async fn run(command: Option<Command>) -> Result<()> {
                     },
                 )
                 .await?;
-                let hint = output.console_access_hint(&hint_namespace, &hint_release);
+                // The hint is a `cluster` command, so it follows the tier, not
+                // the name of the context.
+                let hint = (!local)
+                    .then(|| output.console_access_hint(&hint_namespace, &hint_release))
+                    .flatten();
                 emit(output)?;
                 if let Some(hint) = hint {
                     ui::ui().payload(&hint);

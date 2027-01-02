@@ -1179,9 +1179,7 @@ impl QuickstartOutput {
     /// name, which the result does not carry.
     pub fn console_access_hint(&self, namespace: &str, release: &str) -> Option<String> {
         match self {
-            Self::Ready { context, .. } | Self::AgentAdded { context, .. }
-                if context != "local" =>
-            {
+            Self::Ready { context, .. } | Self::AgentAdded { context, .. } => {
                 Some(console_access_hint(context, namespace, release))
             }
             _ => None,
@@ -4515,6 +4513,25 @@ mod tests {
         assert!(check(ClusterProvider::K3s, None, None).is_ok());
         assert!(check(ClusterProvider::K3s, Some("default"), None).is_err());
         assert!(check(ClusterProvider::K3s, Some("kind-curie-factory"), None).is_err());
+    }
+
+    #[test]
+    fn a_kube_context_named_local_keeps_its_access_hint() {
+        let added = QuickstartOutput::AgentAdded {
+            context: "local".into(),
+            agent: DEFAULT_AGENT.into(),
+            repos: vec!["acme/widgets".into()],
+            trigger_label: None,
+            effective_label: "curie-factory".into(),
+            bundle: "published".into(),
+            runner_image: None,
+            deadline_seconds: DEFAULT_DEADLINE_SECONDS,
+            budget_usd: DEFAULT_BUDGET_USD,
+            output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+            credit_remaining_usd: None,
+        };
+        let hint = added.console_access_hint("curie", "curie");
+        assert!(hint.is_some_and(|hint| hint.contains("cluster access")));
     }
 
     #[test]
