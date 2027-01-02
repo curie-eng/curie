@@ -533,6 +533,25 @@ class DockerPublicationCluster:
                 f"{_redact(_decode(proc.stderr).strip())}"
             )
 
+    def _remove_never_started(
+        self, container_name: str, inspected: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Remove a container that never ran; return the one that holds the name after all.
+
+        Without force, Docker refuses when another worker has started the
+        container since it was inspected. It may be pushing then, so it stays.
+        """
+
+        removed = self._run_docker(["rm", str(inspected.get("Id") or container_name)])
+        if removed.returncode == 0:
+            return None
+        current = self._inspect(container_name)
+        if current is not None and _never_started(current):
+            raise PublicationResourceError(
+                f"docker rm failed for {container_name}: {_redact(_decode(removed.stderr).strip())}"
+            )
+        return current
+
     def _validate_inspected(
         self,
         inspected: Mapping[str, Any],
@@ -583,15 +602,18 @@ class DockerPublicationCluster:
                 f"got {type(resources).__name__}"
             )
         existing = self._inspect(resources.container_name)
-        if existing is not None and not _never_started(existing):
+        if existing is not None and _never_started(existing):
+            existing = self._remove_never_started(resources.container_name, existing)
+        if existing is not None:
             self._validate_inspected(existing, resources)
             return
-        # A worker that died before the start leaves volumes, and maybe the
-        # container, behind. The seed cannot write into a used volume, and the
-        # old credential may have expired, so start from nothing.
-        self.cleanup_terminal(resources.names)
+        # A worker that died before the start leaves its volumes behind. The
+        # seed cannot write into a used volume, and the old credential may have
+        # expired, so start from nothing.
+        self._remove_volume(resources.cred_volume)
+        self._remove_volume(resources.pub_volume)
 
-        created_container = False
+        container_id: str | None = None
         try:
             pub_entries: list[tuple[str, bytes, int]] = [
                 ("publish.sh", resources.script.encode("utf-8"), 0o700),
@@ -667,10 +689,17 @@ class DockerPublicationCluster:
                     f"docker create failed for {resources.container_name}: "
                     f"{_redact(_decode(created.stderr).strip())}"
                 )
-            created_container = True
+            # By ID: another worker may have replaced this container since.
+            container_id = _decode(created.stdout).strip()
 
-            started = self._run_docker(["start", resources.container_name])
+            started = self._run_docker(["start", container_id])
             if started.returncode != 0:
+                if _is_not_found(started):
+                    # Replaced, so the name and the volumes are no longer ours.
+                    current = self._inspect(resources.container_name)
+                    if current is not None:
+                        self._validate_inspected(current, resources)
+                    return
                 raise PublicationResourceError(
                     f"docker start failed for {resources.container_name}: "
                     f"{_redact(_decode(started.stderr).strip())}"
@@ -680,8 +709,8 @@ class DockerPublicationCluster:
             # next observation, which adopts it or finds that nothing started.
             raise
         except BaseException:
-            if created_container:
-                self._run_docker(["rm", "-f", resources.container_name])
+            if container_id:
+                self._run_docker(["rm", "-f", container_id])
             self._run_docker(["volume", "rm", "-f", resources.cred_volume])
             self._run_docker(["volume", "rm", "-f", resources.pub_volume])
             raise
