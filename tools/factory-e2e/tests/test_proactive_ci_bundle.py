@@ -7,7 +7,13 @@ import sys
 from pathlib import Path
 
 import pytest
-from proactive_ci_bundle import DECLARATION, declaration_enabled, verified_bundle
+from proactive_ci_bundle import (
+    DECLARATION,
+    declaration_enabled,
+    readable_verification_declaration,
+    verified_bundle,
+)
+from proactive_ci_observation import FixtureTarget
 from proactive_ci_transcripts import build
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -81,10 +87,126 @@ def test_preamble_authorizes_the_lockfile_install_and_allows_the_package_index(t
     assert "Do not contact a package index" in off
 
 
-def test_live_and_scripted_installs_bind_the_declared_bundle():
-    source = (ROOT / "tools" / "factory-e2e" / "proactive_ci_live.py").read_text()
-    assert 'ROOT / "examples" / "coder"' not in source
-    assert source.count("bundle_dir=verified_bundle(ROOT, candidate.workdir, config)") == 2
+TARGET = FixtureTarget(
+    repository="acme-corp/acme-fixture",
+    repository_id=701,
+    ref="main",
+    head_sha="b" * 40,
+    wrapper_workflow_id=711,
+    child_workflow_id=712,
+    cron="7,22,37,52 * * * *",
+    job="UI (lint + vitest + build + Playwright)",
+    test_step="Unit tests (vitest)",
+    assertion="tests/conversion.test.js > one hundred centimeters is one meter",
+    wrapper_run_id=801,
+)
+
+
+def test_harness_reader_agrees_with_the_shared_declaration_vectors(tmp_path):
+    vector = json.loads((ROOT / "tests/vectors/verification-declaration.json").read_text())
+    for case in vector["cases"]:
+        bundle = tmp_path / case["id"]
+        checks = bundle / "verification" / "checks.json"
+        checks.parent.mkdir(parents=True)
+        checks.write_text(json.dumps(case["declaration"]))
+        assert readable_verification_declaration(bundle) is case.get("enrollable", case["valid"]), (
+            case["id"]
+        )
+    missing = tmp_path / "missing"
+    missing.mkdir()
+    assert readable_verification_declaration(missing) is False
+
+
+def test_scheduled_install_binds_the_declared_bundle_before_enroll(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+
+    import proactive_ci_live as live
+
+    @dataclass
+    class Config:
+        model: str = "fixture-model"
+        model_base_url: str | None = None
+        model_api_key: str | None = None
+        bundle_dir: Path = ROOT / "examples" / "dark-factory"
+
+    seen: dict[str, Path] = {}
+
+    class Candidate:
+        def __init__(self) -> None:
+            self.config = Config()
+            self.workdir = tmp_path
+
+        def default_branch_head(self) -> str:
+            return TARGET.head_sha
+
+        def install(self, *, egress_cidrs, extra_values) -> None:
+            seen["install"] = self.config.bundle_dir
+
+        def port_forward(self) -> None:
+            pass
+
+        def bind_agent(self, *, github_token: bool = True) -> None:
+            pass
+
+    monkeypatch.setattr(live, "_relay_pod", lambda *args: "192.0.2.1")
+    monkeypatch.setattr(live, "_workers", lambda *args: None)
+    monkeypatch.setattr(
+        live,
+        "_enroll",
+        lambda candidate, target: seen.setdefault("enroll", candidate.config.bundle_dir),
+    )
+    monkeypatch.setattr(live, "_scheduled_policy", lambda *args: None)
+    live._install_scheduled(Candidate(), {}, TARGET, None, False)
+    bound = tmp_path / "verified-bundle"
+    assert seen == {"install": bound, "enroll": bound}
+    assert json.loads((bound / "verification" / "checks.json").read_text()) == DECLARATION
+
+
+def test_live_repair_binds_the_declared_bundle(tmp_path, monkeypatch):
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    import proactive_ci_live as live
+
+    @dataclass
+    class Config:
+        model: str = "fixture-model"
+        model_base_url: str | None = None
+        model_api_key: str | None = None
+        bundle_dir: Path = ROOT / "examples" / "dark-factory"
+
+    class StopInstall(Exception):
+        pass
+
+    seen: dict[str, Path] = {}
+
+    class Candidate:
+        def __init__(self) -> None:
+            self.config = Config()
+            self.workdir = tmp_path
+
+        def install(self, **kwargs) -> None:
+            seen["install"] = self.config.bundle_dir
+            raise StopInstall
+
+    rehearsal = SimpleNamespace(
+        route=SimpleNamespace(model="fixture-model", access_token="fixture-credential"),
+        slot=1,
+    )
+    monkeypatch.setattr(live, "require_npm_egress", lambda *args: None)
+    monkeypatch.setattr(
+        live.Rehearsal, "from_config", staticmethod(lambda *args, **kwargs: rehearsal)
+    )
+    monkeypatch.setattr(live, "relay_source", lambda: "")
+    monkeypatch.setattr(live, "_relay_pod", lambda *args: "192.0.2.1")
+    monkeypatch.setattr(
+        live, "_run_candidate", lambda config, target, sha, evidence, run: run(Candidate())
+    )
+    with pytest.raises(StopInstall):
+        live.live_repair({}, TARGET, "c" * 40, tmp_path)
+    bound = tmp_path / "verified-bundle"
+    assert seen == {"install": bound}
+    assert json.loads((bound / "verification" / "checks.json").read_text()) == DECLARATION
 
 
 def test_transcripts_run_no_install_the_preamble_does_not_authorize(tmp_path):

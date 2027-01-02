@@ -21,7 +21,7 @@ from urllib.parse import quote
 import factory_e2e as fe
 from proactive_ci_admission import GENUINE_TRIGGER, SUBSTITUTED_TRIGGER
 from proactive_ci_budget import BudgetRefusal, RelayRoute, reserve_session
-from proactive_ci_bundle import verified_bundle
+from proactive_ci_bundle import readable_verification_declaration, verified_bundle
 from proactive_ci_egress import npm_egress_cidrs, require_npm_egress
 from proactive_ci_observation import (
     SLACK_ANSWER_PENDING,
@@ -845,11 +845,20 @@ def _scheduled_values(
     return values
 
 
+def _require_verification_declaration(candidate: Candidate) -> None:
+    bundle_dir = getattr(getattr(candidate, "config", None), "bundle_dir", None)
+    if not isinstance(bundle_dir, Path):
+        bundle_dir = Path(bundle_dir) if bundle_dir is not None else None
+    if bundle_dir is None or not readable_verification_declaration(bundle_dir):
+        raise Unverified("verification_declaration_missing")
+
+
 def _enroll(candidate: Candidate, target: FixtureTarget) -> dict[str, Any]:
     """Enroll the fixture's wrapper workflow in the bound agent's autonomy
     policy, the explicit administrative call scheduled intake waits for, and
     return the workflow's readback."""
 
+    _require_verification_declaration(candidate)
     agent_id = candidate.evidence.get("agent_id")
     headers = {"X-API-Key": candidate.api_key}
     status, _ = candidate.api(
@@ -1098,6 +1107,11 @@ def live_substituted_admission(
         # starts (an admitted WorkItem waits, and no branch is pushed), so no
         # bundle is deployed.
         candidate.bind_agent(github_token=False, bundle=False)
+        # Enrollment still checks the selected bundle's verification declaration.
+        candidate.config = replace(
+            candidate.config,
+            bundle_dir=verified_bundle(ROOT, candidate.workdir, config),
+        )
         enrollment = _enroll(candidate, target)
         _workers(candidate, 0)
         branches_before = _fixture_branches(candidate, target)
@@ -2194,6 +2208,7 @@ def _install_scheduled(
         model_api_key=session.route.access_token if session else secrets.token_urlsafe(32),
         bundle_dir=verified_bundle(ROOT, candidate.workdir, config),
     )
+    _require_verification_declaration(candidate)
     limit = session.route.max_tokens if session else 8192
     if needs_decision:
         from proactive_ci_live_actors import LiveActors
@@ -2615,6 +2630,10 @@ def live_scheduled_exclusions(
         candidate.install(egress_cidrs=(), extra_values=_scheduled_values(target))
         candidate.port_forward()
         candidate.bind_agent(github_token=False, bundle=False)
+        candidate.config = replace(
+            candidate.config,
+            bundle_dir=verified_bundle(ROOT, candidate.workdir, config),
+        )
         _enroll(candidate, target)
         _workers(candidate, 0)
         since = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

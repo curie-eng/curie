@@ -1750,7 +1750,10 @@ def test_leg2_drive_reports_structured_intake_reasons_only():
 
 
 class _EnrollingCandidate:
-    def __init__(self, *, status: int, workflows: list) -> None:
+    def __init__(self, *, status: int, workflows: list, bundle_dir: Path) -> None:
+        from types import SimpleNamespace
+
+        self.config = SimpleNamespace(bundle_dir=bundle_dir)
         self.evidence = {"agent_id": "agent"}
         self.api_key = "key"
         self.status = status
@@ -1765,10 +1768,18 @@ class _EnrollingCandidate:
         return 200, {"workflows": self.workflows}
 
 
-def test_leg2_enrolls_the_wrapper_workflow_and_reads_it_back():
+def _declared_bundle(tmp_path: Path) -> Path:
+    from proactive_ci_bundle import verified_bundle
+
+    return verified_bundle(ROOT, tmp_path, {})
+
+
+def test_leg2_enrolls_the_wrapper_workflow_and_reads_it_back(tmp_path):
     target = FixtureTarget(**load(DISPATCH)["target"])
     row = {"workflow_id": target.wrapper_workflow_id, "effective": {"level": 3}}
-    candidate = _EnrollingCandidate(status=201, workflows=[{"workflow_id": 1}, row])
+    candidate = _EnrollingCandidate(
+        status=201, workflows=[{"workflow_id": 1}, row], bundle_dir=_declared_bundle(tmp_path)
+    )
     assert proactive_ci_live._enroll(candidate, target) == row
     method, path, body = candidate.calls[0]
     assert (method, path) == ("POST", "/agents/agent/factory-autonomy/workflows")
@@ -1780,10 +1791,12 @@ def test_leg2_enrolls_the_wrapper_workflow_and_reads_it_back():
     ("status", "listed", "reason"),
     [(409, True, "candidate_enrollment_http_409"), (201, False, "candidate_enrollment_unread")],
 )
-def test_leg2_enrollment_refuses_a_refused_or_unread_enrollment(status, listed, reason):
+def test_leg2_enrollment_refuses_a_refused_or_unread_enrollment(tmp_path, status, listed, reason):
     target = FixtureTarget(**load(DISPATCH)["target"])
     workflows = [{"workflow_id": target.wrapper_workflow_id}] if listed else []
-    candidate = _EnrollingCandidate(status=status, workflows=workflows)
+    candidate = _EnrollingCandidate(
+        status=status, workflows=workflows, bundle_dir=_declared_bundle(tmp_path)
+    )
     with pytest.raises(Unverified, match=f"^{reason}$"):
         proactive_ci_live._enroll(candidate, target)
 
