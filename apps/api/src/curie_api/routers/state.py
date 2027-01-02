@@ -1102,6 +1102,21 @@ async def _get_entry_locked(
     return entry
 
 
+async def _commit_entry(session: AsyncSession, entry: WorkflowStateEntry) -> StateEntryOut:
+    """Commit one write and return exactly what it stored.
+
+    The row is read back before the commit, while this write still holds its
+    lock. Read after the commit, it could be another writer's value and version,
+    or already deleted.
+    """
+
+    await session.flush()
+    await session.refresh(entry)
+    written = StateEntryOut.model_validate(entry)
+    await session.commit()
+    return written
+
+
 async def _put_state(
     agent_id: uuid.UUID,
     scope: str | None,
@@ -1141,9 +1156,7 @@ async def _put_state(
             )
         entry.value = data.value
         entry.version += 1
-    await session.commit()
-    await session.refresh(entry)
-    return StateEntryOut.model_validate(entry)
+    return await _commit_entry(session, entry)
 
 
 @router.put(
@@ -1262,9 +1275,7 @@ async def _append_state(
         )
         entry.value = new_value
         entry.version += 1
-    await session.commit()
-    await session.refresh(entry)
-    return StateEntryOut.model_validate(entry)
+    return await _commit_entry(session, entry)
 
 
 @router.post(

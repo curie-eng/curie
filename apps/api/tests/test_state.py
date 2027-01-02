@@ -18,6 +18,7 @@ import asyncpg
 import pytest
 from channel_protocol import scoped_conversation_id
 from curie_api.config import get_settings
+from curie_api.models import WorkflowStateEntry
 from curie_api.routers.state import (
     _NAMESPACE_LOCK_CLASS,
     _json_size,
@@ -29,6 +30,7 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from sqlalchemy import make_url
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 # Scoped-sandbox-token auth matrix constants (#410).
 _FAR_FUTURE = 4102444800  # 2100-01-01, valid at test time
@@ -444,6 +446,71 @@ def test_compare_and_set_rejects_a_stale_version(
     )
     assert stale.status_code == 409, stale.text
     assert client.get(url, headers=auth_headers).json()["value"] == {"n": 2}
+
+
+def _interrupt_after_commit(
+    monkeypatch: pytest.MonkeyPatch, aid: str, statement: str
+) -> list[bool]:
+    """Run ``statement`` on the ``lease`` row right after the next write to it
+    commits, before that request can do anything else."""
+
+    ran: list[bool] = []
+    commit = AsyncSession.commit
+
+    async def commit_then_interrupt(session: AsyncSession) -> None:
+        writes = any(isinstance(row, WorkflowStateEntry) for row in session.identity_map.values())
+        writes = writes or any(isinstance(row, WorkflowStateEntry) for row in session.new)
+        await commit(session)
+        if not writes or ran:
+            return
+        ran.append(True)
+        connection = await asyncpg.connect(_asyncpg_dsn())
+        try:
+            await connection.execute(statement, uuid.UUID(aid))
+        finally:
+            await connection.close()
+
+    monkeypatch.setattr(AsyncSession, "commit", commit_then_interrupt)
+    return ran
+
+
+_OTHER_WRITER = """
+    UPDATE curie.workflow_state_entries
+    SET value = '["other"]'::jsonb, version = version + 1
+    WHERE agent_id = $1 AND key = 'lease'
+"""
+_OTHER_DELETE = "DELETE FROM curie.workflow_state_entries WHERE agent_id = $1 AND key = 'lease'"
+
+
+@pytest.mark.parametrize("other", [_OTHER_WRITER, _OTHER_DELETE], ids=["write", "delete"])
+@pytest.mark.parametrize("seeded", [True, False], ids=["existing", "new"])
+@pytest.mark.parametrize("operation", ["put", "append"])
+def test_a_write_answers_with_its_own_result_when_another_writer_follows_at_once(
+    client: Any,
+    auth_headers: dict[str, str],
+    clean_db: None,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    seeded: bool,
+    other: str,
+) -> None:
+    aid = _agent(client, auth_headers)
+    url = f"/agents/{aid}/state/locks/lease"
+    if seeded:
+        seed = client.put(url, json={"value": ["seed"]}, headers=auth_headers)
+        assert seed.status_code == 200, seed.text
+    ran = _interrupt_after_commit(monkeypatch, aid, other)
+
+    if operation == "put":
+        response = client.put(url, json={"value": ["mine"]}, headers=auth_headers)
+        value = ["mine"]
+    else:
+        response = client.post(f"{url}/append", json={"item": "mine"}, headers=auth_headers)
+        value = ["seed", "mine"] if seeded else ["mine"]
+
+    assert ran == [True]
+    assert response.status_code == 200, response.text
+    assert (response.json()["value"], response.json()["version"]) == (value, 2 if seeded else 1)
 
 
 def test_put_unknown_agent_is_404(
