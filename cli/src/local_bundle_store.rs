@@ -27,9 +27,12 @@ const RUSTFS_IMAGE: &str = "rustfs/rustfs:1.0.0-beta.12";
 
 /// Prints `s3` when RustFS holds a bundle and the filesystem store holds none.
 /// RustFS keeps each object as files under `/data/<bucket>/<key>/`.
+/// A folder that cannot be read ends the script with an error, never with an answer.
 const READ_STORES: &str = r#"set -e
-holds() { [ -d "$1" ] && [ -n "$(find "$1" -type f ! -name '.tmp-*' -print -quit)" ]; }
-if ! holds /bundles/curie-bundles && holds /data/curie-bundles; then echo s3; fi"#;
+first() { if [ -d "$1" ]; then find "$1" -type f ! -name '.tmp-*' -print -quit; fi; }
+new=$(first /bundles/curie-bundles)
+old=$(first /data/curie-bundles)
+if [ -z "$new" ] && [ -n "$old" ]; then echo s3; fi"#;
 
 /// The compose env that puts the api and the worker on RustFS. Nothing when the
 /// stack does not use it, so compose's filesystem default stands.
