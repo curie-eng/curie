@@ -381,7 +381,7 @@ pub(crate) fn classify_api_error(error: anyhow::Error, tier: &str) -> anyhow::Er
         );
     }
     let fix = if tier == "local" {
-        "start the local API with `curie local up`, or pass a reachable --api-url"
+        "start the local API with `curie local up` (add --observability for traces and metrics), or pass a reachable --api-url"
     } else {
         "verify the cluster API endpoint, or pass a reachable --api-url"
     };

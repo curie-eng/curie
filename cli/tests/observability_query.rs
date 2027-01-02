@@ -360,6 +360,20 @@ fn runs_default_to_twenty_preserve_order_and_truncate_a_skewed_server() {
 }
 
 #[test]
+fn local_observability_says_which_command_starts_langfuse() {
+    let output = Command::new(bin())
+        .args(["local", "observability"])
+        .output()
+        .expect("run curie local observability");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("Langfuse") && stderr.contains("curie local up --observability"),
+        "a plain `curie local up` does not start Langfuse: {stderr}"
+    );
+}
+
+#[test]
 fn empty_runs_print_the_seven_day_window_message() {
     let server = serve(|request| {
         if request.method == "GET" && request.path.starts_with("/langfuse/traces?") {
@@ -844,7 +858,7 @@ fn unknown_trace_and_unavailable_api_are_distinct_semantic_failures() {
     for (tier, expected_fix) in [
         (
             "local",
-            "start the local API with `curie local up`, or pass a reachable --api-url",
+            "start the local API with `curie local up` (add --observability for traces and metrics), or pass a reachable --api-url",
         ),
         (
             "cluster",
