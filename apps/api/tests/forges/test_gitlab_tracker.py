@@ -265,6 +265,34 @@ async def test_a_mention_older_than_the_window_is_not_delivered_again(fake: GitL
 
 
 @pytest.mark.anyio
+async def test_a_mention_from_while_the_label_was_absent_asks_for_nothing(
+    fake: GitLabAPI,
+) -> None:
+    """The page is read again after another issue held it, so the issue already
+    runs and the old mention would start a revision."""
+
+    tracker = gitlab_tracker(fake)
+    start = await tracker.poll_marked(None, running=(), answering=())
+    iid = fake.add_issue("Ticket", author=WRITER)
+    body = f"@{BOT.login} please look"
+    notes = [fake.issue_note(iid, WRITER, body)]
+    fake.label(iid, LABEL, WRITER)
+    notes.append(fake.issue_note(iid, WRITER, body))
+    fake.label(iid, LABEL, WRITER, add=False)
+    notes.append(fake.issue_note(iid, WRITER, body))
+    fake.label(iid, LABEL, WRITER)
+    ref = fake.issue_ref(iid)
+
+    page = await tracker.poll_marked(start.cursor, running=(ref,), answering=())
+    mentions = [n.event_id for n in page.notices if n.disposition is Disposition.MENTION]
+    assert mentions == [f"note:{notes[1]}"]
+    # While a question waits, every note is still offered as an answer.
+    asked = await tracker.poll_marked(start.cursor, running=(ref,), answering=(ref,))
+    answers = [n.event_id for n in asked.notices if n.disposition is Disposition.ANSWER]
+    assert answers == [f"note:{note}" for note in notes]
+
+
+@pytest.mark.anyio
 async def test_the_first_poll_emits_only_the_latest_add_per_issue(fake: GitLabAPI) -> None:
     labelled = fake.add_issue("Relabelled", author=WRITER)
     fake.label(labelled, LABEL, WRITER)
