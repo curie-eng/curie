@@ -612,6 +612,9 @@ def test_thread_lock_settings_accept_positive_finite_values(
         # The names a person could set before the chart rendered these. They keep winning.
         ({"DEFAULT_MAX_USD_PER_DAY": "50", "CURIE_DEFAULT_MAX_USD_PER_RUN": "10"}, 50, 100000),
         ({"DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "32000"}, 10, 32000),
+        # The runner reads zero or less as no output limit, and installs rely on it.
+        ({"DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "0"}, 10, 0),
+        ({"DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "-1"}, 10, -1),
     ],
 )
 def test_the_default_budget_is_read_under_both_names(

@@ -1620,7 +1620,7 @@ securityContext:
 {{- dict "usd" $usd "tokens" (toString $tokens) | toJson -}}
 {{- end -}}
 
-{{/* The worker's default budget for one workload. An install that set the worker's own variable through worker.extraEnv before the chart rendered it keeps that value, and the API shows it when it is a plain number. An install that runs its worker elsewhere shows nothing. */}}
+{{/* The worker's default budget for one workload. An install that set the worker's own variable through worker.extraEnv before the chart rendered it keeps that value, and the API shows it when it is a plain number above 0. It shows nothing for 0 output tokens, which mean no limit. An install that runs its worker elsewhere shows nothing. */}}
 {{- define "curie.env.defaultBudget" -}}
 {{- $root := .root -}}
 {{- $budget := include "curie.defaultBudget" $root | fromJson -}}
@@ -1628,7 +1628,7 @@ securityContext:
 {{- $value := index $pair 2 -}}
 {{- range $root.Values.worker.extraEnv -}}
 {{- if eq (upper (toString .name)) (index $pair 1) -}}
-{{- $value = ternary (toString .value) "" (and (eq $.workload "api") (regexMatch "^[0-9]+([.][0-9]+)?$" (toString .value))) -}}
+{{- $value = ternary (toString .value) "" (and (eq $.workload "api") (regexMatch "^[0-9]+([.][0-9]+)?$" (toString .value)) (gt (float64 (toString .value)) 0.0)) -}}
 {{- end -}}
 {{- end -}}
 {{- if and (eq $.workload "api") (not $root.Values.worker.deploy) -}}
