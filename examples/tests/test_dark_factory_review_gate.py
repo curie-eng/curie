@@ -382,6 +382,22 @@ def test_errored_reviewer_call_grants_nothing(session: Session) -> None:
 # --- Publication ----------------------------------------------------------------
 
 
+def test_an_approved_body_leaves_room_for_the_lines_of_the_platform(session: Session) -> None:
+    """The platform adds its lines after this gate, when the agent can't shorten any more."""
+    session.approve_plan()
+    session.review(DIFF, reply(DIFF, "APPROVE"))
+    limit = 65_536 - 4_096
+    full = VALID_PR_BODY + "\n## Reviews\n"
+    full += "x" * (limit - len(full))
+
+    refused = session.pre(PUBLISH, {"title": "Fix add (#7)", "body": full + "xx"})
+
+    assert refused["permissionDecision"] == "deny"
+    assert "2 characters too long" in refused["permissionDecisionReason"]
+    accepted = session.pre(PUBLISH, {"title": "Fix add (#7)", "body": full})
+    assert accepted["permissionDecision"] == "allow", accepted
+
+
 def test_publish_only_after_the_diff_reviewer_approves(session: Session) -> None:
     assert session.pre(PUBLISH)["permissionDecision"] == "deny"
     session.review(PLAN, reply(PLAN, "APPROVE"))

@@ -3441,6 +3441,11 @@ A pull request published for a request whose evidence is `applied` carries one l
 with `Learned rules:` is refused with `publication.learned_rules_annotation_reserved`
 before any other work.
 
+A publication body holds at most 65536 characters, the lines that the platform adds
+included. A body that grows past that is refused with `publication.body_too_long`,
+which says how many characters to remove. The dark factory's review gate keeps 4096
+characters free for those lines, so the agent shortens its text before it publishes.
+
 Every request the factory admits from a labeled ticket runs under the implementation
 completion contract and is served the rules pinned at admission; there is no separate
 triage path. A bundle that still carries the retired result declaration (a result.json

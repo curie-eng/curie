@@ -249,7 +249,7 @@ def test_the_decisions_section_and_the_length_still_hold_for_a_draft(tmp_path: P
     _capped(s, _reply(FINDING, "yes"))
 
     assert "Decisions" in _publish(s, "No section.")["permissionDecisionReason"]
-    long = _publish(s, gate.VALID_PR_BODY + "\n## Reviews\n" + "x" * 65_300)
+    long = _publish(s, gate.VALID_PR_BODY + "\n## Reviews\n" + "x" * 61_200)
     assert "too long" in long["permissionDecisionReason"]
     assert _publish(s)["permissionDecision"] == "allow"
 

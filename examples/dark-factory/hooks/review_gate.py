@@ -288,8 +288,10 @@ One script handles every hook event the bundle registers:
     decision is not atomic with the later publication snapshot. A write after
     the hook allows publish can still reach that snapshot.
     After those checks, the body must contain one valid ``## Decisions``
-    section. A malformed or missing section refuses publication without
-    stopping the run or changing its review approval or round counters.
+    section, and it must leave room below the 65536 character limit for the
+    lines that the platform adds (``BODY_LIMIT``). Otherwise publication is
+    refused without stopping the run or changing its review approval or round
+    counters.
     The runner allows a call whose hook times out or exits with anything but
     0 or 2, so the publish decision exits 2 (deny) on its own exception, on
     hook input that is not UTF-8 JSON, and when it has not finished within
@@ -712,8 +714,9 @@ UNAPPROVED_DRAFT_LINE = (
 )
 # The line that ends the notice; every finding line in it starts with ">".
 DRAFT_NOTICE_END = "---"
-# publish_changes refuses a longer body.
-BODY_LIMIT = 65_536
+# A published body holds at most 65536 characters. The rest is room for the lines
+# that the platform adds after this gate, such as the closing reference.
+BODY_LIMIT = 65_536 - 4_096
 NO_FINDINGS = "No reviewer findings were recorded; state the reason above as the finding."
 
 # A full commit id, sha1 or sha256: the only form a base commit takes.
@@ -2527,15 +2530,17 @@ def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, 
             "<reason>. (<source>) Evidence: <evidence>. Source must be plan, plan review or "
             f"diff review. Or use only: {_DECISIONS_NONE} Correct the body and publish again."
         )
+    assert isinstance(body, str)  # the Decisions check refuses anything else
+    if draft:
+        body = f"{draft_notice(state)}{body}"
+    if len(body) > BODY_LIMIT:
+        return _deny(
+            f"The body is {len(body) - BODY_LIMIT} characters too long with the text that the "
+            "gate and the platform add. Shorten it and call publish_changes again."
+        )
     if not draft:
         updated = None if body == given else {**tool_input, "body": body}
         return _allow("diff review approved", updated)
-    body = f"{draft_notice(state)}{body}"
-    if len(body) > BODY_LIMIT:
-        return _deny(
-            f"The body is {len(body) - BODY_LIMIT} characters too long with the draft notice "
-            "that the gate adds. Shorten it and call publish_changes again."
-        )
     emit_gate(state, "draft_requested")
     return _allow("opens as a draft that review did not approve", {**tool_input, "body": body})
 
