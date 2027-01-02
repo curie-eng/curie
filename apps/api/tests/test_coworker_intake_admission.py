@@ -18,12 +18,17 @@ from typing import Any
 
 import httpx
 import pytest
-from coworker_team_support import seed_agent, seed_default_team
-from curie_api import coworker_team_store, factory_tracker_intake, workitem_dispatch
+from coworker_team_support import seed_agent, seed_default_team, seed_work_type
+from curie_api import (
+    coworker_team_store,
+    factory_tracker_intake,
+    workitem_dispatch,
+)
 from curie_api.config import get_settings
 from curie_api.coworker_policy import AdmissionSignal
 from curie_api.crud import channels as crud_channels
 from curie_api.factory_autonomy import AutonomyLevel
+from curie_api.forges.config import ForgesConfig
 from curie_api.forges.types import GITHUB, Actor, RepositoryRef, TrackerIssueRef
 from curie_api.identity.service import find_or_create_namespace
 from curie_api.main import create_app
@@ -32,6 +37,7 @@ from curie_api.models import (
     ChannelIdentity,
     CoworkerTeam,
     CoworkerTeamMember,
+    CoworkerTeamScope,
     CoworkerWorkType,
     CoworkerWorkTypeTrigger,
     ExecutionRequest,
@@ -42,6 +48,10 @@ from curie_api.models import (
     Principal,
     ProviderInstallation,
     WorkItem,
+)
+from curie_api.signal_occurrences import (
+    tracker_issue_logical_work_key,
+    tracker_selection_envelope,
 )
 from curie_api.workitem_dispatch import Admission, DispatchConflict, admit, admit_revision, readmit
 from curie_api.workitems.lifecycle import WorkItemOutcome
@@ -58,6 +68,7 @@ from forge_fakes.github import (
     REPO_ID,
     GitHubAPI,
     GitHubRepositoryFake,
+    PlantedIssue,
     _comment_event,
     _Credentials,
     _issue_event,
@@ -66,6 +77,8 @@ from forge_fakes.github import (
     fake_installation_tokens,
     forges_document,
     forges_env_json,
+    github_repository_binding,
+    issue_event,
 )
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import DBAPIError
@@ -1357,5 +1370,590 @@ def test_slack_kickoff_admits_guided_and_refuses_off_and_deny(
                 assert _run(slack_thread_count) == 1
             finally:
                 client.portal.call(external.aclose)
+    finally:
+        get_settings.cache_clear()
+
+
+# --- 7. Persisted signal rules over the same tracker-qualified identity --------
+
+
+def _rule_forges() -> ForgesConfig:
+    return ForgesConfig.model_validate(
+        forges_document(bindings=[github_repository_binding()])
+    )
+
+
+def _tracker_envelope(issue_number: int, label: str) -> dict[str, Any]:
+    from curie_api.forges.types import TrackerIssueRef
+
+    issue = TrackerIssueRef(GITHUB, "github.com", str(REPO_ID), str(issue_number))
+    return tracker_selection_envelope(
+        source_system_kind=GITHUB,
+        source_host="github.com",
+        resource_native_id=str(REPO_ID),
+        subject_native_id=str(issue_number),
+        provider_event_id=str(90000 + issue_number),
+        occurred_at=None,
+        label=label,
+        logical_key=tracker_issue_logical_work_key(issue),
+    ) | {"connection_provenance": {"repository_id": str(REPO_ID)}}
+
+
+async def _seed_rule_team(
+    sessions: async_sessionmaker[AsyncSession],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[uuid.UUID, uuid.UUID, uuid.UUID, uuid.UUID]:
+    agent_id = await seed_agent(sessions, channels=[("slack", SLACK_CHANNEL)])
+    seeded = await seed_default_team(sessions, agent_id, default_level=int(AutonomyLevel.GUIDED))
+    assert seeded.selected_work_type_id is not None
+    second_wt = await seed_work_type(
+        sessions,
+        seeded,
+        slug="triage",
+        autonomy_override=None,
+    )
+    async with sessions.begin() as session:
+        session.add(
+            CoworkerTeamScope(
+                id=uuid.uuid4(),
+                tenant_id=DEFAULT_TENANT_ID,
+                team_id=seeded.id,
+                resource_kind="tracker",
+                provider_kind="github",
+                host="github.com",
+                external_id=str(REPO_ID),
+                display_name=REPO,
+            )
+        )
+    return agent_id, seeded.selected_work_type_id, second_wt, seeded.id
+
+
+def _rule_spec(
+    work_type_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    *,
+    labels: tuple[str, ...],
+    conditions: tuple[Any, ...] = (),
+    enabled: bool = True,
+) -> Any:
+    from curie_api import coworker_intake
+
+    return coworker_intake.IntakeRuleSpec(
+        work_type_id=work_type_id,
+        agent_id=agent_id,
+        signal_key=coworker_intake.TRACKER_SIGNAL_KEY,
+        provider_kind="github",
+        source_host="github.com",
+        connection_name="github",
+        resource_kind="tracker",
+        resource_native_id=str(REPO_ID),
+        resource_display_name=REPO,
+        pickup_labels=labels,
+        conditions=conditions,
+        enabled=enabled,
+    )
+
+
+def test_rule_evaluator_any_of_labels_classification_and_equivalent_overlap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_api import coworker_intake
+
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", '["acme-corp/*"]')
+    get_settings.cache_clear()
+    forges = _rule_forges()
+
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id, selected_wt, _second_wt, team_id = await _seed_rule_team(sessions, monkeypatch)
+        async with sessions.begin() as session:
+            created = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(selected_wt, agent_id, labels=("curie-factory", "bug")),
+                1,
+                ADMIN_ACTOR,
+                forges,
+            )
+        assert isinstance(created, coworker_team_store.TeamWritten)
+        async with sessions.begin() as session:
+            overlapping = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(selected_wt, agent_id, labels=("curie-factory",)),
+                2,
+                ADMIN_ACTOR,
+                forges,
+            )
+        assert isinstance(overlapping, coworker_team_store.TeamWritten)
+        async with sessions.begin() as session:
+            classified = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(
+                    selected_wt,
+                    agent_id,
+                    labels=("curie-factory", "bug"),
+                    conditions=(
+                        coworker_intake.IntakeCondition(
+                            field="label", operator="eq", value="needs-review"
+                        ),
+                    ),
+                ),
+                3,
+                ADMIN_ACTOR,
+                forges,
+            )
+        assert isinstance(classified, coworker_team_store.TeamWritten)
+
+        async with sessions() as session:
+            issue_number = next(_ISSUES)
+            # Neither label: no rule matches.
+            neither = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, ""),
+                labels=(),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert neither.outcome == "no_match"
+            # Either label alone qualifies; both coalesce equivalent rules into one route.
+            only_a = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, "curie-factory"),
+                labels=("curie-factory",),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert only_a.outcome == "match"
+            assert len(only_a.routes) == 1
+            only_b = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, "bug"),
+                labels=("bug",),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert only_b.outcome == "match"
+            assert len(only_b.routes) == 1
+            both = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, "curie-factory"),
+                labels=("curie-factory", "bug"),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert both.outcome == "match"
+            assert len(both.routes) == 1
+            # The separate classification rule only matches when its condition is
+            # also true; selecting two pickup labels never implicitly requires both.
+            with_classification = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, "curie-factory"),
+                labels=("curie-factory", "needs-review"),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert with_classification.outcome == "match"
+            without_classification = await coworker_intake.evaluate_rules_in(
+                session,
+                _tracker_envelope(issue_number, "curie-factory"),
+                labels=("curie-factory",),
+                tenant_id=DEFAULT_TENANT_ID,
+            )
+            assert all(
+                match.rule.conditions == ()
+                for match in without_classification.matches
+            )
+
+    try:
+        _run(body)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_rule_dispatch_conflict_and_equivalent_repeat_keep_one_work_item(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", '["acme-corp/*"]')
+    get_settings.cache_clear()
+    forges = _rule_forges()
+
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id, selected_wt, second_wt, team_id = await _seed_rule_team(sessions, monkeypatch)
+        async with sessions.begin() as session:
+            first = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(selected_wt, agent_id, labels=("curie-factory", "bug")),
+                1,
+                ADMIN_ACTOR,
+                forges,
+            )
+            assert isinstance(first, coworker_team_store.TeamWritten)
+        async with sessions.begin() as session:
+            second = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(second_wt, agent_id, labels=("bug",)),
+                2,
+                ADMIN_ACTOR,
+                forges,
+            )
+            assert isinstance(second, coworker_team_store.TeamWritten)
+
+        issue_number = next(_ISSUES)
+        envelope = _tracker_envelope(issue_number, "bug")
+        conflict_facts = _admission_facts(
+            agent_id,
+            issue_number=issue_number,
+            signal=AdmissionSignal(
+                "label",
+                occurrence=envelope,
+                labels=("curie-factory", "bug"),
+            ),
+            trigger_label="bug",
+        )
+        async with sessions() as session:
+            conflict = await admit(session, conflict_facts)
+            assert isinstance(conflict, DispatchConflict)
+            assert conflict.code == "intake_conflict"
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(WorkItem)
+                    .where(WorkItem.tracker_issue_id == str(issue_number))
+                )
+            ) == 0
+
+        # One route only: both pickup labels on the same issue coalesce to one
+        # WorkItem, and a repeat delivery keeps that same tracker-qualified item.
+        async with sessions.begin() as session:
+            team = await coworker_team_store.read_team_in(session, team_id)
+            second_rule = next(
+                rule for rule in team.intake_rules
+                if rule.work_type_id == second_wt and rule.legacy_trigger_id is None
+            )
+            removed = await coworker_team_store.delete_intake_rule_in(
+                session, team_id, second_rule.id, team.version, ADMIN_ACTOR
+            )
+            assert isinstance(removed, coworker_team_store.TeamWritten)
+        single_facts = _admission_facts(
+            agent_id,
+            issue_number=issue_number,
+            signal=AdmissionSignal(
+                "label",
+                occurrence=envelope,
+                labels=("curie-factory", "bug"),
+            ),
+            trigger_label="bug",
+        )
+        async with sessions() as session:
+            admitted = await admit(session, single_facts)
+        assert isinstance(admitted, WorkItemOutcome), admitted
+        item_id = admitted.work_item.id
+        async with sessions() as session:
+            repeat = await workitem_dispatch.readmit(
+                session,
+                replace(single_facts, request_id=uuid.uuid4()),
+            )
+        assert isinstance(repeat, WorkItemOutcome), repeat
+        async with sessions() as session:
+            rows = await session.scalars(
+                select(WorkItem).where(WorkItem.tracker_issue_id == str(issue_number))
+            )
+            items = list(rows.all())
+            assert [item.id for item in items] == [item_id]
+            assert items[0].team_id == team_id
+            assert items[0].work_type_id == selected_wt
+
+    try:
+        _run(body)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_catalog_and_rule_validation_rejects_unsupported_provider_or_field(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from curie_api import coworker_intake
+
+    forges = _rule_forges()
+    spec = _rule_spec(
+        uuid.uuid4(),
+        uuid.uuid4(),
+        labels=("curie-factory",),
+        conditions=(
+            coworker_intake.IntakeCondition(field="not_published", operator="eq", value="x"),
+        ),
+    )
+    with pytest.raises(coworker_intake.IntakeRuleError) as exc:
+        coworker_intake.validate_rule_spec(spec, forges=forges)
+    assert exc.value.code == "unsupported_field"
+    wrong_provider = coworker_intake.IntakeRuleSpec(
+        **{**spec.__dict__, "signal_key": "tracker.issue_selected", "provider_kind": "linear",
+           "conditions": ()}
+    )
+    with pytest.raises(coworker_intake.IntakeRuleError) as exc:
+        coworker_intake.validate_rule_spec(wrong_provider, forges=forges)
+    assert exc.value.code == "unsupported_provider_pair"
+
+
+def test_rule_api_previews_provider_labels_and_never_mutates_issue_labels(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    for key, value in factory_env(
+        tmp_path, bindings=[github_repository_binding()]
+    ).items():
+        monkeypatch.setenv(key, value)
+    get_settings.cache_clear()
+    fake_installation_tokens(monkeypatch, _Credentials())
+    github_api = GitHubAPI()
+    github_api.available_labels = ["curie-factory", "bug", "needs-review"]
+    github_api.workflows = [
+        {
+            "id": 4242,
+            "name": "Scheduled repair",
+            "path": ".github/workflows/repair.yml",
+            "state": "active",
+        }
+    ]
+
+    try:
+        with TestClient(create_app()) as client:
+            external = httpx.AsyncClient(transport=httpx.MockTransport(github_api.handle))
+            client.app.state.http_client = external
+            try:
+                created = client.post(
+                    "/agents",
+                    headers=_api_headers(),
+                    json={
+                        "name": f"acme-rules-{uuid.uuid4().hex[:8]}",
+                        "repo_full_name": REPO,
+                        "channel": {"kind": "github", "address": REPO},
+                    },
+                )
+                assert created.status_code == 201, created.text
+                agent_id = uuid.UUID(created.json()["id"])
+                teams = client.get("/coworker-teams", headers=_api_headers())
+                assert teams.status_code == 200, teams.text
+                team = teams.json()["items"][0]
+                team_id = uuid.UUID(team["id"])
+                work_type = next(
+                    wt for wt in team["work_types"] if wt["slug"] == "selected-issue"
+                )
+
+                options = client.get(
+                    f"/coworker-teams/{team_id}/provider-options?signal_key=tracker.issue_selected",
+                    headers=_api_headers(),
+                )
+                assert options.status_code == 200, options.text
+                resource = next(
+                    row for row in options.json()["resources"]
+                    if row["provider_kind"] == "github"
+                )
+                assert resource["team_scope"] is True
+                labels = client.get(
+                    f"/coworker-teams/{team_id}/provider-options/labels"
+                    f"?connection_name={resource['connection_name']}"
+                    f"&resource_native_id={resource['resource_native_id']}",
+                    headers=_api_headers(),
+                )
+                assert labels.status_code == 200, labels.text
+                assert {row["name"] for row in labels.json()["labels"]} == {
+                    "curie-factory",
+                    "bug",
+                    "needs-review",
+                }
+
+                draft = {
+                    "work_type_id": work_type["id"],
+                    "agent_id": str(agent_id),
+                    "signal_key": "tracker.issue_selected",
+                    "provider_kind": "github",
+                    "source_host": resource["source_host"],
+                    "connection_name": resource["connection_name"],
+                    "binding_name": resource["binding_name"],
+                    "resource_kind": "tracker",
+                    "resource_native_id": resource["resource_native_id"],
+                    "resource_display_name": REPO,
+                    "pickup_labels": ["curie-factory", "bug"],
+                    "conditions": [],
+                    "notes": "Release team only",
+                    "enabled": True,
+                }
+                created_rule = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules",
+                    headers=_api_headers(),
+                    json={**draft, "expected_version": team["version"]},
+                )
+                assert created_rule.status_code == 201, created_rule.text
+                saved = created_rule.json()
+                assert saved["version"] == team["version"] + 1
+                rule = saved["intake_rules"][0]
+                assert rule["pickup_labels"] == ["curie-factory", "bug"]
+                assert "any of curie-factory, bug" in rule["match_summary"]
+                assert "Release team only" not in rule["match_summary"]
+
+                stale = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules",
+                    headers=_api_headers(),
+                    json={**draft, "expected_version": team["version"]},
+                )
+                assert stale.status_code == 409
+                assert stale.json()["detail"]["code"] == "team_version_conflict"
+
+                preview_match = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules/preview",
+                    headers=_api_headers(),
+                    json={
+                        "signal_key": "tracker.issue_selected",
+                        "labels": ["curie-factory"],
+                        "sample": {
+                            "signal_key": "tracker.issue_selected",
+                            "source_system_kind": "github",
+                            "source_host": "github.com",
+                            "resource_native_id": resource["resource_native_id"],
+                            "label": "curie-factory",
+                        },
+                    },
+                )
+                assert preview_match.status_code == 200, preview_match.text
+                assert preview_match.json()["outcome"] == "match"
+                preview_none = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules/preview",
+                    headers=_api_headers(),
+                    json={
+                        "signal_key": "tracker.issue_selected",
+                        "labels": [],
+                        "sample": {
+                            "signal_key": "tracker.issue_selected",
+                            "source_system_kind": "github",
+                            "source_host": "github.com",
+                            "resource_native_id": resource["resource_native_id"],
+                            "label": "",
+                        },
+                    },
+                )
+                assert preview_none.status_code == 200, preview_none.text
+                assert preview_none.json()["outcome"] == "no_match"
+                workflows = client.get(
+                    f"/coworker-teams/{team_id}/provider-options/workflows"
+                    f"?connection_name={resource['connection_name']}"
+                    f"&resource_native_id={resource['resource_native_id']}",
+                    headers=_api_headers(),
+                )
+                assert workflows.status_code == 200, workflows.text
+                listed = workflows.json()["workflows"]
+                assert [row["id"] for row in listed] == [4242]
+                assert listed[0]["observable"] is False
+                assert "No scheduled CI source is configured" in listed[0]["limitation"]
+                unavailable_ci = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules",
+                    headers=_api_headers(),
+                    json={
+                        **draft,
+                        "expected_version": saved["version"],
+                        "signal_key": "ci.scheduled_test_failure",
+                        "resource_kind": "repository",
+                        "pickup_labels": [],
+                        "conditions": [
+                            {
+                                "field": "wrapper_workflow_id",
+                                "operator": "eq",
+                                "value": 4242,
+                            }
+                        ],
+                    },
+                )
+                assert unavailable_ci.status_code == 422
+                assert unavailable_ci.json()["detail"]["code"] == "intake_rule_invalid"
+                message = unavailable_ci.json()["detail"]["message"]
+                assert "not a configured observable scheduled CI source" in message
+                invalid = client.post(
+                    f"/coworker-teams/{team_id}/intake-rules",
+                    headers=_api_headers(),
+                    json={
+                        **draft,
+                        "expected_version": saved["version"],
+                        "conditions": [{"field": "no_such_field", "operator": "eq", "value": "x"}],
+                    },
+                )
+                assert invalid.status_code == 422
+                assert invalid.json()["detail"]["code"] == "intake_rule_invalid"
+                # A rule-only pickup label reaches the webhook parser and admits
+                # through the persisted rule route without provider label mutation.
+                issue_number = next(_ISSUES)
+                github_api.planted_issues[issue_number] = PlantedIssue(
+                    labels=("bug",),
+                    events=[issue_event("labeled", event_id=77001, label="bug")],
+                )
+                webhook = _post(
+                    client,
+                    "issues",
+                    _issue_event("labeled", issue_number, label={"name": "bug"}),
+                )
+                assert webhook.status_code == 200, webhook.text
+                assert webhook.json()["status"] == "factory_admitted"
+                items = _run(_work_item_rows)
+                assert any(
+                    item.tracker_issue_id == str(issue_number)
+                    for item in items
+                )
+                # Rule reads and preview never add labels to provider issues.
+                assert github_api.label_requests == []
+            finally:
+                client.portal.call(external.aclose)
+    finally:
+        get_settings.cache_clear()
+
+
+def test_rule_eligibility_is_revalidated_when_scope_is_removed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_REPO_ALLOWLIST", '["acme-corp/*"]')
+    get_settings.cache_clear()
+    async def body(sessions: async_sessionmaker[AsyncSession]) -> None:
+        agent_id, selected_wt, _second_wt, team_id = await _seed_rule_team(sessions, monkeypatch)
+        async with sessions.begin() as session:
+            created = await coworker_team_store.upsert_intake_rule_in(
+                session,
+                team_id,
+                None,
+                _rule_spec(selected_wt, agent_id, labels=("curie-factory",)),
+                1,
+                ADMIN_ACTOR,
+                _rule_forges(),
+            )
+            assert isinstance(created, coworker_team_store.TeamWritten)
+        async with sessions.begin() as session:
+            await session.execute(
+                text("DELETE FROM curie.coworker_team_scopes WHERE team_id = :team"),
+                {"team": team_id},
+            )
+        issue_number = next(_ISSUES)
+        facts = _admission_facts(
+            agent_id,
+            issue_number=issue_number,
+            signal=AdmissionSignal(
+                "label",
+                occurrence=_tracker_envelope(issue_number, "curie-factory"),
+                labels=("curie-factory",),
+            ),
+            trigger_label="curie-factory",
+        )
+        async with sessions() as session:
+            refused = await admit(session, facts)
+            assert isinstance(refused, DispatchConflict)
+            assert refused.code == "trigger_unmatched"
+            assert (
+                await session.scalar(
+                    select(func.count())
+                    .select_from(WorkItem)
+                    .where(WorkItem.tracker_issue_id == str(issue_number))
+                )
+            ) == 0
+
+    try:
+        _run(body)
     finally:
         get_settings.cache_clear()

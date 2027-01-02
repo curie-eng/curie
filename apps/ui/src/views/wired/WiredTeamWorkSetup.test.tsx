@@ -77,6 +77,7 @@ function team(overrides: Partial<CoworkerTeam> = {}): CoworkerTeam {
     default_autonomy_level: 2,
     default_question_policy: "Ask in the thread",
     work_types: [workType(), ciWorkType()],
+    intake_rules: [],
     levels: LEVELS,
     always_ask: "served-always-ask: architecture and unknown scope",
     answer_surfaces: ["github", "console"],
@@ -622,5 +623,13 @@ describe("WiredTeamWorkSetup", () => {
       "Work items still reference this work type.",
     );
     expect(onSaved).not.toHaveBeenCalled();
+  });
+
+  it("shows the no-intake warning and Work intake link from saved intake paths", () => {
+    renderTab(team({ work_types: [workType({ triggers: [] })] }), "autonomy");
+    expect(screen.getByTestId("team-autonomy-no-intake-selected-issue")).toHaveTextContent(
+      "No active intake rule. This work type won’t start automatically.",
+    );
+    expect(screen.getByTestId("team-autonomy-intake-selected-issue")).toHaveTextContent("Configure work intake");
   });
 });

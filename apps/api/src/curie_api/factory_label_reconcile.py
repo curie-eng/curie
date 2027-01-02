@@ -31,6 +31,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from starlette.concurrency import run_in_threadpool
 
 from . import factory_intake_notices, github_factory
+from . import github_factory as _github_factory
 from .config import Settings
 from .factory_admission_hold import clear_holds, post_hold
 from .forges.errors import Unavailable
@@ -247,6 +248,12 @@ async def _reconcile_repository(
     repository_id = repository.get("id")
     if type(repository_id) is not int or repository_id <= 0:
         raise Unavailable(f"/repos/{repo}")
+    async with sessionmaker() as session:
+        rule_labels = await _github_factory.rule_pickup_labels(
+            session, repo, repository_id
+        )
+    if rule_labels:
+        labels = sorted(set(labels) | rule_labels)
     admitted = 0
     for label in labels:
         tracker = intake.for_repository(

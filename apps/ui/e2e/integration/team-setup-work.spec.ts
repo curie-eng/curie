@@ -65,19 +65,19 @@ async function signIn(page: Page) {
   await expect(page.getByRole("navigation")).toBeVisible({ timeout: 15_000 });
 }
 
-async function openWorkSetup(page: Page, team: TeamReadback) {
+async function openWorkSetup(page: Page, team: TeamReadback, tab: "Work types" | "Work intake" | "Policies" = "Work types") {
   await page.getByRole("navigation").getByRole("button", { name: "Team setup", exact: true }).click();
   // Several teams may exist on a shared stack: wait for the selector, then choose ours.
   await expect(page.getByTestId("team-select")).toBeVisible({ timeout: 30_000 });
   await page.getByTestId("team-select").selectOption({ label: team.name });
-  await page.getByRole("button", { name: "Work setup", exact: true }).click();
+  await page.getByRole("button", { name: tab, exact: true }).click();
   await expect(page.getByTestId("team-work-setup")).toBeVisible({ timeout: 30_000 });
 }
 
 test("a work type is created through Work setup with a trigger, a rule and an Off override", async ({ page }) => {
   const team = await createTeam("work-setup");
   await signIn(page);
-  await openWorkSetup(page, team);
+  await openWorkSetup(page, team, "Work types");
   await expect(page.getByTestId("team-work-version")).toHaveText(`version ${team.version}`);
 
   await page.getByTestId("team-work-add").click();
@@ -85,7 +85,6 @@ test("a work type is created through Work setup with a trigger, a rule and an Of
   await page.getByTestId("team-work-slug").fill("triage");
   await page.getByTestId("team-work-objective").fill("Sort new issues");
   await page.getByTestId("team-work-acceptable-result").fill("Every issue has an owner");
-  await page.getByTestId("team-work-trigger-label").check();
   await page.getByTestId("team-work-admission-rule").fill("Issues in scope");
   await page.getByTestId("team-work-override").selectOption("0");
   await expect(page.getByTestId("team-work-override-description")).not.toHaveText("");
@@ -101,23 +100,33 @@ test("a work type is created through Work setup with a trigger, a rule and an Of
   expect(created, "work type in the readback").toBeTruthy();
   expect(created?.autonomy_override).toBe(0);
   expect(created?.admission_rule).toBe("Issues in scope");
-  expect(created?.triggers.map((t) => [t.trigger_kind, t.enabled])).toEqual([["label", true]]);
-  await expect(page.getByTestId("team-work-version")).toHaveText(`version ${after.version}`);
+  expect(created?.triggers.map((t) => [t.trigger_kind, t.enabled])).toEqual([]);
 
-  // Editing and saving it back to inherit is a write at the new version too.
+  // Add the legacy label trigger from Work intake, where triggers and rules are edited.
+  await page.getByRole("button", { name: "Work intake", exact: true }).click();
+  await expect(page.getByTestId("team-work-setup")).toBeVisible({ timeout: 30_000 });
+  await page.getByTestId("team-work-edit-triage").click();
+  await page.getByTestId("team-work-trigger-label").check();
+  await page.getByTestId("team-work-save").click();
+  await expect.poll(async () => {
+    const current = await readTeam(team.id);
+    return current.work_types.find((w) => w.slug === "triage")?.triggers.map((t) => [t.trigger_kind, t.enabled]);
+  }).toEqual([["label", true]]);
+  const with_trigger = await readTeam(team.id);
+
   await page.getByTestId("team-work-edit-triage").click();
   await page.getByTestId("team-work-override").selectOption("inherit");
   await page.getByTestId("team-work-save").click();
   await expect(page.getByTestId("team-work-effective-triage")).toContainText("inherited", { timeout: 30_000 });
   const reverted = await readTeam(team.id);
-  expect(reverted.version).toBe(after.version + 1);
+  expect(reverted.version, "reverting bumps the version once").toBe(with_trigger.version + 1);
   expect(reverted.work_types.find((w) => w.slug === "triage")?.autonomy_override).toBe("inherit");
 });
 
 test("a stale save from Work setup is refused and the panel shows the current team", async ({ page }) => {
   const team = await createTeam("work-stale");
   await signIn(page);
-  await openWorkSetup(page, team);
+  await openWorkSetup(page, team, "Policies");
   await expect(page.getByTestId("team-work-version")).toHaveText(`version ${team.version}`);
 
   // Someone else moves the team while this panel still holds the old version.

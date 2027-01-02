@@ -1506,6 +1506,12 @@
           "/coworker-teams",
           "/coworker-teams/backfill",
           "/coworker-teams/{team_id}",
+          "/coworker-teams/{team_id}/intake-rules",
+          "/coworker-teams/{team_id}/intake-rules/preview",
+          "/coworker-teams/{team_id}/intake-rules/{rule_id}",
+          "/coworker-teams/{team_id}/provider-options",
+          "/coworker-teams/{team_id}/provider-options/labels",
+          "/coworker-teams/{team_id}/provider-options/workflows",
           "/coworker-teams/{team_id}/work-types",
           "/coworker-teams/{team_id}/work-types/{work_type_id}",
           "/deploy-targets/list",
@@ -1705,7 +1711,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11960
+      "cardinality_bound": 12200
     },
     "curie.http.server.request.duration": {
       "type": "histogram",
@@ -1839,6 +1845,12 @@
           "/coworker-teams",
           "/coworker-teams/backfill",
           "/coworker-teams/{team_id}",
+          "/coworker-teams/{team_id}/intake-rules",
+          "/coworker-teams/{team_id}/intake-rules/preview",
+          "/coworker-teams/{team_id}/intake-rules/{rule_id}",
+          "/coworker-teams/{team_id}/provider-options",
+          "/coworker-teams/{team_id}/provider-options/labels",
+          "/coworker-teams/{team_id}/provider-options/workflows",
           "/coworker-teams/{team_id}/work-types",
           "/coworker-teams/{team_id}/work-types/{work_type_id}",
           "/deploy-targets/list",
@@ -2038,7 +2050,7 @@
           "5xx"
         ]
       },
-      "cardinality_bound": 11960
+      "cardinality_bound": 12200
     },
     "curie.http.server.active": {
       "type": "up_down_counter",
@@ -2172,6 +2184,12 @@
           "/coworker-teams",
           "/coworker-teams/backfill",
           "/coworker-teams/{team_id}",
+          "/coworker-teams/{team_id}/intake-rules",
+          "/coworker-teams/{team_id}/intake-rules/preview",
+          "/coworker-teams/{team_id}/intake-rules/{rule_id}",
+          "/coworker-teams/{team_id}/provider-options",
+          "/coworker-teams/{team_id}/provider-options/labels",
+          "/coworker-teams/{team_id}/provider-options/workflows",
           "/coworker-teams/{team_id}/work-types",
           "/coworker-teams/{team_id}/work-types/{work_type_id}",
           "/deploy-targets/list",
@@ -2364,7 +2382,7 @@
           "OTHER"
         ]
       },
-      "cardinality_bound": 2392
+      "cardinality_bound": 2440
     },
     "curie.background.loop": {
       "type": "counter",

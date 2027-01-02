@@ -160,7 +160,11 @@ RefusalCode = Literal[
 ]
 
 type AdmissionRefusalCode = Literal[
-    "policy_off", "admission_denied", "trigger_unmatched", "env_model_credit"
+    "policy_off",
+    "admission_denied",
+    "trigger_unmatched",
+    "intake_conflict",
+    "env_model_credit",
 ]
 
 DispatchResult = WorkItemOutcome | WorkItemConflict

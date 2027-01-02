@@ -105,7 +105,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import InstrumentedAttribute
 from sqlalchemy.sql.elements import ColumnElement
 
-from . import coworker_policy
+from . import coworker_intake, coworker_policy
 from .config import ScheduledPilot, ScheduledSourceSetting, Settings
 from .coworker_policy import AdmissionRefusalReason, AdmissionRefused, AdmissionSignal
 from .factory_autonomy import (
@@ -134,7 +134,7 @@ from .models import (
     ThreadPublicationLineage,
     WorkItem,
 )
-from .signal_occurrences import record_scheduled_test_failure
+from .signal_occurrences import record_scheduled_test_failure, scheduled_failure_envelope
 
 logger = logging.getLogger(__name__)
 
@@ -693,13 +693,69 @@ async def _record_scheduled_occurrences(
             )
 
 
+def _admission_occurrence(run: _Pass, admission: ScheduledAdmission) -> dict[str, Any]:
+    envelope = scheduled_failure_envelope(
+        source_system_kind=run.repository.kind,
+        source_host=run.repository.host,
+        resource_native_id=run.repository.project_id,
+        subject_native_id=admission.work_item_key,
+        provider_event_id=str(admission.wrapper.run_id),
+        sub_result_key=f"run:{admission.wrapper.run_id}",
+        occurred_at=None,
+        logical_key=admission.work_item_key,
+        wrapper_workflow_id=admission.wrapper.workflow_id,
+        wrapper_run_id=admission.wrapper.run_id,
+        wrapper_attempt=admission.wrapper.attempt,
+        cron=admission.wrapper.cron,
+        target_ref=admission.target_ref,
+        child_workflow_id=admission.child.workflow_id,
+        child_run_id=admission.child.run_id,
+        child_attempt=admission.child.attempt,
+        job=admission.failing_test.job,
+        assertion=admission.failing_test.assertion,
+        head_sha=admission.head_sha,
+        evidence_links=(),
+    )
+    envelope["connection_provenance"] = {
+        "code_host_kind": run.repository.kind,
+        "code_host_host": run.repository.host,
+        "repository_project_id": run.repository.project_id,
+    }
+    return envelope
+
+
+async def _typed_admission_evaluation(
+    run: _Pass, admission: ScheduledAdmission
+) -> coworker_intake.IntakeEvaluation:
+    async with run.sessionmaker() as session:
+        return await coworker_intake.evaluate_rules_in(
+            session, _admission_occurrence(run, admission)
+        )
+
+
 async def _preflight_admission(
-    run: _Pass, source: ScheduledSource, binding: _Binding
+    run: _Pass,
+    source: ScheduledSource,
+    binding: _Binding,
+    typed: coworker_intake.IntakeEvaluation | None = None,
 ) -> str | None:
     """Return an idle reason when the workflow is refused repair work."""
 
     from .factory_autonomy_store import WorkflowNotEnrolled
 
+    if typed is not None and typed.outcome in {"match", "denied", "conflict"}:
+        if typed.outcome == "conflict":
+            return "scheduled_intake_conflict"
+        if typed.outcome == "denied":
+            return (
+                "scheduled_admission_denied"
+                if any(match.status == "denied" for match in typed.matches)
+                else "scheduled_policy_off"
+            )
+        selected = typed.selected
+        if selected is None or selected.agent_id != binding.agent_id:
+            return "scheduled_intake_conflict"
+        return None
     try:
         policy = await run.policy.resolve(binding.agent_id, source.workflow)
     except WorkflowNotEnrolled:
@@ -784,7 +840,32 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         # before team autonomy or admission policy is evaluated, so a refusal,
         # rollback or restart cannot discard it.
         await _record_scheduled_occurrences(run, binding, result)
-        reason = await _preflight_admission(run, source, binding)
+        typed_by_admission = [
+            await _typed_admission_evaluation(run, admission) for admission in result
+        ]
+        if any(item.outcome == "conflict" for item in typed_by_admission) or len(
+            {
+                (item.selected.rule.work_type_id, item.selected.agent_id)
+                for item in typed_by_admission
+                if item.outcome == "match" and item.selected is not None
+            }
+        ) > 1:
+            _idle(run, "scheduled_intake_conflict")
+            continue
+        typed = typed_by_admission[0]
+        if (
+            any(item.outcome == "denied" for item in typed_by_admission)
+            and typed.outcome == "no_match"
+        ):
+            typed = next(item for item in typed_by_admission if item.outcome == "denied")
+        typed_selected = (
+            typed.selected
+            if typed.outcome == "match"
+            and typed.selected is not None
+            and typed.selected.agent_id == binding.agent_id
+            else None
+        )
+        reason = await _preflight_admission(run, source, binding, typed)
         if reason is not None:
             _idle(run, reason)
             continue
@@ -797,7 +878,16 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
         except _retryable():
             logger.info("factory scheduled run %s in %s deferred", wrapper_run_id, run.repo)
             continue
-        signal = AdmissionSignal("ci_workflow", source.workflow)
+        signal = (
+            AdmissionSignal(
+                "ci_workflow",
+                source.workflow,
+                work_type_id=typed_selected.work_type_id,
+                intake_rule_id=typed_selected.rule.id,
+            )
+            if typed_selected is not None
+            else AdmissionSignal("ci_workflow", source.workflow)
+        )
         # The whole admission set and the run's outcome commit together
         # (AC5): a stop part way leaves nothing, so the run is resolved
         # again, never settled with part of its admissions. Lock order matches
@@ -810,11 +900,26 @@ async def _observe_runs(run: _Pass, source: ScheduledSource, binding: _Binding) 
                 .with_for_update(read=True, key_share=True)
             )
             await ScheduledItems.lock(session, result)
-            try:
-                current = await run.policy.resolve_in(session, binding.agent_id, source.workflow)
-            except WorkflowNotEnrolled:
-                await session.rollback()
-                continue
+            if typed_selected is not None:
+                wt_policy = await coworker_policy.resolve_work_type_policy_in(
+                    session,
+                    agent_id=binding.agent_id,
+                    work_type_id=typed_selected.work_type_id,
+                    workflow=None,
+                    lock="none",
+                )
+                if wt_policy is None:
+                    await session.rollback()
+                    continue
+                current = wt_policy.effective
+            else:
+                try:
+                    current = await run.policy.resolve_in(
+                        session, binding.agent_id, source.workflow
+                    )
+                except WorkflowNotEnrolled:
+                    await session.rollback()
+                    continue
             if current.level == AutonomyLevel.OFF:
                 await session.rollback()
                 continue
@@ -1145,8 +1250,22 @@ async def _drive(
             await _settle_fixed(run, item)
             return
         if item.issue_number is None:
+            signal, rule_refusal = await _item_admission_signal(run, item)
+            if rule_refusal is not None:
+                reason = (
+                    "admission_denied"
+                    if rule_refusal in {"admission_denied", "policy_off"}
+                    else None
+                )
+                if reason is None:
+                    logger.info(
+                        "factory scheduled item %s intake conflict", item.id
+                    )
+                    return
+                await _end(run, item.id, reason)
+                return
             decision = await coworker_policy.resolve_admission(
-                run.sessionmaker, item.agent_id, _admission_signal(run, item)
+                run.sessionmaker, item.agent_id, signal
             )
             if isinstance(decision, AdmissionRefused):
                 await _end(run, item.id, _admission_terminal_reason(decision.reason))
@@ -1277,6 +1396,76 @@ async def _close_markers(
 
 def _admission_signal(run: _Pass, item: FactoryScheduledItem) -> AdmissionSignal:
     return AdmissionSignal("ci_workflow", BoundWorkflow(run.repository, item.wrapper_workflow_id))
+
+
+def _item_occurrence(run: _Pass, item: FactoryScheduledItem) -> dict[str, Any]:
+    return scheduled_failure_envelope(
+        source_system_kind=run.repository.kind,
+        source_host=run.repository.host,
+        resource_native_id=run.repository.project_id,
+        subject_native_id=item.work_item_key,
+        provider_event_id=str(item.wrapper_run_id),
+        sub_result_key=f"item:{item.id}",
+        occurred_at=item.failed_at,
+        logical_key=item.work_item_key,
+        wrapper_workflow_id=item.wrapper_workflow_id,
+        wrapper_run_id=item.wrapper_run_id,
+        wrapper_attempt=item.wrapper_attempt,
+        cron=item.cron,
+        target_ref=item.target_ref,
+        child_workflow_id=item.child_workflow_id,
+        child_run_id=item.child_run_id,
+        child_attempt=item.child_attempt,
+        job=item.job,
+        assertion=item.assertion,
+        head_sha=item.head_sha,
+        evidence_links=(),
+    ) | {
+        "connection_provenance": {
+            "code_host_kind": run.repository.kind,
+            "code_host_host": run.repository.host,
+            "repository_project_id": run.repository.project_id,
+        }
+    }
+
+
+async def _item_admission_signal(
+    run: _Pass, item: FactoryScheduledItem
+) -> tuple[AdmissionSignal, str | None]:
+    """The admission signal for a scheduled item, with any matching rule route.
+
+    A rule that selects a different co-worker than the binding's sole agent is
+    a conflict in this delivery: the scheduled item keeps its binding identity.
+    """
+
+    envelope = _item_occurrence(run, item)
+    async with run.sessionmaker() as session:
+        evaluation = await coworker_intake.evaluate_rules_in(session, envelope)
+    base = AdmissionSignal(
+        "ci_workflow",
+        BoundWorkflow(run.repository, item.wrapper_workflow_id),
+        occurrence=envelope,
+    )
+    if evaluation.outcome == "conflict":
+        return base, "scheduled_intake_conflict"
+    if evaluation.outcome == "denied":
+        denied = any(match.status == "denied" for match in evaluation.matches)
+        return base, "admission_denied" if denied else "policy_off"
+    if evaluation.outcome == "match" and evaluation.selected is not None:
+        selected = evaluation.selected
+        if selected.agent_id != item.agent_id:
+            return base, "scheduled_intake_conflict"
+        return (
+            AdmissionSignal(
+                "ci_workflow",
+                BoundWorkflow(run.repository, item.wrapper_workflow_id),
+                work_type_id=selected.work_type_id,
+                intake_rule_id=selected.rule.id,
+                occurrence=envelope,
+            ),
+            None,
+        )
+    return base, None
 
 
 def _admission_idle_reason(reason: AdmissionRefusalReason) -> str:
@@ -1618,6 +1807,28 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
     issue = _issue(run, item.issue_number)
     kind, address, conversation = reply_route(registry, issue, run.repo)
     creator = await _creator(run)
+    admission_signal, rule_refusal = await _item_admission_signal(run, item)
+    if rule_refusal is not None:
+        if rule_refusal in {"admission_denied", "policy_off"}:
+            reason: Literal["admission_denied", "policy_off"] = (
+                "admission_denied" if rule_refusal == "admission_denied" else "policy_off"
+            )
+            logger.info("factory scheduled item %s rule refused: %s", item.id, reason)
+            await _end_admission_refused(run, item, reason)
+        else:
+            logger.info("factory scheduled item %s intake conflict", item.id)
+            if item.issue_number is not None:
+                try:
+                    await run.tracker.marked_comments.upsert_marked(
+                        ReplyTarget.on_issue(_issue(run, item.issue_number)),
+                        "<!-- curie-scheduled-intake-conflict -->",
+                        "Curie did not start this scheduled repair because the selected intake "
+                        "rules conflict. A person should choose one work type or co-worker and "
+                        "retry.\n\n<!-- curie-scheduled-intake-conflict -->\n",
+                    )
+                except NotFound:
+                    pass
+        return
     facts = workitem_dispatch.Admission(
         agent_id=item.agent_id,
         kind=kind,
@@ -1635,7 +1846,7 @@ async def _admit_work_item(run: _Pass, item: FactoryScheduledItem) -> None:
         base=ResolvedBase(item.target_ref, "default", item.head_sha),
         trigger_label=None,
         model_auth_mode=run.settings.factory_model_auth_mode,
-        admission_signal=_admission_signal(run, item),
+        admission_signal=admission_signal,
     )
     changed = False
     closed = False

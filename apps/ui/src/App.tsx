@@ -25,6 +25,9 @@ const WiredFactory = lazy(() =>
 const WiredWork = lazy(() =>
   import("./views/wired/WiredWork").then((m) => ({ default: m.WiredWork })),
 );
+const WiredSignals = lazy(() =>
+  import("./views/wired/WiredSignals").then((m) => ({ default: m.WiredSignals })),
+);
 const WiredTeamSetup = lazy(() =>
   import("./views/wired/WiredTeamSetup").then((m) => ({ default: m.WiredTeamSetup })),
 );
@@ -59,6 +62,8 @@ function Main() {
       return <WiredFactory />;
     case "work":
       return <WiredWork />;
+    case "signals":
+      return <WiredSignals />;
     case "autonomy":
       return <WiredTeamSetup mode="autonomy" />;
     case "co-workers":

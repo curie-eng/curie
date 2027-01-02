@@ -342,6 +342,9 @@ class GitHubAPI:
         # An issue's own title; None answers no title, as an unreadable answer would.
         self.issue_title: str | None = None
         self.labels = [LABEL]
+        # Read-only repository labels and Actions workflows for the intake rule picker.
+        self.available_labels = [LABEL, "bug"]
+        self.workflows: list[dict[str, Any]] = []
         self.permission = "write"
         self.permission_requests: list[httpx.Request] = []
         self.permission_user_id = SENDER_ID
@@ -403,6 +406,17 @@ class GitHubAPI:
             )
         if self.answer_listings and request.method == "GET" and path in _POLL_LISTINGS:
             return httpx.Response(200, json=[])
+        if request.method == "GET" and path == f"/repos/{REPO}/labels":
+            # https://docs.github.com/en/rest/issues/labels#list-labels-for-a-repository
+            return httpx.Response(
+                200, json=[{"name": name} for name in self.available_labels]
+            )
+        if request.method == "GET" and path == f"/repos/{REPO}/actions/workflows":
+            # https://docs.github.com/en/rest/actions/workflows#list-repository-workflows
+            return httpx.Response(
+                200,
+                json={"total_count": len(self.workflows), "workflows": list(self.workflows)},
+            )
         if path == f"/repos/{REPO}/pulls" and request.method == "GET":
             # The repository-wide listing rediscovery reads (#4629): no factory
             # publication exists in this stand-in unless one is listed.

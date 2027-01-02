@@ -32,6 +32,7 @@ function team(version: number): CoworkerTeam {
     default_autonomy_level: 2,
     default_question_policy: "",
     work_types: [],
+    intake_rules: [],
     levels: [],
     always_ask: "",
     answer_surfaces: ["console"],

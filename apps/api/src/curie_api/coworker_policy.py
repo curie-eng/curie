@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
-from typing import Literal
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import coworker_team_store
+from . import coworker_intake, coworker_team_store
 from .coworker_team_store import TriggerKind
 from .factory_autonomy import AutonomyLevel, BoundWorkflow, EffectivePolicy, PolicySource
 from .forges.types import RepositoryRef
 from .models import (
     Agent,
     AgentChannel,
+    CoworkerIntakeRule,
     CoworkerTeam,
     CoworkerTeamMember,
     CoworkerTeamScope,
@@ -30,6 +32,10 @@ _NON_CI_TRIGGER_KINDS = ("label", "slack_kickoff", "manual_api")
 class AdmissionSignal:
     kind: TriggerKind
     workflow: BoundWorkflow | None = None
+    work_type_id: uuid.UUID | None = None
+    intake_rule_id: uuid.UUID | None = None
+    occurrence: Mapping[str, Any] | None = field(default=None, compare=False)
+    labels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind == "ci_workflow" and self.workflow is None:
@@ -39,8 +45,17 @@ class AdmissionSignal:
 
 
 type AdmissionRefusalReason = Literal[
-    "policy_off", "admission_denied", "trigger_unmatched", "no_team"
+    "policy_off",
+    "admission_denied",
+    "trigger_unmatched",
+    "intake_conflict",
+    "no_team",
 ]
+
+_SIGNAL_KEYS: dict[str, str] = {
+    "label": coworker_intake.TRACKER_SIGNAL_KEY,
+    "ci_workflow": coworker_intake.CI_SIGNAL_KEY,
+}
 
 
 @dataclass(frozen=True)
@@ -76,6 +91,97 @@ def _effective_policy(
     return EffectivePolicy(level=AutonomyLevel(level), version=policy_version, source=source)
 
 
+async def _rule_eligible_in(
+    session: AsyncSession,
+    *,
+    rule_id: uuid.UUID,
+    agent_id: uuid.UUID,
+    team_id: uuid.UUID,
+    work_type_id: uuid.UUID | None = None,
+) -> bool:
+    row = (
+        await session.execute(
+            select(
+                CoworkerIntakeRule.team_id,
+                CoworkerIntakeRule.agent_id,
+                CoworkerIntakeRule.work_type_id,
+                CoworkerIntakeRule.provider_kind,
+                CoworkerIntakeRule.source_host,
+                CoworkerIntakeRule.resource_native_id,
+                CoworkerIntakeRule.resource_display_name,
+                CoworkerIntakeRule.enabled,
+            ).where(CoworkerIntakeRule.id == rule_id)
+        )
+    ).one_or_none()
+    if row is None or not row.enabled or row.team_id != team_id or row.agent_id != agent_id:
+        return False
+    if work_type_id is not None and row.work_type_id != work_type_id:
+        return False
+    member = await session.scalar(
+        select(CoworkerTeamMember.agent_id).where(
+            CoworkerTeamMember.team_id == team_id,
+            CoworkerTeamMember.agent_id == agent_id,
+        )
+    )
+    if member is None:
+        return False
+    scope_rows = (
+        await session.execute(
+            select(
+                CoworkerTeamScope.provider_kind,
+                CoworkerTeamScope.host,
+                CoworkerTeamScope.external_id,
+            ).where(CoworkerTeamScope.team_id == team_id)
+        )
+    ).all()
+    return any(
+        scope.provider_kind == row.provider_kind
+        and (not scope.host or not row.source_host or scope.host == row.source_host)
+        and scope.external_id in {row.resource_native_id, row.resource_display_name}
+        for scope in scope_rows
+    )
+
+
+async def _work_type_decision_in(
+    session: AsyncSession,
+    *,
+    team_id: uuid.UUID,
+    work_type_id: uuid.UUID,
+    default_level: int,
+    policy_version: int,
+) -> AdmissionRefused | AdmissionGranted | None:
+    wt_row = (
+        await session.execute(
+            select(
+                CoworkerWorkType.id,
+                CoworkerWorkType.slug,
+                CoworkerWorkType.admission_mode,
+                CoworkerWorkType.autonomy_override,
+            ).where(
+                CoworkerWorkType.team_id == team_id,
+                CoworkerWorkType.id == work_type_id,
+            )
+        )
+    ).one_or_none()
+    if wt_row is None:
+        return None
+    if wt_row.admission_mode == "deny":
+        return AdmissionRefused(
+            reason="admission_denied", team_id=team_id, work_type_id=wt_row.id
+        )
+    effective = _effective_policy(default_level, wt_row.autonomy_override, policy_version)
+    if effective.level == AutonomyLevel.OFF:
+        return AdmissionRefused(reason="policy_off", team_id=team_id, work_type_id=wt_row.id)
+    return AdmissionGranted(
+        team_id=team_id,
+        work_type_id=wt_row.id,
+        work_type_slug=wt_row.slug,
+        level=effective.level,
+        source=effective.source,
+        policy_version=effective.version,
+    )
+
+
 async def resolve_admission_in(
     session: AsyncSession, agent_id: uuid.UUID, signal: AdmissionSignal
 ) -> AdmissionGranted | AdmissionRefused:
@@ -85,13 +191,77 @@ async def resolve_admission_in(
 
     team_row = (
         await session.execute(
-            select(CoworkerTeam.default_autonomy_level, CoworkerTeam.policy_version).where(
-                CoworkerTeam.id == team_id
-            )
+            select(
+                CoworkerTeam.default_autonomy_level,
+                CoworkerTeam.policy_version,
+            ).where(CoworkerTeam.id == team_id)
         )
     ).one_or_none()
     if team_row is None:
         return AdmissionRefused(reason="no_team")
+
+    if signal.work_type_id is not None:
+        if signal.intake_rule_id is not None and not await _rule_eligible_in(
+            session,
+            rule_id=signal.intake_rule_id,
+            agent_id=agent_id,
+            team_id=team_id,
+            work_type_id=signal.work_type_id,
+        ):
+            return AdmissionRefused(reason="trigger_unmatched", team_id=team_id)
+        decision = await _work_type_decision_in(
+            session,
+            team_id=team_id,
+            work_type_id=signal.work_type_id,
+            default_level=team_row.default_autonomy_level,
+            policy_version=team_row.policy_version,
+        )
+        return decision or AdmissionRefused(reason="trigger_unmatched", team_id=team_id)
+
+    if signal.occurrence is not None:
+        envelope = dict(signal.occurrence)
+        envelope.setdefault("signal_key", _SIGNAL_KEYS.get(signal.kind, ""))
+        evaluation = await coworker_intake.evaluate_rules_in(
+            session,
+            envelope,
+            labels=signal.labels,
+        )
+        if evaluation.outcome == "conflict":
+            return AdmissionRefused(reason="intake_conflict", team_id=team_id)
+        if evaluation.outcome == "match" and evaluation.selected is not None:
+            selected = evaluation.selected
+            if selected.agent_id != agent_id:
+                return AdmissionRefused(reason="intake_conflict", team_id=team_id)
+            if selected.rule.id is None or not await _rule_eligible_in(
+                session,
+                rule_id=selected.rule.id,
+                agent_id=agent_id,
+                team_id=selected.team_id,
+                work_type_id=selected.work_type_id,
+            ):
+                return AdmissionRefused(reason="trigger_unmatched", team_id=team_id)
+            decision = await _work_type_decision_in(
+                session,
+                team_id=selected.team_id,
+                work_type_id=selected.work_type_id,
+                default_level=team_row.default_autonomy_level,
+                policy_version=team_row.policy_version,
+            )
+            return decision or AdmissionRefused(reason="trigger_unmatched", team_id=team_id)
+        team_matches = [match for match in evaluation.matches if match.team_id == team_id]
+        for match in team_matches:
+            if match.status == "denied":
+                return AdmissionRefused(
+                    reason="admission_denied",
+                    team_id=team_id,
+                    work_type_id=match.work_type_id,
+                )
+            if match.status == "policy_off":
+                return AdmissionRefused(
+                    reason="policy_off",
+                    team_id=team_id,
+                    work_type_id=match.work_type_id,
+                )
 
     stmt = (
         select(
@@ -142,7 +312,6 @@ async def resolve_admission_in(
         source=effective.source,
         policy_version=effective.version,
     )
-
 
 async def resolve_admission(
     sessions: async_sessionmaker[AsyncSession], agent_id: uuid.UUID, signal: AdmissionSignal
@@ -268,11 +437,20 @@ async def resolve_work_type_policy_in(
         )
         .limit(1)
     )
+    other_rule = await session.scalar(
+        select(CoworkerIntakeRule.id)
+        .where(
+            CoworkerIntakeRule.work_type_id == resolved_wt_id,
+            CoworkerIntakeRule.enabled.is_(True),
+            CoworkerIntakeRule.signal_key != coworker_intake.CI_SIGNAL_KEY,
+        )
+        .limit(1)
+    )
     return WorkTypePolicy(
         team_id=resolved_team_id,
         work_type_id=resolved_wt_id,
         effective=_effective_policy(default_level, autonomy_override, policy_version),
-        has_other_enabled_trigger=other_trigger is not None,
+        has_other_enabled_trigger=other_trigger is not None or other_rule is not None,
     )
 
 

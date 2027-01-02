@@ -72,6 +72,7 @@ describe("App shell (wired)", () => {
     expect(labels).toEqual([
       "Overview",
       "Work",
+      "Signals",
       "Approvals",
       "Autonomy",
       "Co-workers",

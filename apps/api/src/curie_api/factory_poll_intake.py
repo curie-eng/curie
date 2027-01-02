@@ -551,6 +551,12 @@ async def _poll_repository(
         raise Unavailable(repo_path)
     if not isinstance(repository.get("full_name"), str):
         raise Unavailable(repo_path)
+    if serves:
+        async with sessionmaker() as session:
+            rule_labels = await github_factory.rule_pickup_labels(
+                session, repo, repository_id
+            )
+        labels = sorted(set(labels) | rule_labels)
     scheduled: Callable[[], Awaitable[None]] | None = None
     if factory_scheduled_intake.sources_for(settings, repository_id):
         # A configured scheduled source names this repository by its id

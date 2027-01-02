@@ -94,7 +94,7 @@ import httpx
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from . import factory_questions, factory_rediscovery, workitem_dispatch
+from . import coworker_intake, factory_questions, factory_rediscovery, workitem_dispatch
 from .config import Settings
 from .coworker_policy import AdmissionSignal
 from .factory_admission import LABEL_REFUSAL_MARKER, cancel_work_item, label_refusal
@@ -131,13 +131,18 @@ from .forges.types import (
 from .github_factory import lock_issue, work_item_for
 from .github_review_events import FeedbackUnavailable
 from .models import (
+    CoworkerIntakeRule,
     ExecutionRequest,
     FactoryAnswerReceipt,
     FactoryPollCursor,
     FactoryQuestionRound,
     WorkItem,
 )
-from .signal_occurrences import record_tracker_selection
+from .signal_occurrences import (
+    record_tracker_selection,
+    tracker_issue_logical_work_key,
+    tracker_selection_envelope,
+)
 from .workitem_dispatch import Admission
 from .workitems import lifecycle
 
@@ -770,23 +775,100 @@ async def _admit(
         )
         return
     await _record_tracker_selection(session, scope, tracker, issue, label, notice)
-    bound = await bound_labels(session, scope.registry, scope.surface_kind, scope.location)
-    matches = bound.get(label, [])
-    if len(matches) != 1:
-        if matches:
-            logger.warning(
-                "tracker intake refused binding %s label %r: agents %s all serve it",
-                binding.name,
-                label,
-                ", ".join(str(row.agent_id) for row in matches),
-            )
-        else:
-            logger.info(
-                "tracker intake refused binding %s label %r: binding_missing", binding.name, label
-            )
-        return
-    surface = matches[0]
     existing = await work_item_for(session, issue)
+    has_rules = (
+        await session.scalar(
+            select(CoworkerIntakeRule.id)
+            .where(
+                CoworkerIntakeRule.signal_key == coworker_intake.TRACKER_SIGNAL_KEY,
+                CoworkerIntakeRule.resource_native_id == issue.scope_id,
+                CoworkerIntakeRule.legacy_trigger_id.is_(None),
+            )
+            .limit(1)
+        )
+        is not None
+    )
+    ticket = None
+    rule_signal: AdmissionSignal | None = None
+    if has_rules:
+        ticket = await tracker.ticket_labels(issue)
+        envelope = tracker_selection_envelope(
+            source_system_kind=issue.kind,
+            source_host=issue.host,
+            resource_native_id=issue.scope_id,
+            subject_native_id=issue.issue_id,
+            provider_event_id=notice.event_id,
+            occurred_at=notice.occurred_at,
+            label=label,
+            logical_key=tracker_issue_logical_work_key(issue),
+            actor_id=notice.actor.id if notice.actor is not None else None,
+            actor_login=notice.actor.login if notice.actor is not None else None,
+        )
+        envelope["connection_provenance"] = {
+            "tracker_kind": issue.kind,
+            "tracker_host": issue.host,
+            "binding": binding.name,
+        }
+        evaluation = await coworker_intake.evaluate_rules_in(
+            session,
+            envelope,
+            labels=tuple(sorted(ticket.labels)),
+            existing=existing,
+        )
+        if evaluation.outcome == "conflict":
+            await _comment(
+                tracker,
+                issue,
+                "<!-- curie-intake-conflict -->",
+                "Curie did not start this issue: "
+                f"{evaluation.message}\n\n<!-- curie-intake-conflict -->\n",
+            )
+            return
+        if evaluation.outcome == "denied":
+            logger.info(
+                "tracker intake refused %s label %r: rule denied", binding.name, label
+            )
+            return
+        if evaluation.outcome == "match" and evaluation.selected is not None:
+            selected_rule = evaluation.selected
+            assert selected_rule.agent_id is not None
+            rule_surface = await agent_binding(
+                session, selected_rule.agent_id, scope.surface_kind, scope.location
+            )
+            if rule_surface is None:
+                await _comment(
+                    tracker,
+                    issue,
+                    "<!-- curie-intake-conflict -->",
+                    "Curie did not start this issue: the selected co-worker has no route "
+                    "for this source.\n\n<!-- curie-intake-conflict -->\n",
+                )
+                return
+            surface = rule_surface
+            rule_signal = AdmissionSignal(
+                "label",
+                work_type_id=selected_rule.work_type_id,
+                intake_rule_id=selected_rule.rule.id,
+            )
+    if rule_signal is None:
+        bound = await bound_labels(session, scope.registry, scope.surface_kind, scope.location)
+        matches = bound.get(label, [])
+        if len(matches) != 1:
+            if matches:
+                logger.warning(
+                    "tracker intake refused binding %s label %r: agents %s all serve it",
+                    binding.name,
+                    label,
+                    ", ".join(str(row.agent_id) for row in matches),
+                )
+            else:
+                logger.info(
+                    "tracker intake refused binding %s label %r: binding_missing",
+                    binding.name,
+                    label,
+                )
+            return
+        surface = matches[0]
     if (
         existing is not None
         and issue.kind == LINEAR
@@ -797,16 +879,18 @@ async def _admit(
         # key is what links and the issue read render.
         existing.tracker_display_key = issue.display_key
         await session.flush()
-    ticket = await tracker.ticket_labels(issue)
-    refusal = label_refusal(
-        label=label,
-        owner_label=None if existing is None else existing.trigger_label or scope.tracker.label,
-        other_agent=existing is not None and existing.agent_id != surface.agent_id,
-        present=sorted(name for name in bound if name in ticket.labels),
-    )
-    if refusal is not None:
-        await _comment(tracker, issue, LABEL_REFUSAL_MARKER, refusal[1])
-        return
+    if ticket is None:
+        ticket = await tracker.ticket_labels(issue)
+    if rule_signal is None:
+        refusal = label_refusal(
+            label=label,
+            owner_label=None if existing is None else existing.trigger_label or scope.tracker.label,
+            other_agent=existing is not None and existing.agent_id != surface.agent_id,
+            present=sorted(name for name in bound if name in ticket.labels),
+        )
+        if refusal is not None:
+            await _comment(tracker, issue, LABEL_REFUSAL_MARKER, refusal[1])
+            return
     chosen = resolve_repository(
         binding, tracker=scope.tracker, labels=ticket.labels, components=ticket.components
     )
@@ -844,6 +928,7 @@ async def _admit(
         surface.agent_id,
         connection,
         repository,
+        admission_signal=rule_signal,
     )
     async with AsyncSession(
         bind=await session.connection(),
@@ -925,6 +1010,8 @@ async def _admission(
     agent_id: uuid.UUID,
     connection: CodeHostConnection,
     repository: RepositoryRef,
+    *,
+    admission_signal: AdmissionSignal | None = None,
 ) -> Admission:
     """The admission facts on the chosen repository."""
 
@@ -944,7 +1031,7 @@ async def _admission(
         trigger_label=label,
         # The installation's mode and never an owner: the actor is not one (#5376).
         model_auth_mode=scope.settings.factory_model_auth_mode,
-        admission_signal=AdmissionSignal("label"),
+        admission_signal=admission_signal or AdmissionSignal("label"),
     )
 
 

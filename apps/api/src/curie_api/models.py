@@ -7671,6 +7671,82 @@ class CoworkerWorkTypeTrigger(Base):
     )
 
 
+class CoworkerIntakeRule(Base):
+    """One persisted team intake rule over a code-defined signal (ADR 0312, #6381).
+
+    The rule names the authorised connection/resource, the work type and the
+    assigned team co-worker. Pickup labels are an any-of group for a tracker
+    selection; classification conditions are an independent conjunction. Legacy
+    trigger rows are kept for compatibility and a migrated compatibility rule
+    points back through ``legacy_trigger_id``; their presence supersedes the
+    legacy trigger for the same work type and signal.
+    """
+
+    __tablename__ = "coworker_intake_rules"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id"],
+            [f"{SCHEMA}.coworker_teams.tenant_id", f"{SCHEMA}.coworker_teams.id"],
+            name="coworker_intake_rules_tenant_team_fkey",
+            ondelete="CASCADE",
+        ),
+        ForeignKeyConstraint(
+            ["tenant_id", "team_id", "work_type_id"],
+            [
+                f"{SCHEMA}.coworker_work_types.tenant_id",
+                f"{SCHEMA}.coworker_work_types.team_id",
+                f"{SCHEMA}.coworker_work_types.id",
+            ],
+            name="coworker_intake_rules_work_type_fkey",
+            ondelete="CASCADE",
+        ),
+        CheckConstraint(
+            "length(btrim(signal_key)) > 0 AND length(btrim(provider_kind)) > 0 "
+            "AND length(btrim(resource_native_id)) > 0",
+            name="coworker_intake_rules_identity_ck",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(pickup_labels) = 'array' AND jsonb_typeof(conditions) = 'array'",
+            name="coworker_intake_rules_shape_ck",
+        ),
+        Index(
+            "ix_coworker_intake_rules_signal_resource",
+            "signal_key",
+            "provider_kind",
+            "source_host",
+            "resource_native_id",
+        ),
+        {"schema": SCHEMA},
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    tenant_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    team_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    work_type_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True))
+    agent_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    signal_key: Mapped[str] = mapped_column(Text)
+    provider_kind: Mapped[str] = mapped_column(Text)
+    source_host: Mapped[str] = mapped_column(Text, default="", server_default="")
+    connection_name: Mapped[str] = mapped_column(Text, default="")
+    binding_name: Mapped[str] = mapped_column(Text, default="")
+    resource_kind: Mapped[str] = mapped_column(Text)
+    resource_native_id: Mapped[str] = mapped_column(Text)
+    resource_display_name: Mapped[str] = mapped_column(Text, default="")
+    pickup_labels: Mapped[list[str]] = mapped_column(JSONB, default=list)
+    conditions: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, default=list)
+    notes: Mapped[str] = mapped_column(Text, default="", server_default="")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    legacy_trigger_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), default=None)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
+    updated_by_id: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_by_login: Mapped[str | None] = mapped_column(Text, default=None)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+
+
 class CoworkerTeamBackfillState(Base):
     """Singleton rollout watermark for one-shot Phase 1 and legacy reconciliation (ADR 0307)."""
 
