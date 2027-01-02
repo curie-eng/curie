@@ -61,12 +61,20 @@ operator's declared registry routes, remain the only dependency fetches.
       platform's CI gate. A row relying on a repository declaration shadowed
       by bundle checks, or on a check without that quoted `unavailable` line,
       is refused `missing_ci_route`;
-   3. the test exercises the criterion through the changed code and would
-      fail on the base code. At plan review the test does not exist yet: the
-      reviewer judges the proposed test as the plan describes it (what it
-      asserts, which changed code it goes through, why it fails on base) and
-      never demands the written test. At diff review the reviewer reads the
-      written test.
+   3. the test exercises the criterion through the changed code (or, for a
+      behaviour-pinning test, the relevant code) and would fail on the base
+      code, unless the criterion explicitly asks to keep and pin behaviour that
+      already exists. A behaviour-pinning test that is expected to pass on the
+      base code is accepted when it is written first and still follows the
+      test-first phase, goes through the relevant implementation, and would
+      fail if that behaviour changed, even when the implementation itself is
+      unchanged. A passing sandbox run is the expected result for a qualifying
+      pin and does not stop implementation. At plan review the test does not
+      exist yet: the reviewer judges the proposed test as the plan describes it
+      (what it asserts, which changed code it goes through, why it fails on base
+      or, for a behaviour-pinning test, how it would fail if the behaviour
+      changed) and never demands the written test. At diff review the reviewer
+      reads the written test.
 3. `refused`: every other row. A refused row blocks publication.
 
 When a row is validly delegated, neither reviewer asks for that test's local
@@ -82,13 +90,18 @@ failure there returns the run to `implement`.
 2. A `delegated` row: the test is written; every check for the changed area
    that can run here passed; the diff reviewer approved the test as exercising
    the criterion; and the pull request body names the required check, states
-   that in-sandbox verification was unavailable and CI is pending proof, states
-   that red-on-base was not observed in the sandbox, and gives the red-on-base
-   procedure with the base commit and changed files filled in: keep the new
-   test file, restore only the changed non-test files with
-   `git checkout <base-sha> -- <changed source files>`, start the services the
-   repository documents, and run the recorded command. It must fail on the
-   bug, not at import.
+   that in-sandbox verification was unavailable and CI is pending proof. The
+   behaviour-pinning exception waives only the red-on-base evidence and
+   procedure below: a behaviour-pinning test that is expected to pass on the
+   base code still follows the required-check, startup and path-coverage rules,
+   states in the pull request that it was not run in the sandbox, and has CI
+   expected to pass it on both the base and changed code. Otherwise the pull
+   request body states that red-on-base was not observed in the sandbox, and
+   gives the red-on-base procedure with the base commit and changed files
+   filled in: keep the new test file, restore only the changed non-test files
+   with `git checkout <base-sha> -- <changed source files>`, start the
+   services the repository documents, and run the recorded command. It must
+   fail on the bug, not at import.
 3. A criterion with no feasible test (documentation, pure configuration): the
    row says how the change is verified instead, and that verification ran.
 
@@ -98,8 +111,15 @@ At plan review and at diff review alike, each of these refuses the row:
 
 1. `missing_coverage`: a criterion has no row, or its row names no exact check.
 2. `invalid_test`: the test (at plan review, the proposed test) is wrong,
-   misses the criterion, does not go through the changed code, or would pass
-   on the base code.
+   misses the criterion, does not go through the changed code (or, for a
+   behaviour-pinning test, the relevant code), or would pass on the base code.
+   A behaviour-pinning test that is expected to pass on the base code is not
+   invalid for that reason when the criterion explicitly asks to keep and pin
+   behaviour that already exists, provided it is written first and still
+   follows the test-first phase, goes through the relevant code, and would fail
+   if that behaviour changed. A passing sandbox run is the expected result for
+   a qualifying pin and does not stop implementation. A bug fix still needs a
+   test that fails on the base code.
 3. `failing_check`: a check that can run here failed, or at diff review was
    not run after the last edit.
 4. `missing_ci_route`: a row relies on CI coverage that is hypothetical,
@@ -122,6 +142,8 @@ gap.
 3. Optional improvements stay notes under the reviewer's existing rules.
 4. Nothing approves automatically. A valid delegation removes only the demand
    for evidence this sandbox cannot produce, never another blocking finding.
+5. A question offered on the ticket must offer only choices this contract can
+   verify and publish. Never offer an option the contract would refuse.
 
 ## 6. The VERIFICATION block
 
