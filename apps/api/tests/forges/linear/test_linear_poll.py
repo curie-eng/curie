@@ -413,6 +413,63 @@ async def test_a_linear_mention_and_an_answer_are_one_notice_each(fake: LinearFa
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("earlier_work", [False, True])
+@pytest.mark.parametrize("running", [False, True])
+async def test_a_linear_mention_from_before_the_label_asks_for_nothing(
+    fake: LinearFake, earlier_work: bool, running: bool
+) -> None:
+    """``running`` is the page read again after another issue held it: the issue
+    was admitted by then."""
+
+    starter = fake.add_user(STARTER, "Ada Starter")
+    if earlier_work:
+        fake.add_label(fake.seed_issue("Earlier"), LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+
+    issue = fake.seed_issue("Ticket")
+    fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} an old idea")
+    fake.advance(5)
+    added = fake.add_label(issue, LABEL, starter)
+    fake.advance(5)
+    mention = fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} use the blue one")
+
+    work = (fake.ref(issue),) if running else ()
+    page = await tracker.poll_marked(first.cursor, running=work, answering=())
+    assert [(n.disposition, n.event_id) for n in page.notices] == [
+        (Disposition.ADMIT, added),
+        (Disposition.MENTION, mention),
+    ]
+    assert (await tracker.poll_marked(page.cursor, running=work, answering=())).notices == ()
+
+
+@pytest.mark.anyio
+async def test_a_linear_mention_before_a_relabel_is_kept(fake: LinearFake) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    labelled = fake.seed_issue("Labelled later")
+    fake.add_label(labelled, LABEL, starter)
+    created = fake.seed_issue("Created with it", creator=starter, labels=(LABEL,))
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+
+    kept = set()
+    for issue in (labelled, created):
+        fake.advance(5)
+        kept.add(fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} while labelled"))
+        fake.advance(5)
+        fake.remove_label(issue, LABEL, starter)
+        fake.advance(5)
+        fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} while unlabelled")
+        fake.advance(5)
+        fake.add_label(issue, LABEL, starter)
+
+    running = (fake.ref(labelled), fake.ref(created))
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    mentions = {n.event_id for n in page.notices if n.disposition is Disposition.MENTION}
+    assert mentions == kept
+
+
+@pytest.mark.anyio
 async def test_a_linear_cursor_that_is_not_one_is_refused(fake: LinearFake) -> None:
     with pytest.raises(ValueError):
         await _tracker(fake).poll_marked("17;not a token", running=(), answering=())

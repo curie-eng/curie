@@ -574,6 +574,8 @@ class LinearTracker:
                     considered,
                     answering=issue_id in answers,
                     since=labelled_at.get(issue_id),
+                    touching=[e for e in histories[issue_id] if (e.added | e.removed) & trigger],
+                    trigger=trigger,
                     profile=identity.profile_url,
                 )
             )
@@ -667,6 +669,15 @@ class LinearTracker:
             return False
         return re.search(rf"{re.escape(profile)}(?![\w/-])", body) is not None
 
+    def _carried(self, touching: Sequence[_Event], trigger: frozenset[str], at: int) -> bool:
+        """Whether the issue carried the label at ``at``, from the history entries
+        that touch it. Before the first of them, it did unless that one adds it."""
+
+        earlier = [event for event in touching if event.at <= at]
+        if earlier:
+            return not self._removes(earlier[-1], trigger)
+        return not touching or not self._adds(touching[0], trigger)
+
     def _comment_notices(
         self,
         ref: TrackerIssueRef,
@@ -678,12 +689,16 @@ class LinearTracker:
         *,
         answering: bool,
         since: int | None,
+        touching: Sequence[_Event],
+        trigger: frozenset[str],
         profile: str | None,
     ) -> list[_Pending]:
         """Mentions, or on an ``answering`` issue every comment by a person as an
         answer: one comment is one notice, never both. A first poll remembers
         older mentions without delivering them, but delivers answers and, on a
-        running issue, mentions made since its label was last added."""
+        running issue, mentions made since its label was last added. A later poll
+        drops a mention made while the issue did not carry the label: the run
+        reads it with the ticket, and it asks for no revision."""
 
         disposition = Disposition.ANSWER if answering else Disposition.MENTION
         notices: list[_Pending] = []
@@ -708,8 +723,9 @@ class LinearTracker:
             if window is not None and created < window:
                 continue
             considered[token] = created
-            if token not in known:
-                notices.append(_Pending(ref, actor, comment_id, disposition, created))
+            if token in known or not (answering or self._carried(touching, trigger, created)):
+                continue
+            notices.append(_Pending(ref, actor, comment_id, disposition, created))
         return notices
 
     async def _cancellation(self, ref: TrackerIssueRef, trigger: frozenset[str]) -> _Pending | None:
