@@ -25,14 +25,16 @@ use anyhow::{Context, Result};
 use super::{
     budget_display, bundle_dir, check_agent_bindings, deploy_budget, deploy_output_tokens,
     github_bindings, held_factory_agent, kept_limits_line, limit_flags, quickstart_budget,
-    quickstart_model, validate_agent_flags, validate_repos, CodeHostKind, QuickstartOpts,
-    QuickstartOutput, TrackerKind, DEFAULT_DEADLINE_SECONDS, POLL_INTAKE,
+    quickstart_model, validate_agent_flags, validate_repos, CodeHostKind, HeldAgent,
+    QuickstartOpts, QuickstartOutput, TrackerKind, DEFAULT_DEADLINE_SECONDS, POLL_INTAKE,
 };
 use crate::exit::CliError;
 use crate::local_factory::{self, FactoryRepo, FactorySettings, KeyStep};
 use crate::ui::DryRunPlan;
 
 const LOCAL_CONTEXT: &str = "local";
+/// How long the stack's API may take to list its agents.
+const AGENTS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalAppPreflight {
@@ -683,16 +685,35 @@ fn stack_client(api_url: &str) -> Result<crate::api::ApiClient> {
     crate::api::ApiClient::new(api_url, key)
 }
 
+/// Every agent of the stack. The client itself waits without end for an API that
+/// accepts the connection and never answers.
+async fn stack_agents(client: &crate::api::ApiClient) -> Result<Vec<crate::api::Agent>> {
+    tokio::time::timeout(AGENTS_TIMEOUT, client.list_agents())
+        .await
+        .map_err(|_| {
+            CliError::failure(format!(
+                "the local stack's API did not list its agents within {} seconds",
+                AGENTS_TIMEOUT.as_secs()
+            ))
+        })?
+}
+
 /// The bindings `opts` asks for, checked against those of every agent.
-async fn check_bindings(client: &crate::api::ApiClient, opts: &QuickstartOpts) -> Result<()> {
+fn check_bindings(agents: Vec<crate::api::Agent>, opts: &QuickstartOpts) -> Result<()> {
     check_agent_bindings(
         "local",
         &opts.agent,
         opts.label.as_deref(),
         Some(crate::factory_app::DEFAULT_LABEL),
         &opts.repos,
-        &github_bindings(client.list_agents().await?),
+        &github_bindings(agents),
     )
+}
+
+/// The deadline `name` has, `None` when there is no such agent or it has none.
+fn held_deadline(agents: &[crate::api::Agent], name: &str) -> Option<u32> {
+    let agent = agents.iter().find(|agent| agent.name == name)?;
+    agent.execution_deadline_seconds
 }
 
 /// The limits the agent has in the end.
@@ -703,16 +724,17 @@ struct AgentLimits {
 }
 
 /// Put the settings and the key back as they were before a failed run, and
-/// restart the stack on them when this run had started it.
+/// restart the stack on them when this run had begun to start it: a start that
+/// failed can leave containers on the new settings.
 fn restore_factory(
     opts: &QuickstartOpts,
     project: &str,
     earlier: Option<&FactorySettings>,
-    started: bool,
+    starting: bool,
 ) -> Result<()> {
     run_key_step(project, KeyStep::Restore, "")?;
     local_factory::save_settings(project, earlier)?;
-    if started || earlier.is_some() {
+    if starting || earlier.is_some() {
         run_curie_child(
             &local_up_args(opts.observability, false),
             "restart the local stack on its earlier settings",
@@ -721,39 +743,68 @@ fn restore_factory(
     Ok(())
 }
 
-/// Set the agent's limits and policy, deploy it and bind its repositories.
+/// Set the agent's limits and policy, deploy `bundle` to it and bind its
+/// repositories. An error puts the agent back as it was.
 async fn set_up_agent(
     client: &crate::api::ApiClient,
     opts: &QuickstartOpts,
+    run_ceiling_seconds: u32,
     model: &str,
+    bundle: &Path,
 ) -> Result<AgentLimits> {
-    check_bindings(client, opts).await?;
-    let first_repo = opts.repos[0].clone();
+    let agents = stack_agents(client).await?;
+    let existed = agents.iter().any(|agent| agent.name == opts.agent);
+    let deadline_seconds = opts
+        .execution_deadline_flag
+        .or(held_deadline(&agents, &opts.agent))
+        .unwrap_or(opts.execution_deadline_seconds);
+    // The API may not have answered before the start.
+    local_factory::check_run_limits(run_ceiling_seconds, deadline_seconds)?;
+    check_bindings(agents, opts)?;
     let held = held_factory_agent(
         client,
         &opts.agent,
         super::github::initial_binding(&opts.repos, None, opts.label.as_deref()),
-        Some(&first_repo),
+        Some(&opts.repos[0]),
     )
     .await?;
-    let deadline_seconds = opts
-        .execution_deadline_flag
-        .or(held.agent.execution_deadline_seconds)
-        .unwrap_or(opts.execution_deadline_seconds);
-    let planned_budget = quickstart_budget(opts.budget_usd, model);
-    let budget_usd = deploy_budget(opts.budget_usd, planned_budget, &held);
-    let output_tokens = deploy_output_tokens(opts.output_tokens, &held);
+    let limits = AgentLimits {
+        deadline_seconds,
+        budget_usd: deploy_budget(
+            opts.budget_usd,
+            quickstart_budget(opts.budget_usd, model),
+            &held,
+        ),
+        output_tokens: deploy_output_tokens(opts.output_tokens, &held),
+    };
+    if let Err(error) = deploy_agent(opts, &held, &limits, bundle) {
+        if let Err(undo) = undo_agent(client, &held, existed).await {
+            crate::ui::ui().warn(&format!(
+                "Agent {} could not be put back as it was: {undo:#}",
+                opts.agent
+            ));
+        }
+        return Err(error);
+    }
+    Ok(limits)
+}
+
+/// The steps that change the agent.
+fn deploy_agent(
+    opts: &QuickstartOpts,
+    held: &HeldAgent,
+    limits: &AgentLimits,
+    bundle: &Path,
+) -> Result<()> {
     for (args, step) in agent_settings(
         &opts.agent,
         opts.model.as_deref(),
-        deadline_seconds,
-        budget_usd,
-        output_tokens,
+        limits.deadline_seconds,
+        limits.budget_usd,
+        limits.output_tokens,
     ) {
         run_curie_child(&args, step)?;
     }
-
-    let bundle = prepare_local_bundle(opts)?;
     let deploy_args = vec![
         "local".into(),
         "deploy".into(),
@@ -764,7 +815,7 @@ async fn set_up_agent(
         "--env".into(),
         "prod".into(),
         "--repo".into(),
-        first_repo,
+        opts.repos[0].clone(),
     ];
     run_curie_child(&deploy_args, "deploy local factory agent")?;
     for repo in &opts.repos {
@@ -777,11 +828,30 @@ async fn set_up_agent(
             run_curie_child(&args, "bind GitHub surface")?;
         }
     }
-    Ok(AgentLimits {
-        deadline_seconds,
-        budget_usd,
-        output_tokens,
-    })
+    Ok(())
+}
+
+/// Remove an agent this run created. Give one that `existed` its model, deadline,
+/// policy and limits back, so a failed run does not let it publish on its own.
+async fn undo_agent(client: &crate::api::ApiClient, held: &HeldAgent, existed: bool) -> Result<()> {
+    let agent = &held.agent;
+    if !existed {
+        return client.delete_agent(&agent.id).await;
+    }
+    let earlier = crate::api_requests::AgentUpdate {
+        model: Some(agent.model.clone()),
+        execution_deadline_seconds: Some(agent.execution_deadline_seconds),
+        publication_policy: Some(agent.publication_policy.clone()),
+        ..Default::default()
+    };
+    client.update_agent(&agent.id, &earlier).await?;
+    let budget = crate::api::BudgetConfig {
+        max_output_tokens_per_run: held.max_output_tokens,
+        max_usd_per_run: None,
+        max_usd_per_day: held.max_usd,
+    };
+    client.set_budget(&agent.id, &budget).await?;
+    Ok(())
 }
 
 pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
@@ -822,12 +892,27 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         existing_factory(project).await?
     };
     refuse_another_app(held.as_ref(), &app_id)?;
+    let client = stack_client(&resources.api_url)?;
+    // A stack that is down has no answer yet. What needs one is checked again
+    // after the start, where there must be one.
+    let agents = match opts.dry_run {
+        true => None,
+        false => stack_agents(&client).await.ok(),
+    };
+    // Without an answer, an agent may still have a deadline of its own.
+    let planned_deadline = match &agents {
+        Some(agents) => opts
+            .execution_deadline_flag
+            .or(held_deadline(agents, &opts.agent))
+            .unwrap_or(opts.execution_deadline_seconds),
+        None => opts.execution_deadline_seconds,
+    };
     let run_ceiling_seconds = held
         .as_ref()
         .map_or(0, |held| held.run_ceiling_seconds)
-        .max(opts.execution_deadline_seconds)
+        .max(planned_deadline)
         .max(DEFAULT_DEADLINE_SECONDS);
-    local_factory::check_run_limits(run_ceiling_seconds, opts.execution_deadline_seconds)?;
+    local_factory::check_run_limits(run_ceiling_seconds, planned_deadline)?;
 
     if opts.dry_run {
         return Ok(QuickstartOutput::DryRun(DryRunPlan {
@@ -842,13 +927,12 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
         }));
     }
 
-    // A stack that is down has no answer yet. The check runs again after the
-    // start, where it must have one.
-    let client = stack_client(&resources.api_url)?;
-    if client.list_agents().await.is_ok() {
-        check_bindings(&client, &opts).await?;
+    if let Some(agents) = agents {
+        check_bindings(agents, &opts)?;
     }
     let model = planned_model(&opts)?;
+    let bundle = prepare_local_bundle(&opts)?;
+    crate::scaffold::read_manifest(&bundle)?;
     let preflight = preflight_github_app(&app_id, &pem, &opts.repos, &effective_label).await?;
     let held_repos = held
         .as_ref()
@@ -866,23 +950,24 @@ pub(super) async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput>
     );
 
     // From here on an error puts everything back.
-    let (mut changed, mut started) = (false, false);
+    let (mut changed, mut starting) = (false, false);
     let outcome = async {
         save_app_key(project, &pem)?;
         changed = true;
         local_factory::save_settings(project, Some(&settings))?;
         let up_args = local_up_args(opts.observability, opts.build);
+        starting = true;
         run_curie_child(&up_args, "start local Docker Compose stack")?;
-        started = true;
         // The first start of a stack makes its key, so the client is made again.
-        set_up_agent(&stack_client(&resources.api_url)?, &opts, &model).await
+        let client = stack_client(&resources.api_url)?;
+        set_up_agent(&client, &opts, run_ceiling_seconds, &model, &bundle).await
     }
     .await;
     let limits = match outcome {
         Ok(limits) => limits,
         Err(error) if !changed => return Err(error),
         Err(error) => {
-            match restore_factory(&opts, project, held.as_ref(), started) {
+            match restore_factory(&opts, project, held.as_ref(), starting) {
                 Ok(()) => crate::ui::ui().note(
                     "The local stack is back on the Software Factory settings it had before.",
                 ),

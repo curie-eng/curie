@@ -90,7 +90,8 @@ that already has a deadline keeps it unless you pass the flag.
   itself. The command refuses a value that would end a run before its deadline,
   and a `CURIE_HOOK_CLAIM_LEASE_S` below the limit.
 - **Errors.** When a step fails, the stack goes back to the factory settings and
-  the App key it had before.
+  the App key it had before. An agent that existed gets its model, deadline,
+  budget and publication policy back, and one that the run created is removed.
 - **Removal.** `curie local down --wipe` removes the factory settings and the
   App key with the rest of the stack's data.
 

@@ -306,6 +306,8 @@ elif args[0] == "compose":
              "GITHUB_APP_PRIVATE_KEY_FILE", "CURIE_DELIVERY_BUDGET_S", "CURIE_RUNNER_TOTAL_TIMEOUT_S"]
     line = {"args": args, "env": {name: os.environ.get(name, "") for name in names}}
     open(os.path.join(state, "compose"), "a").write(json.dumps(line) + "\n")
+    if "up" in args and line["env"]["FACTORY_ENABLED"] and os.environ.get("START_FAILS"):
+        sys.exit("dependency failed to start: container acme-dev-worker-1 is unhealthy")
     if "down" in args and "-v" in args and os.path.exists(volumes):
         os.remove(volumes)
         shutil.rmtree(os.path.join(state, "volume"))
@@ -355,6 +357,14 @@ fn platform(request: &Request, agents: &Agents) -> Response {
                 .unwrap()
                 .extend(body.as_object().unwrap().clone());
             budget.clone()
+        }
+        ("PUT", ["agents", id, "budget"]) => {
+            agents.get_mut(*id).unwrap()["budget"] = body.clone();
+            body
+        }
+        ("DELETE", ["agents", id]) => {
+            agents.remove(*id).unwrap();
+            json!(null)
         }
         ("POST", ["agents", id, "channels"]) => {
             let agent = agents.get_mut(*id).unwrap();
@@ -566,6 +576,12 @@ impl Stack {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    /// Make the bundle one that is read, but that the deploy refuses.
+    fn refuse_deploy(&self) {
+        let connectors = self.dir.path().join("bundle/connectors.yaml");
+        fs::write(connectors, "connectors: [not a map]\n").unwrap();
+    }
+
     fn agent(&self, name: &str) -> Value {
         self.agents.lock().unwrap()[name].clone()
     }
@@ -762,6 +778,8 @@ fn local_run_limits_of_the_shell_are_completed_or_refused_before_any_change() {
         (&[(REQUEST, "900")], REQUEST),
         (&[(BUDGET, "11000"), (REQUEST, "12000")], REQUEST),
         (&[(LEASE, "900")], LEASE),
+        (&[(LEASE, "")], LEASE),
+        (&[(BUDGET, "30")], BUDGET),
     ] {
         let output = run(vars);
         assert_eq!(output.status.code(), Some(2), "{vars:?} {}", text(&output));
@@ -848,20 +866,102 @@ fn local_errors_put_the_working_factory_back() {
     assert_eq!(stack.kept(), kept);
     assert!(stack.composed().is_empty(), "the stack was restarted");
 
-    // A bundle the deploy refuses.
+    // A bundle the deploy refuses: the agent of this run goes away again.
+    stack.refuse_deploy();
+    let failed = stack.quickstart("acme-corp/two", "123456", &["--agent", "second"]);
+    assert!(!failed.status.success(), "{}", text(&failed));
+    assert_eq!(stack.kept(), kept);
+    assert_eq!(stack.composed().pop().unwrap()["env"], first);
+    assert!(!stack.agents.lock().unwrap().contains_key("second"));
+
+    // A bundle without a readable manifest stops the run before any change.
     let plugin = stack.dir.path().join("bundle/.claude-plugin/plugin.json");
     fs::write(&plugin, "not json").unwrap();
     let failed = stack.quickstart("acme-corp/two", "123456", &["--agent", "second"]);
     assert!(!failed.status.success(), "{}", text(&failed));
     assert_eq!(stack.kept(), kept);
-    assert_eq!(stack.composed().pop().unwrap()["env"], first);
+    assert!(stack.composed().is_empty(), "the stack was restarted");
+}
+
+/// An agent that publishes only after a person approves must not publish on its
+/// own because a run for it failed.
+#[test]
+fn local_errors_put_the_agent_back() {
+    let stack = Stack::new();
+    stack.ready("acme-corp/one", &["--budget", "7"]);
+    {
+        let mut agents = stack.agents.lock().unwrap();
+        let agent = agents.get_mut("dark-factory").unwrap();
+        agent["publication_policy"] = json!("approve");
+        agent["execution_deadline_seconds"] = json!(600);
+    }
+    let before = stack.agent("dark-factory");
+    stack.refuse_deploy();
+    let extra = ["--budget", "100", "--execution-deadline", "7200"];
+    let failed = stack.quickstart("acme-corp/one", "123456", &extra);
+    assert!(!failed.status.success(), "{}", text(&failed));
+    let after = stack.agent("dark-factory");
+    for field in ["publication_policy", "execution_deadline_seconds"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    for limit in ["max_usd_per_day", "max_output_tokens_per_run"] {
+        assert_eq!(after["budget"][limit], before["budget"][limit], "{limit}");
+    }
+}
+
+/// The deadline that counts is the one the agent has, not the default one.
+#[test]
+fn local_run_limits_are_checked_against_the_deadline_the_agent_keeps() {
+    let stack = Stack::new();
+    stack.ready("acme-corp/one", &["--execution-deadline", "21600"]);
+    let kept = stack.kept();
+    stack.composed();
+    let run = |seconds: &str| {
+        stack
+            .quickstart_command("acme-corp/one", "123456", &[])
+            .env("CURIE_RUNNER_TOTAL_TIMEOUT_S", seconds)
+            .output()
+            .unwrap()
+    };
+    let refused = run("10800");
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(stack.composed().is_empty());
+    // A stack that is down shows the deadline only after the start.
+    stack.down.store(1, Ordering::SeqCst);
+    let refused = run("10800");
+    assert_eq!(refused.status.code(), Some(2), "{}", text(&refused));
+    assert!(text(&refused).contains("21600"), "{}", text(&refused));
+    assert_eq!(stack.kept(), kept);
+    // A shorter deadline needs no more than itself.
+    stack
+        .agents
+        .lock()
+        .unwrap()
+        .get_mut("dark-factory")
+        .unwrap()["execution_deadline_seconds"] = json!(600);
+    let accepted = run("900");
+    assert!(accepted.status.success(), "{}", text(&accepted));
+}
+
+/// Containers of a start that failed still hold the new settings.
+#[test]
+fn local_a_start_that_fails_leaves_no_container_on_the_removed_key() {
+    let stack = Stack::new();
+    let failed = stack
+        .quickstart_command("acme-corp/one", "123456", &[])
+        .env("START_FAILS", "1")
+        .output()
+        .unwrap();
+    assert!(text(&failed).contains("unhealthy"), "{}", text(&failed));
+    assert_eq!(stack.kept(), ["", ""]);
+    let last = stack.composed().pop().unwrap();
+    assert_eq!(last["env"]["FACTORY_ENABLED"], "");
 }
 
 #[test]
 fn local_first_setup_that_fails_leaves_no_factory() {
     let stack = Stack::new();
-    let plugin = stack.dir.path().join("bundle/.claude-plugin/plugin.json");
-    fs::write(&plugin, "not json").unwrap();
+    stack.refuse_deploy();
     let failed = stack.quickstart("acme-corp/one", "123456", &[]);
     assert!(!failed.status.success(), "{}", text(&failed));
     assert_eq!(stack.kept(), ["", ""]);

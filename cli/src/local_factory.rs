@@ -27,7 +27,8 @@ pub const FORGES_ENV: &str = "CURIE_FORGES";
 const DELIVERY_BUDGET_ENV: &str = "CURIE_DELIVERY_BUDGET_S";
 const RUNNER_TIMEOUT_ENV: &str = "CURIE_RUNNER_TOTAL_TIMEOUT_S";
 const HOOK_LEASE_ENV: &str = "CURIE_HOOK_CLAIM_LEASE_S";
-/// The longest run the API and the worker accept.
+/// The shortest and the longest run the API and the worker accept.
+const MIN_RUN_SECONDS: f64 = 60.0;
 const MAX_RUN_SECONDS: f64 = 43_200.0;
 /// The API refuses the development default. Polling takes no signed delivery.
 const POLL_WEBHOOK_SECRET: &str = "local-poll-unused-secret";
@@ -199,7 +200,10 @@ impl RunLimits {
     /// refuse at boot is refused here, while the stack still runs.
     fn resolve(ceiling: u32, shell: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let set = |name: &str| -> Result<Option<f64>> {
-            let Some(raw) = shell(name) else {
+            // Compose reads an empty limit as unset. It hands an empty lease on,
+            // and the API refuses to start on that.
+            let raw = shell(name).filter(|raw| name == HOOK_LEASE_ENV || !raw.is_empty());
+            let Some(raw) = raw else {
                 return Ok(None);
             };
             match raw.trim().parse::<f64>() {
@@ -220,10 +224,10 @@ impl RunLimits {
                 format!("Unset {RUNNER_TIMEOUT_ENV}, or raise {DELIVERY_BUDGET_ENV}"),
             ));
         }
-        if budget > MAX_RUN_SECONDS {
+        if !(MIN_RUN_SECONDS..=MAX_RUN_SECONDS).contains(&budget) {
             return Err(refuse_limit(
-                format!("a run may take at most {MAX_RUN_SECONDS} seconds, and this shell asks for {budget}"),
-                format!("Lower or unset {DELIVERY_BUDGET_ENV} and {RUNNER_TIMEOUT_ENV}"),
+                format!("a run may take from {MIN_RUN_SECONDS} to {MAX_RUN_SECONDS} seconds, and this shell asks for {budget}"),
+                format!("Change or unset {DELIVERY_BUDGET_ENV} and {RUNNER_TIMEOUT_ENV}"),
             ));
         }
         if let Some(lease) = set(HOOK_LEASE_ENV)?.filter(|lease| *lease < budget) {
@@ -245,7 +249,7 @@ fn refuse_limit(problem: String, fix: String) -> anyhow::Error {
 /// Refuse a shell whose run limits would stop the stack, or end a run before
 /// `deadline_seconds`, the deadline quickstart is about to report.
 pub fn check_run_limits(ceiling: u32, deadline_seconds: u32) -> Result<()> {
-    let limits = RunLimits::resolve(ceiling, shell_value)?;
+    let limits = RunLimits::resolve(ceiling, raw_shell_value)?;
     if limits.request >= f64::from(deadline_seconds) {
         return Ok(());
     }
@@ -316,8 +320,12 @@ pub fn save_settings(project: &str, settings: Option<&FactorySettings>) -> Resul
     crate::local_stack_keys::write_private_in_dir(&path, &body)
 }
 
+fn raw_shell_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 fn shell_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|value| !value.is_empty())
+    raw_shell_value(name).filter(|value| !value.is_empty())
 }
 
 /// Refuse a shell that configures the factory itself: what quickstart saves
@@ -376,7 +384,7 @@ pub async fn saved_compose_env(project: &str, dry_run: bool) -> Result<Vec<(Stri
         }
         return Ok(Vec::new());
     }
-    settings.compose_env(shell_value)
+    settings.compose_env(raw_shell_value)
 }
 
 /// The `docker volume create` arguments for the key's volume. The labels are
@@ -555,6 +563,9 @@ mod tests {
         assert_eq!(limits(&[(request, "12000")]), Some((12_000.0, 12_000.0)));
         assert_eq!(limits(&[(budget, "600"), (request, "900")]), None);
         assert_eq!(limits(&[(budget, "50000")]), None);
+        assert_eq!(limits(&[(budget, "30")]), None);
+        assert_eq!(limits(&[(budget, "")]), Some((10_800.0, 10_800.0)));
+        assert_eq!(limits(&[(lease, "")]), None);
         assert_eq!(limits(&[(budget, "soon")]), None);
         assert_eq!(limits(&[(lease, "900")]), None);
         assert_eq!(
