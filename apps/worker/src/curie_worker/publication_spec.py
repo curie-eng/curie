@@ -436,6 +436,8 @@ git_with_timeout remote set-url origin "$CLEAN_CLONE_URL"
 git_with_timeout config --get remote.origin.url | grep -Fx "$CLEAN_CLONE_URL" >/dev/null
 """
 
+# Every `git apply` here and below is silent about whitespace. By default git
+# prints each line it warns about, which would put private source in the logs.
 _PUSH_PATCH = r"""if ! git_with_timeout cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
   git_with_timeout fetch --depth=1 origin "$BASE_SHA" 2> >(redact >&2)
 fi
@@ -467,8 +469,8 @@ adoptable_head_revision() {
   revision=${markers#Curie-Revision: }
   [[ "$revision" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] || return 1
   [[ " $ADOPTABLE_REVISION_IDS " == *" $revision "* ]] || return 1
-  git_with_timeout apply --check --binary "$patch_path" >&2 || return 1
-  git_with_timeout apply --binary "$patch_path" >&2 || return 1
+  git_with_timeout apply --check --whitespace=nowarn --binary "$patch_path" >&2 || return 1
+  git_with_timeout apply --whitespace=nowarn --binary "$patch_path" >&2 || return 1
   git_with_timeout add --all >&2 || return 1
   ! git_with_timeout diff --cached --quiet || return 1
   git_with_timeout -c user.name="$GIT_USER_NAME" -c user.email="$GIT_USER_EMAIL" commit \
@@ -495,8 +497,8 @@ if [[ "$remote_head" != "$EXPECTED_REMOTE_HEAD" ]]; then
   echo "publication branch head conflict" >&2
   exit 1
 fi
-git_with_timeout apply --check --binary "$patch_path"
-git_with_timeout apply --binary "$patch_path"
+git_with_timeout apply --check --whitespace=nowarn --binary "$patch_path"
+git_with_timeout apply --whitespace=nowarn --binary "$patch_path"
 git_with_timeout add --all
 if git_with_timeout diff --cached --quiet; then
   echo "publication patch produced no changes" >&2
@@ -581,7 +583,7 @@ _CONFLICT_CANDIDATE = (
 [[ "$PUBLICATION_MODE" == "base_conflict_merge" ]]
 [[ "$EXPECTED_REMOTE_HEAD" == "$EXPECTED_PRIOR_HEAD" ]]
 git_with_timeout read-tree "$BASE_SHA"
-git_with_timeout apply --cached --binary "$patch_path"
+git_with_timeout apply --cached --whitespace=nowarn --binary "$patch_path"
 tree=$(git_with_timeout write-tree)
 if [[ "$tree" == "$(git_with_timeout rev-parse --verify "${BASE_SHA}^{tree}")" ]]; then
   echo "conflict publication patch produced no changes" >&2
@@ -652,16 +654,21 @@ echo "CURIE_COMMIT_SHA=$commit_sha" >&3
 )
 
 # Exact predecessor scripts a worker may meet in an immutable ConfigMap created
-# by the release before the connect-retry change (#6436). The expected script's
-# digest selects the one supported predecessor; any other script is refused.
+# by an earlier release: first the one before the connect-retry change (#6436),
+# then the one before `git apply` became silent about whitespace (0.18.6 to
+# 0.18.9). The expected script's digest selects its predecessors; any other
+# script is refused.
 _PUBLICATION_SCRIPT_PREDECESSORS: dict[str, frozenset[str]] = {
     hashlib.sha256(_PUBLISH_SCRIPT.encode()).hexdigest(): frozenset({
-        "85fe5bd4116075bbb5b1f389f2e75d7ff26acbdc5f8f6a46f3f3575b3af54c37"
+        "85fe5bd4116075bbb5b1f389f2e75d7ff26acbdc5f8f6a46f3f3575b3af54c37",
+        "95df53edda13805b9b8f4c5a55bdad965288441b695b1d06f808de2dab6a81f8",
     }),
     hashlib.sha256(_CONFLICT_PREPARE_SCRIPT.encode()).hexdigest(): frozenset({
-        "6e6c581082f09be767818e5c5c8b038e6a7dddf696a2474eeb17a59d65bbaf83"
+        "6e6c581082f09be767818e5c5c8b038e6a7dddf696a2474eeb17a59d65bbaf83",
+        "26fa42aeeefca355e6c617fb0fabaf40725e8c241b573f1e97320d69517e62c0",
     }),
     hashlib.sha256(_CONFLICT_PUBLISH_SCRIPT.encode()).hexdigest(): frozenset({
-        "3c3f2bb76fe8307db127ffd0eda50da513a0c5edb5d08c042e8343bbd0905846"
+        "3c3f2bb76fe8307db127ffd0eda50da513a0c5edb5d08c042e8343bbd0905846",
+        "b210ad99f62742b64402d1da0b8144b9067314e398a6aff84a15a0965ac9558a",
     }),
 }
