@@ -212,6 +212,28 @@ class ApprovalRedemptionResponse(BaseModel):
     approval_token: str
 
 
+class ApprovalStatusRequest(BaseModel):
+    """The owning connector names one of its approvals by its ticket nonce (ADR 0301).
+
+    The nonce travels in the body so it stays out of URLs and access logs.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    nonce: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class ApprovalStatusResponse(BaseModel):
+    """The approval's decision and nothing else: no approver, note or conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending", "approved", "rejected", "expired", "withdrawn"]
+    terminal: bool
+    # UTC; null while pending and for a row whose deadline passed unanswered.
+    resolved_at: datetime | None
+
+
 class ApprovalTicketReference(BaseModel):
     """One request a connector issued, named by its preparation ticket's identity."""
 

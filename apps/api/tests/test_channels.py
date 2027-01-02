@@ -1527,6 +1527,7 @@ def test_a_channel_token_is_refused_on_every_other_router(
     elif (method, path) in {
         ("POST", "/v1/connector-proofs/exchange"),
         ("POST", "/v1/connector-proofs/approval-redemption"),
+        ("POST", "/v1/connector-proofs/approval-status"),
         ("POST", "/v1/connector-proofs/approval-withdrawal"),
         ("POST", "/v1/connector-proofs/approval-grant-status"),
         ("POST", "/v1/connector-proofs/peer-exchange"),

@@ -629,6 +629,7 @@ _HTTP_OPERATIONS = [
     "/v1/factory/cards/{token}.svg",
     "/v1/connector-proofs/exchange",
     "/v1/connector-proofs/approval-redemption",
+    "/v1/connector-proofs/approval-status",
     "/v1/connector-proofs/approval-withdrawal",
     "/v1/connector-proofs/approval-grant-status",
     "/v1/connector-proofs/peer-exchange",
