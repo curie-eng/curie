@@ -434,3 +434,25 @@ def test_a_root_that_became_public_keeps_its_latest_status_current(
     drain_public(stack)
     assert _status_pass(stack) == 1
     assert "Latest Status: 🙋 Needs help" in _title_edits(stack)[-1].text
+
+
+def test_a_title_that_may_not_be_shown_leaves_the_status_to_be_edited(
+    steering: SteeringStack, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The title pass ends without an edit, so it must not record the new status as shown."""
+
+    stack = steering
+    number, request, _ = _public_run(stack, monkeypatch, public=False)
+    stack.start(request)
+    drain_public(stack)
+    _rows(
+        "UPDATE curie.execution_requests SET status = 'failed', terminal_at = clock_timestamp(), "
+        "terminal_cause = 'runner_failed', version = version + 1 WHERE id = :id",
+        {"id": request},
+    )
+    drain_public(stack)
+    assert _title_pass(stack) == 0
+    assert _status_pass(stack) == 1
+    assert _title_edits(stack)[-1].text.startswith(
+        f"{_root_line(number)}\nLatest Status: 🙋 Needs help\n"
+    )

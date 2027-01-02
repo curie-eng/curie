@@ -777,13 +777,14 @@ class FactorySlackRoot:
 class HeldRoot:
     """A root only this worker may edit: the status it shows, the one that holds now, and when.
 
-    ``sent`` is set before the edit goes out: a failure after that may still have landed.
+    ``sending`` is awaited before the edit goes out. It records that the message may show
+    either text, so an edit that fails, or a worker that dies, never counts as done.
     """
 
     shown: str | None
     status: str | None
     read_at: datetime
-    sent: bool = False
+    sending: Callable[[], Awaitable[None]]
 
 
 @dataclass(frozen=True)
@@ -1053,7 +1054,8 @@ class PostgresFactorySlackStore:
                        AND d.state = 'outstanding'
                 ) THEN 'needs_help'
                 WHEN q.status = 'completed'
-                    THEN CASE WHEN q.terminal_cause = 'questions_asked' THEN 'question' END
+                    THEN CASE WHEN q.terminal_cause = 'questions_asked' THEN 'question'
+                              WHEN l.status IN ('merged', 'closed') THEN l.status END
                 WHEN q.status IN ('failed', 'expired') THEN CASE
                     WHEN l.status = 'open' AND EXISTS (
                         SELECT 1 FROM "{schema}".factory_ci_observations o
@@ -1715,8 +1717,8 @@ class PostgresFactorySlackStore:
 
         None when it no longer roots a live thread whose binding the app holds.
         Raises when it cannot be edited now: another worker holds it, or an edit that
-        failed may still land. The status that holds now is stored as the shown one
-        when the body succeeds, and as unknown when it fails after its edit was sent.
+        failed may still land. Once the body sent its edit and succeeded, the status
+        that held when it was read is stored as the shown one.
         """
 
         async with self._engine.connect() as connection:
@@ -1735,7 +1737,8 @@ class PostgresFactorySlackStore:
                       FROM {self._threads} t
                       {self._root_facts}
                      WHERE t.work_item_id = :item AND t.root_ts = :root
-                       AND {self._live_thread} AND {self._bound_thread}
+                       AND {self._live_thread} AND {self._role_eligible}
+                       AND {self._bound_thread}
                 """),
                         {
                             "item": work_item_id,
@@ -1756,30 +1759,31 @@ class PostgresFactorySlackStore:
             status = None if shown is None else _str(row["status"]) or shown
             if status == _ROOT_UNKNOWN:
                 raise FactorySlackProgressError("the root's status cannot be told right now")
-            held = HeldRoot(shown=shown, status=status, read_at=row["read_at"])
-            store = text(
-                f"UPDATE {self._threads} SET root_status = :status, "
-                f"root_edit_after = CASE WHEN :failed THEN now() + {_ROOT_EDIT_WAIT} END "
-                "WHERE work_item_id = :id"
-            )
-            try:
-                yield held
-            except BaseException:
-                if held.sent:
-                    await connection.execute(
-                        store,
-                        {
-                            "status": None if shown is None else _ROOT_UNKNOWN,
-                            "failed": True,
-                            "id": work_item_id,
-                        },
-                    )
-                    await connection.commit()
-                raise
+            sent = False
+
+            async def sending() -> None:
+                nonlocal sent
+                sent = True
+                await self._store_root(
+                    work_item_id, None if shown is None else _ROOT_UNKNOWN, wait=True
+                )
+
+            yield HeldRoot(shown=shown, status=status, read_at=row["read_at"], sending=sending)
+            if sent:
+                await self._store_root(work_item_id, status, wait=False)
+
+    async def _store_root(self, work_item_id: uuid.UUID, status: str | None, *, wait: bool) -> None:
+        """Record what the root shows, in a transaction of its own beside the held lock."""
+
+        async with self._engine.begin() as connection:
             await connection.execute(
-                store, {"status": status, "failed": False, "id": work_item_id}
+                text(
+                    f"UPDATE {self._threads} SET root_status = :status, "
+                    f"root_edit_after = CASE WHEN :wait THEN now() + {_ROOT_EDIT_WAIT} END "
+                    "WHERE work_item_id = :id"
+                ),
+                {"status": status, "wait": wait, "id": work_item_id},
             )
-            await connection.commit()
 
     async def postpone_root(self, root: FactorySlackRoot) -> None:
         """Hold back the next status edit of a root whose edit failed."""
@@ -3260,7 +3264,7 @@ class FactorySlackProgressLoop:
             if held is None or held.status == held.shown:
                 return False
             shown = with_latest_status(await self._store.root_text(root), held.status)
-            held.sent = True
+            await held.sending()
             await self._replace_root(
                 root.work_item_id, root.channel_identity, root.channel, root.ts, shown, held
             )
@@ -3348,7 +3352,7 @@ class FactorySlackProgressLoop:
             if reference is None or not inert_title(reference.title):
                 return False
             shown = with_latest_status(_public_root_text(reference), held.status)
-            held.sent = True
+            await held.sending()
             await self._replace_root(
                 work.work_item_id, work.channel_identity, work.channel, post.ts, shown, held
             )

@@ -201,6 +201,32 @@ def test_a_refused_edit_is_tried_again_and_shows_what_holds_then(stack: Stack) -
     assert _statuses(stack, root_ts) == ["⏹️ Canceled"]
 
 
+def test_a_worker_that_stops_after_the_edit_repeats_it(stack: Stack) -> None:
+    """The edit reached Slack, but its result was never recorded."""
+
+    _number, request_id, work_item_id, _epoch, root_ts = _rooted(stack)
+    emit = stack.worker.progress._replies.emit
+
+    async def stopped(event: Any, **kwargs: Any) -> Any:
+        await emit(event, **kwargs)
+        if event.target.reply_ref == event.target.conversation_id:
+            raise ConnectionError("the worker lost the answer")
+
+    _end(request_id, "failed", "runner_failed")
+    stack.drain()
+    replies = stack.worker.progress._replies
+    stack.worker.progress._replies = SimpleNamespace(emit=stopped)
+    status = stack.worker.progress.show_statuses
+    assert stack.client.portal.call(status) == 0
+    assert _thread(work_item_id) == {"root_status": "unknown", "waits": True}
+
+    stack.worker.progress._replies = replies
+    _rows("UPDATE curie.factory_slack_threads SET root_edit_after = now()")
+    assert stack.client.portal.call(status) == 1
+    assert _thread(work_item_id) == {"root_status": ROOT_NEEDS_HELP, "waits": False}
+    assert _statuses(stack, root_ts) == [f"🙋 Needs help{SEE}"] * 2
+
+
 def test_the_same_status_later_is_a_new_edit(stack: Stack) -> None:
     """The gateway sends one request once, so two edits with the same text need two ids."""
 
