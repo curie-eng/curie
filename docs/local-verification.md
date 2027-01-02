@@ -282,7 +282,7 @@ Keep both files outside the checkout and delete them after teardown.
 
 ## The dev stack: compose.dev.yaml
 
-The compose stack separates `core`, `ui`, `observability`, and `full` profiles.
+The compose stack separates `core`, `ui`, `storage`, `observability`, and `full` profiles.
 `core` brings up the minimal local product loop (Postgres + Valkey +
 API + worker + channel gateway) using a shared `curie_bundles` volume and the
 local filesystem bundle store (`CURIE_OBJECT_STORE=filesystem`). `ui` adds
@@ -291,6 +291,16 @@ local filesystem bundle store (`CURIE_OBJECT_STORE=filesystem`). `ui` adds
 Collector. `full` brings up all three (`core` + `ui` + `observability`). `curie local up`
 defaults to `core` + `ui`; `--minimal` omits `ui`, and `--observability` adds
 `observability` (both flags compose cleanly). Every backend integration test and UI E2E runs against `full`.
+
+`storage` starts RustFS and its buckets alone. `curie local up` adds it, and
+sets `CURIE_OBJECT_STORE=s3`, when you set `CURIE_OBJECT_STORE=s3` yourself or
+when the stack's only agent bundles are in RustFS. The second case is a stack
+from v0.18 or earlier, which kept its bundles there: its agents keep working
+after an upgrade with nothing to do. `local rebuild` and `local comms` follow
+the same rule. Raw `docker compose` does not check, so pass
+`CURIE_OBJECT_STORE=s3` and `--profile storage` for such a stack. To move to the
+lighter filesystem store, run `CURIE_OBJECT_STORE=filesystem curie local up` and
+deploy every agent again, or start over with `curie local down --wipe`.
 
 ```bash
 OTEL_EXPORTER_OTLP_ENDPOINT= LANGFUSE_HOST= docker compose --profile core --profile ui -f compose.dev.yaml up -d   # default lightweight stack (core + UI, no observability)

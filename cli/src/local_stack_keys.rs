@@ -54,7 +54,7 @@ impl std::fmt::Debug for LocalStackCredentials {
     }
 }
 
-/// What the docker probe for a project's Postgres volume found.
+/// What the docker probe for one of a project's volumes found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VolumeProbe {
     /// Docker answered and the volume exists.
@@ -194,7 +194,7 @@ pub async fn resolve_for_up(project: &str, persist: bool) -> Result<ResolvedStac
     let explicit = std::env::var("CURIE_API_KEY").ok();
     let stored = load_in(&config_dir, project)?;
     let volume = if stored.is_none() {
-        Some(probe_postgres_volume(project).await)
+        Some(probe_volume(&format!("{project}_postgres_data")).await)
     } else {
         None
     };
@@ -239,13 +239,12 @@ pub fn stored_api_key(project: &str) -> Option<String> {
         .map(|creds| creds.api_key)
 }
 
-/// Whether docker holds `<project>_postgres_data`, the named volume compose
-/// creates for the stack's database. Only an answer from a reachable daemon
-/// counts: a missing docker, a stopped daemon, or any other failure is
-/// [`VolumeProbe::Unknown`], never "no volume".
-async fn probe_postgres_volume(project: &str) -> VolumeProbe {
+/// Whether docker holds the named volume `volume`. Only an answer from a
+/// reachable daemon counts: a missing docker, a stopped daemon, or any other
+/// failure is [`VolumeProbe::Unknown`], never "no volume".
+pub(crate) async fn probe_volume(volume: &str) -> VolumeProbe {
     let output = tokio::process::Command::new("docker")
-        .args(["volume", "inspect", &format!("{project}_postgres_data")])
+        .args(["volume", "inspect", volume])
         .stdin(std::process::Stdio::null())
         .output()
         .await;
