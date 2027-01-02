@@ -243,10 +243,10 @@ def test_stage_headline_stays_one_inert_line() -> None:
     ("detail", "field", "value", "command"),
     [
         ("output token budget exceeded (max_output_tokens_per_run=64000)",
-         "max_output_tokens_per_run", "64000",
+         "output tokens per run", "64,000",
          "curie cluster budget <agent> --output-tokens <tokens>"),
-        ("USD budget exceeded (max_usd_per_day=6.5)",
-         "max_usd_per_day", "6.5", "curie cluster budget <agent> --limit <usd>"),
+        ("USD budget exceeded (max_usd_per_run=6.5)",
+         "cost limit", "$6.50 per run", "curie cluster budget <agent> --limit <usd>"),
     ],
 )
 def test_budget_stop_shows_one_remedy_outside_details(

@@ -886,10 +886,13 @@ pub(crate) enum LocalAction {
     Budget {
         /// Agent name or id.
         agent: String,
-        /// Daily spend cap in USD. Must be > 0.
+        /// Most USD one run may spend, by the agent SDK's own estimate. Every
+        /// start counts from zero: a new ticket, a CI fix or a follow-up
+        /// message. There is no daily total. Must be > 0.
         #[arg(long, required_unless_present = "output_tokens")]
         limit: Option<f64>,
-        /// Output token cap for each run. Must be > 0.
+        /// Most output tokens one run may produce. Must be > 0 and at most
+        /// 2147483647.
         #[arg(long, required_unless_present = "limit")]
         output_tokens: Option<u64>,
         #[arg(long, default_value = "http://localhost:28000", env = "CURIE_API_URL")]

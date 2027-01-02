@@ -16,8 +16,8 @@ GitLab or Bitbucket code hosts, which quickstart does not configure.
 You need two separate credentials: a personal API key of a Linear factory user
 and a GitHub App installed on the trial repository. Linear does not replace the
 App. Initial publication is automatic; Curie never merges the pull request.
-Quickstart configures a 5 USD ceiling per model session, not a shared daily
-budget. Implementation and review both incur provider costs. See
+Quickstart configures a ceiling per model session, 25 USD for a Claude model on
+an Anthropic key and 1000 USD otherwise, not a shared daily budget. Implementation and review both incur provider costs. See
 [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
 
 ## Prepare the repository, Linear user and tools

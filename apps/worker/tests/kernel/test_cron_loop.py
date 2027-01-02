@@ -299,7 +299,7 @@ def _loop(
         stream=stream,
         interval_seconds=1.0,
         claim_lease_s=LEASE_S,
-        default_max_usd_per_day=10.0,
+        default_max_usd_per_run=10.0,
         default_max_output_tokens_per_run=100_000,
         started_at=started_at or slot - timedelta(seconds=30),
     )

@@ -304,7 +304,8 @@ class WorkItemUsageOut(BaseModel):
 
     ``cost_complete`` is false when any reported model had no price, and then
     ``estimated_cost_usd`` covers only the priced models. It is also false when
-    ``requests_without_usage`` (started requests with no usage report) is > 0.
+    ``requests_without_usage`` (started requests with no usage report) is > 0, or
+    ``requests_with_partial_usage`` (requests with a turn that is not reported).
     ``runs`` counts the started requests that could use a model, so a
     publication recovery is not one.
     """
@@ -314,6 +315,7 @@ class WorkItemUsageOut(BaseModel):
     estimated_cost_usd: Decimal | None
     cost_complete: bool
     requests_without_usage: int = 0
+    requests_with_partial_usage: int = 0
     runs: int = 0
     roles: dict[str, WorkItemUsageRole]
     models: list[WorkItemUsageModel]

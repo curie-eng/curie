@@ -56,6 +56,24 @@ def test_config_defaults_to_curie(client: Any) -> None:
     assert client.get("/config").json()["org_name"] == "Curie"
 
 
+def test_config_shows_the_default_budget_only_when_it_was_told(
+    client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def shown() -> tuple[float | None, int | None]:
+        get_settings.cache_clear()
+        config = client.get("/config").json()
+        return config["default_max_usd_per_run"], config["default_max_output_tokens_per_run"]
+
+    try:
+        assert shown() == (None, None)
+        monkeypatch.setenv("CURIE_DEFAULT_MAX_USD_PER_RUN", "10")
+        monkeypatch.setenv("CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN", "100000")
+        assert shown() == (10.0, 100000)
+    finally:
+        monkeypatch.undo()
+        get_settings.cache_clear()
+
+
 def test_config_exposes_runner_default_model(client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CURIE_DEFAULT_MODEL", "claude-sonnet-5")
     get_settings.cache_clear()

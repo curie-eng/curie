@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { Card, Notice } from "../../primitives";
 import {
   ApiError,
@@ -11,7 +12,7 @@ import {
   type WorkItemUsage,
 } from "../../api/client";
 import { usd } from "./usd";
-import { ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
+import { ApprovalsLink, ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, causeText, issueRef, plainCode } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Work detail and usage refetch every 15 seconds while active. Decisions can be
@@ -91,7 +92,7 @@ export function FactoryDetail({
     >
       <div ref={noticeRef}>
         {detail.isPending ? <Notice>Loading work item…</Notice> : null}
-        {detail.error ? <Notice>{`Could not load work item: ${String(detail.error)}`}</Notice> : null}
+        {detail.error ? <Notice>{`Could not load work item: ${errorText(detail.error)}`}</Notice> : null}
         {detail.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
       </div>
       {item ? <>
@@ -147,7 +148,8 @@ function DetailBody({
             data-testid="work-detail-cause"
             style={{ fontSize: 12, lineHeight: 1.4, color: C.warn, marginBottom: 8 }}
           >
-            {item.actionable_cause}
+            {causeText(item)}{" "}
+            {item.state === "awaiting_approval" ? <ApprovalsLink /> : null}
           </div>
         ) : null}
         <Row label="Pull request">
@@ -162,8 +164,8 @@ function DetailBody({
         <Row label="CI">
           {item.ci ? (
             <span>
-              {item.ci.state}
-              {item.ci.reason ? <Muted>{` ${item.ci.reason}`}</Muted> : null}
+              {plainCode(item.ci.state)}
+              {item.ci.reason ? <Muted>{` (${plainCode(item.ci.reason)})`}</Muted> : null}
             </span>
           ) : (
             <Muted>no observation yet</Muted>
@@ -189,8 +191,8 @@ function DetailBody({
                 #{r.sequence}
               </span>
               <span>
-                {r.status}
-                {r.terminal_cause && r.terminal_cause !== r.status ? <Muted>{` ${r.terminal_cause}`}</Muted> : null}
+                {plainCode(r.status)}
+                {r.terminal_cause && r.terminal_cause !== r.status ? <Muted>{` (${plainCode(r.terminal_cause)})`}</Muted> : null}
               </span>
             </div>
           ))}
@@ -224,7 +226,7 @@ function CostBody({
   active: boolean;
 }) {
   if (usage.isPending) return <Muted>Loading cost…</Muted>;
-  if (usage.error) return <Muted>{`Could not load cost: ${String(usage.error)}`}</Muted>;
+  if (usage.error) return <Muted>{`Could not load cost: ${errorText(usage.error)}`}</Muted>;
   const u = usage.data?.value;
   if (!u) return <Muted>No usage reported.</Muted>;
   return (

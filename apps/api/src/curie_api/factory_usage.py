@@ -5,6 +5,13 @@ The runner reports each model's tokens at turn end over the request-bound
 an estimate priced from a public model price list when one matches. A model
 with no price keeps its tokens and no estimate, so the cost is never a guess.
 
+The runner also posts ``open:<id>`` before a turn and ``closed:<id>`` once that
+turn's usage is accepted, both with no models. An open turn is a marker row that
+closing deletes. A close that finds no row leaves its own, in case the open is
+still on its way. So a marker left on a finished request is a turn whose usage
+never arrived: the runner died or could not reach the API. A runner from before
+the markers leaves none, and its requests read as before.
+
 The operator route sums every request of a WorkItem, including retries and
 CI-fix rounds. A terminal status comment sums only its own execution request,
 and adds one line with the ticket's total up to that run.
@@ -27,10 +34,12 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Literal, Protocol, cast
 
 import httpx
+from curie_internal.turn_correlation import CLOSED_TURN, OPEN_TURN
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import and_, case, func, or_, select, true, union_all
+from sqlalchemy import and_, case, delete, func, not_, or_, select, true, union_all
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from curie_api.schemas.workitems import (
     WorkItemCostSummaryOut,
@@ -272,7 +281,33 @@ async def record_usage(
     )
     if found is None:
         return False
+    if not body.models and body.turn_id.startswith(CLOSED_TURN):
+        opened = await session.execute(
+            delete(ExecutionRequestModelUsage)
+            .where(
+                ExecutionRequestModelUsage.execution_request_id == request_id,
+                ExecutionRequestModelUsage.turn_id
+                == OPEN_TURN + body.turn_id.removeprefix(CLOSED_TURN),
+            )
+            .returning(ExecutionRequestModelUsage.id)
+        )
+        if opened.first() is not None:
+            await session.commit()
+            return True
     rows: list[dict[str, Any]] = []
+    if not body.models and body.turn_id.startswith((OPEN_TURN, CLOSED_TURN)):
+        rows.append(
+            {
+                "execution_request_id": request_id,
+                "turn_id": body.turn_id,
+                "model": "turn marker",
+                "role": "implementer",
+                "input_tokens": 0,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "output_tokens": 0,
+            }
+        )
     for entry in body.models:
         price = await price_book.price(entry.model)
         cost: Decimal | None = None
@@ -324,6 +359,15 @@ def _add(total: Decimal | None, cost: Decimal | None) -> Decimal | None:
     return cost if total is None else total + cost
 
 
+def _unreported(request: ExecutionRequest) -> bool:
+    """Whether a request with no usage at all is missing some.
+
+    A publication recovery publishes a retained candidate with no model run.
+    """
+
+    return request.started_at is not None and request.execution_kind != "publication_recovery"
+
+
 async def work_item_usage(
     session: AsyncSession, work_item_id: uuid.UUID, *, through: int | None = None
 ) -> WorkItemUsageOut:
@@ -333,27 +377,9 @@ async def work_item_usage(
     comment about one run keeps its total when it is written again.
     """
 
-    requests = [ExecutionRequest.work_item_id == work_item_id]
+    chosen = [ExecutionRequest.work_item_id == work_item_id]
     if through is not None:
-        requests.append(ExecutionRequest.sequence <= through)
-    # Counted before the rows are read: a report that arrives in between makes the
-    # total a lower bound, never a complete total without that run.
-    reported = select(ExecutionRequestModelUsage.execution_request_id).distinct()
-    runs, missing = (
-        await session.execute(
-            select(
-                func.count(),
-                func.count().filter(ExecutionRequest.id.not_in(reported)),
-            )
-            .select_from(ExecutionRequest)
-            .where(
-                *requests,
-                ExecutionRequest.started_at.is_not(None),
-                # A publication recovery publishes finished work with no model.
-                ExecutionRequest.execution_kind != "publication_recovery",
-            )
-        )
-    ).one()
+        chosen.append(ExecutionRequest.sequence <= through)
     rows = list(
         await session.scalars(
             select(ExecutionRequestModelUsage)
@@ -361,13 +387,14 @@ async def work_item_usage(
                 ExecutionRequest,
                 ExecutionRequest.id == ExecutionRequestModelUsage.execution_request_id,
             )
-            .where(*requests)
+            .where(*chosen)
             .order_by(ExecutionRequest.sequence, ExecutionRequestModelUsage.id)
         )
     )
-    usage = _rollup_usage(work_item_id, rows, missing)
-    usage.runs = runs
-    return usage
+    # Read after the rows: a run or a report that arrives in between makes the total
+    # a lower bound, never a complete total without it.
+    requests = await session.scalars(select(ExecutionRequest).where(*chosen))
+    return _rollup_usage(work_item_id, rows, list(requests))
 
 
 async def request_usage(session: AsyncSession, request_id: uuid.UUID) -> WorkItemUsageOut:
@@ -381,15 +408,19 @@ async def request_usage(session: AsyncSession, request_id: uuid.UUID) -> WorkIte
             .order_by(ExecutionRequestModelUsage.id)
         )
     ).all()
-    missing = int(request.started_at is not None and not rows)
-    return _rollup_usage(request.work_item_id, rows, missing)
+    return _rollup_usage(request.work_item_id, rows, [request])
 
 
 def _rollup_usage(
     work_item_id: uuid.UUID,
     rows: Iterable[ExecutionRequestModelUsage],
-    requests_without_usage: int,
+    started: Iterable[ExecutionRequest],
 ) -> WorkItemUsageOut:
+    rows, started = list(rows), list(started)
+    closed = {
+        row.turn_id.removeprefix(CLOSED_TURN) for row in rows if row.turn_id.startswith(CLOSED_TURN)
+    }
+    open_turns: set[uuid.UUID] = set()
     roles: dict[str, WorkItemUsageRole] = {}
     models: dict[tuple[str, str], WorkItemUsageModel] = {}
     requests: dict[uuid.UUID, WorkItemUsageRequest] = {}
@@ -397,6 +428,12 @@ def _rollup_usage(
     total: Decimal | None = None
     complete = True
     for row in rows:
+        if row.turn_id.startswith(CLOSED_TURN):
+            continue
+        if row.turn_id.startswith(OPEN_TURN):
+            if row.turn_id.removeprefix(OPEN_TURN) not in closed:
+                open_turns.add(row.execution_request_id)
+            continue
         tokens = _tokens(row)
         # Zero tokens cost zero whether or not a price matched.
         cost = row.estimated_cost_usd
@@ -427,12 +464,19 @@ def _rollup_usage(
             seen = sources.get(row.price_source)
             if seen is None or row.price_as_of > seen:
                 sources[row.price_source] = row.price_as_of
+    missing = sum(
+        request.id not in requests and (_unreported(request) or request.id in open_turns)
+        for request in started
+    )
+    partial = len(open_turns & requests.keys())
     return WorkItemUsageOut(
         work_item_id=work_item_id,
         total_tokens=sum(role.tokens for role in roles.values()),
         estimated_cost_usd=total,
-        cost_complete=complete and requests_without_usage == 0,
-        requests_without_usage=requests_without_usage,
+        cost_complete=complete and not missing and not partial,
+        requests_without_usage=missing,
+        requests_with_partial_usage=partial,
+        runs=sum(_unreported(request) for request in started),
         roles=roles,
         models=list(models.values()),
         requests=list(requests.values()),
@@ -457,8 +501,9 @@ async def cost_summary(
     resolved the same way ``workitem_outcomes._pick_lineage`` resolves them, so
     an older ticket without a linked lineage still counts its conversation's
     pull request. Each pull request counts once. A ticket with no usage rows is
-    retained at zero cost; a started request with no usage rows or an unpriced
-    nonzero usage row makes its ticket incomplete.
+    retained at zero cost; a started request with no usage rows, one with a turn
+    that is still open (``record_usage``) or an unpriced nonzero usage row makes
+    its ticket incomplete.
     """
 
     now = cast(
@@ -574,6 +619,9 @@ async def cost_summary(
         + ExecutionRequestModelUsage.cache_write_tokens
         + ExecutionRequestModelUsage.output_tokens
     )
+    turn_id = ExecutionRequestModelUsage.turn_id
+    opened = turn_id.startswith(OPEN_TURN)
+    closed = aliased(ExecutionRequestModelUsage)
     per_request = (
         select(
             ExecutionRequest.id.label("request_id"),
@@ -581,7 +629,13 @@ async def cost_summary(
             ExecutionRequest.started_at.label("started_at"),
             ExecutionRequest.execution_kind.label("execution_kind"),
             func.coalesce(func.sum(ExecutionRequestModelUsage.estimated_cost_usd), 0).label("cost"),
-            func.count(ExecutionRequestModelUsage.id).label("usage_rows"),
+            # A marker opens or closes a turn. It is not usage.
+            func.count(ExecutionRequestModelUsage.id)
+            .filter(not_(or_(opened, turn_id.startswith(CLOSED_TURN))))
+            .label("usage_rows"),
+            func.coalesce(func.bool_or(and_(opened, closed.id.is_(None))), False).label(
+                "open_turn"
+            ),
             func.coalesce(
                 func.bool_or(
                     and_(
@@ -596,6 +650,14 @@ async def cost_summary(
         .outerjoin(
             ExecutionRequestModelUsage,
             ExecutionRequestModelUsage.execution_request_id == ExecutionRequest.id,
+        )
+        .outerjoin(
+            closed,
+            and_(
+                closed.execution_request_id == ExecutionRequest.id,
+                opened,
+                closed.turn_id == func.replace(turn_id, OPEN_TURN, CLOSED_TURN),
+            ),
         )
         .group_by(
             ExecutionRequest.id,
@@ -612,6 +674,7 @@ async def cost_summary(
             func.bool_or(
                 or_(
                     per_request.c.unpriced,
+                    per_request.c.open_turn,
                     and_(
                         per_request.c.started_at.is_not(None),
                         per_request.c.usage_rows == 0,
@@ -705,6 +768,9 @@ def usage_line(usage: WorkItemUsageOut) -> str | None:
     if usage.requests_without_usage:
         runs = "run" if usage.requests_without_usage == 1 else "runs"
         line += f", usage not reported for {usage.requests_without_usage} {runs}"
+    if usage.requests_with_partial_usage:
+        runs = "run" if usage.requests_with_partial_usage == 1 else "runs"
+        line += f", usage not reported for part of {usage.requests_with_partial_usage} {runs}"
     # A source URL is operator configuration, never model text, but keep the
     # line one line whatever it holds.
     return " ".join(line.split())

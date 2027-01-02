@@ -1,6 +1,6 @@
 """#4939: the worker carries an agent's per-run output allowance into CURIE_BUDGET.
 
-The factory quickstart sets ``max_output_tokens_per_run`` to 250000 on the
+The factory quickstart sets ``max_output_tokens_per_run`` to 500000 on the
 dark factory agent; an operator may set another value. A null keeps the
 platform default of 100000. The daily dollar cap is resolved independently
 and never moves with the token allowance.
@@ -38,7 +38,7 @@ def _resolver() -> BindingResolver:
 
 @pytest.mark.parametrize(
     ("stored", "expected"),
-    [(None, 100000), (250000, 250000), (400000, 400000)],
+    [(None, 100000), (500000, 500000), (400000, 400000)],
 )
 def test_budget_for_resolves_the_output_allowance(stored: int | None, expected: int) -> None:
     resolver = _resolver()
@@ -52,7 +52,7 @@ def test_budget_for_resolves_the_output_allowance(stored: int | None, expected: 
 
 @pytest.mark.parametrize(
     ("stored", "expected"),
-    [(None, 100000), (250000, 250000), (400000, 400000)],
+    [(None, 100000), (500000, 500000), (400000, 400000)],
 )
 def test_budget_for_reaches_the_sandbox_boot_env(stored: int | None, expected: int) -> None:
     env = _resolver().boot_env(_resolved(stored), "thread-1")

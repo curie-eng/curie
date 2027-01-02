@@ -1167,7 +1167,7 @@ fn eval_schema_gate_has_teeth() {
 // (cli/tests/schema_inventory.rs) proves the set below is exhaustive.
 // ─────────────────────────────────────────────────────────────────────────────
 
-use curie::api::{ApprovalRecord, MemoryEntry, Version};
+use curie::api::{ApprovalRecord, DefaultBudget, MemoryEntry, Version};
 use curie::commands::{
     ApprovalsOutput, BudgetOutput, BumpVersionOutput, ChartCheckOutcome, ChartCheckOutput,
     CheckMatch, CheckReport, ConnectorBuildOutput, ConnectorBuildRecord, DeclaredServer,
@@ -2454,21 +2454,27 @@ fn resume_output_validates_both_variants() {
 fn budget_output_validates_all_variants() {
     let some = BudgetOutput::Done {
         agent: "d".to_string(),
-        max_usd_per_day: Some(5.0),
+        max_usd_per_run: Some(5.0),
         max_output_tokens_per_run: Some(64000),
+        defaults: Default::default(),
     };
     assert_valid("budget.schema.json", &some.to_json());
     let none = BudgetOutput::Done {
         agent: "d".to_string(),
-        max_usd_per_day: None,
+        max_usd_per_run: None,
         max_output_tokens_per_run: None,
+        defaults: DefaultBudget {
+            default_max_usd_per_run: Some(10.0),
+            default_max_output_tokens_per_run: Some(100000),
+        },
     };
     assert_valid("budget.schema.json", &none.to_json());
     for (usd, tokens) in [(Some(5.0), None), (None, Some(64000))] {
         let mixed = BudgetOutput::Done {
             agent: "d".to_string(),
-            max_usd_per_day: usd,
+            max_usd_per_run: usd,
             max_output_tokens_per_run: tokens,
+            defaults: Default::default(),
         };
         assert_valid("budget.schema.json", &mixed.to_json());
     }

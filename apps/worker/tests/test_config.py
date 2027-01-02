@@ -598,6 +598,46 @@ def test_thread_lock_settings_accept_positive_finite_values(
     assert explicit.lock_poll_interval_s == 0.001
 
 
+@pytest.mark.parametrize(
+    ("env", "usd", "tokens"),
+    [
+        (
+            {
+                "CURIE_DEFAULT_MAX_USD_PER_RUN": "25.5",
+                "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "250000",
+            },
+            25.5,
+            250000,
+        ),
+        # The names a person could set before the chart rendered these. They keep winning.
+        ({"DEFAULT_MAX_USD_PER_DAY": "50", "CURIE_DEFAULT_MAX_USD_PER_RUN": "10"}, 50, 100000),
+        ({"DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN": "32000"}, 10, 32000),
+    ],
+)
+def test_the_default_budget_is_read_under_both_names(
+    monkeypatch: pytest.MonkeyPatch, env: dict[str, str], usd: float, tokens: int
+) -> None:
+    _clear_all_config_env(monkeypatch)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    config = WorkerConfig()
+
+    assert config.default_max_usd_per_run == usd
+    assert config.default_max_output_tokens_per_run == tokens
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "inf", "nan"])
+def test_a_default_usd_limit_no_run_could_use_is_refused(
+    monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _clear_all_config_env(monkeypatch)
+    monkeypatch.setenv("CURIE_DEFAULT_MAX_USD_PER_RUN", value)
+
+    with pytest.raises(ValidationError):
+        WorkerConfig()
+
+
 # --- Env-var parity vs the pre-pydantic from_env (review #178) ---------------
 
 
@@ -624,7 +664,7 @@ def test_defaults_parity_with_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
     assert config.database_url == "postgresql+asyncpg://postgres:postgres@localhost:25432/postgres"
     assert config.db_schema == "curie"
     # Deployment-to-runtime binding
-    assert config.default_max_usd_per_day == 10.0
+    assert config.default_max_usd_per_run == 10.0
     assert config.default_max_output_tokens_per_run == 100000
     # Read loop
     assert config.read_count == 16

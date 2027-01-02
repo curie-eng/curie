@@ -82,7 +82,7 @@ Use these definitions consistently:
 ## Estimates, billing, and missing data
 
 The usage API returns `estimated_cost_usd`, `cost_complete`,
-`requests_without_usage`, per-role tokens, model breakdowns, and
+`requests_without_usage`, `requests_with_partial_usage`, per-role tokens, model breakdowns, and
 `price_sources` with source and `as_of` timestamps. Its public model price
 lookup is distinct from a provider invoice. Preserve those fields with each
 measurement. Token counts include separate input, cached input, cache-write,
@@ -96,7 +96,9 @@ nothing yet, and the total then says "at least".
 
 If `cost_complete` is false, the aggregate covers only the known priced usage;
 it is a lower bound, not the full cost. A started request with no report is
-missing coverage. Tokens for an unpriced model remain visible but its cost is
+missing coverage, and so is a request where one turn never reported, for example
+because its sandbox died. A request that only published an earlier run's change
+used no model and is not missing any. Tokens for an unpriced model remain visible but its cost is
 unknown. Known zero tokens can be zero cost; missing data cannot.
 Never replace null with zero when averaging or summing. Report known estimates
 and the number of incomplete items, and defer a complete cost-per-outcome

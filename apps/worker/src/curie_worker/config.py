@@ -271,8 +271,21 @@ class WorkerConfig(BaseSettings):
     # reads; sandbox provisioning fetches CURIE_BUNDLE_REF into it. Platform
     # default budget applies when an agent's budget columns are NULL.
     bundle_plugin_dir: str = Field(default="/bundles/current", validation_alias="CURIE_PLUGIN_DIR")
-    default_max_usd_per_day: float = 10.0
-    default_max_output_tokens_per_run: int = 100000
+    # Both are per run. The names without CURIE_ are from before the chart and the
+    # compose files set these. Only a person sets one, so it wins.
+    default_max_usd_per_run: float = Field(
+        default=10.0,
+        gt=0,
+        allow_inf_nan=False,
+        validation_alias=AliasChoices("DEFAULT_MAX_USD_PER_DAY", "CURIE_DEFAULT_MAX_USD_PER_RUN"),
+    )
+    default_max_output_tokens_per_run: int = Field(
+        default=100000,
+        gt=0,
+        validation_alias=AliasChoices(
+            "DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN", "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN"
+        ),
+    )
 
     # Runner model + credentials passthrough (injected per-claim into every boot
     # env). fake_model runs the runner's canned FakeModelSession (no Anthropic

@@ -281,6 +281,14 @@ def _principals() -> list[dict[str, Any]]:
 def test_a_refused_person_links_both_accounts_and_is_then_accepted(
     stack: SteeringStack, github: GitHubSignIn
 ) -> None:
+    # Other test files share this database and leave account_connected rows behind.
+    prior_audit_ids = {
+        row["id"]
+        for row in sql_dicts(
+            "SELECT id FROM curie.identity_audit_events "
+            "WHERE event_type = 'identity.account_connected'"
+        )
+    }
     run, user, account = stack.open_steered_run(), _slack_user(), _account(stack)
     since = len(stack.slack.calls)
     refused, private = _ask(stack, user, run)
@@ -317,10 +325,11 @@ def test_a_refused_person_links_both_accounts_and_is_then_accepted(
     ]
     assert {r["verification_source"] for r in _links()} == {"provider_event_verified"}
     audit = sql_dicts(
-        "SELECT principal_id, actor FROM curie.identity_audit_events "
+        "SELECT id, principal_id, actor FROM curie.identity_audit_events "
         "WHERE event_type = 'identity.account_connected'"
     )
-    assert [(a["principal_id"], a["actor"]) for a in audit] == [
+    added = [row for row in audit if row["id"] not in prior_audit_ids]
+    assert [(a["principal_id"], a["actor"]) for a in added] == [
         (person["id"], f"principal:{person['id']}")
     ] * 2
 

@@ -320,6 +320,25 @@ approval carries forward while its exact content and action remain unchanged.
 
 ### Publish and verify
 
+Before publishing, settle the branch label. Add a label only when it is needed:
+for a branch other than the repository's default, add exactly one
+`base:<branch>` label; for the default branch, add none. Add the branch label
+when the ticket is published, before the factory label, including when the
+developer chose publish only; it is separate from the factory label. Never guess
+around a problem with labels: if the label does not exist in the tracker, do not
+create it, say so and ask; if the ticket already has a `base:` label that
+disagrees with the chosen branch, or has two, show that and ask; never remove a
+label without the developer's word. For a sufficient existing ticket, use the
+branch its text states for the label check and handoff, and check only that its
+label and that stated branch agree; if that branch cannot be established, report
+that agreement could not be verified rather than guessing a branch or rewriting
+the issue. If the label is missing and the stated branch is a confirmed
+non-default branch, propose to add it, and do so after the developer agrees; an
+unlabeled ticket that states the default branch is already in agreement. For a
+ticket the factory already works on, change nothing and report the difference,
+because a changed label can restart the work. Approval to publish a disclosed
+branch label does not authorize repairing an existing ticket's labels.
+
 Publish the complete reviewed Markdown body through the existing tracker
 intake. Retained source formats and new-draft templates use the same intake. No deployment prefix, body digest, compatibility API or repository
 pin is required for publication or factory selection. Resolve any conflict with
@@ -386,6 +405,13 @@ condition for later selection. Do not label the parent epic or all children mere
 because the developer approved the ticket set. Later dependent selection requires
 fresh prerequisite checks and the applicable explicit start authorization.
 
+Every trigger-label write requires a fresh label readback immediately before
+the write, after any intervening wait or consent. Withhold the trigger if a
+required non-default branch label is missing or if `base:` labels conflict with
+each other or the branch the ticket uses (the stated branch for a sufficient
+existing ticket, otherwise the chosen branch); the absence of a branch label is
+valid for the repository's default branch.
+
 Then follow Factory facts and admission below for every issue you would select.
 A local feasibility note is not a substitute for that procedure on GitHub.
 Leave deployment readiness `unvalidated`. Never deploy a factory, change
@@ -418,10 +444,10 @@ Do the steps in this order.
    that comment and link it. Otherwise report factory `none`.
 4. On GitLab, skip the facts request and report facts `response unavailable`.
    Apply the label only when the acting login is a person other than the factory
-   token's user and that person has current start authority. Then wait for
-   acknowledgement as in step 8. For a Bitbucket code host, perform selection on
-   the configured ticket tracker. Do not apply or suggest a native Bitbucket
-   issue label.
+   token's user, that person has current start authority, and the fresh readback
+   gate above passes. Then wait for acknowledgement as in step 8. For a Bitbucket
+   code host, perform selection on the configured ticket tracker. Do not apply or
+   suggest a native Bitbucket issue label.
 5. On a GitHub ticket tracker, post exactly one comment. Use this layout. The
    first line may name the requested executables and services. The marker is on
    its own line. One fenced json block follows. The json object has exactly the
@@ -481,8 +507,9 @@ Factory check requested for: uv, jq, docker, postgres. This starts no work.
 | A needed executable `absent`; `model_credit` `insufficient` or `unknown` with `credential_rejected`; `label_route` `ineligible`; factory not enabled; `kill_switch` `engaged`; `upgrade_pause` `paused` | blocked |
 | Anything needed is `unknown` for another reason, or the response is unavailable | partial |
 
-   Clear: recheck the approved body and labels, then apply the trigger label once
-   under the developer's existing selection choice. Preserve other labels.
+   Clear: recheck the approved body, pass the fresh readback gate above, then
+   apply the trigger label once under the developer's existing selection choice.
+   Preserve other labels.
    Blocked: do not apply the label. Name the criterion and the missing fact.
    Offer two ways out: move that check to CI, or ask the operator. Partial: name
    what the factory could not observe and ask the developer whether to label.
@@ -528,7 +555,9 @@ Factory check requested for: uv, jq, docker, postgres. This starts no work.
     acknowledgement. Use `not requested` only when you applied no label,
     including a known blocker or a withheld selection. Never use `not requested`
     after a label write. Use `existing selection inspected` when the label was
-    already present. Do not invent a further selection token.
+    already present. Do not invent a further selection token. After a start,
+    compare the `Base:` line of the factory's status comment with the chosen
+    branch and report any difference. Do not relabel.
 
 | Dimension | Token |
 |---|---|

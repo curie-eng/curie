@@ -645,7 +645,7 @@ def test_prod_deployment_wins_over_dev() -> None:
             # NULL budget columns -> platform defaults in the env.
             env = _resolver(engine).boot_env(resolved, "t")
             cfg = WorkerConfig()
-            assert f'"max_usd_per_day":{cfg.default_max_usd_per_day}' in env[BUDGET_ENV]
+            assert f'"max_usd_per_day":{cfg.default_max_usd_per_run}' in env[BUDGET_ENV]
 
             await _cleanup(engine, [agent_id])
         finally:

@@ -800,7 +800,7 @@ class EvalStreamConsumer(StreamConsumer):
     ) -> dict[str, str]:
         budget = Budget(
             max_output_tokens_per_run=self._config.default_max_output_tokens_per_run,
-            max_usd_per_day=self._config.default_max_usd_per_day,
+            max_usd_per_day=self._config.default_max_usd_per_run,
         )
         token = None
         if (

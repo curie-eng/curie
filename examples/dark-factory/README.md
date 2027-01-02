@@ -266,9 +266,9 @@ left, the next round opens as usual and the answer is not used.
 After `VERDICT: CHANGES` with `DRAFT: yes` in the last review, the hook tells
 the agent to publish that exact checkout. It refuses any other checkout, and it
 writes the top of the body itself: a notice that review did not approve the
-change and that the run has no review or no time left, then the open findings.
-The platform opens every body with that notice as a draft and ends the run as
-needing a person, without waiting for CI
+change and that the run has no review or no time left, then the open findings
+in a closed section. The platform opens every body with that notice as a draft
+and ends the run as needing a person, without waiting for CI
 ([ADR 0321](../../docs/adr/0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
 
 The run publishes nothing, as before, when the answer is `no` or missing, when
@@ -533,7 +533,9 @@ curie cluster factory \
 curie cluster deploy --plugin-dir ./dark-factory \
   --agent dark-factory --env prod --repo acme-corp/acme-bot
 # Illustrative USD cap for a run that can last 3 hours. Tune it for your model.
-curie cluster budget dark-factory --limit 100
+# The output token limit covers the implementer and its reviewers together; the
+# platform default of 100000 stops an ordinary run.
+curie cluster budget dark-factory --limit 100 --output-tokens 500000
 curie cluster surfaces dark-factory --add github=acme-corp/acme-bot
 
 # Optional. Human approval of each pull request stays the default.
@@ -701,8 +703,9 @@ disk and memory use, and raise the limits if the completed build needs more
 room.
 
 The $100 cap is an example for this three hour recipe. Tune it to the model
-and expected workload. The SDK applies it to each session; it does not meter
-daily spend across runs. It does not guarantee a $100 bill. On OpenRouter's
+and expected workload. It is a cap per run: each start, such as a new ticket, a
+CI fix or a follow-up message, counts from zero, and there is no daily total.
+It does not guarantee a $100 bill. On OpenRouter's
 Anthropic Messages route, the
 [documented response](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message)
 contains token usage but no billed cost field. The conclusion that the SDK

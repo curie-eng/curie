@@ -34,6 +34,10 @@ class AppConfig(BaseModel):
 
     org_name: str
     default_model: str | None = None
+    # The limits of a run whose agent has none of its own. None when this API was
+    # not told which ones its worker uses.
+    default_max_usd_per_run: float | None = None
+    default_max_output_tokens_per_run: int | None = None
 
 
 class LoadPackConfig(BaseModel):

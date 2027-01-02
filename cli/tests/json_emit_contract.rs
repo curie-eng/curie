@@ -603,7 +603,7 @@ fn cluster_comms_disconnect_dry_run_emits_plan_not_error() {
 // compare against an EXACT literal, so renaming, dropping, OR adding a key fails.
 // This is the only coverage of the agent-facing key contract.
 
-use curie::api::{MemoryEntry, Version};
+use curie::api::{DefaultBudget, MemoryEntry, Version};
 use curie::commands::{
     ApprovalsOutput, BudgetOutput, DeleteOutput, InitOutput, KillOutput, MemoryChannel, MemoryFact,
     MemoryOutput, ResetThreadOutput, ResumeOutput, VersionsOutput,
@@ -1121,32 +1121,38 @@ fn budget_output_json_shape_is_pinned() {
     assert_eq!(
         BudgetOutput::Done {
             agent: "weather".to_string(),
-            max_usd_per_day: Some(12.5),
+            max_usd_per_run: Some(12.5),
             max_output_tokens_per_run: Some(64000),
+            defaults: Default::default(),
         }
         .to_json(),
-        json!({"agent": "weather", "max_usd_per_day": 12.5, "max_output_tokens_per_run": 64000})
+        json!({"agent": "weather", "max_usd_per_run": 12.5, "max_usd_per_day": 12.5, "max_output_tokens_per_run": 64000, "default_max_usd_per_run": null, "default_max_output_tokens_per_run": null})
     );
     // `None` means "platform default" and must serialize as an explicit null --
     // omitting the key would read to an agent as "no budget field at all".
     assert_eq!(
         BudgetOutput::Done {
             agent: "weather".to_string(),
-            max_usd_per_day: None,
+            max_usd_per_run: None,
             max_output_tokens_per_run: None,
+            defaults: DefaultBudget {
+                default_max_usd_per_run: Some(10.0),
+                default_max_output_tokens_per_run: None,
+            },
         }
         .to_json(),
-        json!({"agent": "weather", "max_usd_per_day": null, "max_output_tokens_per_run": null})
+        json!({"agent": "weather", "max_usd_per_run": null, "max_usd_per_day": null, "max_output_tokens_per_run": null, "default_max_usd_per_run": 10.0, "default_max_output_tokens_per_run": null})
     );
     for (usd, tokens) in [(Some(12.5), None), (None, Some(64000))] {
         assert_eq!(
             BudgetOutput::Done {
                 agent: "weather".to_string(),
-                max_usd_per_day: usd,
+                max_usd_per_run: usd,
                 max_output_tokens_per_run: tokens,
+                defaults: Default::default(),
             }
             .to_json(),
-            json!({"agent": "weather", "max_usd_per_day": usd, "max_output_tokens_per_run": tokens})
+            json!({"agent": "weather", "max_usd_per_run": usd, "max_usd_per_day": usd, "max_output_tokens_per_run": tokens, "default_max_usd_per_run": null, "default_max_output_tokens_per_run": null})
         );
     }
 }

@@ -1593,6 +1593,54 @@ securityContext:
 {{- max (int64 .Values.worker.terminationGracePeriodSeconds) (add (int64 .Values.worker.deliveryBudgetSeconds) (int64 .Values.worker.deliveryShutdownReserveSeconds)) -}}
 {{- end -}}
 
+{{/* The budget of a run whose agent has none, as strings. The worker applies it, the API shows it and the warm template carries it. maxUsdPerDay is the old name of maxUsdPerRun: its chart default of 5 never reached a run and --reuse-values hands it back, so 5 is not a choice anybody made there. */}}
+{{- define "curie.defaultBudget" -}}
+{{- $set := .Values.agentSandbox.runner.budget | default dict -}}
+{{- $name := "maxUsdPerRun" -}}
+{{- $usd := toString (get $set $name) | replace "<nil>" "" -}}
+{{- if not $usd -}}
+{{- $old := toString (get $set "maxUsdPerDay") | replace "<nil>" "" -}}
+{{- if and $old (ne (float64 $old) 5.0) -}}
+{{- $usd = $old -}}
+{{- $name = "maxUsdPerDay" -}}
+{{- end -}}
+{{- end -}}
+{{- $usd = $usd | default "10" -}}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)([.][0-9]+)?(e[+-]?[0-9]+)?$" $usd) -}}
+{{- fail (printf "agentSandbox.runner.budget.%s must be a number of USD greater than 0, got %v" $name $usd) -}}
+{{- end -}}
+{{- if le (float64 $usd) 0.0 -}}
+{{- fail (printf "agentSandbox.runner.budget.%s must be greater than 0, got %v" $name $usd) -}}
+{{- end -}}
+{{- $given := toString (get $set "maxOutputTokensPerRun") | replace "<nil>" "" | default "100000" -}}
+{{- $tokens := int64 (float64 $given) -}}
+{{- if or (lt $tokens 1) (gt $tokens 2147483647) (ne (float64 $tokens) (float64 $given)) -}}
+{{- fail (printf "agentSandbox.runner.budget.maxOutputTokensPerRun must be a whole number from 1 to 2147483647, got %v" $given) -}}
+{{- end -}}
+{{- dict "usd" $usd "tokens" (toString $tokens) | toJson -}}
+{{- end -}}
+
+{{/* The worker's default budget for one workload. An install that set the worker's own variable through worker.extraEnv before the chart rendered it keeps that value, and the API shows it when it is a plain number. An install that runs its worker elsewhere shows nothing. */}}
+{{- define "curie.env.defaultBudget" -}}
+{{- $root := .root -}}
+{{- $budget := include "curie.defaultBudget" $root | fromJson -}}
+{{- range $pair := list (list "CURIE_DEFAULT_MAX_USD_PER_RUN" "DEFAULT_MAX_USD_PER_DAY" $budget.usd) (list "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN" "DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN" $budget.tokens) }}
+{{- $value := index $pair 2 -}}
+{{- range $root.Values.worker.extraEnv -}}
+{{- if eq (upper (toString .name)) (index $pair 1) -}}
+{{- $value = ternary (toString .value) "" (and (eq $.workload "api") (regexMatch "^[0-9]+([.][0-9]+)?$" (toString .value))) -}}
+{{- end -}}
+{{- end -}}
+{{- if and (eq $.workload "api") (not $root.Values.worker.deploy) -}}
+{{- $value = "" -}}
+{{- end -}}
+{{- if $value }}
+- name: {{ index $pair 0 }}
+  value: {{ $value | quote }}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Drop extraEnv entries colliding with first-class worker timeout and budget env; first-class wins (#2097). */}}
 {{- define "curie.worker.extraEnv" -}}
 {{- $reserved := dict

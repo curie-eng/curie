@@ -2,6 +2,7 @@ apps/api/tests/forges/test_tool_catalog_v1.py
 apps/api/tests/test_alembic_revision_gate.py
 apps/api/tests/test_alembic_train_lineage.py
 apps/api/tests/test_approval_identity_schema_candidate.py
+apps/api/tests/test_bundle_edits.py
 apps/api/tests/test_commitpoller.py
 apps/api/tests/test_deploy_notice_release_compat.py
 apps/api/tests/test_factory_progress.py
@@ -55,6 +56,7 @@ compose/tests/test_skill_up_diagnostics.py
 compose/tests/test_terminal_provider_error.py
 examples/tests/test_alert_path_heartbeat.py
 examples/tests/test_dark_factory_bundle.py
+examples/tests/test_dark_factory_pull_request_text.py
 examples/tests/test_dark_factory_review_gate.py
 examples/tests/test_shipped_connector_tests_are_collected.py
 examples/tests/test_sre_bot_canary_evidence.py

@@ -345,8 +345,8 @@ describe("WiredFactory (#6201)", () => {
         }
         if (expected) {
           const card = cardsIn(expected).find((c) => c.textContent?.includes(`zq-title-${state}`))!;
-          // The state pill carries the API string verbatim.
-          expect(within(card).getByText(state, { exact: true })).toBeInTheDocument();
+          // The state pill words the API state for people.
+          expect(within(card).getByTestId("work-state").textContent).toMatch(/^[A-Z][a-z ]+$/);
         }
       }
       // cancelled is in no lane: total cards is every state but one.

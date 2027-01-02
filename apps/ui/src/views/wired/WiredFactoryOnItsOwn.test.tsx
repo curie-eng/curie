@@ -168,7 +168,7 @@ describe("Routines", () => {
     renderTab();
     const rows = await screen.findAllByTestId("on-its-own-routine");
     expect(rows[0]).toHaveTextContent("0 3 * * * UTC");
-    expect(rows[0]).toHaveTextContent("2026-12-01T03:00:00Z");
+    expect(rows[0]).toHaveTextContent(new Date("2026-12-01T03:00:00Z").toLocaleString());
     expect(rows[0]).toHaveTextContent("skipped · budget exhausted");
     expect(rows[1]).toHaveTextContent("never");
     expect(rows[1]).toHaveTextContent("blocked · something_new");

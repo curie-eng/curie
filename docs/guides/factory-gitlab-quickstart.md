@@ -5,8 +5,9 @@ creates a disposable local kind cluster and uses GitLab for issues, code,
 pipelines and review. No GitHub account or GitHub App is required.
 
 Use a small trial project first. Initial publication is automatic; Curie never
-merges the merge request. Quickstart configures a 5 USD ceiling per model
-session, not an aggregate daily budget. Implementation and review both incur
+merges the merge request. Quickstart configures a ceiling per model session, 25
+USD for a Claude model on an Anthropic key and 1000 USD otherwise, not an aggregate daily
+budget. Implementation and review both incur
 provider costs. See [budget limits](../administering-co-workers.md#configure-model-roles-and-bounded-runs).
 
 ## Prepare the project and tools

@@ -17,3 +17,10 @@ because they ship in different images and do not import one another.
 TURN_ID_HEADER = "X-Curie-Turn-Id"
 TURN_SEGMENT_HEADER = "X-Curie-Turn-Segment"
 TURN_USAGE_FRAME = "channel_turn_usage"
+
+# The turn ids a factory runner posts on the usage report, with no models: one
+# before a turn and one once that turn's usage is accepted. A turn that stays open
+# on a finished request lost its usage. They are ordinary ids on the existing body,
+# so an API from before them accepts both and stores nothing.
+OPEN_TURN = "open:"
+CLOSED_TURN = "closed:"

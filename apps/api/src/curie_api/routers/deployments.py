@@ -62,7 +62,14 @@ async def create_deployment(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, {"code": exc.code, "message": str(exc)}
         ) from exc
-    deployment = await crud_deployments.create_deployment(session, data)
+    try:
+        deployment = await crud_deployments.create_deployment(session, data)
+    except crud_deployments.DeployedVersionChanged as exc:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "the version this change started from is no longer the deployed version in "
+            f"{data.environment}; start again from the deployed one",
+        ) from exc
     return DeploymentOut.model_validate(deployment)
 
 

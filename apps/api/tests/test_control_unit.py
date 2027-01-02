@@ -118,3 +118,9 @@ def test_budget_rejects_non_positive_values() -> None:
         BudgetConfig(max_usd_per_day=0)
     with pytest.raises(ValidationError):
         BudgetConfig(max_output_tokens_per_run=-1)
+
+
+def test_budget_takes_the_largest_token_limit_the_column_holds() -> None:
+    assert BudgetConfig(max_output_tokens_per_run=2**31 - 1).max_output_tokens_per_run == 2**31 - 1
+    with pytest.raises(ValidationError):
+        BudgetConfig(max_output_tokens_per_run=2**31)
