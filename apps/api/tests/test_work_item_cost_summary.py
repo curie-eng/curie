@@ -557,6 +557,9 @@ def test_cost_summary_keeps_a_priced_ticket_complete_with_a_model_free_recovery_
         # A CI fix is a second turn of the run, and its sandbox died.
         pytest.param({"cost": Decimal("3.00")}, ["open:a", "closed:a", "open:b"], 1, id="one-lost"),
         pytest.param({"cost": Decimal("3.00")}, ["closed:a", "open:a"], 0, id="open-came-late"),
+        pytest.param(
+            {"cost": Decimal("3.00")}, ["open:a", "closed:a", "open:a"], 0, id="open-came-twice"
+        ),
         pytest.param({}, ["open:a"], 1, id="only-turn-lost"),
         # No usage arrived, and a marker is not usage.
         pytest.param({}, ["closed:a", "open:a"], 1, id="nothing-reported"),

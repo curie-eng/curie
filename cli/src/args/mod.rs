@@ -1589,8 +1589,10 @@ pub(crate) enum FactoryAction {
         kind_name: String,
         /// Local cluster provider to create when no kube context is targeted.
         /// Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and
-        /// valid /proc/mounts), k3d if installed, and kind otherwise.
-        #[arg(long, value_enum)]
+        /// valid /proc/mounts), k3d if installed, and kind otherwise. Refused
+        /// with --context, and when the current context is another cluster,
+        /// because the install goes there and no cluster is created.
+        #[arg(long, value_enum, conflicts_with = "context")]
         cluster_provider: Option<curie::factory_quickstart::ClusterProvider>,
         /// Run the Software Factory against the local Docker Compose stack
         /// (`curie local up`) instead of a Kubernetes cluster (single-user

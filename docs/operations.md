@@ -41,7 +41,9 @@ Install k3s with unneeded add-ons disabled while keeping `kube-router`
 PVCs). On compatible Linux hosts (with `systemd`, root/`sudo`, and a valid
 6-field `/proc/mounts`), `curie factory quickstart` selects `k3s` by default
 when no kubeconfig context is set (falling back to `k3d` if installed, then
-`kind`). Pass `--cluster-provider k3s` explicitly to force it.
+`kind`). Pass `--cluster-provider k3s` explicitly to force it. The flag is
+refused with `--context`, and when a current context points at another cluster,
+because the install goes there and no cluster is created.
 
 ```bash
 curl -sfL https://get.k3s.io | INSTALL_K3S_EXEC="\
@@ -1693,7 +1695,9 @@ poll pass that lists it after the question round ended does not admit it as a
 mention, even if its author gained write permission since. Otherwise a
 later bounded execution requires a new issue comment that explicitly mentions
 that login and whose sender currently has write or admin permission; ordinary
-comments, edits, and events sent by the App do not execute work. Removing
+comments, edits, and events sent by the App do not execute work. On every
+tracker, a mention written before the label was added asks for no revision;
+the first run reads it with the ticket. Removing
 that label or closing the issue cancels waiting work and requests termination
 of a running execution. Cancellation stays requested until the runtime
 reports that it stopped. An already linked pull request stays linked, and
@@ -2146,7 +2150,7 @@ A GitHub ticket labeled while its agent's current fact is insufficient waits ins
 
 > This ticket is waiting because the model account is low on credit. Please add credits. The run will start by itself after that.
 
-In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself: redeliver the webhook after credit is added. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
+In poll mode each poll judges the ticket again. In webhook mode the held delivery is answered 503 with `admission_held`, and the missed label reconciler judges the ticket again every `factory_reconcile_interval_s` once the label is older than `factory_reconcile_grace_s`. With that interval set to 0, nothing starts the ticket by itself, so the comment asks the person to add credits, wait about 5 minutes, remove the factory label and add it back. Delivering the held webhook again also starts it. After credit is added, the ticket starts once the worker has recorded a new fact, normally within about 5 minutes, and the next label pass has run. The comment then says that the ticket is no longer waiting. A failed edit of that comment is retried by a later pass and does not stop the run.
 
 Only a current insufficient fact holds a ticket. A missing, expired or unknown fact does not, so a provider that reports no balance is never held, and a held ticket starts if the reading becomes unknown. The hold applies to a labeled GitHub ticket that has no work item yet. It does not stop a run that was already accepted, and it does not apply to a label added again to a ticket that already has a work item, a mention, a Slack kickoff, a scheduled CI repair, another tracker, or an installation that runs on personal model accounts.
 
@@ -3441,6 +3445,11 @@ A pull request published for a request whose evidence is `applied` carries one l
 with `Learned rules:` is refused with `publication.learned_rules_annotation_reserved`
 before any other work.
 
+A publication body holds at most 65536 characters, the lines that the platform adds
+included. A body that grows past that is refused with `publication.body_too_long`,
+which says how many characters to remove. The dark factory's review gate keeps 4096
+characters free for those lines, so the agent shortens its text before it publishes.
+
 Every request the factory admits from a labeled ticket runs under the implementation
 completion contract and is served the rules pinned at admission; there is no separate
 triage path. A bundle that still carries the retired result declaration (a result.json
@@ -3792,7 +3801,7 @@ An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
-A configured thread's root is one line, `🏭 Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
+A configured thread's root names the run, `🏭 Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL and [the latest status](#the-latest-status-in-the-channel). Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
 1. A header, `Factory run: <state>` after the emoji of that state, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
@@ -3800,11 +3809,34 @@ A configured thread's root is one line, `🏭 Factory run: <repository> issue ti
 4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing. Where the cause sentence asks for the factory label again, it also says how to [restart the run in the thread](#restarting-a-stopped-run-in-slack), where that works.
 5. The elapsed time: `Running for <n> min` while live, then `Finished in`, `Waiting on answers after`, or `Stopped after`.
 
-The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: a call for help with the cause and the next step when a run ends failed or expired with no automatic retry admitted, and a request to review the pull request, with its URL, when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. When a call for help (or a question notice) went out and nobody has to act any more, one more reply says so and why, and mentions no one: a new run is working, the question was answered on the ticket, the checks passed after the run ended, or the pull request or the ticket was closed. It is sent once for each call for help, only for a change of the last hour, and three minutes after a label was removed, so a restart by relabeling reads as working again. A call for help that was still unsent when the next run started is dropped. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
+The card's message text is the same content without the buttons. A kickoff's card is the dispatcher's placeholder reply under the mention; when there was none, and in a configured thread, the lane posts the card as a reply and edits it from then on. Each pass re-renders the card and edits it only when the render changed, at most once every 30 seconds while the run is live; a final state is edited at once. Edits never notify anyone, so two events also post one short reply each, once per run: a call for help with the cause and the next step when a run ends failed or expired with no automatic retry admitted, and a request to review the pull request, with its URL, when the run's own publication opens or updates the pull request. The mention is the kickoff sender, or in a configured thread the WorkItem owner's (else the requester's) one active Slack identity link in the posting app's workspace; with none the reply mentions no one. A failed run whose automatic retry was admitted with it posts nothing; its card moves on to the retry. When a call for help (or a question notice) went out and nobody has to act any more, one more reply says so and why, and mentions no one: a new run is working, the question was answered on the ticket, the checks passed after the run ended, or the pull request or the ticket was closed. It is sent once for each call for help, only for a change of the last hour, and three minutes after a label was removed, so a restart by relabeling reads as working again. A call for help that was still unsent when the next run started is dropped, also when that run has ended in the meantime. A refused trigger label posts once in the channel, outside any thread, with no card, from its intake notice (`factory_slack_refusal_posts`).
 
 Delivery is at least once and ordered per WorkItem: the root first, then the card, then each reply only after every earlier owed one. A rejected send, including one for an identity whose token this worker lacks, stays owed and retries with backoff; only an invalid target fails permanently. A refused card edit is retried on a later pass. A worker that stops mid-send posts that message again after a restart, and a worker restarted after a long outage posts everything owed since; an edit in flight is sent again with the same content.
 
 Upgrading to a release with the card: a thread whose run is live at upgrade time gets its card as its next reply, since it cannot be the first. Threads that ended before the upgrade get no card. The migration records a durable cutoff, so a run live at upgrade time still gets its card after a worker outage. Phase, PR open and run outcome lines left unposted by an older release are never posted and never hold back the card or a reply. The worker no longer reads a phase lines setting.
+
+#### The latest status in the channel
+
+The first message of a run ends with its latest status, so a person sees in the channel which threads need them. The rest of the message never changes.
+
+```text
+🏭 Factory run: acme/widgets issue ticket #12 Fix the greeting
+https://github.com/acme/widgets/issues/12
+Latest Status: 🙋 Needs help
+Please see this thread for details.
+```
+
+| Status | When | Open the thread? |
+|---|---|---|
+| ⏳ In progress | The run works, waits for its checks, or repairs them | No |
+| 🙋 Needs help | The run stopped, a decision waits, or review did not approve the draft | Yes |
+| ❓ Waiting for an answer | The run asked questions on the ticket | Yes |
+| ✅ Ready for review | The run is complete and its pull request is open, or its checks passed later | Yes |
+| 👌 Merged | The pull request was merged | No |
+| 👌 Closed without merging | The pull request was closed | No |
+| ⏹️ Canceled | The ticket was closed or its factory label was removed | No |
+
+The line is edited only when the status changes. Slack sends no notification for an edit, so the replies in the thread still tell people. A label that is removed and added back within three minutes, as a restart does, is not shown as canceled. An edit that fails is tried again three minutes later. Some roots have no status line: a person's own message that started a run from Slack, and a root that a release before 0.19.0 posted. A merged, closed or canceled root older than 90 days keeps the status it shows.
 
 #### What the emoji mean
 
@@ -3925,7 +3957,7 @@ While a question round is open, a threaded mention of the app in the run's Slack
 3. One Slack message is one answer. A redelivery or an edit of it changes nothing. Answers that arrive before the next attempt starts, on the ticket or in Slack, join that one attempt, which reads them all.
 4. A message written before the question, or after the answered run has started, is handled as steering, as before.
 
-A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the comment cannot be written, nothing starts and the person is told to answer on the ticket. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
+A person without an account link gets the private link of [account linking in service mode](#account-linking-in-service-mode); nothing is copied until they have linked and sent the answer again. If the API cannot confirm that the comment was written, nothing starts, and the person is told to answer in a comment of their own on the ticket, even if the copy is already there: the App's copy starts nothing by itself. If GitHub cannot say whether the person may answer, the delivery stays pending and is retried. The question card and notice offer this only for a GitHub ticket on the repository's own host, on a worker with its internal token, and not for a tenant selected into the HTTP receiver, whose turns carry no mention receipt.
 
 #### Restarting a stopped run in Slack
 
@@ -4626,6 +4658,14 @@ Check your values before you upgrade:
 | `maxUsdPerDay` with another number | 10 USD | **that number** |
 | `maxOutputTokensPerRun` other than 100000 | 100000 | **that number** |
 | `DEFAULT_MAX_USD_PER_DAY` or `DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN` in `worker.extraEnv` | that number | that number |
+
+`DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN: "0"` still means no output limit. The Console
+and the CLI then show "platform default" without a number. A
+`DEFAULT_MAX_USD_PER_DAY` of 0 or less never let a run on the default budget
+start. Now the worker refuses it at start: remove it or set a number above 0.
+
+`maxOutputTokensPerRun: 0` never reached a run, and `helm upgrade` now refuses it:
+set a whole number of 1 or more, or remove the key to get 100000.
 
 A limit that gets lower can stop runs that finished before. A budget set on an
 agent with `curie <tier> budget` does not change.

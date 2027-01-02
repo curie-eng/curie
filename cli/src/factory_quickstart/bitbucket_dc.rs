@@ -54,10 +54,12 @@ pub(super) fn check(forge: &ForgeFlags) -> Result<()> {
     super::jira_cloud::check(forge)
 }
 
-/// Parses `--forge-url`: https, or plain http only to this machine.
+/// Parses `--forge-url`: https, or plain http only to this machine. No error
+/// repeats the value, and a URL carrying a password, a query or a fragment is
+/// refused, because the plan output and the Helm values name the base URL.
 fn base_url(forge_url: &str) -> Result<reqwest::Url> {
     let refuse = |why: &str| -> anyhow::Error {
-        CliError::usage(format!("--forge-url {forge_url:?} {why}"))
+        CliError::usage(format!("--forge-url {why}"))
             .with_fix("pass the server's base URL, as in https://bitbucket.example.com or https://host:8443/bitbucket")
             .into()
     };
@@ -65,6 +67,14 @@ fn base_url(forge_url: &str) -> Result<reqwest::Url> {
     let host = url.host_str().unwrap_or_default();
     if host.is_empty() {
         return Err(refuse("has no host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(refuse(
+            "must not carry credentials; the token is read from --token-file",
+        ));
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(refuse("must not carry a query or fragment"));
     }
     match url.scheme() {
         "https" => Ok(url),
@@ -581,6 +591,27 @@ mod tests {
                 }),
                 accepted,
             );
+        }
+    }
+
+    #[test]
+    fn check_refuses_a_secret_in_the_forge_url_without_repeating_it() {
+        for refused in [
+            "http://user:placeholder-secret@bbdc.example.invalid",
+            "https://user:placeholder-secret@bbdc.example.invalid",
+            "https://user:placeholder-secret@bbdc.example.invalid:bad",
+            "user:placeholder-secret@bbdc.example.invalid",
+            "https://bbdc.example.invalid/?token=placeholder-secret",
+            "https://bbdc.example.invalid/#placeholder-secret",
+        ] {
+            let error = check(&ForgeFlags {
+                forge_url: Some(refused.into()),
+                ..flags()
+            })
+            .expect_err(refused);
+            let shown = format!("{error:?}");
+            assert!(shown.contains("--forge-url"), "{refused}: {shown}");
+            assert!(!shown.contains("placeholder-secret"), "{refused}: {shown}");
         }
     }
 

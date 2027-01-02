@@ -1037,6 +1037,8 @@ def _thread_texts(stack: Stack, root_ts: str) -> list[str]:
 
 # --- the progress card (#5715) ---------------------------------------------------------
 
+# What every root post ends with when it goes out.
+WORKING = "\nLatest Status: ⏳ In progress"
 CARD_POST = "🚀 Factory run starting: "
 NEEDS_YOU = "🙋 This run needs your help to continue.\n"
 SEE_TICKET = "\nPlease see the ticket for the details and a suggested next step."
@@ -4514,6 +4516,7 @@ def test_key_events_one_line_root_card_post_and_ready_reply_only(stack: Stack) -
     assert not root.params.get("thread_ts")
     assert root.text == (
         f"🏭 Factory run: {REPO} issue ticket #{number} Totals &lt;are&gt; off &amp; late\n{url}"
+        f"{WORKING}"
     )
     assert card.text == f"{CARD_POST}#{number} Totals &lt;are&gt; off &amp; late"
     assert reply.text == f"{READY}{pr_url}"
@@ -4827,7 +4830,10 @@ def test_progress_card_configured_thread_gets_a_one_line_root_and_the_card_as_fi
     stack.drain()
 
     (root,) = stack.slack.roots(stack.factory_token)
-    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
+    assert root.text.removesuffix(WORKING) == (
+        f"🏭 Factory run: {REPO} issue ticket #{number} Totals are off\n{url}"
+    )
+    assert root.text.endswith(WORKING)
     replies = stack.slack.thread_posts(stack.factory_token, root.response["ts"])
     assert [call.text for call in replies] == [f"{CARD_POST}#{number} Totals are off"]
     (card,) = replies
@@ -5133,7 +5139,7 @@ def test_progress_card_configured_non_github_issue_link_and_needs_a_person_butto
     )
     stack.drain()
     (root,) = [call for call in _channel_posts(stack, CHANNEL) if not call.params.get("thread_ts")]
-    assert root.text.splitlines()[-1] == issue_url
+    assert root.text.removesuffix(WORKING).splitlines()[-1] == issue_url
     assert f"<{issue_url}|" in _last_card(stack, item)
 
     _rows(

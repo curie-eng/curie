@@ -24,6 +24,14 @@ Tests in this module:
    passing a stale ``expected_remote_head`` lease, verifying the container fails
    cleanly without overwriting the remote branch, leaks no secrets, and tears
    down all Docker resources cleanly.
+
+3. ``test_docker_publication_recovers_from_a_worker_killed_before_start`` —
+   Kills the worker after it seeded a volume, and after it created the
+   container, and verifies that the next worker still pushes the patch.
+
+4. ``test_docker_publication_adopts_a_container_started_by_a_slow_worker`` —
+   Starts the container right before the next worker removes it, and verifies
+   that Docker refuses the removal and that the one container pushes.
 """
 
 from __future__ import annotations
@@ -38,7 +46,7 @@ import sys
 import tempfile
 import threading
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NoReturn
@@ -48,6 +56,7 @@ import pytest
 from curie_worker.publication_docker import (
     DockerPublicationCluster,
     DockerPublicationSettings,
+    _default_docker,
 )
 from curie_worker.publication_spec import (
     PublicationPayload,
@@ -665,5 +674,152 @@ def test_docker_publication_rejects_stale_remote_head_conflict(
         assert not _docker_exists("container", resources.container_name)
         assert not _docker_exists("volume", resources.pub_volume)
         assert not _docker_exists("volume", resources.cred_volume)
+    finally:
+        cluster.cleanup_terminal(resources.names)
+
+
+class _WorkerKilled(BaseException):
+    """The worker process is gone, so its cleanup code reaches Docker no more."""
+
+
+def _restart_case(
+    runner_image: str, server: _LocalHttpsGitServer, container_network: str | None
+) -> tuple[DockerPublicationSettings, PublicationPayload]:
+    """Settings and payload of a publication that two workers handle."""
+    pub_id = uuid.uuid4()
+    settings = DockerPublicationSettings(
+        runner_image=runner_image,
+        git_user_name="Curie Bot",
+        git_user_email="curie@example.com",
+        ca_bundle_path=str(server.ca_file),
+        network=container_network,
+    )
+    payload = PublicationPayload(
+        publication_id=pub_id,
+        revision_id=uuid.uuid4(),
+        revision_number=1,
+        repo_full_name=REPO,
+        clean_clone_url=server.clone_url,
+        base_branch="main",
+        base_sha=server.base_sha,
+        expected_prior_head=server.base_sha,
+        expected_remote_head=None,
+        patch=(
+            b"diff --git a/README.md b/README.md\n"
+            b"--- a/README.md\n"
+            b"+++ b/README.md\n"
+            b"@@ -1 +1,2 @@\n"
+            b" hello\n"
+            b"+published after a restart\n"
+        ),
+        branch=f"curie/publication-{pub_id.hex}",
+        title="Publish after a restart",
+        transport=PublicationTransport(
+            origin=server.origin,
+            header_form="authorization_basic",
+            ca_bundle_ref=CA_BUNDLE_REF,
+        ),
+        adoptable_revision_ids=(),
+    )
+    return settings, payload
+
+
+@pytest.mark.parametrize("killed_after", ["run", "create"])
+def test_docker_publication_recovers_from_a_worker_killed_before_start(
+    runner_image: str,
+    https_git_server: tuple[_LocalHttpsGitServer, str | None],
+    killed_after: str,
+) -> None:
+    """The next worker publishes when a worker died before it started the container."""
+    server, container_network = https_git_server
+    settings, payload = _restart_case(runner_image, server, container_network)
+    killed = False
+
+    def dying_docker(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal killed
+        if killed:
+            raise _WorkerKilled
+        result = _default_docker(args, stdin_bytes)
+        killed = args[0] == killed_after
+        return result
+
+    cluster = DockerPublicationCluster(settings)
+    # The credential of the dead worker has expired by the time of the restart.
+    stale = cluster.build_resources(payload, credential="Basic c3RhbGU6c3RhbGU=")
+    resources = cluster.build_resources(payload, credential=TEST_BASIC_CRED)
+    try:
+        with pytest.raises(_WorkerKilled):
+            DockerPublicationCluster(settings, docker=dying_docker).apply(stale)
+        assert _docker_exists("volume", resources.pub_volume)
+
+        assert cluster.observe(resources.container_name).exists is False
+        cluster.apply(resources)
+        subprocess.run(
+            ["docker", "wait", resources.container_name],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        obs = cluster.observe(resources.container_name)
+        assert obs.phase == "succeeded", f"unexpected failure: {obs.error}\nlogs:\n{obs.logs}"
+        assert server.rev_parse(f"refs/heads/{payload.branch}") == obs.commit_sha
+    finally:
+        cluster.cleanup_terminal(resources.names)
+
+
+def test_docker_publication_adopts_a_container_started_by_a_slow_worker(
+    runner_image: str,
+    https_git_server: tuple[_LocalHttpsGitServer, str | None],
+) -> None:
+    """Docker refuses to remove a container that started after it was inspected."""
+    server, container_network = https_git_server
+    settings, payload = _restart_case(runner_image, server, container_network)
+    created: list[str] = []
+    refusals: list[str] = []
+
+    def slow_docker(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if created:
+            raise _WorkerKilled
+        result = _default_docker(args, stdin_bytes)
+        if args[0] == "create":
+            created.append(result.stdout.decode().strip())
+        return result
+
+    def next_docker(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[0] != "rm":
+            return _default_docker(args, stdin_bytes)
+        # Paused, the container cannot finish before the removal is refused.
+        for command in ("start", "pause"):
+            assert _default_docker([command, created[0]]).returncode == 0
+        result = _default_docker(args, stdin_bytes)
+        refusals.append(result.stderr.decode())
+        assert result.returncode != 0
+        assert _default_docker(["unpause", created[0]]).returncode == 0
+        return result
+
+    cluster = DockerPublicationCluster(settings)
+    resources = cluster.build_resources(payload, credential=TEST_BASIC_CRED)
+    try:
+        with pytest.raises(_WorkerKilled):
+            DockerPublicationCluster(settings, docker=slow_docker).apply(resources)
+        DockerPublicationCluster(settings, docker=next_docker).apply(resources)
+        assert len(refusals) == 1
+
+        subprocess.run(
+            ["docker", "wait", resources.container_name],
+            capture_output=True,
+            check=True,
+            timeout=60,
+        )
+        obs = cluster.observe(resources.container_name)
+        assert obs.phase == "succeeded", f"unexpected failure: {obs.error}\nlogs:\n{obs.logs}"
+        assert obs.job_uid == created[0]
+        assert server.rev_parse(f"refs/heads/{payload.branch}") == obs.commit_sha
     finally:
         cluster.cleanup_terminal(resources.names)

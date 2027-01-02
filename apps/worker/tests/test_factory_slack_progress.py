@@ -1491,6 +1491,33 @@ def test_a_run_that_needs_help_again_gets_one_reply_for_each_call(stack: Stack) 
     assert sum(body.startswith(NEEDS_YOU) for body in _texts(stack, root_ts)) == 2
 
 
+@pytest.mark.parametrize("next_run", ["completed", "failed"])
+def test_only_the_last_run_asks_for_help_after_the_worker_was_away(
+    stack: Stack, next_run: str
+) -> None:
+    """A run that failed and was restarted while the worker was away asks for nothing."""
+
+    number, request_id, work_item_id, root_ts = _stopped_run(stack, notify=False)
+    revision = uuid.uuid4()
+    _admit_revision_directly(stack, number, revision)
+    stack.finish(revision, stack.start(revision), published=next_run == "completed")
+    for _ in range(2):
+        stack.drain(fresh=True)
+
+    asked = {
+        post["post_key"]: post["posted_at"] is not None
+        for post in _posts(work_item_id)
+        if post["kind"] == "needs_person"
+    }
+    assert asked == {
+        f"needs_person:{request_id}": False,
+        **({f"needs_person:{revision}": True} if next_run == "failed" else {}),
+    }
+    replies = [body for body in _texts(stack, root_ts) if body.startswith(NEEDS_YOU)]
+    assert len(replies) == (1 if next_run == "failed" else 0)
+    assert _help_over(stack, root_ts) == []
+
+
 @pytest.mark.parametrize("answered_in", ["ticket", "slack"])
 def test_an_answered_question_is_taken_back_unless_slack_already_said_so(
     stack: Stack, answered_in: str

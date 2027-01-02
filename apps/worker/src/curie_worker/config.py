@@ -279,9 +279,10 @@ class WorkerConfig(BaseSettings):
         allow_inf_nan=False,
         validation_alias=AliasChoices("DEFAULT_MAX_USD_PER_DAY", "CURIE_DEFAULT_MAX_USD_PER_RUN"),
     )
+    # Zero or less is no limit, as the runner reads it. No lower bound here: an
+    # install that set one must still start.
     default_max_output_tokens_per_run: int = Field(
         default=100000,
-        gt=0,
         validation_alias=AliasChoices(
             "DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN", "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN"
         ),

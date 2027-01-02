@@ -3,7 +3,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
 import { createElement } from "react";
-import { useAgentVersions, useVersionFiles } from "./hooks";
+import { useAgentVersions, useAllDeployments, useVersionFiles } from "./hooks";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -96,5 +96,22 @@ describe("background refresh vs initial loading", () => {
     resolveSecondVersions(jsonResponse(200, [initialVersion]));
     await waitFor(() => expect(result.current.refreshing).toBe(false));
     expect(result.current.loading).toBe(false);
+  });
+
+  it("reads every deployment again after a deploy, so the Co-workers list is current", async () => {
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      reads.push(input);
+      return Promise.resolve(jsonResponse(200, []));
+    }));
+    const { result } = renderHook(
+      () => ({ versions: useAgentVersions("a1"), all: useAllDeployments(true) }),
+      { wrapper: wrapper() },
+    );
+    await waitFor(() => expect(result.current.versions.loading || result.current.all.loading).toBe(false));
+    const all = reads.filter((url) => /\/deployments/.test(url) && !/a1/.test(url)).length;
+    expect(all).toBe(1);
+    act(() => result.current.versions.reload());
+    await waitFor(() => expect(reads.filter((url) => /\/deployments/.test(url) && !/a1/.test(url)).length).toBe(2));
   });
 });

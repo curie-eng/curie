@@ -319,7 +319,7 @@ class GitLabTracker:
             pending.extend(await self._label_notices(ref, labels, window, known, considered))
             pending.extend(
                 await self._mention_notices(
-                    ref, notes, window, known, considered, answering=str(iid) in answers
+                    ref, notes, labels, window, known, considered, answering=str(iid) in answers
                 )
             )
         pending.sort(key=lambda item: (item.at, item.event_id))
@@ -467,10 +467,25 @@ class GitLabTracker:
             notices.append(_Pending(ref, actor, event.token, disposition, event.at))
         return notices
 
+    def _carried(self, labels: list[_Event], at: datetime) -> bool:
+        """Whether the issue carried the label at ``at``, from its label events.
+        Before the first of them, it did unless that one adds the label."""
+
+        touching = sorted(
+            (event.at, event.payload["id"], event.payload.get("action") == "add")
+            for event in labels
+            if _label_name(event.payload) == self.label
+        )
+        earlier = [adds for when, _id, adds in touching if when <= at]
+        if earlier:
+            return earlier[-1]
+        return not touching or not touching[0][2]
+
     async def _mention_notices(
         self,
         ref: TrackerIssueRef,
         notes: list[_Event],
+        labels: list[_Event],
         window: datetime,
         known: frozenset[str],
         considered: dict[str, datetime],
@@ -479,7 +494,9 @@ class GitLabTracker:
     ) -> list[_Pending]:
         """Mentions, or on an ``answering`` issue every note by a person as an
         answer (#5789 decision 2): one note is one notice, never both. System
-        notes were dropped when the notes were listed."""
+        notes were dropped when the notes were listed. A mention made while the
+        issue did not carry the label is dropped: the run reads it with the
+        ticket, and a page read again must not turn it into a revision."""
 
         disposition = Disposition.ANSWER if answering else Disposition.MENTION
         notices = []
@@ -488,6 +505,10 @@ class GitLabTracker:
             if note.at < window or not isinstance(body, str):
                 continue
             if not answering and not self._mention.search(body):
+                continue
+            # Not remembered: the label events were read before the notes, so a label
+            # added in between is missing. The next poll judges the note again.
+            if not (answering or note.token in known or self._carried(labels, note.at)):
                 continue
             considered[note.token] = note.at
             if note.token in known:

@@ -27,7 +27,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from curie_connector_auth import PinnedKeys, Verifier
 from curie_connector_auth._wire import b64decode, b64encode, public_jwk
-from curie_connector_proxy import caller, hosting, server
+from curie_connector_proxy import caller, hosting, proof, server
+from curie_test_support.split_answer import split_answer
 from curie_worker import caller_token, connector_grant
 from nacl.signing import SigningKey
 
@@ -1054,3 +1055,48 @@ def test_proxy_config_refuses_unenforceable_approval_tools(tmp_path: Path) -> No
     for bad in ('"read_item"', '["read_item","read_item"]', '[""]', "nope"):
         with pytest.raises(ValueError, match="JSON list"):
             server.ProxyConfig.from_env({**base, **proof_env, server.PROOF_APPROVAL_TOOLS_ENV: bad})
+
+
+def _direct_config(api: TestServer) -> proof.ProofProxyConfig:
+    return proof.ProofProxyConfig(
+        issuer=_ISSUER,
+        audience=_AUDIENCE,
+        exchange_url=str(api.make_url("/v1/connector-proofs/exchange")),
+        ca_pem="",
+        signer=Ed25519PrivateKey.generate(),
+        proxy_kid="test-kid",
+        tenant_id="test-tenant",
+        connector_id="test-connector",
+        exchange_audience="test-exchange",
+    )
+
+
+@pytest.mark.parametrize("call", ["exchange", "redemption"])
+@pytest.mark.parametrize("padding", [0, 64 * 1024])
+def test_a_proof_answer_in_two_parts_is_read_whole_up_to_the_limit(
+    monkeypatch: pytest.MonkeyPatch, call: str, padding: int
+) -> None:
+    """One read of the body returns what has arrived so far, which can be half a token."""
+
+    field = "workload_token" if call == "exchange" else "approval_token"
+    body = json.dumps({field: "aaaa.bbbb.cccc"}).encode() + b" " * padding
+
+    async def run() -> str:
+        app = web.Application()
+        app.router.add_post("/v1/connector-proofs/{call}", split_answer(monkeypatch, body))
+        async with TestServer(app) as api, aiohttp.ClientSession() as session:
+            config = _direct_config(api)
+            if call == "exchange":
+                return await proof.obtain_workload_proof(
+                    session, config, caller_token="test-caller", now=1
+                )
+            return await proof.redeem_approval_proof(
+                session, config, grant="test-grant", args_sha256="0" * 64, now=1
+            )
+
+    if padding:
+        with pytest.raises(proof.ProofExchangeError) as refused:
+            asyncio.run(run())
+        assert (refused.value.status, refused.value.code) == (503, "authority_unavailable")
+    else:
+        assert asyncio.run(run()) == "aaaa.bbbb.cccc"

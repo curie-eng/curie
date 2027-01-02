@@ -6,11 +6,11 @@ an estimate priced from a public model price list when one matches. A model
 with no price keeps its tokens and no estimate, so the cost is never a guess.
 
 The runner also posts ``open:<id>`` before a turn and ``closed:<id>`` once that
-turn's usage is accepted, both with no models. An open turn is a marker row that
-closing deletes. A close that finds no row leaves its own, in case the open is
-still on its way. So a marker left on a finished request is a turn whose usage
-never arrived: the runner died or could not reach the API. A runner from before
-the markers leaves none, and its requests read as before.
+turn's usage is accepted, both with no models. Each is a marker row. Closing
+deletes the open one and leaves its own, because the open, or a repeat of it, can
+still be on its way. So an open marker with no close on a finished request is a
+turn whose usage never arrived: the runner died or could not reach the API. A
+runner from before the markers leaves none, and its requests read as before.
 
 The operator route sums every request of a WorkItem, including retries and
 CI-fix rounds. A terminal status comment sums only its own execution request,
@@ -282,18 +282,14 @@ async def record_usage(
     if found is None:
         return False
     if not body.models and body.turn_id.startswith(CLOSED_TURN):
-        opened = await session.execute(
-            delete(ExecutionRequestModelUsage)
-            .where(
+        # The close stays below even so: a repeated open can still arrive after it.
+        await session.execute(
+            delete(ExecutionRequestModelUsage).where(
                 ExecutionRequestModelUsage.execution_request_id == request_id,
                 ExecutionRequestModelUsage.turn_id
                 == OPEN_TURN + body.turn_id.removeprefix(CLOSED_TURN),
             )
-            .returning(ExecutionRequestModelUsage.id)
         )
-        if opened.first() is not None:
-            await session.commit()
-            return True
     rows: list[dict[str, Any]] = []
     if not body.models and body.turn_id.startswith((OPEN_TURN, CLOSED_TURN)):
         rows.append(

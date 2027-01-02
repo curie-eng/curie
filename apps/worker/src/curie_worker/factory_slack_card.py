@@ -617,6 +617,37 @@ def help_over_text(state: str, pull_url: str) -> str:
     return marked(marks.NOTHING_TO_DO, _HELP_OVER_TEXT[state])
 
 
+# The latest status of a run, which the first message of its thread ends with.
+ROOT_WORKING: Final = "working"
+ROOT_NEEDS_HELP: Final = "needs_help"
+ROOT_QUESTION: Final = "question"
+ROOT_READY: Final = "ready"
+ROOT_MERGED: Final = "merged"
+ROOT_CLOSED: Final = "closed"
+ROOT_CANCELED: Final = "canceled"
+_SEE_THREAD: Final = "Please see this thread for details."
+_ROOT_STATUS_TEXT: Final[dict[str, str]] = {
+    ROOT_WORKING: f"{marks.WORKING} In progress",
+    ROOT_NEEDS_HELP: f"{marks.ACT} Needs help\n{_SEE_THREAD}",
+    ROOT_QUESTION: f"{marks.QUESTION} Waiting for an answer\n{_SEE_THREAD}",
+    ROOT_READY: f"{marks.DONE} Ready for review",
+    ROOT_MERGED: f"{marks.NOTHING_TO_DO} Merged",
+    ROOT_CLOSED: f"{marks.NOTHING_TO_DO} Closed without merging",
+    ROOT_CANCELED: f"{marks.CANCELED} Canceled",
+}
+
+
+def with_latest_status(root: str, status: str | None) -> str:
+    """The first message of a thread, ending with the run's latest status.
+
+    ``status`` is None for a message an earlier release posted, which has no such line.
+    """
+
+    if status is None:
+        return root
+    return f"{root}\nLatest Status: {_ROOT_STATUS_TEXT[status]}"
+
+
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
     """Phase report rows as the card reads them."""
 
@@ -713,6 +744,13 @@ __all__ = [
     "HELP_OVER_MERGED",
     "HELP_OVER_WORKING",
     "PUBLIC_STARTING_TEXT",
+    "ROOT_CANCELED",
+    "ROOT_CLOSED",
+    "ROOT_MERGED",
+    "ROOT_NEEDS_HELP",
+    "ROOT_QUESTION",
+    "ROOT_READY",
+    "ROOT_WORKING",
     "CardRender",
     "CardReport",
     "CardRequest",
@@ -731,5 +769,6 @@ __all__ = [
     "render_card",
     "render_public_card",
     "starting_text",
+    "with_latest_status",
     "with_questions",
 ]

@@ -1,4 +1,4 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { errorText, observabilityErrorText } from "../lib/errors";
 import {
   listTraces,
@@ -165,6 +165,7 @@ export function pickActiveVersion(versions: VersionOut[], deployments: Deploymen
 
 export function useAgentVersions(agentId: string | null): AgentVersionsData {
   const gate = !!agentId;
+  const queryClient = useQueryClient();
   // Keep the two-call Promise.all semantics in a single query so both lists
   // resolve together; reload() maps to refetch(), which re-runs the pair while
   // the previously fetched lists stay visible (`refreshing` flips true without
@@ -190,6 +191,8 @@ export function useAgentVersions(agentId: string | null): AgentVersionsData {
     error: query.error ? errorText(query.error) : null,
     reload: () => {
       void query.refetch();
+      // The Co-workers list shows who is deployed in an environment from its own read.
+      void queryClient.invalidateQueries({ queryKey: ["allDeployments"] });
     },
   };
 }

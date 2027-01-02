@@ -29,6 +29,7 @@ import {
 } from "../../api/client";
 import { nextVersionLabel } from "../../api/bundle";
 import { formatBundleFileText } from "./bundleFileText";
+import { TrackerSourceOptions, isTrackerSource } from "./trackerSources";
 
 function isSkillFile(path: string): boolean {
   return path.endsWith("/SKILL.md") || path === "SKILL.md";
@@ -102,8 +103,6 @@ type SkillDraft = {
 
 // How the last deploy ended, shown only with the draft it belongs to.
 type DeployOutcome = { draftKey: string; label?: string; error?: string; issues?: BundleIssue[] };
-
-const TEAM_SCOPE_BINDING_KINDS = new Set(["github", "gitlab", "jira"]);
 
 // The wired agent-detail surface (FX2 headline). Opens from the Agents list:
 // loads the agent's active version, shows its bundle's skills, lets you edit each
@@ -295,7 +294,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
     const endpoint = newSurfaceEndpoint.trim();
     const adapter = newSurfaceAdapter.trim();
     const needsRoute = kind !== "slack";
-    if ((variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(kind)) || (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(kind))) return;
+    if ((variant === "communication" && isTrackerSource(kind)) || (variant === "routing" && !isTrackerSource(kind))) return;
     if (!agent || surfaceBusy || !kind || !address || (needsRoute && (!endpoint || !adapter))) return;
     setSurfaceBusy(true);
     setSurfaceError(null);
@@ -451,7 +450,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
     );
   }
 
-  const teamScopeKind = variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(newSurfaceKind.trim().toLowerCase());
+  const teamScopeKind = variant === "communication" && isTrackerSource(newSurfaceKind.trim().toLowerCase());
 
   return (
     <div data-testid="agent-detail">
@@ -469,11 +468,11 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
         ) : null}
         </> : null}
         <div style={{ marginLeft: variant === "full" ? "auto" : 0, display: "flex", flexDirection: "column", alignItems: variant === "full" ? "flex-end" : "flex-start", gap: 4 }}>
-          {variant === "communication" && !agent.channels.some((binding) => !TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No communication surfaces are bound to this co-worker.</span> : null}
-          {variant === "routing" && !agent.channels.some((binding) => TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No version control or tracker bindings are assigned to this co-worker.</span> : null}
+          {variant === "communication" && !agent.channels.some((binding) => !isTrackerSource(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No communication surfaces are bound to this co-worker.</span> : null}
+          {variant === "routing" && !agent.channels.some((binding) => isTrackerSource(binding.kind)) ? <span style={{ color: C.muted, fontSize: 12 }}>No version control or tracker bindings are assigned to this co-worker.</span> : null}
           {(agent.channels ?? []).map((binding, rowIndex) => {
-            if (variant === "communication" && TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) return null;
-            if (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(binding.kind)) return null;
+            if (variant === "communication" && isTrackerSource(binding.kind)) return null;
+            if (variant === "routing" && !isTrackerSource(binding.kind)) return null;
             // The row's own `selector` (rebased on every successful save) is
             // this row's source of truth once the component has mounted;
             // `binding` from the just-rendered `agent.channels` is only the
@@ -564,7 +563,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
             );
           })}
           <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 6 }}>
-            {variant === "routing" ? <select data-testid="surface-kind-new" aria-label="Source type" value={newSurfaceKind} onChange={(e) => setNewSurfaceKind(e.target.value)} style={{ background: C.input, border: "1px solid " + C.borderStrong, borderRadius: 7, padding: "5px 9px", color: C.text, fontFamily: C.mono, fontSize: 12.5 }}><option value="">Source type</option><option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="jira">Jira</option></select> : <input
+            {variant === "routing" ? <select data-testid="surface-kind-new" aria-label="Source type" value={newSurfaceKind} onChange={(e) => setNewSurfaceKind(e.target.value)} style={{ background: C.input, border: "1px solid " + C.borderStrong, borderRadius: 7, padding: "5px 9px", color: C.text, fontFamily: C.mono, fontSize: 12.5 }}><option value="">Source type</option><TrackerSourceOptions /></select> : <input
               data-testid="surface-kind-new"
               value={newSurfaceKind}
               onChange={(e) => setNewSurfaceKind(e.target.value)}
@@ -604,7 +603,7 @@ export function WiredAgentDetail({ agentIdOverride = null, variant = "full" }: {
               disabled={
                 surfaceBusy ||
                 teamScopeKind ||
-                (variant === "routing" && !TEAM_SCOPE_BINDING_KINDS.has(newSurfaceKind.trim())) ||
+                (variant === "routing" && !isTrackerSource(newSurfaceKind.trim())) ||
                 !newSurfaceKind.trim() ||
                 !newSurfaceAddress.trim() ||
                 (newSurfaceKind.trim() !== "slack" && (!newSurfaceEndpoint.trim() || !newSurfaceAdapter.trim()))

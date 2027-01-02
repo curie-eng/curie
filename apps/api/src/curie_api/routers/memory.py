@@ -216,8 +216,8 @@ async def create_memory(
         entry.value = new_value
         entry.version += 1
     await session.commit()
-    await session.refresh(entry)
-    index = len(_records_from_value(entry.value)) - 1
+    # Not read back: after the commit the row can hold another writer's change.
+    index = len(_records_from_value(new_value)) - 1
     return _to_out(index, record, entry.version)
 
 
@@ -299,7 +299,7 @@ async def put_memory_guidance(
         entry.value = value
         entry.version += 1
     await session.commit()
-    await session.refresh(entry)
+    # Not read back: after the commit the row can hold another writer's change.
     return _guidance_out(entry)
 
 

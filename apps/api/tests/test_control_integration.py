@@ -426,6 +426,34 @@ def test_a_change_of_one_limit_leaves_the_other_person_s_change(
     assert client.get(url, headers=auth_headers).json()["max_output_tokens_per_run"] == 2000
 
 
+def test_a_put_replaces_both_limits_even_when_one_equals_the_value_it_read(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """Two people read 25 and 4096. The second save wins whole, never half of each."""
+    from curie_api.crud import agents as crud_agents
+    from curie_api.models import Agent
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    agent_id = uuid.UUID(_make_agent(client, auth_headers))
+    url = f"/agents/{agent_id}/budget"
+    client.put(
+        url, json={"max_usd_per_run": 25, "max_output_tokens_per_run": 4096}, headers=auth_headers
+    )
+
+    async def both() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        async with AsyncSession(engine) as first, AsyncSession(engine) as second:
+            ours = await first.get(Agent, agent_id)
+            theirs = await second.get(Agent, agent_id)
+            assert ours is not None and theirs is not None
+            await crud_agents.update_budget(first, ours, 40, 4096)
+            await crud_agents.update_budget(second, theirs, 25, 8192)
+        await engine.dispose()
+
+    client.portal.call(both)
+    assert client.get(url, headers=auth_headers).json() == _budget(25.0, 8192)
+
+
 def test_a_budget_stored_before_infinity_was_refused_can_be_replaced(
     client: Any, auth_headers: dict[str, str], clean_db: None
 ) -> None:

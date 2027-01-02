@@ -573,3 +573,28 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
         f"👌 Decision {third.reference}: "
         "allowed once at level 4 (Autonomous). There's nothing more you need to do."
     ]
+
+
+def test_a_root_says_that_help_is_needed_while_a_decision_waits(factory_db: None) -> None:
+    thread = _thread(public=False)
+    _sql(
+        "INSERT INTO curie.factory_slack_posts "
+        "(work_item_id, post_key, kind, sequence, rank, ordinal, payload, posted_at) "
+        "VALUES (:id, 'root', 'root', 0, 0, 0, '{}'::jsonb, now())",
+        {"id": thread.work_item_id},
+    )
+    _sql(
+        "UPDATE curie.factory_slack_threads SET root_status = 'working' WHERE work_item_id = :id",
+        {"id": thread.work_item_id},
+    )
+
+    async def status(engine: AsyncEngine) -> str | None:
+        store = thread.store(engine, "decision-worker")
+        async with store.held_root(thread.work_item_id, thread.root_ts) as held:
+            return held.status if held is not None else None
+
+    assert _run(status) == "working"
+    view = _offer(thread)
+    assert _run(status) == "needs_help"
+    _answer(thread, view, "once", "status-1")
+    assert _run(status) == "working"

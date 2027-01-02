@@ -147,6 +147,7 @@ mod json_emit_contract;
 mod kube_context_policy;
 mod kube_spawn_inventory;
 mod lease_expiry_cluster_proof;
+mod local_bundle_store;
 mod local_connectedness_probe;
 mod local_connector_release;
 mod local_resources;

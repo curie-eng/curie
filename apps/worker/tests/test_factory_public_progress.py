@@ -20,6 +20,7 @@ from apps.api.tests.test_factory_slack_runtime import (
     REPO,
     REPO_ID,
     WORKER_TOKEN,
+    WORKING,
     Stack,
     _rows,
     _switched_progress_pass,
@@ -72,7 +73,7 @@ def test_tracker_public_run_isolated_from_legacy_senders(
     root = roots[0]
     root_ts = root.response["ts"]
     assert root.text == (
-        f"🏭 Factory run: {REPO} issue ticket #8012\nhttps://github.com/{REPO}/issues/8012"
+        f"🏭 Factory run: {REPO} issue ticket #8012\nhttps://github.com/{REPO}/issues/8012{WORKING}"
     )
     assert str(item) not in root.text
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
@@ -135,7 +136,7 @@ def test_public_root_issue_link_names_issue_and_url(
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}{WORKING}"
     assert "installation.example" not in root.text
     assert str(item) not in root.text
     assert stack.github.repository_reads == []
@@ -159,7 +160,7 @@ def test_public_root_issue_link_for_private_repository(stack: Stack) -> None:
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}{WORKING}"
     assert str(item) not in root.text
     assert marker not in root.haystack
     assert stack.github.repository_reads == []
@@ -179,7 +180,7 @@ def test_public_root_issue_link_survives_failed_github_read(stack: Stack) -> Non
     assert len(roots) == 1
     root = roots[0]
     url = f"https://github.com/{REPO}/issues/{number}"
-    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}"
+    assert root.text == f"🏭 Factory run: {REPO} issue ticket #{number}\n{url}{WORKING}"
     assert str(item) not in root.text
     assert stack.github.repository_reads == []
     assert root.params["client_msg_id"] == delivery_id_for(item, "public/root")
@@ -213,7 +214,7 @@ def test_public_root_issue_link_omitted_on_tracker_identity_mismatch(
     _, item = stack.admit(number, tracker=tracker)
     assert stack.client.portal.call(run)
     root = stack.slack.roots(stack.factory_token)[0]
-    assert root.text == "🏭 Factory run"
+    assert root.text == f"🏭 Factory run{WORKING}"
     assert REPO not in root.haystack
     assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
     assert str(item) not in root.text
@@ -246,7 +247,7 @@ def test_public_root_issue_link_omitted_for_invalid_repository_identity(
     _, item = stack.admit(number, tracker=tracker, repository=repository)
     assert stack.client.portal.call(run)
     root = stack.slack.roots(stack.factory_token)[0]
-    assert root.text == "🏭 Factory run"
+    assert root.text == f"🏭 Factory run{WORKING}"
     assert REPO not in root.haystack
     assert f"https://github.com/{REPO}/issues/{number}" not in root.haystack
     assert str(item) not in root.text

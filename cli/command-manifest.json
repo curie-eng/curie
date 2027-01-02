@@ -11756,7 +11756,7 @@
             },
             {
               "global": false,
-              "help": "Local cluster provider to create when no kube context is targeted. Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and valid /proc/mounts), k3d if installed, and kind otherwise",
+              "help": "Local cluster provider to create when no kube context is targeted. Defaults to k3s on compatible Linux hosts (systemd, root/sudo, and valid /proc/mounts), k3d if installed, and kind otherwise. Refused with --context, and when the current context is another cluster, because the install goes there and no cluster is created",
               "id": "cluster_provider",
               "long": "cluster-provider",
               "positional": false,

@@ -61,20 +61,36 @@ Tests in this module:
     1000:1000 and mode 0600, exports all four TLS trust env vars, pins the
     CA labels on the container, and round-trips ``ca_bundle_ref`` in
     ``observe()``.
+
+11. ``test_container_a_killed_worker_never_started_is_replaced`` —
+    Verifies that a container left between ``create`` and ``start`` counts as
+    absent and that the next ``apply`` runs it with a fresh credential.
+    ``test_container_started_after_it_was_inspected_is_adopted`` and
+    ``test_late_start_leaves_the_container_of_the_next_worker_alone`` cover two
+    workers that meet between ``create`` and ``start``.
+
+12. ``test_docker_that_does_not_answer_ends_in_an_error`` and
+    ``test_start_that_timed_out_but_landed_is_adopted`` —
+    Verify that a hung daemon ends each call with ``PublicationDockerTimeout``
+    and that a container whose start lost its answer is kept.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import tarfile
+import time
 import uuid
 from collections.abc import Sequence
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import pytest
+from curie_worker import publication_docker
 from curie_worker.publication_docker import (
     LABEL_CA_BUNDLE_REF,
     LABEL_CA_BUNDLE_SHA256,
@@ -151,6 +167,11 @@ class FakeDocker:
         self.logs: dict[str, tuple[bytes, bytes]] = {}
         self.fail_start: bool = False
         self.conflict_on_create: bool = False
+        self.created = 0
+
+    def _name(self, ref: str) -> str:
+        """The name of the container with this name or ID, as Docker resolves it."""
+        return next((name for name, row in self.containers.items() if row["Id"] == ref), ref)
 
     def __call__(
         self, args: Sequence[str], stdin_bytes: bytes | None = None
@@ -241,15 +262,17 @@ class FakeDocker:
                     b"",
                     f'Conflict. The container name "/{name}" is already in use.\n'.encode(),
                 )
+            self.created += 1
+            container_id = f"cid-{name}" if self.created == 1 else f"cid-{name}-{self.created}"
             self.containers[name] = {
-                "Id": f"cid-{name}",
+                "Id": container_id,
                 "Name": f"/{name}",
                 "Config": {"Image": image, "Labels": labels, "Env": env},
                 "State": {"Status": "created", "Running": False, "ExitCode": 0},
             }
-            return subprocess.CompletedProcess(cmd, 0, f"cid-{name}\n".encode(), b"")
+            return subprocess.CompletedProcess(cmd, 0, f"{container_id}\n".encode(), b"")
         if sub == "start":
-            name = cmd[1]
+            name = self._name(cmd[1])
             if self.fail_start:
                 return subprocess.CompletedProcess(cmd, 1, b"", b"start boom\n")
             if name not in self.containers:
@@ -263,10 +286,14 @@ class FakeDocker:
             out, err = self.logs.get(name, (b"", b""))
             return subprocess.CompletedProcess(cmd, 0, out, err)
         if sub == "rm":
-            name = cmd[-1]
+            name = self._name(cmd[-1])
             if name not in self.containers:
                 return subprocess.CompletedProcess(
                     cmd, 1, b"", f"No such container: {name}".encode()
+                )
+            if "-f" not in cmd and self.containers[name]["State"]["Running"]:
+                return subprocess.CompletedProcess(
+                    cmd, 1, b"", f"cannot remove container {name}: container is running".encode()
                 )
             del self.containers[name]
             return subprocess.CompletedProcess(cmd, 0, f"{name}\n".encode(), b"")
@@ -381,6 +408,165 @@ def test_apply_cleans_up_on_start_failure_and_adopts_on_create_conflict() -> Non
     cluster_race = DockerPublicationCluster(_settings(), docker=docker_race)
     cluster_race.apply(resources)
     assert resources.container_name in docker_race.containers
+
+
+class _WorkerKilled(BaseException):
+    """The worker process is gone, so its cleanup code reaches Docker no more."""
+
+
+class _KilledAfter:
+    """A Docker client whose worker is killed once ``command`` has succeeded."""
+
+    def __init__(self, docker: FakeDocker, command: str) -> None:
+        self._docker = docker
+        self._command = command
+        self._killed = False
+
+    def __call__(
+        self, args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if self._killed:
+            raise _WorkerKilled
+        result = self._docker(args, stdin_bytes)
+        self._killed = args[0] == self._command
+        return result
+
+
+def test_container_a_killed_worker_never_started_is_replaced() -> None:
+    """A container left between create and start runs under the next worker's credential."""
+    docker = FakeDocker()
+    first = DockerPublicationCluster(_settings(), docker=_KilledAfter(docker, "create"))
+    resources = first.build_resources(_payload(), credential=FAKE_CRED)
+    with pytest.raises(_WorkerKilled):
+        first.apply(resources)
+    name = resources.container_name
+    assert docker.containers[name]["State"]["Status"] == "created"
+
+    # Nothing ran, so nothing is in flight and the reconciler applies again.
+    restarted = DockerPublicationCluster(_settings(), docker=docker)
+    assert restarted.observe(name).exists is False
+    fresh_credential = "Basic ZnJlc2g6c2VjcmV0"
+    restarted.apply(restarted.build_resources(_payload(), credential=fresh_credential))
+
+    assert docker.containers[name]["State"]["Status"] == "running"
+    assert docker.volumes[resources.cred_volume]["credential"][0].decode() == fresh_credential
+    assert restarted.observe(name).exists is True
+
+
+def test_container_started_after_it_was_inspected_is_adopted() -> None:
+    """A slow worker starts its container just before the next worker would replace it."""
+    docker = FakeDocker()
+    slow = DockerPublicationCluster(_settings(), docker=_KilledAfter(docker, "create"))
+    resources = slow.build_resources(_payload(), credential=FAKE_CRED)
+    with pytest.raises(_WorkerKilled):
+        slow.apply(resources)
+    name = resources.container_name
+    container_id = docker.containers[name]["Id"]
+
+    def started_after_inspect(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = docker(args, stdin_bytes)
+        if args[0] == "inspect":
+            docker(["start", container_id])
+        return result
+
+    DockerPublicationCluster(_settings(), docker=started_after_inspect).apply(resources)
+
+    assert docker.created == 1
+    assert docker.containers[name]["Id"] == container_id
+    assert docker.containers[name]["State"]["Status"] == "running"
+    assert docker.volumes[resources.cred_volume]["credential"][0].decode() == FAKE_CRED
+    assert docker.volumes[resources.pub_volume]
+    observed = DockerPublicationCluster(_settings(), docker=docker).observe(name)
+    assert (observed.exists, observed.phase) == (True, "running")
+
+
+@pytest.mark.parametrize("next_worker_reached", ["start", "run"])
+def test_late_start_leaves_the_container_of_the_next_worker_alone(
+    next_worker_reached: str,
+) -> None:
+    """A worker whose container was replaced touches neither the new one nor its volumes."""
+    docker = FakeDocker()
+    fresh_credential = "Basic ZnJlc2g6c2VjcmV0"
+    after_next: list[Any] = []
+
+    def replaced_before_start(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        if args[0] == "start":
+            following = DockerPublicationCluster(
+                _settings(), docker=_KilledAfter(docker, next_worker_reached)
+            )
+            fresh = following.build_resources(_payload(), credential=fresh_credential)
+            try:
+                following.apply(fresh)
+            except _WorkerKilled:
+                pass
+            after_next.append((deepcopy(docker.containers), deepcopy(docker.volumes)))
+        return docker(args, stdin_bytes)
+
+    late = DockerPublicationCluster(_settings(), docker=replaced_before_start)
+    resources = late.build_resources(_payload(), credential=FAKE_CRED)
+    late.apply(resources)
+
+    assert after_next == [(docker.containers, docker.volumes)]
+    assert docker.volumes[resources.pub_volume]
+    if next_worker_reached == "start":
+        container = docker.containers[resources.container_name]
+        assert container["Id"].endswith("-2")
+        assert container["State"]["Status"] == "running"
+
+
+def test_docker_that_does_not_answer_ends_in_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A hung daemon costs one bounded call, and the error repeats no argument."""
+    hung = tmp_path / "docker"
+    hung.write_text("#!/bin/sh\nexec sleep 5\n")
+    hung.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(publication_docker, "_DOCKER_TIMEOUT_S", 0.2, raising=False)
+    monkeypatch.setattr(publication_docker, "_DOCKER_IMAGE_TIMEOUT_S", 0.2, raising=False)
+    cluster = DockerPublicationCluster(_settings())
+    resources = cluster.build_resources(_payload(), credential=FAKE_CRED)
+
+    started = time.monotonic()
+    for call in (
+        lambda: cluster.observe(resources.container_name),
+        lambda: cluster.apply(resources),
+        lambda: cluster.cleanup_credentials(resources.names),
+        lambda: cluster.cleanup_terminal(resources.names),
+        lambda: publication_docker._default_docker(["create", "-e", "COMMIT_TITLE=private"]),
+    ):
+        with pytest.raises(RuntimeError, match="did not answer") as error:
+            call()
+        assert not isinstance(error.value, PublicationResourceError)
+        assert "private" not in str(error.value)
+    assert time.monotonic() - started < 5
+
+
+def test_start_that_timed_out_but_landed_is_adopted() -> None:
+    """A start with a lost answer keeps its container, which may already be pushing."""
+    docker = FakeDocker()
+
+    def lost_start(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = docker(args, stdin_bytes)
+        if args[0] == "start":
+            raise publication_docker.PublicationDockerTimeout("docker start did not answer")
+        return result
+
+    cluster = DockerPublicationCluster(_settings(), docker=lost_start)
+    resources = cluster.build_resources(_payload(), credential=FAKE_CRED)
+    with pytest.raises(publication_docker.PublicationDockerTimeout):
+        cluster.apply(resources)
+
+    observed = cluster.observe(resources.container_name)
+    assert (observed.exists, observed.phase) == (True, "running")
+    cluster.validate_existing(resources)
+    assert set(docker.volumes) == {resources.pub_volume, resources.cred_volume}
 
 
 def test_validate_existing_detects_script_label_and_full_env_mismatches() -> None:

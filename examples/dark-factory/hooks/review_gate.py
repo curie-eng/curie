@@ -227,8 +227,10 @@ One script handles every hook event the bundle registers:
 
 ``PostToolUse`` / ``PostToolUseFailure`` on ``Agent``/``Task``
     Reads the reviewer's ``REVIEWER:`` and ``VERDICT:`` lines from its reply,
-    never from the echoed prompt. A call that errored, or a reply without
-    them, did not complete: it writes ``curie_gate: review_incomplete``,
+    never from the echoed prompt or from text that the reply quotes in a code
+    block. ``CHANGES`` wins over an ``APPROVE`` in the same reply. A call that
+    errored, or a reply without them, did not complete: it writes
+    ``curie_gate: review_incomplete``,
     grants nothing, counts nothing and does not stop the run, so the review
     may be retried. On a stopped run nothing is recorded, and so is a plan
     review result after planning completed.
@@ -286,8 +288,10 @@ One script handles every hook event the bundle registers:
     decision is not atomic with the later publication snapshot. A write after
     the hook allows publish can still reach that snapshot.
     After those checks, the body must contain one valid ``## Decisions``
-    section. A malformed or missing section refuses publication without
-    stopping the run or changing its review approval or round counters.
+    section, and it must leave room below the 65536 character limit for the
+    lines that the platform adds (``BODY_LIMIT``). Otherwise publication is
+    refused without stopping the run or changing its review approval or round
+    counters.
     The runner allows a call whose hook times out or exits with anything but
     0 or 2, so the publish decision exits 2 (deny) on its own exception, on
     hook input that is not UTF-8 JSON, and when it has not finished within
@@ -710,13 +714,16 @@ UNAPPROVED_DRAFT_LINE = (
 )
 # The line that ends the notice; every finding line in it starts with ">".
 DRAFT_NOTICE_END = "---"
-# publish_changes refuses a longer body.
-BODY_LIMIT = 65_536
+# A published body holds at most 65536 characters. The rest is room for the lines
+# that the platform adds after this gate, such as the closing reference.
+BODY_LIMIT = 65_536 - 4_096
 NO_FINDINGS = "No reviewer findings were recorded; state the reason above as the finding."
 
 # A full commit id, sha1 or sha256: the only form a base commit takes.
 _COMMIT = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
-_VERDICT = re.compile(r"^\s*VERDICT:\s*(APPROVE|CHANGES)\b", re.MULTILINE)
+_APPROVE = re.compile(r"^\s*VERDICT:\s*APPROVE\b", re.MULTILINE)
+# Also in bold: a refusal beside an approval has to be seen.
+_CHANGES = re.compile(r"^\s*(?:\*\*)?VERDICT:[\s*]*CHANGES\b", re.MULTILINE)
 _CI_ROUND = re.compile(r"^Curie wait_ci round ([23]) of 3: ")
 # The runner's platform sender frame (curie_runner.sender_frame): five header
 # lines, then the user message.
@@ -730,7 +737,12 @@ _ADDS_TEST = re.compile(
 _DRAFT_LINE = re.compile(r"^[-\s*]*DRAFT:[\s*]*(.*?)[\s*.]*$", re.IGNORECASE)
 # A plain yes, or a yes with its reason after a dash, as a no carries one.
 _DRAFT_YES = re.compile(r"yes(?:\s+[-\u2013\u2014]+\s.*)?")
-_FENCE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+# A code fence, also right after one or more list markers. Text with another backtick
+# after the run is a code span.
+_FENCE = re.compile(r"^(\s*(?:(?:[-+*]|\d{1,9}[.)])\s+)*)(`{3,}(?=[^`]*$)|~{3,})(.*)$")
+# How far a line of a reply can be trusted to be the reviewer's own words: fully,
+# never (quoted text), or only when it speaks against the change.
+_OWN, _QUOTED, _DOUBTFUL = "own", "quoted", "doubtful"
 # A code span, which stays as it is, or a character that Markdown would act on.
 _LIVE_TEXT = re.compile(r"(?<!\\)`[^`]*`|@(?=\w)|<")
 # A word that closes the issue named after it once the pull request merges.
@@ -1325,45 +1337,143 @@ def _reply_text(response: Any) -> str:
     prompt is the implementing agent's text, not the reviewer's, so a
     ``VERDICT:`` or ``VERIFICATION:`` line in it must never be read as the
     reviewer's. From a dict response, read ``content`` alone: a dict without
-    it yields no reply, so the gate stops rather than read its other fields.
+    it yields no reply, so the gate stops rather than read its other fields. Of a
+    text block only ``text`` is the reply, not its ``type``.
     """
-    if isinstance(response, dict):
-        return _text(response.get("content"))
-    return _text(response)
+    content = response.get("content") if isinstance(response, dict) else response
+    if isinstance(content, list):
+        content = [
+            block["text"]
+            if isinstance(block, dict) and isinstance(block.get("text"), str)
+            else block
+            for block in content
+        ]
+    return _text(content)
 
 
 def parse_verdict(kind: str, response: Any) -> str | None:
     """``APPROVE`` or ``CHANGES`` from a real reviewer reply, else ``None``.
 
-    The verdict is the first ``VERDICT:`` line after the ``REVIEWER:`` header,
-    in the reviewer's reply only, so a verdict in the echoed prompt or in
-    text ahead of the header is never taken for the reviewer's own.
+    Only the reviewer's own lines after the ``REVIEWER:`` header count, never the
+    echoed prompt, text ahead of the header or quoted text. ``CHANGES`` wins when
+    the reply holds both verdicts.
     """
-    match = _verdict_match(kind, _reply_text(response))
-    return match.group(1) if match else None
+    review = _review(kind, _reply_text(response))
+    return None if review is None else review[0]
 
 
-def _verdict_match(kind: str, text: str) -> re.Match[str] | None:
-    """The first ``VERDICT:`` line after the reviewer's ``REVIEWER:`` header."""
+def _indent(text: str) -> int:
+    """The width of the white space that ``text`` starts with."""
+    wide = text.expandtabs(4)
+    return len(wide) - len(wide.lstrip())
+
+
+def _marked_lines(text: str, margin: int = 0) -> list[tuple[str, str]]:
+    """Each line with its end, and how far it is the reviewer's own words.
+
+    A code fence and everything in it is quoted. A line is doubtful when it is
+    in a fence that never closes, when it is in a fence but left of it, and when
+    it is indented like a code block (four columns right of ``margin``).
+    """
+    marked: list[tuple[str, str]] = []
+    fence = ""
+    column = floor = start = 0
+    for line in text.splitlines(keepends=True):
+        mark = _FENCE.match(line.rstrip())
+        indent = _indent(line)
+        if fence:
+            left_of_it = bool(line.strip()) and indent < column
+            marked.append((line, _DOUBTFUL if left_of_it else _QUOTED))
+            if left_of_it and floor:
+                # Text left of a list item ends the item, so what follows is unclear.
+                floor = column + 4
+            if (
+                mark
+                and not mark.group(1).strip()
+                and mark.group(2).startswith(fence)
+                and not mark.group(3).strip()
+                and floor <= indent < column + 4
+            ):
+                fence = ""
+        elif mark:
+            fence, start = mark.group(2), len(marked)
+            column = len(mark.group(1).expandtabs(4))
+            # Only a line inside the list item can close a fence that the item opened.
+            floor = column if mark.group(1).strip() else 0
+            marked.append((line, _QUOTED))
+        else:
+            code = bool(line.strip()) and indent >= margin + 4
+            marked.append((line, _DOUBTFUL if code else _OWN))
+    if fence:
+        marked[start:] = [(line, _DOUBTFUL) for line, _ in marked[start:]]
+    return marked
+
+
+def _only(marked: list[tuple[str, str]], *marks: str) -> str:
+    """The lines with one of ``marks``; the others are blotted out, so offsets stay."""
+    return "".join(
+        line if mark in marks else re.sub(r"[^\r\n]", ">", line) for line, mark in marked
+    )
+
+
+def _doubted(marked: list[tuple[str, str]], mark: str) -> list[tuple[str, str]]:
+    """``marked`` with every line of ``mark`` made doubtful."""
+    return [(line, _DOUBTFUL if found == mark else found) for line, found in marked]
+
+
+def _one_code_block(text: str) -> bool:
+    """Whether the first line opens a code fence that only the last line closes."""
+    lines = text.splitlines(keepends=True)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    if not lines or not _FENCE.match(lines[0].rstrip()):
+        return False
+    # Without the last line the fence is open to the end; with it, it is closed.
+    still_open = all(mark == _DOUBTFUL for _, mark in _marked_lines("".join(lines[:-1])))
+    return still_open and _marked_lines("".join(lines))[0][1] == _QUOTED
+
+
+def _review(
+    kind: str, text: str
+) -> tuple[str, list[tuple[str, str]], list[tuple[str, str]]] | None:
+    """The reviewer's verdict with the marked text before and after it, or ``None`` without one.
+
+    An approval counts only in the reviewer's own words; a doubtful line can still
+    ask for changes. A reply whose only ``REVIEWER:`` header is itself quoted is the
+    reviewer's own only when the whole reply is one code block. Any other such reply
+    may just repeat an older review, so every line of it is doubtful.
+    """
     name = kind.split(":", 1)[1]
-    header = re.search(rf"^\s*REVIEWER:\s*{re.escape(name)}\s*$", text, re.MULTILINE)
-    return None if header is None else _VERDICT.search(text, header.end())
-
-
-def _with_fences(text: str) -> list[tuple[str, bool]]:
-    """Each line, and whether it is a code fence or inside one: quoted text."""
-    lines: list[tuple[str, bool]] = []
-    opened = ""
-    for line in text.splitlines():
-        mark = _FENCE.match(line)
-        if opened:
-            lines.append((line, True))
-            if mark and mark.group(1).startswith(opened) and not mark.group(2).strip():
-                opened = ""
-            continue
-        opened = mark.group(1) if mark else ""
-        lines.append((line, bool(opened)))
-    return lines
+    pattern = re.compile(rf"^\s*REVIEWER:\s*{re.escape(name)}\s*$", re.MULTILINE)
+    own_header = pattern.search(_only(_marked_lines(text), _OWN))
+    header = own_header or pattern.search(text)
+    if header is None:
+        return None
+    margin = _indent(header.group().rstrip().splitlines()[-1])
+    marked = _marked_lines(text[header.end() :], margin)
+    if own_header is None:
+        marked = _doubted(marked, _QUOTED)
+        if not _one_code_block(text):
+            marked = _doubted(marked, _OWN)
+    approve = _APPROVE.search(_only(marked, _OWN))
+    changes = _CHANGES.search(_only(marked, _OWN, _DOUBTFUL))
+    verdicts = [match.end() for match in (approve, changes) if match]
+    if not verdicts:
+        return None
+    if approve is None and not _CHANGES.search(_only(marked, _OWN)):
+        marked = _doubted(marked, _OWN)
+    left = min(verdicts)
+    before: list[tuple[str, str]] = []
+    after: list[tuple[str, str]] = []
+    for line, mark in marked:
+        if left < len(line):
+            after.append((line[left:].rstrip("\r\n"), mark))
+        else:
+            before.append((line.rstrip("\r\n"), mark))
+        left = max(0, left - len(line))
+    return ("CHANGES" if changes else "APPROVE"), before, after
 
 
 def findings_of(kind: str, response: Any) -> str:
@@ -1371,15 +1481,14 @@ def findings_of(kind: str, response: Any) -> str:
 
     Cut to ``FINDINGS_LIMIT`` characters. Kept for stop texts, never logged.
     """
-    text = _reply_text(response)
-    match = _verdict_match(kind, text)
-    if match is None:
+    review = _review(kind, _reply_text(response))
+    if review is None:
         return ""
     kept: list[str] = []
-    for line, quoted in _with_fences(text[match.end() :]):
-        if not quoted and _VERIFICATION_HEAD.match(line):
+    for line, mark in review[2]:
+        if mark != _QUOTED and _VERIFICATION_HEAD.match(line):
             break
-        if quoted or not _DRAFT_LINE.match(line):
+        if mark == _QUOTED or not _DRAFT_LINE.match(line):
             kept.append(line)
     return _bounded("\n".join(kept).strip())
 
@@ -1389,17 +1498,22 @@ def allows_draft(response: Any) -> bool | None:
 
     Only ``yes``, alone or with a reason after a dash, allows a draft, and any other
     answer beside it wins. Reviewers put the line before or after ``VERIFICATION:``, so both
-    count. A line in a code fence or a code span is quoted text, never an answer.
+    count. A line in a code block or a code span is quoted text, never an answer. A
+    doubtful line (see ``_marked_lines``) or one ahead of the verdict never allows a
+    draft, but it can refuse one.
     """
-    text = _reply_text(response)
-    match = _verdict_match(DIFF, text)
-    if match is None:
+    review = _review(DIFF, _reply_text(response))
+    if review is None:
         return None
-    answers: list[str] = []
-    for line, quoted in _with_fences(text[match.end() :]):
-        if not quoted and (found := _DRAFT_LINE.match(line)):
-            answers.append(found.group(1).lower())
-    return all(_DRAFT_YES.fullmatch(answer) for answer in answers) if answers else None
+    _, before, after = review
+    answers: list[bool] = []
+    for line, mark in _doubted(before, _OWN) + after:
+        if mark == _QUOTED or not (found := _DRAFT_LINE.match(line)):
+            continue
+        yes = bool(_DRAFT_YES.fullmatch(found.group(1).lower()))
+        if mark == _OWN or not yes:
+            answers.append(yes)
+    return all(answers) if answers else None
 
 
 def _deny(reason: str) -> dict[str, Any]:
@@ -2439,15 +2553,17 @@ def pre_publish(state: dict[str, Any], tool_input: dict[str, Any]) -> dict[str, 
             "<reason>. (<source>) Evidence: <evidence>. Source must be plan, plan review or "
             f"diff review. Or use only: {_DECISIONS_NONE} Correct the body and publish again."
         )
+    assert isinstance(body, str)  # the Decisions check refuses anything else
+    if draft:
+        body = f"{draft_notice(state)}{body}"
+    if len(body) > BODY_LIMIT:
+        return _deny(
+            f"The body is {len(body) - BODY_LIMIT} characters too long with the text that the "
+            "gate and the platform add. Shorten it and call publish_changes again."
+        )
     if not draft:
         updated = None if body == given else {**tool_input, "body": body}
         return _allow("diff review approved", updated)
-    body = f"{draft_notice(state)}{body}"
-    if len(body) > BODY_LIMIT:
-        return _deny(
-            f"The body is {len(body) - BODY_LIMIT} characters too long with the draft notice "
-            "that the gate adds. Shorten it and call publish_changes again."
-        )
     emit_gate(state, "draft_requested")
     return _allow("opens as a draft that review did not approve", {**tool_input, "body": body})
 

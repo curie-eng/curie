@@ -104,6 +104,8 @@ enum EndpointTier {
     Core,
     Ui,
     Observability,
+    /// RustFS, which also runs when the stack keeps its bundles there.
+    Storage,
 }
 
 /// The service endpoints the dev stack exposes, as committed in
@@ -139,12 +141,8 @@ const ENDPOINTS: &[(&str, &str, EndpointTier)] = &[
         "localhost:28123",
         EndpointTier::Observability,
     ),
-    ("RustFS S3", "localhost:29000", EndpointTier::Observability),
-    (
-        "RustFS console",
-        "localhost:29001",
-        EndpointTier::Observability,
-    ),
+    ("RustFS S3", "localhost:29000", EndpointTier::Storage),
+    ("RustFS console", "localhost:29001", EndpointTier::Storage),
     ("OTel gRPC", "localhost:24317", EndpointTier::Observability),
     ("OTel HTTP", "localhost:24318", EndpointTier::Observability),
 ];
@@ -153,6 +151,7 @@ fn advertised_endpoints(
     resources: &LocalResources,
     minimal: bool,
     observability: bool,
+    rustfs_bundles: bool,
 ) -> Vec<(String, String)> {
     if !resources.isolated() {
         return ENDPOINTS
@@ -161,6 +160,7 @@ fn advertised_endpoints(
                 EndpointTier::Core => true,
                 EndpointTier::Ui => !minimal,
                 EndpointTier::Observability => observability,
+                EndpointTier::Storage => observability || rustfs_bundles,
             })
             .map(|(label, url, _)| ((*label).to_string(), (*url).to_string()))
             .collect();
@@ -383,6 +383,10 @@ pub struct LocalOpts {
     /// that flag has just re-tagged the images, so the tag it built is the
     /// answer and the running stack's is the stale one.
     pub stack_image_env: Vec<(String, String)>,
+    /// Whether this stack keeps its agent bundles in RustFS, resolved by
+    /// [`crate::local_bundle_store::uses_rustfs`]. Every verb that recreates the
+    /// api or the worker needs it: they must all read the store that holds them.
+    pub rustfs_bundles: bool,
 }
 
 impl LocalOpts {
@@ -399,6 +403,7 @@ impl LocalOpts {
             pull_model: false,
             build: None,
             stack_image_env: Vec::new(),
+            rustfs_bundles: false,
         }
     }
 
@@ -1225,6 +1230,10 @@ fn compose_profile_args(o: &LocalOpts) -> Vec<CmdArg> {
         args.push(plain("--profile"));
         args.push(plain("observability"));
     }
+    if o.rustfs_bundles {
+        args.push(plain("--profile"));
+        args.push(plain(crate::local_bundle_store::STORAGE_PROFILE));
+    }
     if o.local_model.is_some() {
         args.push(plain("--profile"));
         args.push(plain("local-model"));
@@ -1276,6 +1285,7 @@ fn compose_model_env(o: &LocalOpts, model: Option<&str>) -> Vec<(String, String)
     // This sits AFTER the branch above, not inside it, because `--local-model`
     // does not fall through to the else arm.
     env.extend(otel_endpoint_env_override(!o.observability));
+    env.extend(crate::local_bundle_store::compose_env(o.rustfs_bundles));
     env.push(("COMPOSE_PROJECT_NAME".into(), o.resources.project.clone()));
     if !env.iter().any(|(k, _)| k == "CURIE_DOCKER_NETWORK") {
         env.push((
@@ -1373,7 +1383,8 @@ pub fn rebuild_command(o: &LocalOpts, service: &str, model: Option<&str>) -> Ops
 /// backend (issue #233). These are deliberately independent of the `LocalOpts`
 /// flags: a plain `local down` carries none of `--slack`/`--minimal`/
 /// `--local-model`, so gating teardown on them would orphan exactly the
-/// profile-only services this exists to reap.
+/// profile-only services this exists to reap. `storage` needs no entry:
+/// `observability` includes its services.
 const ALL_PROFILES: &[&str] = &[
     "core",
     "ui",
@@ -1710,6 +1721,10 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
     // #3557: the install's own API key and Postgres password, generated on the
     // first `up` and reused after. `--dry-run` resolves them without writing.
     let stack = crate::local_stack_keys::resolve_for_up(o.project(), !o.dry_run).await?;
+    if !o.dry_run {
+        require_on_path("docker")?;
+    }
+    o.rustfs_bundles = crate::local_bundle_store::uses_rustfs(o.project(), o.dry_run).await?;
     let cmd = with_stack_secret_env(
         up_command_with_model(&o, model.as_deref()),
         env_creds,
@@ -1725,7 +1740,6 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
         lines.push(cmd.display());
         return Ok(LocalUpOutput::DryRun(crate::ui::DryRunPlan { lines }));
     }
-    require_on_path("docker")?;
     // #1915: build before compose starts anything, so a failed build never
     // leaves a half-source stack running. Streams its log like `curie build`.
     if let Some(reach) = o.build {
@@ -1763,12 +1777,15 @@ pub async fn up(mut o: LocalOpts, model: Option<String>) -> Result<LocalUpOutput
         }
     }
     ui.note(&stack_key_note(&stack.path));
-    if o.observability {
+    if o.rustfs_bundles {
+        ui.note("Bundles use RustFS (rustfs_data volume), because this stack already keeps them there or CURIE_OBJECT_STORE=s3 is set. RustFS runs for them without the rest of the observability stack.");
+    } else if o.observability {
         ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume); RustFS is running for Langfuse and optional S3-backed features.");
     } else {
         ui.note("Bundles use the local filesystem store at /var/lib/curie/bundles (curie_bundles volume). Pass --observability to also start RustFS, ClickHouse, Langfuse, and the OTel Collector.");
     }
-    let endpoints = advertised_endpoints(&o.resources, o.minimal, o.observability);
+    let endpoints =
+        advertised_endpoints(&o.resources, o.minimal, o.observability, o.rustfs_bundles);
     Ok(LocalUpOutput::Up {
         endpoints,
         slack: o.slack,
@@ -1847,6 +1864,11 @@ pub async fn rebuild(mut o: LocalRebuildOpts) -> Result<LocalRebuildOutput> {
     // the stack already running, so the tag that service comes back on must be
     // the stack's, not whatever this shell resolves.
     resolve_stack_image_env(&mut o.common).await;
+    if !o.common.dry_run {
+        require_on_path("docker")?;
+    }
+    o.common.rustfs_bundles =
+        crate::local_bundle_store::uses_rustfs(o.common.project(), o.common.dry_run).await?;
     // #3557 under #853's rule: the recreated service must start on the same
     // install credentials the running stack uses. Those are the stored ones, or
     // none when the stack predates the store. Only `up` adopts CURIE_API_KEY or
@@ -1862,7 +1884,6 @@ pub async fn rebuild(mut o: LocalRebuildOpts) -> Result<LocalRebuildOutput> {
             lines: vec![cmd.display()],
         }));
     }
-    require_on_path("docker")?;
     let cl = ui.checklist();
     run_step(&cl, &format!("rebuilding {}", o.service), "rebuild", &cmd).await?;
     Ok(LocalRebuildOutput::Rebuilt {
@@ -2554,6 +2575,7 @@ mod tests {
             observability: false,
             stack_image_env: derived.clone(),
             stack_secret_env: Vec::new(),
+            rustfs_bundles: false,
         };
 
         // Each entry is one verb and the compose child it emits that RECREATES
@@ -3736,11 +3758,11 @@ mod tests {
     /// The 1 service that must carry `profiles: *ui_profiles`.
     const UI_SERVICES: &[&str] = &["curie-ui"];
 
-    /// The 8 services that must carry `profiles: *observability_profiles`.
+    /// The 3 services that must carry `profiles: *storage_profiles`.
+    const STORAGE_SERVICES: &[&str] = &["rustfs-perms", "rustfs", "rustfs-init"];
+
+    /// The 5 services that must carry `profiles: *observability_profiles`.
     const OBSERVABILITY_SERVICES: &[&str] = &[
-        "rustfs-perms",
-        "rustfs",
-        "rustfs-init",
         "clickhouse",
         "langfuse-worker",
         "langfuse-web",
@@ -3824,6 +3846,12 @@ mod tests {
                 "{file}: {service} block must not bind *observability_profiles"
             );
         }
+        for service in STORAGE_SERVICES {
+            assert!(
+                service_block(compose, service).contains("profiles: *storage_profiles"),
+                "{file}: {service} block must bind *storage_profiles"
+            );
+        }
         for service in OBSERVABILITY_SERVICES {
             let block = service_block(compose, service);
             assert!(
@@ -3842,12 +3870,12 @@ mod tests {
     #[test]
     fn minimal_advertises_only_core_endpoints() {
         let resources = LocalResources::shared_default(DEFAULT_COMPOSE_FILE);
-        let minimal: Vec<String> = advertised_endpoints(&resources, true, false)
+        let minimal: Vec<String> = advertised_endpoints(&resources, true, false, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
         assert_eq!(minimal, vec!["Curie API", "Postgres", "Valkey"]);
-        let default_ep: Vec<String> = advertised_endpoints(&resources, false, false)
+        let default_ep: Vec<String> = advertised_endpoints(&resources, false, false, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
@@ -3855,7 +3883,7 @@ mod tests {
             default_ep,
             vec!["Curie API", "Curie Console", "Postgres", "Valkey"]
         );
-        let obs_ep: Vec<String> = advertised_endpoints(&resources, false, true)
+        let obs_ep: Vec<String> = advertised_endpoints(&resources, false, true, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect();
@@ -3864,7 +3892,7 @@ mod tests {
         assert!(obs_ep.iter().any(|l| l == "RustFS S3"));
         assert!(obs_ep.iter().any(|l| l == "RustFS console"));
         assert!(obs_ep.iter().any(|l| l == "Curie Console"));
-        let minimal_obs_ep: Vec<String> = advertised_endpoints(&resources, true, true)
+        let minimal_obs_ep: Vec<String> = advertised_endpoints(&resources, true, true, false)
             .into_iter()
             .map(|(label, _)| label)
             .collect();

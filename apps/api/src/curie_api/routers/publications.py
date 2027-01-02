@@ -90,7 +90,11 @@ from ..publication_authority import (
     verify_code_host_identity,
     verify_publication_identity,
 )
-from ..publication_code_links import convert_code_references, repository_web_address
+from ..publication_code_links import (
+    MAX_PUBLICATION_TEXT_LENGTH,
+    convert_code_references,
+    repository_web_address,
+)
 from ..publication_policy import policy_still_authorizes
 from ..publication_precheck_token import PublicationPrecheckClaims, metadata_digest, mint
 from ..publication_pulls import PullRequestRefused
@@ -683,6 +687,18 @@ async def create_publication(
         if applied is not None:
             annotated = memory_rules_context.annotate(data.body or "", applied)
             data = data.model_copy(update={"body": annotated})
+        # `model_copy` does not check the field's limit again, and a longer
+        # description can be neither opened nor read back for a follow-up.
+        over = len(data.body or "") - MAX_PUBLICATION_TEXT_LENGTH
+        if over > 0:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                {
+                    "code": "publication.body_too_long",
+                    "message": f"the pull request description is {over} characters too long "
+                    "with the lines that the platform adds; shorten it and publish again",
+                },
+            )
 
     async def metadata_check() -> None:
         refusal = await repair_refusal(

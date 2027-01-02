@@ -101,16 +101,37 @@ _VOLUME_WIPE_CRED_SCRIPT = (
 
 DockerCommand = Callable[[Sequence[str], bytes | None], subprocess.CompletedProcess[bytes]]
 
+_DOCKER_TIMEOUT_S = 60.0
+# These two may pull the runner image first.
+_DOCKER_IMAGE_TIMEOUT_S = 300.0
+_DOCKER_IMAGE_COMMANDS = frozenset({"run", "create"})
+
+
+class PublicationDockerTimeout(RuntimeError):
+    """Docker did not answer in time, so the command may or may not have worked.
+
+    Not a ``PublicationResourceError``: nothing is known to be wrong with the
+    container, and the reconciler looks at it again before it decides.
+    """
+
 
 def _default_docker(
     args: Sequence[str], stdin_bytes: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["docker", *args],
-        input=stdin_bytes,
-        capture_output=True,
-        check=False,
-    )
+    timeout = _DOCKER_IMAGE_TIMEOUT_S if args[0] in _DOCKER_IMAGE_COMMANDS else _DOCKER_TIMEOUT_S
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            input=stdin_bytes,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # Its text repeats every argument, and this one can reach the thread.
+        raise PublicationDockerTimeout(
+            f"docker {args[0]} did not answer within {timeout:.0f} seconds"
+        ) from None
 
 
 def _decode(data: bytes | str | None) -> str:
@@ -389,6 +410,15 @@ def _container_transport(inspect_obj: Mapping[str, Any]) -> PublicationTransport
     return None
 
 
+def _never_started(inspect_obj: Mapping[str, Any]) -> bool:
+    """Whether the container was created but never ran, as when its worker died.
+
+    It has pushed nothing, so it counts as absent and ``apply`` replaces it.
+    """
+
+    return str((inspect_obj.get("State") or {}).get("Status") or "").lower() == "created"
+
+
 class DockerPublicationCluster:
     """Ephemeral Docker container backend for ``PublicationCluster``."""
 
@@ -503,6 +533,25 @@ class DockerPublicationCluster:
                 f"{_redact(_decode(proc.stderr).strip())}"
             )
 
+    def _remove_never_started(
+        self, container_name: str, inspected: Mapping[str, Any]
+    ) -> dict[str, Any] | None:
+        """Remove a container that never ran; return the one that holds the name after all.
+
+        Without force, Docker refuses when another worker has started the
+        container since it was inspected. It may be pushing then, so it stays.
+        """
+
+        removed = self._run_docker(["rm", str(inspected.get("Id") or container_name)])
+        if removed.returncode == 0:
+            return None
+        current = self._inspect(container_name)
+        if current is not None and _never_started(current):
+            raise PublicationResourceError(
+                f"docker rm failed for {container_name}: {_redact(_decode(removed.stderr).strip())}"
+            )
+        return current
+
     def _validate_inspected(
         self,
         inspected: Mapping[str, Any],
@@ -553,11 +602,18 @@ class DockerPublicationCluster:
                 f"got {type(resources).__name__}"
             )
         existing = self._inspect(resources.container_name)
+        if existing is not None and _never_started(existing):
+            existing = self._remove_never_started(resources.container_name, existing)
         if existing is not None:
             self._validate_inspected(existing, resources)
             return
+        # A worker that died before the start leaves its volumes behind. The
+        # seed cannot write into a used volume, and the old credential may have
+        # expired, so start from nothing.
+        self._remove_volume(resources.cred_volume)
+        self._remove_volume(resources.pub_volume)
 
-        created_container = False
+        container_id: str | None = None
         try:
             pub_entries: list[tuple[str, bytes, int]] = [
                 ("publish.sh", resources.script.encode("utf-8"), 0o700),
@@ -633,17 +689,28 @@ class DockerPublicationCluster:
                     f"docker create failed for {resources.container_name}: "
                     f"{_redact(_decode(created.stderr).strip())}"
                 )
-            created_container = True
+            # By ID: another worker may have replaced this container since.
+            container_id = _decode(created.stdout).strip()
 
-            started = self._run_docker(["start", resources.container_name])
+            started = self._run_docker(["start", container_id])
             if started.returncode != 0:
+                if _is_not_found(started):
+                    # Replaced, so the name and the volumes are no longer ours.
+                    current = self._inspect(resources.container_name)
+                    if current is not None:
+                        self._validate_inspected(current, resources)
+                    return
                 raise PublicationResourceError(
                     f"docker start failed for {resources.container_name}: "
                     f"{_redact(_decode(started.stderr).strip())}"
                 )
+        except PublicationDockerTimeout:
+            # The container may be running and about to push. Leave it for the
+            # next observation, which adopts it or finds that nothing started.
+            raise
         except BaseException:
-            if created_container:
-                self._run_docker(["rm", "-f", resources.container_name])
+            if container_id:
+                self._run_docker(["rm", "-f", container_id])
             self._run_docker(["volume", "rm", "-f", resources.cred_volume])
             self._run_docker(["volume", "rm", "-f", resources.pub_volume])
             raise
@@ -663,7 +730,7 @@ class DockerPublicationCluster:
 
     def observe(self, job_name: str) -> PublicationJobObservation:
         inspected = self._inspect(job_name)
-        if inspected is None:
+        if inspected is None or _never_started(inspected):
             return PublicationJobObservation(
                 phase="pending",
                 commit_sha=None,
@@ -678,7 +745,7 @@ class DockerPublicationCluster:
         state = inspected.get("State") or {}
         status = str(state.get("Status") or "").lower()
         exit_code = state.get("ExitCode")
-        if status in {"created", "running", "restarting"}:
+        if status in {"running", "restarting"}:
             phase = "running"
         elif status == "exited" and exit_code == 0:
             phase = "succeeded"

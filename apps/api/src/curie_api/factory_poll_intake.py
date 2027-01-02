@@ -1309,6 +1309,49 @@ async def drain_answer_retries(
     return handled
 
 
+async def _written_before_label(
+    sessionmaker: async_sessionmaker[AsyncSession],
+    settings: Settings,
+    tracker: GitHubTracker,
+    number: int,
+    comment: dict[str, Any],
+) -> bool:
+    """Whether a mention is older than the label that started the issue's work.
+
+    One pass admits a new label before it reads the comments, so a mention
+    written just before the label finds a WorkItem. The run reads that comment
+    with the ticket; it asks for no revision. The label's history is read only
+    for a comment older than the WorkItem. An edited comment counts from its
+    edit. A WorkItem that no label started is compared with its own start.
+    """
+
+    written = parse_time(comment.get("updated_at")) or parse_time(comment.get("created_at"))
+    async with sessionmaker() as session:
+        item = await session.scalar(
+            select(WorkItem).where(*_in_scope(tracker), WorkItem.tracker_issue_id == str(number))
+        )
+        if item is None or written is None or written >= item.created_at:
+            return False
+        kickoff = await github_factory.kickoff_work_items(session, [item.id])
+        label = github_factory.admitting_label(
+            forges_registry(settings), item, kickoff_items=kickoff
+        )
+    if label is None:
+        return True
+    earlier = [
+        event
+        for event in await tracker.issue_events(number)
+        if isinstance(event, dict)
+        and (at := parse_time(event.get("created_at"))) is not None
+        and at <= written
+    ]
+    added = last_event_of_kind(earlier, "labeled", label=label)
+    removed = last_event_of_kind(earlier, "unlabeled", label=label)
+    if added is None:
+        return True
+    return removed is not None and earlier.index(removed) > earlier.index(added)
+
+
 def _edited(comment: dict[str, Any], threshold: datetime | None) -> bool:
     """Whether a listed comment has been edited, so it is never an answer.
 
@@ -1508,6 +1551,8 @@ async def _admit_mentions(
             )
             continue
         if number not in factory_issues or not mentions_factory(body, tracker.mention, app_slug):
+            continue
+        if await _written_before_label(sessionmaker, settings, tracker, number, comment):
             continue
         sender_id, sender_login = sender
         notice = FactoryNotice(

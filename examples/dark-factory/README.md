@@ -289,7 +289,8 @@ the right reviewer and refuses any other named `subagent_type`, strips
 reviews out of order. It counts a review only when a reviewer call completes
 with a verdict, so a refused admission, a call the runner refuses, or a reply
 without a verdict costs nothing; a reply without a verdict is reported as
-incomplete and may be retried. It refuses a second plan review, a diff review
+incomplete and may be retried. Text that the reply quotes in a code block is not
+its verdict, and `CHANGES` wins when a reply holds both verdicts. It refuses a second plan review, a diff review
 of a checkout the diff reviewer already approved, and a diff review of the
 exact checkout that last got `CHANGES` (no progress, so no round is spent),
 and it stops the run when either cap leaves no review to continue with. A completed edit

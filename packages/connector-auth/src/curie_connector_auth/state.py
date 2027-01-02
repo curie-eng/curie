@@ -4,7 +4,8 @@ Zero runtime dependencies beyond the Python standard library. Supports three
 credential modes:
 
 1. A static ``state.connector`` token (``token``).
-2. A mounted token file (``token_file``), reloaded once on HTTP 401.
+2. A mounted token file (``token_file``), reloaded once on HTTP 401, and on HTTP 403
+   when the file holds another token by then.
 3. Self-refresh via the connector's ADR 0297 peer credential file
    (``peer_credential_file``) against the API's HTTPS ``/v1/connector-proofs/state-token``
    endpoint (``state_token_url``), with optional custom CA pinning.
@@ -356,6 +357,9 @@ class ConnectorStateClient:
     def _can_refresh(self) -> bool:
         return self._peer_credential_file is not None or self._token_file is not None
 
+    def _reloads_from_file(self) -> bool:
+        return self._peer_credential_file is None and self._token_file is not None
+
     def _read_token_file(self) -> str:
         assert self._token_file is not None
         try:
@@ -448,6 +452,13 @@ class ConnectorStateClient:
             if status_code == 401 and attempt == 0 and self._can_refresh():
                 token = self._get_token(force_refresh=True)
                 continue
+            # A single revoked token answers 403. Its replacement may already be in
+            # the mounted file, so try that one, but never the same token again.
+            if status_code == 403 and attempt == 0 and self._reloads_from_file():
+                replacement = self._get_token(force_refresh=True)
+                if replacement != token:
+                    token = replacement
+                    continue
             return status_code, resp_headers, raw, token
         raise AssertionError("unreachable")  # pragma: no cover
 

@@ -6,6 +6,7 @@ import re
 
 from curie_api.factory_comment_text import publishable_model_text
 from curie_api.factory_notices import escape_markdown
+from curie_api.publication_code_links import code_block_ranges
 
 COMMIT_NOTE_HEADING = "## This commit"
 COMMIT_NOTE_MAX_CHARS = 600
@@ -30,17 +31,25 @@ def extract_commit_note(body: str) -> str | None:
     until the next ``## `` heading, the line ``</details>``, the line ``---`` or
     the end, and its lines are joined into one paragraph. A missing heading, a
     duplicate, an empty paragraph or one longer than 600 characters returns
-    None; a longer paragraph is never cut in the middle.
+    None; a longer paragraph is never cut in the middle. A line in a fenced code
+    block is an example: it neither starts nor ends the paragraph.
     """
 
     lines = body.splitlines()
-    starts = [index for index, line in enumerate(lines) if line == COMMIT_NOTE_HEADING]
+    fenced = _fenced_lines(body)
+    starts = [
+        index
+        for index, line in enumerate(lines)
+        if line == COMMIT_NOTE_HEADING and index not in fenced
+    ]
     if len(starts) != 1:
         return None
     start = starts[0] + 1
     end = len(lines)
     for index in range(start, len(lines)):
         line = lines[index]
+        if index in fenced:
+            continue
         if line.startswith(_STOP_PREFIX) or line in _STOP_LINES:
             end = index
             break
@@ -48,6 +57,16 @@ def extract_commit_note(body: str) -> str | None:
     if not paragraph or len(paragraph) > COMMIT_NOTE_MAX_CHARS:
         return None
     return paragraph
+
+
+def _fenced_lines(body: str) -> set[int]:
+    """The indexes of the lines that are in a fenced code block."""
+
+    fenced: set[int] = set()
+    for start, end in code_block_ranges(body):
+        first = len(body[:start].splitlines())
+        fenced.update(range(first, first + len(body[start:end].splitlines())))
+    return fenced
 
 
 def _plain_note(note: str) -> str:

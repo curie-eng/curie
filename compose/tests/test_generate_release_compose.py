@@ -287,7 +287,9 @@ def test_invariants_preserved_from_dev():
     assert "x-observability-profiles: &observability_profiles [observability, full]" in out
     assert out.count("profiles: *core_profiles") == 7
     assert out.count("profiles: *ui_profiles") == 1
-    assert out.count("profiles: *observability_profiles") == 8
+    assert out.count("profiles: *observability_profiles") == 5
+    assert "x-storage-profiles: &storage_profiles [storage, observability, full]" in out
+    assert out.count("profiles: *storage_profiles") == 3
 
     # No service is added or dropped by the transforms.
     assert service_names(out) == service_names(DEV_TEXT)
@@ -1292,6 +1294,14 @@ def test_ui_profile_is_decoupled_from_observability(label_index):
         assert obs in active_for({"full"}), f"{label}: {obs} missing from full"
 
     assert active_for({"core", "ui", "observability"}) == active_for({"full"})
+
+
+@pytest.mark.parametrize("label_index", [0, 1], ids=["dev", "release"])
+def test_storage_profile_starts_rustfs_alone(label_index):
+    """CURIE_OBJECT_STORE=s3 needs RustFS and its buckets, not the observability stack."""
+    label, doc = compose_docs()[label_index]
+    storage = {name for name, spec in doc["services"].items() if "storage" in spec["profiles"]}
+    assert storage == {"rustfs-perms", "rustfs", "rustfs-init"}, label
 
 
 def test_api_langfuse_host_uses_unset_only_default():

@@ -13,7 +13,7 @@ from dataclasses import replace
 
 import pytest
 from curie_api.forges.errors import NotFound, Unauthorized, Unavailable, Unsupported
-from curie_api.forges.types import Actor, Disposition, MarkedNotice
+from curie_api.forges.types import Actor, Disposition, MarkedNotice, NoticePage
 from forge_fakes.linear import (
     BOT_ID,
     LABEL,
@@ -32,6 +32,10 @@ from forge_fakes.linear import (
 
 STARTER = "00000000-0000-4000-8000-000000000101"
 OUTSIDER = "00000000-0000-4000-8000-000000000102"
+
+
+def _mentioned(page: NoticePage) -> list[str]:
+    return [n.event_id for n in page.notices if n.disposition is Disposition.MENTION]
 
 
 def _tracker(fake: LinearFake, **document: object) -> object:
@@ -298,6 +302,64 @@ async def test_a_running_linear_issue_that_ends_is_cancelled(fake: LinearFake, e
 
 
 @pytest.mark.anyio
+async def test_a_linear_label_removed_then_renamed_before_the_poll_still_cancels(
+    fake: LinearFake,
+) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    issue = fake.seed_issue("Ticket")
+    fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(issue),)
+
+    event = fake.remove_label(issue, LABEL, starter)
+    fake.label(LABEL).name = "old-factory"
+
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    (cancel,) = page.notices
+    assert (cancel.disposition, cancel.event_id, cancel.actor) == (
+        Disposition.CANCEL,
+        event,
+        starter.actor,
+    )
+    assert await tracker.verify_current(cancel) is True
+    # The next page still knows the label, so a removal that waits is not lost.
+    later = await tracker.poll_marked(page.cursor, running=running, answering=())
+    assert [n.event_id for n in later.notices] == [event]
+
+
+@pytest.mark.anyio
+async def test_a_renamed_linear_label_cancels_nothing_until_the_issue_ends(
+    fake: LinearFake,
+) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    finished = fake.seed_issue("Finished")
+    unlabelled = fake.seed_issue("Unlabelled")
+    for issue in (finished, unlabelled):
+        fake.add_label(issue, "triage", starter)
+        fake.add_label(issue, LABEL, starter)
+        fake.remove_label(issue, LABEL, starter)
+        fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(finished), fake.ref(unlabelled))
+
+    fake.label(LABEL).name = "new-factory"
+    for issue in (finished, unlabelled):
+        fake.remove_label(issue, "triage", starter)
+    quiet = await tracker.poll_marked(first.cursor, running=running, answering=())
+    assert quiet.notices == ()
+
+    completed = fake.complete(finished, starter)
+    removed = fake.remove_label(unlabelled, "new-factory", starter)
+    page = await tracker.poll_marked(quiet.cursor, running=running, answering=())
+    assert {(n.disposition, n.event_id) for n in page.notices} == {
+        (Disposition.CANCEL, completed),
+        (Disposition.CANCEL, removed),
+    }
+
+
+@pytest.mark.anyio
 async def test_a_running_linear_issue_a_replacement_key_cannot_see_is_not_cancelled(
     fake: LinearFake,
 ) -> None:
@@ -352,6 +414,108 @@ async def test_a_linear_mention_and_an_answer_are_one_notice_each(fake: LinearFa
         assert await tracker.verify_current(notice) is True
     gone = replace(answered.notices[1], event_id=linear_id("comment", 999))
     assert await tracker.verify_current(gone) is False
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("earlier_work", [False, True])
+@pytest.mark.parametrize("running", [False, True])
+async def test_a_linear_mention_from_before_the_label_asks_for_nothing(
+    fake: LinearFake, earlier_work: bool, running: bool
+) -> None:
+    """``running`` is the page read again after another issue held it: the issue
+    was admitted by then."""
+
+    starter = fake.add_user(STARTER, "Ada Starter")
+    if earlier_work:
+        fake.add_label(fake.seed_issue("Earlier"), LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+
+    issue = fake.seed_issue("Ticket")
+    fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} an old idea")
+    fake.advance(5)
+    added = fake.add_label(issue, LABEL, starter)
+    fake.advance(5)
+    mention = fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} use the blue one")
+
+    work = (fake.ref(issue),) if running else ()
+    page = await tracker.poll_marked(first.cursor, running=work, answering=())
+    assert [(n.disposition, n.event_id) for n in page.notices] == [
+        (Disposition.ADMIT, added),
+        (Disposition.MENTION, mention),
+    ]
+    assert (await tracker.poll_marked(page.cursor, running=work, answering=())).notices == ()
+
+
+@pytest.mark.anyio
+async def test_a_linear_mention_before_a_relabel_is_kept(fake: LinearFake) -> None:
+    starter = fake.add_user(STARTER, "Ada Starter")
+    labelled = fake.seed_issue("Labelled later")
+    fake.add_label(labelled, LABEL, starter)
+    created = fake.seed_issue("Created with it", creator=starter, labels=(LABEL,))
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+
+    kept = set()
+    for issue in (labelled, created):
+        fake.advance(5)
+        kept.add(fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} while labelled"))
+        fake.advance(5)
+        fake.remove_label(issue, LABEL, starter)
+        fake.advance(5)
+        fake.add_comment(issue, starter, f"{fake.mention(fake.bot)} while unlabelled")
+        fake.advance(5)
+        fake.add_label(issue, LABEL, starter)
+
+    running = (fake.ref(labelled), fake.ref(created))
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    mentions = {n.event_id for n in page.notices if n.disposition is Disposition.MENTION}
+    assert mentions == kept
+
+
+@pytest.mark.anyio
+async def test_a_linear_mention_between_the_history_and_the_comments_is_not_lost(
+    fake: LinearFake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The label comes back, with a mention, after the poll read the history and
+    before it read the comments. The stale history must not lose that mention, and
+    the one from while the label was absent never becomes a revision."""
+
+    starter = fake.add_user(STARTER, "Ada Starter")
+    issue = fake.seed_issue("Ticket")
+    fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(issue),)
+    body = f"{fake.mention(fake.bot)} please look"
+    fake.advance(5)
+    made: list[str] = []
+    read_history, read_comments = tracker._history, tracker._comments_since
+
+    async def history(issue_id: str) -> object:
+        if not made:
+            fake.remove_label(issue, LABEL, starter)
+            made.append(fake.add_comment(issue, starter, body))
+        return await read_history(issue_id)
+
+    async def comments(issue_id: str, floor: int | None) -> object:
+        if len(made) == 1:
+            fake.add_label(issue, LABEL, starter)
+            made.append(fake.add_comment(issue, starter, body))
+        return await read_comments(issue_id, floor)
+
+    fake.add_comment(issue, starter, "A plain comment, so the next poll lists the issue.")
+    monkeypatch.setattr(tracker, "_history", history)
+    monkeypatch.setattr(tracker, "_comments_since", comments)
+
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    delivered = [_mentioned(page)]
+    for _ in range(3):
+        page = await tracker.poll_marked(page.cursor, running=running, answering=())
+        delivered.append(_mentioned(page))
+    absent, present = made
+    assert delivered == [[], [present], [], []]
+    assert absent not in page.cursor and present in page.cursor
 
 
 @pytest.mark.anyio

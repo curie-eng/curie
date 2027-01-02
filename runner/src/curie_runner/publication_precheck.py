@@ -207,9 +207,12 @@ class PublicationPrecheck:
                 allow_redirects=False,
             ) as response,
         ):
-            raw = await response.content.read(_MAX_RESPONSE_BYTES + 1)
-            if len(raw) > _MAX_RESPONSE_BYTES:
-                return _UNAVAILABLE
+            # One read returns only what has arrived, which can be half an answer.
+            raw = bytearray()
+            async for chunk in response.content.iter_any():
+                raw.extend(chunk)
+                if len(raw) > _MAX_RESPONSE_BYTES:
+                    return _UNAVAILABLE
             try:
                 result = json.loads(raw)
             except (ValueError, UnicodeError):

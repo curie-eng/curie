@@ -17,6 +17,7 @@ import { WiredAgentFactoryProgress } from "./WiredAgentFactoryProgress";
 import { WiredFactoryOnItsOwn } from "./WiredFactoryOnItsOwn";
 import { EvalResultsMatrix } from "./WiredEvals";
 import { RealCost } from "../obs/RealCost";
+import { isTrackerSource } from "./trackerSources";
 
 type DetailTab = "overview" | "agent-logic" | "evals" | "sandbox" | "communication" | "schedules" | "memory" | "versions" | "cost";
 const DETAIL_TABS = [["overview", "Overview"], ["agent-logic", "Agent logic"], ["evals", "Evals"], ["sandbox", "Sandbox"], ["communication", "Communication"], ["schedules", "Schedules"], ["memory", "Memory"], ["versions", "Versions"], ["cost", "Cost"]] as const;
@@ -136,7 +137,7 @@ export function CoWorkerDetails({ team, agentId, onBack }: { team: CoworkerTeam 
   const [idCopied, setIdCopied] = useState(false);
   const [savedAgent, setSavedAgent] = useState<AgentOut | null>(null);
   const agent = (savedAgent?.id === agentId ? savedAgent : null) ?? agents.find((row) => row.id === agentId) ?? null;
-  const communicationBindings = agent?.channels.filter((channel) => !["github", "gitlab", "jira"].includes(channel.kind)) ?? [];
+  const communicationBindings = agent?.channels.filter((channel) => !isTrackerSource(channel.kind)) ?? [];
   const member = team?.members.find((row) => row.agent_id === agentId);
   const [tab, setTab] = useState<DetailTab>("overview");
   const [bundleView, setBundleView] = useState<{ path: string | null; caseId: string | null; from: DetailTab } | null>(null);

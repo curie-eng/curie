@@ -39,6 +39,7 @@ from curie_runner.harness.claude.approval import (
     build_can_use_tool,
 )
 from curie_runner.session import SessionRunner
+from curie_test_support.split_answer import split_answer
 from mcp import types as mcp_types
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
 from sdk_cli_support import sdk_cli_available
@@ -592,6 +593,35 @@ def test_body_accepted_by_schema_and_precheck(
             assert gate.publication_title == TITLE
             assert gate.publication_body == BODY
             assert gate.publication_attempted is True
+
+    anyio.run(go)
+
+
+def test_an_answer_that_arrives_in_two_parts_is_read_whole(
+    tmp_path: Path,
+    workspace: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read of the body returns what has arrived so far, which can be half the JSON."""
+
+    answer = split_answer(monkeypatch, b'{"result":"metadata_changed"}')
+
+    async def go() -> None:
+        repo, head = workspace
+        app = web.Application()
+        app.router.add_post("/publications/precheck", answer)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            url = str(server.make_url("/publications/precheck"))
+            runner = await _boot(tmp_path, repo, url, monkeypatch)
+            gate = runner._approval_gate
+            assert gate is not None
+            gate.bind_publication_context(_event(_context(head, url)).publication_context)
+            proposal = {"title": TITLE, "body": BODY}
+            assert await gate.check_publication("twoparts", proposal) is None
+        finally:
+            await server.close()
 
     anyio.run(go)
 
