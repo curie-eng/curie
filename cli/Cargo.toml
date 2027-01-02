@@ -118,7 +118,7 @@ tokio = { version = "1", features = [
 # still pulls zbus 5 through zbus-secret-service-keyring-store 1. Depend on
 # keyring-core and the platform stores directly so Linux uses store 2 / zbus 6.
 keyring-core = "1.1"
-rpassword = "7.5.4"
+rpassword = "8.0.0"
 # JSON Schema validation. Originally a test-only dependency for the agent-facing
 # `--json` contract gate (ADR-0021); promoted to a real dependency by #701 so
 # `skill_approvals` can validate a plugin manifest against the frozen
@@ -127,7 +127,7 @@ rpassword = "7.5.4"
 # `PluginManifest` field in Rust. Default features pull reqwest + a second TLS
 # stack for remote `$ref` resolution neither use case needs; the committed
 # schemas are self-contained, so keep it lean.
-jsonschema = { version = "0.67", default-features = false }
+jsonschema = { version = "0.68", default-features = false }
 serde_norway = "0.9.42"
 crypto_box = { version = "0.9.1", features = ["seal", "std"] }
 base64 = "0.23.1"
