@@ -481,7 +481,7 @@ def test_a_threaded_mention_restarts_through_the_dispatcher_and_the_worker(
     (notice,) = [
         call.text
         for call in stack.slack.thread_posts(stack.factory_token, root_ts)
-        if call.text.startswith("This run is paused")
+        if call.text.startswith("🙋 This run is paused")
     ]
     assert notice.endswith(f"The run will start from the beginning.\n{HERE}"), notice
 
@@ -490,7 +490,7 @@ def test_a_threaded_mention_restarts_through_the_dispatcher_and_the_worker(
     refused = stack.steer_queued(unlinked.slack_user, "restart", thread_ts=root_ts)
     assert refused.new_requests == []
     assert refused.edits[-1].text == (
-        "Your Slack account isn't linked to a GitHub account, so nothing was started.\n"
+        "🔗 Your Slack account isn't linked to a GitHub account, so nothing was started.\n"
         "Please remove the factory label from the ticket and add it back, or ask your Curie "
         f"administrator to link your GitHub account:\n{ticket}"
     )
@@ -504,7 +504,8 @@ def test_a_threaded_mention_restarts_through_the_dispatcher_and_the_worker(
 
     started = stack.steer(writer.slack_user, "restart", thread_ts=root_ts)
     assert started.edits[-1].text == (
-        "The work is starting again from the beginning. This is a new run, so it has its own cost."
+        "🚀 The work is starting again from the beginning. "
+        "This is a new run, so it has its own cost."
     )
     (created,) = started.new_requests
     assert (created["work_item_id"], created["status"]) == (work_item_id, "waiting"), created
@@ -514,7 +515,7 @@ def test_a_threaded_mention_restarts_through_the_dispatcher_and_the_worker(
     second = stack.steer_queued(stack.person().slack_user, "start again", thread_ts=root_ts)
     assert second.new_requests == []
     assert second.edits[-1].text == (
-        "This run is already waiting to start, so nothing more was started.\n"
+        "👌 This run is already waiting to start, so nothing more was started.\n"
         "There's nothing more you need to do."
     )
 
@@ -525,7 +526,7 @@ def test_a_question_keeps_waiting_when_someone_says_restart(steering: SteeringSt
     asked = stack.steer_queued(stack.person().slack_user, "restart", thread_ts=root_ts)
 
     assert asked.new_requests == []
-    assert asked.edits[-1].text.startswith("This run is waiting for an answer, so it wasn't")
+    assert asked.edits[-1].text.startswith("⚠️ This run is waiting for an answer, so it wasn't")
     assert number not in stack.github.issue_comments
 
 
@@ -536,7 +537,7 @@ def test_a_question_keeps_waiting_when_someone_says_restart(steering: SteeringSt
             "open",
             True,
             "pull_request_open",
-            "This run has an open pull request, so it wasn't restarted from the beginning.\n"
+            "⚠️ This run has an open pull request, so it wasn't restarted from the beginning.\n"
             "To change the pull request, please mention this app in a reply and describe the "
             "change.",
         ),
@@ -545,21 +546,21 @@ def test_a_question_keeps_waiting_when_someone_says_restart(steering: SteeringSt
             "open",
             False,
             "pull_request_unlinked",
-            "An earlier pull request for this ticket is still open, so nothing was started.\n"
+            "⚠️ An earlier pull request for this ticket is still open, so nothing was started.\n"
             "Please continue on that pull request, or open a new ticket if more work is needed.",
         ),
         (
             "merged",
             True,
             "completed",
-            "This run is complete, so nothing was started.\n"
+            "⚠️ This run is complete, so nothing was started.\n"
             "Please open a new ticket if more work is needed.",
         ),
         (
             "closed",
             True,
             "pull_request_closed",
-            "This run's pull request is closed, so nothing was started.\n"
+            "⚠️ This run's pull request is closed, so nothing was started.\n"
             "Please open a new ticket if more work is needed.",
         ),
     ],

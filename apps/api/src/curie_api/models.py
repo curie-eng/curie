@@ -3142,6 +3142,9 @@ class FactorySlackThread(Base):
     channel_identity: Mapped[str] = mapped_column(Text)
     channel: Mapped[str] = mapped_column(Text)
     root_ts: Mapped[str | None] = mapped_column(Text, default=None)
+    # The latest status the root shows; NULL for a root without a status line.
+    root_status: Mapped[str | None] = mapped_column(Text, default=None)
+    root_edit_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     first_sequence: Mapped[int] = mapped_column()
     origin: Mapped[str] = mapped_column(Text, default="configured", server_default="configured")
     created_at: Mapped[datetime] = mapped_column(
@@ -3256,6 +3259,9 @@ class FactorySlackPublicThread(Base):
     channel_identity: Mapped[str] = mapped_column(Text)
     channel: Mapped[str] = mapped_column(Text)
     root_ts: Mapped[str | None] = mapped_column(Text, default=None)
+    # The latest status the root shows; NULL for a root without a status line.
+    root_status: Mapped[str | None] = mapped_column(Text, default=None)
+    root_edit_after: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     first_sequence: Mapped[int] = mapped_column()
     origin: Mapped[str] = mapped_column(Text, default="configured", server_default="configured")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())

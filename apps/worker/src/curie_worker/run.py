@@ -2005,6 +2005,11 @@ def _build_factory_slack_progress(
 
         return await issue_facts(f"{work_item_id}/title")
 
+    async def root_issue(work_item_id: uuid.UUID) -> PublicIssueReference | None:
+        """The facts a root shows now, with a title only where `titled_issue` has one."""
+
+        return await titled_issue(work_item_id) or await issue_facts(str(work_item_id))
+
     async def asked_questions(
         work_item_id: uuid.UUID, request_id: uuid.UUID
     ) -> PublicQuestions | None:
@@ -2034,6 +2039,7 @@ def _build_factory_slack_progress(
             issue_reference=issue_reference,
             stop_links=stop_links,
             titled_issue=titled_issue if config.internal_worker_token else None,
+            root_issue=root_issue if config.internal_worker_token else None,
             asked_questions=asked_questions if config.internal_worker_token else None,
             answers_in_thread=bool(config.internal_worker_token),
         ),

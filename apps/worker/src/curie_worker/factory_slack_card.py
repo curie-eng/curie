@@ -37,9 +37,22 @@ from curie_internal.factory_cause import (
 from curie_internal.factory_draft import REVIEW_NOT_APPROVED
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
 
+from . import factory_slack_marks as marks
+from .factory_slack_marks import marked
+
 CardState = Literal[
     "starting", "working", "needs a person", "finished", "stopped", "waiting on answers"
 ]
+
+# What the card's header starts with in each state.
+_STATE_MARKS: Final[dict[CardState, str]] = {
+    "starting": marks.STARTED,
+    "working": marks.WORKING,
+    "needs a person": marks.ACT,
+    "finished": marks.DONE,
+    "stopped": marks.CANCELED,
+    "waiting on answers": marks.QUESTION,
+}
 
 _TEXT_MAX: Final = 2000
 _NOTE_MAX: Final = 100
@@ -372,7 +385,7 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         title = escaped(request.pr_title, limit=_TITLE_MAX) if request.pr_title else ""
         opened = f"Opened pull request {number}".rstrip()
         summary = f"{opened}: {title}." if title else f"{opened}."
-        body.extend(["", f":tada: *Done.* {summary} {_ci(view)}"])
+        body.extend(["", f"*Done.* {summary} {_ci(view)}"])
         url = _http(request.pr_url)
         if url is not None:
             label = f"View pull request {number}".rstrip()
@@ -387,7 +400,7 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         else:
             cause = stop_cause(request.terminal_cause, request.detail)
             sentence = _sentence(cause_text(str(cause or "")))
-        body.extend(["", f":raising_hand: *Needs a person.* {escaped(sentence)}"])
+        body.extend(["", f"*Needs a person.* {escaped(sentence)}"])
         if request.restart_here and request.terminal_cause in RESTART_CAUSES:
             body.append(_RESTART_HERE)
         draft_url = _http(request.pr_url)
@@ -402,7 +415,7 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         where = "Please reply on the ticket to continue."
         if request.answer_here:
             where = f"{where} {_ANSWER_HERE}"
-        body.extend(["", f":question: *Waiting for an answer.* {where}"])
+        body.extend(["", f"*Waiting for an answer.* {where}"])
         url = _http(subject.issue_url)
         if url is not None:
             label = f"View issue {subject.issue_label}"
@@ -416,7 +429,7 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         )
     message = OutboundMessage(
         version=MESSAGE_VERSION,
-        header=f"Factory run: {state}",
+        header=marked(_STATE_MARKS[state], f"Factory run: {state}"),
         text="\n".join(body),
         links=links,
         footer=_footer(state, request, now),
@@ -429,7 +442,8 @@ def starting_text(subject: CardSubject) -> str:
     """The card's first post, before the first edit renders the blocks."""
 
     title = escaped(subject.issue_title, limit=_TITLE_MAX) if subject.issue_title else ""
-    return f"Factory run starting: {escaped(subject.issue_label)} {title}".strip()
+    started = f"Factory run starting: {escaped(subject.issue_label)} {title}".strip()
+    return marked(marks.STARTED, started)
 
 
 # How to answer in the thread. It says that the reply leaves Slack, since the
@@ -496,9 +510,8 @@ def _stop_notice(
 def needs_person_text(user: str | None, cause: str | None, *, restart_here: bool = False) -> str:
     """The one notify reply for a request that needs a person."""
 
-    who = mention(user)
     notice = _stop_notice(str(cause or ""), restart_here=restart_here)
-    return f"{who} {notice}" if who else notice
+    return marked(marks.ACT, notice, to=mention(user))
 
 
 def public_stop_text(
@@ -509,6 +522,7 @@ def public_stop_text(
     issue_url: str,
     pull_url: str,
     restart_here: bool = False,
+    user: str | None = None,
 ) -> str:
     """Why a public run stopped, from its last reported step and its recorded cause only.
 
@@ -519,13 +533,14 @@ def public_stop_text(
     _, where = _PUBLIC_STAGES.get(phase or "", ("", ""))
     if where and loop_round is not None:
         where += f" (round {loop_round})"
-    return _stop_notice(
+    notice = _stop_notice(
         str(cause or ""),
         where=where,
         issue_url=issue_url,
         pull_url=pull_url,
         restart_here=restart_here,
     )
+    return marked(marks.ACT, notice, to=mention(user))
 
 
 def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = False) -> str:
@@ -534,11 +549,10 @@ def question_text(user: str | None, issue_url: str = "", *, answer_here: bool = 
     ``answer_here`` adds how to answer in the thread, only where that works.
     """
 
-    who = mention(user)
     notice = f"There's a question for you on this ticket.\n{_ask(_ANSWER_THERE, issue_url)}"
     if answer_here:
         notice = f"{notice}\n{_ANSWER_HERE}"
-    return f"{who} {notice}" if who else notice
+    return marked(marks.QUESTION, notice, to=mention(user))
 
 
 def with_questions(posted: str, issue_url: str, questions: Sequence[str]) -> str:
@@ -553,12 +567,13 @@ def with_questions(posted: str, issue_url: str, questions: Sequence[str]) -> str
     return f"{opening}\n\n{_question_list(questions)}\n\n{ask}"
 
 
+_READY: Final = "The pull request is ready for you to review"
+
+
 def ready_text(user: str | None, url: str) -> str:
     """The one notify reply for a request whose pull request is open."""
 
-    who = mention(user)
-    notice = _ask("The pull request is ready for you to review", url)
-    return f"{who} {notice}" if who else notice
+    return marked(marks.DONE, _ask(_READY, url), to=mention(user))
 
 
 # Why a run that asked for a person needs nobody any more, by its recorded state.
@@ -578,7 +593,7 @@ _HELP_OVER_TEXT: Final[dict[str, str]] = {
         "The question on this ticket has been answered. The work is continuing, and there's "
         "nothing you need to do right now."
     ),
-    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged successfully.",
+    HELP_OVER_MERGED: f"{_NO_LONGER} The pull request was merged successfully. {marks.DONE}",
     HELP_OVER_CLOSED: (f"{_NO_LONGER} The pull request was closed, so there's nothing left to do."),
     HELP_OVER_CANCELLED: (
         f"{_NO_LONGER} The ticket was closed or its factory label was removed, so there's nothing "
@@ -595,12 +610,42 @@ def help_over_text(state: str, pull_url: str) -> str:
     """
 
     if state == HELP_OVER_CHECKS_PASSED:
-        return _ask(
-            "This run no longer needs your help to continue. The pull request's checks have "
-            "passed. The pull request is ready for you to review",
-            pull_url,
+        over = (
+            "This run no longer needs your help to continue. The pull request's checks have passed."
         )
-    return _HELP_OVER_TEXT[state]
+        return f"{marked(marks.NOTHING_TO_DO, over)}\n{ready_text(None, pull_url)}"
+    return marked(marks.NOTHING_TO_DO, _HELP_OVER_TEXT[state])
+
+
+# The latest status of a run, which the first message of its thread ends with.
+ROOT_WORKING: Final = "working"
+ROOT_NEEDS_HELP: Final = "needs_help"
+ROOT_QUESTION: Final = "question"
+ROOT_READY: Final = "ready"
+ROOT_MERGED: Final = "merged"
+ROOT_CLOSED: Final = "closed"
+ROOT_CANCELED: Final = "canceled"
+_SEE_THREAD: Final = "Please see this thread for details."
+_ROOT_STATUS_TEXT: Final[dict[str, str]] = {
+    ROOT_WORKING: f"{marks.WORKING} In progress",
+    ROOT_NEEDS_HELP: f"{marks.ACT} Needs help\n{_SEE_THREAD}",
+    ROOT_QUESTION: f"{marks.QUESTION} Waiting for an answer\n{_SEE_THREAD}",
+    ROOT_READY: f"{marks.DONE} Ready for review",
+    ROOT_MERGED: f"{marks.NOTHING_TO_DO} Merged",
+    ROOT_CLOSED: f"{marks.NOTHING_TO_DO} Closed without merging",
+    ROOT_CANCELED: f"{marks.CANCELED} Canceled",
+}
+
+
+def with_latest_status(root: str, status: str | None) -> str:
+    """The first message of a thread, ending with the run's latest status.
+
+    ``status`` is None for a message an earlier release posted, which has no such line.
+    """
+
+    if status is None:
+        return root
+    return f"{root}\nLatest Status: {_ROOT_STATUS_TEXT[status]}"
 
 
 def card_reports(rows: Sequence[dict[str, object]]) -> tuple[CardReport, ...]:
@@ -637,19 +682,20 @@ _PUBLIC_STAGES = {
     "wait_ci": ("waiting for the checks", "while waiting for the checks"),
 }
 PUBLIC_STARTING_TEXT: Final = (
+    f"{marks.STARTED} "
     "Work on this ticket has started. You'll get a message here when the pull request is ready, "
     "or if your help is needed."
 )
 _PUBLIC_LINES: dict[str, str] = {
     "starting": PUBLIC_STARTING_TEXT,
-    "working": "In progress.",
-    "needs a person": "Paused. Please see the message below.",
-    "finished": "Finished.",
-    "stopped": "This run was canceled. There's nothing you need to do.",
+    "working": f"{marks.WORKING} In progress.",
+    "needs a person": f"{marks.PAUSED} Paused. Please see the message below.",
+    "finished": f"{marks.DONE} Finished.",
+    "stopped": f"{marks.CANCELED} This run was canceled. There's nothing you need to do.",
     # A question notice follows only when the asked person is linked in Slack.
     "waiting on answers": (
-        "There's a question for you on this ticket. Please answer it there, and the work will "
-        "continue."
+        f"{marks.QUESTION} There's a question for you on this ticket. Please answer it there, and "
+        "the work will continue."
     ),
 }
 _PUBLIC_STATES: dict[str, CardState] = {
@@ -679,7 +725,7 @@ def render_public_card(
     )
     doing, _ = _PUBLIC_STAGES.get(phase or "", ("", ""))
     working = state == "working" and doing
-    lines = [f"In progress: {doing}." if working else _PUBLIC_LINES[state]]
+    lines = [f"{marks.WORKING} In progress: {doing}." if working else _PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
     if state == "waiting on answers" and answer_here:
@@ -698,6 +744,13 @@ __all__ = [
     "HELP_OVER_MERGED",
     "HELP_OVER_WORKING",
     "PUBLIC_STARTING_TEXT",
+    "ROOT_CANCELED",
+    "ROOT_CLOSED",
+    "ROOT_MERGED",
+    "ROOT_NEEDS_HELP",
+    "ROOT_QUESTION",
+    "ROOT_READY",
+    "ROOT_WORKING",
     "CardRender",
     "CardReport",
     "CardRequest",
@@ -716,5 +769,6 @@ __all__ = [
     "render_card",
     "render_public_card",
     "starting_text",
+    "with_latest_status",
     "with_questions",
 ]

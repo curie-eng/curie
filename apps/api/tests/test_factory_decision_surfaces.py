@@ -556,7 +556,7 @@ def _slack_offers(stack: Stack, case: Case) -> list[str]:
         call.text
         for call in stack.slack.delivered_posts(FACTORY_TOKEN)
         if call.params.get("thread_ts") == case.world.run.root_ts
-        and call.text.startswith("This run needs your decision (")
+        and call.text.startswith("🙋 This run needs your decision (")
     ]
 
 
@@ -593,7 +593,7 @@ def test_one_decision_reads_the_same_on_github_slack_and_the_console(stack: Stac
     # Slack: the worker's post in the run's mapped thread.
     (offer,) = _slack_offers(stack, case)
     assert offer.startswith(
-        f"This run needs your decision ({ref}): "
+        f"🙋 This run needs your decision ({ref}): "
         "may it make this fix at the Autonomous level?"
     )
     assert once in offer.splitlines() and always in offer.splitlines()

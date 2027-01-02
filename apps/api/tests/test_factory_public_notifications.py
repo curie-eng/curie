@@ -216,7 +216,7 @@ def test_a_stop_with_an_open_pull_request_links_the_ticket_and_the_pull_request(
         if "It stopped" in c.text
     ]
     assert stop == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "It stopped while writing the change. "
         "An internal error ended the run before it had a result.\n"
         f"The pull request is still open: https://github.com/{REPO}/pull/{pr}\n"
@@ -250,7 +250,7 @@ def test_a_public_budget_stop_asks_for_the_rest_on_the_open_pull_request(
         if "It stopped" in c.text
     ]
     assert stop == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "It stopped while writing the change. "
         "It reached the cost limit for one run before it finished.\n"
         "Please ask an administrator to raise the limit, then ask for the rest in a comment on "

@@ -158,7 +158,8 @@ def graph_payload() -> dict[str, Any]:
         ("0217", False),
         ("0219", False),
         ("0220", False),
-        ("0221", True),
+        ("0221", False),
+        ("0222", True),
         ("0000", True),
         ("future-expand", True),
     ],
@@ -232,11 +233,12 @@ def test_candidate_window_requires_schema_for_decision_closure() -> None:
     Hosted connector state token generation and withdrawal trigger (ADR 0311) require 0217.
     Publication pull request text digests require 0219.
     The 0220 merge revision joins both chains.
-    Durable normalized signal occurrences (ADR 0312) require 0221, the floor.
+    Durable normalized signal occurrences (ADR 0312) require 0221.
+    The latest status of a factory Slack root requires 0222, the floor.
     """
     window = shared().load_metadata().window
-    assert window.schema_min == "0221"
-    assert window.schema_head == "0221"
+    assert window.schema_min == "0222"
+    assert window.schema_head == "0222"
 
 
 @pytest.mark.parametrize("mutation", ["bounds", "parent", "cycle", "duplicate", "type"])
