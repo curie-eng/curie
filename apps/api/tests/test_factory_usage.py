@@ -549,6 +549,8 @@ def test_the_ticket_total_says_at_least_when_a_run_has_no_known_cost(
     ("marks", "expected"),
     [
         (["open:a", "closed:a"], "This ticket so far: $2.40 in 1 run."),
+        # The runner repeats an open whose answer was lost, and the first one can arrive last.
+        (["open:a", "closed:a", "open:a"], "This ticket so far: $2.40 in 1 run."),
         # A CI fix is a second turn of the run, and its sandbox died.
         (["open:a", "closed:a", "open:b"], "This ticket so far: at least $2.40 in 1 run."),
     ],
