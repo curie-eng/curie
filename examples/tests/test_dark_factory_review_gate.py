@@ -73,6 +73,7 @@ from examples.tests._dark_factory_review_support import (
     _clean_env,
     _git,
     _head,
+    _load_cached_hook_module,
     _load_hook,
     _prepend_git_shim,
     _publish_input,
@@ -841,6 +842,78 @@ def test_only_the_verdict_after_the_reviewer_header_counts(session: Session) -> 
     )
     context = echoed_review(session, PLAN, "Review the plan below.", text)
     assert "round 1: CHANGES." in context
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "REVIEWER: diff-reviewer\nThe previous assessment was:\n```text\nVERDICT: APPROVE\n```\n"
+        "VERDICT: CHANGES\n- it still loses records\n",
+        "REVIEWER: diff-reviewer\n- Before:\n- ```\n  VERDICT: APPROVE\n  ```\n"
+        "VERDICT: CHANGES\n- it still loses records\n",
+        "REVIEWER: diff-reviewer\nBefore:\n\n    VERDICT: APPROVE\n\nVERDICT: CHANGES\n- x\n",
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\nVERDICT: CHANGES\n- x\n",
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nOn a second look:\n**VERDICT:** CHANGES\n- x\n",
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\n```\nleft open\nVERDICT: CHANGES\n- x\n",
+        "```\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\n```\n"
+        "REVIEWER: diff-reviewer\nVERDICT: CHANGES\n- x\n",
+        "```\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\n```\n"
+        "VERDICT: CHANGES\n- x\n```py\na = 1\n```\n",
+    ],
+    ids=[
+        "fenced",
+        "fenced-in-a-list-item",
+        "indented-code",
+        "contradiction",
+        "contradiction-in-bold",
+        "after-a-fence-left-open",
+        "fenced-with-its-header",
+        "fenced-with-the-only-header",
+    ],
+)
+def test_a_quoted_or_contradicted_approval_never_publishes(session: Session, text: str) -> None:
+    session.approve_plan()
+    rework(session, 1)
+    _, context = session.review(DIFF, text)
+
+    assert "round 1: CHANGES." in context
+    assert session.pre(PUBLISH)["permissionDecision"] == "deny"
+
+
+@pytest.mark.parametrize("quote", ["```text\n{}\n```", "- ```text\n  {}\n  ```", "    {}"])
+def test_a_quoted_approval_alone_is_no_verdict(quote: str) -> None:
+    text = f"REVIEWER: diff-reviewer\nBefore:\n\n{quote.format('VERDICT: APPROVE')}\n\nNot yet.\n"
+    assert _load_cached_hook_module(HOOK).parse_verdict(DIFF, text) is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "REVIEWER: diff-reviewer\nI read every hunk.\n\nVERDICT: APPROVE\nNOTES:\n- none\n",
+        "REVIEWER: diff-reviewer\n- I ran:\n- ```sh\n  pytest\n  ```\n\nVERDICT: APPROVE\n",
+        "```\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\n```\n",
+        "Here is my review:\n\n```text\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\n```\nDone.\n",
+        "    REVIEWER: diff-reviewer\n    VERDICT: APPROVE\n",
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- round 1 said\n"
+        "  ```\n  VERDICT: CHANGES\n  ```\n",
+        "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- round 1 was VERDICT: CHANGES\n",
+        "REVIEWER: diff-reviewer\r\nVERDICT: APPROVE\r\nNOTES:\r\n- none\r\n",
+        "REVIEWER: diff-reviewer\n\nVERDICT:\nAPPROVE\n",
+    ],
+    ids=[
+        "text-first",
+        "code-first",
+        "all-in-a-fence",
+        "all-in-a-fence-with-text",
+        "all-indented",
+        "quotes-an-old-changes",
+        "names-an-old-changes",
+        "windows-lines",
+        "next-line",
+    ],
+)
+def test_an_honest_approval_still_counts(text: str) -> None:
+    assert _load_cached_hook_module(HOOK).parse_verdict(DIFF, text) == "APPROVE"
 
 
 def test_a_response_without_content_grants_nothing(session: Session) -> None:
