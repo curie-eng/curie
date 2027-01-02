@@ -627,3 +627,16 @@ def test_agents_nested_is_delivered_on_first_read_below_it(workspace: Path, tmp_
     assert read_context(instructions, target) == ""
     assert "PKG-AGENTS-RULE" in read_context(instructions, target, agent="a1")
     assert hook(instructions, "PostToolUse", {"tool_input": {"pattern": "x"}}) == {}
+
+
+def test_nested_files_say_which_one_wins_when_the_root_has_none(workspace: Path) -> None:
+    write(workspace / "pkg" / "CLAUDE.md", "PKG-CLAUDE-RULE\n")
+    write(workspace / "pkg" / "AGENTS.md", "PKG-AGENTS-RULE\n")
+    target = write(workspace / "pkg" / "module.py", "x = 1\n")
+    instructions = WorkspaceInstructions(workspace)
+    assert instructions.load() is None
+
+    nested = read_context(instructions, target)
+
+    assert nested.index("PKG-CLAUDE-RULE") < nested.index("PKG-AGENTS-RULE")
+    assert "CLAUDE.md takes precedence over AGENTS.md" in nested

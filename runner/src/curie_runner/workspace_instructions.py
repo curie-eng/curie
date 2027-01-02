@@ -65,7 +65,8 @@ FRAMING = (
 NESTED_FRAMING = (
     "Repository instructions for this directory follow, with the same authority as "
     "the repository instruction files shown at session start. They apply to files "
-    "at or below the directory."
+    "at or below the directory. When the directory has both CLAUDE.md and AGENTS.md, "
+    "CLAUDE.md takes precedence over AGENTS.md."
 )
 
 # One file, and one whole section with its framing, in encoded bytes. The
