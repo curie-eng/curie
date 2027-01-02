@@ -14,6 +14,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
+from curie_internal.factory_cause import SETTLED_NO_CHANGE
 from curie_internal.requester_coding_instructions import EvidenceState
 from curie_telemetry.redact import redact_text
 from sqlalchemy import and_, case, exists, func, literal, or_, select, update
@@ -32,7 +33,7 @@ from .. import (
     transcripts,
 )
 from ..config import get_settings
-from ..factory_no_change import no_change_marker_line
+from ..factory_no_change import no_change_marker_line, no_change_reason
 from ..factory_reply_target import is_issue_follow_up, is_relabel_objective
 from ..factory_retry_policy import Disposition, DispositionKind, RetryFacts, RetrySafety
 from ..factory_slack_public import reserve_public_root
@@ -1309,6 +1310,26 @@ def _has_no_change_marker(detail: str | None) -> bool:
     return no_change_marker_line(detail) is not None
 
 
+async def _answer_settled_no_change(
+    session: AsyncSession,
+    work_item: WorkItem,
+    request: ExecutionRequest,
+    detail: str | None,
+) -> bool:
+    """A ticket revision an authorized answer queued may settle with no change.
+
+    The answer must have created this request for the WorkItem's current
+    question round, and the run must end with the declared no-change reply.
+    A self-decided no-change or a run without an answer never qualifies.
+    """
+
+    if request.reply_target_kind != "issue" or no_change_reason(detail) is None:
+        return False
+    return await factory_questions.answer_settled_current_round(
+        session, work_item.id, request.id
+    )
+
+
 async def _unchanged_follow_up(
     session: AsyncSession,
     work_item: WorkItem,
@@ -2216,8 +2237,18 @@ async def terminalize_execution(
             # The question ending (#5785): a request whose posted questions
             # are this WorkItem's current round settles completed, so it never
             # spends an automatic failure successor and is never needs-human.
+            # An ADR 0299 decision ask is also questions_asked and must win
+            # over the answer-settled no-change outcome (#6456).
             status = "completed"
             cause = factory_questions.QUESTIONS_ASKED
+        elif not is_maintenance and await _answer_settled_no_change(
+            session, work_item, request, detail
+        ):
+            # #6456: an authorized answer on the ticket settled the ticket and
+            # the run made no code change. This is its own completed outcome,
+            # never a failure and never needs-human.
+            status = "completed"
+            cause = SETTLED_NO_CHANGE
     if status == "failed" and cause.strip() == "approval_create_failed":
         pending = await session.scalar(
             select(Publication.id)

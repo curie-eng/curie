@@ -23,6 +23,7 @@ import {
   ApprovalsLink,
   StatePill,
   causeText,
+  isSettledNoChange,
   issueRef,
   type LaneId,
   type State,
@@ -53,6 +54,10 @@ function byLane(items: WorkItemOutcome[]) {
   const lanes: Record<LaneId, WorkItemOutcome[]> = { queued: [], running: [], "needs-you": [], shipped: [] };
   let cancelled = 0;
   for (const item of items) {
+    if (isSettledNoChange(item)) {
+      lanes.shipped.push(item);
+      continue;
+    }
     const lane = STATE_LANE[item.state];
     if (lane) lanes[lane].push(item);
     else cancelled += 1;
@@ -411,6 +416,8 @@ function LaneCard({
       <div style={{ margin: "4px 0 8px", lineHeight: 1.35 }}>{item.title ?? ref}</div>
       {lane === "needs-you" ? (
         <div style={{ fontSize: 11, color: C.warn, margin: "-2px 0 8px", lineHeight: 1.35 }}>{causeText(item)}</div>
+      ) : isSettledNoChange(item) ? (
+        <div style={{ fontSize: 11, color: C.text2, margin: "-2px 0 8px", lineHeight: 1.35 }}>{causeText(item)}</div>
       ) : null}
       {stages.length > 0 ? (
         <div data-testid="factory-card-track" style={{ display: "flex", gap: 3, marginBottom: 8 }}>
@@ -425,7 +432,7 @@ function LaneCard({
         </div>
       ) : null}
       <Meta>
-        <StatePill state={item.state} />
+        <StatePill state={item.state} settled={isSettledNoChange(item)} />
         <OriginChip item={item} />
         {lane === "needs-you" && item.state === "awaiting_approval" ? <><ApprovalsLink /><WaitingLink item={item} /></> : null}
         {lane === "shipped" && item.pr ? (

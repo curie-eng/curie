@@ -4,9 +4,9 @@ Tiny Factory sets ``TF_CHANGED_FILES`` to the newline-separated list of
 files changed in the run and executes the command named by the ``check:``
 line in ``tiny-factory.yaml``. This script reads that variable, lints and
 type-checks the changed Python files, then runs the matching tests that
-can pass without Postgres or Valkey. It does not change what the
-repository CI runs; it only makes the Tiny Factory check fast and honest
-about which tests it could not run offline.
+can pass without Postgres, Valkey, or network access. It does not change
+what the repository CI runs; it only makes the Tiny Factory check fast and
+honest about which tests it could not run offline.
 
 Tests that need Postgres or Valkey are deselected by fixture name and
 printed as ``check: NOT RUN (needs Postgres/Valkey): <nodeid>``. The
@@ -95,6 +95,15 @@ ROOT_DB_FIXTURES = frozenset(
 )
 
 OPENAPI_DRIFT_TEST = "apps/api/tests/test_openapi_drift.py"
+
+# Test files whose cases require network access or installed application
+# packages, so they cannot run in the offline check. Repository CI runs them
+# in the online environment.
+ONLINE_ONLY_TEST_FILES = frozenset(
+    {
+        "packages/protected-hooks/tests/test_schema_serving.py",
+    }
+)
 
 # Exact skip message prefixes raised by the shared test-support helpers
 # when Postgres or Valkey is unreachable and CI does not require them:
@@ -330,6 +339,10 @@ def main(
             return code
 
     test_files = collect_test_files(root, existing)
+    online_only = [relative for relative in test_files if relative in ONLINE_ONLY_TEST_FILES]
+    for relative in online_only:
+        print(f"check: NOT RUN (needs network): {relative}")
+    test_files = [relative for relative in test_files if relative not in ONLINE_ONLY_TEST_FILES]
     if not test_files:
         print("check: no matching offline Python tests (ruff/mypy only)")
         return 0

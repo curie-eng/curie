@@ -14,7 +14,7 @@ import {
   type MemoryRule,
   type WorkItemOutcome,
 } from "../../api/client";
-import { ApprovalsLink, OriginChip, STATE_LABEL, causeText, issueRef, plainCode } from "./factoryParts";
+import { ApprovalsLink, OriginChip, STATE_LABEL, causeText, isSettledNoChange, issueRef, plainCode } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Factory outcomes console (#2577): the GitHub-issue-driven agent's queue of
@@ -180,7 +180,7 @@ function WorkItemRow({ item, onOpen }: { item: WorkItemOutcome; onOpen: () => vo
           color: C.text2,
         }}
       >
-        {STATE_LABEL[item.state]}
+        {isSettledNoChange(item) ? "Settled" : STATE_LABEL[item.state]}
       </span>
       <a
         href={item.tracker.url}
@@ -305,7 +305,7 @@ function WorkItemDetail({ item, onChanged }: { item: WorkItemOutcome; onChanged:
         ) : null}
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>state</div>
-          <div>{STATE_LABEL[item.state]}</div>
+          <div>{isSettledNoChange(item) ? "Settled" : STATE_LABEL[item.state]}</div>
         </div>
         <div>
           <div style={{ color: C.muted, fontSize: 11, marginBottom: 3 }}>cause</div>

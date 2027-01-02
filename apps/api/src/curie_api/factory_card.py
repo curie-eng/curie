@@ -112,6 +112,8 @@ class CardInput:
     next_owner: str | None = None
     # A questions_asked completion that is not waiting on an outstanding round.
     questions_asked: bool = False
+    # A ticket an authorized answer settled with no code change (#6456).
+    settled_no_change: bool = False
     pr_outcome: PullRequestOutcome | None = None
 
 
@@ -256,6 +258,7 @@ def render_card(card: CardInput) -> str:
         retrying=card.retrying,
         waiting_on_answers=card.waiting_on_answers,
         questions_asked=card.questions_asked,
+        settled_no_change=card.settled_no_change,
         pr_outcome=card.pr_outcome,
     )
     subject = f"{card.repo} #{card.issue_number}"
@@ -290,6 +293,8 @@ def render_card(card: CardInput) -> str:
     )
     if card.no_pull_request:
         state_line = "No pull request published"
+    if card.settled_no_change:
+        state_line = "Settled · nothing needs to change"
     if card.waiting_on_answers:
         state_line = "Waiting on answers"
     elif card.questions_asked:

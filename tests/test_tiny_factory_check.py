@@ -127,6 +127,24 @@ def test_empty_changed_files_exits_zero_without_running_anything(
     assert "check: no matching offline Python tests (ruff/mypy only)" in (capsys.readouterr().out)
 
 
+def test_online_only_test_file_is_not_run_offline(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    relative = "packages/protected-hooks/tests/test_schema_serving.py"
+    _touch(tmp_path, relative)
+    runner, _runner_calls = _fake_runner({})
+    pytest_main, pytest_calls = _fake_pytest_main(0)
+    code = check.main(
+        root=tmp_path,
+        env={"TF_CHANGED_FILES": relative},
+        runner=runner,
+        pytest_main=pytest_main,
+    )
+    assert code == 0
+    assert pytest_calls == []
+    assert f"check: NOT RUN (needs network): {relative}" in capsys.readouterr().out
+
+
 def test_openapi_change_selects_the_drift_test(tmp_path: Path) -> None:
     _touch(tmp_path, "apps/api/openapi.json")
     _touch(tmp_path, "apps/api/tests/test_openapi_drift.py")

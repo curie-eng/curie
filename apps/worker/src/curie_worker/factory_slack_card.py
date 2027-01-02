@@ -30,6 +30,7 @@ from curie_internal.factory_cause import (
     NOTICE_TICKET_ASKS,
     PERSONAL_RESUME_STEPS,
     RESTART_CAUSES,
+    SETTLED_NO_CHANGE,
     cause_text,
     notice_cause_text,
     stop_cause,
@@ -175,6 +176,23 @@ def _http(url: str | None) -> str | None:
 
 def _sentence(value: str) -> str:
     return value[:1].upper() + value[1:] if value else value
+
+
+def _no_change_answer(detail: str | None) -> str | None:
+    """The bounded reason after the declared no-change marker, as plain text."""
+
+    if not detail:
+        return None
+    for line in detail.splitlines():
+        candidate = line.lstrip().lstrip(">*_").lstrip()
+        if candidate.startswith("No changes needed:"):
+            reason = candidate.removeprefix("No changes needed:").strip()
+            if reason.startswith("** "):
+                reason = reason[3:]
+            if not reason:
+                return None
+            return reason if len(reason) <= 240 else reason[:237].rstrip() + "..."
+    return None
 
 
 @dataclass(frozen=True)
@@ -377,6 +395,23 @@ def render_card(subject: CardSubject, request: CardRequest, *, now: datetime) ->
         if url is not None:
             label = f"View pull request {number}".rstrip()
             links.append(MessageLink(label=label[:_LINK_LABEL_MAX], url=url))
+    elif state == "finished" and request.terminal_cause == SETTLED_NO_CHANGE:
+        answer = _no_change_answer(request.detail)
+        settled = ":white_check_mark: *Settled.* Nothing needs to change."
+        if answer:
+            rendered_answer = escaped(answer)
+            settled += f" The answer: {rendered_answer}"
+            if not rendered_answer.endswith((".", "!", "?")):
+                settled += "."
+        settled += " Please close the ticket if that's right."
+        body.extend(["", settled])
+        url = _http(subject.issue_url)
+        if url is not None:
+            links.append(
+                MessageLink(
+                    label=f"View issue {subject.issue_label}"[:_LINK_LABEL_MAX], url=url
+                )
+            )
     elif state == "needs a person":
         # A recorded personal provider rejection stays the rejection sentence
         # after the owner reconnects. A recorded enrollment fence stays the
@@ -469,6 +504,13 @@ def _stop_notice(
     only to a text that asks for the label again.
     """
 
+    if cause == SETTLED_NO_CHANGE:
+        lines = [
+            NOTICE_HEADLINES.get(cause, _NEEDS_HELP),
+            escaped(notice_cause_text(cause)),
+        ]
+        lines.append(_ask("Please close the ticket if that is right", issue_url))
+        return "\n".join(lines)
     happened = notice_cause_text(cause)
     # A cause that only ends a run with a pull request already says where it stopped.
     general = cause not in NOTICE_HEADLINES and (
@@ -682,6 +724,8 @@ def render_public_card(
     lines = [f"In progress: {doing}." if working else _PUBLIC_LINES[state]]
     if terminal_cause == "maintenance_refused":
         lines.append(_sentence(cause_text(terminal_cause)))
+    if terminal_cause == SETTLED_NO_CHANGE:
+        lines.append("Nothing needs to change. Please close the ticket if that's right.")
     if state == "waiting on answers" and answer_here:
         lines.append(_ANSWER_HERE)
     if publication:

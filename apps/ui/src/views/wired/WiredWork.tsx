@@ -7,7 +7,7 @@ import { Card, Chip, Dot, EmptyState, Notice, TeamEyebrow } from "../../primitiv
 import { listWorkItems, type WorkItemOutcome } from "../../api/client";
 import { FactoryDetail } from "./FactoryDetail";
 import { WaitingLink } from "./WiredFactoryOnItsOwn";
-import { ApprovalsLink, ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, causeText, issueRef } from "./factoryParts";
+import { ApprovalsLink, ExtLink, OriginChip, REFETCH_MS, STAGE_COLOR, StatePill, causeText, isSettledNoChange, issueRef } from "./factoryParts";
 import { useFactoryAgent } from "./useFactoryAgent";
 import { useOptionalTeam } from "../../state/team";
 import { WORK_STATUSES, isDimmed, sourceText, triggerLabel, workOutcome, workStatus } from "./workStatus";
@@ -282,10 +282,14 @@ function WorkCard({ item, selected, onSelect }: { item: WorkItemOutcome; selecte
           <div data-testid="work-card-cause" style={{ fontSize: 11, color: workStatus(item) === "waiting-on-people" ? C.warn : C.text2, margin: "4px 0 8px", lineHeight: 1.35 }}>
             {causeText(item)}
           </div>
+        ) : isSettledNoChange(item) ? (
+          <div data-testid="work-card-cause" style={{ fontSize: 11, color: C.text2, margin: "4px 0 8px", lineHeight: 1.35 }}>
+            {causeText(item)}
+          </div>
         ) : null}
         {stages.length > 0 ? <div data-testid="work-card-track" style={{ display: "flex", gap: 3, margin: "8px 0" }}>{stages.map((stage) => <b key={stage.id} data-state={stage.state} title={`${stage.label}: ${stage.state}`} style={{ flex: 1, height: 4, borderRadius: 2, background: STAGE_COLOR[stage.state] }} />)}</div> : null}
         <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8, fontSize: 11, color: C.muted }}>
-          <StatePill state={item.state} />
+          <StatePill state={item.state} settled={isSettledNoChange(item)} />
           <OriginChip item={item} />
           {workStatus(item) === "waiting-on-people" && item.state === "awaiting_approval" ? <><ApprovalsLink /><WaitingLink item={item} /></> : null}
           {workStatus(item) === "completed" && item.pr ? <ExtLink href={item.pr.url} style={{ fontSize: 11 }}>{`PR #${item.pr.number}`}</ExtLink> : null}

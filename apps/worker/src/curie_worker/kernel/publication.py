@@ -210,6 +210,19 @@ async def _continuation_refused(
     return None
 
 
+async def _authorized_answer_started(self: Kernel, run: WorkItemRun) -> bool:
+    """Whether an authorized answer comment started this request (#6456)."""
+
+    if self._work_items is None:
+        return False
+    try:
+        async with asyncio.timeout(constants._REQUEST_STATUS_READ_TIMEOUT_S):
+            view = await self._work_items.get_request(run.request_id)
+    except (WorkItemConflict, WorkItemTransportError, TimeoutError):
+        return False
+    return view.answer_started is True
+
+
 async def _request_not_running(self: Kernel, run: WorkItemRun) -> str | None:
     """The request status when it is readable and not running, else None."""
 
@@ -239,11 +252,12 @@ async def _continue_unpublished(
     channel_read_grant: channel_read.TurnChannelReadGrant | None = None,
     attachment_turn: attachment_access.AttachmentAccessTurn | None = None,
 ) -> failures.TurnOutcome:
-    """Re-prompt an unpublished factory turn once, preserving explicit PR no-change replies.
+    """Re-prompt an unpublished factory turn once, preserving settled no-change replies.
 
     Merge tool evidence from both turns. Keep the first reply when the
-    continuation is empty, or ahead of a PR continuation that declines changes.
-    A continuation that cannot start is a runner failure, not an early stop (#3128).
+    continuation is empty, or ahead of a continuation that declines changes on
+    a recorded pull request or an authorized-answer-started run. A continuation
+    that cannot start is a runner failure, not an early stop (#3128).
     """
 
     parsed = parse_work_item_event_id(qevent.event_id)
@@ -265,11 +279,11 @@ async def _continue_unpublished(
     has_recorded_pr = bool(run.recorded_pr_url and run.recorded_pr_url.strip())
     no_change_prefix = "No changes needed:"
     read_only = _read_only_no_change_tools(outcome.tools_called, outcome.saw_side_effect)
-    if (
-        has_recorded_pr
-        and read_only
-        and outcome.assistant_text.strip().startswith(no_change_prefix)
-    ):
+    no_change_reply = read_only and outcome.assistant_text.strip().startswith(no_change_prefix)
+    answer_started: bool | None = None
+    if no_change_reply and not has_recorded_pr:
+        answer_started = await self._authorized_answer_started(run)
+    if no_change_reply and (has_recorded_pr or answer_started):
         return outcome
     left = run.bound_remaining_s(remaining_s)
     if left is not None and left <= constants._MIN_ATTEMPT_BUDGET_S:
@@ -462,17 +476,19 @@ async def _continue_unpublished(
         if not second.assistant_text.strip():
             second.assistant_text = outcome.assistant_text
         elif (
-            has_recorded_pr
-            and second.terminal_ok
+            second.terminal_ok
             and second.status in (SessionStatus.DONE, SessionStatus.IDLE_AWAITING_INPUT)
             and PLATFORM_PUBLISH_TOOL_NAME not in second.tools_called
             and second.assistant_text.strip().startswith(no_change_prefix)
             and outcome.assistant_text.strip()
         ):
-            first_reply = outcome.assistant_text.strip()
-            if not first_reply.startswith(no_change_prefix):
-                first_reply = f"{no_change_prefix} {first_reply}"
-            second.assistant_text = f"{first_reply}\n\n{second.assistant_text.strip()}"
+            if not has_recorded_pr and answer_started is None:
+                answer_started = await self._authorized_answer_started(run)
+            if has_recorded_pr or answer_started:
+                first_reply = outcome.assistant_text.strip()
+                if not first_reply.startswith(no_change_prefix):
+                    first_reply = f"{no_change_prefix} {first_reply}"
+                second.assistant_text = f"{first_reply}\n\n{second.assistant_text.strip()}"
         return second
     finally:
         if turn is not None:

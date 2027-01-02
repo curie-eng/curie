@@ -1114,6 +1114,26 @@ async def answer_started(
     return found is not None
 
 
+async def answer_settled_current_round(
+    session: AsyncSession, work_item_id: uuid.UUID, request_id: uuid.UUID
+) -> bool:
+    """Whether ``request_id`` is the revision an authorized answer queued for
+    the WorkItem's current question round (#6456).
+
+    The round row must still be ``answered`` and name this request as its
+    pending revision, and an answer receipt must record that an authorized
+    answer created it. A self-decided revision, a plain mention or a relabel
+    has no such linkage.
+    """
+
+    row = await session.scalar(
+        select(FactoryQuestionRound).where(FactoryQuestionRound.work_item_id == work_item_id)
+    )
+    if row is None or row.state != ANSWERED or row.pending_request_id != request_id:
+        return False
+    return await answer_started(session, work_item_id, request_id)
+
+
 def answer_request_id(issue: TrackerIssueRef, comment_id: str) -> uuid.UUID:
     """The id of the request an answer comment creates (decision 4.4).
 

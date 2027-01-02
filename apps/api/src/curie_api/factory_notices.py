@@ -38,6 +38,7 @@ from typing import Any
 
 import httpx
 from curie_internal.budget_stop import budget_stop
+from curie_internal.factory_cause import SETTLED_NO_CHANGE
 from curie_internal.factory_cause import cause_text as cause_text
 from curie_internal.factory_draft import REVIEW_NOT_APPROVED, UNAPPROVED_DRAFT_LINE
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
@@ -414,6 +415,8 @@ _PAUSED_FOR_UPGRADE_LINE = (
 def public_result_detail(cause: str, *, unchanged: bool, detail: str | None) -> str | None:
     """Keep an issue's free-form agent final out of its recorded result."""
 
+    if cause == SETTLED_NO_CHANGE:
+        return detail
     return None if cause in _AGENT_MESSAGE_CAUSES or unchanged else detail
 
 
@@ -438,6 +441,9 @@ def desired_label(
     if status == "completed" and cause == QUESTIONS_ASKED:
         # A cancelled WorkItem takes no answer, so the ticket stops asking.
         return "" if work_item_cancelled else QUESTIONS_LABEL
+    if status == "completed" and cause == SETTLED_NO_CHANGE:
+        # The ticket is settled and a person closes it; no state label applies.
+        return ""
     return _DESIRED_LABEL.get(status, "")
 
 
@@ -536,6 +542,16 @@ def result_section(
             )
         else:
             text = f"Questions asked{of_rounds}.\n"
+    elif cause == SETTLED_NO_CHANGE:
+        # A person's answer on the ticket settled it with no code change (#6456):
+        # its own neutral completed outcome, never a failure line.
+        answer = agent_no_change_answer(detail)
+        lines = ["Nothing needs to change."]
+        if answer:
+            lines.append(f"Settled by the answer: {answer}")
+        lines.append("Please close the ticket if that is right.")
+        lines.append(f"Cause: {cause}")
+        text = "\n".join(lines) + "\n"
     elif cause == "issue_cancelled" and superseded:
         text = (
             f"Stopped: the label was added again, so a new run replaced this one.\nCause: {cause}\n"
@@ -855,6 +871,7 @@ def status_body(
     answer_text: str | None = None,
     pr_outcome: PullRequestOutcome | None = None,
     opened_unapproved: bool = False,
+    settled_no_change: bool = False,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -887,7 +904,12 @@ def status_body(
         before, separator, recorded = (result or "").partition("\n### Recorded result\n")
         text = recorded if separator else before
         sentence = re.split(r"(?<=[.!?])\s+|\n", text.strip(), maxsplit=1)[0]
-        first_line = f"Curie · stopped: {sentence}"
+        settled = settled_no_change or bool(
+            result and re.search(r"(?m)^Cause: settled_no_change$", result)
+        )
+        first_line = (
+            f"Curie · settled: {sentence}" if settled else f"Curie · stopped: {sentence}"
+        )
         if sentence and result and re.search(r"(?m)^Cause: history_capacity$", result):
             displayed_result = (
                 before + separator + recorded.replace(sentence, "", 1)
@@ -2158,10 +2180,11 @@ async def _render(
                 label = labels.get(latest_note.phase, latest_note.phase)
                 progress = _inert_line(f"Last progress note: {label}: {latest_note.note}")[:300]
                 result += progress + "\n"
-    # An unchanged completion answered a question: the checklist would show
-    # steps that did not run. The card image stays.
+    # An unchanged completion answered a question, or a ticket answer settled
+    # with no code change: the checklist would show steps that did not run.
+    # The card image stays.
     answered = unchanged and request.status == "completed" and cause == "completed"
-    if answered:
+    if answered or (request.status == "completed" and cause == SETTLED_NO_CHANGE):
         view = None
     progress_line: str | None = None
     if follow_up_running and not any(
@@ -2183,6 +2206,7 @@ async def _render(
         answered=answered,
         waiting_on_answers=waiting_on_answers,
         questions_asked=questions_asked_completion(request.status, cause),
+        settled_no_change=request.status == "completed" and cause == SETTLED_NO_CHANGE,
         pr_outcome=pr_outcome,
     )
     pending_count = await session.scalar(
@@ -2288,7 +2312,10 @@ async def _render(
         # names the owner and action unknown and no agent text joins it.
         agent_answer = (
             agent_no_change_answer(row.detail)
-            if target.kind == "issue" and unchanged and run_handoff is not None
+            if target.kind == "issue"
+            and unchanged
+            and cause != SETTLED_NO_CHANGE
+            and run_handoff is not None
             else None
         )
         if success:
@@ -2366,7 +2393,11 @@ async def _render(
         if request.terminal_at is None and not continuing:
             lead_line = ANSWER_RECEIVED_LINE if answer_started else INVESTIGATING_LINE
     context_lines = []
-    if answer_started and (continuing or lead_line is None or result is not None):
+    if (
+        answer_started
+        and cause != SETTLED_NO_CHANGE
+        and (continuing or lead_line is None or result is not None)
+    ):
         context_lines.append(ANSWER_RECEIVED_LINE)
     if continuing:
         context_lines.append(f"Continuing on the existing pull request: {pr_url}")
@@ -2422,6 +2453,7 @@ async def _render(
         answer_text=answer_text,
         pr_outcome=pr_outcome,
         opened_unapproved=opened_unapproved,
+        settled_no_change=request.status == "completed" and cause == SETTLED_NO_CHANGE,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")

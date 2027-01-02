@@ -1280,10 +1280,11 @@ _EXPECTED_USES = {
         "marker_for",
     },
     # The internal request view reports whether this request's round is
-    # posted (#5785). It reads the row state only and writes nothing; proved
-    # beside an older finish in
+    # posted (#5785) and whether an authorized answer started it (#6456). It
+    # reads the row state only and writes nothing; proved beside an older
+    # finish in
     # test_the_request_view_beside_an_older_replica_reports_only_a_posted_round.
-    "curie_api/routers/work_items.py": {"round_posted"},
+    "curie_api/routers/work_items.py": {"round_posted", "answer_started"},
     # An answer's follow-up refused a start on a merged or closed pull request
     # ends at that refusal (#5786). It only reads the answer receipt and writes
     # no round state; an older replica keeps deferring the same request to its
@@ -1295,6 +1296,7 @@ _EXPECTED_USES = {
         "OUTSTANDING",
         "QUESTIONS_ASKED",
         "QUESTION_ROUNDS_EXHAUSTED",
+        "answer_settled_current_round",
         "locked_round",
         "rows_an_older_replica_settled",
         *OLDER_REPLICA_LACKS,

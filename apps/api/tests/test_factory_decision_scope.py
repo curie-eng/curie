@@ -83,7 +83,7 @@ from test_factory_question_ending import (
 )
 from test_factory_scope import BASE as CATALOG
 from test_factory_scope import DictFiles, Opener, _bytes, add, modify
-from test_factory_terminus import _reconcile
+from test_factory_terminus import _finish_unpublished, _reconcile
 from test_github_answer_intake import (  # noqa: F401  (fixture)
     ANSWER,
     WRITER,
@@ -783,6 +783,35 @@ def test_a_round_answer_still_admits_when_no_decision_waits(world: World) -> Non
     result = _deliver(world, "webhook", comment, 7331)
     assert result is not None and result["status"] == "factory_admitted"
     assert len(_requests(asker.work_item_id)) == 2
+
+
+def test_an_answer_started_request_with_a_decision_never_settles_no_change(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ADR 0299 decision asks win over the answer-settled no-change ending."""
+
+    asker = _outstanding(world, 7332)
+    first = world.github.add_comment(7332, ANSWER, user=WRITER)
+    admitted_answer = _deliver(world, "webhook", first, 7332)
+    assert admitted_answer is not None and admitted_answer["status"] == "factory_admitted"
+    (answer_id,) = [r["id"] for r in _requests(asker.work_item_id) if r["id"] != asker.request_id]
+
+    answering = _take_over(asker, answer_id)
+    _govern(world.client, monkeypatch, asker.work_item_id)
+    response = _scope(answering, _body(CONTRACT))
+    assert response.status_code == 200, response.text
+    assert response.json()["outcome"] == "decision_pending"
+
+    finished = _finish_unpublished(
+        world.client,
+        answer_id,
+        cause="no_pull_request",
+        detail="No changes needed: the ticket was already settled.",
+    )
+    assert finished.status_code == 200, finished.text
+    assert _request(answer_id) == {"status": "completed", "terminal_cause": "questions_asked"}
+    (decision,) = _decisions(asker.work_item_id)
+    assert (decision["state"], decision["asking_request_id"]) == ("outstanding", answer_id)
 
 
 # No extra work while a decision waits (R11) ---------------------------------------------

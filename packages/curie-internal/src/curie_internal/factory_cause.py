@@ -9,6 +9,9 @@ from __future__ import annotations
 from .budget_stop import budget_stop
 from .factory_draft import REVIEW_NOT_APPROVED
 
+# A ticket settled by a person's answer with no code change (#6456). It is a
+# completed outcome, never a failure.
+SETTLED_NO_CHANGE = "settled_no_change"
 PERSONAL_RESUME_RUNTIME_LIVE = "Curie is still stopping the previous run. Try again shortly."
 PERSONAL_RESUME_STEPS = (
     "The owner can reconnect or replace the enrollment on the Claude plan page if needed. "
@@ -117,6 +120,10 @@ _CAUSE_TEXT = {
     ),
     "early_stop": "the agent stopped before doing any work on the issue.",
     "no_pull_request": "the run ended without publishing a pull request.",
+    SETTLED_NO_CHANGE: (
+        "a person's answer on the ticket settled it and nothing needs to change. "
+        "Please close the ticket if that is right."
+    ),
     # The question ending and its round cap (#5785).
     "questions_asked": (
         "the run posted its questions on the ticket and ended. Please answer in a plain comment on "
@@ -244,6 +251,9 @@ def cause_text(cause: str) -> str:
 # then gives the link. Only the causes with something clearer to say are here.
 _NOTICE_TEXT = {
     "no_pull_request": "There's no pull request yet.",
+    SETTLED_NO_CHANGE: (
+        "Nothing needs to change; a person's answer on the ticket settled it."
+    ),
     "model_credit_exhausted": (
         "This may clear up by itself once other runs finish. If it happens again, please add "
         "credits or raise the key's limit."
@@ -278,6 +288,7 @@ _NOTICE_TEXT = {
 }
 # The first line of a notice, when it is not the general one.
 NOTICE_HEADLINES = {
+    SETTLED_NO_CHANGE: "This ticket is settled.",
     "model_credit_exhausted": "This run is paused because the model account is low on credit.",
     "model_rate_limited": "This run is paused because the model provider is limiting requests.",
 }
