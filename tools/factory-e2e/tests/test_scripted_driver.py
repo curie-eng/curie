@@ -2543,7 +2543,7 @@ def _slack_run(
         card = call("chat.postMessage", {"text": "card", "thread_ts": root["ts"]})
         call("chat.update", {"ts": card["ts"], "text": "card, finished"})
         # Another scenario's thread: ignored.
-        call("chat.postMessage", {"text": "Factory run: other", "thread_ts": "9.9"})
+        call("chat.postMessage", {"text": "🏭 Factory run: other", "thread_ts": "9.9"})
         if extra_card:
             call("chat.postMessage", {"text": "card again", "thread_ts": root["ts"]})
         if ready is not None:

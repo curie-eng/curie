@@ -88,7 +88,7 @@ ADMIN = Actor(id="platform-key", login="platform key")
 def test_decision_prompt_is_terse(level: int | None, question: str, reply: str) -> None:
     body = render_decision("D-12345678v1", level, True, category="shared_contract")
     assert body.splitlines()[:2] == [
-        f"This run needs your decision (D-12345678v1): may it make this fix {question}?",
+        f"🙋 This run needs your decision (D-12345678v1): may it make this fix {question}?",
         "Category: shared_contract",
     ]
     assert f"allow once D-12345678v1 level {reply}" in body
@@ -191,7 +191,7 @@ class Thread:
         return [call.text for call in self.replies() if call.text.startswith(prefix)]
 
     def offers(self) -> list[str]:
-        return self.texts("This run needs your decision (")
+        return self.texts("🙋 This run needs your decision (")
 
     def store(self, engine: AsyncEngine, owner: str) -> PostgresFactorySlackStore:
         return PostgresFactorySlackStore(
@@ -449,7 +449,7 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
 
     (offer,) = thread.offers()
     assert offer == (
-        f"This run needs your decision ({ref}): "
+        f"🙋 This run needs your decision ({ref}): "
         "may it make this fix at the Autonomous level?\n"
         "Please mention this app in a reply in this thread, with one of these lines:\n"
         f"allow once {ref} level 4\n"
@@ -460,9 +460,9 @@ def test_public_decision_posts_render_an_allowlisted_projection_with_empty_paylo
     _answer(thread, view, "once", "public-1")
     thread.deliver()
 
-    (resolved,) = thread.texts("Decision ")
+    (resolved,) = thread.texts("👌 Decision ")
     assert resolved == (
-        f"Decision {ref}: "
+        f"👌 Decision {ref}: "
         "allowed once at level 4 (Autonomous). There's nothing more you need to do."
     )
     _never_public(resolved)
@@ -527,7 +527,7 @@ def test_an_older_worker_neither_delivers_decision_posts_nor_is_held_back_by_the
 
     (offer,) = thread.offers()
     assert offer.startswith(
-        f"This run needs your decision ({ref}): "
+        f"🙋 This run needs your decision ({ref}): "
         "may it make this fix at the Autonomous level?\n"
         "Category: shared_contract\n"
         "Please mention this app in a reply in this thread, with one of these lines:"
@@ -549,9 +549,9 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
     thread.deliver()
     offers = thread.offers()
     assert [line.split("\n", 1)[0] for line in offers] == [
-        f"This run needs your decision ({first.reference}): "
+        f"🙋 This run needs your decision ({first.reference}): "
         "may it make this fix at the Autonomous level?",
-        f"This run needs your decision ({second.reference}): "
+        f"🙋 This run needs your decision ({second.reference}): "
         "may it make this fix at the Autonomous level?",
     ]
 
@@ -569,7 +569,7 @@ def test_a_refreshed_offer_posts_again_and_an_offer_answered_before_delivery_is_
         "decision_superseded",
     )
     assert thread.offers() == offers
-    assert thread.texts("Decision ") == [
-        f"Decision {third.reference}: "
+    assert thread.texts("👌 Decision ") == [
+        f"👌 Decision {third.reference}: "
         "allowed once at level 4 (Autonomous). There's nothing more you need to do."
     ]

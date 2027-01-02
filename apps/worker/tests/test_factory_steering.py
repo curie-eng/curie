@@ -1406,12 +1406,12 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
     [
         (
             {"outcome": "answer_received"},
-            "Thank you for your answer. The work is starting again.",
+            "🚀 Thank you for your answer. The work is starting again.",
             True,
         ),
         (
             {"outcome": "answer_received", "replayed": True},
-            "This answer was already received, so there's nothing more you need to do.",
+            "👌 This answer was already received, so there's nothing more you need to do.",
             True,
         ),
         (
@@ -1420,20 +1420,20 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
                 "reason": "code_host_identity_missing",
                 "ticket_url": "https://github.com/acme/widgets/issues/7",
             },
-            "Your Slack account isn't linked to a GitHub account, so this answer wasn't used.\n"
+            "🔗 Your Slack account isn't linked to a GitHub account, so this answer wasn't used.\n"
             "Please answer on the ticket, or ask your Curie administrator to link your GitHub "
             "account:\nhttps://github.com/acme/widgets/issues/7",
             False,
         ),
         (
             {"outcome": "restart_started"},
-            "The work is starting again from the beginning. This is a new run, so it has its own "
-            "cost.",
+            "🚀 The work is starting again from the beginning. This is a new run, so it has its "
+            "own cost.",
             True,
         ),
         (
             {"outcome": "restart_started", "replayed": True},
-            "This message already restarted the run, so nothing more was started.",
+            "👌 This message already restarted the run, so nothing more was started.",
             True,
         ),
         (
@@ -1442,7 +1442,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
                 "reason": "running",
                 "ticket_url": "https://github.com/acme/widgets/issues/7",
             },
-            "This run is still working, so nothing new was started.\n"
+            "👌 This run is still working, so nothing new was started.\n"
             "There's nothing you need to do right now.",
             False,
         ),
@@ -1452,7 +1452,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
                 "reason": "some_new_reason",
                 "ticket_url": "https://github.com/acme/widgets/issues/7",
             },
-            "This run couldn't be restarted here.\n"
+            "⚠️ This run couldn't be restarted here.\n"
             "Please see the ticket for its current state:\n"
             "https://github.com/acme/widgets/issues/7",
             False,
@@ -1460,7 +1460,7 @@ def test_public_steering_does_not_render_a_legacy_apis_private_pull_request(
         (
             # A reason this worker does not know yet still says where to answer.
             {"outcome": "answer_refused", "reason": "some_new_reason"},
-            "This answer couldn't be used here.\nPlease answer on the ticket.",
+            "⚠️ This answer couldn't be used here.\nPlease answer on the ticket.",
             False,
         ),
     ],

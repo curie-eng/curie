@@ -181,7 +181,7 @@ def test_native_public_and_private_kickoffs_keep_one_public_card(
     assert len(separate_roots) == (0 if shared else 1)
     if separate_roots:
         assert separate_roots[0].text == (
-            f"Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
+            f"🏭 Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
         )
     assert source_marker not in caplog.text and report_marker not in caplog.text
     ready = [
@@ -420,7 +420,7 @@ def test_clearing_public_mode_preserves_only_the_bound_source_settlement(
     (settlement,) = [c for c in kickoff.slack.calls[before:] if c.method.startswith("chat.")]
     assert settlement.params["channel"] == CHANNEL and settlement.params["thread_ts"] == root
     assert settlement.text == (
-        "A saved message wasn't used. Please send it again if it's still needed.\n"
+        "⚠️ A saved message wasn't used. Please send it again if it's still needed.\n"
         "Outcome: no_pull_request"
     )
     assert marker not in settlement.haystack

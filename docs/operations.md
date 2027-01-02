@@ -3792,9 +3792,9 @@ An agent opts in with `curie cluster factory-progress <agent> --slack-channel C0
 
 The worker's progress lane derives what is owed from existing run records on each pass and keeps it in a durable outbox (`factory_slack_threads` binds each WorkItem to one Slack root for its whole life, `factory_slack_posts` holds the owed posts). Each thread records its origin. A `configured` thread is one this lane roots in `factory_slack_channel`, as above. A `kickoff` thread is the message that started the run from Slack ([Factory Slack kickoff](#factory-slack-kickoff)): no root post is owed, and it needs no `factory_slack_channel`, so setting, changing or clearing the channel neither stops nor moves it. Either origin is delivered only while its channel holds exactly one Slack binding of the agent and that binding names the thread's identity. Two settings govern it: `CURIE_FACTORY_SLACK_PROGRESS_ENABLED` (default true) and `CURIE_FACTORY_SLACK_INTERVAL_S` (default 2 seconds). With the progress switch off a worker posts nothing; a worker with it on later still finds and posts what is owed.
 
-A configured thread's root is one line, `Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
+A configured thread's root is one line, `🏭 Factory run: <repository> issue ticket <issue key> <issue title>`, with the issue URL. Every thread then has one progress card as its first reply, edited in place for the WorkItem's whole life. The card always shows the latest implementation run of the WorkItem, so a steering revision or an automatic retry changes the card and never adds a second one. It reads, top to bottom:
 
-1. A header, `Factory run: <state>`, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
+1. A header, `Factory run: <state>` after the emoji of that state, where the state is `starting`, `working`, `needs a person`, `finished` (the run's own pull request is open), `waiting on answers` (a questions run whose issue is still open) or `stopped` (canceled, including a questions run whose factory label was removed).
 2. The issue as a link, then the repository and `Started by <name>`: the Slack sender for a kickoff, the requester's GitHub login for a label.
 3. One line per declared step of the bundle's progress declaration, the same steps the GitHub status comment shows, with a mark for done, in progress, pending, blocked or redo, and the latest progress note for that step. A review loop that ran more than once adds its round.
 4. When finished, `Done.` with the pull request number and title and whether CI passed, failed or is still running, and a `View pull request` button. When it needs a person, the cause sentence and a `View issue` button. When it is waiting on answers, it says to reply on the ticket, and how to [answer in the thread](#answering-the-factorys-questions-in-slack) where that works. When a questions run was stopped because the label was removed, it says an answer starts nothing. Where the cause sentence asks for the factory label again, it also says how to [restart the run in the thread](#restarting-a-stopped-run-in-slack), where that works.
@@ -3805,6 +3805,28 @@ The card's message text is the same content without the buttons. A kickoff's car
 Delivery is at least once and ordered per WorkItem: the root first, then the card, then each reply only after every earlier owed one. A rejected send, including one for an identity whose token this worker lacks, stays owed and retries with backoff; only an invalid target fails permanently. A refused card edit is retried on a later pass. A worker that stops mid-send posts that message again after a restart, and a worker restarted after a long outage posts everything owed since; an edit in flight is sent again with the same content.
 
 Upgrading to a release with the card: a thread whose run is live at upgrade time gets its card as its next reply, since it cannot be the first. Threads that ended before the upgrade get no card. The migration records a durable cutoff, so a run live at upgrade time still gets its card after a worker outage. Phase, PR open and run outcome lines left unposted by an older release are never posted and never hold back the card or a reply. The worker no longer reads a phase lines setting.
+
+#### What the emoji mean
+
+Each message of a run starts with one emoji, so a person sees what it means without reading it. Only a merged pull request also ends with one.
+
+| Emoji | Meaning |
+|---|---|
+| 🏭 | The first message of a run |
+| 🚀 | Work started, or started again |
+| ⏳ | In progress, or saved for later |
+| 🔧 | The pull request is being changed or fixed |
+| ✅ | Finished, ready or passed |
+| 👌 | Nobody has to do anything |
+| 🙋 | A person has to do something |
+| ❓ | There is a question to answer |
+| ⏸️ | Paused; the next message says why |
+| ⏹️ | Canceled |
+| ⚠️ | The run didn't start, or the message wasn't used |
+| 🔗 | An account has to be linked first |
+| 🫡 | A decision was recorded |
+
+The voice replies have none.
 
 #### Public run threads
 
@@ -3829,7 +3851,7 @@ this root-only exception is recorded in
 [ADR 0315](adr/0315-public-factory-run-root-names-a-private-issue.md).
 
 For a publicly accessible repository, the root then gets the issue title:
-`Factory run: <repository> issue ticket #<number> <issue title>`, with the same link. The
+`🏭 Factory run: <repository> issue ticket #<number> <issue title>`, with the same link. The
 root is posted first, and the title is edited in after the API has verified
 the repository's visibility, usually within seconds. A private repository
 keeps the root without a title. So does a repository whose visibility could

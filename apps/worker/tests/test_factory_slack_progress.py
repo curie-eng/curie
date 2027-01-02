@@ -106,10 +106,10 @@ from apps.api.tests.test_factory_slack_runtime import stack as stack
 
 _ISSUES = itertools.count(8401)
 _PULLS = itertools.count(9401)
-_NO_FIX = "No automatic fix was started, because"
+_NO_FIX = "⚠️ No automatic fix was started, because"
 _LOOK = "Please take a look at the pull request."
 _FIX_STARTING = (
-    "Some checks failed. An automatic fix is starting, and there's nothing you need to do "
+    "🔧 Some checks failed. An automatic fix is starting, and there's nothing you need to do "
     "right now."
 )
 
@@ -118,14 +118,18 @@ def test_maintenance_messages_distinguish_published_verified_and_permitted_no_ci
     head = "a1" * 20
     payload = {"head_sha": head, "reason": "ci_settlement", "objective": "<!channel>"}
     assert render_post("maintenance", {**payload, "outcome": "green"}) == (
-        f"The checks passed on {head[:7]}."
+        f"✅ The checks passed on {head[:7]}."
     )
     assert render_post("maintenance", {**payload, "outcome": "no_ci"}) == (
-        f"There are no checks to wait for on {head[:7]}."
+        f"👌 There are no checks to wait for on {head[:7]}."
     )
     assert "green" not in render_post("ready", {"url": "https://example.com/pull/1"})
     assert render_post("maintenance", {**payload, "outcome": "foreign_head"}) == (
         f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}"
+    )
+    assert render_post("maintenance", {**payload, "outcome": "pr_closed"}) == (
+        "👌 No automatic fix was started, because the pull request is closed. There's nothing you "
+        "need to do."
     )
     assert "<!channel>" not in render_post(
         "maintenance", {"head_sha": "<!channel>", "outcome": "green"}
@@ -226,8 +230,8 @@ def test_maintenance_history_survives_polls_and_worker_restart(
         (thread,) = stack.threads(item_id)
         messages = _texts(stack, thread["root_ts"])
         expected = [
-            f"The checks passed on {HEAD[:7]}.",
-            f"There are no checks to wait for on {HEAD[:7]}.",
+            f"✅ The checks passed on {HEAD[:7]}.",
+            f"👌 There are no checks to wait for on {HEAD[:7]}.",
             f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}",
             f"{_NO_FIX} the current state of the checks couldn't be confirmed. {_LOOK}",
             f"{_NO_FIX} someone else pushed to the pull request. {_LOOK}",
@@ -680,7 +684,7 @@ def test_tracker_started_runs_keep_configured_channel_behavior(stack: Stack) -> 
 
     (root,) = stack.slack.roots(stack.factory_token)
     assert root.params["channel"] == CHANNEL
-    assert root.text.startswith(f"Factory run: {REPO} issue ticket #{number}"), root.text
+    assert root.text.startswith(f"🏭 Factory run: {REPO} issue ticket #{number}"), root.text
     thread = _thread(work_item_id)
     assert (thread["origin"], thread["root_ts"]) == ("configured", root.response["ts"])
     assert [post["kind"] for post in _posts(work_item_id)] == ["root", "card"]
@@ -714,7 +718,7 @@ def test_label_enrollment_inactive_renders_the_disconnected_plan_sentence() -> N
         }
     )
     assert text == (
-        f"This run didn't start: acme/widgets issue ticket #17\n{sentence}:\n"
+        f"⚠️ This run didn't start: acme/widgets issue ticket #17\n{sentence}:\n"
         "https://github.com/acme/widgets/issues/17"
     )
     missing = render_refusal(
@@ -725,7 +729,7 @@ def test_label_enrollment_inactive_renders_the_disconnected_plan_sentence() -> N
         }
     )
     assert missing == (
-        "This run didn't start: acme/widgets issue ticket #18\n"
+        "⚠️ This run didn't start: acme/widgets issue ticket #18\n"
         "the account has no connected personal Claude plan. "
         "Please connect it, then add the factory label again."
     )
@@ -1102,7 +1106,8 @@ def test_slack_mention_vectors(stack: Stack, case: dict[str, Any]) -> None:
     _finish_questions(stack, request, epoch)
     stack.drain()
 
-    wanted = f"<@{case['expected']}> {_QUESTION_NOTIFY}" if case["expected"] else _QUESTION_NOTIFY
+    to = f"<@{case['expected']}> " if case["expected"] else ""
+    wanted = f"❓ {to}{_QUESTION_NOTIFY}"
     assert [body for body in _texts(stack, root) if _QUESTION_NOTIFY in body] == [wanted]
 
 
@@ -1201,7 +1206,7 @@ def test_needs_answer_posts_once_only_on_the_stored_surface(
         if kind == surface and state == "outstanding":
             (row,) = rows
             assert row["post_key"] == f"needs_answer:{request}" and row["posted_at"] is not None
-            expected = f"<@U0EXAMPLE3> {_QUESTION_NOTIFY}" if linked else _QUESTION_NOTIFY
+            expected = f"❓ {'<@U0EXAMPLE3> ' if linked else ''}{_QUESTION_NOTIFY}"
             assert delivered == [expected]
             assert REPO not in delivered[0] and "://" not in delivered[0]
         else:

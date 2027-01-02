@@ -3792,13 +3792,13 @@ def _finished_card_blocks(pull_url: str = PULL_URL, *, detail: str = "") -> list
         for index, label in enumerate(steps)
     )
     return [
-        {"type": "header", "text": {"type": "plain_text", "text": "Factory run: finished"}},
+        {"type": "header", "text": {"type": "plain_text", "text": "✅ Factory run: finished"}},
         {
             "type": "section",
             "text": {
                 "type": "mrkdwn",
                 "text": f"<{ISSUE_URL}|#7 Fix the greeting>\n`{REPO}` Started by <@{SENDER_USER}>"
-                f"\n\n{checklist}\n\n:tada: *Done.* Opened pull request #8: Fix the greeting. "
+                f"\n\n{checklist}\n\n*Done.* Opened pull request #8: Fix the greeting. "
                 "CI passed.",
             },
         },
@@ -3835,7 +3835,7 @@ def _progress_observations() -> dict[str, Any]:
     # Slack workspace, 2026-11-16).
     ready = _bot_reply(
         READY_TS,
-            f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
+            f"✅ <@{SENDER_USER}> The pull request is ready for you to review:\n"
             f"<{PULL_URL}>"
     )
     return {
@@ -4254,7 +4254,7 @@ def _grant_dm(key: str, *, button: str | None = None, extra_button: str | None =
         elements = []
     return {
         "text": (
-            "Your Claude plan was rejected when Curie tried to use it, so your factory "
+            "🙋 Your Claude plan was rejected when Curie tried to use it, so your factory "
             f"run for {key} Fix the greeting stopped. The work is kept."
         ),
         "blocks": [{"type": "actions", "elements": elements}],
@@ -4625,7 +4625,7 @@ def test_read_back_matcher_rejects_a_post_in_another_thread(tmp_path: Path) -> N
         },
         reply(
             READY_TS,
-            f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
+            f"✅ <@{SENDER_USER}> The pull request is ready for you to review:\n"
             f"{PULL_URL}"
         ),
     ]
@@ -4757,14 +4757,14 @@ def _person_first(observed: dict[str, Any]) -> None:
 
 def _ready_without_mention(observed: dict[str, Any]) -> None:
     observed["thread_replies"][1]["text"] = (
-        f"The pull request is ready for you to review:\n{PULL_URL}"
+        f"✅ The pull request is ready for you to review:\n{PULL_URL}"
     )
 
 
 def _ready_for_another_pull_request(observed: dict[str, Any]) -> None:
     other = "https://github.com/acme-corp/acme-fixture/pull/9"
     observed["thread_replies"][1]["text"] = (
-        f"<@{SENDER_USER}> The pull request is ready for you to review:\n"
+        f"✅ <@{SENDER_USER}> The pull request is ready for you to review:\n"
         f"<{other}>"
     )
 
@@ -4783,7 +4783,7 @@ def _pending_step(observed: dict[str, Any]) -> None:
 
 
 def _working_header(observed: dict[str, Any]) -> None:
-    observed["thread_replies"][0]["blocks"][0]["text"]["text"] = "Factory run: working"
+    observed["thread_replies"][0]["blocks"][0]["text"]["text"] = "⏳ Factory run: working"
 
 
 def _no_ready_row(observed: dict[str, Any]) -> None:
@@ -4855,18 +4855,18 @@ def test_progress_card_failed_run_needs_a_person_and_one_notify_reply(tmp_path: 
         card["blocks"] = [
             {
                 "type": "header",
-                "text": {"type": "plain_text", "text": "Factory run: needs a person"},
+                "text": {"type": "plain_text", "text": "🙋 Factory run: needs a person"},
             },
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": ":raising_hand: *Needs a person.* The plan failed review.",
+                    "text": "*Needs a person.* The plan failed review.",
                 },
             },
         ]
         notify["text"] = (
-            f"<@{SENDER_USER}> This run needs your help to continue.\nThe plan failed review."
+            f"🙋 <@{SENDER_USER}> This run needs your help to continue.\nThe plan failed review."
         )
 
     assert _progress_judged(tmp_path, failed_run) == ["successful_pull_request"]
@@ -4929,17 +4929,17 @@ def test_progress_card_thread_dump_is_anonymized_and_printed_by_the_judge(tmp_pa
     )
     assert dump[1]["edited"] is True
     assert dump[2]["text"] == (
-        "<@SENDER> The pull request is ready for you to review:\n"
+        "✅ <@SENDER> The pull request is ready for you to review:\n"
         "<https://github.com/example-org/example-repo/pull/8>"
     )
     blocks = dump[1]["blocks"]
     assert [block["type"] for block in blocks] == ["header", "section", "actions", "context"]
-    assert blocks[0]["text"]["text"] == "Factory run: finished"
+    assert blocks[0]["text"]["text"] == "✅ Factory run: finished"
     assert blocks[1]["text"]["text"].startswith(
         "<https://github.com/example-org/example-repo/issues/7|#7 TITLE>\n"
         "`example-org/example-repo` Started by <@SENDER>"
     )
-    assert ":tada: *Done.* Opened pull request #8: TITLE. CI passed." in blocks[1]["text"]["text"]
+    assert "*Done.* Opened pull request #8: TITLE. CI passed." in blocks[1]["text"]["text"]
     assert blocks[2]["elements"][0]["url"] == "https://github.com/example-org/example-repo/pull/8"
 
     state = _private(tmp_path / "state")

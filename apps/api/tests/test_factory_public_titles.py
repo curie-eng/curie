@@ -87,7 +87,7 @@ def _title_edits(stack: SteeringStack) -> list[SlackCall]:
 
 
 def _first_text(number: int) -> str:
-    return f"Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
+    return f"🏭 Factory run: {REPO} issue ticket #{number}\nhttps://github.com/{REPO}/issues/{number}"
 
 
 def _repository_read(request: httpx.Request) -> bool:
@@ -110,7 +110,7 @@ def test_a_public_repository_gets_its_ticket_title_after_the_first_message(
     assert _title_pass(stack) == 1
     (edit,) = _title_edits(stack)
     assert edit.text == (
-        f"Factory run: {REPO} issue ticket #{number} {TITLE}\nhttps://github.com/{REPO}/issues/{number}"
+        f"🏭 Factory run: {REPO} issue ticket #{number} {TITLE}\nhttps://github.com/{REPO}/issues/{number}"
     )
     assert TITLE in json.dumps(edit.params["blocks"])
     assert edit.params["channel"] == CHANNEL
@@ -156,7 +156,7 @@ def test_a_title_waits_for_visibility_and_is_added_once_it_is_verified(
     assert _title_edits(stack) == []
     assert _title_pass(stack) == 1
     assert _title_edits(stack)[-1].text.startswith(
-        f"Factory run: {REPO} issue ticket #{number} {TITLE}\n"
+        f"🏭 Factory run: {REPO} issue ticket #{number} {TITLE}\n"
     )
 
 
@@ -262,7 +262,7 @@ def test_a_hostile_title_stays_one_line_of_plain_words(
     (edit,) = _title_edits(stack)
     line, link = edit.text.split("\n")
     assert link == f"https://github.com/{REPO}/issues/{number}"
-    prefix = f"Factory run: {REPO} issue ticket #{number} "
+    prefix = f"🏭 Factory run: {REPO} issue ticket #{number} "
     assert line.startswith(prefix + "Fix this now &lt;!channel&gt; ")
     title = line.removeprefix(prefix)
     assert title.endswith("...") and len(title) < 260

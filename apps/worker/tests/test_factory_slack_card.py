@@ -5,11 +5,14 @@ from datetime import UTC, datetime
 
 import pytest
 from curie_internal.factory_cause import RESTART_CAUSES
+from curie_worker import factory_slack_card as card
+from curie_worker import factory_slack_marks as marks
 from curie_worker.factory_slack_card import (
     CardReport,
     CardRequest,
     CardSubject,
     card_state,
+    help_over_text,
     inert_title,
     needs_person_text,
     public_stop_text,
@@ -77,7 +80,7 @@ def test_a_questions_only_card_waits_on_answers_and_ticks_only_reported_phases()
     rendered = render_card(_subject(), request, now=_NOW)
     assert card_state(request, None) == "waiting on answers"
     assert rendered.state == "waiting on answers"
-    assert rendered.message.header == "Factory run: waiting on answers"
+    assert rendered.message.header == "❓ Factory run: waiting on answers"
     text = rendered.message.text
     assert "Waiting for an answer" in text
     assert "finished" not in rendered.message.header
@@ -94,7 +97,7 @@ def test_a_cancelled_questions_card_is_stopped() -> None:
     request = _request(work_item_cancelled=True)
     rendered = render_card(_subject(), request, now=_NOW)
     assert rendered.state == "stopped"
-    assert rendered.message.header == "Factory run: stopped"
+    assert rendered.message.header == "⏹️ Factory run: stopped"
     text = rendered.message.text
     assert "Waiting for an answer" not in text
     assert "finished" not in rendered.message.header
@@ -113,7 +116,7 @@ def test_a_published_completion_stays_finished() -> None:
     )
     rendered = render_card(_subject(), request, now=_NOW)
     assert rendered.state == "finished"
-    assert rendered.message.header == "Factory run: finished"
+    assert rendered.message.header == "✅ Factory run: finished"
     assert "Done." in rendered.message.text
     assert "Waiting for an answer" not in rendered.message.text
 
@@ -131,7 +134,7 @@ def test_a_public_stop_names_the_review_round() -> None:
     message = public_stop_text("review_diff", 5, "no_pull_request", issue_url="", pull_url="")
 
     assert message == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "It stopped during review (round 5), so there's no pull request yet.\n"
         "Please see the ticket for the details and a suggested next step."
     )
@@ -141,7 +144,7 @@ def test_a_public_stop_never_repeats_an_unknown_phase_or_cause() -> None:
     message = public_stop_text("private-phase", 2, "private-cause", issue_url="", pull_url="")
 
     assert message.startswith(
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "Reason: the run stopped for a reason Curie did not recognize."
     )
     assert "private" not in message
@@ -155,7 +158,7 @@ def test_a_checks_stop_asks_for_a_look_at_the_pull_request() -> None:
     message = public_stop_text("wait_ci", None, "ci_failed", issue_url=_ISSUE, pull_url=_PULL)
 
     assert message == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "The pull request is open, but some checks still fail after 3 rounds of fixes.\n"
         f"Please take a look at the pull request:\n{_PULL}"
     )
@@ -180,7 +183,7 @@ def test_a_stopped_revision_never_says_there_is_no_pull_request() -> None:
 
 def test_a_question_names_the_place_to_answer() -> None:
     assert question_text("U0EXAMPLE1", _ISSUE) == (
-        "<@U0EXAMPLE1> There's a question for you on this ticket.\n"
+        "❓ <@U0EXAMPLE1> There's a question for you on this ticket.\n"
         f"Please answer it there, and the work will continue:\n{_ISSUE}"
     )
 
@@ -191,7 +194,7 @@ def test_an_unapproved_draft_asks_for_a_person_and_links_the_draft() -> None:
     )
 
     assert message == (
-        "This run needs your help to continue.\n"
+        "🙋 This run needs your help to continue.\n"
         "A draft pull request is open, but review did not approve it. The open findings are at "
         "the top of its description.\n"
         "Please fix them there, ask for the fix in a comment on the pull request, or close it:\n"
@@ -239,7 +242,7 @@ def test_a_question_says_how_to_answer_here_only_where_that_works() -> None:
         "and it will be copied to the ticket."
     )
     assert question_text(None, _ISSUE, answer_here=True) == (
-        "There's a question for you on this ticket.\n"
+        "❓ There's a question for you on this ticket.\n"
         f"Please answer it there, and the work will continue:\n{_ISSUE}\n{here}"
     )
     waiting = render_public_card(
@@ -301,7 +304,7 @@ def test_a_shown_question_is_bounded(question: str, shown: str) -> None:
     # Every posted sentence stays, and a missing link is added.
     for link in ("", _ISSUE):
         assert with_questions(question_text(None, link), _ISSUE, [question]) == (
-            f"There's a question for you on this ticket.\n\n{shown}\n\n"
+            f"❓ There's a question for you on this ticket.\n\n{shown}\n\n"
             f"Please answer it there, and the work will continue:\n{_ISSUE}"
         )
 
@@ -332,3 +335,23 @@ def test_a_stop_that_asks_for_the_label_says_how_to_restart_here(cause: str) -> 
 
 def test_a_stop_that_asks_for_something_else_does_not_offer_a_restart() -> None:
     assert "restart" not in needs_person_text(None, "no_pull_request", restart_here=True)
+
+
+def test_every_state_starts_with_its_own_emoji() -> None:
+    header, public = card._STATE_MARKS, card._PUBLIC_LINES
+    assert len(set(header.values())) == len(header)
+    for state, line in public.items():
+        # A public card that needs a person points to the reply below it, which carries that emoji.
+        expected = marks.PAUSED if state == "needs a person" else header[state]
+        assert line.startswith(f"{expected} "), state
+
+
+def test_a_help_over_reply_says_at_once_that_nobody_has_to_act() -> None:
+    assert help_over_text("merged", "") == (
+        "👌 This run no longer needs your help. The pull request was merged successfully. ✅"
+    )
+    assert help_over_text("checks_passed", _PULL) == (
+        "👌 This run no longer needs your help to continue. The pull request's checks have "
+        "passed.\n"
+        f"✅ The pull request is ready for you to review:\n{_PULL}"
+    )

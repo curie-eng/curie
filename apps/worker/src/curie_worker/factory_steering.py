@@ -97,7 +97,9 @@ from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from . import factory_slack_marks as marks
 from .binding import binding_adapter_for_handle
+from .factory_slack_marks import marked
 from .kernel import constants as kernel_constants
 from .kernel.identity import CURRENT as HTTP_TURN_CARRY
 from .reply_sink import ReplySink, TargetRoute
@@ -247,6 +249,23 @@ _HEADLINES: Final = {
     ),
     "restart_refused": "This run couldn't be restarted here.",
 }
+# What each headline starts with; every other one says that the message wasn't used.
+_HEADLINE_MARKS: Final = {
+    ADMITTED: marks.FIXING,
+    "queued": marks.WORKING,
+    "applied": marks.FIXING,
+    "code_host_identity_missing": marks.LINK_ACCOUNT,
+    "decision_applied": marks.DECISION_RECORDED,
+    "decision_already_decided": marks.NOTHING_TO_DO,
+    "answer_received": marks.STARTED,
+    "restart_started": marks.STARTED,
+}
+
+
+def _headline_mark(outcome: str) -> str:
+    return _HEADLINE_MARKS.get(outcome, marks.NOT_USED)
+
+
 _FALLBACK_HEADLINE: Final = (
     "This message couldn't start a revision. Please see the pull request for its current state."
 )
@@ -347,17 +366,20 @@ _KICKOFF_EARLIER_ATTEMPTS: Final = "If this message did start a run, you'll see 
 # decides the state; an unknown one is an ordinary refusal.
 _LINK_NOTICES: Final = {
     "offered": (
+        f"{marks.LINK_ACCOUNT} "
         "Your Slack account is not linked to a GitHub account yet, so this message was not "
         "used.\nPlease select the button below, sign in with GitHub and confirm. Then send your "
         "message again in this thread. The link works once, for 10 minutes, and only for you: "
         "please do not share it."
     ),
     "recent": (
+        f"{marks.LINK_ACCOUNT} "
         "Your Slack account is not linked to a GitHub account yet, so this message was not "
         "used.\nA private link was already created for you in the last few minutes. Please use it, "
         "or mention the app again in a few minutes to get a new one."
     ),
     "setup_needed": (
+        f"{marks.LINK_ACCOUNT} "
         "Your Slack account is not linked to a GitHub account, so this message was not used.\n"
         "Linking accounts is not set up on this server yet. Please ask the operator to set "
         "{missing}."
@@ -367,10 +389,12 @@ _LINK_NOTICES: Final = {
 _LINK_NOTICE_S: Final = 10.0
 _LINK_BUTTON: Final = "Link your accounts"
 _LINK_THREAD_TEXT: Final = (
+    f"{marks.LINK_ACCOUNT} "
     "This message was not used, because its sender's Slack account is not linked to a GitHub "
     "account. Please see the private message in this thread for the next step."
 )
 _LINK_UNDELIVERED_TEXT: Final = (
+    f"{marks.LINK_ACCOUNT} "
     "This message was not used, because its sender's Slack account is not linked to a GitHub "
     "account. The private message with the next step could not be delivered. Please mention the "
     "app again in a few minutes."
@@ -378,10 +402,12 @@ _LINK_UNDELIVERED_TEXT: Final = (
 
 
 UNCONFIRMED_TEXT: Final = (
+    f"{marks.WORKING} "
     "This message isn't confirmed yet. Please don't send it again. If it starts a revision, "
     "you'll see it in this thread."
 )
 KICKOFF_UNCONFIRMED_TEXT: Final = (
+    f"{marks.WORKING} "
     "This message isn't confirmed yet. Please don't send it again. If it starts a run, you'll "
     "see it in this thread."
 )
@@ -474,12 +500,16 @@ def render_reply(
 ) -> str:
     """The short plain steering reply for one outcome; it always names the outcome code."""
 
+    mark = _headline_mark(outcome)
     headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
     if outcome == ADMITTED and replayed:
+        mark = marks.NOTHING_TO_DO
         headline = "This change was already queued, so there's nothing more you need to do."
     elif outcome == "admission_refused" and reason == "runtime_live":
+        mark = marks.WORKING
         headline = PERSONAL_RESUME_RUNTIME_LIVE
     elif outcome == "queued" and replayed:
+        mark = marks.NOTHING_TO_DO
         headline = "This message was already saved, so there's nothing more you need to do."
     lines = [headline]
     if outcome == ADMITTED and pull_request_url:
@@ -492,7 +522,7 @@ def render_reply(
     if outcome not in {ADMITTED, "applied", "queued", BUDGET_EXPIRED}:
         lines.append(_EARLIER_ATTEMPTS)
     lines.append(_detail(outcome, reason))
-    return "\n".join(lines)
+    return marked(mark, "\n".join(lines))
 
 
 # A decision reply's outcomes (ADR 0299). The API answers them before, and
@@ -555,7 +585,7 @@ def render_decision_reply(
         headline = f"No decision {ref} is waiting in this thread. Please check the reference."
     else:
         headline = _HEADLINES.get(outcome, _FALLBACK_HEADLINE)
-    return "\n".join([headline, _detail(outcome, reason)])
+    return marked(_headline_mark(outcome), "\n".join([headline, _detail(outcome, reason)]))
 
 
 # A reply to the run's questions (ADR 0304 decision 3). The API answers it before,
@@ -629,6 +659,14 @@ _ANSWER_REFUSALS: Final = {
 _ANSWER_REFUSAL_DEFAULT: Final = (_HEADLINES[ANSWER_REFUSED], _ANSWER_ON_TICKET)
 
 
+# The refusals of an answer or a restart that linking an account would solve.
+_LINK_REASONS: Final = frozenset({"sender_unverified", "code_host_identity_missing"})
+
+
+def _refusal_mark(reason: str | None) -> str:
+    return marks.LINK_ACCOUNT if reason in _LINK_REASONS else marks.NOT_USED
+
+
 def render_answer_reply(
     outcome: str, *, reason: str | None, replayed: bool, ticket_url: str | None
 ) -> str:
@@ -640,9 +678,13 @@ def render_answer_reply(
 
     if outcome == ANSWER_RECEIVED:
         if replayed:
-            return "This answer was already received, so there's nothing more you need to do."
-        return _HEADLINES[ANSWER_RECEIVED]
+            return marked(
+                marks.NOTHING_TO_DO,
+                "This answer was already received, so there's nothing more you need to do.",
+            )
+        return marked(_headline_mark(outcome), _HEADLINES[ANSWER_RECEIVED])
     state, ask = _ANSWER_REFUSALS.get(reason or "", _ANSWER_REFUSAL_DEFAULT)
+    state = marked(_refusal_mark(reason), state)
     return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
 
 
@@ -654,6 +696,7 @@ def render_unlinked_answer(*, told: bool, ticket_url: str | None) -> str:
     """
 
     state = (
+        f"{marks.LINK_ACCOUNT} "
         "Your Slack account isn't linked to a GitHub account, so this answer wasn't used. "
         "Nothing was copied to the ticket."
     )
@@ -783,11 +826,17 @@ def render_restart_reply(
 
     if outcome == RESTART_STARTED:
         if replayed:
-            return "This message already restarted the run, so nothing more was started."
-        return _HEADLINES[RESTART_STARTED]
+            return marked(
+                marks.NOTHING_TO_DO,
+                "This message already restarted the run, so nothing more was started.",
+            )
+        return marked(_headline_mark(outcome), _HEADLINES[RESTART_STARTED])
     state, ask = _RESTART_REFUSALS.get(
         reason or "", (_HEADLINES[RESTART_REFUSED], _RESTART_SEE_TICKET)
     )
+    # A run that works or is about to start needs nothing from the person.
+    idle = reason in {"running", "waiting"}
+    state = marked(marks.NOTHING_TO_DO if idle else _refusal_mark(reason), state)
     if ask.endswith("."):
         return f"{state}\n{ask}"
     return f"{state}\n{ask}:\n{_plain(ticket_url)}" if ticket_url else f"{state}\n{ask}."
@@ -806,7 +855,7 @@ def render_kickoff_reply(outcome: str, *, reason: str | None = None) -> str:
     if outcome != KICKOFF_BUDGET_EXPIRED:
         lines.append(_KICKOFF_EARLIER_ATTEMPTS)
     lines.append(_detail(outcome, reason))
-    return "\n".join(lines)
+    return marked(marks.NOT_USED, "\n".join(lines))
 
 
 def _refused(outcome: str = EVIDENCE_MISSING) -> SteeringReply:
@@ -1010,7 +1059,7 @@ class FactorySteeringClient:
             if not turn.handle.placeholder:
                 return
             status = "received"
-            body = "Received."
+            body = marked(marks.WORKING, "Received.")
         elif answer.decision:
             # The API's own answer (a decision, an answer, a missing account
             # link): its text is public-safe.
@@ -1018,7 +1067,7 @@ class FactorySteeringClient:
             body = answer.text
         else:
             status = answer.outcome if answer.outcome in _HEADLINES else "admission_refused"
-            body = f"{_HEADLINES[status]}\nOutcome: {status}"
+            body = marked(_headline_mark(status), f"{_HEADLINES[status]}\nOutcome: {status}")
         delivery = str(
             uuid.uuid5(
                 uuid.NAMESPACE_URL,
