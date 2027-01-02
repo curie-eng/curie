@@ -433,7 +433,9 @@ def test_lineage_revision_job_marks_one_commit_and_uses_exact_head_occupancy_cas
     # The recovery adoption proof (#5429) is a function defined before the head
     # check; the ordinary path is ordered after it.
     head_check = script.index('git_with_timeout ls-remote origin "refs/heads/$BRANCH"')
-    apply = script.index('git_with_timeout apply --binary "$patch_path"', head_check)
+    apply = script.index(
+        'git_with_timeout apply --whitespace=nowarn --binary "$patch_path"', head_check
+    )
     commit = script.index("commit \\\n", head_check)
     push = script.index("git_with_timeout push")
     success = script.index('echo "CURIE_COMMIT_SHA=$commit_sha"')
@@ -3891,3 +3893,126 @@ def test_apply_replaces_validated_predecessor_configmap_without_job_and_keeps_ch
         == WRITE_CREDENTIAL
     )
     assert batch.created == [job_name, job_name]
+
+
+# Git warns about trailing whitespace and prints the line it found.
+_PRIVATE_LINE = "private = 'source line'   "
+_WHITESPACE_PATCH = (
+    "diff --git a/private.py b/private.py\n"
+    "new file mode 100644\n"
+    "--- /dev/null\n"
+    "+++ b/private.py\n"
+    "@@ -0,0 +1 @@\n"
+    f"+{_PRIVATE_LINE}\n"
+).encode()
+
+
+def _assert_pushed_without_printing_the_patch(
+    remote: Path, result: subprocess.CompletedProcess[str]
+) -> None:
+    assert result.returncode == 0, result.stderr
+    assert "CURIE_COMMIT_SHA=" in result.stdout
+    assert _PRIVATE_LINE.strip() not in result.stdout + result.stderr
+    # The approved bytes reach the branch unchanged.
+    pushed = subprocess.run(
+        [_git(), "-C", str(remote), "show", f"{_branch_head(remote)}:private.py"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert pushed.stdout == f"{_PRIVATE_LINE}\n"
+
+
+def test_publish_and_recovery_logs_never_show_patch_lines(
+    publication_k8s: Any, tmp_path: Path
+) -> None:
+    remote, base_sha = _seed_remote(tmp_path)
+    published = _run_recovery(
+        publication_k8s,
+        tmp_path,
+        remote,
+        base_sha,
+        ordinal="publish",
+        adoptable=(),
+        patch=_WHITESPACE_PATCH,
+    )
+    _assert_pushed_without_printing_the_patch(remote, published)
+
+    _repo_git(remote, "update-ref", "-d", f"refs/heads/{LINEAGE_BRANCH}")
+    _push_predecessor(publication_k8s, tmp_path, remote, base_sha, patch=_WHITESPACE_PATCH)
+    adopted = _run_recovery(
+        publication_k8s, tmp_path, remote, base_sha, ordinal="adopt", patch=_WHITESPACE_PATCH
+    )
+    assert "CURIE_ADOPTED_REVISION=" in adopted.stdout
+    _assert_pushed_without_printing_the_patch(remote, adopted)
+
+
+def test_conflict_logs_never_show_patch_lines(publication_k8s: Any, tmp_path: Path) -> None:
+    remote, payload = _conflict_payload(publication_k8s, tmp_path)
+    payload = replace(payload, patch=_WHITESPACE_PATCH, expected_merge_sha=None)
+    prepared = _run_generated_publish_script(
+        tmp_path,
+        publication_k8s.build_publication_resources(
+            payload,
+            credential=BASIC_TEST_CREDENTIAL,
+            settings=_settings(publication_k8s),
+            prepare_merge=True,
+        ),
+        remote=remote,
+        ordinal="private-prepare",
+    )
+    assert prepared.returncode == 0, prepared.stderr
+    assert _PRIVATE_LINE.strip() not in prepared.stdout + prepared.stderr
+
+    merge_sha = prepared.stdout.strip().removeprefix("CURIE_PREPARED_MERGE_SHA=")
+    pushed = _run_generated_publish_script(
+        tmp_path,
+        _build(publication_k8s, replace(payload, expected_merge_sha=merge_sha)),
+        remote=remote,
+        ordinal="private-push",
+    )
+    _assert_pushed_without_printing_the_patch(remote, pushed)
+
+
+@pytest.mark.parametrize(
+    ("script_name", "released_digest"),
+    [
+        (
+            "_PUBLISH_SCRIPT",
+            "95df53edda13805b9b8f4c5a55bdad965288441b695b1d06f808de2dab6a81f8",
+        ),
+        (
+            "_CONFLICT_PREPARE_SCRIPT",
+            "26fa42aeeefca355e6c617fb0fabaf40725e8c241b573f1e97320d69517e62c0",
+        ),
+        (
+            "_CONFLICT_PUBLISH_SCRIPT",
+            "b210ad99f62742b64402d1da0b8144b9067314e398a6aff84a15a0965ac9558a",
+        ),
+    ],
+)
+def test_scripts_of_releases_before_the_quiet_apply_stay_known(
+    publication_k8s: Any, script_name: str, released_digest: str
+) -> None:
+    """An upgrade from 0.18.6 to 0.18.9 meets ConfigMaps that hold these scripts."""
+
+    script = getattr(publication_k8s, script_name)
+    released = script.replace(" --whitespace=nowarn", "")
+    assert hashlib.sha256(released.encode()).hexdigest() == released_digest
+    expected = {
+        "metadata": {
+            "name": "curie-publication-1",
+            "namespace": "curie",
+            "labels": {},
+            "annotations": {},
+            "ownerReferences": [],
+        },
+        "immutable": True,
+        "binaryData": {"changes.patch": "cGF0Y2g="},
+        "data": {"publish.sh": script},
+    }
+    observed = deepcopy(expected)
+    observed["data"]["publish.sh"] = released
+
+    with pytest.raises(publication_k8s.PublicationScriptMismatch):
+        publication_k8s.validate_adopted_resource("ConfigMap", expected, observed)

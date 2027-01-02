@@ -101,16 +101,37 @@ _VOLUME_WIPE_CRED_SCRIPT = (
 
 DockerCommand = Callable[[Sequence[str], bytes | None], subprocess.CompletedProcess[bytes]]
 
+_DOCKER_TIMEOUT_S = 60.0
+# These two may pull the runner image first.
+_DOCKER_IMAGE_TIMEOUT_S = 300.0
+_DOCKER_IMAGE_COMMANDS = frozenset({"run", "create"})
+
+
+class PublicationDockerTimeout(RuntimeError):
+    """Docker did not answer in time, so the command may or may not have worked.
+
+    Not a ``PublicationResourceError``: nothing is known to be wrong with the
+    container, and the reconciler looks at it again before it decides.
+    """
+
 
 def _default_docker(
     args: Sequence[str], stdin_bytes: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["docker", *args],
-        input=stdin_bytes,
-        capture_output=True,
-        check=False,
-    )
+    timeout = _DOCKER_IMAGE_TIMEOUT_S if args[0] in _DOCKER_IMAGE_COMMANDS else _DOCKER_TIMEOUT_S
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            input=stdin_bytes,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # Its text repeats every argument, and this one can reach the thread.
+        raise PublicationDockerTimeout(
+            f"docker {args[0]} did not answer within {timeout:.0f} seconds"
+        ) from None
 
 
 def _decode(data: bytes | str | None) -> str:
@@ -389,6 +410,15 @@ def _container_transport(inspect_obj: Mapping[str, Any]) -> PublicationTransport
     return None
 
 
+def _never_started(inspect_obj: Mapping[str, Any]) -> bool:
+    """Whether the container was created but never ran, as when its worker died.
+
+    It has pushed nothing, so it counts as absent and ``apply`` replaces it.
+    """
+
+    return str((inspect_obj.get("State") or {}).get("Status") or "").lower() == "created"
+
+
 class DockerPublicationCluster:
     """Ephemeral Docker container backend for ``PublicationCluster``."""
 
@@ -553,9 +583,13 @@ class DockerPublicationCluster:
                 f"got {type(resources).__name__}"
             )
         existing = self._inspect(resources.container_name)
-        if existing is not None:
+        if existing is not None and not _never_started(existing):
             self._validate_inspected(existing, resources)
             return
+        # A worker that died before the start leaves volumes, and maybe the
+        # container, behind. The seed cannot write into a used volume, and the
+        # old credential may have expired, so start from nothing.
+        self.cleanup_terminal(resources.names)
 
         created_container = False
         try:
@@ -641,6 +675,10 @@ class DockerPublicationCluster:
                     f"docker start failed for {resources.container_name}: "
                     f"{_redact(_decode(started.stderr).strip())}"
                 )
+        except PublicationDockerTimeout:
+            # The container may be running and about to push. Leave it for the
+            # next observation, which adopts it or finds that nothing started.
+            raise
         except BaseException:
             if created_container:
                 self._run_docker(["rm", "-f", resources.container_name])
@@ -663,7 +701,7 @@ class DockerPublicationCluster:
 
     def observe(self, job_name: str) -> PublicationJobObservation:
         inspected = self._inspect(job_name)
-        if inspected is None:
+        if inspected is None or _never_started(inspected):
             return PublicationJobObservation(
                 phase="pending",
                 commit_sha=None,
@@ -678,7 +716,7 @@ class DockerPublicationCluster:
         state = inspected.get("State") or {}
         status = str(state.get("Status") or "").lower()
         exit_code = state.get("ExitCode")
-        if status in {"created", "running", "restarting"}:
+        if status in {"running", "restarting"}:
             phase = "running"
         elif status == "exited" and exit_code == 0:
             phase = "succeeded"
