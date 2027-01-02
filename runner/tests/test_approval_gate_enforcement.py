@@ -763,11 +763,9 @@ def test_operator_interrupt_on_a_gated_turn_still_ends_idle() -> None:
 # --- H. negative control: a budget halt still outranks a pending approval --------
 
 
-def test_budget_halt_still_outranks_a_pending_approval() -> None:
-    # revert: evaluate the approval override before the budget halt -> this fails.
-    # A run that blew its token ceiling has not completed cleanly; suspending it
-    # behind a human decision strands a broken run, and approving it would resume
-    # straight back into the same halt.
+def test_a_gated_stop_keeps_its_approval_when_the_ceiling_ends_the_run() -> None:
+    # The gate had already told the run to stop for a person. If the CLI goes on
+    # anyway, the ceiling stops it, and the request the person must answer stays.
     gate = ApprovalGate(required=frozenset({"Bash"}))
     script = [
         AssistantMessage(
@@ -775,6 +773,7 @@ def test_budget_halt_still_outranks_a_pending_approval() -> None:
             model="m",
             usage={"output_tokens": 500},
         ),
+        AssistantMessage(content=[TextBlock(text="carrying on")], model="m"),
         ResultMessage(
             subtype="success",
             duration_ms=1,
@@ -786,7 +785,7 @@ def test_budget_halt_still_outranks_a_pending_approval() -> None:
             usage={"output_tokens": 500},
         ),
     ]
-    runner, _session = _runner_over(
+    runner, session = _runner_over(
         script,
         gate=gate,
         ceiling=10,
@@ -806,8 +805,10 @@ def test_budget_halt_still_outranks_a_pending_approval() -> None:
 
     assert gate.pending_summary is not None  # the gate did fire this turn
     assert events[-1].type == "final"
-    assert events[-1].status == SessionStatus.CLASSIFIED_FAILURE
-    assert "budget" in events[-1].text
+    assert events[-1].status == SessionStatus.AWAITING_APPROVAL
+    assert events[-1].approval_granted_tool == "Bash"
+    assert session.interrupts == 1
+    assert not any("carrying on" in getattr(event, "text", "") for event in events)
 
 
 # --- I. boot merges the approval matcher WITH the bundle's own hooks -------------

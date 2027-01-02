@@ -1644,7 +1644,7 @@ class BindingResolver:
             max_usd_per_day=(
                 resolved.max_usd_per_day
                 if resolved.max_usd_per_day is not None
-                else self._config.default_max_usd_per_day
+                else self._config.default_max_usd_per_run
             ),
         )
 

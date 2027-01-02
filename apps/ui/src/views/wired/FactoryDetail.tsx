@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
 import { Card, Notice } from "../../primitives";
 import {
   ApiError,
@@ -10,7 +11,8 @@ import {
   type WorkItemStage,
   type WorkItemUsage,
 } from "../../api/client";
-import { ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, issueRef } from "./factoryParts";
+import { usd } from "./usd";
+import { ApprovalsLink, ExtLink, REFETCH_MS, STAGE_COLOR, StatePill, causeText, issueRef, plainCode } from "./factoryParts";
 import { WorkItemDecisionCard } from "./WorkItemDecisionCard";
 
 // Work detail and usage refetch every 15 seconds while active. Decisions can be
@@ -90,7 +92,7 @@ export function FactoryDetail({
     >
       <div ref={noticeRef}>
         {detail.isPending ? <Notice>Loading work item…</Notice> : null}
-        {detail.error ? <Notice>{`Could not load work item: ${String(detail.error)}`}</Notice> : null}
+        {detail.error ? <Notice>{`Could not load work item: ${errorText(detail.error)}`}</Notice> : null}
         {detail.data?.notFound ? <Notice>This work item no longer exists.</Notice> : null}
       </div>
       {item ? <>
@@ -146,7 +148,8 @@ function DetailBody({
             data-testid="work-detail-cause"
             style={{ fontSize: 12, lineHeight: 1.4, color: C.warn, marginBottom: 8 }}
           >
-            {item.actionable_cause}
+            {causeText(item)}{" "}
+            {item.state === "awaiting_approval" ? <ApprovalsLink /> : null}
           </div>
         ) : null}
         <Row label="Pull request">
@@ -161,8 +164,8 @@ function DetailBody({
         <Row label="CI">
           {item.ci ? (
             <span>
-              {item.ci.state}
-              {item.ci.reason ? <Muted>{` ${item.ci.reason}`}</Muted> : null}
+              {plainCode(item.ci.state)}
+              {item.ci.reason ? <Muted>{` (${plainCode(item.ci.reason)})`}</Muted> : null}
             </span>
           ) : (
             <Muted>no observation yet</Muted>
@@ -175,7 +178,7 @@ function DetailBody({
 
       <Section label="Cost">
         <div data-testid="factory-cost">
-          <CostBody usage={usage} />
+          <CostBody usage={usage} active={!TERMINAL_STATES.has(item.state)} />
         </div>
       </Section>
 
@@ -188,8 +191,8 @@ function DetailBody({
                 #{r.sequence}
               </span>
               <span>
-                {r.status}
-                {r.terminal_cause && r.terminal_cause !== r.status ? <Muted>{` ${r.terminal_cause}`}</Muted> : null}
+                {plainCode(r.status)}
+                {r.terminal_cause && r.terminal_cause !== r.status ? <Muted>{` (${plainCode(r.terminal_cause)})`}</Muted> : null}
               </span>
             </div>
           ))}
@@ -199,22 +202,36 @@ function DetailBody({
   );
 }
 
-function money(usd: string | null | undefined): string {
-  if (usd == null) return "no estimate";
-  const n = Number(usd);
-  return Number.isFinite(n) ? `$${n.toFixed(2)}` : "no estimate";
+function money(value: string | null | undefined): string {
+  return usd(value) || "no estimate";
 }
 
-function CostBody({ usage }: { usage: { data?: Found<WorkItemUsage>; isPending: boolean; error: unknown } }) {
+/** The total of every run on the ticket, in the words of the line on the ticket itself. */
+function ticketTotal(u: WorkItemUsage): string {
+  if (u.runs === 0) return "no runs yet";
+  const amount = usd(u.estimated_cost_usd);
+  const known = amount !== "" && (amount !== "$0.00" || u.cost_complete);
+  const total = `${u.cost_complete ? "" : "at least "}${amount}`;
+  // An API from before `runs` existed.
+  if (u.runs === undefined) return known ? total : "cost unknown";
+  const runs = u.runs === 1 ? "1 run" : `${u.runs} runs`;
+  return known ? `${total} in ${runs}` : `${runs}, cost unknown`;
+}
+
+function CostBody({
+  usage,
+  active,
+}: {
+  usage: { data?: Found<WorkItemUsage>; isPending: boolean; error: unknown };
+  active: boolean;
+}) {
   if (usage.isPending) return <Muted>Loading cost…</Muted>;
-  if (usage.error) return <Muted>{`Could not load cost: ${String(usage.error)}`}</Muted>;
+  if (usage.error) return <Muted>{`Could not load cost: ${errorText(usage.error)}`}</Muted>;
   const u = usage.data?.value;
   if (!u) return <Muted>No usage reported.</Muted>;
   return (
     <>
-      <Row label="Total so far">
-        <span style={{ fontFamily: C.mono }}>{money(u.estimated_cost_usd)}</span>
-      </Row>
+      <Row label="This ticket so far">{ticketTotal(u)}</Row>
       {u.models.map((m) => (
         <div key={`${m.role}:${m.model}`} data-testid="factory-cost-model">
           <Row label={m.model}>
@@ -222,8 +239,12 @@ function CostBody({ usage }: { usage: { data?: Found<WorkItemUsage>; isPending: 
           </Row>
         </div>
       ))}
-      {u.cost_complete ? null : (
-        <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>estimate incomplete</div>
+      {u.cost_complete || u.runs === 0 ? null : (
+        <div style={{ fontSize: 11, color: C.warn, marginTop: 4 }}>
+          {active
+            ? "The cost of a run is added when it ends. A model without a price adds nothing."
+            : "Some usage has no known cost."}
+        </div>
       )}
     </>
   );

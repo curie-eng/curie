@@ -2622,6 +2622,10 @@ const RESERVED_WITHOUT_MIGRATION: &[&str] = &[
     "CURIE_ATTACHMENT_REFERENCE_TTL_SECONDS",
     "CURIE_ATTACHMENT_RETENTION_TTL_SECONDS",
     "CURIE_BUDGET",
+    // New names for the chart's default budget. The worker variables of earlier
+    // releases stay valid in worker.extraEnv.
+    "CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN",
+    "CURIE_DEFAULT_MAX_USD_PER_RUN",
     "CURIE_CONNECTOR_APP_NAME",
     "CURIE_CONNECTOR_CALLER_PREVIOUS_PUBLIC_KEY",
     "CURIE_CONNECTOR_CALLER_PUBLIC_KEY",

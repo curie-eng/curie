@@ -23,7 +23,13 @@ from typing import Any
 from curie_internal.turn_correlation import TURN_ID_HEADER
 from opentelemetry.context import Context
 
-from .usage_report import _USAGE_KEYS, _WIRE_KEYS, _count, _parse_model_usage
+from .usage_report import (
+    _USAGE_KEYS,
+    _WIRE_KEYS,
+    _count,
+    _parse_model_usage,
+    add_call_usage,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +47,7 @@ class TurnCorrelation:
         # Absolute per-model totals already handed to the worker. The SDK's
         # model_usage on a long-lived session is a running total.
         self._cumulative: dict[str, dict[str, int]] = {}
-        self._seen_messages: set[str] = set()
+        self._counted_calls: dict[str, dict[str, int]] = {}
         self._observed: dict[str, int] = dict.fromkeys(_WIRE_KEYS, 0)
         self._observed_model: str | None = None
         self._usage: dict[str, Any] | None = None
@@ -51,7 +57,7 @@ class TurnCorrelation:
 
         self.turn_id = None
         self.trace_context = None
-        self._seen_messages = set()
+        self._counted_calls = {}
         self._observed = dict.fromkeys(_WIRE_KEYS, 0)
         self._observed_model = None
         self._usage = None
@@ -62,23 +68,25 @@ class TurnCorrelation:
             self.turn_id = turn_id
 
     def observe(self, message: Any) -> None:
-        """Keep one assistant message's counts when the turn has no result yet."""
+        """Keep one response's counts when the turn has no result yet.
+
+        ``message`` is an assistant message, or the ``ModelCallUsage`` that
+        brings the final counts of a response under the same id.
+        """
 
         if self.turn_id is None:
             return
-        message_id = getattr(message, "message_id", None)
-        if isinstance(message_id, str) and message_id:
-            if message_id in self._seen_messages:
-                return
-            self._seen_messages.add(message_id)
         usage = getattr(message, "usage", None)
         model = getattr(message, "model", None)
         if not isinstance(usage, dict):
             return
         if isinstance(model, str) and model:
             self._observed_model = model
-        for source, wire in _USAGE_KEYS.items():
-            self._observed[wire] += _count(usage.get(source))
+        message_id = getattr(message, "message_id", None)
+        counted: dict[str, int] = {}
+        if isinstance(message_id, str) and message_id:
+            counted = self._counted_calls.setdefault(message_id, {})
+        add_call_usage(self._observed, counted, usage)
 
     def _store(self, model_id: str | None, totals: Mapping[str, int]) -> None:
         if not any(int(totals.get(key, 0)) for key in _WIRE_KEYS):
@@ -124,6 +132,17 @@ class TurnCorrelation:
         totals = {wire: _count(usage.get(source)) for source, wire in _USAGE_KEYS.items()}
         self._store(primary_model, totals)
 
+    def absorb(self, message: Any) -> None:
+        """Advance the baseline from an abandoned turn's leftover result.
+
+        That turn's counts were already kept by ``close``, so its totals only
+        move what the next result is subtracted from.
+        """
+
+        model_usage = getattr(message, "model_usage", None)
+        if isinstance(model_usage, dict):
+            self._cumulative.update(_parse_model_usage(model_usage))
+
     async def report(self, message: Any, primary_model: str | None) -> None:
         """Retain this segment's counts for the turn result. Never fails the turn."""
 
@@ -141,7 +160,7 @@ class TurnCorrelation:
             self._store(self._observed_model, self._observed)
         self.turn_id = None
         self.trace_context = None
-        self._seen_messages = set()
+        self._counted_calls = {}
         self._observed = dict.fromkeys(_WIRE_KEYS, 0)
         self._observed_model = None
 

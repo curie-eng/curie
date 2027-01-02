@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { C } from "../../tokens";
+import { formatWhen } from "../../lib/time";
 import { Button, Card, Chip, Notice } from "../../primitives";
 import {
   isUnauthorized,
@@ -38,11 +39,6 @@ function StateUnavailable({ padding }: { padding: string }) {
       <Notice padding={padding}>Durable state is not readable from a console session yet.</Notice>
     </div>
   );
-}
-
-function formatWhen(iso: string): string {
-  const d = new Date(iso);
-  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
 function formatValue(value: unknown): string {

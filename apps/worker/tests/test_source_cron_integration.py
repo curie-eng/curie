@@ -165,7 +165,7 @@ class Campaign:
                 stream=self.stream,
                 interval_seconds=1,
                 claim_lease_s=60,
-                default_max_usd_per_day=1,
+                default_max_usd_per_run=1,
                 default_max_output_tokens_per_run=100,
                 started_at=self.start,
                 **kwargs,

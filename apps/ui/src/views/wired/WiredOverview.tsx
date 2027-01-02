@@ -105,6 +105,7 @@ function LiveOverview({
   // the full list until deployments load so the count does not flash to zero.
   const hiddenIds = deps.data ? hiddenAgentIdsForEnv(deps.data, state.env) : new Set<string>();
   const scoped = deps.data ? agents.filter((a) => !hiddenIds.has(a.id)) : agents;
+  const elsewhere = agents.length - scoped.length;
 
   const stat = (label: string, value: string) => (
     <Card key={label} style={{ padding: "16px 18px" }}>
@@ -133,18 +134,18 @@ function LiveOverview({
         sub={`${scoped.length} ${scoped.length === 1 ? "co-worker" : "co-workers"} · ${state.env} · live data`}
         right={<CliHint command={cliCommand(state.env === "prod" ? "cluster.status" : "local.status")} />}
       />
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(4,1fr)", gap: 14, marginBottom: 22 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 130px), 1fr))", gap: 14, marginBottom: 22 }}>
         {stats.map((x) => stat(x[0], x[1]))}
       </div>
-      <div style={{ display: "grid", gridTemplateColumns: "1.5fr 1fr", gap: 16 }}>
-        <Card>
+      <div style={{ display: "flex", flexWrap: "wrap", gap: 16, alignItems: "stretch" }}>
+        <Card style={{ flex: "1.5 1 320px", minWidth: 0 }}>
           <div style={{ display: "flex", alignItems: "center", marginBottom: 8 }}>
             <div style={{ fontSize: 14, fontWeight: 500 }}>Recent activity</div>
           </div>
           {traces.loading ? (
             <Notice>Loading…</Notice>
           ) : traces.error ? (
-            <Notice>Could not load traces: {traces.error}</Notice>
+            <Notice>{traces.error}</Notice>
           ) : recent.length === 0 ? (
             <Notice>No runs in the last 7 days. Mention a co-worker in Slack to start one.</Notice>
           ) : (
@@ -167,8 +168,13 @@ function LiveOverview({
             ))
           )}
         </Card>
-        <Card>
+        <Card style={{ flex: "1 1 320px", minWidth: 0 }}>
           <div style={{ fontSize: 14, fontWeight: 500, marginBottom: 14 }}>Co-workers</div>
+          {scoped.length === 0 ? (
+            <Notice>
+              {`No co-worker is active in ${state.env}. Switch to ${state.env === "prod" ? "DEV" : "PROD"} at the top of the page to see ${elsewhere} ${elsewhere === 1 ? "co-worker" : "co-workers"}.`}
+            </Notice>
+          ) : null}
           {scoped.map((a, i) => (
             <button
               key={a.id}

@@ -27,6 +27,8 @@ worker:
   CURIE_CONNECTOR_RECONCILE: worker.connectorReconciler.enabled
   CURIE_CONNECTOR_RECONCILE_INTERVAL_S: worker.connectorReconciler.intervalSeconds
   CURIE_CREDENTIALS: agentSandbox.runner.credentialsExistingSecret
+  CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN: agentSandbox.runner.budget.maxOutputTokensPerRun
+  CURIE_DEFAULT_MAX_USD_PER_RUN: agentSandbox.runner.budget.maxUsdPerRun
   CURIE_DELIVERY_BUDGET_S: worker.deliveryBudgetSeconds
   CURIE_DELIVERY_LEASE_HEARTBEAT_S: worker.deliveryLeaseHeartbeatSeconds
   CURIE_DELIVERY_LEASE_TTL_S: worker.deliveryLeaseTtlSeconds
@@ -129,6 +131,8 @@ worker:
   VALKEY_PORT: valkey.port
   VALKEY_TLS: valkey.tls
 api:
+  CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN: agentSandbox.runner.budget.maxOutputTokensPerRun
+  CURIE_DEFAULT_MAX_USD_PER_RUN: agentSandbox.runner.budget.maxUsdPerRun
   CURIE_DEFAULT_MODEL: inference.model or agentSandbox.runner.model
   ATTACHMENT_TRANSFER_TIMEOUT_SECONDS: worker.attachments.broker.transferTimeoutSeconds
   ATTACHMENT_ACCESS_ENABLED: worker.attachments.enabled and worker.attachments.mode

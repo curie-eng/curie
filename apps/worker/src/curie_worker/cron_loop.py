@@ -444,7 +444,7 @@ class CronSchedulerLoop:
         stream: str,
         interval_seconds: float,
         claim_lease_s: float,
-        default_max_usd_per_day: float,
+        default_max_usd_per_run: float,
         default_max_output_tokens_per_run: int,
         source_guard: CronHookSourceGuard | None = None,
         started_at: datetime | None = None,
@@ -461,7 +461,7 @@ class CronSchedulerLoop:
         self._stream = stream
         self._interval = interval_seconds
         self._claim_lease_s = claim_lease_s
-        self._default_usd = default_max_usd_per_day
+        self._default_usd = default_max_usd_per_run
         self._default_tokens = default_max_output_tokens_per_run
         self._clock = clock or (lambda: datetime.now(UTC))
         self._watermark = started_at or self._clock()

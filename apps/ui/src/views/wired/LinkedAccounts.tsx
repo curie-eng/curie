@@ -4,6 +4,7 @@ import { getOwnedLinks, startGithubLink, unlinkOwnedAccount, type OwnedLink } fr
 import { Button, Card, CliHint, Modal } from "../../primitives";
 import { PARITY_TRACKING_ISSUE, WIRED_ACTIONS } from "../../primitives/parity";
 import { C } from "../../tokens";
+import { formatDay } from "../../lib/time";
 
 const LINKS_KEY = ["owned-account-links"] as const;
 const unlinkAction = WIRED_ACTIONS.find((action) => action.id === "account-unlink")!;
@@ -79,7 +80,7 @@ export function LinkedAccounts() {
         <div key={link.id} data-testid="linked-account" style={{ display: "flex", alignItems: "center", gap: 12, padding: "10px 0", borderBottom: "1px solid " + C.border }}>
           <div style={{ flex: 1 }}>
             <div style={{ fontSize: 13, color: C.text }}>{link.provider === "github" ? "GitHub" : "Slack"}: {link.display_label}</div>
-            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Linked {new Date(link.created_at).toLocaleDateString()}</div>
+            <div style={{ fontSize: 12, color: C.muted, marginTop: 4 }}>Linked {formatDay(link.created_at)}</div>
             <div style={{ fontSize: 12, color: C.muted, marginTop: 4, overflowWrap: "anywhere" }}>
               Operator route: <code>{unlinkAction.operatorRoute}</code>
             </div>

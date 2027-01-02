@@ -403,10 +403,26 @@ pub(super) fn creates_local_cluster(actions: &[Action]) -> bool {
 pub const DEFAULT_MODEL: &str = "z-ai/glm-5.3-flash";
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-sonnet-5-6";
 pub const DEFAULT_DEADLINE_SECONDS: u32 = 10800;
-pub const DEFAULT_BUDGET_USD: f64 = 5.0;
-/// Per-run output token allowance for factory agents (#4939). The generic
-/// platform default stays 100000; the factory deploys with this larger one.
-pub const DEFAULT_OUTPUT_TOKENS_PER_RUN: u64 = 250_000;
+/// The session ceiling for a Claude model on an Anthropic key. Runs of our own
+/// factory use 9 to 193 million tokens, mostly cache reads, which is about 3 to
+/// 21 USD at Claude Sonnet prices.
+pub const DEFAULT_BUDGET_USD: f64 = 25.0;
+/// The earlier quickstart default. A rerun reads it on an agent as a ceiling
+/// nobody chose, and replaces it.
+pub const LEGACY_BUDGET_USD: f64 = 5.0;
+/// The session ceiling for a model that is not Claude. The agent SDK enforces
+/// the ceiling on its own estimate, which prices such a model far above its
+/// provider: a run that cost 0.34 USD reached 5 USD and stopped. Runs of our
+/// own factory pass 100 million tokens, so the ceiling has to leave room for
+/// them. The output token allowance, the execution deadline and the key's own
+/// credit limit still bound a run.
+pub const UNPRICED_MODEL_BUDGET_USD: f64 = 1000.0;
+/// Per-run output token allowance for factory agents, the implementer and its
+/// reviewers together (#4939). The generic platform default stays 100000; the
+/// factory deploys with this larger one.
+pub const DEFAULT_OUTPUT_TOKENS_PER_RUN: u64 = 500_000;
+/// The earlier quickstart default, sized for the implementer alone. A rerun replaces it like [`LEGACY_BUDGET_USD`].
+pub const LEGACY_OUTPUT_TOKENS_PER_RUN: u64 = 250_000;
 pub const DEFAULT_AGENT: &str = "dark-factory";
 pub const GVISOR_OFF_SET: &str = "security.gvisor.mode=off";
 pub const POLL_INTAKE: &str = "poll";
@@ -429,8 +445,11 @@ pub struct QuickstartOpts {
     pub cluster_provider: Option<ClusterProvider>,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
-    pub budget_usd: f64,
-    pub output_tokens: u64,
+    /// `--budget`. None selects the ceiling from the model ([`quickstart_budget`]).
+    pub budget_usd: Option<f64>,
+    /// `--output-tokens`. None keeps the agent's allowance, or sets
+    /// [`DEFAULT_OUTPUT_TOKENS_PER_RUN`] on a new one.
+    pub output_tokens: Option<u64>,
     /// The agent to deploy (`--agent`, default [`DEFAULT_AGENT`]).
     pub agent: String,
     /// The trigger label for this agent's GitHub bindings (`--label`).
@@ -445,6 +464,18 @@ pub struct QuickstartOpts {
     pub candidate: Option<PublishedCandidate>,
     pub dry_run: bool,
     pub forge: ForgeFlags,
+}
+
+/// `--budget` and `--output-tokens` as the operator passed them, empty when the
+/// quickstart chooses both.
+pub fn limit_flags(budget: Option<f64>, output_tokens: Option<u64>) -> Vec<String> {
+    let budget = budget.map(|usd| ("--budget", budget_display(usd)));
+    let tokens = output_tokens.map(|tokens| ("--output-tokens", tokens.to_string()));
+    budget
+        .into_iter()
+        .chain(tokens)
+        .flat_map(|(flag, value)| [flag.to_string(), value])
+        .collect()
 }
 
 /// A candidate whose seven published image tags were all resolved before
@@ -893,6 +924,8 @@ pub struct PlanInput {
     pub execution_deadline_seconds: u32,
     pub budget_usd: f64,
     pub output_tokens: u64,
+    /// The limits the operator passed ([`limit_flags`]).
+    pub limit_flags: Vec<String>,
     pub chart: String,
     pub credential_in_env: bool,
     pub release_has_real_model: bool,
@@ -1017,6 +1050,7 @@ pub enum Action {
         deadline_seconds: u32,
         budget_usd: f64,
         output_tokens: u64,
+        limit_flags: Vec<String>,
         agent: String,
         label: Option<String>,
         /// The operator bundle; `None` renders the published dark factory.
@@ -1392,6 +1426,85 @@ pub fn quickstart_model(model: Option<&str>, credential: Option<&str>) -> String
         .to_string()
 }
 
+/// Preserve an explicit `--budget`, otherwise select the session ceiling that
+/// fits `model`, the one the deployed agent runs. An id with a `/` is an
+/// OpenRouter one, and there the reviewers run [`REVIEWER_MODEL`], which the
+/// SDK prices too high as well.
+pub fn quickstart_budget(budget: Option<f64>, model: &str) -> f64 {
+    let claude = ["claude", "sonnet", "opus", "haiku", "fable"]
+        .iter()
+        .any(|name| model.to_ascii_lowercase().contains(name));
+    budget.unwrap_or(if claude && !model.contains('/') {
+        DEFAULT_BUDGET_USD
+    } else {
+        UNPRICED_MODEL_BUDGET_USD
+    })
+}
+
+/// The ceiling to write for the agent being deployed. Without `--budget`, a
+/// ceiling somebody set on it stays, and its own model override decides before
+/// the release's model. [`LEGACY_BUDGET_USD`] counts as unset.
+fn deploy_budget(budget: Option<f64>, planned: f64, held: &HeldAgent) -> f64 {
+    if let Some(budget) = budget {
+        return budget;
+    }
+    match held.max_usd {
+        Some(limit) if limit != LEGACY_BUDGET_USD => limit,
+        _ => held
+            .agent
+            .model
+            .as_deref()
+            .map_or(planned, |model| quickstart_budget(None, model)),
+    }
+}
+
+/// The output token allowance to write. Without `--output-tokens`, one somebody
+/// set on the agent stays. [`LEGACY_OUTPUT_TOKENS_PER_RUN`] counts as unset.
+fn deploy_output_tokens(output_tokens: Option<u64>, held: &HeldAgent) -> u64 {
+    output_tokens
+        .or(held
+            .max_output_tokens
+            .filter(|held| *held != LEGACY_OUTPUT_TOKENS_PER_RUN))
+        .unwrap_or(DEFAULT_OUTPUT_TOKENS_PER_RUN)
+}
+
+/// The plan line for the limits that were not passed. A plan doesn't read the
+/// agent, so its budget command shows the defaults, which an agent with limits
+/// of its own does not get. `None` when both were passed.
+fn kept_limits_line(limit_flags: &[String]) -> Option<String> {
+    let (flags, kept): (Vec<&str>, Vec<String>) = [
+        (
+            "--budget",
+            format!("its USD limit, unless that is the old default {LEGACY_BUDGET_USD}"),
+        ),
+        (
+            "--output-tokens",
+            format!(
+                "its output token limit, unless that is the old default {LEGACY_OUTPUT_TOKENS_PER_RUN}"
+            ),
+        ),
+    ]
+    .into_iter()
+    .filter(|(flag, _)| !limit_flags.iter().any(|passed| passed == flag))
+    .unzip();
+    if flags.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "without {}, an agent that already exists keeps {}",
+        flags.join(" and "),
+        kept.join(", and ")
+    ))
+}
+
+/// The model a release records, when it records one.
+pub(super) fn recorded_model(values: &serde_json::Value) -> Option<&str> {
+    values
+        .pointer("/agentSandbox/runner/model")
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.is_empty())
+}
+
 pub fn credential_decision(
     credential_in_env: bool,
     release_has_real_model: bool,
@@ -1745,7 +1858,8 @@ fn already_bound(input: &PlanInput) -> Vec<String> {
         .collect()
 }
 
-/// The flags a register path rerun carries when they are not their defaults.
+/// The flags a register path rerun carries: an agent other than the default,
+/// and whatever the operator passed.
 fn rerun_flags(input: &PlanInput) -> Vec<String> {
     let mut flags = Vec::new();
     if input.agent != DEFAULT_AGENT {
@@ -1757,6 +1871,7 @@ fn rerun_flags(input: &PlanInput) -> Vec<String> {
     if let Some(dir) = &input.plugin_dir {
         flags.extend(["--plugin-dir".to_string(), dir.display().to_string()]);
     }
+    flags.extend(input.limit_flags.iter().cloned());
     flags
 }
 
@@ -2061,6 +2176,7 @@ pub fn quickstart_plan(input: &PlanInput) -> Result<Planned> {
         deadline_seconds: input.execution_deadline_seconds,
         budget_usd: input.budget_usd,
         output_tokens: input.output_tokens,
+        limit_flags: input.limit_flags.clone(),
         agent: input.agent.clone(),
         label: input.label.clone(),
         runner_image: bundle.as_ref().and(input.runner_image.clone()),
@@ -2274,6 +2390,7 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                 deadline_seconds,
                 budget_usd,
                 output_tokens,
+                limit_flags,
                 agent,
                 label,
                 bundle,
@@ -2304,6 +2421,7 @@ pub fn describe(planned: &Planned) -> Vec<String> {
                     .into_iter()
                     .map(|(args, _)| format!("curie {}", args.join(" "))),
                 );
+                lines.extend(kept_limits_line(limit_flags));
                 for args in deploy_args(
                     context,
                     namespace,
@@ -2343,7 +2461,7 @@ async fn ensure_factory_agent(
     agent: &str,
     binding: ChannelBindingWrite,
     repo_full_name: Option<&str>,
-) -> Result<crate::api::Agent> {
+) -> Result<HeldAgent> {
     let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
     let (url, key, port_forward) = crate::commands::resolve_cluster_conn(
         env("CURIE_API_URL"),
@@ -2353,11 +2471,28 @@ async fn ensure_factory_agent(
         false,
     )
     .await?;
-    let result = crate::api::ApiClient::new(&url, &key)?
-        .find_or_create_agent(agent, binding, repo_full_name)
-        .await;
+    let client = crate::api::ApiClient::new(&url, &key)?;
+    let result = async {
+        let agent = client
+            .find_or_create_agent(agent, binding, repo_full_name)
+            .await?;
+        let budget = client.get_budget(&agent.id).await?;
+        Ok(HeldAgent {
+            agent,
+            max_usd: budget.max_usd_per_day,
+            max_output_tokens: budget.max_output_tokens_per_run,
+        })
+    }
+    .await;
     drop(port_forward);
     result
+}
+
+/// The agent a quickstart deploys to, with the limits it has now.
+struct HeldAgent {
+    agent: crate::api::Agent,
+    max_usd: Option<f64>,
+    max_output_tokens: Option<u64>,
 }
 
 /// The trigger label stored on the surface `agent` already holds on
@@ -2833,11 +2968,7 @@ async fn release_matches_quickstart_target(
     // With no local credential the release keeps its recorded key. Keep its
     // model too, so an Anthropic rerun cannot install an OpenRouter-only id.
     let model = if preserve_recorded_model {
-        values
-            .pointer("/agentSandbox/runner/model")
-            .and_then(|value| value.as_str())
-            .filter(|value| !value.is_empty())
-            .unwrap_or(model)
+        recorded_model(&values).unwrap_or(model)
     } else {
         model
     };
@@ -3600,8 +3731,9 @@ mod tests {
             model: DEFAULT_MODEL.into(),
             org: None,
             execution_deadline_seconds: DEFAULT_DEADLINE_SECONDS,
-            budget_usd: DEFAULT_BUDGET_USD,
+            budget_usd: quickstart_budget(None, DEFAULT_MODEL),
             output_tokens: DEFAULT_OUTPUT_TOKENS_PER_RUN,
+            limit_flags: Vec::new(),
             chart: "charts/curie".into(),
             credential_in_env: false,
             release_has_real_model: false,
@@ -4383,7 +4515,7 @@ mod tests {
         assert!(text.contains("--add github=acme/widgets"), "{text}");
         assert!(text.contains("--execution-deadline 10800"), "{text}");
         assert!(text.contains("--policy auto"), "{text}");
-        assert!(text.contains("--limit 5"), "{text}");
+        assert!(text.contains("--limit 1000"), "{text}");
         assert!(text.contains("use CURIE_CREDENTIALS (no prompt)"), "{text}");
         assert!(!text.contains("registration link"), "{text}");
         assert!(plan_touches_forbidden_tool(&lines).is_none(), "{text}");
@@ -4413,6 +4545,7 @@ mod tests {
     #[test]
     fn the_printed_rerun_keeps_an_explicit_context() {
         let mut input = base();
+        input.budget_usd = UNPRICED_MODEL_BUDGET_USD;
         let context = "remote-cluster";
         input.explicit_context = Some(context.into());
         input.namespace = "acme".into();
@@ -4430,6 +4563,16 @@ mod tests {
             .unwrap();
         assert!(!rerun.contains("--model"), "{rerun}");
         assert!(!text.contains("kind create"), "{text}");
+        assert!(!rerun.contains("--budget"), "{rerun}");
+        // A limit that was passed is carried even when it equals the default:
+        // without it the rerun would keep what the agent has.
+        input.limit_flags =
+            limit_flags(Some(input.budget_usd), Some(DEFAULT_OUTPUT_TOKENS_PER_RUN));
+        let text = describe(&quickstart_plan(&input).unwrap()).join("\n");
+        assert!(
+            text.contains(" --budget 1000 --output-tokens 500000 --app-id"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -4449,6 +4592,97 @@ mod tests {
         assert_eq!(
             credential_decision(false, false, false),
             CredentialDecision::RefuseNonInteractive
+        );
+    }
+
+    /// The agent SDK prices only Claude models, so every other model needs a
+    /// ceiling its estimate doesn't reach in an ordinary run.
+    #[test]
+    fn the_session_ceiling_follows_the_model_unless_it_is_passed() {
+        for model in [ANTHROPIC_DEFAULT_MODEL, "claude-opus-5-5", "sonnet", "opus"] {
+            assert_eq!(
+                quickstart_budget(None, model),
+                DEFAULT_BUDGET_USD,
+                "{model}"
+            );
+        }
+        // With an OpenRouter key the GPT reviewers are overpriced, even when a
+        // Claude model writes the code.
+        for model in [
+            DEFAULT_MODEL,
+            "deepseek/deepseek-v4.1-flash-1214",
+            "anthropic/claude-sonnet-5.6",
+        ] {
+            assert_eq!(
+                quickstart_budget(None, model),
+                UNPRICED_MODEL_BUDGET_USD,
+                "{model}"
+            );
+        }
+        for model in [ANTHROPIC_DEFAULT_MODEL, DEFAULT_MODEL] {
+            assert_eq!(quickstart_budget(Some(20.0), model), 20.0, "{model}");
+        }
+    }
+
+    fn held_agent_fixture(model: Option<&str>, max_usd: Option<f64>) -> HeldAgent {
+        let agent = serde_json::from_value(serde_json::json!({
+            "id": "agent-fixture", "name": "dark-factory", "channels": [],
+            "memory": false, "model": model
+        }))
+        .unwrap();
+        HeldAgent {
+            agent,
+            max_usd,
+            max_output_tokens: None,
+        }
+    }
+
+    #[test]
+    fn a_rerun_keeps_an_output_allowance_somebody_set() {
+        let mut held = held_agent_fixture(None, None);
+        assert_eq!(
+            deploy_output_tokens(None, &held),
+            DEFAULT_OUTPUT_TOKENS_PER_RUN
+        );
+        // The 250000 every earlier quickstart wrote is not a choice.
+        held.max_output_tokens = Some(250_000);
+        assert_eq!(deploy_output_tokens(None, &held), 500_000);
+        assert_eq!(deploy_output_tokens(Some(250_000), &held), 250_000);
+        for chosen in [100_000, 249_999, 400_000, 800_000] {
+            held.max_output_tokens = Some(chosen);
+            assert_eq!(deploy_output_tokens(None, &held), chosen);
+            assert_eq!(deploy_output_tokens(Some(300_000), &held), 300_000);
+        }
+    }
+
+    #[test]
+    fn a_rerun_keeps_a_ceiling_somebody_set_and_follows_the_agents_own_model() {
+        let other = UNPRICED_MODEL_BUDGET_USD;
+        // A new agent, or one that still has the 5 USD every quickstart wrote.
+        for max_usd in [None, Some(5.0)] {
+            let held = held_agent_fixture(None, max_usd);
+            assert_eq!(deploy_budget(None, other, &held), other);
+            assert_eq!(deploy_budget(None, DEFAULT_BUDGET_USD, &held), 25.0);
+        }
+        for chosen in [10.0, 25.0, 1000.0] {
+            let held = held_agent_fixture(None, Some(chosen));
+            assert_eq!(deploy_budget(None, other, &held), chosen);
+        }
+        assert_eq!(
+            deploy_budget(Some(5.0), other, &held_agent_fixture(None, Some(10.0))),
+            5.0
+        );
+        let claude = held_agent_fixture(Some(ANTHROPIC_DEFAULT_MODEL), None);
+        assert_eq!(deploy_budget(None, other, &claude), DEFAULT_BUDGET_USD);
+        let glm = held_agent_fixture(Some(DEFAULT_MODEL), None);
+        assert_eq!(deploy_budget(None, DEFAULT_BUDGET_USD, &glm), other);
+        assert_eq!(
+            deploy_budget(
+                Some(20.0),
+                other,
+                &held_agent_fixture(Some("sonnet"), Some(10.0))
+            ),
+            20.0
         );
     }
 
@@ -4566,7 +4800,8 @@ mod tests {
             "create agent dark-factory only if absent, with initial surface github=acme/widgets and the tracker default label; preserve an existing agent".to_string(),
             format!("curie cluster overrides dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --execution-deadline 10800"),
             format!("curie cluster publication-policy dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --policy auto"),
-            format!("curie cluster budget dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --limit 5 --output-tokens 250000"),
+            format!("curie cluster budget dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --limit 1000 --output-tokens 500000"),
+            "without --budget and --output-tokens, an agent that already exists keeps its USD limit, unless that is the old default 5, and its output token limit, unless that is the old default 250000".to_string(),
             format!("curie cluster deploy --context {KIND_CONTEXT} --namespace curie --release curie --plugin-dir {} --agent dark-factory --env prod --repo acme/widgets", dir.display()),
             format!("curie cluster surfaces dark-factory --context {KIND_CONTEXT} --namespace curie --release curie --add github=acme/widgets"),
         ];
@@ -5446,12 +5681,12 @@ mod tests {
 
     /// #4939: the factory budget step carries the per-run output allowance
     /// beside the daily dollar limit, so `cluster budget` sets both. The
-    /// default allowance is 250000 tokens; an operator value replaces it.
+    /// default allowance is 500000 tokens; an operator value replaces it.
     #[test]
     fn agent_settings_budget_step_sets_dollar_limit_and_output_allowance() {
-        assert_eq!(DEFAULT_OUTPUT_TOKENS_PER_RUN, 250_000);
+        assert_eq!(DEFAULT_OUTPUT_TOKENS_PER_RUN, 500_000);
         for (output_tokens, shown) in [
-            (DEFAULT_OUTPUT_TOKENS_PER_RUN, "250000"),
+            (DEFAULT_OUTPUT_TOKENS_PER_RUN, "500000"),
             (400_000, "400000"),
         ] {
             let settings = agent_settings(
@@ -5471,7 +5706,11 @@ mod tests {
             let argv = &budget[0].0;
             assert_eq!(argv[..3], ["cluster", "budget", "dark-factory"], "{argv:?}");
             let tail = &argv[argv.len() - 4..];
-            assert_eq!(tail, ["--limit", "5", "--output-tokens", shown], "{argv:?}");
+            assert_eq!(
+                tail,
+                ["--limit", "25", "--output-tokens", shown],
+                "{argv:?}"
+            );
             assert_eq!(
                 argv.iter().filter(|arg| *arg == "--output-tokens").count(),
                 1,

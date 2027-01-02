@@ -3,7 +3,7 @@ import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import type { PropsWithChildren } from "react";
-import { StoreProvider } from "../../state/store";
+import { StoreProvider, useStore } from "../../state/store";
 import { WiredProvider } from "../../state/wired";
 import { TeamProvider } from "../../state/team";
 import { WiredWork } from "./WiredWork";
@@ -210,12 +210,11 @@ describe("WiredWork", () => {
     await screen.findByTestId("work-board");
     expect(within(lane("waiting-on-people")).getAllByTestId("work-card")).toHaveLength(1);
     expect(within(lane("waiting-on-people")).getByText("title-wi-1")).toBeInTheDocument();
-    expect(within(lane("completed")).getByText("completed_unpublished")).toBeInTheDocument();
+    expect(within(lane("completed")).getByText("No pull request")).toBeInTheDocument();
     expect(within(lane("completed")).getAllByTestId("work-card")).toHaveLength(3);
     const failed = within(lane("completed")).getAllByTestId("work-card").find((card) => card.getAttribute("data-state") === "failed");
     expect(failed).toBeDefined();
-    expect(within(failed!).getByText("failed", { exact: true })).toBeInTheDocument();
-    expect(within(failed!).queryByText("Failed", { exact: true })).toBeNull();
+    expect(within(failed!).getAllByText("Failed", { exact: true })).toHaveLength(1);
     await userEvent.click(screen.getByRole("button", { name: "List" }));
     expect(within(screen.getByTestId("work-list")).getByText("Completed without a pull request")).toBeInTheDocument();
   });
@@ -266,12 +265,12 @@ describe("WiredWork", () => {
     expect(within(within(list).getByText("title-wi-2").closest("tr")!).getByText("Completed")).toBeInTheDocument();
   });
 
-  it("shows a cancelled item as Completed with one raw state pill", async () => {
+  it("shows a cancelled item as Completed with one state pill", async () => {
     serve([outcome("wi-1", "cancelled")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
     const card = within(lane("completed")).getByTestId("work-card");
-    expect(within(card).getByText("cancelled")).toBeInTheDocument();
+    expect(within(card).getByText("Canceled")).toBeInTheDocument();
     expect(card).toHaveStyle({ opacity: "0.6" });
   });
 
@@ -290,9 +289,48 @@ describe("WiredWork", () => {
     serve([outcome("wi-1", "queued"), outcome("wi-2", "running"), outcome("wi-3", "failed"), outcome("wi-4", "awaiting_approval")]);
     render(<WiredWork />, { wrapper: wrapper() });
     await screen.findByTestId("work-board");
-    expect(within(lane("waiting-on-people")).getAllByTestId("work-card-cause").map((el) => el.textContent)).toEqual(["cause-awaiting_approval"]);
+    expect(within(lane("waiting-on-people")).getAllByTestId("work-card-cause").map((el) => el.textContent)).toEqual([
+      "This work is paused until someone approves it.",
+    ]);
     expect(within(lane("queued")).queryByTestId("work-card-cause")).toBeNull();
     expect(within(lane("working")).queryByTestId("work-card-cause")).toBeNull();
+  });
+
+  it("sends a person from a pending approval to the Approvals page, not to the CLI", async () => {
+    const cli = "a tool approval is pending on this conversation; resolve it with `curie <local|cluster> approvals <agent> --list`";
+    const item = outcome("wi-1", "awaiting_approval", { actionable_cause: cli });
+    serve([item]);
+    vi.mocked(getWorkItem).mockResolvedValue(item);
+    function Nav() {
+      return <output data-testid="nav">{useStore().state.nav}</output>;
+    }
+    render(<><WiredWork /><Nav /></>, { wrapper: wrapper() });
+    const card = await screen.findByTestId("work-card");
+    await userEvent.click(card);
+    expect(await screen.findByTestId("factory-detail")).toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent("curie <local|cluster>");
+    await userEvent.click(within(card).getByRole("button", { name: "Open Approvals" }));
+    expect(screen.getByTestId("nav")).toHaveTextContent("observability");
+  });
+
+  it("words the API code in a failure's cause and keeps the rest of the sentence", async () => {
+    const item = outcome("wi-1", "failed", { actionable_cause: "failed: deadline_halted; raise worker.some_limit if needed" });
+    serve([item]);
+    vi.mocked(getWorkItem).mockResolvedValue(item);
+    render(<WiredWork />, { wrapper: wrapper() });
+    await userEvent.click(await screen.findByTestId("work-card"));
+    expect(await screen.findByTestId("work-detail-cause")).toHaveTextContent(
+      "failed: deadline halted; raise worker.some_limit if needed",
+    );
+  });
+
+  it.each(ALL_STATES)("words the %s state for people", async (state) => {
+    serve([outcome("wi-1", state)]);
+    render(<WiredWork />, { wrapper: wrapper() });
+    const card = await screen.findByTestId("work-card");
+    const pill = within(card).getByTestId("work-state");
+    expect(pill.textContent).toMatch(/^[A-Z][a-z]+( [a-z]+)*$/);
+    expect(card).toHaveAttribute("data-state", state);
   });
 
   it("offers an agent picker for several agents and shows the picked agent's items", async () => {
@@ -344,7 +382,6 @@ describe("WiredWork", () => {
   it.each<[string, State, Record<string, unknown>]>([
     ["failed", "failed", {}],
     ["expired", "expired", {}],
-    ["awaiting approval", "awaiting_approval", {}],
     ["waiting on a person", "published", { waiting_on_people: true }],
   ])("shows the API cause in the detail for %s items", async (_label, state, extra) => {
     const item = outcome("wi-1", state, extra);

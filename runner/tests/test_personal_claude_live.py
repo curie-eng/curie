@@ -1176,7 +1176,12 @@ class StepRun:
         ]
 
     def usage_posts(self) -> list[dict[str, Any]]:
-        return [entry for entry in self.sink if entry.get("kind") == "usage"]
+        # A post with no models only opens or closes a turn.
+        return [
+            entry
+            for entry in self.sink
+            if entry.get("kind") == "usage" and (entry.get("usage") or {}).get("models")
+        ]
 
     def connect_targets(self) -> list[str]:
         return sorted(

@@ -2285,16 +2285,19 @@ keeps 512Mi from the `standard` profile. An explicit
 measured need: after #4895 the factory publication listing over 231 pages
 peaked near 170 MB under both a 512Mi and a 2Gi limit.
 
-For a run that can last three hours, set an illustrative $100 USD cap after
-deploying the agent:
+For a run that can last three hours, set an illustrative $100 USD cap and the
+factory's output token limit after deploying the agent:
 
 ```bash
-curie cluster budget dark-factory --limit 100
+curie cluster budget dark-factory --limit 100 --output-tokens 500000
 ```
 
-Tune the limit to the model and expected workload. The SDK applies it to each
-session; it does not meter daily spend across runs. It does not guarantee a
-$100 bill. On OpenRouter's Anthropic Messages route, the
+Without `--output-tokens` the agent has the platform default of 100000, which an
+ordinary factory run passes, since it covers the implementer and its reviewers
+together. Tune the USD limit to the model and expected workload. It is a limit
+per run: each
+start, such as a new ticket, a CI fix or a follow-up message, counts from zero,
+and there is no daily total. It does not guarantee a $100 bill. On OpenRouter's Anthropic Messages route, the
 [documented response](https://openrouter.ai/docs/api/api-reference/anthropic-messages/create-a-message)
 contains token usage but no billed cost field. The conclusion that the SDK
 cost used for Curie's USD cap is an estimate is an inference from those
@@ -2643,7 +2646,8 @@ Only the cluster message relay delivers that record. Every channel a person read
 gets one plain sentence chosen by the class instead, such as "I couldn't finish
 this request. It was too large to complete in one go. Please try again, or split
 it into smaller parts.", and the full record stays in the worker's `escalating
-event` warning log (#5984).
+event` warning log (#5984). For `budget-exceeded` the sentence says whether the
+cost limit or the output limit for one run was reached.
 Other escalations use that same first line with their own token
 (`delivery-deadline`, `prior-side-effect`, `approval-route-unbound`,
 `approval-approvers-unverifiable`, `approval-route-unsupported`, `approval-no-email-approvers`,
@@ -4548,6 +4552,23 @@ A chart upgrade is a **full** upgrade: anything the new chart does not render is
 deleted. For a Deployment that means a restart. For a StatefulSet it means the
 data too.
 
+### Raise the output token limit of factory agents
+
+The output token limit of a run now covers the reviewers as well as the
+implementer. An upgrade does not change the limit an agent already has, and
+250000, the earlier quickstart default, was sized for the implementer alone: an
+ordinary ticket can pass it and stop with `budget_exceeded`. Raise it on every
+factory agent, before the upgrade if you can:
+
+```bash
+curie cluster budget <agent> --output-tokens 500000
+```
+
+The command leaves the USD limit as it is. Rerunning
+`curie factory quickstart` does the same for an agent that still has 250000, and
+replaces the earlier 5 USD default as well. An agent without a limit of its own
+has the platform default of 100000 and needs the command too.
+
 ### Channel gateway and protected workers
 
 Slack installations require `channelGateway.deploy: true` with a TLS certificate
@@ -4566,6 +4587,40 @@ upgrade leaves the old process file invalid and the worker refuses to boot.
 Use the protected-worker commissioning workflow to produce a new process file
 and provision the gateway; do not copy Slack tokens into the new worker's
 environment or edit the schema number alone.
+
+### The chart's default budget reaches every run (0.19.0)
+
+`agentSandbox.runner.budget` is the budget of a run whose agent has none of its
+own. Earlier charts only put it in idle sandboxes: every run got 10 USD and
+100000 output tokens, whatever the values said. Now the worker applies these
+values, and the Console and `curie <tier> budget` show them. A protected
+execution still takes its limits from its own profile.
+
+Check your values before you upgrade:
+
+| In your values | Limit of a run before | After |
+|---|---|---|
+| no USD value, or `maxUsdPerDay: 5` | 10 USD | 10 USD |
+| `maxUsdPerDay` with another number | 10 USD | **that number** |
+| `maxOutputTokensPerRun` other than 100000 | 100000 | **that number** |
+| `DEFAULT_MAX_USD_PER_DAY` or `DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN` in `worker.extraEnv` | that number | that number |
+
+A limit that gets lower can stop runs that finished before. A budget set on an
+agent with `curie <tier> budget` does not change.
+
+The new name of the USD value is `maxUsdPerRun`. `maxUsdPerDay` is still read
+when `maxUsdPerRun` is unset. The one exception is 5, the former chart default:
+it never reached a run and `--reuse-values` hands it back, so it counts as
+unset. For a limit of 5 USD, set `maxUsdPerRun: 5`.
+
+### `max_usd_per_day` is now `max_usd_per_run` (0.19.0)
+
+The limit was always per run. `GET` and `PUT /agents/{id}/budget` and the
+`--json` result of `curie <tier> budget` carry `max_usd_per_run`, and the old
+name beside it with the same value. The old name is deprecated. A `PUT` may send
+either name; it is refused when it sends both with different values, or any field
+the API does not know. An older CLI keeps working with this API, and this CLI
+with an older API: both the CLI and the Console still send the old name.
 
 ### Claude settings files are not applied in runner sessions (after 0.17.5)
 

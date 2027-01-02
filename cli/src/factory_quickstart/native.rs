@@ -22,6 +22,8 @@ pub(super) struct NativeInstall {
     pub install: InstallSteps,
     pub credential: CredentialDecision,
     pub release_has_real_model: bool,
+    /// The model the deployed agent runs, before any credential prompt.
+    pub model: String,
 }
 
 /// Plans the install: the kind cluster or targeted context, and whether the
@@ -89,6 +91,7 @@ pub(super) async fn plan_install(
             real_interactive,
         ),
         release_has_real_model,
+        model,
     })
 }
 
@@ -108,7 +111,7 @@ pub(super) fn refuse_without_credential(credential: &CredentialDecision) -> Resu
 
 /// Runs the planned install actions, asking for the model credential once
 /// before `cluster up` when the plan says so. Returns whether the release
-/// runs a real model afterwards.
+/// runs a real model afterwards, and the model a prompted credential selected.
 ///
 /// `cluster up` writes the release, so when the plan runs it the run's
 /// observation is read again immediately before it, after the credential
@@ -120,7 +123,7 @@ pub(super) async fn run_install(
     mut release_has_real_model: bool,
     opts: &QuickstartOpts,
     observation: &mut Observation,
-) -> Result<bool> {
+) -> Result<(bool, Option<String>)> {
     let ui = crate::ui::ui();
     ui.note(&install.context_reason);
     if install.cluster_up == ClusterUpStep::Skipped {
@@ -163,7 +166,7 @@ pub(super) async fn run_install(
             observation.adopt_own_release_write(mark).await?;
         }
     }
-    Ok(release_has_real_model)
+    Ok((release_has_real_model, prompted_model))
 }
 
 /// Checks the bundle's runner against the installation before the first

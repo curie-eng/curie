@@ -305,6 +305,7 @@ def test_read_version_files_returns_bundle_text_surfaces(
     files["agents/reviewer.md"] = "# Reviewer\n"
     files["agents/nested/x.md"] = "# Nested\n"
     files["agents/notes.txt"] = "Notes\n"
+    files[".mcp.json"] = '{"mcpServers": {}}'
     archive = _tar_gz(files)
     put = client.put(
         f"/agents/{agent_id}/versions/{version_id}/bundle",
@@ -320,6 +321,7 @@ def test_read_version_files_returns_bundle_text_surfaces(
     returned = {f["path"]: f["content"] for f in resp.json()["files"]}
     assert set(returned) == {
         ".claude-plugin/plugin.json",
+        ".mcp.json",
         "agents/reviewer.md",
         "evals/cases.json",
         "skills/alpha/SKILL.md",

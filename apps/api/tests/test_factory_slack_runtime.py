@@ -4375,6 +4375,62 @@ def _end_plain(request_id: uuid.UUID, status: str, cause: str) -> None:
     )
 
 
+def _end_on_budget(stack: Stack, request_id: uuid.UUID, epoch: int, detail: str) -> None:
+    """End a running request as the worker does for a budget stop, with the runner's sentence."""
+
+    response = stack.client.post(
+        f"/v1/internal/work-items/requests/{request_id}/finish",
+        headers=stack.internal,
+        json={
+            "runtime_epoch": epoch,
+            "outcome": "failed",
+            "cause": "budget_exceeded",
+            "retry_safety": "uncertain",
+            "detail": detail,
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize(
+    ("detail", "reply", "card"),
+    [
+        (
+            "USD budget exceeded (max_usd_per_run=6.5)",
+            "It reached the cost limit for one run before it finished.",
+            "The run reached its cost limit before it finished.",
+        ),
+        (
+            "output token budget exceeded (max_output_tokens_per_run=64000)",
+            "It reached the output token limit for one run before it finished.",
+            "The run reached its output token limit before it finished.",
+        ),
+        (
+            "private text that names no limit",
+            "It reached its budget for one run before it finished.",
+            "The run reached a budget limit before it finished.",
+        ),
+    ],
+)
+def test_a_budget_stop_names_its_limit_and_how_to_go_on(
+    stack: Stack, detail: str, reply: str, card: str
+) -> None:
+    assert stack.enable_destination().status_code == 200
+    request_id, item, _number, epoch, _url = _running(stack)
+    _end_on_budget(stack, request_id, epoch, detail)
+
+    stack.drain()
+
+    (line,) = _needs_lines(stack, item)
+    assert reply in line
+    assert "ask an administrator to raise the limit" in line
+    assert "remove the factory label from the ticket and add it back" in line
+    # With an open pull request the label continues it, so this is not always true.
+    assert "from the beginning" not in line + _last_card(stack, item)
+    assert card in _last_card(stack, item)
+    assert all("private text" not in call.haystack for call in stack.slack.calls)
+
+
 def _chat(stack: Stack) -> list[SlackCall]:
     return stack.slack.delivered_posts(stack.factory_token)
 

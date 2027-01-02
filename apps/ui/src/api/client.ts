@@ -40,6 +40,7 @@ export type VersionOut = Schemas["VersionOut"];
 export type VersionCreate = Schemas["VersionCreate"];
 
 export type BundleOut = Schemas["BundleOut"];
+export type BundleEdits = Schemas["BundleEdits"];
 
 // One issue from the frozen plugin_format validator, surfaced on a 422.
 export interface BundleIssue {
@@ -223,7 +224,31 @@ export async function uploadBundle(
     method: "PUT",
     body: form,
   }, identity);
-  if (resp.ok) return (await resp.json()) as BundleOut;
+  return bundleJsonOrThrow<BundleOut>(resp);
+}
+
+/**
+ * Create a version from a deployed one by replacing some of its SKILL.md files.
+ * Send only the edited files: the server carries every other file of the base
+ * version over unchanged. Validator issues throw as in uploadBundle; a base that
+ * is no longer deployed is an ApiError with status 409.
+ */
+export async function createVersionFromEdits(
+  agentId: string,
+  baseVersionId: string,
+  edits: BundleEdits,
+  identity?: string | null,
+): Promise<VersionOut> {
+  const resp = await request(`/agents/${agentId}/versions/${baseVersionId}/bundle/edits`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(edits),
+  }, identity);
+  return bundleJsonOrThrow<VersionOut>(resp);
+}
+
+async function bundleJsonOrThrow<T>(resp: Response): Promise<T> {
+  if (resp.ok) return (await resp.json()) as T;
   const body = await resp.json().catch(() => null);
   const issues = extractIssues(body);
   if (resp.status === 422 && issues) throw new BundleValidationError(issues);
@@ -312,6 +337,12 @@ export type CostReport = Schemas["CostReport"];
 // Both fields optional and nullable; absent or null means platform defaults.
 // Values must be > 0.
 export type BudgetConfig = Schemas["BudgetConfig"];
+
+// The USD limit of a budget. `max_usd_per_day` is its old name, and the only one
+// an API from before the new name sends.
+export function usdPerRun(budget: BudgetConfig | null): number | null {
+  return budget?.max_usd_per_run ?? budget?.max_usd_per_day ?? null;
+}
 
 export type KillState = Schemas["KillState"];
 
@@ -694,6 +725,28 @@ export async function getCost(agentId: string, range: { start?: string; end?: st
 export async function getBudget(agentId: string): Promise<BudgetConfig> {
   const resp = await request(`/agents/${agentId}/budget`);
   return jsonOrThrow<BudgetConfig>(resp);
+}
+
+// Save only the limits that changed, so two people who each change one do not undo
+// each other. Null is the platform default. An API from before PATCH answers 405
+// and gets the whole budget, read again just before. The USD limit goes in its old
+// name, which every API takes: one from before the new name ignores or refuses that.
+export async function changeBudget(agentId: string, before: BudgetConfig, after: BudgetConfig): Promise<BudgetConfig> {
+  const changed = Object.fromEntries(
+    Object.entries(after).filter(([name, value]) => value !== (before[name as keyof BudgetConfig] ?? null)),
+  );
+  const resp = await request(`/agents/${agentId}/budget`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(changed),
+  });
+  if (resp.status !== 405) return jsonOrThrow<BudgetConfig>(resp);
+  const now = await getBudget(agentId);
+  return putBudget(agentId, {
+    max_usd_per_day: usdPerRun(now),
+    max_output_tokens_per_run: now.max_output_tokens_per_run,
+    ...changed,
+  });
 }
 
 // PUT the budget. A non-positive value 422s server-side (Field(gt=0)); the

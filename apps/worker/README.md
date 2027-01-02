@@ -13,7 +13,7 @@ deployment -> version` with one read-only SELECT over the API, git-flow, and kil
 (a thin query layer, not the API's ORM (Object-Relational Mapper), to avoid pulling FastAPI into the worker).
 Prod wins over dev, then most recent. The kernel claims the sandbox with a boot
 env built from the resolution: `CURIE_BUDGET` (the agent's
-`max_usd_per_day`/`max_output_tokens_per_run`, platform defaults when NULL),
+`max_usd_per_day`/`max_output_tokens_per_run`, both per run, platform defaults when NULL),
 `CURIE_SESSION_ID`, `CURIE_PLUGIN_DIR`, and
 `CURIE_BUNDLE_REF` (the RustFS key). An unmapped channel is a polite placeholder
 edit and drop, never a crash. The boot env also carries a per-sandbox

@@ -509,6 +509,20 @@
       "omissions": []
     },
     {
+      "struct": "DefaultBudget",
+      "schema": "AppConfig",
+      "omissions": [
+        {
+          "field": "org_name",
+          "why": "Brands the console. `budget` reads this endpoint only for the default budget."
+        },
+        {
+          "field": "default_model",
+          "why": "Shown by the console. `budget` reads this endpoint only for the default budget."
+        }
+      ]
+    },
+    {
       "struct": "ThreadResetState",
       "schema": "ThreadResetState",
       "omissions": []
@@ -896,13 +910,32 @@
         {
           "field": "status",
           "why": "A CLI deploy always creates an active deployment, which is the server default; ending one is DELETE /deployments/{id}, not a status write."
+        },
+        {
+          "field": "expected_version_id",
+          "why": "A CLI deploy replaces the whole bundle from a directory, so it starts from no deployed version; only the console's skill edit does."
+        }
+      ]
+    },
+    {
+      "struct": "BudgetChange",
+      "schema": "BudgetConfig",
+      "omissions": [
+        {
+          "field": "max_usd_per_run",
+          "why": "The new name of max_usd_per_day. The CLI sends the old name, which every API takes: one from before the new name ignores or refuses that."
         }
       ]
     },
     {
       "struct": "BudgetConfig",
       "schema": "BudgetConfig",
-      "omissions": []
+      "omissions": [
+        {
+          "field": "max_usd_per_run",
+          "why": "The new name of max_usd_per_day. An API from before it ignores the name and would clear both limits, so the CLI sends the old name, which every API takes."
+        }
+      ]
     },
     {
       "struct": "ResolveTargetRequest",
@@ -1131,6 +1164,12 @@
       "struct": "DeploymentCreate",
       "method": "post",
       "path": "/deployments"
+    },
+    {
+      "function": "change_budget",
+      "struct": "BudgetChange",
+      "method": "patch",
+      "path": "/agents/{agent_id}/budget"
     },
     {
       "function": "set_budget",

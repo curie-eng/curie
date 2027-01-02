@@ -27,7 +27,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
-import math
 import re
 import time
 import uuid
@@ -38,6 +37,7 @@ from decimal import Decimal
 from typing import Any
 
 import httpx
+from curie_internal.budget_stop import budget_stop
 from curie_internal.factory_cause import cause_text as cause_text
 from curie_internal.factory_draft import REVIEW_NOT_APPROVED, UNAPPROVED_DRAFT_LINE
 from curie_internal.factory_phase_view import WAIT_CI_PHASE, PhaseView, phase_view
@@ -83,7 +83,7 @@ from .factory_run_handoff import (
     successful_summary,
 )
 from .factory_tracker_attention import live_lines
-from .factory_usage import format_usd, request_usage, usage_line
+from .factory_usage import format_usd, request_usage, ticket_line, usage_line, work_item_usage
 from .forges.capabilities import Operation, Support
 from .forges.errors import ForgeError, NotFound, Unauthorized
 from .forges.github.comments import static_token
@@ -175,11 +175,24 @@ _FAILURE_CLASS_BY_CAUSE = {
     "authentication_required": "authentication-required",
 }
 _BACKTICK_RUN = re.compile(r"`+")
-_OUTPUT_TOKEN_BUDGET_DETAIL = re.compile(
-    r"output token budget exceeded \(max_output_tokens_per_run=([1-9][0-9]{0,19})\)"
+# How to go on after a budget stop, and how to raise the limit that caused it. The
+# status comment shows both above its details (``status_body``).
+_BUDGET_LABEL_AGAIN = (
+    "remove the factory label and add it again; the new run starts from the beginning."
 )
-_USD_BUDGET_DETAIL = re.compile(
-    r"USD budget exceeded \(max_usd_per_day=([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)\)"
+_BUDGET_ASK_ON_PULL_REQUEST = "ask for the rest in a comment on the pull request."
+_BUDGET_NEW_TICKET = "open a new ticket for the rest, since this pull request is no longer open."
+_RAISE_COST_LIMIT = (
+    "To raise the cost limit, run `curie cluster budget <agent> --limit <usd>`. Then "
+)
+_RAISE_OUTPUT_TOKEN_LIMIT = (
+    "To raise the output token limit, run "
+    "`curie cluster budget <agent> --output-tokens <tokens>`. Then "
+)
+_BUDGET_REMEDIES = tuple(
+    raise_limit + go_on
+    for raise_limit in (_RAISE_COST_LIMIT, _RAISE_OUTPUT_TOKEN_LIMIT)
+    for go_on in (_BUDGET_LABEL_AGAIN, _BUDGET_ASK_ON_PULL_REQUEST, _BUDGET_NEW_TICKET)
 )
 # Horizontal space only: a label must not cross into the next publisher line
 # and swallow ``Cause:``. Quotes accept JSON escapes so an inner \" does not
@@ -441,6 +454,8 @@ def result_section(
     retries_used: int = 0,
     blocked_on: str | None = None,
     run_cost_usd: Decimal | None = None,
+    run_cost_complete: bool = False,
+    pr_state: str | None = None,
     question_round: int | None = None,
     work_item_cancelled: bool = False,
     waiting_on_answers: bool = True,
@@ -454,7 +469,9 @@ def result_section(
     allowance, rendered after the cause sentence when the caller passes it for
     a failed or expired request with no successor. ``blocked_on`` is the
     condition a ``retry_condition_expired`` request was still blocked on.
-    ``run_cost_usd`` is this request's recorded estimate, not the WorkItem total.
+    ``run_cost_usd`` is this request's recorded estimate, not the WorkItem total,
+    and ``run_cost_complete`` whether every reported model had a price.
+    ``pr_state`` is the state of this ticket's own pull request, if it has one.
     ``question_round`` is the round a ``questions_asked`` request posted.
     ``work_item_cancelled`` replaces the answer instruction once the WorkItem
     is cancelled. ``waiting_on_answers`` keeps that instruction only while
@@ -564,43 +581,45 @@ def result_section(
                 "when its wait expired."
             )
         elif cause == "budget_exceeded":
-            token_budget = _OUTPUT_TOKEN_BUDGET_DETAIL.fullmatch(detail or "")
-            usd_budget = _USD_BUDGET_DETAIL.fullmatch(detail or "")
-            if token_budget is not None:
-                sentence = (
-                    "the run reached its output token limit per run "
-                    f"(max_output_tokens_per_run={token_budget[1]}) before it finished. "
-                    "To raise the output token limit, run "
-                    "`curie cluster budget <agent> --output-tokens <tokens>`, then retry."
-                )
-            elif (
-                usd_budget is not None
-                and len(usd_budget[1]) <= 32
-                and math.isfinite(usd := float(usd_budget[1]))
-                and usd > 0
-            ):
-                if run_cost_usd is not None and run_cost_usd < Decimal(usd_budget[1]):
-                    sentence = (
-                        "the run stopped on the agent SDK's own USD estimate, which reached "
-                        f"the cap (max_usd_per_day={usd_budget[1]}), while Curie's recorded "
-                        f"estimate for this run is {format_usd(run_cost_usd)}. "
-                        "The SDK prices this model above its provider price, so raising the "
-                        "cap only delays the stop. To raise it anyway, run "
-                        "`curie cluster budget <agent> --limit <usd>`, then retry."
-                    )
-                else:
-                    sentence = (
-                        "the run reached its USD cap "
-                        f"(max_usd_per_day={usd_budget[1]}) before it finished. "
-                        "To raise the USD cap, run "
-                        "`curie cluster budget <agent> --limit <usd>`, then retry."
-                    )
+            stop = budget_stop(detail)
+            # An open pull request keeps its work: a comment there asks for the rest.
+            # After it closed, neither a comment nor the label can publish more.
+            if pr_state in {"merged", "closed"}:
+                go_on = _BUDGET_NEW_TICKET
+            elif pr_state == "open" or feedback_url is not None:
+                go_on = _BUDGET_ASK_ON_PULL_REQUEST
             else:
+                go_on = _BUDGET_LABEL_AGAIN
+            if stop is None:
                 sentence = (
                     "the run reached a budget limit before it finished, but Curie "
                     "cannot identify which limit from the reported detail. "
-                    "Check the agent's configured budget, then retry."
+                    f"Please check the agent's budget. Then {go_on}"
                 )
+            elif stop.limit == "output_tokens":
+                sentence = (
+                    f"the run reached its limit of {stop.amount()} output tokens per run "
+                    f"before it finished. {_RAISE_OUTPUT_TOKEN_LIMIT}{go_on}"
+                )
+            else:
+                sentence = (
+                    f"the run reached its cost limit of {stop.amount()} per run "
+                    "before it finished. "
+                )
+                # Only a complete record can say that the SDK's prices are the higher ones.
+                if (
+                    run_cost_usd is not None
+                    and run_cost_complete
+                    and run_cost_usd < Decimal(stop.value)
+                ):
+                    sentence += (
+                        "The limit counts the agent SDK's own estimate, which prices the models "
+                        "of this run above their provider's price: Curie's recorded estimate for "
+                        f"this run is {format_usd(run_cost_usd)}. "
+                    )
+                sentence += f"{_RAISE_COST_LIMIT}{go_on}"
+                # One name for the limit, whichever runner version wrote the detail.
+                detail = f"USD budget exceeded (max_usd_per_run={stop.value})"
         if cause == "start_failed" and detail is not None and detail.strip():
             # Curie writes this sentence (#4170), but it quotes the worker's
             # deferral reason: one line, and no HTML comment opener.
@@ -836,6 +855,7 @@ def status_body(
     answer_text: str | None = None,
     pr_outcome: PullRequestOutcome | None = None,
     opened_unapproved: bool = False,
+    ticket_cost: str | None = None,
 ) -> str:
     """Render a status comment with a concise first line and preserved details.
 
@@ -849,6 +869,8 @@ def status_body(
     state of ``pr_url`` on the first line; the run's own result stays in the
     details. ``opened_unapproved`` says that an earlier run opened ``pr_url`` as a
     draft that review did not approve; only a person marks it ready (ADR 0321).
+    ``ticket_cost`` is the line with the ticket's total after an ended run. It is
+    visible, except under an open question.
     """
 
     displayed_result = result
@@ -875,15 +897,12 @@ def status_body(
                 if separator else before.replace(sentence, "", 1)
             )
         if result and re.search(r"(?m)^Cause: budget_exceeded$", result):
-            remedy = re.search(
-                r"To raise (?:the output token limit|the USD cap|it anyway), run "
-                r"`curie cluster budget <agent> --(?:output-tokens <tokens>|limit <usd>)`, "
-                r"then retry\.",
-                displayed_result or "",
+            remedy = next(
+                (text for text in _BUDGET_REMEDIES if text in (displayed_result or "")), None
             )
             if remedy:
-                visible.append(remedy.group())
-                displayed_result = (displayed_result or "").replace(remedy.group(), "", 1)
+                visible.append(remedy)
+                displayed_result = (displayed_result or "").replace(remedy, "", 1)
     elif awaiting_answer:
         first_line = "Curie · needs an answer"
     else:
@@ -903,6 +922,9 @@ def status_body(
         visible.append(ask)
         if rest:
             parts.append(rest)
+    if ticket_cost:
+        # An open question is the only thing to read above the details.
+        (parts if awaiting_ask else visible).append(ticket_cost)
     if result is not None:
         if not awaiting_ask:
             parts.append((displayed_result or "").strip())
@@ -1969,6 +1991,7 @@ async def _render(
 
     cause = row.terminal_cause or request.terminal_cause
     linked_pr_url = pr_url
+    ticket_cost: str | None = None
     result: str | None = None
     retrying = False
     unchanged = False
@@ -2053,6 +2076,8 @@ async def _render(
                 retries_used=retries_used,
                 blocked_on=request.blocked_on,
                 run_cost_usd=usage.estimated_cost_usd,
+                run_cost_complete=usage.cost_complete,
+                pr_state=pr_state,
                 question_round=(
                     await asked_round(session, work_item.id, request.id)
                     if cause == QUESTIONS_ASKED
@@ -2086,6 +2111,9 @@ async def _render(
             ):
                 state = "closed without merging" if pr_state == "closed" else pr_state
                 result += f"Pull request: {pr_url} ({state})\n"
+            ticket_cost = ticket_line(
+                await work_item_usage(session, work_item.id, through=request.sequence)
+            )
             # This request's usage follows the Cause line.
             line = usage_line(usage)
             if line is not None:
@@ -2410,6 +2438,7 @@ async def _render(
         answer_text=answer_text,
         pr_outcome=pr_outcome,
         opened_unapproved=opened_unapproved,
+        ticket_cost=ticket_cost,
     )
     if ci_observation is not None and not success:
         until = ci_observation.expires_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")

@@ -44,25 +44,24 @@ export function Sidebar() {
         <span style={{ fontSize: 16, fontWeight: 600, letterSpacing: -0.3 }}>Curie</span>
       </div>
 
-      <button
-        type="button"
+      {/* The workspace name only. One installation has one workspace, so there is
+          nothing to switch; the PROD and DEV pills own the environment. */}
+      <div
+        data-testid="sidebar-workspace"
         style={{
           display: "flex",
           alignItems: "center",
           gap: 8,
-          width: "100%",
-          textAlign: "left",
           background: C.card,
           border: "1px solid " + C.border,
           borderRadius: 8,
           padding: "8px 10px",
-          cursor: "pointer",
           color: C.text,
           marginBottom: 14,
         }}
-        {...hoverBg(C.card, C.hover)}
       >
         <div
+          aria-hidden="true"
           style={{
             width: 20,
             height: 20,
@@ -75,16 +74,12 @@ export function Sidebar() {
             color: C.text2,
           }}
         >
-          A
+          {wired.orgName.trim().charAt(0).toUpperCase()}
         </div>
-        <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-            {wired.orgName}
-          </div>
-          <div style={{ fontSize: 11, color: C.muted }}>production</div>
+        <div style={{ flex: 1, minWidth: 0, fontSize: 13, fontWeight: 500, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+          {wired.orgName}
         </div>
-        <span style={{ color: C.muted, fontSize: 11 }}>⌄</span>
-      </button>
+      </div>
 
       {selection ? (
         <div style={{ padding: "0 8px 14px" }}>

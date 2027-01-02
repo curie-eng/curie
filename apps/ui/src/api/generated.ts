@@ -479,7 +479,14 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Patch Budget
+         * @description Change only the limits the body names. Null sets one to the platform default.
+         *
+         *     Two people who each change one limit do not undo each other. PUT replaces
+         *     both limits and stays for clients from before this route.
+         */
+        patch: operations["patch_budget_agents__agent_id__budget_patch"];
         trace?: never;
     };
     "/agents/{agent_id}/channels": {
@@ -1730,6 +1737,31 @@ export interface paths {
         /** Upload Bundle */
         put: operations["upload_bundle_agents__agent_id__versions__version_id__bundle_put"];
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agents/{agent_id}/versions/{version_id}/bundle/edits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Version From Edits
+         * @description Create a version from this one with some of its skill docs replaced.
+         *
+         *     Every other file is carried over byte for byte. This version must be the one
+         *     deployed in the edit's environment, and the result must pass upload validation;
+         *     otherwise nothing is created. The caller deploys the new version like any other,
+         *     naming this one as the expected version so that the answer still holds then.
+         */
+        post: operations["create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6895,6 +6927,10 @@ export interface components {
          * @description Open app-level config the UI reads before auth.
          */
         AppConfig: {
+            /** Default Max Output Tokens Per Run */
+            default_max_output_tokens_per_run?: number | null;
+            /** Default Max Usd Per Run */
+            default_max_usd_per_run?: number | null;
             /** Default Model */
             default_model?: string | null;
             /** Org Name */
@@ -8166,14 +8202,47 @@ export interface components {
         };
         /**
          * BudgetConfig
-         * @description Per-agent budget (L1). Field names match the ACI CURIE_BUDGET so the
-         *     worker passes them straight through; null means platform defaults.
+         * @description Per-agent budget (L1); null means the platform default.
+         *
+         *     Both limits count one start of a run: a new ticket, a CI fix or a follow-up
+         *     message each count from zero. ``max_usd_per_day`` is the deprecated name of
+         *     ``max_usd_per_run``. A response carries both with one value, and a request may
+         *     send either. A PUT replaces both limits and a PATCH changes the ones it names,
+         *     so an unknown field or two different USD values are refused: guessing could
+         *     clear the limit the caller meant to set, or change nothing without a word.
          */
         BudgetConfig: {
-            /** Max Output Tokens Per Run */
+            /**
+             * Max output tokens per run
+             * @description Most output tokens one run may produce.
+             */
             max_output_tokens_per_run?: number | null;
-            /** Max Usd Per Day */
+            /**
+             * Max USD per run (old name)
+             * @deprecated
+             * @description Deprecated: use max_usd_per_run. It was never a limit per day.
+             */
             max_usd_per_day?: number | null;
+            /**
+             * Max USD per run
+             * @description Most USD one run may spend, by the agent SDK's own estimate. Every start of a run counts from zero; there is no daily total.
+             */
+            max_usd_per_run?: number | null;
+        };
+        /**
+         * BundleEdits
+         * @description A new version made from a deployed one by replacing some of its skill docs.
+         */
+        BundleEdits: {
+            /** Created By */
+            created_by: string;
+            environment: components["schemas"]["Environment"];
+            /** Files */
+            files: {
+                [key: string]: string;
+            };
+            /** Version Label */
+            version_label: string;
         };
         /**
          * BundleFile
@@ -8187,7 +8256,7 @@ export interface components {
         };
         /**
          * BundleFiles
-         * @description The readable text surfaces of a version's stored bundle.
+         * @description The readable text surfaces of a version's stored bundle, not all its files.
          */
         BundleFiles: {
             /** Files */
@@ -9752,6 +9821,11 @@ export interface components {
             start: string;
             /** Total Usd */
             total_usd: number;
+            /**
+             * Unpriced Models
+             * @default []
+             */
+            unpriced_models?: string[];
         };
         /** CoworkerTeamBackfillIn */
         CoworkerTeamBackfillIn: {
@@ -10150,6 +10224,8 @@ export interface components {
             /** Commit Sha */
             commit_sha?: string | null;
             environment: components["schemas"]["Environment"];
+            /** Expected Version Id */
+            expected_version_id?: string | null;
             /**
              * Status
              * @default active
@@ -16819,7 +16895,10 @@ export interface components {
          *
          *     ``cost_complete`` is false when any reported model had no price, and then
          *     ``estimated_cost_usd`` covers only the priced models. It is also false when
-         *     ``requests_without_usage`` (started requests with no usage report) is > 0.
+         *     ``requests_without_usage`` (started requests with no usage report) is > 0, or
+         *     ``requests_with_partial_usage`` (requests with a turn that is not reported).
+         *     ``runs`` counts the started requests that could use a model, so a
+         *     publication recovery is not one.
          */
         WorkItemUsageOut: {
             /** Cost Complete */
@@ -16837,6 +16916,11 @@ export interface components {
             /** Requests */
             requests: components["schemas"]["WorkItemUsageRequest"][];
             /**
+             * Requests With Partial Usage
+             * @default 0
+             */
+            requests_with_partial_usage?: number;
+            /**
              * Requests Without Usage
              * @default 0
              */
@@ -16845,6 +16929,11 @@ export interface components {
             roles: {
                 [key: string]: components["schemas"]["WorkItemUsageRole"];
             };
+            /**
+             * Runs
+             * @default 0
+             */
+            runs?: number;
             /** Total Tokens */
             total_tokens: number;
             /**
@@ -17860,6 +17949,43 @@ export interface operations {
         };
     };
     put_budget_agents__agent_id__budget_put: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BudgetConfig"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BudgetConfig"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    patch_budget_agents__agent_id__budget_patch: {
         parameters: {
             query?: never;
             header?: {
@@ -21223,6 +21349,44 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BundleOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_version_from_edits_agents__agent_id__versions__version_id__bundle_edits_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-api-key"?: string | null;
+            };
+            path: {
+                agent_id: string;
+                version_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BundleEdits"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["VersionOut"];
                 };
             };
             /** @description Validation Error */

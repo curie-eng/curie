@@ -150,6 +150,25 @@ def test_awaiting_answer_keeps_only_the_ask_line_above_the_fold() -> None:
     assert "Status: WAITING ON ANSWERS" in inside
 
 
+@pytest.mark.parametrize("awaiting", [True, False])
+def test_the_ticket_total_is_visible_unless_a_question_is_open(awaiting: bool) -> None:
+    line = "This ticket so far: $2.43 in 2 runs."
+    body = status_body(
+        request_id=REQUEST,
+        card_url=None,
+        pill_label="WAITING ON ANSWERS",
+        phase_view=None,
+        result="Questions asked (round 1 of 3).\n",
+        final=False,
+        pr_url=None,
+        awaiting_answer=awaiting,
+        ticket_cost=line,
+    )
+    before, details = body.split("<details><summary>Details</summary>", 1)
+    assert (line in before.splitlines()) is not awaiting
+    assert (line in details.splitlines()) is awaiting
+
+
 def test_awaiting_answer_text_keeps_only_its_first_line_above_the_fold() -> None:
     answer = "Which branch should this target?\nThe second line of the ask.\nThird line."
     body = status_body(
@@ -224,10 +243,10 @@ def test_stage_headline_stays_one_inert_line() -> None:
     ("detail", "field", "value", "command"),
     [
         ("output token budget exceeded (max_output_tokens_per_run=64000)",
-         "max_output_tokens_per_run", "64000",
+         "output tokens per run", "64,000",
          "curie cluster budget <agent> --output-tokens <tokens>"),
-        ("USD budget exceeded (max_usd_per_day=6.5)",
-         "max_usd_per_day", "6.5", "curie cluster budget <agent> --limit <usd>"),
+        ("USD budget exceeded (max_usd_per_run=6.5)",
+         "cost limit", "$6.50 per run", "curie cluster budget <agent> --limit <usd>"),
     ],
 )
 def test_budget_stop_shows_one_remedy_outside_details(

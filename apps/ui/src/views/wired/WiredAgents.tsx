@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { C } from "../../tokens";
+import { formatDay } from "../../lib/time";
 import { Card, SectionTitle, Button, CliHint, Dot, EmptyState, Notice, cliCommand } from "../../primitives";
 import { useStore } from "../../state/store";
 import { useWired } from "../../state/wired";
@@ -115,7 +116,7 @@ export function WiredAgents() {
               </div>
               <div>
                 <div style={{ fontSize: 11, color: C.muted, marginBottom: 3 }}>created</div>
-                <div style={{ fontFamily: C.mono, fontSize: 13 }}>{new Date(a.created_at).toLocaleDateString()}</div>
+                <div style={{ fontFamily: C.mono, fontSize: 13 }}>{formatDay(a.created_at)}</div>
               </div>
             </div>
             <div style={{ marginBottom: 10 }}>

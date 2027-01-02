@@ -58,6 +58,7 @@ from claude_agent_sdk.types import (
 from curie_telemetry.redact import register_held_secrets
 from plugin_format.approval_policy import connector_tool_prefix
 
+from .budget import ModelCallUsage
 from .credit_retry import CREDIT_RETRY_ENV, CreditRetryRelay, relay_upstream
 from .harness.claude.approval import APPROVAL_PAUSE_STOP_REASON
 from .history import (
@@ -230,6 +231,78 @@ def _withhold_arguments(entries: list[Any]) -> list[Any]:
     return entries
 
 
+def _finished_calls(entries: Iterable[Mapping[str, Any]]) -> list[ModelCallUsage]:
+    """The model calls that mirrored transcript entries report usage for.
+
+    One response is written as one entry per content block, each repeating the
+    response id and usage; the budget tracker counts an id once.
+    """
+
+    calls: list[ModelCallUsage] = []
+    for entry in entries:
+        message = entry.get("message") if entry.get("type") == "assistant" else None
+        if not isinstance(message, dict):
+            continue
+        message_id, usage, model = message.get("id"), message.get("usage"), message.get("model")
+        if isinstance(message_id, str) and message_id and isinstance(usage, dict):
+            calls.append(
+                ModelCallUsage(
+                    message_id=message_id,
+                    model=model if isinstance(model, str) else None,
+                    usage=usage,
+                    subagent=True,
+                )
+            )
+    return calls
+
+
+class _StreamedCall:
+    """Joins a streamed call's opening usage with the counts its end reports."""
+
+    def __init__(self) -> None:
+        self._message: dict[str, Any] = {}
+
+    def observe(self, event: Any) -> ModelCallUsage | None:
+        """Return the call's usage when ``event`` is its end, else None.
+
+        ``message_delta`` counts are totals for the call, not increments, and
+        name only the fields the provider knows by then, so they replace the
+        opening values and never fall below them.
+        """
+
+        if not isinstance(event, dict):
+            return None
+        if event.get("type") == "message_start":
+            message = event.get("message")
+            self._message = message if isinstance(message, dict) else {}
+            return None
+        final = event.get("usage")
+        message_id = self._message.get("id")
+        if (
+            event.get("type") != "message_delta"
+            or not isinstance(final, dict)
+            or not isinstance(message_id, str)
+            or not message_id
+        ):
+            return None
+        opening = self._message.get("usage")
+        usage = dict(opening) if isinstance(opening, dict) else {}
+        for name, count in final.items():
+            if type(count) is int and count >= _int_or_zero(usage.get(name)):
+                usage[name] = count
+        model = self._message.get("model")
+        return ModelCallUsage(
+            message_id=message_id,
+            model=model if isinstance(model, str) else None,
+            usage=usage,
+            subagent=False,
+        )
+
+
+def _int_or_zero(value: object) -> int:
+    return value if type(value) is int else 0
+
+
 class _SeededSessionStore:
     """SDK mirror seeded from portable messages or an optional native checkpoint."""
 
@@ -244,10 +317,40 @@ class _SeededSessionStore:
         self._entries = json.loads(json.dumps(entries))
         self._exported_from = len(entries)
         self._checkpoint_required = checkpoint_required
+        self._implementer_message_ids = {
+            call.message_id for call in _finished_calls(self._entries)
+        }
+        self._subagent_calls: list[ModelCallUsage] = []
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        """Mirror the implementer's entries and note what each subagent call used.
+
+        The SDK streams no partial messages for a subagent, and the subagent
+        messages it does forward carry only the opening usage of each call. The
+        CLI writes a transcript entry once the call has ended, with its final
+        usage, so this mirror is where a subagent's real output first shows up.
+        """
+
         if key == self._key:
             self._entries.extend(json.loads(json.dumps(entries)))
+            self._implementer_message_ids.update(
+                call.message_id for call in _finished_calls(entries)
+            )
+            return
+        if key.get("session_id") == self._key["session_id"] and key.get("subpath"):
+            # A forked subagent's transcript starts with copies of the
+            # implementer's messages; those calls are already counted.
+            self._subagent_calls.extend(
+                call
+                for call in _finished_calls(entries)
+                if call.message_id not in self._implementer_message_ids
+            )
+
+    def take_subagent_calls(self) -> list[ModelCallUsage]:
+        """Return the subagent calls noted since the last take, and forget them."""
+
+        calls, self._subagent_calls = self._subagent_calls, []
+        return calls
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
         return (
@@ -661,7 +764,8 @@ def build_options(
     the provider at Curie's durable state URL or assumes surviving local state.
 
     The three ACI budget fields map to distinct SDK controls: ``max_budget_usd``
-    is the daily USD cap enforced natively; ``task_budget_hint`` becomes the SDK
+    is the per run USD cap enforced natively: the SDK's own cost estimate for this
+    one process, which starts at zero on every start; ``task_budget_hint`` becomes the SDK
     ``task_budget`` so the model self-paces (ACI section 6b, a soft hint, not a
     ceiling); and the hard per-run output-token ceiling is enforced by the runner
     itself (see budget.py).
@@ -957,10 +1061,19 @@ class ClaudeAgentSession:
     def receive_turn(self) -> AsyncIterator[Any]:
         async def normalized() -> AsyncIterator[Any]:
             response = cast("Any", self._client.receive_response())
+            store = self._options.session_store
+            call = _StreamedCall()
             async with contextlib.aclosing(response):
                 async for message in response:
+                    if isinstance(store, _SeededSessionStore):
+                        for finished in store.take_subagent_calls():
+                            yield finished
                     if isinstance(message, StreamEvent):
                         event = message.event
+                        if message.parent_tool_use_id is None:
+                            ended = call.observe(event)
+                            if ended is not None:
+                                yield ended
                         event_type = event.get("type") if isinstance(event, dict) else None
                         if event_type == "content_block_start":
                             content_block = event.get("content_block")

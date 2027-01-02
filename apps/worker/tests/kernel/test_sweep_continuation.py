@@ -705,7 +705,7 @@ async def _reclaim_pass_after_shift(c: SweepCase, shift_s: float) -> tuple[int, 
             stream=h.config.stream,
             interval_seconds=60.0,
             claim_lease_s=h.config.effective_hook_claim_lease_s,
-            default_max_usd_per_day=10.0,
+            default_max_usd_per_run=10.0,
             default_max_output_tokens_per_run=100_000,
         )
         target = _Target(

@@ -70,9 +70,10 @@ def test_live_follow_up_is_answered(make_harness, thread_reset_keys, ordering: s
                 )
 
         async def report_usage(request: web.Request) -> web.Response:
-            await request.json()
-            reporting_result.set()
-            await finish_report.wait()
+            if (await request.json())["models"]:
+                # Not a post that only opens or closes the turn.
+                reporting_result.set()
+                await finish_report.wait()
             return web.json_response({"ok": True})
 
         @web.middleware

@@ -830,6 +830,7 @@ pub async fn install_sre_bot(opts: SreBotInstallOpts) -> Result<SreBotInstallRes
 /// Digests of released `prepare-factory-ticket` trees that may upgrade.
 const PREPARE_FACTORY_TICKET_PREVIOUS_VERSIONS: &[&str] = &[
     "b4c5b268d73dad0a010ccc51c04e9049fdb1b0516af1634f60d0834c962b3d85",
+    "4d51ce48ff179862b08cc9b47630acc6a074ae89bf8c2f111157693993d6d41e",
     "123752a5668200fae36335d9488412fe96a29824121e539ae44935a40a86f800",
     "86506ca4202f79be09f06d5c5df1d441b6c66a4784b3a8c5c91e20d51a1b058e",
     "28b85d7b77958da7e454f4b5e90167ab6ade37209f29fa0d8de755810523d528",
@@ -855,6 +856,7 @@ pub fn install_curie_skills(
             &[
                 "4c13897920b1ab2deeeda90a6cb00b2b465b0c3a8576eeb552185322fb6efbc8",
                 "a99e46d6434fb4b25f2aeb48fc43b7bd43a6ad25cb7e57ca7b0cf52fc2b61a00",
+                "814884e23bbd5fa05a58e0c8cf3c2fd74bacfccb6dd04921d2a89626f0118b99",
             ][..],
         ),
         (

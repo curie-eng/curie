@@ -118,6 +118,7 @@ function usage(overrides: Record<string, unknown> = {}) {
     estimated_cost_usd: "1.23",
     cost_complete: true,
     requests_without_usage: 0,
+    runs: 1,
     roles: {
       implementer: { tokens: 150_000, estimated_cost_usd: "1.00", cost_complete: true },
       reviewer: { tokens: 32_000, estimated_cost_usd: "0.23", cost_complete: true },
@@ -344,8 +345,8 @@ describe("WiredFactory (#6201)", () => {
         }
         if (expected) {
           const card = cardsIn(expected).find((c) => c.textContent?.includes(`zq-title-${state}`))!;
-          // The state pill carries the API string verbatim.
-          expect(within(card).getByText(state, { exact: true })).toBeInTheDocument();
+          // The state pill words the API state for people.
+          expect(within(card).getByTestId("work-state").textContent).toMatch(/^[A-Z][a-z ]+$/);
         }
       }
       // cancelled is in no lane: total cards is every state but one.
@@ -582,12 +583,12 @@ describe("WiredFactory (#6201)", () => {
       expect(panel).toHaveTextContent(/owned by the bundle/i);
 
       const cost = await within(panel).findByTestId("factory-cost");
-      expect(cost).toHaveTextContent("$1.23");
+      expect(cost).toHaveTextContent("This ticket so far$1.23 in 1 run");
       const models = within(cost).getAllByTestId("factory-cost-model");
       expect(models).toHaveLength(2);
       expect(models[0]).toHaveTextContent("zq-model-implementer");
       expect(models[1]).toHaveTextContent("zq-model-reviewer");
-      expect(cost).not.toHaveTextContent(/estimate incomplete/i);
+      expect(cost).not.toHaveTextContent(/at least|added when it ends/i);
 
       expect(within(panel).getByTestId("factory-requests")).toHaveTextContent("running");
 
@@ -616,15 +617,38 @@ describe("WiredFactory (#6201)", () => {
       expect(await screen.findByText("Loading work item…")).toBeTruthy();
     });
 
-    it("says the estimate is incomplete when cost_complete is false", async () => {
+    it.each([
+      [{ runs: 4, estimated_cost_usd: "17.660000" }, "$17.66 in 4 runs", null],
+      [{ runs: 2, cost_complete: false }, "at least $1.23 in 2 runs", "The cost of a run is added when it ends."],
+      [{ runs: 1, cost_complete: false, estimated_cost_usd: null }, "1 run, cost unknown", "The cost of a run is added when it ends."],
+      [{ runs: 1, cost_complete: false, estimated_cost_usd: "0" }, "1 run, cost unknown", "The cost of a run is added when it ends."],
+      [{ runs: undefined, estimated_cost_usd: "3.42" }, "$3.42", null],
+      [{ runs: 2, estimated_cost_usd: "1.005000" }, "$1.01 in 2 runs", null],
+      [{ runs: 0, estimated_cost_usd: null, models: [] }, "no runs yet", null],
+    ])("shows what the whole ticket cost so far (%j)", async (overrides, total, hint) => {
       vi.mocked(listWorkItems).mockResolvedValue(list([outcome()]));
       vi.mocked(getWorkItem).mockResolvedValue(outcome());
-      getWorkItemUsage.mockResolvedValue(usage({ cost_complete: false, requests_without_usage: 1 }));
+      getWorkItemUsage.mockResolvedValue(usage(overrides));
       renderView();
 
       await userEvent.click((await screen.findAllByTestId("factory-card"))[0]);
       const cost = await screen.findByTestId("factory-cost");
-      await waitFor(() => expect(cost).toHaveTextContent(/estimate incomplete/i));
+      await waitFor(() => expect(cost).toHaveTextContent(`This ticket so far${total}`));
+      if (hint) expect(cost).toHaveTextContent(hint);
+      else expect(cost).not.toHaveTextContent(/added when it ends/);
+    });
+
+    it("doesn't say that a finished ticket is still being counted", async () => {
+      const done = outcome({ state: "failed" });
+      vi.mocked(listWorkItems).mockResolvedValue(list([done]));
+      vi.mocked(getWorkItem).mockResolvedValue(done);
+      getWorkItemUsage.mockResolvedValue(usage({ cost_complete: false, runs: 2 }));
+      renderView();
+
+      await userEvent.click((await screen.findAllByTestId("factory-card"))[0]);
+      const cost = await screen.findByTestId("factory-cost");
+      await waitFor(() => expect(cost).toHaveTextContent("Some usage has no known cost."));
+      expect(cost).not.toHaveTextContent(/added when it ends/);
     });
 
     it("says the item no longer exists when the detail is a 404", async () => {

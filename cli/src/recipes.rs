@@ -197,7 +197,7 @@ pub(crate) fn recipes() -> Vec<Recipe> {
         Recipe {
             tabs: &["platform"],
             title: "Set budget",
-            description: "Set an agent's daily USD spend cap (enforced per run).",
+            description: "Set the most an agent may spend on one run, in USD (estimate).",
             kind: RecipeKind::Command,
             args: vec![
                 ArgPart::Tier,
@@ -215,7 +215,7 @@ pub(crate) fn recipes() -> Vec<Recipe> {
                 },
                 Field {
                     key: "limit",
-                    label: "Daily cap in USD (e.g. 5)",
+                    label: "Most USD per run (e.g. 5)",
                     default: None,
                     required: true,
                 },

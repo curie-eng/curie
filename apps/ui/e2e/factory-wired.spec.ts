@@ -197,6 +197,7 @@ function usageFor(id: string) {
     estimated_cost_usd: "3.42",
     cost_complete: true,
     requests_without_usage: 0,
+    runs: 4,
     roles: {
       implementer: { tokens: 1_100_000, estimated_cost_usd: "2.91", cost_complete: true },
       reviewer: { tokens: 184_000, estimated_cost_usd: "0.51", cost_complete: true },
@@ -296,7 +297,7 @@ test("cards land in all four lanes", async ({ page }) => {
   await expect(page.getByTestId("factory-kpi-shipped")).toContainText("3");
 
   const needsYou = page.getByTestId("factory-lane-needs-you");
-  await expect(needsYou).toContainText("Publication awaits approval");
+  await expect(needsYou).toContainText("This work is paused until someone approves it.");
   await expect(needsYou).toContainText("Run failed: tests could not reach the sandbox database");
   await expect(needsYou).toContainText("Expired before a runner picked it up");
   await expect(needsYou).toContainText("Finished with no change to publish");
@@ -459,10 +460,10 @@ test("clicking a card opens the detail panel with stages, note and cost", async 
   await expect(detail).toContainText(/owned by the bundle/i);
 
   const cost = detail.getByTestId("factory-cost");
-  await expect(cost).toContainText("$3.42");
+  await expect(cost).toContainText("This ticket so far$3.42 in 4 runs");
   await expect(cost.getByTestId("factory-cost-model")).toHaveCount(2);
   await expect(cost.getByTestId("factory-cost-model").first()).toContainText("claude-opus-4-1");
-  await expect(cost).not.toContainText(/estimate incomplete/i);
+  await expect(cost).not.toContainText(/at least|added when it ends/i);
   await expect(detail.getByTestId("factory-requests")).toBeVisible();
   await expect(detail.getByRole("button")).toHaveCount(0);
 

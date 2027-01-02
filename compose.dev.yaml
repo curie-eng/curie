@@ -458,6 +458,10 @@ services:
       DB_SCHEMA: curie
       # Per-install key from `curie local up`; the fallback is for raw compose only.
       API_KEY: ${CURIE_LOCAL_API_KEY:-curie-dev-key}
+      # The worker's default budget of a run (same values below), so the console
+      # and the CLI can show it.
+      CURIE_DEFAULT_MAX_USD_PER_RUN: ${CURIE_DEFAULT_MAX_USD_PER_RUN:-10}
+      CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN: ${CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN:-100000}
       # Console request budgets use the socket peer address. Users behind one
       # proxy share a budget because forwarded client addresses are untrusted.
       FORWARDED_ALLOW_IPS: ""
@@ -712,6 +716,9 @@ services:
       # fake model even with a credential. Provide credentials in the SHELL only,
       # never in this file: the bare names below forward from your environment.
       - CURIE_FAKE_MODEL=${CURIE_FAKE_MODEL:-1}
+      # The budget of a run whose agent has none of its own. The api has the same two.
+      - CURIE_DEFAULT_MAX_USD_PER_RUN=${CURIE_DEFAULT_MAX_USD_PER_RUN:-10}
+      - CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN=${CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN:-100000}
       - ANTHROPIC_API_KEY
       - CLAUDE_CODE_OAUTH_TOKEN
       - CURIE_CREDENTIALS

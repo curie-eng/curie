@@ -31,7 +31,7 @@ from curie_api.models import (
 )
 from fastapi.testclient import TestClient
 from forge_fakes.github import INSTALLATION_ID, REPO, REPO_ID
-from sqlalchemy import text
+from sqlalchemy import select, text
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import SAWarning
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
@@ -547,6 +547,112 @@ def test_cost_summary_keeps_a_priced_ticket_complete_with_a_model_free_recovery_
         assert body["merged_pull_requests"] == 0
         assert _money(body["total_estimated_cost_usd"]) == Decimal("3.00")
         assert body["average_per_merged_pull_request_usd"] is None
+        assert body["incomplete_cost_tickets"] == 0
+
+
+@pytest.mark.parametrize(
+    ("run", "marks", "incomplete"),
+    [
+        pytest.param({"cost": Decimal("3.00")}, ["open:a", "closed:a"], 0, id="every-turn-closed"),
+        # A CI fix is a second turn of the run, and its sandbox died.
+        pytest.param({"cost": Decimal("3.00")}, ["open:a", "closed:a", "open:b"], 1, id="one-lost"),
+        pytest.param({"cost": Decimal("3.00")}, ["closed:a", "open:a"], 0, id="open-came-late"),
+        pytest.param({}, ["open:a"], 1, id="only-turn-lost"),
+        # No usage arrived, and a marker is not usage.
+        pytest.param({}, ["closed:a", "open:a"], 1, id="nothing-reported"),
+    ],
+)
+def test_cost_summary_reads_turn_markers_as_no_usage_and_an_open_turn_as_incomplete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run: dict[str, object],
+    marks: list[str],
+    incomplete: int,
+) -> None:
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        _owner_b,
+        _platform,
+        _login,
+        _github,
+    ):
+        agent = _seed_agent(owner_a.tenant_id, "acme-cost-markers")
+        work_item_id = _seed_ticket(
+            agent,
+            tenant_id=owner_a.tenant_id,
+            issue_number=351,
+            runs=[{"created_at": _days_ago(3), **run}],
+        )
+
+        async def mark(session: AsyncSession) -> None:
+            request_id = await session.scalar(
+                select(ExecutionRequest.id).where(ExecutionRequest.work_item_id == work_item_id)
+            )
+            assert request_id is not None
+            for turn_id in marks:
+                assert await factory_usage.record_usage(
+                    session,
+                    request_id=request_id,
+                    body=factory_usage.UsageReport(turn_id=turn_id, models=[]),
+                    price_book=factory_usage._NoPriceBook(),
+                )
+
+        pe.with_session(mark)
+
+        body = _summary(client, owner_a.headers(), days=30)
+        assert body["incomplete_cost_tickets"] == incomplete
+        assert _money(body["total_estimated_cost_usd"]) == run.get("cost", Decimal(0))
+        # The ticket's own view says the same.
+        usage = client.get(f"/work-items/{work_item_id}/usage", headers=owner_a.headers()).json()
+        assert usage["cost_complete"] is (incomplete == 0)
+
+
+def test_the_card_total_is_the_sum_of_the_ticket_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The Work card and one ticket's own total may never tell two stories."""
+
+    with _two_tenant_stack(tmp_path, monkeypatch) as (
+        client,
+        owner_a,
+        _owner_b,
+        _platform,
+        _login,
+        _github,
+    ):
+        agent = _seed_agent(owner_a.tenant_id, "acme-cost-agreement")
+        tickets = {
+            _seed_ticket(
+                agent,
+                tenant_id=owner_a.tenant_id,
+                issue_number=353,
+                runs=[
+                    {"created_at": _days_ago(4), "cost": Decimal("5.06")},
+                    {"created_at": _days_ago(3), "cost": Decimal("5.30")},
+                    {"created_at": _days_ago(2), "execution_kind": "publication_recovery"},
+                ],
+            ): 2,
+            _seed_ticket(
+                agent,
+                tenant_id=owner_a.tenant_id,
+                issue_number=354,
+                runs=[{"created_at": _days_ago(1), "cost": Decimal("0.18")}],
+            ): 1,
+        }
+
+        total = Decimal(0)
+        for work_item_id, runs in tickets.items():
+            response = client.get(f"/work-items/{work_item_id}/usage", headers=owner_a.headers())
+            assert response.status_code == 200, response.text
+            usage = response.json()
+            assert usage["runs"] == runs
+            assert usage["cost_complete"] is True
+            total += _money(usage["estimated_cost_usd"])
+
+        body = _summary(client, owner_a.headers(), days=30)
+        assert body["tickets"] == 2
+        assert total == _money(body["total_estimated_cost_usd"]) == Decimal("10.54")
         assert body["incomplete_cost_tickets"] == 0
 
 

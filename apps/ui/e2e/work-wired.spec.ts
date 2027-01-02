@@ -144,9 +144,8 @@ test("the Work board shows four lanes with counts and cards", async ({ page }, t
 
   const completed = page.getByTestId("work-lane-completed");
   await expect(completed.getByRole("link", { name: "PR #5001" })).toBeVisible();
-  await expect(completed.getByText("failed", { exact: true })).toBeVisible();
-  await expect(completed.getByText("Failed", { exact: true })).toHaveCount(0);
-  await expect(completed.getByText("cancelled", { exact: true })).toBeVisible();
+  await expect(completed.getByText("Failed", { exact: true })).toHaveCount(1);
+  await expect(completed.getByText("Canceled", { exact: true })).toBeVisible();
   await expect(page.getByTestId("work-types-card")).toHaveCount(0);
 
   const shot = testInfo.outputPath("work-board.png");
@@ -170,6 +169,17 @@ test("a card opens the read-only detail panel", async ({ page }, testInfo) => {
   const shot = testInfo.outputPath("work-detail.png");
   await page.screenshot({ path: shot, fullPage: true });
   await testInfo.attach("work-detail", { path: shot, contentType: "image/png" });
+});
+
+test("a pending approval leads to the Approvals page", async ({ page }) => {
+  await stubWork(page);
+  await openWork(page);
+
+  const card = page.getByTestId("work-lane-waiting-on-people").getByTestId("work-card").filter({ hasText: "Item 203" });
+  await expect(card).toContainText("Needs approval");
+  await expect(card).toContainText("This work is paused until someone approves it.");
+  await card.getByRole("button", { name: "Open Approvals" }).click();
+  await expect(page.getByRole("heading", { name: "Approvals", exact: true })).toBeVisible();
 });
 
 test("a failed item's detail shows the API cause", async ({ page }) => {

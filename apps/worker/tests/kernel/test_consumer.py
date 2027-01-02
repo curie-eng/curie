@@ -580,7 +580,7 @@ def test_enqueue_producer_is_the_real_consumer_parent(
                             stream=h.config.stream,
                             interval_seconds=1,
                             claim_lease_s=300,
-                            default_max_usd_per_day=10,
+                            default_max_usd_per_run=10,
                             default_max_output_tokens_per_run=100_000,
                         )
                         async with guard.locked_snapshot(run.agent_id, run.ref.name) as context:

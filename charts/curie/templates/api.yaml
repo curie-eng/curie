@@ -231,6 +231,8 @@ spec:
             - name: CURIE_DEFAULT_MODEL
               value: {{ .Values.agentSandbox.runner.model | quote }}
             {{- end }}
+            {{- /* Only to show it: the same default budget the worker applies. */}}
+            {{- include "curie.env.defaultBudget" (dict "root" . "workload" "api") | nindent 12 }}
             - name: CURIE_APPROVAL_CHAT_ATTESTER_SECRET
               valueFrom:
                 secretKeyRef:

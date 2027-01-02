@@ -403,6 +403,15 @@ class Settings(BaseSettings):
     # Runner template's model when an agent has no per-agent override.
     default_model: str = Field(default="", validation_alias="CURIE_DEFAULT_MODEL")
 
+    # The worker's default budget, only to show it: the chart and the compose files
+    # give both services the same value. Unset means unknown, not unlimited.
+    default_max_usd_per_run: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False, validation_alias="CURIE_DEFAULT_MAX_USD_PER_RUN"
+    )
+    default_max_output_tokens_per_run: int | None = Field(
+        default=None, gt=0, validation_alias="CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN"
+    )
+
     # Level for this service's own loggers (#1270). The API has no entry point
     # of its own -- uvicorn imports the app -- and uvicorn configures only its
     # own three loggers with no root entry, so without this every

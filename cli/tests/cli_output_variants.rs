@@ -484,7 +484,7 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
         "BudgetOutput",
         samples![
             "DryRun" => BudgetOutput::DryRun(plan()),
-            "Done" => BudgetOutput::Done { agent: "a".to_string(), max_usd_per_day: Some(1.5), max_output_tokens_per_run: Some(64000) },
+            "Done" => BudgetOutput::Done { agent: "a".to_string(), max_usd_per_run: Some(1.5), max_output_tokens_per_run: Some(64000), defaults: Default::default() },
         ],
     );
     m.insert(
@@ -1069,8 +1069,8 @@ fn registry() -> BTreeMap<&'static str, Vec<VariantJson>> {
                 trigger_label: None,
                 effective_label: "curie-factory".to_string(),
                 deadline_seconds: 3600,
-                budget_usd: 5.0,
-                output_tokens: 250000,
+                budget_usd: 25.0,
+                output_tokens: 500000,
                 credit_remaining_usd: Some(73.49),
             },
             "AgentAdded" => QuickstartOutput::AgentAdded {

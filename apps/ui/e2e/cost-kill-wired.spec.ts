@@ -15,10 +15,13 @@ test.beforeEach(async ({ page }) => {
 const AGENT = { id: "a1", name: "deal-desk", channels: [{ kind: "slack", address: "#revenue-ops" }], created_at: "2026-07-01T00:00:00Z" };
 
 interface StubState {
-  cost: { start: string; end: string; total_usd: number; cost_known?: boolean; points: { ts: string; value: number }[] };
-  budget: { max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
+  cost: { start: string; end: string; total_usd: number; cost_known?: boolean; unpriced_models?: string[]; points: { ts: string; value: number }[] };
+  budget: { max_usd_per_run?: number | null; max_usd_per_day: number | null; max_output_tokens_per_run: number | null };
   killed: boolean;
   budgetPutStatus: number; // 200 or 422
+  budgetPatch: boolean;
+  budgetWrites: { method: string; sent: unknown }[];
+  config: Record<string, unknown>;
 }
 
 function json(status: number, body: unknown) {
@@ -37,26 +40,39 @@ async function stubL1(page: Page, override: Partial<StubState> = {}) {
         { ts: "2026-07-05", value: 5.0 },
       ],
     },
-    budget: { max_usd_per_day: 25, max_output_tokens_per_run: 4096 },
+    budget: { max_usd_per_run: 25, max_usd_per_day: 25, max_output_tokens_per_run: 4096 },
     killed: false,
     budgetPutStatus: 200,
+    budgetPatch: true,
+    budgetWrites: [],
+    config: { org_name: "Curie", default_model: null },
     ...override,
   };
 
   await page.route(/\/api\/agents(\?.*)?$/, (route) => route.fulfill(json(200, [AGENT])));
   await page.route("**/api/agents/*/cost*", (route) => route.fulfill(json(200, state.cost)));
   await page.route("**/api/agents/*/budget", async (route) => {
-    if (route.request().method() === "PUT") {
+    const method = route.request().method();
+    // An API from before PATCH has only the whole replacement.
+    if (method === "PATCH" && !state.budgetPatch) return route.fulfill(json(405, { detail: "Method Not Allowed" }));
+    if (method === "PUT" || method === "PATCH") {
       if (state.budgetPutStatus === 422) {
         return route.fulfill(
           json(422, { detail: [{ loc: ["body", "max_usd_per_day"], msg: "Input should be greater than 0", type: "greater_than" }] }),
         );
       }
-      state.budget = JSON.parse(route.request().postData() ?? "{}");
+      const sent = JSON.parse(route.request().postData() ?? "{}");
+      state.budgetWrites.push({ method, sent });
+      const unset = { max_usd_per_day: null, max_output_tokens_per_run: null };
+      const { max_usd_per_day, max_output_tokens_per_run } = { ...(method === "PATCH" ? state.budget : unset), ...sent };
+      // An API with the new name answers with both, one from before it never does.
+      const named = "max_usd_per_run" in state.budget ? { max_usd_per_run: max_usd_per_day } : {};
+      state.budget = { ...named, max_usd_per_day, max_output_tokens_per_run };
       return route.fulfill(json(200, state.budget));
     }
     return route.fulfill(json(200, state.budget));
   });
+  await page.route("**/api/config", (route) => route.fulfill(json(200, state.config)));
   await page.route("**/api/agents/*/kill", (route) => {
     if (route.request().method() === "POST") state.killed = true;
     return route.fulfill(json(200, { killed: state.killed }));
@@ -81,6 +97,12 @@ test("Cost view renders total, chart, and budget from the API", async ({ page })
   const budget = page.getByTestId("budget-display");
   await expect(budget).toContainText("$25");
   await expect(budget).toContainText("4096");
+  await expect(budget).toContainText("Max $ per run (estimate)");
+  await expect(page.getByTestId("budget-hint")).toHaveText(
+    "A run is one start: a new ticket, a CI fix or a follow-up message. Each one counts from zero.",
+  );
+  // No total per day exists, so nothing may say so.
+  await expect(page.locator("body")).not.toContainText("/day");
 });
 
 test("a co-worker's Cost tab uses that agent's cost and budget endpoints", async ({ page }) => {
@@ -109,6 +131,19 @@ test("unpriced usage is not shown as zero cost", async ({ page }) => {
   await expect(page.getByTestId("cost-unknown")).toHaveText("Cost unavailable");
   await expect(page.getByText(/model price was unavailable/)).toBeVisible();
   await expect(page.getByTestId("cost-total")).toHaveCount(0);
+});
+
+test("a total that misses an unpriced model is a lower bound", async ({ page }) => {
+  const points = [{ ts: "2026-07-05", value: 1.5 }];
+  const state = await stubL1(page, { cost: { start: "s", end: "e", total_usd: 1.5, unpriced_models: ["acme-large"], points } });
+  await openCost(page);
+  await expect(page.getByTestId("cost-total")).toHaveText("At least $1.50");
+  await expect(page.getByTestId("cost-unpriced")).toHaveText("The total leaves out acme-large, because there is no price for it.");
+
+  state.cost = { ...state.cost, unpriced_models: [] };
+  await page.getByRole("button", { name: "Refresh cost" }).click();
+  await expect(page.getByTestId("cost-total")).toHaveText("$1.50");
+  await expect(page.getByTestId("cost-unpriced")).toHaveCount(0);
 });
 
 test("cost can request a wider period and refresh from the API", async ({ page }) => {
@@ -155,6 +190,61 @@ test("budget edit round-trips to the API", async ({ page }) => {
   await expect(budget).toContainText("8192");
 });
 
+test("saving one limit keeps what another person just saved in the other", async ({ page }) => {
+  const state = await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  // Meanwhile another person changes the USD limit.
+  state.budget = { ...state.budget, max_usd_per_run: 40, max_usd_per_day: 40 };
+  await page.getByTestId("budget-tokens").fill("8192");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("8192");
+  await expect(page.getByTestId("budget-display")).toContainText("$40");
+  expect(state.budgetWrites).toEqual([{ method: "PATCH", sent: { max_output_tokens_per_run: 8192 } }]);
+});
+
+test("clearing a limit sets the platform default", async ({ page }) => {
+  const state = await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByTestId("budget-usd").fill("");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("platform default");
+  expect(state.budgetWrites).toEqual([{ method: "PATCH", sent: { max_usd_per_day: null } }]);
+});
+
+test("an API before PATCH gets the whole budget, so no limit is cleared", async ({ page }) => {
+  const state = await stubL1(page, { budgetPatch: false, budget: { max_usd_per_day: 25, max_output_tokens_per_run: 4096 } });
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  state.budget = { ...state.budget, max_usd_per_day: 40 };
+  await page.getByTestId("budget-tokens").fill("8192");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("8192");
+  await expect(page.getByTestId("budget-display")).toContainText("$40");
+  expect(state.budgetWrites).toEqual([{ method: "PUT", sent: { max_usd_per_day: 40, max_output_tokens_per_run: 8192 } }]);
+});
+
+test("an unset limit shows the platform default and its amount", async ({ page }) => {
+  await stubL1(page, {
+    budget: { max_usd_per_run: null, max_usd_per_day: null, max_output_tokens_per_run: null },
+    config: { org_name: "Curie", default_max_usd_per_run: 10, default_max_output_tokens_per_run: 100000 },
+  });
+  await openCost(page);
+  await expect(page.getByTestId("budget-display")).toContainText("$10 (platform default)");
+  await expect(page.getByTestId("budget-display")).toContainText("100000 (platform default)");
+  await page.getByRole("button", { name: "Edit" }).click();
+  await expect(page.getByTestId("budget-usd")).toHaveValue("");
+  await expect(page.getByTestId("budget-usd")).toHaveAttribute("placeholder", "$10 (platform default)");
+});
+
+test("an unset limit claims no amount the API does not know", async ({ page }) => {
+  await stubL1(page, { budget: { max_usd_per_run: null, max_usd_per_day: null, max_output_tokens_per_run: 4096 } });
+  await openCost(page);
+  await expect(page.getByTestId("budget-display")).toContainText("platform default");
+  await expect(page.getByTestId("budget-display")).not.toContainText(/\$\d/);
+});
+
 test("budget rejects a non-positive value client-side", async ({ page }) => {
   await stubL1(page);
   await openCost(page);
@@ -164,6 +254,18 @@ test("budget rejects a non-positive value client-side", async ({ page }) => {
   await expect(page.getByTestId("budget-error")).toContainText(/positive/i);
   // still editing (no round-trip happened)
   await expect(page.getByTestId("budget-form")).toBeVisible();
+});
+
+test("budget rejects a token limit the API cannot store", async ({ page }) => {
+  await stubL1(page);
+  await openCost(page);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByTestId("budget-tokens").fill("2147483648");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-error")).toContainText("at most 2,147,483,647");
+  await page.getByTestId("budget-tokens").fill("2147483647");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByTestId("budget-display")).toContainText("2147483647");
 });
 
 test("budget rejects a malformed amount instead of truncating it", async ({ page }) => {

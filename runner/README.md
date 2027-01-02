@@ -15,8 +15,11 @@ locally in Docker.
   `interrupt`) and streams outbound NDJSON (newline-delimited JSON:
   `text_delta` | `tool_note` | `final` | `error` | `side_effect_flag`) with
   protocol-version enforcement.
-- Enforces `CURIE_BUDGET.max_output_tokens_per_run` (halts a run with a
-  classified-failure final) and hands the daily USD cap to the SDK natively.
+- Enforces `CURIE_BUDGET.max_output_tokens_per_run` over the implementer and its
+  subagents together, counted as each model call ends. A run that goes on to
+  another model call past the cap halts with a classified-failure final; a turn
+  whose last call crossed it keeps its result (see `budget.py`). Hands the per
+  run USD cap to the SDK natively.
 - Emits `side_effect_flag` when a non-idempotent tool executes (read-only
   allowlist, deny-by-default; see `side_effects.py`).
 - Loads and validates the mounted plugin bundle via `plugin_format.validate_bundle`.

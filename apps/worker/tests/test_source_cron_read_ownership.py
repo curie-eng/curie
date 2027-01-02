@@ -88,7 +88,7 @@ def actual_loop(config: WorkerConfig, engine: Any, redis: Redis) -> CronSchedule
         stream="test:source-cron-read:" + uuid.uuid4().hex,
         interval_seconds=1,
         claim_lease_s=60,
-        default_max_usd_per_day=1,
+        default_max_usd_per_run=1,
         default_max_output_tokens_per_run=1,
     )
 
@@ -233,7 +233,7 @@ async def exercise():
     async def never_killed(_):
         """@spec PROTECTED-HOOK-SOURCE-2."""
         return False
-    loop=CronSchedulerLoop(engine=work,redis=redis,source=source,is_killed=never_killed,db_schema='curie',stream='test:read-driver',interval_seconds=1,claim_lease_s=60,default_max_usd_per_day=1,default_max_output_tokens_per_run=1)
+    loop=CronSchedulerLoop(engine=work,redis=redis,source=source,is_killed=never_killed,db_schema='curie',stream='test:read-driver',interval_seconds=1,claim_lease_s=60,default_max_usd_per_run=1,default_max_output_tokens_per_run=1)
     owner=WorkerResources()
     def disposed(_):
         """@spec PROTECTED-HOOK-SOURCE-2."""

@@ -1,6 +1,8 @@
 import { useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { C } from "../../tokens";
+import { errorText } from "../../lib/errors";
+import { formatWhen, instantMs } from "../../lib/time";
 import { Button, Card, Notice } from "../../primitives";
 import {
   ApiError,
@@ -47,7 +49,7 @@ export function reasonText(reason: string): string {
 }
 
 function ago(now: number, iso: string): string {
-  const mins = Math.max(0, Math.floor((now - Date.parse(iso)) / 60_000));
+  const mins = Math.max(0, Math.floor((now - instantMs(iso)) / 60_000));
   if (mins < 60) return `${mins}m ago`;
   if (mins < 48 * 60) return `${Math.floor(mins / 60)}h ago`;
   return `${Math.floor(mins / (24 * 60))}d ago`;
@@ -112,7 +114,7 @@ function Watching({ agentId, onOpen }: { agentId: string; onOpen: (id: string) =
     <section data-testid="on-its-own-watching" style={{ minWidth: 0 }}>
       <Heading>Watching CI</Heading>
       {policyQuery.isPending ? <Notice>Loading…</Notice> : null}
-      {policyQuery.error ? <Notice>{`Could not load the watched workflows: ${String(policyQuery.error)}`}</Notice> : null}
+      {policyQuery.error ? <Notice>{`Could not load the watched workflows: ${errorText(policyQuery.error)}`}</Notice> : null}
       {policyQuery.isSuccess && (!policy || policy.workflows.length === 0) ? (
         <div style={{ color: C.muted, fontSize: 13 }}>No CI workflows are watched yet. Enroll one under Autonomy.</div>
       ) : null}
@@ -140,7 +142,7 @@ function Watching({ agentId, onOpen }: { agentId: string; onOpen: (id: string) =
                     <td style={TD}>
                       {listQuery.data === undefined ? (
                         <span style={{ color: C.muted }}>
-                          {listQuery.error ? `could not load items: ${String(listQuery.error)}` : "loading…"}
+                          {listQuery.error ? `could not load items: ${errorText(listQuery.error)}` : "loading…"}
                         </span>
                       ) : open.length === 0 ? (
                         <span style={{ color: C.muted }}>
@@ -216,7 +218,7 @@ function Routines({ agentId }: { agentId: string }) {
     <section data-testid="on-its-own-routines" style={{ minWidth: 0 }}>
       <Heading>Routines</Heading>
       {query.isPending ? <Notice>Loading…</Notice> : null}
-      {query.error ? <Notice>{`Could not load routines: ${String(query.error)}`}</Notice> : null}
+      {query.error ? <Notice>{`Could not load routines: ${errorText(query.error)}`}</Notice> : null}
       {error ? (
         <div role="alert" data-testid="on-its-own-routine-error" style={{ color: C.destructive, fontSize: 12.5, marginBottom: 8 }}>
           {error}
@@ -248,7 +250,7 @@ function Routines({ agentId }: { agentId: string }) {
                   <td style={{ ...TD, whiteSpace: "nowrap" }}>
                     {h.last_fire_at ? (
                       <>
-                        <time dateTime={h.last_fire_at}>{h.last_fire_at}</time>
+                        <time dateTime={h.last_fire_at}>{formatWhen(h.last_fire_at)}</time>
                         <span style={{ color: C.muted }}>{` · ${ago(now, h.last_fire_at)}`}</span>
                       </>
                     ) : (

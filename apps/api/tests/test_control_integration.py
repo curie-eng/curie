@@ -308,30 +308,49 @@ def test_reset_thread_requires_a_real_agent(
     assert client.get(missing, headers=auth_headers).status_code == 404
 
 
-def test_budget_round_trips_through_postgres(
-    client: Any, auth_headers: dict[str, str], clean_db: None
+def _budget(usd: float | None, tokens: int | None) -> dict[str, Any]:
+    """A budget as the API answers it: the old name repeats the new one's value."""
+
+    return {"max_usd_per_run": usd, "max_usd_per_day": usd, "max_output_tokens_per_run": tokens}
+
+
+@pytest.mark.parametrize("name", ["max_usd_per_run", "max_usd_per_day"])
+def test_budget_round_trips_through_postgres_under_both_names(
+    client: Any, auth_headers: dict[str, str], clean_db: None, name: str
 ) -> None:
-    agent_id = _make_agent(client, auth_headers)
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
 
     # Defaults are null until set.
-    assert client.get(f"/agents/{agent_id}/budget", headers=auth_headers).json() == {
-        "max_usd_per_day": None,
-        "max_output_tokens_per_run": None,
-    }
+    assert client.get(url, headers=auth_headers).json() == _budget(None, None)
 
     put = client.put(
-        f"/agents/{agent_id}/budget",
-        json={"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000},
-        headers=auth_headers,
+        url, json={name: 5.0, "max_output_tokens_per_run": 1000}, headers=auth_headers
     )
     assert put.status_code == 200
-    assert put.json() == {"max_usd_per_day": 5.0, "max_output_tokens_per_run": 1000}
+    assert put.json() == _budget(5.0, 1000)
 
-    # Persisted: a fresh GET reads it back from the database.
-    assert client.get(f"/agents/{agent_id}/budget", headers=auth_headers).json() == {
-        "max_usd_per_day": 5.0,
-        "max_output_tokens_per_run": 1000,
-    }
+    # Persisted: a fresh GET reads it back from the database, and its body can be sent back.
+    read = client.get(url, headers=auth_headers).json()
+    assert read == _budget(5.0, 1000)
+    assert client.put(url, json=read, headers=auth_headers).json() == read
+
+    assert client.put(url, json={name: None}, headers=auth_headers).json() == _budget(None, None)
+
+
+@pytest.mark.parametrize(("new", "old"), [(5, 9), (None, 9), (5, None)])
+def test_two_different_usd_limits_are_refused_and_change_nothing(
+    client: Any, auth_headers: dict[str, str], clean_db: None, new: int | None, old: int | None
+) -> None:
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
+    client.put(url, json={"max_usd_per_run": 7}, headers=auth_headers)
+
+    refused = client.put(
+        url, json={"max_usd_per_run": new, "max_usd_per_day": old}, headers=auth_headers
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert "two names for one limit" in refused.json()["detail"][0]["msg"]
+    assert client.get(url, headers=auth_headers).json() == _budget(7.0, None)
 
 
 def test_budget_rejects_non_positive(
@@ -344,6 +363,89 @@ def test_budget_rejects_non_positive(
         headers=auth_headers,
     )
     assert resp.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("body", "said"),
+    [
+        # A misspelled or newer name used to clear both limits without a word.
+        ('{"max_usd_per_week": 9}', "Unknown budget field: max_usd_per_week. Nothing was changed."),
+        ('{"max_usd_per_day": 9, "limit": 9}', "Unknown budget field: limit. Nothing was changed."),
+        # Python's JSON reader takes these; the sandbox would not boot with them.
+        ('{"max_usd_per_day": Infinity}', "finite number"),
+        ('{"max_usd_per_day": 1e999}', "finite number"),
+        ('{"max_usd_per_day": NaN}', "finite number"),
+        ('{"max_usd_per_run": Infinity}', "finite number"),
+        ('{"max_usd_per_week": Infinity}', "Unknown budget field: max_usd_per_week."),
+        ('{"max_usd_per_week": [1e999]}', "Unknown budget field: max_usd_per_week."),
+        ('{"max_usd_per_day": [1e999]}', "valid number"),
+        # One more than the integer column holds.
+        ('{"max_output_tokens_per_run": 2147483648}', "less than or equal to 2147483647"),
+    ],
+)
+def test_a_refused_budget_says_why_and_changes_nothing(
+    client: Any, auth_headers: dict[str, str], clean_db: None, body: str, said: str
+) -> None:
+    agent_id = _make_agent(client, auth_headers)
+    budget = _budget(5.0, 1000)
+    url = f"/agents/{agent_id}/budget"
+    assert client.put(url, json=budget, headers=auth_headers).status_code == 200
+
+    refused = client.put(
+        url, content=body, headers={**auth_headers, "Content-Type": "application/json"}
+    )
+
+    assert refused.status_code == 422, refused.text
+    assert said in refused.json()["detail"][0]["msg"]
+    assert client.get(url, headers=auth_headers).json() == budget
+
+
+@pytest.mark.parametrize("name", ["max_usd_per_run", "max_usd_per_day"])
+def test_a_change_of_one_limit_leaves_the_other_person_s_change(
+    client: Any, auth_headers: dict[str, str], clean_db: None, name: str
+) -> None:
+    url = f"/agents/{_make_agent(client, auth_headers)}/budget"
+
+    def change(**limits: Any) -> Any:
+        response = client.patch(url, json=limits, headers=auth_headers)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    client.put(
+        url, json={"max_usd_per_day": 5, "max_output_tokens_per_run": 1000}, headers=auth_headers
+    )
+    # Both people read 5 and 1000, then each saves the one limit they changed.
+    change(**{name: 9})
+    assert change(max_output_tokens_per_run=2000) == _budget(9.0, 2000)
+    # Null is the platform default. A limit that is not named never changes.
+    assert change(**{name: None}) == _budget(None, 2000)
+    assert change() == _budget(None, 2000)
+
+    refused = client.patch(url, json={"max_usd_per_week": 9}, headers=auth_headers)
+    assert refused.status_code == 422
+    assert client.get(url, headers=auth_headers).json()["max_output_tokens_per_run"] == 2000
+
+
+def test_a_budget_stored_before_infinity_was_refused_can_be_replaced(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    agent_id = _make_agent(client, auth_headers)
+    url = f"/agents/{agent_id}/budget"
+
+    async def store_infinity() -> None:
+        engine = create_async_engine(get_settings().database_url)
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE curie.agents SET max_usd_per_day = 'Infinity'"))
+        await engine.dispose()
+
+    client.portal.call(store_infinity)
+
+    assert client.get(url, headers=auth_headers).json()["max_usd_per_day"] is None
+    saved = client.put(url, json={"max_usd_per_day": 9}, headers=auth_headers)
+    assert saved.json()["max_usd_per_day"] == 9.0
 
 
 def test_cost_composes_metrics_for_the_agent(
@@ -392,6 +494,47 @@ def test_cost_filters_langfuse_by_the_agent_trace_token(
         f["operator"] == "contains" and f["value"] == f"agent-{agent_id}"
         for f in filters
     ), f"agent trace-token filter missing from {filters}"
+
+
+def test_cost_names_the_models_it_has_no_price_for(
+    client: Any, auth_headers: dict[str, str], clean_db: None
+) -> None:
+    """One priced model must not make a total look complete (the sum skips the other)."""
+
+    from curie_api.deps import get_langfuse
+
+    agent_id = _make_agent(client, auth_headers)
+    usage = [
+        {"providedModelName": "acme-small", "sum_totalTokens": "900", "sum_totalCost": 1.5},
+        {"providedModelName": "acme-large", "sum_totalTokens": "4000", "sum_totalCost": 0},
+        {"providedModelName": None, "sum_totalTokens": 7, "sum_totalCost": None},
+        # A span that used nothing has no cost to miss.
+        {"providedModelName": "acme-idle", "sum_totalTokens": 0, "sum_totalCost": 0},
+    ]
+
+    class PerModelLangfuse:
+        async def query_metrics(self, query: dict[str, Any]) -> list[dict[str, Any]]:
+            assert f"agent-{agent_id}" in [f["value"] for f in query["filters"]]
+            if query.get("dimensions") == [{"field": "providedModelName"}]:
+                return usage
+            total = {"sum_totalTokens": 4907, "sum_totalCost": 1.5}
+            if "timeDimension" in query:
+                return [{"time_dimension": "2026-07-05", **total}]
+            return [total]
+
+    client.app.dependency_overrides[get_langfuse] = lambda: PerModelLangfuse()
+    try:
+        report = client.get(f"/agents/{agent_id}/cost", headers=auth_headers).json()
+        usage[1]["sum_totalCost"] = 2
+        usage[2]["sum_totalTokens"] = 0
+        complete = client.get(f"/agents/{agent_id}/cost", headers=auth_headers).json()
+    finally:
+        client.app.dependency_overrides.pop(get_langfuse, None)
+
+    assert report["total_usd"] == 1.5
+    assert report["cost_known"] is True
+    assert report["unpriced_models"] == ["acme-large", "unknown model"]
+    assert complete["unpriced_models"] == []
 
 
 def test_control_endpoints_require_api_key(client: Any) -> None:
