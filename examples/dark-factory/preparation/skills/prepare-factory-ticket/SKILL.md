@@ -63,7 +63,14 @@ keep the drafts and explain what access is missing.
 ## Inspect and resolve
 
 Read repository guidance and inspect relevant implementation, callers and tests
-before asking about behavior. Review existing material against the same scope,
+before asking about behavior. Before drafting a new or materially revised
+ticket, read the repository's guidance about branches, such as `AGENTS.md` or
+`CONTRIBUTING.md`, and compare it with the kind of work in the ticket. Choose the branch those rules name; this skill
+names no branch and no kind of work itself, because every project has its own
+rules. When the rules do not settle the branch, because they do not fit this
+ticket or the ticket mixes two kinds of work, ask the developer. When the
+repository has no rules about branches, use the repository's default branch and
+say so. Review existing material against the same scope,
 decision, prerequisite and verification criteria as a new draft. Present a concise
 gap assessment identifying what is already settled, what is missing and why each
 gap matters; a sufficient source may need no questions or content changes. Resolve facts from that evidence, including existing
@@ -201,6 +208,11 @@ Keep the rules below on order, bold one-line summaries, `Verified by:` and
 Ask before guessing. When something is not known, ask the developer. Write
 "We don't know" only when they cannot answer. Present the complete body for the
 developer to review before it is published.
+
+When showing the draft, state in one line which branch the work goes to, why,
+and which label it will add, if one is needed. The developer's approval to
+publish covers that label. The `## Base` section names the same branch and a
+commit of that branch.
 
 If a required review, approval or prerequisite remains unresolved, state the
 blocking line at the top as
