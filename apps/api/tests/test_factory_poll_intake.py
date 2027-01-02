@@ -1600,6 +1600,36 @@ def test_poll_admits_a_mention_once(poll_factory: tuple[TestClient, PollGitHub])
     assert [row["id"] for row in _requests(number)] == [row["id"] for row in rows]
 
 
+@pytest.mark.parametrize(
+    ("commented", "statuses"),
+    [(-20, ["waiting"]), (-5, ["waiting", "queued"])],
+    ids=["before-the-label", "after-the-label"],
+)
+def test_poll_ignores_a_mention_from_before_the_label(
+    poll_factory: tuple[TestClient, PollGitHub], commented: int, statuses: list[str]
+) -> None:
+    """One pass finds the label and the comment together: the run reads an older
+    comment with the ticket, so it is no revision of that run."""
+
+    client, github = poll_factory
+    _run_once(github)
+    number = github.plant_issue(age=timedelta(seconds=10))
+    comment = github.add_issue_comment(number, 73011, f"@{MENTION} use the blue one")
+    stamp = _iso(datetime.now(UTC) + timedelta(seconds=commented))
+    comment["created_at"] = comment["updated_at"] = stamp
+    github._etags["issues"] = '"factory-issues-changed"'
+    github._etags["issue-comments"] = '"factory-issue-comments-changed"'
+
+    _run_once(github)
+    assert [row["status"] for row in _requests(number)] == statuses
+
+    # A mention on the running work is still a revision.
+    github.add_issue_comment(number, 73012, f"@{MENTION} and a red one")
+    github._etags["issue-comments"] = '"factory-issue-comments-again"'
+    _run_once(github)
+    assert [row["status"] for row in _requests(number)] == [*statuses, "queued"]
+
+
 @pytest.mark.parametrize("intake", ["poll", "webhook"])
 @pytest.mark.parametrize("plain_request", [False, True], ids=["quoted-marker", "request-on-pr"])
 def test_facts_marker_on_owned_pull_does_not_hide_feedback(

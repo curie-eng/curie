@@ -1693,7 +1693,9 @@ poll pass that lists it after the question round ended does not admit it as a
 mention, even if its author gained write permission since. Otherwise a
 later bounded execution requires a new issue comment that explicitly mentions
 that login and whose sender currently has write or admin permission; ordinary
-comments, edits, and events sent by the App do not execute work. Removing
+comments, edits, and events sent by the App do not execute work. On every
+tracker, a mention written before the label was added asks for no revision;
+the first run reads it with the ticket. Removing
 that label or closing the issue cancels waiting work and requests termination
 of a running execution. Cancellation stays requested until the runtime
 reports that it stopped. An already linked pull request stays linked, and
