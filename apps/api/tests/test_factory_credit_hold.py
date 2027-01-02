@@ -43,6 +43,11 @@ HELD = (
     "This ticket is waiting because the model account is low on credit. "
     "Please add credits. The run will start by itself after that."
 )
+HELD_WEBHOOK_ONLY = (
+    "This ticket is waiting because the model account is low on credit. Please add credits and "
+    "wait about 5 minutes. Then please remove the factory label from this ticket and add it back "
+    "to start the run."
+)
 CLEARED = "This ticket is no longer waiting for model credit. The factory has accepted it."
 MARKER = "<!-- curie-factory-admission-hold -->"
 
@@ -449,6 +454,34 @@ def test_a_held_webhook_delivery_is_recovered_by_the_label_reconciler(
 
     assert len(_requests(number)) == 1
     assert _hold_comments(github, number) == [CLEARED]
+
+
+def test_a_held_webhook_delivery_without_a_label_pass_says_how_to_start_it(
+    webhook_factory: Factory,  # noqa: F811
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, github = webhook_factory
+    monkeypatch.setenv("FACTORY_RECONCILE_INTERVAL_S", "0")
+    get_settings.cache_clear()
+    _observe(client, "insufficient")
+    number = github.plant_issue(age=timedelta(minutes=30))
+    labeled = _issue_event("labeled", number, label={"name": LABEL})
+    assert _post(client, "issues", labeled, delivery=str(uuid.uuid4())).status_code == 503
+    assert _hold_comments(github, number) == [HELD_WEBHOOK_ONLY]
+
+    # No pass looks at the ticket again, so credit alone starts nothing.
+    _observe(client, "sufficient")
+    _run_once(github)
+    assert _requests(number) == []
+
+    planted = github.issues[number]
+    planted.event_id, planted.labeled_at = 840000 + number, datetime.now(UTC)
+    response = _post(client, "issues", labeled, delivery=str(uuid.uuid4()))
+
+    assert response.status_code == 200, response.text
+    assert len(_requests(number)) == 1
+    assert _hold_comments(github, number) == [CLEARED]
+    assert _hold_keys() == set()
 
 
 def test_a_personal_plan_run_is_not_held_by_the_shared_credential(

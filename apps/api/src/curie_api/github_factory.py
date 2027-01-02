@@ -1559,9 +1559,9 @@ async def handle_factory_delivery(
         settle_review_delivery(audit, "retryable", exc.code)
         await session.commit()
         if isinstance(exc, AdmissionHeld):
-            from .factory_admission_hold import post_hold
+            from .factory_admission_hold import label_pass_runs, post_hold
 
-            await post_hold(session, exc)
+            await post_hold(session, exc, starts_by_itself=label_pass_runs(settings))
         raise HTTPException(503, {"code": exc.code}, headers={"Retry-After": "10"}) from None
     except FeedbackIgnored as exc:
         if exc.code == "invalid_delivery":
@@ -1580,6 +1580,20 @@ async def handle_factory_delivery(
     else:
         settle_review_delivery(audit, "accepted")
     await session.commit()
+    if answered is None and notice.disposition == "admit":
+        from .factory_admission_hold import clear_holds, label_pass_runs
+
+        if not label_pass_runs(settings):
+            # No later pass edits the waiting comment of this ticket.
+            try:
+                await clear_holds(
+                    async_sessionmaker(session.bind, expire_on_commit=False),
+                    verified.tracker,
+                    scope_id=str(notice.repository_id),
+                    scope_path=notice.repo_full_name,
+                )
+            except Exception:
+                logger.exception("factory hold comment not cleared")
     try:
         await factory_intake_notices.sync_intake_notices(
             async_sessionmaker(session.bind, expire_on_commit=False),

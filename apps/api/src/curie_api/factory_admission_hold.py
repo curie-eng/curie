@@ -19,6 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from .config import Settings
 from .forges.errors import ForgeError, NotFound
 from .forges.ports import Tracker
 from .forges.types import ReplyTarget, TrackerIssueRef
@@ -44,14 +45,30 @@ HOLD_BODY = (
     "This ticket is waiting because the model account is low on credit. "
     "Please add credits. The run will start by itself after that."
 )
+# For an installation where no pass looks at the ticket again: a new label event
+# is the only thing that starts it. Curie reads the credit every five minutes.
+HOLD_BODY_RELABEL = (
+    "This ticket is waiting because the model account is low on credit. "
+    "Please add credits and wait about 5 minutes. Then please remove the factory "
+    "label from this ticket and add it back to start the run."
+)
 CLEARED_BODY = (
     "This ticket is no longer waiting for model credit. The factory has accepted it."
 )
 
 
-async def post_hold(session: AsyncSession, held: AdmissionHeld) -> None:
+def label_pass_runs(settings: Settings) -> bool:
+    """Whether a poll or the missed label reconciler judges a held ticket again."""
+
+    return settings.factory_intake == "poll" or settings.factory_reconcile_interval_s > 0
+
+
+async def post_hold(
+    session: AsyncSession, held: AdmissionHeld, *, starts_by_itself: bool = True
+) -> None:
     """Say on the ticket that it waits. An unchanged comment is not written again.
 
+    ``starts_by_itself`` is False when no label pass runs (`label_pass_runs`).
     ``session`` must have ended the transaction that raised ``held``. A failed
     write is only logged: the ticket is held either way and the next pass
     writes the comment again.
@@ -73,7 +90,9 @@ async def post_hold(session: AsyncSession, held: AdmissionHeld) -> None:
             # Another path admitted it meanwhile: it is no longer waiting.
             return
         await held.tracker.marked_comments.upsert_marked(
-            ReplyTarget.on_issue(issue), HOLD_MARKER, HOLD_BODY
+            ReplyTarget.on_issue(issue),
+            HOLD_MARKER,
+            HOLD_BODY if starts_by_itself else HOLD_BODY_RELABEL,
         )
     except ForgeError as exc:
         logger.warning(
