@@ -101,16 +101,37 @@ _VOLUME_WIPE_CRED_SCRIPT = (
 
 DockerCommand = Callable[[Sequence[str], bytes | None], subprocess.CompletedProcess[bytes]]
 
+_DOCKER_TIMEOUT_S = 60.0
+# These two may pull the runner image first.
+_DOCKER_IMAGE_TIMEOUT_S = 300.0
+_DOCKER_IMAGE_COMMANDS = frozenset({"run", "create"})
+
+
+class PublicationDockerTimeout(RuntimeError):
+    """Docker did not answer in time, so the command may or may not have worked.
+
+    Not a ``PublicationResourceError``: nothing is known to be wrong with the
+    container, and the reconciler looks at it again before it decides.
+    """
+
 
 def _default_docker(
     args: Sequence[str], stdin_bytes: bytes | None = None
 ) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        ["docker", *args],
-        input=stdin_bytes,
-        capture_output=True,
-        check=False,
-    )
+    timeout = _DOCKER_IMAGE_TIMEOUT_S if args[0] in _DOCKER_IMAGE_COMMANDS else _DOCKER_TIMEOUT_S
+    try:
+        return subprocess.run(
+            ["docker", *args],
+            input=stdin_bytes,
+            capture_output=True,
+            check=False,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # Its text repeats every argument, and this one can reach the thread.
+        raise PublicationDockerTimeout(
+            f"docker {args[0]} did not answer within {timeout:.0f} seconds"
+        ) from None
 
 
 def _decode(data: bytes | str | None) -> str:
@@ -654,6 +675,10 @@ class DockerPublicationCluster:
                     f"docker start failed for {resources.container_name}: "
                     f"{_redact(_decode(started.stderr).strip())}"
                 )
+        except PublicationDockerTimeout:
+            # The container may be running and about to push. Leave it for the
+            # next observation, which adopts it or finds that nothing started.
+            raise
         except BaseException:
             if created_container:
                 self._run_docker(["rm", "-f", resources.container_name])

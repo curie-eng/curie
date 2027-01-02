@@ -61,20 +61,32 @@ Tests in this module:
     1000:1000 and mode 0600, exports all four TLS trust env vars, pins the
     CA labels on the container, and round-trips ``ca_bundle_ref`` in
     ``observe()``.
+
+11. ``test_container_a_killed_worker_never_started_is_replaced`` —
+    Verifies that a container left between ``create`` and ``start`` counts as
+    absent and that the next ``apply`` runs it with a fresh credential.
+
+12. ``test_docker_that_does_not_answer_ends_in_an_error`` and
+    ``test_start_that_timed_out_but_landed_is_adopted`` —
+    Verify that a hung daemon ends each call with ``PublicationDockerTimeout``
+    and that a container whose start lost its answer is kept.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import tarfile
+import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from curie_worker import publication_docker
 from curie_worker.publication_docker import (
     LABEL_CA_BUNDLE_REF,
     LABEL_CA_BUNDLE_SHA256,
@@ -424,6 +436,57 @@ def test_container_a_killed_worker_never_started_is_replaced() -> None:
     assert docker.containers[name]["State"]["Status"] == "running"
     assert docker.volumes[resources.cred_volume]["credential"][0].decode() == fresh_credential
     assert restarted.observe(name).exists is True
+
+
+def test_docker_that_does_not_answer_ends_in_an_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A hung daemon costs one bounded call, and the error repeats no argument."""
+    hung = tmp_path / "docker"
+    hung.write_text("#!/bin/sh\nexec sleep 5\n")
+    hung.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(publication_docker, "_DOCKER_TIMEOUT_S", 0.2, raising=False)
+    monkeypatch.setattr(publication_docker, "_DOCKER_IMAGE_TIMEOUT_S", 0.2, raising=False)
+    cluster = DockerPublicationCluster(_settings())
+    resources = cluster.build_resources(_payload(), credential=FAKE_CRED)
+
+    started = time.monotonic()
+    for call in (
+        lambda: cluster.observe(resources.container_name),
+        lambda: cluster.apply(resources),
+        lambda: cluster.cleanup_credentials(resources.names),
+        lambda: cluster.cleanup_terminal(resources.names),
+        lambda: publication_docker._default_docker(["create", "-e", "COMMIT_TITLE=private"]),
+    ):
+        with pytest.raises(RuntimeError, match="did not answer") as error:
+            call()
+        assert not isinstance(error.value, PublicationResourceError)
+        assert "private" not in str(error.value)
+    assert time.monotonic() - started < 5
+
+
+def test_start_that_timed_out_but_landed_is_adopted() -> None:
+    """A start with a lost answer keeps its container, which may already be pushing."""
+    docker = FakeDocker()
+
+    def lost_start(
+        args: Sequence[str], stdin_bytes: bytes | None = None
+    ) -> subprocess.CompletedProcess[bytes]:
+        result = docker(args, stdin_bytes)
+        if args[0] == "start":
+            raise publication_docker.PublicationDockerTimeout("docker start did not answer")
+        return result
+
+    cluster = DockerPublicationCluster(_settings(), docker=lost_start)
+    resources = cluster.build_resources(_payload(), credential=FAKE_CRED)
+    with pytest.raises(publication_docker.PublicationDockerTimeout):
+        cluster.apply(resources)
+
+    observed = cluster.observe(resources.container_name)
+    assert (observed.exists, observed.phase) == (True, "running")
+    cluster.validate_existing(resources)
+    assert set(docker.volumes) == {resources.pub_volume, resources.cred_volume}
 
 
 def test_validate_existing_detects_script_label_and_full_env_mismatches() -> None:
