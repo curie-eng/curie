@@ -24,12 +24,13 @@ We read the cost lines on public tickets of this repository from 2026-12-15 on: 
 
 Reviewers were 83% of the cost. [#6340](https://github.com/curie-eng/curie/issues/6340) had the highest cost: five runs in three days, 28.69 USD and no pull request. Each run published nothing, so the next one started over.
 
-What exists on `next` at dcda6258c:
+What exists on 2027-01-01, on `main` at 1f353f6aa and `next` at ff87a59d5:
 
 1. The platform prices reported tokens from a public price list and can add them up per ticket. A run reports them when a turn ends, so a run of several hours shows nothing in between.
-2. A ticket has one active request at a time (ADR 0162).
-3. Work that review rejected can open as a draft pull request ([ADR 0321](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
-4. A failed run can save its files as a private checkpoint. That is off by default. Restoring one isn't built ([#5146](https://github.com/curie-eng/curie/issues/5146)).
+2. On `main`, the runner already learns the full token counts of every call of the implementer and the reviewers as soon as the call ends ([#6575](https://github.com/curie-eng/curie/pull/6575), [#6577](https://github.com/curie-eng/curie/pull/6577)). It uses them only for the output token limit.
+3. A ticket has one active request at a time (ADR 0162).
+4. Work that review rejected can open as a draft pull request ([ADR 0321](0321-unapproved-work-may-open-a-draft-that-is-never-a-completed-run.md)).
+5. A failed run can save its files as a private checkpoint. That is off by default. Restoring one isn't built ([#5146](https://github.com/curie-eng/curie/issues/5146)).
 
 ## Decision
 
@@ -55,7 +56,7 @@ We also rejected two technical choices. Turning the remaining real money into th
 
 ## Consequences
 
-1. With clauses 1 and 2 alone, #6340 would have stopped after its fourth run, at 17.66 USD.
+1. With only the check between turns, #6340 would have stopped after its fourth run, at 17.66 USD.
 2. Some tickets will stop and wait for a person who would have let them go on.
 3. Saved code can hold a secret for 7 days instead of one. Only administrators can read it, and the storage limit of ADR 0251 still applies.
 4. There is still no limit over all tickets.
@@ -63,8 +64,9 @@ We also rejected two technical choices. Turning the remaining real money into th
 
 ## Not proven
 
-1. The running count was only tried against a stand-in for the model provider. There it matched the final total of 13 calls.
+1. The running count was only tried against a stand-in for the model provider. There, the counts that the runner on `main` already has matched the final total of 13 calls. Small side requests of the SDK, such as titles, are not in them.
 2. 1.50 USD for the last review and the publication is an estimate. We haven't measured what one review costs.
 3. Restoring saved work, and how well a run wraps up when it is told to. The second needs evals.
 4. The 50 tickets are what a search returned, all from this repository. Other repositories can differ.
-5. Costs come from public prices. We haven't compared them with an invoice.
+5. 15 USD fits runs with a cheap implementer, which is what we measured. With Claude as the implementer, one run comes to 3 to 21 USD by calculation ([#6577](https://github.com/curie-eng/curie/pull/6577)), so such an install needs a higher default. We have no measured number for it.
+6. Costs come from public prices. We haven't compared them with an invoice.
