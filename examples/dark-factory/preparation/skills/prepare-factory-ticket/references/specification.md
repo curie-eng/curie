@@ -320,11 +320,17 @@ approval carries forward while its exact content and action remain unchanged.
 
 ### Publish and verify
 
-Before publishing, settle the branch label. Add a label only when it is needed:
-for a branch other than the repository's default, add exactly one
-`base:<branch>` label; for the default branch, add none. Add the branch label
-when the ticket is published, before the factory label, including when the
-developer chose publish only; it is separate from the factory label. Never guess
+Before publishing, settle the branch label. A ticket without a `base:` label
+starts from the factory's default base. That is the repository's default branch,
+unless the factory is configured with another one (`defaultBase`). Learn it from
+trusted configuration, the developer, or a factory status comment whose `Base:`
+line ends with `(deployment default)`. Add a label only when it is needed: for a
+branch other than the factory's default base, add exactly one `base:<branch>`
+label; for that default base, add none. When you can't learn the default base,
+add the label of the chosen branch if the tracker has it; otherwise ask the
+developer. Add the branch label when the ticket is published, before the factory
+label, including when the developer chose publish only; it is separate from the
+factory label. Never guess
 around a problem with labels: if the label does not exist in the tracker, do not
 create it, say so and ask; if the ticket already has a `base:` label that
 disagrees with the chosen branch, or has two, show that and ask; never remove a
@@ -332,9 +338,9 @@ label without the developer's word. For a sufficient existing ticket, use the
 branch its text states for the label check and handoff, and check only that its
 label and that stated branch agree; if that branch cannot be established, report
 that agreement could not be verified rather than guessing a branch or rewriting
-the issue. If the label is missing and the stated branch is a confirmed
-non-default branch, propose to add it, and do so after the developer agrees; an
-unlabeled ticket that states the default branch is already in agreement. For a
+the issue. If the label is missing and the stated branch is confirmed not to be the
+factory's default base, propose to add it, and do so after the developer agrees; an
+unlabeled ticket that states the factory's default base is already in agreement. For a
 ticket the factory already works on, change nothing and report the difference,
 because a changed label can restart the work. Approval to publish a disclosed
 branch label does not authorize repairing an existing ticket's labels.
@@ -407,10 +413,10 @@ fresh prerequisite checks and the applicable explicit start authorization.
 
 Every trigger-label write requires a fresh label readback immediately before
 the write, after any intervening wait or consent. Withhold the trigger if a
-required non-default branch label is missing or if `base:` labels conflict with
+required branch label is missing or if `base:` labels conflict with
 each other or the branch the ticket uses (the stated branch for a sufficient
 existing ticket, otherwise the chosen branch); the absence of a branch label is
-valid for the repository's default branch.
+valid only for the factory's default base.
 
 Then follow Factory facts and admission below for every issue you would select.
 A local feasibility note is not a substitute for that procedure on GitHub.

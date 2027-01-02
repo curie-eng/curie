@@ -35,6 +35,15 @@ SHA = "abd95c6" + "0" * 33
             "## This commit\nOne wrapped line\n\nand its second part.\n",
             "One wrapped line and its second part.",
         ),
+        (
+            "## This commit\n\nThe real note.\n\n## Checks\n\n"
+            "```markdown\n## This commit\nAn example.\n```\n",
+            "The real note.",
+        ),
+        (
+            "## This commit\n\nIt prints:\n\n```\n---\n```\n",
+            "It prints: ``` --- ```",
+        ),
     ],
 )
 def test_extract_commit_note_reads_one_section(body: str, expected: str) -> None:
@@ -52,6 +61,8 @@ def test_extract_commit_note_reads_one_section(body: str, expected: str) -> None
         "## This commit\n\n## Reviews\n\ntext after\n",
         "## This commit\n\n   \n",
         "## This commit\n",
+        "## What changed\n\n```markdown\n## This commit\nAn example.\n\n---\n```\n",
+        "## What changed\n\n~~~\n## This commit\nAn example in a block that never closes.\n",
     ],
 )
 def test_extract_commit_note_returns_nothing_for_missing_duplicate_or_empty_notes(

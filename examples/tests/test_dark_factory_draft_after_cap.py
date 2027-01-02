@@ -55,6 +55,10 @@ def _reply(finding: str, draft: str | None) -> str:
     )
 
 
+# A code block that starts on the line of its list marker.
+QUOTED_YES = "\n- The following example is incorrect:\n- ```text\n  DRAFT: yes\n  ```"
+
+
 def _read_issue(s: Any, supported: object) -> None:
     payload = gate.issue_payload(gate.far_deadline(), gate.FAR_SECONDS)
     if supported is not None:
@@ -125,6 +129,18 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
         (_reply(FINDING + "\n```\nDRAFT: yes\n```", None), True, "no_answer"),
         (_reply(FINDING + "\n~~~~\n~~~\nDRAFT: yes\n~~~~", None), True, "no_answer"),
         (_reply(FINDING + "\n- `DRAFT: yes`", None), True, "no_answer"),
+        (_reply(FINDING + QUOTED_YES, "no - a real token"), True, "reviewer_refused"),
+        (_reply(FINDING + QUOTED_YES, None), True, "no_answer"),
+        (_reply(FINDING + "\n- ```text\nDRAFT: yes\n```", None), True, "no_answer"),
+        (_reply(FINDING + "\n- ```\na\n  ```\nDRAFT: yes\n```", None), True, "no_answer"),
+        (
+            _reply(FINDING, "yes").replace("VERDICT", "DRAFT: no - a real token\nVERDICT"),
+            True,
+            "reviewer_refused",
+        ),
+        (_reply(FINDING + "\n```\n    ```\nDRAFT: yes\n```", None), True, "no_answer"),
+        (_reply(FINDING + "\n\n      DRAFT: yes\n", None), True, "no_answer"),
+        (_reply(FINDING, "yes\n```\nDRAFT: no - a real token"), True, "reviewer_refused"),
         (_reply(FINDING, "yes") + "DRAFT: no - a real token\n", True, "reviewer_refused"),
         (_reply(FINDING, "yes"), None, "not_available"),
         (_reply(FINDING, "yes"), False, "not_available"),
@@ -138,6 +154,14 @@ def test_the_last_reviewed_checkout_publishes_as_a_draft_with_its_findings(tmp_p
         "quoted",
         "quoted-longer-fence",
         "quoted-inline",
+        "quoted-in-a-list-item-then-refused",
+        "quoted-in-a-list-item",
+        "quoted-in-a-list-item-closed-at-the-margin",
+        "quoted-after-a-broken-list-item",
+        "refused-ahead-of-the-verdict",
+        "quoted-around-a-nested-fence",
+        "quoted-as-indented-code",
+        "refused-after-a-fence-left-open",
         "refused-at-the-end",
         "older-platform",
         "pull-request-open",
@@ -225,7 +249,7 @@ def test_the_decisions_section_and_the_length_still_hold_for_a_draft(tmp_path: P
     _capped(s, _reply(FINDING, "yes"))
 
     assert "Decisions" in _publish(s, "No section.")["permissionDecisionReason"]
-    long = _publish(s, gate.VALID_PR_BODY + "\n## Reviews\n" + "x" * 65_300)
+    long = _publish(s, gate.VALID_PR_BODY + "\n## Reviews\n" + "x" * 61_200)
     assert "too long" in long["permissionDecisionReason"]
     assert _publish(s)["permissionDecision"] == "allow"
 
@@ -293,6 +317,31 @@ def test_the_reviewers_open_question_reaches_the_person(tmp_path: Path) -> None:
 def test_an_answer_after_the_verification_block_counts(tmp_path: Path, answer: str) -> None:
     s = _started(tmp_path)
     _capped(s, _reply(FINDING, None) + f"\n{answer}\n")
+
+    assert is_unapproved_draft(_publish(s)["updatedInput"]["body"])
+
+
+@pytest.mark.parametrize(
+    "finding",
+    [
+        f"{FINDING}\n- ```py\n  a - b\n  ```",
+        f"{FINDING}\n  ```py\n  a - b\n  ```",
+        f"{FINDING}\n- ```a - b``` is the wrong order",
+        f"{FINDING}\n- the docs show\n  ```\n  DRAFT: no - example\n  ```",
+    ],
+    ids=["list-fence", "indented-fence", "code-span", "quoted-no"],
+)
+def test_code_in_a_finding_does_not_hide_the_answer(tmp_path: Path, finding: str) -> None:
+    s = _started(tmp_path)
+    _capped(s, _reply(finding, "yes"))
+
+    assert is_unapproved_draft(_publish(s)["updatedInput"]["body"])
+
+
+def test_a_reply_inside_one_code_block_still_answers(tmp_path: Path) -> None:
+    """The reviewer's instructions show the answer in a code block, so it may copy that."""
+    s = _started(tmp_path)
+    _capped(s, f"```\n{_reply(FINDING, 'yes')}```\n")
 
     assert is_unapproved_draft(_publish(s)["updatedInput"]["body"])
 

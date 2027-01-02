@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import re
 import sys
 import uuid
 from pathlib import Path
@@ -23,6 +24,7 @@ from typing import Any
 import pytest
 from curie_api.config import get_settings
 from curie_api.forges.types import PullRequest, PullRequestRef, PullRequestState, RepositoryRef
+from curie_api.publication_code_links import MAX_PUBLICATION_TEXT_LENGTH
 from curie_api.publication_pulls import PullRequestContract, _adopt
 from fastapi.testclient import TestClient
 from sqlalchemy import text
@@ -363,6 +365,31 @@ def test_a_submitted_body_carrying_the_annotation_is_refused(
     assert forged.json()["detail"]["code"] == "publication.requester_annotation_reserved"
     # The control: the same body without the line publishes.
     assert _post_factory_publication(client, {**payload, "body": BODY}).status_code == 201
+
+
+def test_a_body_that_the_platform_lines_make_too_long_is_refused_before_it_is_stored(
+    _factory_publication_case: Case,
+) -> None:
+    """A longer description can be neither opened nor read back, so a follow-up would fail."""
+    client, request_id, payload = _factory_publication_case
+    _pin(request_id)
+    assert _acknowledge(client, request_id, "applied", sha256=DIGEST).status_code == 200
+    recorded = _record_factory_verification(client, request_id, outcome="passed")
+    assert recorded.status_code == 201, recorded.text
+    full = BODY + "x" * (MAX_PUBLICATION_TEXT_LENGTH - len(BODY))
+
+    refused = _post_factory_publication(client, {**payload, "body": full})
+
+    assert refused.status_code == 409, refused.text
+    detail = refused.json()["detail"]
+    assert detail["code"] == "publication.body_too_long"
+    assert _rows("SELECT id FROM curie.publications") == []
+    # The message names the exact number of characters to remove.
+    over = int(re.search(r"(\d+) characters", detail["message"])[1])
+    fits = _post_factory_publication(client, {**payload, "body": full[:-over]})
+    assert fits.status_code == 201, fits.text
+    stored = _factory_publication_body(fits.json()["id"])
+    assert len(stored) == MAX_PUBLICATION_TEXT_LENGTH and stored.endswith(ANNOTATION)
 
 
 def test_a_snapshot_that_no_longer_matches_its_digest_is_refused(
