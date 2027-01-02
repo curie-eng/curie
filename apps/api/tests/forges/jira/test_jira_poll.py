@@ -426,6 +426,45 @@ async def test_jira_poll_a_mention_from_before_the_label_asks_for_nothing(
 
 
 @pytest.mark.anyio
+async def test_jira_poll_a_mention_between_the_changelog_and_the_comments_is_not_lost() -> None:
+    """The label comes back, with a mention, after the poll read the changelog and
+    before it read the comments. The stale changelog must not lose that mention, and
+    the one from while the label was absent never becomes a revision."""
+
+    fake = JiraFake()
+    human = _human(fake)
+    issue = fake.seed_issue("Ticket")
+    fake.add_label(issue.id, LABEL, human)
+    tracker = jira_tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(issue),)
+    named = adf_mention(BOT_ACCOUNT_ID, BOT_NAME)
+    made: list[str] = []
+
+    def unlabel() -> None:
+        fake.remove_label(issue.id, LABEL, human)
+        made.append(fake.add_comment(issue.id, human, named))
+
+    def relabel() -> None:
+        fake.add_label(issue.id, LABEL, human)
+        made.append(fake.add_comment(issue.id, human, named))
+
+    fake.advance(5)
+    fake.add_comment(issue.id, human, "A plain comment, so the next poll lists the issue.")
+    fake.before_next("changelog", unlabel)
+    fake.before_next("comments", relabel)
+
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    delivered = [[n.event_id for n in page.notices if n.disposition is Disposition.MENTION]]
+    for _ in range(3):
+        page = await tracker.poll_marked(page.cursor, running=running, answering=())
+        delivered.append([n.event_id for n in page.notices if n.disposition is Disposition.MENTION])
+    absent, present = made
+    assert delivered == [[], [present], [], []]
+    assert f"c{absent}" not in page.cursor and f"c{present}" in page.cursor
+
+
+@pytest.mark.anyio
 async def test_jira_poll_a_mention_before_a_relabel_is_kept() -> None:
     fake = JiraFake()
     human = _human(fake)

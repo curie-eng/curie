@@ -506,8 +506,12 @@ class GitLabTracker:
                 continue
             if not answering and not self._mention.search(body):
                 continue
+            # Not remembered: the label events were read before the notes, so a label
+            # added in between is missing. The next poll judges the note again.
+            if not (answering or note.token in known or self._carried(labels, note.at)):
+                continue
             considered[note.token] = note.at
-            if note.token in known or not (answering or self._carried(labels, note.at)):
+            if note.token in known:
                 continue
             actor = await self._transport.is_person(note.payload.get("author"))
             if actor is not None:

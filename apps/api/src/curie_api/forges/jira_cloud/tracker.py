@@ -677,8 +677,12 @@ class JiraTracker:
                 continue
             if window is not None and created < window:
                 continue
+            # Not remembered: the changelog was read before the comments, so a label
+            # added in between is missing from it. The next poll judges it again.
+            if not (answering or token in known or self._carried(histories, created)):
+                continue
             considered[token] = created
-            if token in known or not (answering or self._carried(histories, created)):
+            if token in known:
                 continue
             notices.append(_Pending(ref, actor, str(comment_id), disposition, created))
         return notices

@@ -722,8 +722,12 @@ class LinearTracker:
                 continue
             if window is not None and created < window:
                 continue
+            # Not remembered: the history was read before the comments, so a label
+            # added in between is missing from it. The next poll judges it again.
+            if not (answering or token in known or self._carried(touching, trigger, created)):
+                continue
             considered[token] = created
-            if token in known or not (answering or self._carried(touching, trigger, created)):
+            if token in known:
                 continue
             notices.append(_Pending(ref, actor, comment_id, disposition, created))
         return notices

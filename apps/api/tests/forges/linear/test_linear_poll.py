@@ -13,7 +13,7 @@ from dataclasses import replace
 
 import pytest
 from curie_api.forges.errors import NotFound, Unauthorized, Unavailable, Unsupported
-from curie_api.forges.types import Actor, Disposition, MarkedNotice
+from curie_api.forges.types import Actor, Disposition, MarkedNotice, NoticePage
 from forge_fakes.linear import (
     BOT_ID,
     LABEL,
@@ -32,6 +32,10 @@ from forge_fakes.linear import (
 
 STARTER = "00000000-0000-4000-8000-000000000101"
 OUTSIDER = "00000000-0000-4000-8000-000000000102"
+
+
+def _mentioned(page: NoticePage) -> list[str]:
+    return [n.event_id for n in page.notices if n.disposition is Disposition.MENTION]
 
 
 def _tracker(fake: LinearFake, **document: object) -> object:
@@ -467,6 +471,51 @@ async def test_a_linear_mention_before_a_relabel_is_kept(fake: LinearFake) -> No
     page = await tracker.poll_marked(first.cursor, running=running, answering=())
     mentions = {n.event_id for n in page.notices if n.disposition is Disposition.MENTION}
     assert mentions == kept
+
+
+@pytest.mark.anyio
+async def test_a_linear_mention_between_the_history_and_the_comments_is_not_lost(
+    fake: LinearFake, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The label comes back, with a mention, after the poll read the history and
+    before it read the comments. The stale history must not lose that mention, and
+    the one from while the label was absent never becomes a revision."""
+
+    starter = fake.add_user(STARTER, "Ada Starter")
+    issue = fake.seed_issue("Ticket")
+    fake.add_label(issue, LABEL, starter)
+    tracker = _tracker(fake)
+    first = await tracker.poll_marked(None, running=(), answering=())
+    running = (fake.ref(issue),)
+    body = f"{fake.mention(fake.bot)} please look"
+    fake.advance(5)
+    made: list[str] = []
+    read_history, read_comments = tracker._history, tracker._comments_since
+
+    async def history(issue_id: str) -> object:
+        if not made:
+            fake.remove_label(issue, LABEL, starter)
+            made.append(fake.add_comment(issue, starter, body))
+        return await read_history(issue_id)
+
+    async def comments(issue_id: str, floor: int | None) -> object:
+        if len(made) == 1:
+            fake.add_label(issue, LABEL, starter)
+            made.append(fake.add_comment(issue, starter, body))
+        return await read_comments(issue_id, floor)
+
+    fake.add_comment(issue, starter, "A plain comment, so the next poll lists the issue.")
+    monkeypatch.setattr(tracker, "_history", history)
+    monkeypatch.setattr(tracker, "_comments_since", comments)
+
+    page = await tracker.poll_marked(first.cursor, running=running, answering=())
+    delivered = [_mentioned(page)]
+    for _ in range(3):
+        page = await tracker.poll_marked(page.cursor, running=running, answering=())
+        delivered.append(_mentioned(page))
+    absent, present = made
+    assert delivered == [[], [present], [], []]
+    assert absent not in page.cursor and present in page.cursor
 
 
 @pytest.mark.anyio
