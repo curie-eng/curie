@@ -12,6 +12,7 @@ Env mapping:
     SLACK_SIGNING_SECRET       -> slack_signing_secret (optional; unused in
                                   Socket Mode, kept for Bolt App construction)
     CURIE_SLACK_IDENTITIES     -> slack_identities (ADR-0168 decision 1)
+    CURIE_SLACK_OMIT_DEFAULT_IDENTITY -> slack_omit_default_identity
     VALKEY_HOST                -> valkey_host
     VALKEY_PORT                -> valkey_port
     VALKEY_PASSWORD            -> valkey_password
@@ -57,6 +58,7 @@ from aci_protocol.service_config import (
     warn_if_deprecated_api_url_env,
 )
 from aci_protocol.slack_identities import SLACK_IDENTITIES_ENV, SlackIdentities
+from aci_protocol.turn import DEFAULT_IDENTITY
 from curie_internal.driver_declaration import (
     TEST_INSTALLATION_DRIVERS_ENV,
     TEST_INSTALLATION_ENABLED_ENV,
@@ -143,6 +145,12 @@ class DispatcherConfig(BaseSettings):
     # here so a malformed declaration refuses boot; the dispatcher connects one
     # Bolt app per declared identity (decision 2, `identities.py`).
     slack_identities: SlackIdentities = Field(default=(), validation_alias=SLACK_IDENTITIES_ENV)
+    # Opt in to a deployment that declares only named identities: ``default``
+    # stays declared (a route that names no identity still means it) but its
+    # Bolt app is not connected, so blank default tokens cannot crash boot.
+    slack_omit_default_identity: bool = Field(
+        default=False, validation_alias="CURIE_SLACK_OMIT_DEFAULT_IDENTITY"
+    )
     slack_threaded_bot_allowlist: Annotated[tuple[ThreadedBotAdmission, ...], NoDecode] = Field(
         default=(), validation_alias="CURIE_SLACK_THREADED_BOT_ALLOWLIST"
     )
@@ -391,6 +399,27 @@ class DispatcherConfig(BaseSettings):
                 "CURIE_APPROVAL_CHAT_ATTESTER_SECRET": self.approval_chat_attester_secret,
             },
         )
+        return self
+
+    @model_validator(mode="after")
+    def _omitting_default_needs_named_identities_and_no_default_tokens(
+        self,
+    ) -> "DispatcherConfig":
+        """Refuse an omitted default identity that has nothing else to connect or holds tokens."""
+
+        if not self.slack_omit_default_identity:
+            return self
+        if not any(identity.name != DEFAULT_IDENTITY for identity in self.slack_identities):
+            raise ValueError(
+                "CURIE_SLACK_OMIT_DEFAULT_IDENTITY needs CURIE_SLACK_IDENTITIES to "
+                "declare at least one identity besides 'default'"
+            )
+        if self.slack_app_token.strip() or self.slack_bot_token.strip():
+            raise ValueError(
+                "CURIE_SLACK_OMIT_DEFAULT_IDENTITY is set but the default Slack "
+                "tokens (SLACK_APP_TOKEN, SLACK_BOT_TOKEN) are not blank; unset "
+                "them or unset the omit setting"
+            )
         return self
 
     @model_validator(mode="after")
