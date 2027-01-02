@@ -95,6 +95,14 @@ assert_budget "a worker variable that names another" - - 100000 \
   --set "$LEGACY" --set-string 'worker.extraEnv[0].value=$(BASE)'
 assert_budget "a worker variable in lower case" - 50 100000 \
   --set 'worker.extraEnv[0].name=default_max_usd_per_day' --set-string 'worker.extraEnv[0].value=50'
+# The same for the token limit. Zero or less means no limit to the worker. The API
+# refuses such a value at start, so it must not get one.
+for given in 64000:1 0:0 -1:0 0.0:0; do
+  out="$(render --set 'worker.extraEnv[0].name=DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN' \
+    --set-string "worker.extraEnv[0].value=${given%:*}")" || fail "${given%:*} tokens by hand" "helm template failed"
+  shown="$(grep -c 'name: CURIE_DEFAULT_MAX_OUTPUT_TOKENS_PER_RUN' <<<"$out" || true)"
+  [[ "$shown" == "${given#*:}" ]] || fail "${given%:*} tokens by hand" "shown $shown times, want ${given#*:}"
+done
 assert_budget "a token limit as text" 10 10 100000 --set-string "$B.maxOutputTokensPerRun=0100000"
 # --reuse-values renders with the previous chart's values: no new key, the old default.
 REUSED="$(mktemp -d)"

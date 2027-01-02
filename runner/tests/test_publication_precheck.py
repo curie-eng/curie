@@ -596,6 +596,41 @@ def test_body_accepted_by_schema_and_precheck(
     anyio.run(go)
 
 
+def test_an_answer_that_arrives_in_two_parts_is_read_whole(
+    tmp_path: Path,
+    workspace: tuple[Path, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read of the body returns what has arrived so far, which can be half the JSON."""
+
+    async def answer(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(b'{"result":')
+        await asyncio.sleep(0.2)
+        await response.write(b'"metadata_changed"}')
+        return response
+
+    async def go() -> None:
+        repo, head = workspace
+        app = web.Application()
+        app.router.add_post("/publications/precheck", answer)
+        server = TestServer(app)
+        await server.start_server()
+        try:
+            url = str(server.make_url("/publications/precheck"))
+            runner = await _boot(tmp_path, repo, url, monkeypatch)
+            gate = runner._approval_gate
+            assert gate is not None
+            gate.bind_publication_context(_event(_context(head, url)).publication_context)
+            proposal = {"title": TITLE, "body": BODY}
+            assert await gate.check_publication("twoparts", proposal) is None
+        finally:
+            await server.close()
+
+    anyio.run(go)
+
+
 _TITLE_REQUIRED = (
     "title_required: Provide a pull request title of 1 to 240 characters and retry."
 )

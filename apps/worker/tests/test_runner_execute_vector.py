@@ -209,6 +209,38 @@ def test_an_oversized_call_result_fails_the_execution() -> None:
     assert (state, code) == (over["worker_state"], over["worker_code"])
 
 
+def test_a_large_call_result_that_arrives_in_parts_is_read_whole() -> None:
+    """One read of the body returns what has arrived so far, so this write looked lost."""
+
+    answered = {"phase": "call", "is_error": False, "structured": {"text": "a" * 200_000}}
+    body = json.dumps(answered).encode()
+
+    async def answer(request: web.Request) -> web.StreamResponse:
+        response = web.StreamResponse()
+        await response.prepare(request)
+        await response.write(body[:100_000])
+        await asyncio.sleep(0.1)
+        await response.write(body[100_000:])
+        return response
+
+    response, seen = _run(answer, _VECTOR["phases"]["call"]["request"])
+    assert len(seen) == 1
+    assert response == answered
+
+
+@pytest.mark.parametrize(
+    ("phase", "code"), [("call", "response_lost"), ("list", "runner_unavailable")]
+)
+def test_an_answer_over_the_client_limit_is_still_refused(phase: str, code: str) -> None:
+    async def answer(_request: web.Request) -> web.StreamResponse:
+        padding = "a" * runner_client._EXECUTE_BODY_MAX_BYTES
+        return web.json_response({**_VECTOR["phases"][phase]["response"], "padding": padding})
+
+    with pytest.raises(runner_client.ExecuteRefused) as refused:
+        _run(answer, _VECTOR["phases"][phase]["request"])
+    assert refused.value.code == code
+
+
 def test_the_client_knows_the_read_phase() -> None:
     """@spec AUTOMATED-REMEDIATION-12: the existing request shape is unchanged.
 
