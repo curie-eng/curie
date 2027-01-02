@@ -902,14 +902,39 @@ def test_a_quoted_approval_alone_is_no_verdict(quote: str) -> None:
     assert _load_cached_hook_module(HOOK).parse_verdict(DIFF, text) is None
 
 
+QUOTED_REVIEW = "```text\nREVIEWER: diff-reviewer\nVERDICT: {}\nDRAFT: yes\n```\n"
+
+
+@pytest.mark.parametrize(
+    "reply_text",
+    [
+        "Earlier review:\n" + QUOTED_REVIEW + "I cannot finish this review.",
+        QUOTED_REVIEW + "I cannot finish this review.",
+        "Earlier review:\n" + QUOTED_REVIEW,
+        QUOTED_REVIEW + "I cannot finish this review:\n```\ntimeout\n```\n",
+        "```\nREVIEWER: diff-reviewer\nVERDICT: {}\nDRAFT: yes\nleft open\n",
+        "Before:\n\n    REVIEWER: diff-reviewer\n    VERDICT: {}\n    DRAFT: yes\n\nNot yet.\n",
+    ],
+    ids=["text-around", "text-after", "text-before", "two-blocks", "left-open", "indented"],
+)
+def test_a_review_that_only_quotes_a_header_never_approves(reply_text: str) -> None:
+    """Without a header of its own, the reply may only repeat an older review."""
+    hook = _load_cached_hook_module(HOOK)
+    assert hook.parse_verdict(DIFF, reply_text.format("APPROVE")) is None
+    refused = reply_text.format("CHANGES")
+    assert hook.parse_verdict(DIFF, refused) == "CHANGES"
+    assert not hook.allows_draft(refused)
+    assert "DRAFT:" not in hook.findings_of(DIFF, refused)
+
+
 @pytest.mark.parametrize(
     "text",
     [
         "REVIEWER: diff-reviewer\nI read every hunk.\n\nVERDICT: APPROVE\nNOTES:\n- none\n",
         "REVIEWER: diff-reviewer\n- I ran:\n- ```sh\n  pytest\n  ```\n\nVERDICT: APPROVE\n",
         "```\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- none\n```\n",
-        "Here is my review:\n\n```text\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\n```\nDone.\n",
-        "    REVIEWER: diff-reviewer\n    VERDICT: APPROVE\n",
+        "\n~~~~text\nREVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- I ran:\n"
+        "```sh\npytest\n```\n~~~~\n\n",
         "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- round 1 said\n"
         "  ```\n  VERDICT: CHANGES\n  ```\n",
         "REVIEWER: diff-reviewer\nVERDICT: APPROVE\nNOTES:\n- round 1 was VERDICT: CHANGES\n",
@@ -920,8 +945,7 @@ def test_a_quoted_approval_alone_is_no_verdict(quote: str) -> None:
         "text-first",
         "code-first",
         "all-in-a-fence",
-        "all-in-a-fence-with-text",
-        "all-indented",
+        "all-in-a-longer-fence",
         "quotes-an-old-changes",
         "names-an-old-changes",
         "windows-lines",
@@ -929,7 +953,8 @@ def test_a_quoted_approval_alone_is_no_verdict(quote: str) -> None:
     ],
 )
 def test_an_honest_approval_still_counts(text: str) -> None:
-    assert _load_cached_hook_module(HOOK).parse_verdict(DIFF, text) == "APPROVE"
+    response = {"content": [{"type": "text", "text": text}]}
+    assert _load_cached_hook_module(HOOK).parse_verdict(DIFF, response) == "APPROVE"
 
 
 def test_a_response_without_content_grants_nothing(session: Session) -> None:
