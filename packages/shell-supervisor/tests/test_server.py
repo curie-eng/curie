@@ -17,6 +17,7 @@ from curie_shell_supervisor import server as server_mod
 from curie_shell_supervisor.config import SupervisorConfig
 from curie_shell_supervisor.protocol import HEALTH_PATH, claim_path
 from curie_shell_supervisor.server import Lease, Supervisor, _UploadFile
+from curie_test_support.split_answer import split_answer
 from curie_test_support.static_shell import CONTROL_TOKEN, claim_archive, free_port
 
 BEARER = "bearer-" + "e" * 40
@@ -217,24 +218,16 @@ def test_await_ready_backs_off_from_initial_delay_to_configured_cap(
 
 @pytest.mark.parametrize(("padding", "settled"), [(0, True), (64 * 1024, False)])
 def test_a_status_answer_in_two_parts_is_read_whole_up_to_the_limit(
-    tmp_path: Path, padding: int, settled: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, padding: int, settled: bool
 ) -> None:
     """One read of the body returns what has arrived so far, and half an answer quarantines."""
 
     config = dataclasses.replace(_config(tmp_path), settle_timeout_s=0.5)
     body = b'{"turn_active": false, "history_durable": true}' + b" " * padding
 
-    async def status(request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse()
-        await response.prepare(request)
-        await response.write(body[:10])
-        await asyncio.sleep(0.1)
-        await response.write(body[10:])
-        return response
-
     async def scenario() -> bool:
         app = web.Application()
-        app.router.add_get("/v1/status", status)
+        app.router.add_get("/v1/status", split_answer(monkeypatch, body))
         runner = web.AppRunner(app)
         await runner.setup()
         await web.TCPSite(runner, "127.0.0.1", config.child_port).start()

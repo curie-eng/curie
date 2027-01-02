@@ -28,6 +28,7 @@ from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from curie_connector_auth import PinnedKeys, Verifier
 from curie_connector_auth._wire import b64decode, b64encode, public_jwk
 from curie_connector_proxy import caller, hosting, proof, server
+from curie_test_support.split_answer import split_answer
 from curie_worker import caller_token, connector_grant
 from nacl.signing import SigningKey
 
@@ -1072,23 +1073,17 @@ def _direct_config(api: TestServer) -> proof.ProofProxyConfig:
 
 @pytest.mark.parametrize("call", ["exchange", "redemption"])
 @pytest.mark.parametrize("padding", [0, 64 * 1024])
-def test_a_proof_answer_in_two_parts_is_read_whole_up_to_the_limit(call: str, padding: int) -> None:
+def test_a_proof_answer_in_two_parts_is_read_whole_up_to_the_limit(
+    monkeypatch: pytest.MonkeyPatch, call: str, padding: int
+) -> None:
     """One read of the body returns what has arrived so far, which can be half a token."""
 
     field = "workload_token" if call == "exchange" else "approval_token"
     body = json.dumps({field: "aaaa.bbbb.cccc"}).encode() + b" " * padding
 
-    async def answer(request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse()
-        await response.prepare(request)
-        await response.write(body[:12])
-        await asyncio.sleep(0.1)
-        await response.write(body[12:])
-        return response
-
     async def run() -> str:
         app = web.Application()
-        app.router.add_post("/v1/connector-proofs/{call}", answer)
+        app.router.add_post("/v1/connector-proofs/{call}", split_answer(monkeypatch, body))
         async with TestServer(app) as api, aiohttp.ClientSession() as session:
             config = _direct_config(api)
             if call == "exchange":

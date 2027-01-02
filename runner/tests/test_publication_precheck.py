@@ -39,6 +39,7 @@ from curie_runner.harness.claude.approval import (
     build_can_use_tool,
 )
 from curie_runner.session import SessionRunner
+from curie_test_support.split_answer import split_answer
 from mcp import types as mcp_types
 from plugin_format import PLATFORM_PUBLISH_TOOL_NAME
 from sdk_cli_support import sdk_cli_available
@@ -603,13 +604,7 @@ def test_an_answer_that_arrives_in_two_parts_is_read_whole(
 ) -> None:
     """A read of the body returns what has arrived so far, which can be half the JSON."""
 
-    async def answer(request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse()
-        await response.prepare(request)
-        await response.write(b'{"result":')
-        await asyncio.sleep(0.2)
-        await response.write(b'"metadata_changed"}')
-        return response
+    answer = split_answer(monkeypatch, b'{"result":"metadata_changed"}')
 
     async def go() -> None:
         repo, head = workspace

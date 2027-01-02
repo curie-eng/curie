@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from curie_test_support.split_answer import split_answer
 from curie_worker import runner_client
 from curie_worker.runner_client import RunnerClient
 
@@ -209,19 +210,13 @@ def test_an_oversized_call_result_fails_the_execution() -> None:
     assert (state, code) == (over["worker_state"], over["worker_code"])
 
 
-def test_a_large_call_result_that_arrives_in_parts_is_read_whole() -> None:
+def test_a_large_call_result_that_arrives_in_parts_is_read_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One read of the body returns what has arrived so far, so this write looked lost."""
 
     answered = {"phase": "call", "is_error": False, "structured": {"text": "a" * 200_000}}
-    body = json.dumps(answered).encode()
-
-    async def answer(request: web.Request) -> web.StreamResponse:
-        response = web.StreamResponse()
-        await response.prepare(request)
-        await response.write(body[:100_000])
-        await asyncio.sleep(0.1)
-        await response.write(body[100_000:])
-        return response
+    answer = split_answer(monkeypatch, json.dumps(answered).encode())
 
     response, seen = _run(answer, _VECTOR["phases"]["call"]["request"])
     assert len(seen) == 1
