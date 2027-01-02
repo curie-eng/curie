@@ -220,7 +220,9 @@ What it does:
    A current context that is not kind, including a remote cluster, is not
    used until you confirm it in a terminal. Without a terminal the command
    stops and names the explicit context flag as the way to proceed. An explicit
-   context never prompts.
+   context never prompts. `--cluster-provider` picks the cluster to create, so
+   it is refused with `--context`, and when the current context is any other
+   cluster.
 2. It installs Curie with `cluster up`. On the kind path it sets
    `security.gvisor.mode=off` before the first install. It asks for the
    Anthropic or OpenRouter API key once when `CURIE_CREDENTIALS` is unset and the release is
@@ -1198,7 +1200,8 @@ curie factory quickstart --repo "$CURIE_REPO" --context "$CURIE_CONTEXT" \
 ```
 
 For another tracker or code host, add `--context "$CURIE_CONTEXT"` to your
-original first quickstart command and preserve its other flags. If the default
+original first quickstart command, drop `--cluster-provider` if it was there,
+and preserve its other flags. If the default
 image's shell succeeds, inspect kind's node logs instead of assuming this image
 failure. Kind normally removes a failed node; reproduce with
 `kind create cluster --name "${CURIE_CONTEXT#kind-}" --retain` in the same

@@ -511,6 +511,55 @@ fn the_cli_does_not_prompt_for_kind_absent_or_explicit_contexts() {
 }
 
 #[test]
+fn the_cli_refuses_a_cluster_provider_a_chosen_context_would_ignore() {
+    for (current, extra, named) in [
+        (
+            "scratch-cluster",
+            vec!["--dry-run", "--cluster-provider", "k3s"],
+            "pass --context scratch-cluster",
+        ),
+        (
+            "scratch-cluster",
+            vec!["--cluster-provider", "k3d"],
+            "scratch-cluster",
+        ),
+        // `default` in another kubeconfig file is not the k3s this run creates.
+        (
+            "default",
+            vec!["--dry-run", "--cluster-provider", "k3s"],
+            "default",
+        ),
+        // Another kind cluster is not the one --kind-name names.
+        (
+            "kind-other",
+            vec!["--dry-run", "--cluster-provider", "kind"],
+            "kind-other",
+        ),
+        (
+            "",
+            vec![
+                "--dry-run",
+                "--context",
+                "other-context",
+                "--cluster-provider",
+                "k3s",
+            ],
+            "--context",
+        ),
+    ] {
+        let tools = ToolDir::new();
+        let (dir, config) = kubeconfig(current);
+        let (code, stdout, stderr) = run_piped(&tools, &config, &extra);
+        let shown = format!("{stdout}\n{stderr}");
+        assert_eq!(code, 2, "{current:?} {extra:?} {shown}");
+        assert!(shown.contains("--cluster-provider"), "{extra:?} {shown}");
+        assert!(shown.contains(named), "{extra:?} {shown}");
+        assert!(!tools.log().contains("helm"), "{}", tools.log());
+        drop(dir);
+    }
+}
+
+#[test]
 fn the_cli_k3s_dry_run_selects_default_context_without_kind_or_prompt() {
     // k3s must not require docker or kind on PATH.
     let tools = ToolDir::with_tools(&["helm", "kubectl", "curl", "sh"]);

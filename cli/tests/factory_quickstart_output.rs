@@ -574,18 +574,19 @@ impl Fixture {
 
     fn command(&self, second: bool, extra: &[&str]) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_curie"));
-        cmd.args([
-            "factory",
-            "quickstart",
-            "--repo",
-            "acme/widgets",
-            "--cluster-provider",
-            "kind",
-            "--chart",
-        ])
-        .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
-        .args(extra)
-        .env(
+        cmd.args(["factory", "quickstart", "--repo", "acme/widgets", "--chart"])
+            .arg(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../charts/curie"))
+            .args(extra);
+        // A second real run targets the cluster the first one made, and the
+        // provider flag is refused beside --context.
+        if !extra.contains(&"--context") {
+            if second && !extra.contains(&"--dry-run") {
+                cmd.args(["--context", "kind-curie-factory"]);
+            } else {
+                cmd.args(["--cluster-provider", "kind"]);
+            }
+        }
+        cmd.env(
             "PATH",
             crate::support::executable::isolated_fixture_path(&self.dir.path().join("bin")),
         )
@@ -615,9 +616,6 @@ impl Fixture {
         if second {
             cmd.args(["--app-id", "1234567", "--private-key-file"])
                 .arg(self.dir.path().join("app.pem"));
-            if !extra.contains(&"--context") && !extra.contains(&"--dry-run") {
-                cmd.args(["--context", "kind-curie-factory"]);
-            }
         }
         cmd
     }
@@ -2361,6 +2359,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
         "--label",
         "curie-factory-fast",
     ];
+    let add_targeted = [&add[..], &["--context", "kind-curie-factory"]].concat();
     // Liveness: on a matching base the same run reaches the mutations, so
     // the refusal below is the check running first, not a fixture gap.
     let fixture = Fixture::new();
@@ -2369,8 +2368,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     record_factory_intake(&fixture, None);
     let before = add_agent_writes(&fixture);
     let output = fixture
-        .command(false, &add)
-        .args(["--context", "kind-curie-factory"])
+        .command(false, &add_targeted)
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()
@@ -2396,8 +2394,7 @@ fn an_add_agent_runner_base_mismatch_is_refused_before_any_mutation() {
     );
     let before = add_agent_writes(&fixture);
     let output = fixture
-        .command(false, &add)
-        .args(["--context", "kind-curie-factory"])
+        .command(false, &add_targeted)
         .env("QUICKSTART_APP_SECRET", "factory-app")
         .stdin(Stdio::null())
         .output()

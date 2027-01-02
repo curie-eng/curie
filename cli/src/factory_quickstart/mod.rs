@@ -322,6 +322,36 @@ pub fn resolve_cluster_provider(
     }
 }
 
+/// Refuse an explicit `--cluster-provider` the chosen context would make
+/// meaningless: a current context is where the install goes, so no cluster is
+/// created. The context an earlier run with the same flag created passes, so a
+/// rerun still works. `kubeconfig` tells k3s's `default` context from the same
+/// name in another file.
+fn refuse_ignored_cluster_provider(
+    provider: Option<ClusterProvider>,
+    current: Option<&str>,
+    kind_name: &str,
+    kubeconfig: Option<&std::ffi::OsStr>,
+) -> Result<()> {
+    let (Some(provider), Some(current)) = (provider, current) else {
+        return Ok(());
+    };
+    let own_context = current == provider.context_name(kind_name)
+        && (provider != ClusterProvider::K3s || kubeconfig_targets_k3s(kubeconfig));
+    if own_context {
+        return Ok(());
+    }
+    let name = provider.as_str();
+    let fix = format!(
+        "To install there, drop --cluster-provider and pass --context {current}. To create a {name} cluster, run `kubectl config unset current-context` first"
+    );
+    Err(CliError::usage(format!(
+        "--cluster-provider {name} has no effect: the current Kubernetes context is {current}, and quickstart installs there instead of creating a {name} cluster. {fix}"
+    ))
+    .with_fix(fix)
+    .into())
+}
+
 /// Isolate `KUBECONFIG` to `/etc/rancher/k3s/k3s.yaml` so subsequent
 /// `curie cluster`, `helm`, and `kubectl` calls target k3s's `default` context
 /// and never pick up a `default` context defined in an ambient `KUBECONFIG`
@@ -3012,6 +3042,14 @@ async fn release_matches_quickstart_target(
 /// install.
 pub async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
     select_forge(&opts.forge)?;
+    if opts.context.is_none() && opts.cluster_provider.is_some() {
+        refuse_ignored_cluster_provider(
+            opts.cluster_provider,
+            crate::kube_context::current_context_name().as_deref(),
+            &opts.kind_name,
+            std::env::var_os("KUBECONFIG").as_deref(),
+        )?;
+    }
     match opts.forge.code_host {
         CodeHostKind::Gitlab => gitlab::quickstart(opts).await,
         CodeHostKind::BitbucketCloud | CodeHostKind::BitbucketDc => {
@@ -4454,6 +4492,20 @@ mod tests {
         );
         assert!(raw_hint.contains(&expected), "{raw_hint}");
         assert!(pinned_hint.contains(&expected), "{pinned_hint}");
+    }
+
+    #[test]
+    fn a_rerun_accepts_the_cluster_provider_that_made_the_current_context() {
+        let k3s_file = std::ffi::OsStr::new(K3S_KUBECONFIG_PATH);
+        let check = |provider, current, kubeconfig| {
+            refuse_ignored_cluster_provider(Some(provider), current, DEFAULT_KIND_NAME, kubeconfig)
+        };
+        assert!(check(ClusterProvider::Kind, Some("kind-curie-factory"), None).is_ok());
+        assert!(check(ClusterProvider::K3d, Some("k3d-curie-factory"), None).is_ok());
+        assert!(check(ClusterProvider::K3s, Some("default"), Some(k3s_file)).is_ok());
+        assert!(check(ClusterProvider::K3s, None, None).is_ok());
+        assert!(check(ClusterProvider::K3s, Some("default"), None).is_err());
+        assert!(check(ClusterProvider::K3s, Some("kind-curie-factory"), None).is_err());
     }
 
     #[test]
