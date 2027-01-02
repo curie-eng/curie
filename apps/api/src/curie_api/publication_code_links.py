@@ -54,7 +54,7 @@ def convert_code_references(text: str, *, repository_url: str | None, commit: st
     plain_parts: list[str] = []
     found = False
     cursor = 0
-    for start, end in _code_block_ranges(text):
+    for start, end in code_block_ranges(text):
         if cursor < start:
             linked, plain, segment_found = _transform_segment(
                 text[cursor:start],
@@ -84,7 +84,9 @@ def convert_code_references(text: str, *, repository_url: str | None, commit: st
     return linked_text
 
 
-def _code_block_ranges(text: str) -> list[tuple[int, int]]:
+def code_block_ranges(text: str) -> list[tuple[int, int]]:
+    """The start and end offset of every fenced code block, fences included."""
+
     ranges: list[tuple[int, int]] = []
     offset = 0
     fence_char: str | None = None
