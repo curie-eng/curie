@@ -28,6 +28,7 @@ mod instance;
 mod jira_bitbucket;
 mod jira_cloud;
 mod linear;
+pub mod local;
 mod native;
 
 pub use github::{deploy_args, intake_args, registration_steps, RerunTarget};
@@ -473,6 +474,9 @@ pub struct QuickstartOpts {
     pub org: Option<String>,
     pub kind_name: String,
     pub cluster_provider: Option<ClusterProvider>,
+    pub local: bool,
+    pub observability: bool,
+    pub build: bool,
     pub model: Option<String>,
     pub execution_deadline_seconds: u32,
     /// `--budget`. None selects the ceiling from the model ([`quickstart_budget`]).
@@ -1175,7 +1179,9 @@ impl QuickstartOutput {
     /// name, which the result does not carry.
     pub fn console_access_hint(&self, namespace: &str, release: &str) -> Option<String> {
         match self {
-            Self::Ready { context, .. } | Self::AgentAdded { context, .. } => {
+            Self::Ready { context, .. } | Self::AgentAdded { context, .. }
+                if context != "local" =>
+            {
                 Some(console_access_hint(context, namespace, release))
             }
             _ => None,
@@ -3041,6 +3047,9 @@ async fn release_matches_quickstart_target(
 /// [`select_forge`] still cannot run the flow for a kind this build does not
 /// install.
 pub async fn quickstart(opts: QuickstartOpts) -> Result<QuickstartOutput> {
+    if opts.local {
+        return local::quickstart(opts).await;
+    }
     select_forge(&opts.forge)?;
     if opts.context.is_none() && opts.cluster_provider.is_some() {
         refuse_ignored_cluster_provider(

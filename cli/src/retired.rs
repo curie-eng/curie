@@ -2,12 +2,6 @@
 
 /// Return a one line hint for retired command forms.
 pub fn retired_hint(args: &[String]) -> Option<String> {
-    if args.iter().any(|arg| arg == "--local") {
-        return Some(
-            "`--local` was retired in favor of the local target. Use `curie local message` for compose stack turns and `curie local deploy` for local API deploys.".to_string(),
-        );
-    }
-
     // Keep this global-flag skip list in sync with the `global = true` flags on
     // the `Cli` struct in main.rs (debug, quiet, color). A new global flag added
     // there must be added here too, or retired_hint will misread it as the
@@ -15,7 +9,7 @@ pub fn retired_hint(args: &[String]) -> Option<String> {
     let mut index = 0usize;
     while index < args.len() {
         match args[index].as_str() {
-            "--debug" | "-q" | "--quiet" => {
+            "--debug" | "-q" | "--quiet" | "--json" => {
                 index += 1;
             }
             "--color" => {
@@ -29,6 +23,19 @@ pub fn retired_hint(args: &[String]) -> Option<String> {
             }
             _ => break,
         }
+    }
+
+    let is_factory_quickstart = matches!(
+        (
+            args.get(index).map(String::as_str),
+            args.get(index + 1).map(String::as_str),
+        ),
+        (Some("factory" | "software"), Some("quickstart"))
+    );
+    if !is_factory_quickstart && args.iter().any(|arg| arg == "--local") {
+        return Some(
+            "`--local` was retired in favor of the local target. Use `curie local message` for compose stack turns and `curie local deploy` for local API deploys.".to_string(),
+        );
     }
 
     let token = args.get(index)?.as_str();

@@ -42,6 +42,11 @@ curie factory skills install --agent codex
 Source builds from this branch also accept `curie software` as an alias for
 `curie factory`, including `curie software quickstart`. Keep using the
 `factory` spelling with a released CLI until the alias is included in a release.
+For single-user local development without Kubernetes, pass `--local` to
+`curie factory quickstart` (GitHub only; optional `--observability` and `--build`)
+to seed the GitHub App key into Docker, start `curie local up --minimal`, deploy
+the factory bundle, bind each `github=<owner/repo>` surface, and enable automatic
+publication.
 
 Choose `codex`, `claude-code`, `copilot`, `gemini` (Gemini CLI), or `cursor`.
 By default the skills are installed in the current repository root; outside Git,

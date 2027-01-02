@@ -6140,6 +6140,21 @@ export const commandManifest = {
               "positional": false
             },
             {
+              "id": "local",
+              "long": "local",
+              "positional": false
+            },
+            {
+              "id": "observability",
+              "long": "observability",
+              "positional": false
+            },
+            {
+              "id": "build",
+              "long": "build",
+              "positional": false
+            },
+            {
               "id": "model",
               "long": "model",
               "positional": false
