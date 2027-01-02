@@ -1650,13 +1650,18 @@ class PostgresFactorySlackStore:
         return bool(waits)
 
     async def adopt_root_statuses(self) -> None:
-        """Carry the status of a root that moved from the origin lane to the public one."""
+        """Take over the status line of a root that moved from the origin lane to this one.
+
+        The origin lane may be editing it right now, so what it shows is not known, and
+        this lane edits it once that edit can no longer land.
+        """
 
         async with self._engine.begin() as connection:
             await connection.execute(
                 text(f"""
                 UPDATE {self._public_threads} p
-                   SET root_status = t.root_status, root_edit_after = t.root_edit_after
+                   SET root_status = '{_ROOT_UNKNOWN}',
+                       root_edit_after = now() + {_ROOT_EDIT_WAIT}
                   FROM {self._origin_threads} t
                  WHERE t.work_item_id = p.work_item_id AND t.root_ts = p.root_ts
                    AND p.root_status IS NULL AND t.root_status IS NOT NULL

@@ -432,6 +432,9 @@ def test_a_root_that_became_public_keeps_its_latest_status_current(
         {"id": request},
     )
     drain_public(stack)
+    # The private lane may still be editing it, so the public one waits first.
+    assert _status_pass(stack) == 0
+    _rows("UPDATE curie.factory_slack_public_threads SET root_edit_after = now()")
     assert _status_pass(stack) == 1
     assert "Latest Status: 🙋 Needs help" in _title_edits(stack)[-1].text
 
